@@ -10,7 +10,7 @@
 # attribute padded to four bytes.
 
 import ritzlib.endian {
-    endian_read_u16_le, endian_read_u32_be, endian_read_u32_le, endian_write_u16_le,
+    endian_read_u16_le, endian_read_u32_le, endian_write_u16_le,
     endian_write_u32_be, endian_write_u32_le,
 }
 import ritzlib.option { Option }
@@ -18,7 +18,7 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.netcall { AF_INET, EOPNOTSUPP, IFREQ_BYTES, Inet4 }
-import lib.nic { IPV4_BITS, Nic, netmask_of }
+import lib.nic { Nic, netmask_of }
 
 pub const AF_NETLINK: u64 = 16
 pub const NETLINK_ROUTE: u64 = 0
@@ -80,6 +80,8 @@ const SA_DATA: i64 = 2                      # a sockaddr's bytes after its famil
 const LO_MTU: u32 = 65536
 const ETH_MTU: u32 = 1500
 const LO_PREFIX: u8 = 8
+const LO_INDEX: u32 = 1
+const LOOPBACK_NET: u8 = 127
 
 # Every interface's transmit queue, in packets, as `ip` prints `qlen`.
 pub const TXQLEN: u32 = 1000
@@ -317,6 +319,27 @@ fn link_by_index(wanted: u32, nic: Option<Nic>) -> Result<Link, IfreqError>
             None => pass
     Err(IfreqError.NoDevice)
 
+# The index of the interface a multicast membership asks for, as Linux's
+# ip_mc_find_dev finds it: the interface of index `index`, else the one
+# with address `address` (lo has all of 127/8), else the one the route to
+# a group leaves by, eth0's default route. None when there is no such
+# interface: lo alone routes no group.
+pub fn multicast_interface(index: u32, address: [4]u8, nic: Option<Nic>) -> Option<u32>
+    if index != 0
+        return match link_by_index(index, nic)
+            Ok(link) => Some(link.index)
+            Err(_) => None
+    let any: bool = address[0] == 0 and address[1] == 0 and address[2] == 0 and address[3] == 0
+    if any
+        return match link_at(1, nic)
+            Some(eth) => Some(eth.index)
+            None => None
+    if address[0] == LOOPBACK_NET
+        return Some(LO_INDEX)
+    let eth: Link = link_at(1, nic)?
+    let mine: bool = Inet4 { ip: eth.ip, port: 0 }.eq(Inet4 { ip: address, port: 0 })
+    if mine then Some(eth.index) else None
+
 # The interface named by `name`: its bytes up to a NUL, at most
 # IFNAMSIZ - 1 of them, as Linux terminates ifr_name itself.
 fn link_by_name(name: [u8], nic: Option<Nic>) -> Result<Link, IfreqError>
@@ -352,7 +375,7 @@ struct Link
 fn link_at(index: i64, nic: Option<Nic>) -> Option<Link>
     if index == 0
         return Some(Link {
-            index: 1, name: "lo", arphrd: ARPHRD_LOOPBACK,
+            index: LO_INDEX, name: "lo", arphrd: ARPHRD_LOOPBACK,
             flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
             oper: IF_OPER_UNKNOWN, mtu: LO_MTU, mac: [0; 6], mac_broadcast: [0; 6],
             ip: [127, 0, 0, 1], prefix: LO_PREFIX, scope: RT_SCOPE_HOST, broadcast: None,
@@ -368,16 +391,8 @@ fn link_at(index: i64, nic: Option<Nic>) -> Option<Link>
         mac: eth.mac,
         mac_broadcast: [0xFF; 6],
         ip: ip, prefix: eth.prefix, scope: RT_SCOPE_UNIVERSE,
-        broadcast: Some(broadcast_of(ip, eth.prefix)),
+        broadcast: Some(eth.broadcast()),
     })
-
-# The broadcast address of `ip`'s subnet: its host bits all set.
-fn broadcast_of(ip: [4]u8, prefix: u8) -> [4]u8
-    let all: u32 = 0xFFFFFFFF
-    let host: u32 = if prefix >= IPV4_BITS then 0 else all >> (prefix as u32)
-    var out: [4]u8 = [0; 4]
-    endian_write_u32_be(@out, 0, endian_read_u32_be(@ip, 0) | host)
-    out
 
 # Messages written one after another into a caller's buffer.
 struct MsgWriter

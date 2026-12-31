@@ -8,6 +8,7 @@ import lx_gate
 import lx_ltp
 
 SUMMARY = "\nSummary:\npassed   3\nfailed   0\nbroken   0\nskipped  0\nwarnings 0\n"
+CUT_SUMMARY = SUMMARY.replace("skipped  0", "skipped  1")
 
 
 def log(name, output, code):
@@ -19,6 +20,14 @@ class TableTests(unittest.TestCase):
         rows = lx_ltp.table("read01\t3\nfork14\tskip\tneeds 16 TiB\n")
         self.assertEqual(rows, {"read01": 3, "fork14": lx_ltp.SKIP})
         for bad in ("read01\t0", "read01\tskip", "read01\t3\nread01\t3", "read01", "read01\tfail\twhy"):
+            with self.assertRaises(ValueError, msg=bad):
+                lx_ltp.table(bad + "\n")
+
+    def test_a_cut_row_is_linuxs_count_lxs_count_and_why_lx_stops(self):
+        rows = lx_ltp.table("bind04\t16\t6\tits 7th case asks for SCTP\n")
+        self.assertEqual(rows, {"bind04": lx_ltp.Cut(linux=16, lx=6)})
+        for bad in ("bind04\t16\t6", "bind04\t16\t0\twhy", "bind04\t6\t16\twhy", "bind04\t6\t6\twhy",
+                    "bind04\t16\tsix\twhy", "bind04\t16\t6\twhy\tmore"):
             with self.assertRaises(ValueError, msg=bad):
                 lx_ltp.table(bad + "\n")
 
@@ -55,6 +64,27 @@ class JudgeTests(unittest.TestCase):
         skipped = "x.c:1: TCONF: needs 16 TiB\n"
         self.assertEqual(lx_ltp.judge("fork14", lx_ltp.SKIP, log("fork14", skipped, 32)), "pass")
         self.assertEqual(lx_ltp.judge("fork14", lx_ltp.SKIP, log("fork14", SUMMARY, 0)), "fail")
+
+    def test_a_cut_run_passes_lxs_count_then_skips_once(self):
+        cut = lx_ltp.Cut(linux=16, lx=3)
+        stopped = "x.c:1: TCONF: socket(2, 1, 132) failed: EPROTONOSUPPORT (93)\n"
+        self.assertEqual(lx_ltp.judge("bind04", cut, log("bind04", stopped + CUT_SUMMARY, 0)), "pass")
+        cases = {
+            "every check": (SUMMARY, 0),
+            "another count": (stopped + CUT_SUMMARY.replace("passed   3", "passed   2"), 0),
+            "two skips": (2 * stopped + CUT_SUMMARY.replace("skipped  1", "skipped  2"), 0),
+            "a failed check": ("x.c:1: TFAIL: no\n" + stopped + CUT_SUMMARY, 1),
+            "a failed exit": (stopped + CUT_SUMMARY, 1),
+            "no reason": (CUT_SUMMARY, 0),
+        }
+        for what, (output, code) in cases.items():
+            self.assertEqual(lx_ltp.judge("bind04", cut, log("bind04", output, code)), "fail", what)
+
+    def test_linux_is_held_to_a_cut_rows_own_count(self):
+        cut = lx_ltp.Cut(linux=3, lx=1)
+        self.assertTrue(lx_ltp.ended_as(lx_ltp.linux_want(cut), SUMMARY, 0))
+        self.assertEqual(lx_ltp.linux_want(5), 5)
+        self.assertEqual(lx_ltp.linux_want(lx_ltp.SKIP), lx_ltp.SKIP)
 
     def test_a_program_that_did_not_finish_is_not_judged(self):
         for text in ("", "begin ltp:read01\n", 2 * log("read01", SUMMARY, 0)):

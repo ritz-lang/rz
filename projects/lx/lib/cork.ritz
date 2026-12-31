@@ -1,0 +1,87 @@
+# cork: the datagram an IP datagram socket's MSG_MORE sends are building,
+# as Linux's corked UDP socket keeps it. Each such send's bytes are held;
+# the next send without MSG_MORE adds its own and sends them all as one
+# datagram, to where the first held send went. A datagram is no larger
+# than the stage that carries it.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.netcall { Inet4, STAGE_DATA }
+
+# The most bytes one corked datagram holds.
+pub const CORK_BYTES: i64 = STAGE_DATA
+
+# Why bytes are not held.
+pub enum CorkError
+    TooBig                  # past CORK_BYTES (EMSGSIZE)
+
+pub struct Cork
+    data: [CORK_BYTES]u8
+    len: i64
+    to: Option<Inet4>       # set by the first held send
+    carried: i64            # held bytes a posted send carries, which its answer counts
+
+impl Cork
+    # A socket's cork before any MSG_MORE.
+    pub fn empty() -> Cork
+        var cork: Cork = Cork {}
+        cork.len = 0
+        cork.to = None
+        cork.carried = 0
+        cork
+
+    # True while a MSG_MORE send's bytes wait for the rest.
+    pub fn is_open(self: @Cork) -> bool
+        self.to.is_some()
+
+    # How many bytes are held.
+    pub fn held(self: @Cork) -> i64
+        self.len
+
+    # Where the held datagram goes, or None when nothing is held.
+    pub fn destination(self: @Cork) -> Option<Inet4>
+        self.to
+
+    # True when `more` bytes fit beside those held.
+    pub fn fits(self: @Cork, more: i64) -> bool
+        0 <= more <= CORK_BYTES - self.len
+
+    # Hold `bytes`, bound for `to` when nothing is held yet; a later send's
+    # address does not move the datagram. Err(TooBig) past CORK_BYTES,
+    # holding nothing more.
+    pub fn add(self: @&Cork, to: Inet4, bytes: [u8]) -> Result<(), CorkError>
+        if not self.fits(bytes.len)
+            return Err(CorkError.TooBig)
+        if self.to.is_none()
+            self.to = Some(to)
+        for i in 0..bytes.len
+            self.data[self.len + i] = bytes[i]
+        self.len += bytes.len
+        Ok(())
+
+    # Copy the held bytes to the front of `out`, which has room for them,
+    # and keep them: how many there are. A send that may run again before it
+    # is posted copies them each time.
+    pub fn copy_into(self: @Cork, out: [u8]) -> i64
+        for i in 0..self.len
+            out[i] = self.data[i]
+        self.len
+
+    # Hold nothing: the datagram has gone.
+    pub fn clear(self: @&Cork)
+        self.len = 0
+        self.to = None
+        self.carried = 0
+
+    # A send posted with `n` held bytes ahead of its own.
+    pub fn carry(self: @&Cork, n: i64)
+        self.carried = n
+
+    # The count a send returns for `result`, its answer's: the bytes of its
+    # own, less those it carried, which have gone with it, sent or refused.
+    # An error is the send's as it is.
+    pub fn answered(self: @&Cork, result: i64) -> i64
+        let carried: i64 = self.carried
+        if carried > 0
+            self.clear()
+        if result < carried then result else result - carried
