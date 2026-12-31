@@ -406,7 +406,7 @@ svcd and each service share one channel. The messages:
 | From | Message | Meaning |
 |---|---|---|
 | service | `Ready` | started, and holding its names (as standby during a swap) |
-| svcd | `Ping(n)` / service `Pong(n, clients)` | alive and its loop turning, with this many clients (§18.4) |
+| svcd | `Ping(n)` / service `Pong(n, clients)` | alive and its loop turning, with the most clients at once since its last `Pong` (§18.4) |
 | svcd | `Activate` | the name is yours: you may write state now |
 | svcd | `Drain` | stop taking new work, finish what is in flight, then `Drained` |
 | service | `Drained` | nothing in flight, nothing more will be written; kill me |
@@ -475,7 +475,7 @@ arguments and errors.
 |---|---|---|
 | `ServiceServe(name, standby)` | SERVICE for `name` with SERVE | registers the caller's inbox for `name`. With no live server it is active; with one it is `Exist`, unless `standby` is set, when it waits as the standby. A name has one standby at most |
 | `ServiceHandover(name)` | SERVICE for `name` with HANDOVER | makes the standby the active server, in one step. New connections go to the new server; existing ones stay with the old one |
-| `ServiceConnect(name)` | SERVICE for `name` with CONNECT | a channel to the active server, with the grant word of the caller's capability stamped on the attach, as `ResolverAttach` does |
+| `ServiceConnect(name, patience)` | SERVICE for `name` with CONNECT | a channel to the active server, waiting for it while the name is held (§18.1), with the grant word of the caller's capability stamped on the attach, as `ResolverAttach` does |
 | `ServiceNarrow(any, name, rights, grant)` | SERVICE for any name with DERIVE | a capability for `name` alone, with `rights` at most the caller's and that grant word |
 
 A server's exit frees its name. A standby takes over only by a handover,
@@ -977,7 +977,8 @@ CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, INSPECT on the network
 service, SERVICE for any name, DATASET and PAGER, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `after`,
-`wants`, `requires`, `restart`, `serves`, `managed`, `swap` and `drain_ms` keys and the
+`wants`, `requires`, `restart`, `serves`, `managed`, `swap`, `drain_ms`,
+`start` and `idle_ms` keys and the
 `namespace`, `channel`, `resolver`, `device`, `queue`, `vf`, `network`,
 `dataset`, `pager`, `job` and `connect` kinds; a `job` cap is the `system`
 job, narrowed), starts each service with exact
@@ -1020,15 +1021,15 @@ complete service manager. They extend sections 3-6 and replace nothing in
 the swap (§7-9). Section 25 lists the decisions and which card builds what.
 None of it is built yet unless a section says so. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
-Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
-service with `serves` and no control page is `ready` as soon as its program
-starts until O4 holds its names; until O4, nothing causes the events of
-`listening` or an idle stop; shutdown is O7's. Built (O2): the verbs of
-§21.2 but `logs`, `install`, `remove` and `instance`, for system services,
-with their rights (§21.3); a stop's `Drain`; and the record of §17.2. Not
-built from §17.2: a manifest is read once, when svcd starts, not at each
-start of its service. Built (O5): the one-shots, timers and missed runs of
-§19, and the `kind`, `health_ms` and `[timer]` keys of §24 that they need.
+Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`;
+shutdown is O7's. Built (O2): the verbs of §21.2 but `logs`, `install`,
+`remove` and `instance`, for system services, with their rights (§21.3); a
+stop's `Drain`; and the record of §17.2. Not built from §17.2: a manifest is
+read once, when svcd starts, not at each start of its service. Built (O4):
+all of §18, and with it §15.3's second row and the last column of §15.1
+(`tools/test_service_demand_boot.sh`). Built (O5): the one-shots, timers and
+missed runs of §19, and the `kind`, `health_ms` and `[timer]` keys of §24
+that they need.
 
 ### 15.1 The states
 
@@ -1279,6 +1280,10 @@ of that and the hold's limit. 0 never parks and gives `Again` on a held name.
 10 s bound still holds. `ResolverAttach` honours a hold on `resolver`; netd's
 slot does not until it becomes the name `net`.
 
+Two services may serve one name, as active and standby (§6.1). It is open
+while either is `ready`, else held while either will be, else closed. The
+policy is `svc/src/svc_names.ritz`.
+
 ### 18.2 The sequence
 
 A service with `start = "demand"` must have `serves`. At boot svcd holds its
@@ -1295,9 +1300,12 @@ names and it is `listening`. Then:
 
 `health_ms` runs from the service's own start. A caller may also be waiting
 for its dependencies, so `limit_ms` is the largest sum of `health_ms` along
-any chain of dependencies not yet settled, the service included; svcd holds
-the name again with a new limit when a backoff adds to it. A caller gets
-`NoDev`:
+any chain of dependencies not yet settled, the service included. A crash adds
+the time that run took and its backoff, and svcd holds the name again with
+the new limit, which counts for the callers already parked too. A restart's
+drain adds its `drain_ms`. A hold is at most an hour, which is also what a
+one-shot dependency with no limit (`health_ms = 0`, §19.1) adds. A caller
+gets `NoDev`:
 
 - at `limit_ms`, or its own patience;
 - as soon as the service is `failed`. Past the crash budget every connect
@@ -1312,12 +1320,19 @@ services that connect to each other before they are ready time out at
 
 `idle_ms` stops a service on demand once it has had no client for that long.
 0, the default, never does. It needs `control = true`, since only the service
-knows whether it is busy: its answer to `Ping` carries how many client
-channels it has open, or requests in hand (§5.1).
+knows whether it is busy: its answer to `Ping` carries the most client
+channels it had open at once, or requests in hand, since its last answer
+(§5.1), so a client that comes and goes between two Pings counts. The time
+runs from the first `Pong` without one; with a Ping a second, the stop comes
+up to two seconds after `idle_ms`.
 
-svcd holds the names **before** it sends `Drain`. A client that connects
-during the stop parks, and svcd starts the service again when the old job has
-ended. No connect is lost to the race.
+svcd holds the names **before** it sends `Drain`, then asks two more `Ping`s:
+the second is answered by a turn of the service's loop that began after the
+hold, so it counts every client that had connected. With one, the stop is off
+and the names open again. A client that connects during the stop parks, and
+svcd starts the service again when the old job has ended. No connect is lost
+to the race. svcd waits for the drain, so `drain_ms` is at most 5000 with
+`idle_ms`, as for an overlap swap (§7.1).
 
 A service reached any other way than by name can't be on demand. sshd is the
 case in point: its clients reach a TCP port, so it runs whenever it is
@@ -1346,7 +1361,8 @@ Without a `[timer]`, an enabled one-shot runs once each boot.
 ### 19.2 The timer
 
 **Decided (D4): a `[timer]` table in the service's own manifest.** The
-service must be a one-shot, and it runs when the timer is due, not at boot.
+service must be a one-shot, and it runs when the timer is due, not at boot,
+so a manifest with both a `[timer]` and a `start` is refused.
 Its capabilities, dependencies and log are as any service's.
 
 ```toml
@@ -1813,8 +1829,8 @@ refusal. "Not user" means a user manifest may not have it (§22.1).
 | `modes` | list of `"shell"`, `"login"`, `"prism"`, `"services"`; not user | all | 17.3 |
 | `restart` | as §4.1 | `"on-failure"`; a one-shot: `"never"` | 5.3, 19.1 |
 | `health_ms` | integer, 0 to 600000 | 5000; a one-shot: 0, no limit | 15.3, 19.1 |
-| `drain_ms` | integer, 0 to 60000 | 2000 | 16.3 |
-| `idle_ms` | integer | 0, never. Needs `start = "demand"` and `control = true` | 18.4 |
+| `drain_ms` | integer, 1 to 600000; to 5000 with `swap = "overlap"` or `idle_ms` | 2000 | 16.3 |
+| `idle_ms` | integer, 0 to 86400000 | 0, never. Needs `start = "demand"` and `control = true` | 18.4 |
 | `log_kib` | integer, 64 to 65536 | 4096 | 20.3 |
 | `root_critical` | bool; the image's manifests only | `false` | 23.1 |
 | `cpu` | `"any"`, `"service"`; `"service"` in the image's manifests only | `"any"` | STORAGE_SERVICE.md 4.1 |

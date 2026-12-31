@@ -3,6 +3,7 @@
 
 import ritzlib.config { ConfigLayer }
 import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.cap {
@@ -19,7 +20,7 @@ import lib.session_grants { SESSION_DEVICES }
 import svc_admin { ADMIN_RIGHTS, ADMIN_SWAP }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapKind, CpuShare, Managed, Manifest, ManifestError, OVERLAP_DRAIN_MS_MAX,
-    RestartPolicy, ServiceKind, SwapMode, login_service, parse_manifest, services_dir,
+    RestartPolicy, ServiceKind, StartMode, SwapMode, login_service, parse_manifest, services_dir,
 }
 import svc_schedule { MissedRun, Schedule, When }
 
@@ -1194,6 +1195,18 @@ fn test_manifest_one_shot_refuses_what_only_a_service_has() -> i32
     0
 
 [[test]]
+fn test_manifest_one_shot_is_not_started_on_demand_nor_stopped_when_idle() -> i32
+    let demand: String = one_shot("start = \"demand\"", "")
+    expect_refusal(@demand, "a one-shot may not have `start = \"demand\"`")
+    let idle: String = one_shot("idle_ms = 3000", "")
+    expect_refusal(@idle, "a one-shot may not have `idle_ms`")
+    let never: String = one_shot("idle_ms = 0", "")
+    expect_refusal(@never, "a one-shot may not have `idle_ms`")
+    let boot: String = one_shot("start = \"boot\"", "")
+    assert parsed(boot.as_view()).start == StartMode.Boot, "it may say it runs at boot"
+    0
+
+[[test]]
 fn test_manifest_timer_reads_each_schedule() -> i32
     match schedule("every = \"15m\"").when
         Every(every_ms, first_ms) =>
@@ -1260,8 +1273,92 @@ fn test_manifest_timer_is_a_table_of_a_one_shot() -> i32
     0
 
 [[test]]
+fn test_manifest_timer_alone_says_when_its_one_shot_starts() -> i32
+    let boot: String = one_shot("start = \"boot\"", "every = \"1h\"")
+    expect_refusal(@boot, "a [timer] may not have `start` beside it")
+    let demand: String = one_shot("start = \"demand\"", "every = \"1h\"")
+    expect_refusal(@demand, "a one-shot may not have `start = \"demand\"`")
+    0
+
+[[test]]
 fn test_manifest_clone_keeps_the_kind_and_the_timer() -> i32
     let text: String = one_shot("", "after_boot = \"2m\"")
     let copy: Manifest = parsed(text.as_view()).clone()
     assert copy.kind == ServiceKind.OneShot and copy.timer.is_some()
+    0
+
+# `keys` beside a served name and a control page.
+[[test_helper]]
+fn served_with(keys: StrView) -> Manifest
+    var text: String = with_keys("serves = [\"echo\"]\ncontrol = true\n")
+    text.push_str(keys)
+    parsed(text.as_view())
+
+[[test]]
+fn test_a_service_starts_at_boot_unless_it_says_on_demand() -> i32
+    assert served_with("").start == StartMode.Boot, "the default"
+    assert served_with("start = \"boot\"\n").start == StartMode.Boot, "as written"
+    let demand: Manifest = served_with("start = \"demand\"\nidle_ms = 3000\n")
+    assert demand.start == StartMode.Demand, "on demand"
+    assert demand.idle_ms == 3000, "stopped after three idle seconds"
+    assert demand.clone().start == StartMode.Demand, "a copy too"
+    assert demand.clone().idle_ms == 3000, "with its idle time"
+    assert served_with("start = \"demand\"\n").idle_ms == 0, "never stopped for being idle"
+    0
+
+# What svcd logs of the refusal of `text`.
+[[test_helper]]
+fn why_refused(text: StrView) -> String
+    refusal(text).describe()
+
+[[test]]
+fn test_a_start_that_is_no_mode_is_refused() -> i32
+    let text: String = with_keys("start = \"later\"\n")
+    let why: String = why_refused(text.as_view())
+    assert why.as_view().eq("`later` is not a value of `start`")
+    0
+
+[[test]]
+fn test_a_service_on_demand_needs_a_name_to_be_reached_by() -> i32
+    let text: String = with_keys("start = \"demand\"\n")
+    let why: String = why_refused(text.as_view())
+    assert why.as_view().eq("`start = \"demand\"` needs a name in `serves`")
+    let client: String = with_keys(
+        "start = \"demand\"\n[[cap]]\nkind = \"connect\"\nservice = \"d\"\n",
+    )
+    let still: String = why_refused(client.as_view())
+    assert still.as_view().eq(why.as_view()), "a name it connects to is not one it serves"
+    0
+
+[[test]]
+fn test_an_idle_stop_needs_a_start_on_demand_and_a_control_page() -> i32
+    let want: StrView = "`idle_ms` needs `start = \"demand\"` and `control = true`"
+    let at_boot: String = with_keys("serves = [\"echo\"]\ncontrol = true\nidle_ms = 1\n")
+    assert why_refused(at_boot.as_view()).as_view().eq(want), "nothing would start it again"
+    let mute: String = with_keys("serves = [\"echo\"]\nstart = \"demand\"\nidle_ms = 1\n")
+    assert why_refused(mute.as_view()).as_view().eq(want), "it can't say whether it is busy"
+    assert out_of_range("idle_ms = -1\n", "idle_ms"), "negative"
+    assert out_of_range("idle_ms = 86400001\n", "idle_ms"), "past a day"
+    0
+
+# svcd waits for the drain, so it is held to what an overlap swap's is.
+[[test]]
+fn test_an_idle_stops_drain_is_short() -> i32
+    let lines: [5]StrView = [
+        "serves = [\"echo\"]", "control = true", "start = \"demand\"", "idle_ms = 1",
+        "drain_ms = 5001",
+    ]
+    let keys: String = manifest_text(@lines)
+    assert out_of_range(keys.as_view(), "drain_ms")
+    0
+
+[[test]]
+fn test_the_served_names_are_those_it_serves_and_not_those_it_connects_to() -> i32
+    let text: String = with_keys(
+        "serves = [\"b\", \"c\"]\n[[cap]]\nkind = \"connect\"\nservice = \"d\"\n",
+    )
+    let m: Manifest = parsed(text.as_view())
+    let served: Vec<StrView> = m.served_names()
+    assert served.len() == 2, "not the one it connects to"
+    assert served[0].eq("b") and served[1].eq("c"), "in the manifest's order"
     0

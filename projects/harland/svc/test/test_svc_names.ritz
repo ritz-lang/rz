@@ -1,0 +1,148 @@
+# Host tests for the names svcd holds (src/svc_names.ritz): what each state
+# does with a service's names, and which calls that takes of the kernel.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { Release }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_names {
+    Door, HOLD_MAX_MS, Keeper, Names, door_in, hold_now, names_new, settle, start_allowance_ms,
+}
+import svc_state { AfterStop, Reason, State }
+
+# The kernel's side, writing down what it is asked.
+struct FakeKeeper
+    calls: String
+    refuses: bool
+
+fn keeper() -> FakeKeeper
+    FakeKeeper { calls: string_new(), refuses: false }
+
+impl Keeper for FakeKeeper
+    fn hold(self: @&FakeKeeper, name: StrView, limit_ms: i64) -> Result<u32, Errno>
+        format_into(@&self.calls, "hold {name} {limit_ms};")
+        if self.refuses
+            return Err(Errno.NoMem)
+        Ok(7)
+
+    fn release(self: @&FakeKeeper, name: StrView, to: Release) -> Result<(), Errno>
+        let whom: StrView = match to
+            ToServer => "server"
+            ToNobody => "nobody"
+        format_into(@&self.calls, "release {name} to {whom};")
+        Ok(())
+
+fn door_text(door: Door) -> String
+    var out: String = string_new()
+    match door
+        Closed => out.push_str("closed")
+        Held(ms) => format_into(@&out, "held {ms}")
+        Open => out.push_str("open")
+    out
+
+# Every state in turn, for a service whose start may take 500 ms.
+[[test]]
+fn test_a_service_that_will_be_ready_has_its_names_held() -> i32
+    let held: []State = [
+        State.Listening, State.Waiting(9), State.Starting, State.Stopping(AfterStop.Listen),
+        State.Stopping(AfterStop.Start),
+    ]
+    for state in held
+        assert door_text(door_in(state, 500)).as_view().eq("held 500")
+    let closed: []State = [
+        State.Inactive, State.Stopping(AfterStop.Rest), State.Failed(Reason.Crashes),
+    ]
+    for state in closed
+        assert door_text(door_in(state, 500)).as_view().eq("closed")
+    assert door_text(door_in(State.Ready, 500)).as_view().eq("open")
+    0
+
+[[test]]
+fn test_a_name_of_two_services_is_open_while_one_is_ready() -> i32
+    let doors: []Door = [Door.Closed, Door.Held(5), Door.Open]
+    for door in doors
+        assert door_text(door.beside(Door.Open)).as_view().eq("open")
+        assert door_text(Door.Open.beside(door)).as_view().eq("open")
+    assert door_text(Door.Held(5).beside(Door.Held(9))).as_view().eq("held 9"), "the longer"
+    assert door_text(Door.Held(9).beside(Door.Held(5))).as_view().eq("held 9"), "the longer"
+    assert door_text(Door.Closed.beside(Door.Held(5))).as_view().eq("held 5")
+    assert door_text(Door.Held(5).beside(Door.Closed)).as_view().eq("held 5")
+    0
+
+# Settle `name` at `door`.
+fn move_to(names: @&Names, name: StrView, door: Door, kernel: @&FakeKeeper)
+    names.forget_wishes()
+    names.wish(name, door)
+    settle(names, kernel)
+
+[[test]]
+fn test_a_start_holds_a_name_once_and_ready_opens_it() -> i32
+    var kernel: FakeKeeper = keeper()
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    move_to(@&names, "echo", Door.Open, @&kernel)
+    move_to(@&names, "echo", Door.Open, @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 500;release echo to server;")
+    assert names.id_of("echo").unwrap_or(0) == 7, "the kernel's id"
+    0
+
+[[test]]
+fn test_a_hold_grows_and_never_shrinks() -> i32
+    var kernel: FakeKeeper = keeper()
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    move_to(@&names, "echo", Door.Held(400), @&kernel)
+    move_to(@&names, "echo", Door.Held(900), @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 500;hold echo 900;")
+    0
+
+[[test]]
+fn test_a_failed_service_turns_its_waiting_clients_away() -> i32
+    var kernel: FakeKeeper = keeper()
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    move_to(@&names, "echo", Door.Closed, @&kernel)
+    move_to(@&names, "echo", Door.Closed, @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 500;release echo to nobody;")
+    0
+
+[[test]]
+fn test_a_name_no_manifest_serves_any_more_is_let_go() -> i32
+    var kernel: FakeKeeper = keeper()
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    names.forget_wishes()
+    settle(@&names, @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 500;release echo to nobody;")
+    0
+
+[[test]]
+fn test_a_name_is_held_ahead_of_a_stop_and_opened_if_none_comes() -> i32
+    var kernel: FakeKeeper = keeper()
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Open, @&kernel)
+    hold_now(@&names, @&kernel, "echo", 700)
+    move_to(@&names, "echo", Door.Open, @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 700;release echo to server;")
+    0
+
+[[test]]
+fn test_a_refused_hold_is_asked_once_and_has_no_id() -> i32
+    var kernel: FakeKeeper = keeper()
+    kernel.refuses = true
+    var names: Names = names_new()
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    move_to(@&names, "echo", Door.Held(500), @&kernel)
+    assert kernel.calls.as_view().eq("hold echo 500;")
+    assert names.id_of("echo").is_none(), "svcd is told of no server for it"
+    0
+
+[[test]]
+fn test_a_start_with_no_time_limit_is_waited_for_as_long_as_a_hold_may_be() -> i32
+    assert start_allowance_ms(5000) == 5000, "its health_ms"
+    assert start_allowance_ms(0) == HOLD_MAX_MS, "a one-shot's 0 is no limit, not no time"
+    0

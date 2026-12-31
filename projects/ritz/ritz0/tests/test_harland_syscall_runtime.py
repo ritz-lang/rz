@@ -171,10 +171,12 @@ AREAS = {
     # WifiServe, WifiAttach and RadioCheck (0x909-0x90B): the WiFi capability.
     "wifi": ["sys_wifi_serve_handler", "sys_wifi_attach_handler", "sys_radio_check_handler",
              "wifi_serve_for", "wifi_attach_for", "radio_check_for"],
-    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
-    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307),
+    # ServiceNarrow (0x408), ServiceHold and ServiceRelease (0x308-0x309):
+    # the service registry (ipc/service.ritz).
     "service": ["sys_service_serve_handler", "sys_service_handover_handler",
-                "sys_service_connect_handler", "sys_service_narrow_handler"],
+                "sys_service_connect_handler", "sys_service_narrow_handler",
+                "sys_service_hold_handler", "sys_service_release_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -427,8 +429,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
-    # job).
-    assert len(regs) == 179, regs
+    # job); 181 with ServiceHold and ServiceRelease (0x308-0x309), which park
+    # connects to a name and let them go.
+    assert len(regs) == 181, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
@@ -495,7 +498,8 @@ def test_service_registry_calls_run_on_the_bsp():
     assert marked, "syscall_mark_locals lists the SYS_LOCAL calls"
     service = [name for name in marked if name.startswith("Service")]
     assert not service, f"registry calls marked SYS_LOCAL: {service}"
-    for call in ("ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow"):
+    for call in ("ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow",
+                 "ServiceHold", "ServiceRelease"):
         assert re.search(rf"syscall_register\(Syscall\.{call},", entry), f"{call} is registered"
 
 @pytest.mark.integration   # runs ritz-metrics in a subprocess
