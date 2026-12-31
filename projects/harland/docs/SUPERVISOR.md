@@ -480,7 +480,7 @@ from its message. resolvd serves profiles and the admin right this way,
 
 svcd serves `svcd.admin`; a svcd given another directory serves
 `svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
-request and gets one verdict (`harland/svc/src/svc_admin.ritz`). svcd
+request and gets one verdict (`harland/svc_abi/src/svc_admin.ritz`). svcd
 refuses a client whose grant word has no right at all before it reads what
 the client sent, and one without its request's right (§21.2) once it has. A
 right reaches:
@@ -1571,19 +1571,26 @@ The text console can't elevate yet.
 
 A user who built a program makes it a system service so:
 
-1. Sign it: `pkgsign` writes an index that names the manifest's and the
-   binary's SHA-256. The key is one this machine trusts. A developer adds
-   their own once, through the prompt (S-D6); svcd keeps it in
-   `/var/lib/svcd/keys/`, beside the image's in `/etc/keys`.
-2. `svc install ./web.toml --binary ./web` sends the manifest's text. svcd
-   parses it, checks the signature, copies the binary, and answers with the
-   capabilities it asks for. Nothing is installed: it is pending, for ten
-   minutes.
+1. Sign it: `pkgsign --manifest web.toml` writes an index that names the
+   manifest's and the binary's SHA-256. The key is one this machine trusts:
+   the image's in `/etc/keys`. (Not built: a developer adding their own
+   once, through the prompt, S-D6.)
+2. `svc install ./web.toml --binary ./web` sends the two paths. svcd reads
+   the files, and `./web.sig`, only where the caller's session reaches
+   them, parses the manifest, checks the signature, and answers with the
+   capabilities it asks for. Nothing is written: it is pending, in memory,
+   for ten minutes.
 3. `sudo --service web -- svc install --approve web`. The prompt shows the
    manifest's capabilities, from svcd, not from the asker.
 4. svcd writes `/var/etc/services/web.toml` and
    `/var/lib/svcd/installed/web/` (the binary, the index), disabled.
    `svc enable --now web` is the next command.
+
+Any session may propose; an account has one install pending, and svcd at
+most four. **What is approved is what was shown:** once svcd has described a
+pending install to an authority, its proposer can't replace it until it
+lapses, and svcd takes an approval only of one it has minted the `install`
+right for. A caller that holds `install` itself needs no second step.
 
 svcd checks the signature and the hashes again at every start, since the pool
 can be written by others that hold the whole tree. An install can't take the
@@ -1606,8 +1613,9 @@ logs. It differs in who owns it and what it may hold.
   dataset, beside its `.state` file. `enabled` defaults to false: a file
   that lands in the directory starts nothing. It is not signed; it holds
   nothing its author does not.
-- **Its job** is under the `users` job, never `system`. authd answers whose
-  it is (USERS.md, "Users").
+- **Its job** is under the `users` job, never `system`, in one of two jobs of
+  its account: one for the services that start at a login, one for those
+  that start at boot.
 - **Its environment** is a login's: `HOME`, `USER`, `PATH`.
 
 `serves`, `start = "demand"`, `managed`, `modes`, `spawns`, `swap`,
@@ -1624,17 +1632,22 @@ that is because the process that made the session told it:
 1. authd starts a session's job and sends `session-started`: the job's id,
    the account's id, name and home, and its bundle.
 2. svcd makes the account's **services job**, `users/<account>`, if there is
-   none, grants authd SPAWN on it, and answers with the handle.
+   none, and answers with its id.
 3. authd loads the home key for that job too (`HomeKeyLoad`), while it has
    the key in hand, and sends `session-held`. svcd never sees a key. Then
    svcd starts the user's enabled services.
-4. `session-ended` when the session is over.
+4. `session-ended` when the session is over. svcd ends the services job
+   before it answers if nothing runs in it, so the home is locked by the time
+   the next prompt is up.
 
-authd waits at most 1 s for svcd, and a login goes on without user services
-if it does not answer. After svcd restarts, authd sends its live sessions
-again. sshd sends the same for its logins, and so gives each login a job of
-its own, where today they share sshd's; it has no home key to load, so the
-home is already open or the login had no keys to read.
+authd waits a short while for svcd, and a login goes on without user services
+if it does not answer. When authd starts it also tells svcd of every account
+(`authd/lib/roll_call.ritz`), and of one again when its bundle changes; svcd
+starts the account's `boot` services then.
+
+Not built: authd does not announce its live sessions again after svcd
+restarts, and sshd announces none, so `svc --user` over ssh is refused. For
+that, sshd has to give each login a job of its own, where they share sshd's.
 
 A caller in no announced job is refused: a system service, or the console of
 a machine without accounts, whose user already administers the system set.
@@ -1647,7 +1660,7 @@ start, and names the first one that is too wide:
 
 | Kind | Allowed when |
 |---|---|
-| `namespace` | `path` is at or under a mount of the account's view (authd `session_mounts`), with no right that mount lacks |
+| `namespace` | `path` is at or under a mount of the account's view (authd `session_mounts`), with no right that mount lacks, and is no path the view hides (the account store) |
 | `channel`, `resolver` | the rights are ones a session has; never `serve` |
 | `hypervisor` | the account's bundle has it |
 | `gpu`, `audio` | the machine has one: every session is then given it |
@@ -1665,7 +1678,8 @@ svcd holds the whole tree and the user writes the files, so it opens a
 manifest or a binary under a home through `ritzlib.confined`, which follows
 no link. It starts the service from its own copy of the binary in
 `/run/svcd/bin`, removed once the program is loaded, so the file can't change
-between the check and the start. A log under a home is written the same way.
+between the check and the start. The service prints into a pipe; `svclog`, in
+the account's job and holding the log's directory alone, writes the log.
 
 `svc --user` verbs reach the caller's own account only. There is no way to
 name another's.
@@ -1682,8 +1696,9 @@ service stops after a logout, so a user without services loses nothing.
 `svc --user enable` prints what it means. (O-D2, #7121, is open; this is the
 recommendation.)
 
-The log of such a service is in the home, `~/.local/state/services/<name>/`,
-under the user's key, with the RAM stage as for any other (§20.2).
+The log of such a service is in the home, under the user's key:
+`~/.local/state/services/<name>.log`. It starts over at a start of the
+service that finds it too long.
 
 ### 22.5 After a reboot
 
@@ -1696,8 +1711,8 @@ svcd included. So there are two kinds, and the manifest says which:
 | Starts | when the user first logs in after a boot | with the boot set, nobody logged in |
 | Runs from | the home | svcd's copy of the manifest and binary, made by `enable`, in `/var/lib/svcd/users/<account id>/<name>/`, under the machine key |
 | May hold | §22.3 | §22.3, less every path under the home |
-| Its job | the services job, which holds the home key | `users/<account>.boot`, which does not |
-| Its log | in the home | `/var/log/svc/` |
+| Its job | the services job, which holds the home key | the account's other job, which does not |
+| Its log | in the home | `/var/log/svc/users/<account id>/<name>.log` |
 | Changing it | edit and restart | `enable` again, which copies again |
 
 A `boot` service has no storage of its own but `/tmp`: svcd grants nothing

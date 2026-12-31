@@ -113,6 +113,7 @@ In the gate:
 | `test_wifi_boot.sh` | the boot word `wifi-sim`, and an access point on the other end of the NIC |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
 | `test_login_boot.sh` | five boots of one storage disk, each with boot words of its own: the console login, `run=`, `mode=shell` |
+| `test_user_services_boot.sh` | two boots of one storage disk, `mode=login`: an account's services run past its logout, and start again after the reboot |
 | `test_adele_boot.sh` | typed at rzsh against a host network fixture of its own |
 | `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against an sshd of its own on the host, with no key and no `known_hosts` |
 | `indium/tools/test_builder_boot.sh` | the builder image, its own image (`make builder-image`): a console login, then `rz build` and `rz test` of a new package |
