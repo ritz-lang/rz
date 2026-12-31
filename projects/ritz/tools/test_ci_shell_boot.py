@@ -53,8 +53,8 @@ NVME_SCRIPT = "projects/harland/tools/test_nvme_boot.sh"
 # -no-reboot). Every argv goes to $STUB_LOG.
 #
 # It is a terminal too: DEL rubs out a byte (BS SP BS), `cat` is
-# blocked in a cooked read (each line it reads is echoed back) and `spin`
-# never prompts; Ctrl-C prints ^C and ends either one at a fresh prompt (or
+# blocked in a cooked read (each line it reads is echoed back), `spin` and
+# the endless loops never prompt; Ctrl-C prints ^C and ends either one at a fresh prompt (or
 # drops the line at the prompt). $FAKE_NO_RUBOUT=1 takes DEL as a byte and
 # $FAKE_NO_INTR=PROGRAM has that one ignore Ctrl-C.
 #
@@ -156,6 +156,10 @@ while True:
     if window and cmd == "cat /etc/motd":
         fg = ("window", cmd)
         s.sendall(b"rzsh: tty window\r\n")
+        continue
+    if cmd in ("while true; do sleep 1; done", "while pwd; do pwd; done > /dev/null",
+               "while echo; do echo turn; done"):
+        fg = "loop"
         continue
     if cmd == "/test/spin":
         fg = "spin"
@@ -281,6 +285,15 @@ REPLIES = {
     "echo '#!/tmp/args.sh' > /tmp/nested.sh ; /tmp/nested.sh ; echo nested=$?": (
         "rzsh: /tmp/nested.sh: no interpreter /tmp/args.sh on this system"
         " (a script with no #! line, or #!/bin/rzsh, runs in rzsh)\nnested=126\n"),
+    # Loops and `if`, in the shell and in the child rzsh that runs a stage, a
+    # redirected loop or `$(...)`.
+    "set -- a b; until false; do echo $#; shift || break; done": (
+        "2\n1\n0\nrzsh: shift: shift count out of range\n"),
+    "if cat /no/such-rzsh; then echo yes; else echo no; fi 2> /dev/null": "no\n",
+    "set -- a b; until false; do echo x$#; shift || break; done 2> /dev/null | tr x X": "X2\nX1\nX0\n",
+    "echo in | while true; do cat; break; done": "in\n",
+    "while true; do echo looped; break; done > /tmp/loop-check; cat /tmp/loop-check": "looped\n",
+    "set -- a b; echo $(until false; do echo $2$1; break; done)": "ba\n",
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
@@ -323,11 +336,11 @@ REPLIES = {
 }
 # tty_session()'s commands, kept apart so the wrong-answer cases above
 # stay one per SESSION command. `echo $?` is a list because SESSION asks it
-# three times (df, build and run, all 0) before tty_session asks it twice
-# (both 130).
+# three times (df, build and run, all 0) before tty_session asks it after
+# each Ctrl-C (always 130: the last item repeats).
 TTY_REPLIES = {
     "echo abc": "abc\n",
-    "echo $?": ["0\n", "0\n", "0\n", "130\n", "130\n"],
+    "echo $?": ["0\n", "0\n", "0\n", "130\n"],
     "echo still-here": "still-here\n",
 }
 TTY_PASSES = (
@@ -335,6 +348,12 @@ TTY_PASSES = (
     "PASS: cooked read(0)",
     "PASS: Ctrl-C kills cat blocked in read(0)",
     "PASS: a command killed by Ctrl-C exits 130",
+    "PASS: Ctrl-C ends a loop of commands",
+    "PASS: a loop of commands ended by Ctrl-C exits 130",
+    "PASS: Ctrl-C ends a redirected loop",
+    "PASS: a redirected loop ended by Ctrl-C exits 130",
+    "PASS: Ctrl-C ends a loop of builtins",
+    "PASS: a loop of builtins ended by Ctrl-C exits 130",
     "PASS: spin (a program that never ends) starts",
     "PASS: Ctrl-C during a long-running program",
     "PASS: spin killed by Ctrl-C exits 130",
@@ -757,6 +776,7 @@ def test_wrong_status_after_ctrl_c_fails(tree):
     r = _run(tree, tty_replies=dict(TTY_REPLIES, **{"echo $?": "0\n"}))
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: a command killed by Ctrl-C exits 130" in r.stdout
+    assert "FAIL: a loop of builtins ended by Ctrl-C exits 130" in r.stdout
     assert "FAIL: spin killed by Ctrl-C exits 130" in r.stdout
 
 

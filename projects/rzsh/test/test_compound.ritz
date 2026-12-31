@@ -1,0 +1,374 @@
+# test/test_compound.ritz - `while`, `until`, `if`, `break` and `continue`,
+# run by the built shell: with `-c`, from a file, and typed at the prompt
+
+import ritzlib.command { Child, Command }
+import ritzlib.fd { Fd }
+import ritzlib.fs { path_exists, unlink }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.term { Pty, pty_open }
+import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.testlib { Captured, expect_exec, expect_write, sandbox_path }
+
+# The package's convenience link, or the build directory's binary.
+fn our_rzsh() -> StrView
+    if path_exists("rzsh.linux")
+        return "./rzsh.linux"
+    "build/debug/rzsh.linux"
+
+# What `rzsh ARGS` prints, stderr included, and ends with; `stdin` is typed
+# at it.
+[[test_helper]]
+fn shell(args: [StrView], stdin: StrView) -> Captured
+    expect_exec(our_rzsh(), args, span_empty<StrView>(), stdin.as_bytes())
+
+# `c` printed exactly `out` and ended with `status`; `what` ran.
+[[test_helper]]
+fn check(c: @Captured, what: StrView, out: StrView, status: i32)
+    let printed: StrView = strview_from_bytes(c.output())
+    if not printed.eq(out) or c.status.exit_code != status
+        eprint("ran: {what}\nprinted: {printed}\n")
+    assert printed.eq(out), "what it prints"
+    assert c.status.exit_code == status, "its status"
+
+# `rzsh -c LINE` prints exactly `out` and exits `status`.
+[[test_helper]]
+fn expect(line: StrView, out: StrView, status: i32)
+    let args: []StrView = ["-c", line]
+    let c: Captured = shell(@args, "")
+    check(@c, line, out, status)
+
+# `rzsh -c LINE` runs nothing: status 2 and one message, which `says` it.
+[[test_helper]]
+fn expect_refused(line: StrView, says: StrView)
+    let args: []StrView = ["-c", line]
+    let c: Captured = shell(@args, "")
+    let printed: StrView = strview_from_bytes(c.output())
+    if not c.says(says)
+        eprint("ran: {line}\nprinted: {printed}\n")
+    assert c.status.exit_code == 2, "a syntax error's status"
+    assert printed.starts_with("rzsh: "), "nothing ran before the message"
+    assert printed.find_byte('\n') == printed.len - 1, "or after it"
+    assert c.says(says), "what is wrong with it"
+
+# A script holding `text` prints exactly `out` and exits `status`.
+[[test_helper]]
+fn expect_script(text: StrView, out: StrView, status: i32)
+    let script: String = sandbox_path("rzsh_compound", ".sh")
+    expect_write(script.as_view(), text)
+    let args: []StrView = [script.as_view(), "a", "b", "c"]
+    let c: Captured = shell(@args, "")
+    let _gone = unlink(script.as_view())
+    check(@c, text, out, status)
+
+# ----------------------------------------------------------------------------
+# Loops
+# ----------------------------------------------------------------------------
+
+# `set -- a b c` and `shift` count the turns: rzsh has no arithmetic.
+[[test]]
+fn test_while_runs_its_body_until_its_condition_fails() -> i32
+    expect("set -- a b c; while shift 2> /dev/null; do echo $#; done; echo end", "2\n1\n0\nend\n", 0)
+    expect("while false; do echo ran; done; echo $?", "0\n", 0)
+    0
+
+[[test]]
+fn test_until_runs_its_body_until_its_condition_holds() -> i32
+    expect("X=; until echo $X | grep -q aaa; do X=a$X; echo $X; done", "a\naa\naaa\n", 0)
+    expect("until true; do echo ran; done; echo $?", "0\n", 0)
+    0
+
+[[test]]
+fn test_a_loops_status_is_its_last_body_commands() -> i32
+    expect("set -- a; while shift 2> /dev/null; do sh -c 'exit 3'; done", "", 3)
+    expect("false; while false; do true; done", "", 0)
+    0
+
+[[test]]
+fn test_a_loops_lists_are_lists() -> i32
+    expect("set -- a b; while echo look; shift 2> /dev/null; do true && echo yes; false || echo no; done",
+        "look\nyes\nno\nlook\nyes\nno\nlook\n", 0)
+    expect("false || while true; do echo in; break; done && echo after", "in\nafter\n", 0)
+    expect("true || while true; do echo in; done; echo skipped", "skipped\n", 0)
+    0
+
+[[test]]
+fn test_break_leaves_the_loop_and_continue_starts_its_next_turn() -> i32
+    expect("while true; do echo a; break; echo b; done; echo $?", "a\n0\n", 0)
+    expect("set -- a b; while shift 2> /dev/null; do echo $#; continue; echo no; done", "1\n0\n", 0)
+    expect("while true; do false || break; done; echo out", "out\n", 0)
+    expect("while true; do if true; then break; fi; echo no; done; echo out", "out\n", 0)
+    expect("while break; do echo no; done; echo out", "out\n", 0)
+    0
+
+[[test]]
+fn test_break_and_continue_count_the_loops_they_act_on() -> i32
+    expect("while true; do while true; do break 2; done; echo no; done; echo out", "out\n", 0)
+    expect("while true; do while true; do break; done; echo inner; break; done", "inner\n", 0)
+    expect("set -- a b; while shift 2> /dev/null; do while true; do echo $#; continue 2; done; echo no; done",
+        "1\n0\n", 0)
+    expect("while true; do break 9; done; echo out", "out\n", 0)
+    0
+
+[[test]]
+fn test_a_wrong_break_does_not_loop_for_ever() -> i32
+    expect("while true; do while true; do break x; done; done; echo $?",
+        "rzsh: break: x: the count of loops must be a positive number\n2\n", 0)
+    expect("while true; do continue 0; done",
+        "rzsh: continue: 0: the count of loops must be a positive number\n", 2)
+    expect("while true; do break 1 2; done", "rzsh: break: too many arguments\n", 2)
+    expect("break; echo on", "rzsh: break: not in a loop\non\n", 0)
+    0
+
+# ----------------------------------------------------------------------------
+# if
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_if_runs_the_first_branch_whose_condition_holds() -> i32
+    expect("if true; then echo yes; fi", "yes\n", 0)
+    expect("if false; then echo yes; else echo no; fi", "no\n", 0)
+    let four: StrView = "if test $X = 1; then echo one; elif test $X = 2; then echo two; elif test $X = 3; then echo three; else echo more; fi"
+    for want in ["one", "two", "three", "more"]
+        var line: String = string_new()
+        let x: StrView = match want
+            "one" => "1"
+            "two" => "2"
+            "three" => "3"
+            _ => "4"
+        format_into(@&line, "X={x}; {four}")
+        var out: String = string_from(want)
+        out.push('\n')
+        expect(line.as_view(), out.as_view(), 0)
+    0
+
+[[test]]
+fn test_ifs_status_is_its_branchs_or_0() -> i32
+    expect("if true; then sh -c 'exit 4'; fi", "", 4)
+    expect("if false; then true; fi", "", 0)
+    expect("if false; then true; else false; fi", "", 1)
+    expect("if false; true; then echo last; fi", "last\n", 0)
+    0
+
+# ----------------------------------------------------------------------------
+# Where a compound command can stand
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_compound_commands_nest() -> i32
+    expect("set -- a b c; while shift 2> /dev/null; do if test $# = 1; then until true; do :; done; echo one; else echo $#; fi; done",
+        "2\none\n0\n", 0)
+    expect("while true; do if true; then echo a; break; fi done", "a\n", 0)
+    0
+
+[[test]]
+fn test_a_loop_is_a_stage_of_a_pipeline() -> i32
+    expect("set -- a b; while shift 2> /dev/null; do echo x$#; done | tr x X", "X1\nX0\n", 0)
+    expect("echo in | if true; then cat; fi", "in\n", 0)
+    expect("echo a | while true; do cat; break; done | tr a A", "A\n", 0)
+    expect("X=out; true | while true; do X=in; break; done; echo $X", "out\n", 0)
+    expect("while true; do echo a | cat; break; done", "a\n", 0)
+    0
+
+[[test]]
+fn test_a_child_shell_is_in_none_of_its_parents_loops() -> i32
+    expect("set -- a b; while shift 2> /dev/null; do true | if true; then break 2> /dev/null; echo on$#; fi; done",
+        "on1\non0\n", 0)
+    expect("set -- a b; while shift 2> /dev/null; do echo $(break 2> /dev/null; echo on$#); done",
+        "on1\non0\n", 0)
+    0
+
+[[test]]
+fn test_a_loop_in_a_command_substitution() -> i32
+    expect("echo \"[$(set -- a b; while shift 2> /dev/null; do echo $#; done)]\"", "[1\n0]\n", 0)
+    0
+
+[[test]]
+fn test_redirections_after_a_compound_command_are_the_whole_commands() -> i32
+    let file: String = sandbox_path("rzsh_compound", ".out")
+    var line: String = string_new()
+    let path: StrView = file.as_view()
+    format_into(@&line, "set -- a b; F={path}; while shift 2> /dev/null; do echo $#; X=kept; done > $F; echo $X; if true; then cat; fi < {path}")
+    expect(line.as_view(), "kept\n1\n0\n", 0)
+    let _gone = unlink(path)
+    expect("if true; then echo a; fi > /no/such/dir/f", "rzsh: cannot create /no/such/dir/f\n", 1)
+    0
+
+[[test]]
+fn test_a_reserved_word_is_only_a_word_elsewhere() -> i32
+    expect("echo if while do done; echo done", "if while do done\ndone\n", 0)
+    expect("X=done; while true; do echo $X; break; done", "done\n", 0)
+    expect("'if' true 2> /dev/null; echo $?", "127\n", 0)
+    expect("if true; then echo then; fi", "then\n", 0)
+    0
+
+# ----------------------------------------------------------------------------
+# Lines
+# ----------------------------------------------------------------------------
+
+const COUNTDOWN: StrView = "# the arguments, counted down\nwhile\n  shift 2> /dev/null    # one fewer\ndo\n\n  if test $# = 0\n  then echo none\n  else\n    echo $# left\n  fi\ndone\necho 'two\nlines'\n"
+
+[[test]]
+fn test_a_compound_command_goes_over_lines() -> i32
+    expect_script(COUNTDOWN, "2 left\n1 left\nnone\ntwo\nlines\n", 0)
+    var line: String = string_from("set -- a b c\n")
+    line.push_str(COUNTDOWN)
+    expect(line.as_view(), "2 left\n1 left\nnone\ntwo\nlines\n", 0)
+    0
+
+[[test]]
+fn test_a_script_runs_the_commands_before_a_syntax_error_and_none_after() -> i32
+    expect_script("echo one\nwhile true\ndo\n  echo a && ;\n  echo two\ndone\necho three\n",
+        "one\nrzsh: syntax error near `&&`: a command is missing\n", 2)
+    expect_script("echo one\nuntil false; do\n  echo two\n",
+        "one\nrzsh: syntax error: `until` without its `done`\n", 2)
+    0
+
+[[test]]
+fn test_a_nul_in_a_script_does_not_end_it() -> i32
+    expect_script("echo a\x00b\necho two\n", "ab\ntwo\n", 0)
+    0
+
+[[test]]
+fn test_break_in_a_sourced_file_ends_the_loop_that_sources_it() -> i32
+    let file: String = sandbox_path("rzsh_compound", ".inc")
+    expect_write(file.as_view(), "echo in\nbreak\necho no\n")
+    var line: String = string_new()
+    format_into(@&line, "while true; do . {file.as_view()}; echo no; done; echo out")
+    expect(line.as_view(), "in\nout\n", 0)
+    let _gone = unlink(file.as_view())
+    0
+
+[[test]]
+fn test_a_loop_typed_over_lines_runs_once_it_is_closed() -> i32
+    let c: Captured = shell(span_empty<StrView>(), "set -- a b\nwhile shift 2> /dev/null\n\ndo echo \"got\n$#\"\ndone\necho end\nexit 5\n")
+    assert c.says("got\n1\ngot\n0\n"), "it ran whole"
+    assert c.says("> done"), "typed after a prompt of its own"
+    assert c.says("end\n"), "and the shell went on"
+    assert c.status.exit_code == 5, "to its exit"
+    0
+
+[[test]]
+fn test_an_empty_line_typed_in_a_quote_is_kept() -> i32
+    let c: Captured = shell(span_empty<StrView>(), "if true; then echo 'a\n\nb'\nfi\n")
+    assert c.says("a\n\nb\n"), "the quote holds both newlines"
+    0
+
+[[test]]
+fn test_input_that_ends_inside_a_loop_says_so() -> i32
+    let c: Captured = shell(span_empty<StrView>(), "while true\ndo echo a\n")
+    assert c.says("`while` without its `done`"), "what was left open"
+    let left: Captured = shell(span_empty<StrView>(), "while true\n\x03echo $?on\n")
+    assert left.says("on\n"), "Ctrl-C drops the lines typed so far"
+    0
+
+# ----------------------------------------------------------------------------
+# Refusals
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_an_unterminated_compound_command_is_refused() -> i32
+    expect_refused("echo a; while true; do echo b", "`while` without its `done`")
+    expect_refused("until true", "`until` without its `done`")
+    expect_refused("if true; then echo a; else echo b;", "`if` without its `fi`")
+    expect_refused("while true; do if true; then echo a; done", "syntax error near `done`")
+    expect_refused("while true; do echo 'open; done", "`while` without its `done`")
+    0
+
+[[test]]
+fn test_a_misplaced_reserved_word_is_refused() -> i32
+    expect_refused("echo a; done", "syntax error near `done`")
+    expect_refused("do echo a; done", "syntax error near `do`")
+    expect_refused("while true; then echo a; done", "syntax error near `then`")
+    expect_refused("if true; then echo a; else echo b; elif true; then echo c; fi", "syntax error near `elif`")
+    expect_refused("echo a | done", "syntax error near `done`")
+    0
+
+[[test]]
+fn test_a_compound_command_with_an_empty_list_or_words_after_it_is_refused() -> i32
+    expect_refused("while do echo a; done", "syntax error near `while`: a command is missing")
+    expect_refused("while true; do done", "syntax error near `do`: a command is missing")
+    expect_refused("if true; then fi", "syntax error near `then`: a command is missing")
+    expect_refused("while true; do echo a && done", "syntax error near `&&`: a command is missing")
+    expect_refused("while true; do echo a; done now", "only a redirection can follow `done`")
+    expect_refused("if true; then echo a; fi echo b", "only a redirection can follow `fi`")
+    expect_refused("while true; do echo a; done &", "only a simple command can run in the background")
+    0
+
+[[test]]
+fn test_compound_commands_nested_too_deep_are_refused() -> i32
+    var line: String = string_new()
+    for _ in 0..500
+        line.push_str("if true; then ")
+    expect_refused(line.as_view(), "nested too deep")
+    0
+
+# ----------------------------------------------------------------------------
+# Ctrl-C
+# ----------------------------------------------------------------------------
+
+# The console's Ctrl-C reaches the command a loop runs, never the shell.
+[[test]]
+fn test_a_command_ended_by_ctrl_c_ends_every_loop_around_it() -> i32
+    expect("while true; do until sh -c 'kill -INT $$'; do echo no; done; echo no; done; echo $?", "130\n", 0)
+    expect("while true; do sh -c 'kill -INT $$'; echo no; done", "", 130)
+    0
+
+const QUIET_MS: i32 = 10_000
+
+# What the shell on `tty` prints, up to `want` or QUIET_MS of silence.
+fn read_to(tty: @Pty, want: StrView) -> String
+    var seen: String = string_new()
+    var bytes: [256]u8 = [0; 256]
+    let buf: [u8] = @bytes
+    while not seen.as_view().contains(want)
+        match read_timeout(tty.master_fd(), buf, QUIET_MS)
+            Ok(got) =>
+                match got
+                    TimedRead.Read(n) => seen.push_str(strview_from_bytes(buf[0..n]))
+                    TimedRead.TimedOut => return seen
+            Err(_) => return seen
+    seen
+
+# At a terminal the shell reads Ctrl-C as a key, and a loop of builtins
+# starts no command for it to end.
+[[test]]
+fn test_ctrl_c_at_the_prompt_ends_a_loop_of_builtins() -> i32
+    var tty: Pty = match pty_open()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a pty opens"
+            unreachable("the assert stopped the test")
+    var slave: Fd = match tty.open_slave()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "its slave opens"
+            unreachable("the assert stopped the test")
+    var program: Command = Command.new(our_rzsh())
+    program.stdin_from(@slave)
+    program.stdout_to(@slave)
+    program.stderr_to(@slave)
+    var child: Child = match program.spawn()
+        Ok(started) => started
+        Err(_) =>
+            assert false, "rzsh starts"
+            unreachable("the assert stopped the test")
+    slave.close_quiet()
+    let prompted: String = read_to(@tty, "> ")
+    let _typed = tty.master_fd().write_str("while echo again; do echo turn; done\r")
+    let looped: String = read_to(@tty, "turn\r\nagain\r\nturn\r\n")
+    let _stopped = tty.master_fd().write_str("\x03")
+    let back: String = read_to(@tty, "> ")
+    let _asked = tty.master_fd().write_str("echo status $?\r")
+    let status: String = read_to(@tty, "status 130\r\n")
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass      # it ended by itself
+    let _ended = child.wait()
+    tty.close()
+    assert prompted.as_view().contains("> "), "a prompt"
+    assert looped.as_view().contains("turn\r\nagain"), "the loop runs"
+    assert back.as_view().contains("> "), "Ctrl-C brings the prompt back"
+    assert status.as_view().contains("status 130\r\n"), "with an interrupted command's status"
+    0

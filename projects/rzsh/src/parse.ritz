@@ -4,9 +4,9 @@
 # word is built (so quoting decides what expands):
 #
 #   words      foo  'single quoted'  "double $QUOTED"  back\ slash
-#   operators  |  >  >>  <  >&M   (`;`, `&`, `&&`, `||` and a newline end an
-#              item: see tokenize); a number just before `>`, `>>`, `<` or
-#              `>&` names the descriptor it redirects (`2>err`, `2>&1`)
+#   operators  >  >>  <  >&M   (`|`, `;`, `&`, `&&`, `||` and a newline end
+#              an item: see tokenize); a number just before `>`, `>>`, `<`
+#              or `>&` names the descriptor it redirects (`2>err`, `2>&1`)
 #   expansion  $NAME  ${NAME}  $?   (no field splitting, no globbing)
 #   parameters $0..$9  ${10}  $#  $@  $*   ("$@" is one word per argument,
 #              "$*" one word of them all; unquoted, each is one word per
@@ -40,6 +40,7 @@ import ritzlib.span { Span }
 import ritzlib.ptr { ptr_read }
 import ritzlib.string
 import ritzlib.strview { SplitIter, StrView }
+import keyword { Keyword }
 import params { param, params_count }
 
 # ============================================================================
@@ -48,7 +49,6 @@ import params { param, params_count }
 
 pub enum TokKind
     Word
-    Pipe      # |
     Out       # >
     Append    # >>
     In        # <
@@ -62,14 +62,13 @@ impl TokKind
             Append => true
             In => true
             Dup => false
-            Pipe => false
             Word => false
 
 # A token. For a Word, `word` is its text after quoting and expansion; the
 # bytes are owned by the Tokens it came from. Operators have an empty word.
-# A redirection's `fd` is the descriptor it redirects (0 for a Word or a
-# Pipe); a Dup's `dup_from` is the descriptor it copies, None when no
-# number followed the `>&`.
+# A redirection's `fd` is the descriptor it redirects (0 for a Word); a
+# Dup's `dup_from` is the descriptor it copies, None when no number followed
+# the `>&`.
 pub struct Token
     kind: TokKind
     word: StrView
@@ -81,13 +80,14 @@ pub struct Token
 # parsing one can't overflow.
 const MAX_FD_DIGITS: i64 = 9
 
-# What ended a list item.
+# What ended an item: one command of a pipeline.
 pub enum ItemEnd
     Line          # the end of the text
     Next          # `;` or a newline
     Background    # `&`: run it without waiting
     AndThen       # `&&`: the next item runs if this one succeeds
     OrElse        # `||`: the next item runs if this one fails
+    Piped         # `|`: the next item reads what this one writes
 
 # Why an item could not be tokenized.
 pub enum ParseError
@@ -104,6 +104,12 @@ impl ParseError
             TooDeep => "`$(...)` is nested too deep"
             Arithmetic => "`$((` arithmetic is not supported"
 
+    # True when the text ended too soon: more of it could close what is open.
+    pub fn is_unterminated(self: ParseError) -> bool
+        match self
+            UnterminatedQuote | UnterminatedCommand => true
+            TooDeep | Arithmetic => false
+
 # What a `$(...)` command printed, and its status.
 pub struct CommandOutput
     text: String
@@ -112,11 +118,12 @@ pub struct CommandOutput
 # Runs the command line of a `$(...)`.
 pub type CommandRunner = fn(StrView) -> CommandOutput
 
-# The result of tokenizing one list item.
+# The result of tokenizing one item.
 pub struct Tokens
     toks: Vec<Token>
     words: Vec<String>   # owns the bytes every Word token's StrView borrows
-    next: i64            # index just past what ended the item, or -1 at the end of the text
+    end: i64             # index of what ended the item
+    next: i64            # index just past it, or -1 at the end of the text
     err: Option<ParseError>
     ended: ItemEnd
     blank: bool                 # nothing was written: not even a word that expands to nothing
@@ -155,6 +162,15 @@ pub fn tokens_dup_from(t: @Tokens, idx: i64) -> Option<i64>
     let tok: Token = t.toks.get(idx)
     return tok.dup_from
 
+impl Tokens
+    # True when there is a word besides the redirections' files.
+    pub fn names_a_command(self: @Tokens) -> bool
+        for i in 0..self.toks.len
+            let is_file: bool = i > 0 and self.toks[i - 1].kind.names_a_file()
+            if self.toks[i].kind == TokKind.Word and not is_file
+                return true
+        false
+
 pub fn tokens_drop(t: @&Tokens)
     t.words.deinit()
     t.toks.deinit()
@@ -184,7 +200,6 @@ struct Lexer
     expanded: bool   # some of it was expanded
     assigns: bool    # it began, as written, with NAME=
     vanishes: bool   # it holds a "$@" with no arguments: no word if nothing else
-    piped: bool      # the last thing written was a `|`: a command must follow
     out: Tokens
     homes: HomeLookup
     commands: CommandRunner
@@ -647,13 +662,9 @@ fn lex_redirection(lx: @&Lexer, fd: Option<i64>) -> bool
         push_op(lx, TokKind.Out, target, 1)
     true
 
-# An operator at lx (| < > >> >&, a descriptor number before any but |):
+# An operator at lx (< > >> >&, with the descriptor number before it):
 # pushes it and returns true, else false.
 fn lex_operator(lx: @&Lexer) -> bool
-    let c: u8 = at(lx, 0)
-    if c == '|'
-        push_op(lx, TokKind.Pipe, 0, 1)
-        return true
     let n: i64 = digits_at(lx, 0)
     if n == 0
         return lex_redirection(lx, None)
@@ -671,7 +682,7 @@ fn lex_operator(lx: @&Lexer) -> bool
 # Tokenizer
 # ============================================================================
 
-# Splits one list item of `line`, from `pos` up to the next unquoted `;`,
+# Splits one item of `line`, from `pos` up to the next unquoted `|`, `;`,
 # `&`, `&&`, `||` or newline, or the end. Items are tokenized one at a time,
 # right before they run, so `export X=5 ; echo $X` and `false ; echo $?` see
 # the earlier item's effect. A `$(...)` is run by `commands`. The caller owns
@@ -685,6 +696,14 @@ pub fn tokenize(line: StrView, pos: i64, commands: CommandRunner) -> Tokens
 pub fn scan(line: StrView, pos: i64) -> Tokens
     tokenize_with(line, pos, no_home, run_nothing)
 
+# scan for what follows a compound command's last word, at `pos`: unlike an
+# item, it ends at the first newline.
+pub fn scan_after(line: StrView, pos: i64) -> Tokens
+    var lx: Lexer = lexer_at(line, pos, no_home, run_nothing)
+    lx.out.blank = false
+    lex_item(@&lx)
+    lx.out
+
 fn no_home(user: StrView) -> Option<String>
     None
 
@@ -692,8 +711,7 @@ fn run_nothing(command: StrView) -> CommandOutput
     CommandOutput { text: string_new(), status: 0 }
 
 # Moves past blanks, joined lines and the comment after them. A newline is
-# one before the item's first word and after a `|`, where a command must
-# follow; anywhere else it ends the item.
+# one before the item's first word; anywhere else it ends the item.
 fn skip_blanks(lx: @&Lexer)
     loop
         let c: u8 = at(lx, 0)
@@ -702,16 +720,12 @@ fn skip_blanks(lx: @&Lexer)
         else if c == '#'
             let after: StrView = rest(lx, 0)
             lx.i += after.find_byte('\n')
-        else if c == '\n' and not needs_command(lx)
+        else if c == '\n' and not lx.out.blank
             return
         else if buf_is_space(c)
             lx.i += 1
         else
             return
-
-# True when the item so far is empty or ends with a `|`.
-fn needs_command(lx: @Lexer) -> bool
-    lx.out.blank or lx.piped
 
 # What ends the item at the cursor, and its width; None when nothing does.
 fn item_end(lx: @Lexer) -> Option<(ItemEnd, i64)>
@@ -721,43 +735,65 @@ fn item_end(lx: @Lexer) -> Option<(ItemEnd, i64)>
         ';' => Some((ItemEnd.Next, 1))
         '\n' => Some((ItemEnd.Next, 1))
         '&' => if twice then Some((ItemEnd.AndThen, 2)) else Some((ItemEnd.Background, 1))
-        '|' => if twice then Some((ItemEnd.OrElse, 2)) else None
+        '|' => if twice then Some((ItemEnd.OrElse, 2)) else Some((ItemEnd.Piped, 1))
         _ => None
 
 # tokenize, finding `~user` homes with `homes`.
 pub fn tokenize_with(line: StrView, pos: i64, homes: HomeLookup, commands: CommandRunner) -> Tokens
-    var lx: Lexer
-    lx.line = line
-    lx.i = pos
-    lx.word = string_new()
-    lx.quoted = false
-    lx.expanded = false
-    lx.assigns = false
-    lx.vanishes = false
-    lx.piped = false
-    lx.homes = homes
-    lx.commands = commands
-    lx.out = Tokens {
-        toks: vec_new<Token>(), words: vec_new<String>(), next: -1, err: None,
-        ended: ItemEnd.Line, blank: true, substituted: None,
+    var lx: Lexer = lexer_at(line, pos, homes, commands)
+    lex_item(@&lx)
+    lx.out
+
+# A lexer at `pos` that has read nothing.
+fn lexer_at(line: StrView, pos: i64, homes: HomeLookup, commands: CommandRunner) -> Lexer
+    Lexer {
+        line: line, i: pos, word: string_new(), quoted: false, expanded: false,
+        assigns: false, vanishes: false, homes: homes, commands: commands,
+        out: Tokens {
+            toks: vec_new<Token>(), words: vec_new<String>(), end: pos, next: -1, err: None,
+            ended: ItemEnd.Line, blank: true, substituted: None,
+        },
     }
 
+# Reads the item at the cursor into lx.out.
+fn lex_item(lx: @&Lexer)
     loop
-        skip_blanks(@&lx)
-        match item_end(@lx)
+        skip_blanks(lx)
+        lx.out.end = lx.i
+        match item_end(lx)
             Some(end) =>
                 let (how, width) = end
                 lx.out.ended = how
                 if width > 0
                     lx.out.next = lx.i + width
-                break
+                return
             None => pass
         lx.out.blank = false
-        lx.piped = at(@lx, 0) == '|'
-        if not lex_operator(@&lx) and not lex_word(@&lx)
-            break
+        if not lex_operator(lx) and not lex_word(lx)
+            return
 
-    return lx.out
+# ============================================================================
+# Reserved words
+# ============================================================================
+
+# A reserved word of a text: which, and where it is.
+pub struct KeywordAt
+    word: Keyword
+    start: i64
+    end: i64            # index just past it
+
+# The reserved word the item at `pos` of `line` starts with, past blanks,
+# newlines and comments; None when it starts with anything else. A word with
+# a quote, an escape or a `$` in it is not one.
+pub fn keyword_at(line: StrView, pos: i64) -> Option<KeywordAt>
+    var lx: Lexer = lexer_at(line, pos, no_home, run_nothing)
+    skip_blanks(@&lx)
+    let from: StrView = rest(@lx, 0)
+    let n: i64 = name_len(from)
+    if n < from.len and not buf_is_space(from.get(n)) and not is_operator(from.get(n))
+        return None
+    let word: Keyword = Keyword.named(from.take(n))?
+    Some(KeywordAt { word: word, start: lx.i, end: lx.i + n })
 
 # ============================================================================
 # Shell variables
@@ -988,10 +1024,20 @@ fn envp_add_inherited(buf: @&String, starts: @&Vec<i64>)
             None => return
         k += 1
 
+# $0, $1.. as entries named by their numbers, which no variable can be.
+fn envp_add_params(buf: @&String, starts: @&Vec<i64>)
+    for n in 0..params_count() + 1
+        match param(n)
+            Some(value) =>
+                var entry: String = string_new()
+                format_into(@&entry, "{n}={value}")
+                envp_entry_add(buf, starts, entry.as_view())
+            None => pass
+
 # Which of the shell's variables an Envp holds beside the inherited entries.
 pub enum EnvpVars
     Exported                    # what a program started here is given
-    All                         # what a child shell of this one is given
+    All                         # what a child shell of this one is given: the arguments too
 
 # Builds the envp for a child. The caller frees it with envp_drop.
 pub fn vars_build_envp() -> Envp
@@ -1015,6 +1061,8 @@ pub fn vars_build_envp_of(which: EnvpVars) -> Envp
             (e.buf).push_string(@v.value)
             (e.buf).push('\0')
         idx += 1
+    if every
+        envp_add_params(@&e.buf, @&starts)
     envp_add_inherited(@&e.buf, @&starts)
 
     let base: *u8 = (e.buf).as_ptr()

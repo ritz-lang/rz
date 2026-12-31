@@ -1,15 +1,102 @@
-# lists.ritz - how the items of a line join: what `&&` and `||` run, and
-# which lines are refused before anything runs
-import parse { ItemEnd, ParseError, Tokens, scan }
+# lists.ritz - what a text runs, as a tree: lists of pipelines of commands,
+# a compound command (`while`, `until`, `if`) holding lists of its own
+#
+#   list       pipeline ; pipeline && pipeline || pipeline & ...
+#   pipeline   command | command | ...
+#   command    a simple command, or one of these and its redirections:
+#              while LIST; do LIST; done
+#              until LIST; do LIST; done
+#              if LIST; then LIST; [elif LIST; then LIST;]... [else LIST;] fi
+#
+# The tree holds places in the text, not words: a command is expanded each
+# time it runs, so a loop's body sees what the turn before it changed. A text
+# that can't be read is refused whole, before anything runs.
+
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
-# Why a line runs nothing.
+import keyword { Keyword }
+import parse { ItemEnd, KeywordAt, ParseError, Tokens, keyword_at, scan, scan_after }
+
+# How deep compound commands may nest: each level is a call of the parser,
+# and of the shell that runs it.
+const MAX_OPEN: i64 = 64
+
+# ============================================================================
+# The tree
+# ============================================================================
+
+# A list of a Program.
+pub struct ListId
+    index: i64
+
+pub enum Test
+    Holds       # `while`: go on as long as the condition succeeds
+    Fails       # `until`: go on as long as it fails
+
+pub struct Loop
+    test: Test
+    condition: ListId
+    body: ListId
+
+# An `elif` is an `otherwise` list of one If.
+pub struct Branch
+    condition: ListId
+    chosen: ListId
+    otherwise: Option<ListId>
+
+pub enum Shape
+    Simple
+    Repeat(Loop)
+    Choose(Branch)
+
+# One command of a pipeline: text[start..end].
+pub struct Stage
+    shape: Shape
+    start: i64
+    rest: i64           # where a compound command's redirections start
+    end: i64
+
+impl Stage
+    pub fn is_simple(self: @Stage) -> bool
+        match self.shape
+            Simple => true
+            Repeat | Choose => false
+
+pub struct Pipeline
+    stages: Vec<Stage>
+    ended: ItemEnd
+
+struct List
+    pipelines: Vec<Pipeline>
+
+# What a text, or one command line of it, runs.
+pub struct Program
+    lists: Vec<List>
+    top: ListId
+    next: i64           # where the text goes on after it, or -1 at its end
+
+impl Program
+    # The pipelines of `list`, in order.
+    pub fn pipelines(self: @Program, list: ListId) -> @Vec<Pipeline>
+        @self.lists[list.index].pipelines
+
+# ============================================================================
+# Refusals
+# ============================================================================
+
+# Why a text runs nothing.
 pub enum LineError
     Item(ParseError)            # an item can't be read
-    NoCommand(StrView)          # nothing before or after this operator
-    BackgroundList              # `a && b &`
+    NoCommand(StrView)          # nothing before or after this operator or reserved word
+    NotSimple                   # `a && b &`, `a | b &`, `while ... done &`
+    Unfinished(Keyword)         # the text ends before the command this opens does
+    Misplaced(Keyword)          # a reserved word nothing before it calls for
+    WordsAfter(Keyword)         # `done now`
+    TooDeep                     # more than MAX_OPEN compound commands in each other
 
 impl LineError
     pub fn describe(self: LineError) -> String
@@ -17,48 +104,276 @@ impl LineError
         match self
             Item(why) => format_into(@&out, "syntax error: {why.describe()}\n")
             NoCommand(op) => format_into(@&out, "syntax error near `{op}`: a command is missing\n")
-            BackgroundList => out.push_str("only a simple command can run in the background\n")
+            NotSimple => out.push_str("only a simple command can run in the background\n")
+            Unfinished(word) =>
+                let missing: StrView = closer(word).spelling()
+                format_into(@&out, "syntax error: `{word.spelling()}` without its `{missing}`\n")
+            Misplaced(word) => format_into(@&out, "syntax error near `{word.spelling()}`\n")
+            WordsAfter(word) =>
+                let last: StrView = word.spelling()
+                format_into(@&out, "syntax error: only a redirection can follow `{last}`\n")
+            TooDeep => out.push_str("syntax error: compound commands are nested too deep\n")
         out
 
-# The operator an item ended with when it joins the item to the next one,
-# None when the next stands alone.
-fn joining(end: ItemEnd) -> Option<StrView>
+# The word that ends the compound command `word` is part of.
+fn closer(word: Keyword) -> Keyword
+    match word
+        While | Until | Do | Done => Keyword.Done
+        If | Then | Elif | Else | Fi => Keyword.Fi
+
+# True for a word that ends the list before it.
+fn ends_a_list(word: Keyword) -> bool
+    match word
+        While | Until | If => false
+        Do | Done | Then | Elif | Else | Fi => true
+
+# The operator that ended an item and needs a command before it.
+fn operator(end: ItemEnd) -> Option<StrView>
     match end
         AndThen => Some("&&")
         OrElse => Some("||")
-        Line => None
-        Next => None
-        Background => None
+        Piped => Some("|")
+        Background => Some("&")
+        Line | Next => None
 
-# Read all of `line`, running nothing: why it can't run, if it can't.
-pub fn check_line(line: StrView) -> Option<LineError>
-    var pos: i64 = 0
-    var before: Option<StrView> = None
-    while pos >= 0
-        let item: Tokens = scan(line, pos)
-        match item.err
-            Some(why) => return Some(LineError.Item(why))
-            None => pass
-        let after: Option<StrView> = joining(item.ended)
-        if item.blank
-            match before
-                Some(op) => return Some(LineError.NoCommand(op))
-                None => pass
-            match after
-                Some(op) => return Some(LineError.NoCommand(op))
-                None => pass
-        if before.is_some() and item.ended == ItemEnd.Background
-            return Some(LineError.BackgroundList)
-        before = after
-        pos = item.next
-    None
+# The operator that ended an item and needs a command after it.
+fn joining(end: ItemEnd) -> Option<StrView>
+    match end
+        AndThen | OrElse | Piped => operator(end)
+        Background | Line | Next => None
 
-# Whether the item after one that ended with `end` runs, given `status`, the
-# last command's.
+# Whether the pipeline after one that ended with `end` runs, given `status`,
+# the last command's.
 pub fn goes_on(end: ItemEnd, status: i32) -> bool
     match end
         AndThen => status == 0
         OrElse => status != 0
-        Line => true
-        Next => true
-        Background => true
+        Line | Next | Background | Piped => true
+
+# ============================================================================
+# The parser
+# ============================================================================
+
+# How much of a text to read.
+enum Extent
+    Whole
+    CommandLine         # up to the first newline that ends a command
+
+struct Parser
+    text: StrView
+    pos: i64                    # -1 at the end of the text
+    lists: Vec<List>
+    open: Vec<Keyword>          # the compound commands around the cursor
+    ran_out: bool               # the text ended where it had to go on
+
+# A list, and the reserved word that ended it: None at the end of the text,
+# or of a command line.
+struct Listed
+    list: ListId
+    ended: Option<KeywordAt>
+
+# A list of a compound command, and the reserved word that ended it.
+struct Section
+    list: ListId
+    ended: KeywordAt
+
+# What ended one command of a pipeline, and the command: None when only
+# blanks were before it.
+struct Piece
+    stage: Option<Stage>
+    ended: ItemEnd
+
+# Read all of `text`, running nothing.
+pub fn parse_text(text: StrView) -> Result<Program, LineError>
+    parse(text, 0, Extent.Whole)
+
+# Read one command line of `text`, at `pos`: one line, or as many as the
+# compound commands and quotes it opens take to close.
+pub fn parse_command_line(text: StrView, pos: i64) -> Result<Program, LineError>
+    parse(text, pos, Extent.CommandLine)
+
+# Whether `text` stops inside a compound command that more text could close.
+pub fn is_unfinished(text: StrView) -> bool
+    match parse_text(text)
+        Ok(_) => false
+        Err(why) =>
+            match why
+                Unfinished(_) => true
+                _ => false
+
+fn parse(text: StrView, pos: i64, extent: Extent) -> Result<Program, LineError>
+    var p: Parser = Parser {
+        text: text, pos: pos, lists: vec_new<List>(), open: vec_new<Keyword>(), ran_out: false,
+    }
+    match p.list(extent)
+        Ok(all) =>
+            match all.ended
+                Some(at) => Err(LineError.Misplaced(at.word))
+                None => Ok(Program { lists: p.lists.take(), top: all.list, next: p.pos })
+        Err(why) =>
+            if p.ran_out and p.open.len > 0
+                return Err(LineError.Unfinished(p.open.last()))
+            Err(why)
+
+impl Parser
+    # A list, up to and past the reserved word that ends it.
+    fn list(self: @&Parser, extent: Extent) -> Result<Listed, LineError>
+        var pipelines: Vec<Pipeline> = vec_new<Pipeline>()
+        var before: ItemEnd = ItemEnd.Next
+        while self.pos >= 0
+            match self.closing_word()
+                Some(at) =>
+                    match joining(before)
+                        Some(op) => return Err(LineError.NoCommand(op))
+                        None => pass
+                    self.pos = at.end
+                    return Ok(Listed { list: self.keep(pipelines), ended: Some(at) })
+                None => pass
+            before = self.pipeline_into(@&pipelines, before)?
+            if extent == Extent.CommandLine and before == ItemEnd.Next and self.past_newline()
+                break
+        Ok(Listed { list: self.keep(pipelines), ended: None })
+
+    fn keep(self: @&Parser, pipelines: Vec<Pipeline>) -> ListId
+        self.lists.push(List { pipelines: pipelines })
+        ListId { index: self.lists.len - 1 }
+
+    # The reserved word at the cursor, if it is one that ends a list.
+    fn closing_word(self: @Parser) -> Option<KeywordAt>
+        let at: KeywordAt = keyword_at(self.text, self.pos)?
+        if ends_a_list(at.word) then Some(at) else None
+
+    fn past_newline(self: @Parser) -> bool
+        self.pos > 0 and self.text.get(self.pos - 1) == '\n'
+
+    # Add the pipeline at the cursor to `pipelines`, unless it is blank. The
+    # one before it ended with `before`; the value is what ended this one.
+    fn pipeline_into(
+        self: @&Parser, pipelines: @&Vec<Pipeline>, before: ItemEnd
+    ) -> Result<ItemEnd, LineError>
+        var stages: Vec<Stage> = vec_new<Stage>()
+        var ended: ItemEnd = before
+        loop
+            let needed_by: Option<StrView> = joining(ended)
+            let piece: Piece = self.piece()?
+            ended = piece.ended
+            match piece.stage
+                Some(stage) => stages.push(stage)
+                None =>
+                    self.ran_out = self.pos < 0
+                    match needed_by
+                        Some(op) => return Err(LineError.NoCommand(op))
+                        None => pass
+                    match operator(ended)
+                        Some(op) => return Err(LineError.NoCommand(op))
+                        None => return Ok(ended)
+            if ended != ItemEnd.Piped
+                break
+        if ended == ItemEnd.Background
+            let alone: bool = stages.len == 1 and joining(before).is_none()
+            if not alone or not stages[0].is_simple()
+                return Err(LineError.NotSimple)
+        pipelines.push(Pipeline { stages: stages, ended: ended })
+        Ok(ended)
+
+    fn piece(self: @&Parser) -> Result<Piece, LineError>
+        match keyword_at(self.text, self.pos)
+            Some(at) => self.compound(at)
+            None => self.simple()
+
+    fn simple(self: @&Parser) -> Result<Piece, LineError>
+        let start: i64 = self.pos
+        let item: Tokens = scan(self.text, start)
+        self.take_item(@item)?
+        if item.blank
+            return Ok(Piece { stage: None, ended: item.ended })
+        let end: i64 = item.end
+        let stage: Stage = Stage { shape: Shape.Simple, start: start, rest: end, end: end }
+        Ok(Piece { stage: Some(stage), ended: item.ended })
+
+    # Move past `item`, unless it could not be read.
+    fn take_item(self: @&Parser, item: @Tokens) -> Result<(), LineError>
+        match item.err
+            Some(why) =>
+                self.ran_out = why.is_unterminated()
+                Err(LineError.Item(why))
+            None =>
+                self.pos = item.next
+                Ok(())
+
+    # The compound command `opener` starts, and its redirections.
+    fn compound(self: @&Parser, opener: KeywordAt) -> Result<Piece, LineError>
+        self.enter(opener)?
+        let shape: Shape = match opener.word
+            While => Shape.Repeat(self.repeat(opener.word, Test.Holds)?)
+            Until => Shape.Repeat(self.repeat(opener.word, Test.Fails)?)
+            If => Shape.Choose(self.branch(opener.word)?)
+            Do | Done | Then | Elif | Else | Fi => return Err(LineError.Misplaced(opener.word))
+        self.open.pop()
+        let rest: i64 = self.pos
+        # `fi done`: the word that ends the list around it ends it too.
+        if self.open.len > 0 and self.closing_word().is_some()
+            let bare: Stage = Stage { shape: shape, start: opener.start, rest: rest, end: rest }
+            return Ok(Piece { stage: Some(bare), ended: ItemEnd.Next })
+        let after: Tokens = scan_after(self.text, rest)
+        self.take_item(@after)?
+        if after.names_a_command()
+            return Err(LineError.WordsAfter(closer(opener.word)))
+        let stage: Stage = Stage { shape: shape, start: opener.start, rest: rest, end: after.end }
+        Ok(Piece { stage: Some(stage), ended: after.ended })
+
+    # Move past `opener`, whose compound command is open from here.
+    fn enter(self: @&Parser, opener: KeywordAt) -> Result<(), LineError>
+        if self.open.len >= MAX_OPEN
+            return Err(LineError.TooDeep)
+        self.open.push(opener.word)
+        self.pos = opener.end
+        Ok(())
+
+    # `LIST; do LIST; done`, after `while` or `until`.
+    fn repeat(self: @&Parser, opener: Keyword, test: Test) -> Result<Loop, LineError>
+        let condition: ListId = self.section_to(opener, Keyword.Do)?
+        let body: ListId = self.section_to(Keyword.Do, Keyword.Done)?
+        Ok(Loop { test: test, condition: condition, body: body })
+
+    # `LIST; then LIST;` and what follows it up to `fi`, after `if` or `elif`.
+    fn branch(self: @&Parser, opener: Keyword) -> Result<Branch, LineError>
+        let condition: ListId = self.section_to(opener, Keyword.Then)?
+        let chosen: Section = self.section(Keyword.Then)?
+        let otherwise: Option<ListId> = match chosen.ended.word
+            Fi => None
+            Else => Some(self.section_to(Keyword.Else, Keyword.Fi)?)
+            Elif => Some(self.elif_list(chosen.ended)?)
+            While | Until | Do | Done | If | Then =>
+                return Err(LineError.Misplaced(chosen.ended.word))
+        Ok(Branch { condition: condition, chosen: chosen.list, otherwise: otherwise })
+
+    # The branch `elif` starts, as a list of its own.
+    fn elif_list(self: @&Parser, elif: KeywordAt) -> Result<ListId, LineError>
+        self.enter(elif)?
+        let shape: Shape = Shape.Choose(self.branch(elif.word)?)
+        self.open.pop()
+        var stages: Vec<Stage> = vec_new<Stage>()
+        stages.push(Stage { shape: shape, start: elif.start, rest: self.pos, end: self.pos })
+        var only: Vec<Pipeline> = vec_new<Pipeline>()
+        only.push(Pipeline { stages: stages, ended: ItemEnd.Next })
+        Ok(self.keep(only))
+
+    # The list after the reserved word `after`, which must hold a command.
+    fn section(self: @&Parser, after: Keyword) -> Result<Section, LineError>
+        let read: Listed = self.list(Extent.Whole)?
+        match read.ended
+            Some(at) =>
+                if self.lists[read.list.index].pipelines.len == 0
+                    return Err(LineError.NoCommand(after.spelling()))
+                Ok(Section { list: read.list, ended: at })
+            None =>
+                self.ran_out = true
+                Err(LineError.Unfinished(self.open.last()))
+
+    # section, ended by `want` and nothing else.
+    fn section_to(self: @&Parser, after: Keyword, want: Keyword) -> Result<ListId, LineError>
+        let read: Section = self.section(after)?
+        if read.ended.word != want
+            return Err(LineError.Misplaced(read.ended.word))
+        Ok(read.list)

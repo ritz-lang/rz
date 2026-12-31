@@ -1,21 +1,19 @@
 # shell.ritz - rzsh command execution
 #
-# run_line() takes one input line through parse.tokenize() and runs it:
+# run_line() reads a text into a tree (lists.ritz) and runs it: each command
+# is expanded (parse.ritz) just before it runs. A list ended by `&` runs its
+# one command in the background.
 #
-#   list       pipeline ; pipeline ; ...     (an item ended by `&` instead
-#                                            of `;` runs in the background;
-#                                            a newline is a `;`)
-#              pipeline && pipeline || ...   (left to right, each run or
-#                                            skipped on the last status)
-#   pipeline   command | command | ...
-#   command    [NAME=VALUE...] | word... [< file] [N> file] [N>> file] [N>&M]
+#   simple command   [NAME=VALUE...] | word... [< file] [N> file] [N>> file] [N>&M]
 #
 # N is 1 (the default) or 2 for `>`, `>>` and `>&`; `2>&1` sends stderr
 # where stdout goes at that point. Builtins run in the shell process (so
 # `cd` and `export` stick), with their fds 0/1/2 swapped around a
 # redirection. On Linux each pipeline stage is a
 # forked child; on Harland it is a spawn_io child. `$?` is the
-# last command's status.
+# last command's status. A compound command runs in the shell process, except
+# as a stage of a pipeline and, on Harland, with a redirection: there its
+# variables are a child shell's.
 
 import common {
     puts, putchar,
@@ -24,8 +22,8 @@ import common {
 }
 
 import parse {
-    CommandOutput, ItemEnd, TokKind, Tokens, scan, tokenize, tokens_len, tokens_kind,
-    tokens_word, tokens_is_word, tokens_assigns, tokens_drop, g_last_status,
+    CommandOutput, ItemEnd, Tokens, tokenize, tokens_len, tokens_kind,
+    tokens_word, tokens_is_word, tokens_assigns, g_last_status,
     var_set, var_lookup, var_unset, var_export, var_unexport, assignment_pos, is_valid_name,
     vars_count, var_exported_name, var_value,
     Envp, vars_build_envp, envp_drop, g_environ, vars_clear
@@ -36,7 +34,8 @@ import os {
     SpawnError, spawn_error_status,
     os_fork, os_pipe, os_dup, os_dup2, os_close,
     os_open_write, os_open_read, os_wait, os_chdir, os_getcwd,
-    os_disable_raw_mode, os_is_raw_mode, os_tty_suspend, os_tty_resume, os_tty_window_probe
+    os_disable_raw_mode, os_interrupt_typed, os_is_raw_mode, os_tty_suspend, os_tty_resume,
+    os_tty_window_probe,
 }
 
 import ritzlib.sys { sys_exit }
@@ -55,9 +54,16 @@ import ritzlib.ls { ls_main }
 import stage {
     REDIRECT_FILES, Redirects, Sink, StageScan, scan_stage, is_builtin, Builtin, builtin_named
 }
-import pipeline { run_redirected_harland, run_stages_harland }
-import lists { LineError, check_line, goes_on }
-import subshell { NOT_RUN, read_output, run_in_child }
+import pipeline { StageStart, run_redirected_harland, run_stages_harland }
+import lists {
+    Branch, LineError, ListId, Loop, Pipeline, Program, Shape, Stage, Test,
+    goes_on, parse_command_line, parse_text,
+}
+import loops {
+    INTERRUPTED, Leave, Turn, cmd_leave, loop_ended, loop_entered, loop_turn, loops_interrupt,
+    loops_leaving, loops_reset,
+}
+import subshell { NOT_RUN, read_output, run_in_child, subshell_args, without_nuls }
 import trace { TraceError, trace_run }
 import ritzlib.fd { Pipe, fd_stdout, pipe }
 import ritzlib.int_ops { parse_int }
@@ -259,16 +265,16 @@ fn cmd_wait(args: Span<StrView>) -> i32
     jobs.clear()
     return status
 
-# The item [start, end) ended with `&`: start its one external command and
+# The command `tk` ended with `&`: start its one external command and
 # return without waiting. 0 once it started ("[n] pid" on stderr, as a
 # shell's job notice is); 2, starting nothing, for anything but a simple
 # external command; a failed start's status (127: not found).
-fn run_background(tk: @Tokens, start: i64, end: i64) -> i32
-    if start == end
-        err_str("rzsh: syntax error near '&'\n")
-        return 2
+fn run_background(tk: @Tokens) -> i32
+    let end: i64 = tokens_len(tk)
+    if end == 0
+        return tk.substituted.unwrap_or(0)
     var words: Vec<StrView> = vec_new<StrView>()
-    var t: i64 = start
+    var t: i64 = 0
     while t < end
         if not tokens_is_word(tk, t)
             err_str("rzsh: only a simple command can run in the background\n")
@@ -344,6 +350,8 @@ fn run_builtin_as(builtin: Builtin, args: Span<StrView>) -> i32
         Builtin.Source => cmd_source(args)
         Builtin.Set => cmd_set(args)
         Builtin.Shift => cmd_shift(args)
+        Builtin.Break => cmd_leave(args, Leave.Break)
+        Builtin.Continue => cmd_leave(args, Leave.Continue)
 
 # `vkcube --gpu`: run the GPU's renderer, then close its tile. The renderer
 # cannot close the tile when it is killed, so the shell does once it has
@@ -366,39 +374,34 @@ pub fn run_builtin(args: Span<StrView>) -> i32
     return dispatch(args)
 
 # ============================================================================
-# Simple command: words + redirections over tokens [start, end)
+# Simple command: words + redirections
 # ============================================================================
 
-# argv is built per command, so a command takes any number of words (it was a
-# global [32]*u8: "too many arguments" past 31).
-fn run_command(tk: @Tokens, start: i64, end: i64) -> i32
-    var words: Vec<StrView> = vec_new<StrView>()
-    let status: i32 = run_command_with(tk, start, end, @&words)
-    return status
-
-# True when each word of [start, end), the files of redirections aside, was
-# written as NAME=VALUE.
-fn all_assign(tk: @Tokens, start: i64, end: i64) -> bool
-    for t in start..end
-        let is_file: bool = t > start and tokens_kind(tk, t - 1).names_a_file()
+# True when each word of `tk`, the files of redirections aside, was written
+# as NAME=VALUE.
+fn all_assign(tk: @Tokens) -> bool
+    for t in 0..tokens_len(tk)
+        let is_file: bool = t > 0 and tokens_kind(tk, t - 1).names_a_file()
         if tokens_is_word(tk, t) and not is_file and not tokens_assigns(tk, t)
             return false
     true
 
-# Collects the words of [start, end) into `words` (empty on entry) and runs them.
-fn run_command_with(tk: @Tokens, start: i64, end: i64, words: @&Vec<StrView>) -> i32
-    let r: Redirects = match scan_stage(tk, start, end, words)
+fn run_command(tk: @Tokens) -> i32
+    if tokens_len(tk) == 0
+        return tk.substituted.unwrap_or(0)
+    var words: Vec<StrView> = vec_new<StrView>()
+    let r: Redirects = match scan_stage(tk, @&words)
         StageScan.Ok(found) => found
-        StageScan.Syntax => return 2
+        StageScan.Syntax => return SYNTAX_ERROR
         StageScan.NoMemory =>
             err_str("rzsh: out of memory\n")
             return 1
 
-    let args: Span<StrView> = span_from_vec(words)
+    let args: Span<StrView> = span_from_vec(@words)
     let argc: i64 = args.len
 
     # NAME=VALUE ... with no command sets shell variables.
-    if argc > 0 and all_assign(tk, start, end)
+    if argc > 0 and all_assign(tk)
         for a in args
             let eq: i64 = assignment_pos(a)
             let export: i32 = if g_allexport then 1 else 0
@@ -414,10 +417,28 @@ fn run_command_with(tk: @Tokens, start: i64, end: i64, words: @&Vec<StrView>) ->
 
     return run_redirected(args, r)
 
+# The shell's own stdin, stdout and stderr while a command has its
+# redirections in their place; -1 for a stdin left alone.
+struct SavedFds
+    stdin: i32
+    stdout: i32
+    stderr: i32
+
 # Linux: swap the shell's own fds around the command, so a builtin and a
 # forked external both see the redirection, then put them back.
 [[target_os = "linux"]]
 fn run_redirected(args: Span<StrView>, r: Redirects) -> i32
+    let saved: SavedFds = match redirect(r)
+        Some(fds) => fds
+        None => return 1
+    let status: i32 = if args.len > 0 then dispatch(args) else 0
+    restore(saved)
+    status
+
+# Point fds 0, 1 and 2 where `r` says, for `restore` to undo. None, changing
+# nothing and naming the file, when one can't be opened.
+[[target_os = "linux"]]
+fn redirect(r: Redirects) -> Option<SavedFds>
     var saved_in: i32 = -1
     match r.in_path
         Some(p) =>
@@ -428,7 +449,7 @@ fn run_redirected(args: Span<StrView>, r: Redirects) -> i32
                     os_close(fd)
                 None =>
                     eputs3("rzsh: cannot open ", p, "\n")
-                    return 1
+                    return None
         None => pass
     var opened: [2]i32 = [-1, -1]
     for slot in 0..REDIRECT_FILES
@@ -440,7 +461,7 @@ fn run_redirected(args: Span<StrView>, r: Redirects) -> i32
                     eputs3("rzsh: cannot create ", file.path, "\n")
                     close_opened(@opened)
                     restore_fd(saved_in, 0)
-                    return 1
+                    return None
 
     # Both targets are resolved against the fds as they were, so `2>&1`
     # and `1>&2` see the original stdout and stderr, not each other's copy.
@@ -449,15 +470,13 @@ fn run_redirected(args: Span<StrView>, r: Redirects) -> i32
     os_dup2(sink_fd(r.out, saved_out, saved_err, @opened), 1)
     os_dup2(sink_fd(r.err, saved_out, saved_err, @opened), 2)
     close_opened(@opened)
+    Some(SavedFds { stdin: saved_in, stdout: saved_out, stderr: saved_err })
 
-    var status: i32 = 0
-    if args.len > 0
-        status = dispatch(args)
-
-    restore_fd(saved_err, 2)
-    restore_fd(saved_out, 1)
-    restore_fd(saved_in, 0)
-    return status
+[[target_os = "linux"]]
+fn restore(saved: SavedFds)
+    restore_fd(saved.stderr, 2)
+    restore_fd(saved.stdout, 1)
+    restore_fd(saved.stdin, 0)
 
 # The fd `sink` names: the saved stdout or stderr, or its opened file.
 [[target_os = "linux"]]
@@ -482,49 +501,16 @@ fn restore_fd(saved: i32, fd: i32)
     os_close(saved)
 
 # ============================================================================
-# Pipeline over tokens [start, end)
+# Pipelines
 # ============================================================================
-
-# Stage bounds are a Vec, so a pipeline takes any number of stages (a fixed
-# [17] table capped it at 16).
-fn run_pipeline(tk: @Tokens, start: i64, end: i64) -> i32
-    var bounds: Vec<i64> = vec_new<i64>()
-    let status: i32 = run_pipeline_with(tk, start, end, @&bounds)
-    bounds.deinit()
-    return status
-
-# `bounds` is empty on entry. Stage s is tokens
-# [bounds[s], bounds[s + 1] - 1); bounds ends one past `end`.
-fn run_pipeline_with(tk: @Tokens, start: i64, end: i64, bounds: @&Vec<i64>) -> i32
-    # Stage boundaries; an empty stage is a syntax error.
-    if not bounds.push(start)
-        err_str("rzsh: out of memory\n")
-        return 1
-    var t: i64 = start
-    while t <= end
-        if t == end or tokens_kind(tk, t) == TokKind.Pipe
-            if t == bounds.last()
-                err_str("rzsh: syntax error near '|'\n")
-                return 2
-            if not bounds.push(t + 1)
-                err_str("rzsh: out of memory\n")
-                return 1
-        t = t + 1
-    let stages: i64 = bounds.len - 1
-
-    if stages == 1
-        return run_command(tk, start, end)
-
-    return run_stages(tk, bounds, stages)
 
 # Linux: a stage per forked child; the child runs the stage in-process.
 [[target_os = "linux"]]
-fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
+fn run_stages(prog: @Program, text: StrView, stages: @Vec<Stage>) -> i32
     var pids: Vec<i32> = vec_new<i32>()
     var prev_read: i32 = -1
-    var s: i64 = 0
-    while s < stages
-        let last: bool = s == stages - 1
+    for s in 0..stages.len
+        let last: bool = s == stages.len - 1
         var fds: [2]i32 = [0; 2]
         if not last
             if os_pipe(@fds[0]) < 0
@@ -539,7 +525,8 @@ fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
                 os_dup2(fds[1], 1)
                 os_close(fds[1])
                 os_close(fds[0])
-            sys_exit(run_command(tk, bounds.get(s), bounds.get(s + 1) - 1))
+            loops_reset()
+            sys_exit(run_stage(prog, text, @stages[s]))
         if prev_read >= 0
             os_close(prev_read)
             prev_read = -1
@@ -547,7 +534,6 @@ fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
             os_close(fds[1])
             prev_read = fds[0]
         pids.push(pid)  # out of memory: that child goes unwaited
-        s = s + 1
 
     var status: i32 = 0
     var k: i64 = 0
@@ -558,7 +544,6 @@ fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
         else
             status = 1
         k = k + 1
-    pids.deinit()
     return status
 
 # Harland: the spawn_io engine in pipeline.ritz, where fork/dup2 do not exist.
@@ -567,41 +552,154 @@ fn run_redirected(args: Span<StrView>, r: Redirects) -> i32
     return run_redirected_harland(args, r)
 
 [[target_os = "harland"]]
-fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
-    return run_stages_harland(tk, bounds, stages)
+fn run_stages(prog: @Program, text: StrView, stages: @Vec<Stage>) -> i32
+    var starts: Vec<StageStart> = vec_new<StageStart>()
+    for i in 0..stages.len
+        starts.push(stage_start(text, @stages[i]))
+    run_stages_harland(@starts)
+
+# `stage`, expanded. A child shell runs a compound command, whose text, less
+# its redirections, is the shell's to give it.
+[[target_os = "harland"]]
+fn stage_start(text: StrView, stage: @Stage) -> StageStart
+    if stage.is_simple()
+        return StageStart { tokens: tokenize(text, stage.start, command_output), shell: None }
+    StageStart {
+        tokens: redirections_of(text, stage),
+        shell: Some(subshell_args(text.slice(stage.start, stage.rest), g_last_status)),
+    }
+
+fn run_stage(prog: @Program, text: StrView, stage: @Stage) -> i32
+    if stage.is_simple()
+        let tk: Tokens = tokenize(text, stage.start, command_output)
+        return run_command(@tk)
+    run_compound(prog, text, stage)
+
+# ============================================================================
+# Compound commands
+# ============================================================================
+
+# What follows a compound command's last word, expanded.
+fn redirections_of(text: StrView, stage: @Stage) -> Tokens
+    tokenize(text.take(stage.end), stage.rest, command_output)
+
+fn run_compound(prog: @Program, text: StrView, stage: @Stage) -> i32
+    let tk: Tokens = redirections_of(text, stage)
+    var words: Vec<StrView> = vec_new<StrView>()
+    match scan_stage(@tk, @&words)
+        StageScan.Ok(r) =>
+            if r.is_plain()
+                run_shape(prog, text, stage.shape)
+            else
+                run_shape_redirected(prog, text, stage, r)
+        StageScan.Syntax => SYNTAX_ERROR
+        StageScan.NoMemory =>
+            err_str("rzsh: out of memory\n")
+            1
+
+[[target_os = "linux"]]
+fn run_shape_redirected(prog: @Program, text: StrView, stage: @Stage, r: Redirects) -> i32
+    let saved: SavedFds = match redirect(r)
+        Some(fds) => fds
+        None => return 1
+    let status: i32 = run_shape(prog, text, stage.shape)
+    restore(saved)
+    status
+
+# Harland has no dup2 to swap the shell's own fds with: a child shell runs it.
+[[target_os = "harland"]]
+fn run_shape_redirected(prog: @Program, text: StrView, stage: @Stage, r: Redirects) -> i32
+    var only: Vec<StageStart> = vec_new<StageStart>()
+    only.push(stage_start(text, stage))
+    run_stages_harland(@only)
+
+fn run_shape(prog: @Program, text: StrView, shape: Shape) -> i32
+    match shape
+        Repeat(l) => run_loop(prog, text, l)
+        Choose(b) => run_branch(prog, text, b)
+        Simple => unreachable("a simple command is run_command's")
+
+# The status of the last body command that ran; 0 when none did.
+fn run_loop(prog: @Program, text: StrView, l: Loop) -> i32
+    loop_entered()
+    defer loop_ended()
+    var status: i32 = 0
+    loop
+        if os_interrupt_typed()
+            loops_interrupt()
+            let _ended: Turn = loop_turn()
+            return INTERRUPTED
+        run_list(prog, text, l.condition)
+        match loop_turn()
+            GoOn => pass
+            Again => continue
+            End => return g_last_status
+        let goes: bool = match l.test
+            Holds => g_last_status == 0
+            Fails => g_last_status != 0
+        if not goes
+            return status
+        run_list(prog, text, l.body)
+        status = g_last_status
+        match loop_turn()
+            GoOn | Again => pass
+            End => return status
+
+# The status of the list the condition chose; 0 when there is none.
+fn run_branch(prog: @Program, text: StrView, b: Branch) -> i32
+    run_list(prog, text, b.condition)
+    if loops_leaving()
+        return g_last_status
+    if g_last_status == 0
+        run_list(prog, text, b.chosen)
+        return g_last_status
+    match b.otherwise
+        Some(list) =>
+            run_list(prog, text, list)
+            g_last_status
+        None => 0
+
+# ============================================================================
+# Lists
+# ============================================================================
+
+# Runs `list`, leaving its last command's status in `$?`, up to its end or a
+# `break` or `continue`.
+fn run_list(prog: @Program, text: StrView, list: ListId)
+    let pipelines: @Vec<Pipeline> = prog.pipelines(list)
+    var before: ItemEnd = ItemEnd.Next
+    for i in 0..pipelines.len
+        if goes_on(before, g_last_status)
+            g_last_status = run_pipeline(prog, text, @pipelines[i])
+            if g_last_status == INTERRUPTED
+                loops_interrupt()
+            if loops_leaving()
+                return
+        before = pipelines[i].ended
+
+fn run_pipeline(prog: @Program, text: StrView, p: @Pipeline) -> i32
+    if p.stages.len > 1
+        return run_stages(prog, text, @p.stages)
+    if p.ended == ItemEnd.Background
+        let job: Tokens = tokenize(text, p.stages[0].start, command_output)
+        return run_background(@job)
+    run_stage(prog, text, @p.stages[0])
 
 # ============================================================================
 # Entry point
 # ============================================================================
 
-# Runs one item: its status, or `$?` as it was for a blank one.
-fn run_item(tk: @Tokens) -> i32
-    let n: i64 = tokens_len(tk)
-    if tk.ended == ItemEnd.Background
-        return run_background(tk, 0, n)
-    if n > 0
-        return run_pipeline(tk, 0, n)
-    if tk.blank then g_last_status else tk.substituted.unwrap_or(0)
-
-# Runs one input line; returns (and records for `$?`) the last status. A
-# line with a syntax error runs nothing: status 2.
+# Runs one input line, or several; returns (and records for `$?`) the last
+# status. A text with a syntax error runs nothing: status 2.
 pub fn run_line(line: StrView) -> i32
-    match check_line(line)
-        Some(why) =>
-            err_str(why.describe().as_view())
-            g_last_status = SYNTAX_ERROR
-            return SYNTAX_ERROR
-        None => pass
-    var pos: i64 = 0
-    var before: ItemEnd = ItemEnd.Next
-    while pos >= 0
-        let runs: bool = goes_on(before, g_last_status)
-        let item: Tokens = if runs then tokenize(line, pos, command_output) else scan(line, pos)
-        if runs
-            g_last_status = run_item(@item)
-        before = item.ended
-        pos = item.next
-    return g_last_status
+    match parse_text(line)
+        Ok(prog) => run_list(@prog, line, prog.top)
+        Err(why) => refuse_text(why)
+    g_last_status
+
+fn refuse_text(why: LineError)
+    err_str(why.describe().as_view())
+    g_last_status = SYNTAX_ERROR
 
 # ============================================================================
 # $(command)
@@ -619,6 +717,7 @@ fn command_output(line: StrView) -> CommandOutput
     if pid == 0
         os_dup2(ends.write.raw(), fd_stdout().raw())
         ends.close_quiet()
+        loops_reset()
         sys_exit(run_line(line))
     ends.write.close_quiet()
     let text: String = read_output(@ends.read)
@@ -640,7 +739,28 @@ pub fn run_subshell(args: Span<StrView>) -> i32
     g_last_status = parse_int<i32>(args[0], 10).unwrap_or(0)
     for name in args.from(2)
         var_unexport(name)
+    take_params()
     run_line(args[1])
+
+# The arguments the parent shell put in the environment (vars_build_envp_of),
+# made this one's, and hidden from what it runs.
+fn take_params()
+    var given: Vec<String> = vec_new<String>()
+    loop
+        let name: String = string_from_i64(given.len)
+        match var_lookup(name.as_view())
+            Some(value) => given.push(string_from(value))
+            None => break
+        var_unset(name.as_view())
+    if given.len == 0
+        return
+    var words: Vec<StrView> = vec_new<StrView>()
+    for i in 0..given.len
+        words.push(given[i].as_view())
+    let all: Span<StrView> = span_from_vec(@words)
+    match params_set_all(all[0], all.from(1))
+        Ok(_) => pass
+        Err(e) => eprint("rzsh: {e.describe()}\n")
 
 # ============================================================================
 # The rc file: ~/.rzshrc
@@ -654,17 +774,24 @@ pub fn rc_path(home: StrView) -> String
     path.push_str(".rzshrc")
     path
 
-# Run each line of the file at `path` as if typed, in this shell, so its
+# Run the file at `path` in this shell, a command line at a time, so its
 # `export`s stick: an interactive rzsh runs ~/.rzshrc this way before its
-# first prompt. The value is the last line's status; Err when the file
-# can't be read (NoEnt when there is none).
+# first prompt. A command line with a syntax error is the last: what follows
+# may be the rest of a loop. The value is the last command's status; Err when
+# the file can't be read (NoEnt when there is none).
 pub fn run_rc(path: StrView) -> Result<i32, Errno>
-    let text: String = read_file(path)?
-    var rest: StrView = text.as_view()
-    while rest.len > 0
-        let end: i64 = rest.find_byte('\n')
-        run_line(rest.take(end))
-        rest = rest.skip(end + 1)
+    let file: String = without_nuls(read_file(path)?)
+    let text: StrView = file.as_view()
+    var pos: i64 = 0
+    # A `break` in the file ends the loop that sources it, and so the file.
+    while pos >= 0 and not loops_leaving()
+        match parse_command_line(text, pos)
+            Ok(prog) =>
+                run_list(@prog, text, prog.top)
+                pos = prog.next
+            Err(why) =>
+                refuse_text(why)
+                pos = -1
     Ok(g_last_status)
 
 # `rzsh FILE ARGS...`: run the script `args[0]` as run_rc does, with
@@ -688,6 +815,7 @@ fn run_script_child(args: Span<StrView>) -> i32
     vars_clear()
     g_allexport = false
     g_source_depth = 0
+    loops_reset()
     if g_jobs != null
         # A typed local, as in cmd_wait. The jobs are the parent's children.
         let jobs: *Vec<i32> = g_jobs

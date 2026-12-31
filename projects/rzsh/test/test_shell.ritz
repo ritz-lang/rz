@@ -28,6 +28,7 @@ import src.parse {
     Envp, EnvpVars, envp_drop, g_environ, var_set, var_unset, vars_build_envp, vars_build_envp_of,
 }
 import src.shell { rc_path, run_line, run_builtin, run_rc, run_script, run_subshell }
+import src.params { params_set_args }
 import src.subshell { subshell_args }
 
 var g_out: [512]u8
@@ -744,6 +745,7 @@ fn test_subshell_args_carry_the_shell() -> i32
     var_set("Y", "seen", 1)
     var_set("GONE", "no", 0)
     var_unset("GONE")
+    assert params_set_args(["one two"]).is_ok()
     let args: Vec<String> = subshell_args("echo $X $?", 7)
     assert args.len == 5, "an exported or unset variable is not among them"
     assert args[0].as_view().eq("rzsh")
@@ -756,9 +758,11 @@ fn test_subshell_args_carry_the_shell() -> i32
     assert has_entry(entries, "X=a 'b"), "the child is given the unexported variable"
     assert has_entry(entries, "Y=seen"), "and the exported one"
     assert not has_entry(entries, "GONE="), "not an unset one"
+    assert has_entry(entries, "0=rzsh") and has_entry(entries, "1=one two"), "and the arguments"
     envp_drop(@&all)
     var given: Envp = vars_build_envp()
     assert not has_entry(given.entries(), "X="), "a program is not given the unexported one"
+    assert not has_entry(given.entries(), "1="), "nor the arguments"
     envp_drop(@&given)
     0
 
@@ -782,6 +786,23 @@ fn test_run_subshell_takes_up_the_shell() -> i32
         Ok(c) =>
             assert buf_eq(c.output(), "a b 7\n0\n"), "the variables, unexported, and `$?`"
             assert c.status.exit_code == 1, "the line's status"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+fn subshell_reads_arguments() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let env: []StrView = ["PATH=/usr/bin:/bin", "0=me", "1=a b", "2=", "3=c"]
+    g_environ = @env
+    let args: []StrView = ["0", "echo $0 $# \"[$1]\" \"[$2]\" $3 ; env | grep -c ^[0-9]="]
+    run_subshell(@args)
+
+[[test]]
+fn test_run_subshell_takes_up_the_arguments() -> i32
+    match capture(subshell_reads_arguments)
+        Ok(c) =>
+            assert buf_eq(c.output(), "me 3 [a b] [] c\n0\n"), "each its own, and none for a program"
         Err(_) =>
             assert false, "capture"
     0
@@ -944,22 +965,18 @@ fn test_poweroff_refused_is_a_failed_command() -> i32
     0
 
 # ----------------------------------------------------------------------------
-# A bounded wait with no loop: `TEST || sleep 1` tries joined by `;`, then the
-# read. A try after TEST holds returns at once; the read runs whatever TEST
-# found. indium's adele_live script waits for adele's state file this way.
+# A bounded wait: a loop that takes one argument away each second until what
+# it waits for is there, or the arguments run out. indium's adele_live script
+# waits for adele's state file this way.
 
-const WAIT_TRIES: i64 = 4
 const NO_SESSION: StrView = "{\"turn\": \"working\", \"session\": \"\"}\n"
 const SESSION: StrView = "{\"turn\": \"working\", \"session\": \"17984\"}\n"
 
-# WAIT_TRIES tries for a session in `state`, then `cat state`.
+# Up to 3 seconds' wait for a session in `state`, then `cat state`.
 fn wait_line(state: @String) -> String
-    var line: String = string_from("")
-    for _ in 0..WAIT_TRIES
-        line.push_str("grep -qE '\"session\": \"[0-9]+\"' ")
-        line.push_string(state)
-        line.push_str(" || sleep 1; ")
-    line.push_str("cat ")
+    var line: String = string_from("set -- 1 2 3; until grep -qE '\"session\": \"[0-9]+\"' ")
+    line.push_string(state)
+    line.push_str("; do shift || break; sleep 1; done; cat ")
     line.push_string(state)
     line
 
@@ -981,7 +998,7 @@ fn late_writer(state: @String) -> Child
             unreachable("the assert stopped the test")
 
 [[test]]
-fn test_unrolled_wait_shows_what_arrives_while_it_waits() -> i32
+fn test_bounded_wait_shows_what_arrives_while_it_waits() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
     let state: String = sandbox_path("rzsh_wait_late", ".state")
@@ -996,13 +1013,13 @@ fn test_unrolled_wait_shows_what_arrives_while_it_waits() -> i32
     0
 
 [[test]]
-fn test_unrolled_wait_reads_what_is_there_when_nothing_arrives() -> i32
+fn test_bounded_wait_reads_what_is_there_when_nothing_arrives() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
     let state: String = sandbox_path("rzsh_wait_never", ".state")
     expect_write(state.as_view(), NO_SESSION)
     let st: i32 = run(wait_line(@state).as_view())
     let _ = unlink(state.as_view())
-    assert st == 0, "the last try's failure does not stop the read"
+    assert st == 0, "the wait's end does not stop the read"
     assert out_differs(NO_SESSION) == 0, "the read still shows no session"
     0

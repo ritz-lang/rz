@@ -19,8 +19,10 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "projects/harland/tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import shell_session as ss  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 
 class FakeConsole:
@@ -128,36 +130,40 @@ LEASE = b"[resolvd] lease servers: 10.0.2.3:53\r\n"
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("out, want", [
-    (b"cat s\r\nmounted\r\n/> ", ["mounted"]),
-    (LEASE + b"cat s\r\nmounted\r\n/> ", ["mounted"]),
-    (b"cat s\r\n" + LEASE + b"mounted\r\n/> ", ["[resolvd] lease servers: 10.0.2.3:53", "mounted"]),
-    (b"cat s\r\n\x1b[1mmounted\x1b[0m\r\n\r\n/> ", ["mounted"]),
-    (b"cat s\r\nmounted\r\ncat s\r\n/> ", ["mounted", "cat s"]),
-], ids=["echo", "line-before-echo", "line-after-echo", "colours-and-blanks", "repeats-the-command"])
-def test_command_lines_are_what_follows_the_echo(out, want):
-    assert ss.command_lines(out, "cat s") == want
+def test_command_lines_are_what_follows_the_echo():
+    def check(out, want):
+        assert ss.command_lines(out, "cat s") == want
+
+    assert_rows(check, [
+        ("echo", (b"cat s\r\nmounted\r\n/> ", ["mounted"])),
+        ("line-before-echo", (LEASE + b"cat s\r\nmounted\r\n/> ", ["mounted"])),
+        ("line-after-echo", (b"cat s\r\n" + LEASE + b"mounted\r\n/> ",
+                             ["[resolvd] lease servers: 10.0.2.3:53", "mounted"])),
+        ("colours-and-blanks", (b"cat s\r\n\x1b[1mmounted\x1b[0m\r\n\r\n/> ", ["mounted"])),
+        ("repeats-the-command", (b"cat s\r\nmounted\r\ncat s\r\n/> ", ["mounted", "cat s"])),
+    ])
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lines, want, ok", [
-    (["mounted"], ["mounted"], True),
-    (["[resolvd] lease", "mounted"], ["mounted"], True),
-    (["mounted", "[   13.24] kfs: attached"], ["mounted"], True),
-    (["[1] 42"], ["[1] 42"], True),
-    (["[resolvd] lease"], ["mounted"], False),
-    (["locked", "[resolvd] lease"], ["mounted"], False),
-    (["mounted", "rzsh: oops"], ["mounted"], False),
-    (["mounted", "mounted"], ["mounted"], False),
-    (["mounted"], [], False),
-], ids=["exact", "service-first", "kernel-after", "wanted-bracket-line", "only-a-service-line",
-        "wrong-with-service-line", "an-error", "twice", "wanted-nothing"])
-def test_only_a_service_line_is_set_aside_from_an_answer(lines, want, ok):
-    out = b"cmd\r\n" + b"".join(ln.encode() + b"\r\n" for ln in lines) + b"/> "
-    problem = ss.wrong_answer(out, "cmd", want)
-    assert (problem is None) is ok, problem
-    if not ok:
-        assert problem == f"`cmd` printed {lines!r}, not {want!r}"
+def test_only_a_service_line_is_set_aside_from_an_answer():
+    def check(lines, want, ok):
+        out = b"cmd\r\n" + b"".join(ln.encode() + b"\r\n" for ln in lines) + b"/> "
+        problem = ss.wrong_answer(out, "cmd", want)
+        assert (problem is None) is ok, problem
+        if not ok:
+            assert problem == f"`cmd` printed {lines!r}, not {want!r}"
+
+    assert_rows(check, [
+        ("exact", (["mounted"], ["mounted"], True)),
+        ("service-first", (["[resolvd] lease", "mounted"], ["mounted"], True)),
+        ("kernel-after", (["mounted", "[   13.24] kfs: attached"], ["mounted"], True)),
+        ("wanted-bracket-line", (["[1] 42"], ["[1] 42"], True)),
+        ("only-a-service-line", (["[resolvd] lease"], ["mounted"], False)),
+        ("wrong-with-service-line", (["locked", "[resolvd] lease"], ["mounted"], False)),
+        ("an-error", (["mounted", "rzsh: oops"], ["mounted"], False)),
+        ("twice", (["mounted", "mounted"], ["mounted"], False)),
+        ("wanted-nothing", (["mounted"], [], False)),
+    ])
 
 
 INDIUM_TOOLS = REPO / "projects/indium/tools"
