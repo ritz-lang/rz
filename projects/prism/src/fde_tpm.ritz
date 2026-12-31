@@ -1,0 +1,124 @@
+# src/fde_tpm.ritz - the unlock client's TPM: a sealed pool opened with nobody
+# there, and its key sealed again once somebody typed the passphrase.
+#
+# The pool's label holds a TPM record when its owner turned the TPM on
+# (goliath docs/GOLIATH2_FORMAT.md section 12.1). The TPM gives the key back
+# only to the boot it was sealed on; any other boot, and the first one, asks
+# for the passphrase and seals the key to itself.
+#
+# The kernel lends the TPM and takes the record while the pool waits for its
+# key, and not after (harland docs/FULL_DISK_ENCRYPTION.md, "Unlock by TPM"),
+# so the key is sealed before it is installed.
+
+import ritzlib.block { pool_tpm_store, tpm_transact }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import cryptosec.fde_header { Header }
+import cryptosec.fde_unlock { CipherKey, UnlockError, pool_cipher_key }
+import cryptosec.tpm_seal { SealedKey, TpmRecord, tpm_seal, tpm_unseal }
+import cryptosec.tpm_wire { PcrSet, TpmError, TpmLink, TpmLinkError }
+
+# What a boot is, to the TPM: the firmware (0), the drivers it loaded (2), the
+# boot loader (4), Secure Boot's keys (7), and what Harland's loader and
+# kernel measured: the kernel, the initramfs, the command line, the root (9).
+pub const BOOT_PCRS: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 7) | (1 << 9)
+
+# A pool whose owner turned the TPM on.
+pub struct PoolTpm
+    pool_id: [16]u8
+    record: TpmRecord
+
+# Why the TPM did not open the pool.
+pub enum TpmOpenError
+    Tpm(TpmError)
+    # It gave a key, and not the pool's.
+    Key(UnlockError)
+
+impl TpmOpenError
+    pub fn message(self: TpmOpenError) -> StrView
+        match self
+            TpmOpenError.Tpm(e) => e.message()
+            TpmOpenError.Key(e) => e.message()
+
+    # True when a key is sealed, to another boot than this one.
+    pub fn is_boot_changed(self: TpmOpenError) -> bool
+        match self
+            TpmOpenError.Tpm(e) =>
+                match e
+                    TpmError.BootChanged => true
+                    _ => false
+            TpmOpenError.Key(_) => false
+
+# Why the key was not sealed to this boot.
+pub enum TpmSealError
+    Tpm(TpmError)
+    Key(UnlockError)
+    # The kernel did not store the record.
+    Store(Errno)
+
+impl TpmSealError
+    # Stable text for the serial log; Store's errno is the caller's to print.
+    pub fn message(self: TpmSealError) -> StrView
+        match self
+            TpmSealError.Tpm(e) => e.message()
+            TpmSealError.Key(e) => e.message()
+            TpmSealError.Store(_) => "the pool's labels were not written"
+
+# Where a pool's TPM record is kept.
+pub trait RecordStore
+    fn store(self: @&Self, record: [u8]) -> Result<(), Errno>
+
+# The machine's TPM and the pool's labels, through the kernel: needs
+# CAP_TYPE_BLOCK with WRITE.
+pub struct KernelTpm
+
+impl TpmLink for KernelTpm
+    fn transact(self: @&KernelTpm, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        match tpm_transact(command, response)
+            Ok(n) => Ok(n)
+            Err(why) =>
+                match why
+                    Errno.NoDev => Err(TpmLinkError.Absent)
+                    Errno.Perm => Err(TpmLinkError.Denied)
+                    _ => Err(TpmLinkError.Failed)
+
+impl RecordStore for KernelTpm
+    fn store(self: @&KernelTpm, record: [u8]) -> Result<(), Errno>
+        pool_tpm_store(record)
+
+# The key of the pool `tpm` is of, whose keyslots `header` holds, as this
+# boot's TPM gives it.
+pub fn tpm_open<L: TpmLink>(
+    link: @&L, tpm: @PoolTpm, header: @Header,
+) -> Result<CipherKey, TpmOpenError>
+    match tpm_unseal(link, @tpm.record)
+        Ok(sealed) =>
+            match pool_cipher_key(header, @sealed.bytes)
+                Ok(key) => Ok(key)
+                Err(e) => Err(TpmOpenError.Key(e))
+        Err(e) => Err(TpmOpenError.Tpm(e))
+
+# Seal `key`, the key of the pool `tpm` is of, to this boot, and keep the
+# record.
+pub fn tpm_keep<M: TpmLink + RecordStore>(
+    machine: @&M, tpm: @PoolTpm, key: @CipherKey,
+) -> Result<(), TpmSealError>
+    var bytes: [32]u8 = [0; 32]
+    let view: [u8] = @bytes
+    defer view.secure_zero()
+    match key.copy_to(view)
+        Ok(_) => pass
+        Err(e) => return Err(TpmSealError.Key(e))
+    match tpm_seal(machine, @tpm.record, tpm.pool_id, PcrSet.of(BOOT_PCRS), @bytes)
+        Ok(record) => store_record(machine, @record)
+        Err(e) => Err(TpmSealError.Tpm(e))
+
+fn store_record<M: RecordStore>(machine: @&M, record: @TpmRecord) -> Result<(), TpmSealError>
+    let encoded = record.encode()
+    match machine.store(@encoded)
+        Ok(_) => Ok(())
+        Err(e) => Err(TpmSealError.Store(e))

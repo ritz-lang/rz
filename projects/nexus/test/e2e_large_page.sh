@@ -78,6 +78,9 @@ cleanup() {
     rm -rf "$TMP" "$SOCK_DIR"
 }
 trap cleanup EXIT
+# Exit from a trap, between commands: with none, bash runs cleanup inside its
+# signal handler, where `wait` can hang for ever.
+trap 'exit 1' TERM INT
 
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }

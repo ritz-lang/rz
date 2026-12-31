@@ -31,7 +31,8 @@ import boot_abi.handoff {
     HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL, HARLAND_BOOT_FLAG_SMP_USER,
     HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NETD_BUSY, HARLAND_BOOT_FLAG_NIC_MSI,
     HARLAND_BOOT_FLAG_HDA_POLL, HARLAND_BOOT_FLAG_TSC_NO_PIT,
-    HARLAND_BOOT_FLAG_CRASH_EXPORT, HARLAND_BOOT_FLAG_CRASH_USB, HARLAND_BOOT_FLAG_KERNEL_LOG
+    HARLAND_BOOT_FLAG_CRASH_EXPORT, HARLAND_BOOT_FLAG_CRASH_USB, HARLAND_BOOT_FLAG_KERNEL_LOG,
+    HARLAND_BOOT_FLAG_MEASURED
 }
 import boot_abi.efi_mem { handoff_mem_type }
 import boot_abi.elf64 { Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym, ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_LOAD, SHT_SYMTAB }
@@ -41,6 +42,7 @@ import boot_abi.splash {
 }
 import boot_abi.load_range {
     LoadRange, ImagePart, load_range_empty, LOAD_PAGE_SIZE, HIGHER_HALF_BASE }
+import boot_abi.measure { MANIFEST_BYTES, TCG2_EVENT_BYTES, boot_manifest, tcg2_event }
 import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
 import ritzlib.result
@@ -2239,6 +2241,61 @@ pub fn ritz_platform_fatal(msg: *u8, len: i64, status: i32)
             hlt
 
 # ============================================================================
+# Measured boot
+# ============================================================================
+
+# EFI_TCG2_PROTOCOL {607F766C-7455-42BE-930B-E4D76DB2720F}
+var tcg2_guid: EfiGuid = EfiGuid {
+    data1: 0x607F766C,
+    data2: 0x7455,
+    data3: 0x42BE,
+    data4: [0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F],
+}
+
+# The protocol's functions, up to the one the loader calls.
+[[packed]]
+struct EfiTcg2Protocol
+    get_capability: *u8
+    get_event_log: *u8
+    hash_log_extend_event: *u8
+
+# Hash the `size` bytes at `addr` and extend the TPM with them, as `name` in
+# the firmware's event log.
+fn measure(tcg2: *EfiTcg2Protocol, name: StrView, addr: u64, size: u64) -> bool
+    let event: [TCG2_EVENT_BYTES]u8 = tcg2_event(name)
+    let extend: EfiFn5 = tcg2.hash_log_extend_event as EfiFn5
+    let status: u64 = extend(tcg2 as u64, 0, addr, size, @event[0] as u64)
+    if status != EFI_SUCCESS
+        note("    Measuring ")
+        note(name)
+        note(" failed: ")
+        note_hex(status)
+        note("\n")
+    status == EFI_SUCCESS
+
+# Measure what was read from the boot volume (boot_abi/src/measure.ritz), and
+# tell the kernel so when every step worked. Without an initramfs the kernel
+# would run one from a disk nobody measured, so that boot counts as unmeasured.
+fn measure_boot()
+    var iface: u64 = 0
+    if efi_locate_protocol(@tcg2_guid, 0, @iface) != EFI_SUCCESS
+        note("    No TPM: this boot is not measured\n")
+        return
+    let tcg2: *EfiTcg2Protocol = iface as *EfiTcg2Protocol
+    if initramfs_size == 0 or not measure(tcg2, "kernel", kernel_buffer as u64, kernel_size)
+        return
+    if not measure(tcg2, "initramfs", initramfs_addr, initramfs_size)
+        return
+    if cmdline_size > 0 and not measure(tcg2, "cmdline", cmdline_addr, cmdline_size)
+        return
+    let manifest: [MANIFEST_BYTES]u8 = boot_manifest(
+        kernel_size, initramfs_size, cmdline_size, boot_flags,
+    )
+    if measure(tcg2, "manifest", @manifest[0] as u64, MANIFEST_BYTES as u64)
+        boot_flags = boot_flags | HARLAND_BOOT_FLAG_MEASURED
+        stage("boot measured into the TPM")
+
+# ============================================================================
 # EFI Main Entry Point
 # ============================================================================
 
@@ -2290,6 +2347,7 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
             return 1
         KernelLoad.Loaded =>
             stage("kernel.elf and initramfs read")
+            measure_boot()
             if parse_and_load_elf() != 0
                 conout_say("harland loader FATAL: the kernel ELF could not be loaded\n")
                 note("FATAL: Failed to parse/load kernel ELF\n")

@@ -189,3 +189,23 @@ part 2b):
 and with no serial port or display, for a boot script's
 `mapfile -t qemu < <(...)`; `print-shell-qemu` is its plain-disk twin.
 `projects/ritz/tools/test_ci_indium_fde.py` pins both.
+
+## The TPM boot test
+
+```sh
+make -C projects/indium tpm-boot-test
+```
+
+`tools/test_tpm_boot.sh` (a step of the gate) boots a sealed pool whose TPM is
+turned on (`goliath2 tpm on`) into Prism, on the same machine with QEMU's
+`tpm-crb` and `swtpm` as the TPM. It prints `SKIP (tpm)` and exits 0 on a
+machine with no `swtpm`.
+
+| Boot | Must happen |
+|---|---|
+| `enrol` | nothing is sealed yet: the passphrase is typed, and the key is sealed |
+| `unattended` | the greeter's login with no prompt and nobody typing |
+| `changed-kernel` | `kernel.elf` with one byte changed, its size the same: the TPM keeps the key, and the passphrase opens the pool |
+| `updated-kernel` | that kernel again: unattended |
+| `changed-system` | the first kernel and a root pool with one file more under the same id: the TPM keeps the key |
+| `other-tpm` | the first disks beside another TPM: it refuses, and the passphrase opens the pool |

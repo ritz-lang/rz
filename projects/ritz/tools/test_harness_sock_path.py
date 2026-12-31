@@ -22,7 +22,6 @@ the limit; neither needs a built server:
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import textwrap
@@ -103,7 +102,7 @@ def test_e2e_large_page_socket_fits_sun_path_under_long_tmpdir(tmp_path):
                  NEXUS=str(bins / "nexus"), E2E_VALET_ARGV=str(argv_file)),
     )
     assert "zeus socket never appeared" not in r.stderr, r.stderr
-    assert r.returncode == -signal.SIGTERM or r.returncode == 128 + signal.SIGTERM, (r.returncode, r.stderr)
+    assert r.returncode == 1, (r.returncode, r.stderr)
     argv = argv_file.read_text().split("\n")
     sock = argv[argv.index("--zeus-socket") + 1]
     assert len(os.fsencode(sock)) <= SUN_PATH_MAX, sock

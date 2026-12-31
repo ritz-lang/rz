@@ -1,0 +1,128 @@
+# A sealed pool's TPM record on simulated devices: turned on only by who has
+# the machine key and a passphrase to fall back on, stored in every label of
+# every device, and gone when it is turned off.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import cryptosec.fde_format { pool_keyslots }
+import cryptosec.fde_header { KdfParams, MasterKey }
+import cryptosec.tpm_seal { TPM_RECORD_BYTES, TpmRecord }
+import goliath.format { LABEL_COUNT }
+import goliath.label { PoolLabel, label_verify }
+import goliath.pool { pool_format }
+import goliath.pool_key { MachineKey }
+import goliath.pool_keyslots { pool_keyslots_write, pool_unlock }
+import goliath.pool_mount { pool_label }
+import goliath.pool_tpm { PoolTpmError, pool_tpm_off, pool_tpm_on, pool_tpm_store }
+import goliath.uberblock_ring { LabelDevice, label_byte }
+import test.support.sealed_pool { machine_key, sealed_set }
+import test.support.sim_labels { SimLabels, sim_labels }
+import test.support.sim_pool { pool_options, pool_sectors }
+
+const PASSPHRASE: StrView = "correct horse battery staple"
+const KEY: [32]u8 = [0x5A; 32]          # what machine_key() holds
+
+# A sealed pool of `devices` devices that PASSPHRASE opens.
+[[test_helper]]
+fn locked_set(devices: i64) -> Vec<SimLabels>
+    let devs: Vec<SimLabels> = sealed_set(devices)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let master: MasterKey = MasterKey.from_bytes(KEY)
+    let id: [16]u8 = pool_label<SimLabels>(set).unwrap().pool_id
+    let cost: KdfParams = KdfParams.new(64, 1, 1).unwrap()
+    let slots = pool_keyslots(id, @master, PASSPHRASE.as_bytes(), cost).unwrap()
+    assert pool_keyslots_write<SimLabels>(set, @slots.header).is_ok(), "the keyslots"
+    devs
+
+[[test_helper]]
+fn label_of(dev: @&SimLabels, l: i64) -> PoolLabel
+    var block: [4096]u8 = [0; 4096]
+    assert dev.read_at(label_byte(dev.byte_count(), l).unwrap(), @block).is_ok(), "the label reads"
+    label_verify(@block).unwrap()
+
+[[test_helper]]
+fn assert_refused(done: Result<(), PoolTpmError>, want: StrView)
+    match done
+        Ok(_) => assert false, "refused"
+        Err(why) =>
+            let text = why.message()
+            eprint("refused: {text.as_view()}\n")
+            assert text.as_view().contains(want), "named"
+
+[[test]]
+fn test_tpm_on_marks_every_label_and_the_passphrase_still_opens() -> i32
+    let devs: Vec<SimLabels> = locked_set(2)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert pool_tpm_on<SimLabels>(set, @machine_key()).is_ok(), "turned on"
+    for d in 0..2
+        for l in 0..LABEL_COUNT
+            let label: PoolLabel = label_of(@&set[d], l)
+            assert label.wants_tpm(), "every label"
+            let record: TpmRecord = label.tpm_record().unwrap()
+            assert record.is_consented(label.pool_id, @KEY), "made with the machine key"
+            assert not record.is_sealed(), "nothing sealed yet"
+    assert pool_unlock<SimLabels>(set, PASSPHRASE.as_bytes()).is_ok(), "the passphrase"
+    0
+
+[[test]]
+fn test_tpm_on_needs_the_pools_own_key() -> i32
+    let devs: Vec<SimLabels> = locked_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert_refused(pool_tpm_on<SimLabels>(set, @MachineKey.new([0x66; 32])), "master key")
+    assert not label_of(@&set[0], 0).wants_tpm(), "nothing written"
+    0
+
+[[test]]
+fn test_tpm_on_needs_a_passphrase_to_fall_back_on() -> i32
+    let devs: Vec<SimLabels> = sealed_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert_refused(pool_tpm_on<SimLabels>(set, @machine_key()), "no passphrase")
+    0
+
+[[test]]
+fn test_tpm_needs_a_sealed_pool() -> i32
+    var devs: Vec<SimLabels> = vec_new<SimLabels>()
+    devs.push(sim_labels(pool_sectors(1)))
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert pool_format<SimLabels>(set, @pool_options()).is_ok(), "format"
+    assert_refused(pool_tpm_on<SimLabels>(set, @machine_key()), "not sealed")
+    assert_refused(pool_tpm_off<SimLabels>(set), "not sealed")
+    0
+
+[[test]]
+fn test_tpm_store_replaces_the_record_and_only_that() -> i32
+    let devs: Vec<SimLabels> = locked_set(2)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert pool_tpm_on<SimLabels>(set, @machine_key()).is_ok(), "turned on"
+    let other: [TPM_RECORD_BYTES]u8 = TpmRecord.waiting([0x77; 16], @KEY).encode()
+    assert pool_tpm_store<SimLabels>(set, @other).is_ok(), "stored"
+    for d in 0..2
+        for l in 0..LABEL_COUNT
+            assert label_of(@&set[d], l).tpm[10] == other[10], "the new record, in every label"
+    assert pool_unlock<SimLabels>(set, PASSPHRASE.as_bytes()).is_ok(), "the keyslots stay"
+    0
+
+[[test]]
+fn test_tpm_store_refuses_junk_and_a_pool_that_is_off() -> i32
+    let devs: Vec<SimLabels> = locked_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let good: [TPM_RECORD_BYTES]u8 = TpmRecord.waiting([0x77; 16], @KEY).encode()
+    assert_refused(pool_tpm_store<SimLabels>(set, @good), "does not use a TPM")
+    assert not label_of(@&set[0], 0).wants_tpm(), "a store turns nothing on"
+    let junk: [TPM_RECORD_BYTES]u8 = [0xEE; TPM_RECORD_BYTES]
+    assert_refused(pool_tpm_store<SimLabels>(set, @junk), "damaged")
+    0
+
+[[test]]
+fn test_tpm_off_takes_the_record_out() -> i32
+    let devs: Vec<SimLabels> = locked_set(1)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    assert pool_tpm_on<SimLabels>(set, @machine_key()).is_ok(), "on"
+    assert pool_tpm_off<SimLabels>(set).is_ok(), "off"
+    for l in 0..LABEL_COUNT
+        let label: PoolLabel = label_of(@&set[0], l)
+        assert not label.wants_tpm(), "no bit"
+        assert label.tpm[0] == 0 and label.tpm[1] == 0, "no record"
+    0
