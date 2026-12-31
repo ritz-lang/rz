@@ -149,20 +149,43 @@ def test_log_out_takes_the_logout_lines_in_any_order_but_the_prompt_last():
 OPENED_JIMMY = b"[   23.284406] kfs: /home/jimmy: its own dataset now, 0 files moved in, 38 ms\r\n"
 SHELL_UP = b"session: job 4 console\r\nsession: shell is pid 354\r\n\r\nrzsh\r\n\r\n~> "
 STARTED_4 = b"login: session job 4 started\r\n"
+# The first command after the login, as the guest echoes and answers it.
+CAT = "cat /home/jimmy/keepsake"
+CAT_SAYS = CAT.encode() + b"\r\nstill-here-after-the-reboot\r\n~> "
 
 
-def _log_in(guest_says: bytes) -> tuple[str | None, str, bytes]:
+def _log_in(guest_says: bytes, later: bytes = b"",
+            then_cat: bool = False) -> tuple[str | None, str, bytes]:
     """What log_in made of a guest that printed `guest_says` after the
-    password: the job, the PASS and FAIL lines, and what it left unread."""
+    password, and `later` only once the console had read that: the job, the
+    PASS and FAIL lines, and what it left unread. With then_cat, the first
+    command runs too (the guest's answer, CAT_SAYS, ends `later` or follows
+    guest_says) and its check is among the lines."""
     import contextlib
     import login_session
     con, guest = _pair()
     session = login_session.Session(con, LOGOUT_TIMEOUT_S, 1, "jimmy", "jimmy", "new",
                                     None, None, None)
     guest.sendall(b"password: " + OPENED_JIMMY + guest_says)
+    if later:
+        # The console's first read takes all of guest_says; `later` is in
+        # the socket only after it, so no read can join the two.
+        first_recv = con._recv
+
+        def recv_then_say_the_rest() -> bool:
+            con._recv = first_recv
+            got = first_recv()
+            guest.sendall(later)
+            return got
+        con._recv = recv_then_say_the_rest
+    elif then_cat:
+        guest.sendall(CAT_SAYS)
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         job = session.log_in("jimmy", login_session.MADE)
+        if then_cat and job is not None:
+            session.run_line(CAT, lambda p: p == ["still-here-after-the-reboot"],
+                             "the first command's output")
     return job, printed.getvalue(), con.buf
 
 
@@ -181,6 +204,16 @@ def _login_after_the_shells_prompt_passes_and_is_read():
     assert STARTED_4 not in left, left
 
 
+def _first_command_passes(guest_says: bytes, later: bytes = b""):
+    # The first command's output is its own: no line end that login's line
+    # left behind, so its echo does not read as output (train 78422f771ead
+    # login boot, line 23786).
+    job, printed, _ = _log_in(guest_says, later, then_cat=True)
+    assert job == "4", printed
+    assert "FAIL" not in printed, printed
+    assert f"PASS: `{CAT}`: the first command's output" in printed, printed
+
+
 def _no_login_line_fails():
     job, printed, _ = _log_in(SHELL_UP)
     assert job is None, printed
@@ -194,6 +227,14 @@ def test_log_in_takes_logins_line_and_the_shells_prompt_in_any_order():
         ("login's line before the shell passes", (_login_before_the_shell_passes,)),
         ("login's line after the shell's prompt passes, and is read",
          (_login_after_the_shells_prompt_passes_and_is_read,)),
+        ("login's line before the shell, then the first command passes",
+         (lambda: _first_command_passes(STARTED_4 + SHELL_UP),)),
+        ("login's line after the prompt, its line end in the same read, "
+         "then the first command passes",
+         (lambda: _first_command_passes(SHELL_UP + STARTED_4),)),
+        ("login's line after the prompt, its line end in a later read, "
+         "then the first command passes",
+         (lambda: _first_command_passes(SHELL_UP + STARTED_4[:-2], STARTED_4[-2:] + CAT_SAYS),)),
         ("no login line fails", (_no_login_line_fails,)),
     ])
 

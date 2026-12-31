@@ -97,7 +97,10 @@ PASSWORD_PROMPT = b"password: "
 REFUSAL = b"Login incorrect"
 # authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
 REJECT_DELAY = 1.0
-STARTED = re.compile(rb"login: session job (\d+) started")
+# login's whole line, its line end too: when it comes after the shell's
+# prompt, a match that stopped short would leave the line end to open the
+# next command's output, and that command's echo would read as output.
+STARTED = re.compile(rb"login: session job (\d+) started\r?\n")
 SESSION = re.compile(rb"session: job (\d+) console")
 SHELL = re.compile(rb"session: shell is pid (\d+)")
 NO_HOME = re.compile(rb"session: cannot enter (\S+): [^;\r\n]+; starting in /\r?\n")
@@ -361,7 +364,7 @@ class Session:
         if not self.check(self.answer(name, name) is not None,
                           f"login asks for {name}'s password", self.con.buf):
             return
-        out = self.expect(PROMPT)
+        out = self.until_logged_in()
         if not self.check(out is not None, f"{name}, whose home can't be entered, gets a prompt",
                           self.con.buf):
             return
@@ -414,7 +417,7 @@ class Session:
         if not self.check(self.answer(self.user, self.password) is not None,
                           "login asks for the password again", self.con.buf):
             return 1
-        out = self.expect(PROMPT)
+        out = self.until_logged_in()
         if not self.check(out is not None, f"{self.user}/{self.password} logs in to an rzsh prompt",
                           self.con.buf):
             return 1
@@ -534,15 +537,22 @@ class Session:
         self.run_line(f"cat {tmp}/note", lambda p: p == [SCRATCH_TEXT], "reads it back")
         self.refused("/tmp", NOT_IN_VIEW, "the shared /tmp is not in the session's view")
 
+    def until_logged_in(self) -> bytes | None:
+        """Everything up to login's line (STARTED, through its line end) and
+        the first prompt of the session's shell, whichever comes last; None
+        when either did not come. login says its line once authd has
+        answered, and the shell of the session authd started may prompt
+        first."""
+        out, _ = self.con.expect_all([STARTED, PROMPT], self.timeout)
+        return out
+
     def log_in(self, user: str, state: str) -> str | None:
         """Log `user` in at the waiting prompt (the password is the name):
         the session's job, or None when no shell came."""
         if not self.check(self.answer(user, user) is not None,
                           f"login asks for {user}'s password", self.con.buf):
             return None
-        # login says its line once authd has answered, and the shell of the
-        # session authd started may prompt first: take both, in either order.
-        out, _ = self.con.expect_all([STARTED, PROMPT], self.timeout)
+        out = self.until_logged_in()
         started = STARTED.search(out or b"")
         if not self.check(started is not None, f"{user} logs in to an rzsh prompt",
                           out or self.con.buf):
