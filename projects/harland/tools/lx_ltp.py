@@ -2,9 +2,11 @@
 
 lx_ltp.tsv is the subset: the programs for the calls lx implements that
 finish clean on Linux, as LTP's runtest/syscalls names them. A row is the
-name and the checks that pass on Linux, or the name, `skip` and why the
-program has nothing to check in a guest. A program that ends otherwise needs
-a known-failures/ entry (lx_gate.py)."""
+name and the checks that pass on Linux; or the name, `skip` and why the
+program has nothing to check in a guest; or the name, the checks that pass
+on Linux, the checks that pass in a guest and why the guest's run stops
+there, at one TCONF, as when it asks for a protocol lx has not. A program
+that ends otherwise needs a known-failures/ entry (lx_gate.py)."""
 import argparse
 import os
 import re
@@ -12,6 +14,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import lx_gate
 import lx_hosted
@@ -31,17 +34,38 @@ ACCOUNTS = {
 ENVIRONMENT = {"LTP_COLORIZE_OUTPUT": "n", "LTPROOT": "/"}
 
 
+class Cut(NamedTuple):
+    """A program whose guest run passes `lx` of Linux's `linux` checks, then
+    skips the rest at one TCONF."""
+    linux: int
+    lx: int
+
+
+def cut_row(fields):
+    """The Cut that `linux, lx, why` give, or None when they are not one."""
+    if len(fields) != 3 or not fields[2] or not all(f.isdigit() for f in fields[:2]):
+        return None
+    linux, lx = int(fields[0]), int(fields[1])
+    return Cut(linux, lx) if 0 < lx < linux else None
+
+
 def table(text):
-    """lx_ltp.tsv's rows: {name: checks passed on Linux, or SKIP}."""
+    """lx_ltp.tsv's rows: {name: checks passed on Linux, SKIP or a Cut}."""
     rows = {}
     for line in text.splitlines():
         name, result, *why = line.split("\t") if "\t" in line else (line, "")
         counted = result.isdigit() and int(result) > 0 and not why
         skipped = result == SKIP and len(why) == 1 and why[0]
-        if name in rows or not (counted or skipped):
+        cut = cut_row([result, *why])
+        if name in rows or not (counted or skipped or cut):
             raise ValueError(f"bad row: {line}")
-        rows[name] = SKIP if skipped else int(result)
+        rows[name] = cut or (SKIP if skipped else int(result))
     return rows
+
+
+def linux_want(want):
+    """How a row's program ends on Linux: a Cut runs every check there."""
+    return want.linux if isinstance(want, Cut) else want
 
 
 def commands(listed, names):
@@ -62,9 +86,20 @@ def passes(output):
     return int(counts[0])
 
 
+def cut_short(output):
+    """The checks a run passed before one TCONF skipped the rest; None for
+    any other run."""
+    counts = re.findall(r"^Summary:\npassed +(\d+)\nfailed +0\nbroken +0\nskipped +1\nwarnings +0$", output, re.M)
+    if len(counts) != 1 or re.search(r"\b(TBROK|TFAIL|TWARN):", output):
+        return None
+    return int(counts[0]) if len(re.findall(r"\bTCONF:", output)) == 1 else None
+
+
 def ended_as(want, output, code):
     if want == SKIP:
         return code == TCONF
+    if isinstance(want, Cut):
+        return code == 0 and cut_short(output) == want.lx
     return code == 0 and passes(output) == want
 
 
@@ -139,8 +174,8 @@ def linux(rows, words, built):
             env = dict(os.environ, **ENVIRONMENT, TMPDIR=scratch, PATH=f"{path.parent}:{os.environ['PATH']}")
             ran = subprocess.run([path, *args], cwd=scratch, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIMIT)
-        if not ended_as(want, ran.stdout.decode(errors="replace"), ran.returncode):
-            wrong.append(f"{name}: not {want} passes, exit {ran.returncode}")
+        if not ended_as(linux_want(want), ran.stdout.decode(errors="replace"), ran.returncode):
+            wrong.append(f"{name}: not {linux_want(want)} passes, exit {ran.returncode}")
     return wrong
 
 
