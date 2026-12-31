@@ -1,0 +1,72 @@
+# What a user's file or a user's install may not do to svcd, which holds the
+# whole tree and supervises everyone's services.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc_abi.svc_admin { ADMIN_INSTALL, allows, grant_word }
+import svc_install { Installs, PENDING_MS, Package, Proposer, installable, installs_new }
+import svc_user_manifest { parse_user_manifest }
+
+const AARON: u32 = 1000
+const WEB: StrView = "name = \"web\"\nexec = \"/home/aaron/web\"\n"
+const ANY_SERVICE: u16 = 7
+
+[[test_helper]]
+fn is_refused(more: StrView) -> bool
+    var text: String = string_from(WEB)
+    text.push_str(more)
+    parse_user_manifest(text.as_view()).is_err()
+
+# A stop in the parser would end the supervisor of every service.
+[[test]]
+fn test_a_user_manifest_refuses_numbers_past_what_svcd_counts_in() -> i32
+    for key in ["memory_mib", "cpu_weight", "procs_max", "health_ms", "drain_ms"]
+        for value in ["9223372036854775807", "-9223372036854775808", "-1", "0", "99999999999999999999"]
+            var line: String = string_new()
+            format_into(@&line, "control = true\n{key} = {value}\n")
+            assert is_refused(line.as_view()), "a number out of range"
+    0
+
+[[test]]
+fn test_a_user_manifest_refuses_endless_nesting() -> i32
+    var line: String = string_from("args = ")
+    for _ in 0..30000
+        line.push('[')
+    assert is_refused(line.as_view()), "deeper than the parser goes"
+    0
+
+[[test_helper]]
+fn proposes(installs: @&Installs, extra: StrView, now_ms: i64)
+    var text: String = string_from("name = \"web\"\nexec = \"/bin/web\"\n")
+    text.push_str(extra)
+    match installable(text.as_view())
+        Ok(manifest) =>
+            let package = Package {
+                manifest: manifest, text: text, binary: string_new(), signed: string_new(),
+            }
+            let held = installs.propose(package, Proposer.Account(AARON), now_ms)
+            assert held.is_ok(), "pending"
+        Err(_) =>
+            assert false, "it can be installed"
+
+# An elevated shell keeps its right to approve `web` after the install it was
+# given for has lapsed.
+[[test]]
+fn test_an_old_approval_refuses_another_package_of_the_name() -> i32
+    var installs: Installs = installs_new()
+    proposes(@&installs, "", 0)
+    let _ = installs.read("web", 0)
+    assert installs.grant("web", 0), "the first was approved"
+    proposes(@&installs, "spawns = true\n", PENDING_MS)
+    assert installs.take("web", PENDING_MS).is_none(), "the second was not"
+    assert not installs.grant("web", PENDING_MS), "nor can it be before it was read"
+    0
+
+[[test]]
+fn test_a_right_to_one_install_refuses_every_other() -> i32
+    let word: u32 = grant_word(ADMIN_INSTALL, Some(ANY_SERVICE))
+    assert not allows(word, ADMIN_INSTALL, None), "it is no installer's"
+    assert not allows(word, ADMIN_INSTALL, Some(ANY_SERVICE + 1)), "nor another service's"
+    0

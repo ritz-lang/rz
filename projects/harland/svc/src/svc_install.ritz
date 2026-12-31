@@ -1,0 +1,261 @@
+# svc_install: installing a service (docs/SUPERVISOR.md 21.5). Anyone may
+# propose one that is signed; nothing of it runs or is written until it is
+# approved, which takes the `install` right. Between the two it is pending,
+# in svcd's memory, for PENDING_MS.
+#
+# Its approver reads what it asks for from svcd. A pending install that has
+# been read can't be replaced, and only one read and then granted, which
+# svcd does when it mints the right to approve it, can be approved: what is
+# installed is what was read.
+#
+# Pure: test/test_svc_install.ritz runs it on the host.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlError, TomlValue, toml_parse }
+import svc_manifest { Managed, Manifest, ManifestError, login_service, parse_manifest }
+
+pub const PENDING_MS: i64 = 600000
+# The most installs that are pending at once: svcd holds each one's binary.
+const PENDING_MAX: i64 = 4
+
+# A service to install: its manifest, its binary and their signed index.
+pub struct Package
+    manifest: Manifest
+    text: String
+    binary: String
+    signed: String
+
+# Why a manifest is not one of a service that can be installed.
+pub enum InstallError
+    Manifest(ManifestError)
+    KernelManaged
+    LoginService(String)        # a name svcd trusts with every account's logins
+
+impl InstallError
+    pub fn describe(self: @InstallError) -> String
+        match *self
+            Manifest(e) => e.describe()
+            KernelManaged => string_from("the kernel runs a `managed` service: it is the image's")
+            LoginService(name) =>
+                var out: String = string_new()
+                format_into(@&out, "{name.as_view()} is the name of a login service, ")
+                out.push_str("which is the image's")
+                out
+
+# The manifest `text` of a service that can be installed. Its layer is the
+# one it is installed to, so it can't have what only the image may give.
+pub fn installable(text: StrView) -> Result<Manifest, InstallError>
+    let manifest: Manifest = match parse_manifest(text, ConfigLayer.Persistent)
+        Ok(m) => m
+        Err(e) => return Err(InstallError.Manifest(e))
+    match manifest.managed
+        Kernel => return Err(InstallError.KernelManaged)
+        Supervisor => pass
+    if login_service(manifest.name.as_view()).is_some()
+        return Err(InstallError.LoginService(manifest.name.clone()))
+    Ok(manifest)
+
+# What `text`, a manifest that parses, has svcd give its service, a line for
+# each: what its approver decides on.
+pub fn asks_of(text: StrView) -> Vec<String>
+    var asks: Vec<String> = vec_new<String>()
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(_) => return asks
+    match doc.get("cap")
+        Some(caps) =>
+            let tables: Span<TomlValue> = caps.items()
+            for i in 0..tables.len
+                asks.push(printable(cap_line(@tables[i]).as_view()))
+        None => pass
+    match doc.get("serves")
+        Some(names) =>
+            let served: Span<TomlValue> = names.items()
+            for i in 0..served.len
+                var line: String = string_from("serve ")
+                line.push_str(served[i].get_string().unwrap_or(""))
+                asks.push(printable(line.as_view()))
+        None => pass
+    match doc.get("spawns")
+        Some(flag) =>
+            if flag.get_bool().unwrap_or(false)
+                asks.push(string_from("start programs"))
+        None => pass
+    asks
+
+# `line` as one a prompt can show and a describe can quote: anything but
+# plain text in it is a `?`.
+fn printable(line: StrView) -> String
+    var out: String = string_new()
+    for b in line
+        out.push(if b < ' ' or b > '~' or b == '"' or b == '\\' then '?' else b)
+    out
+
+# The keys that say what a cap reaches: at most one of them is there, but
+# for a `path` a kind has no use for.
+const SCOPE_KEYS: []StrView = ["path", "class", "address", "service"]
+
+# "namespace /: read list", "connect svcd.admin: view".
+fn cap_line(table: @TomlValue) -> String
+    var line: String = string_new()
+    line.push_str(field_text(table, "kind"))
+    var is_scoped: bool = false
+    for key in SCOPE_KEYS
+        let scope: StrView = field_text(table, key)
+        if not scope.is_empty()
+            format_into(@&line, " {scope}")
+            is_scoped = true
+    if not is_scoped and field_text(table, "kind").eq("device")
+        line.push_str(" net")      # the class of a manifest that names none
+    match table.get_field("rights")
+        Some(rights) =>
+            let words: Span<TomlValue> = rights.items()
+            for i in 0..words.len
+                let mark: StrView = if i == 0 then ": " else " "
+                line.push_str(mark)
+                line.push_str(words[i].get_string().unwrap_or(""))
+        None => pass
+    line
+
+fn field_text(table: @TomlValue, key: StrView) -> StrView
+    match table.get_field(key)
+        Some(v) => v.get_string().unwrap_or("")
+        None => ""
+
+# How near a pending install is to being approved.
+enum Stage
+    Proposed                    # nobody was told what it asks for
+    Read
+    Granted                     # and the right to approve it was given
+
+struct Pending
+    package: Package
+    by: Proposer
+    until_ms: i64
+    stage: Stage
+
+# Who proposes an install.
+pub enum Proposer
+    Account(u32)                # by its id
+    Installer                   # who may approve one, and so approves of this
+
+impl Proposer
+    fn is(self: @Proposer, other: @Proposer) -> bool
+        match *self
+            Installer =>
+                match *other
+                    Installer => true
+                    Account(_) => false
+            Account(a) =>
+                match *other
+                    Account(b) => a == b
+                    Installer => false
+
+pub struct Installs
+    pending: Vec<Pending>
+
+pub fn installs_new() -> Installs
+    Installs { pending: vec_new<Pending>() }
+
+impl Installs
+    # Hold `package`, proposed by `by`, until it is approved or PENDING_MS
+    # have passed. It takes the place of what the same account proposed
+    # before, unless that has been read. An Err says why it is not held.
+    pub fn propose(
+        self: @&Installs, package: Package, by: Proposer, now_ms: i64,
+    ) -> Result<(), StrView>
+        self.expire(now_ms)
+        var i: i64 = 0
+        while i < self.pending.len()
+            let held: @Pending = @self.pending[i]
+            let is_own: bool = held.by.is(@by)
+            let is_same: bool = held.package.manifest.name.eq(package.manifest.name.as_view())
+            if is_own and held.stage == Stage.Proposed
+                self.pending.remove_at(i)
+            else if is_own or is_same
+                return Err("an install is pending: approve it, or wait until it lapses")
+            else
+                i += 1
+        if self.pending.len() >= PENDING_MAX
+            return Err("too many installs are pending")
+        let stage: Stage = match by
+            Installer => Stage.Granted
+            Account(_) => Stage.Proposed
+        self.pending.push(Pending {
+            package: package, by: by, until_ms: now_ms + PENDING_MS, stage: stage,
+        })
+        Ok(())
+
+    # What the pending install of `name` asks for, now read, so pending for
+    # another PENDING_MS; None when none is pending.
+    pub fn read(self: @&Installs, name: StrView, now_ms: i64) -> Option<Vec<String>>
+        self.expire(now_ms)
+        let at: i64 = self.find(name)?
+        if self.pending[at].stage == Stage.Proposed
+            self.pending[at].stage = Stage.Read
+        self.pending[at].until_ms = now_ms + PENDING_MS
+        Some(asks_of(self.pending[at].package.text.as_view()))
+
+    # What the pending install of `name` asks for, told to its proposer:
+    # nothing of its approval moves.
+    pub fn asks(self: @Installs, name: StrView) -> Vec<String>
+        match self.find(name)
+            Some(at) => asks_of(self.pending[at].package.text.as_view())
+            None => vec_new<String>()
+
+    pub fn is_pending(self: @Installs, name: StrView, now_ms: i64) -> bool
+        match self.find(name)
+            Some(at) => now_ms < self.pending[at].until_ms
+            None => false
+
+    # Whether the right to approve the pending install of `name` may be given:
+    # once it was read. It can be approved from now on.
+    pub fn grant(self: @&Installs, name: StrView, now_ms: i64) -> bool
+        self.expire(now_ms)
+        match self.find(name)
+            Some(at) =>
+                if self.pending[at].stage == Stage.Proposed
+                    return false
+                self.pending[at].stage = Stage.Granted
+                true
+            None => false
+
+    # The pending install of `name`, no longer pending; None when there is
+    # none, or no right to approve it was given.
+    pub fn take(self: @&Installs, name: StrView, now_ms: i64) -> Option<Package>
+        self.expire(now_ms)
+        let at: i64 = self.find(name)?
+        if self.pending[at].stage != Stage.Granted
+            return None
+        let taken: Pending = self.pending.remove(at)
+        Some(taken.package)
+
+    # When the next pending install lapses.
+    pub fn due_ms(self: @Installs) -> Option<i64>
+        var due: Option<i64> = None
+        for i in 0..self.pending.len()
+            let at: i64 = self.pending[i].until_ms
+            if at < due.unwrap_or(at + 1)
+                due = Some(at)
+        due
+
+    # Drop the installs nobody approved in time.
+    pub fn expire(self: @&Installs, now_ms: i64)
+        var i: i64 = 0
+        while i < self.pending.len()
+            if now_ms >= self.pending[i].until_ms
+                self.pending.remove_at(i)
+            else
+                i += 1
+
+    fn find(self: @Installs, name: StrView) -> Option<i64>
+        for i in 0..self.pending.len()
+            if self.pending[i].package.manifest.name.as_view().eq(name)
+                return Some(i)
+        None

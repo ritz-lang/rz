@@ -17,6 +17,9 @@
 #     user = false                # the caller's own service, not the system's
 #     rights = "view control"     # mint: what the capability is to allow
 #
+# An install names its `manifest` and `binary` and no service, which the
+# manifest names; an approve names the service.
+#
 # takes_key says which action has which key; any other is refused by name.
 #
 # A restart stops the service and starts it at once, from `binary` if one
@@ -55,13 +58,16 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
-import svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_MINT, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, is_manifest_name,
-    rights_named, rights_text,
+import svc_abi.svc_admin {
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_MINT, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW,
+    is_manifest_name, rights_named, rights_text,
 }
 
 # The actions `svc` has, for a refusal.
-const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, list, enable, disable, handover or rollback"
+const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, list, enable, disable, handover, rollback or install"
+
+# Any one right will do. Only an approval lets an install take effect.
+const EVERY_RIGHT: u32 = 0xffff
 
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
@@ -86,6 +92,8 @@ pub enum Action
     Rollback                    # to the build it ran before its last swap
     Describe                    # what an elevation for the service would give
     Mint(u32)                   # a capability with these rights on the service
+    Install                     # a signed service, pending until it is approved
+    Approve                     # the pending install, and so installed
 
 impl Action
     # The action's word in a request and on svc's command line.
@@ -104,6 +112,8 @@ impl Action
             Rollback => "rollback"
             Describe => "describe"
             Mint(_) => "mint"
+            Install => "install"
+            Approve => "approve"
 
     # Whether it changes what its service runs or whether it is enabled: two
     # such requests about one service are carried out one after the other.
@@ -116,6 +126,12 @@ impl Action
             Rehearse(_) => false
             Status | List | Handover | Describe => false
             Mint(_) => false
+            Install | Approve => false
+
+    fn is_an_approval(self: Action) -> bool
+        match self
+            Approve => true
+            _ => false
 
     # The rights that let a caller ask this of a system service: any one of
     # them will do.
@@ -131,10 +147,12 @@ impl Action
             Handover | Rollback => ADMIN_SWAP
             Describe => ADMIN_MINT
             Mint(_) => ADMIN_MINT
+            Install => EVERY_RIGHT
+            Approve => ADMIN_INSTALL
 
 pub struct Request
     action: Action
-    service: Option<String>     # None only for a list
+    service: Option<String>     # None only for a list and an install
     binary: Option<String>      # a rehearsal's, a swap's, or a restart's that names one
     stop_start: bool            # a swap that carries no state: connections drop
     freeze_ms: Option<i64>      # a swap's freeze limit; None for svcd's own
@@ -205,14 +223,18 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
     request.binary = match named
         Rehearse(_) => Some(path_of("binary", required_text(@doc, "binary")?)?)
         Swap(_) => Some(path_of("binary", required_text(@doc, "binary")?)?)
+        Install => Some(path_of("binary", required_text(@doc, "binary")?)?)
         _ => optional_path(@doc, "binary")?
-    request.manifest = optional_path(@doc, "manifest")?
+    request.manifest = match named
+        Install => Some(path_of("manifest", required_text(@doc, "manifest")?)?)
+        _ => optional_path(@doc, "manifest")?
     request.freeze_ms = freeze_limit(@doc)?
     request.stop_start = flag(@doc, "stop_start")?
     request.user = flag(@doc, "user")?
     Ok(request)
 
-# The service a request for `action` names, which only a list leaves out.
+# The service a request for `action` names, which a list leaves out, and an
+# install, whose manifest names it.
 fn service_of(doc: @TomlDocument, action: Action) -> Result<Option<StrView>, RequestError>
     if not takes_key(action.word(), "service")
         return Ok(None)
@@ -230,6 +252,7 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Disable(_) => Ok(Action.Disable(enable_ask(doc)?))
         Mint(_) => Ok(Action.Mint(rights_in(doc)?))
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
+        Install | Approve => Ok(action)
 
 fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
     let words: StrView = required_text(doc, "rights")?
@@ -283,18 +306,20 @@ fn is_request_key(key: StrView) -> bool
 # REQUEST_KEYS.
 fn takes_key(word: StrView, key: StrView) -> bool
     match key
-        "service" => not word.eq("list")
-        "binary" => word.eq("rehearse") or word.eq("swap") or word.eq("restart")
+        "service" => not word.eq("list") and not word.eq("install")
+        "binary" =>
+            word.eq("rehearse") or word.eq("swap") or word.eq("restart") or word.eq("install")
         "state" => word.eq("rehearse")
         "skip_rehearsal" => word.eq("swap")
         "stop_start" => word.eq("swap")
         "freeze_ms" => word.eq("swap")
-        "manifest" => word.eq("swap")
+        "manifest" => word.eq("swap") or word.eq("install")
         "now" => word.eq("enable") or word.eq("disable")
         "until_reboot" => word.eq("enable") or word.eq("disable")
         "user" =>
             not word.eq("rehearse") and not word.eq("swap") and not word.eq("handover") and
-                not word.eq("rollback") and not is_for_services(word)
+                not word.eq("rollback") and not is_for_services(word) and
+                not word.eq("install") and not word.eq("approve")
         "rights" => word.eq("mint")
         _ => false
 
@@ -315,6 +340,7 @@ impl Request
                 let words: String = rights_text(rights)
                 format_into(@&out, "rights = \"{words.as_view()}\"\n")
             Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
+            Install | Approve => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -328,9 +354,9 @@ impl Request
     pub fn rights(self: @Request) -> u32
         if self.user
             return ADMIN_USER
-        if self.binary.is_some()
-            return ADMIN_SWAP
-        self.action.rights()
+        match self.action
+            Restart => if self.binary.is_some() then ADMIN_SWAP else self.action.rights()
+            _ => self.action.rights()
 
     # The service the request names; None for a list.
     pub fn service_name(self: @Request) -> Option<StrView>
@@ -493,6 +519,7 @@ pub enum UsageError
     BadAction(StrView)
     NoService
     NoBinary
+    NoManifest
     NoValue(StrView)            # a flag that takes a value, given none
     NotANumber(StrView)         # a flag that takes a number of ms, given other text
     NotFor(StrView, StrView)    # a flag the action has no use for: flag, action
@@ -507,6 +534,7 @@ impl UsageError
                 format_into(@&out, "`{a}` is not {ACTIONS}")
             NoService => format_into(@&out, "no service named")
             NoBinary => format_into(@&out, "no --binary")
+            NoManifest => format_into(@&out, "no manifest named")
             NoValue(f) => format_into(@&out, "{f} takes a value")
             NotANumber(f) => format_into(@&out, "{f} takes a number of ms")
             NotFor(f, a) => format_into(@&out, "{f} is not a flag of {a}")
@@ -521,6 +549,7 @@ pub const USAGE_LIST: StrView = "       svc [--user] list [--dir DIR]"
 pub const USAGE_ENABLE: StrView = "       svc [--user] enable|disable [--now] [--until-reboot] SERVICE [--dir DIR]"
 pub const USAGE_HANDOVER: StrView = "       svc handover NAME [--dir DIR]"
 pub const USAGE_ROLLBACK: StrView = "       svc rollback SERVICE [--dir DIR]"
+pub const USAGE_INSTALL: StrView = "       svc install MANIFEST --binary PATH | install --approve SERVICE"
 
 # The action `word` names, its flags not yet read; None for no action.
 fn action_named(word: StrView) -> Option<Action>
@@ -538,6 +567,8 @@ fn action_named(word: StrView) -> Option<Action>
         "rollback" => Some(Action.Rollback)
         "describe" => Some(Action.Describe)
         "mint" => Some(Action.Mint(0))
+        "install" => Some(Action.Install)
+        "approve" => Some(Action.Approve)
         _ => None
 
 # Whether the action `word` is one a service asks for and `svc` does not.
@@ -563,6 +594,8 @@ const FLAG_KEYS: [9]FlagKey = [
 
 # False for a flag of `svc` that the action `word` has no use for.
 fn takes_flag(word: StrView, flag: StrView) -> bool
+    if flag.eq("--approve")
+        return word.eq("install")
     for known in FLAG_KEYS
         if known.flag.eq(flag)
             return takes_key(word, known.key)
@@ -586,7 +619,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     let named: Action = match action_named(word)
         Some(a) => a
         None => return Err(UsageError.BadAction(word))
-    if is_for_services(word)
+    if is_for_services(word) or named.is_an_approval()
         return Err(UsageError.BadAction(word))
     if user_first and not takes_flag(word, "--user")
         return Err(UsageError.NotFor("--user", word))
@@ -623,7 +656,14 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             "--now" => ask.now = true
             "--until-reboot" => ask.until_reboot = true
             "--user" => request.user = true
+            "--approve" =>
+                request.action = Action.Approve
+                request.service = Some(string_from(value_after(args, i - 1)?))
+                i += 1
             _ =>
+                if word.eq("install") and request.manifest.is_none() and not arg.starts_with("-")
+                    request.manifest = Some(string_from(arg))
+                    continue
                 let is_service: bool = takes_key(word, "service") and request.service.is_none()
                 if arg.starts_with("-") or not is_service
                     return Err(UsageError.Unknown(arg))
@@ -643,4 +683,13 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         Disable(_) => request.action = Action.Disable(ask)
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         Mint(_) => pass
+        Approve => pass
+        Install =>
+            if not request.action.is_an_approval()
+                if request.manifest.is_none()
+                    return Err(UsageError.NoManifest)
+                if request.binary.is_none()
+                    return Err(UsageError.NoBinary)
+            else if request.manifest.is_some() or request.binary.is_some()
+                return Err(UsageError.NotFor("--approve", "a proposal"))
     Ok(Invocation { request: request, dir: dir })

@@ -33,9 +33,11 @@ import lib.elevate {
 }
 import ssh.server.agent_channel { AgentEvent }
 import ssh.server.elevate { Approval, ApprovalRefusal, ApprovalStep, Asked }
-import svc.svc_admin { rights_text }
-import svc.svc_ask { AskError, AskState }
-import svc.svc_mint { describe_request, described_rights, mint_request, minted_handle }
+import svc_abi.svc_admin { rights_text }
+import svc_abi.svc_ask { AskError, AskState }
+import svc_abi.svc_mint {
+    describe_request, described_capabilities, described_rights, mint_request, minted_handle,
+}
 
 # How long svcd has to answer, and the user to approve.
 pub const SVCD_LIMIT_MS: i64 = 15_000
@@ -230,14 +232,17 @@ impl<I: ElevationIo> Elevations<I>
             Waiting => pass
             Passed(body) =>
                 match described_rights(body.as_view())
-                    Some(rights) => self.ask_user(now_ms, rights)
+                    Some(rights) =>
+                        let asks: Vec<String> = described_capabilities(body.as_view())
+                        self.ask_user(now_ms, rights, @asks)
                     None =>
                         self.refuse(now_ms, ElevateRefusal.Unavailable, MALFORMED)
             Over(why) => self.svcd_refused(now_ms, why)
 
-    # Begin the approval of `rights` on the service.
-    fn ask_user(self: @&Elevations<I>, now_ms: i64, rights: u32)
-        let approval: Approval = match self.approval_of(rights)
+    # Begin the approval of `rights` on the service, which `asks` for these
+    # capabilities if it is a pending install.
+    fn ask_user(self: @&Elevations<I>, now_ms: i64, rights: u32, asks: @Vec<String>)
+        let approval: Approval = match self.approval_of(rights, asks)
             Ok(begun) => begun
             Err(why) =>
                 self.refuse(now_ms, ElevateRefusal.Unavailable, why)
@@ -250,7 +255,9 @@ impl<I: ElevationIo> Elevations<I>
         self.enter(Stage.Opening, now_ms + APPROVAL_LIMIT_MS)
         self.orders.push(AgentOrder.Open)
 
-    fn approval_of(self: @&Elevations<I>, rights: u32) -> Result<Approval, StrView>
+    fn approval_of(
+        self: @&Elevations<I>, rights: u32, asks: @Vec<String>,
+    ) -> Result<Approval, StrView>
         let allowed: String = match self.io.allowed_keys()
             Ok(text) => text
             Err(e) =>
@@ -262,7 +269,7 @@ impl<I: ElevationIo> Elevations<I>
             Err(_) => return Err("no randomness for a challenge")
         match @self.current
             Some(c) =>
-                let action: String = action_text(rights, c.lifetime)
+                let action: String = action_text(rights, asks, c.lifetime)
                 let asked = Asked {
                     user: self.user.as_view(), service: c.service.as_view(),
                     action: action.as_view(), command: c.command.as_view(),
@@ -421,9 +428,16 @@ fn expiry(lifetime: Lifetime, now_ms: i64) -> Option<i64>
         Once => None
         For(seconds) => Some(now_ms + seconds as i64 * MS_PER_SECOND)
 
-# What the challenge says is approved: the rights and for how long.
-fn action_text(rights: u32, lifetime: Lifetime) -> String
+# What the challenge says is approved: the rights, what a pending install
+# asks for, and for how long.
+fn action_text(rights: u32, asks: @Vec<String>, lifetime: Lifetime) -> String
     var out: String = rights_text(rights)
+    if asks.len() > 0
+        out.push_str(" a service that asks for ")
+    for i in 0..asks.len()
+        if i > 0
+            out.push_str("; ")
+        out.push_str(asks[i].as_view())
     match lifetime
         Once => out.push_str(", until the command exits")
         For(seconds) => format_into(@&out, ", for {seconds} s")
