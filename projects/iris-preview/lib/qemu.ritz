@@ -1,0 +1,199 @@
+# qemu: a Prism in a QEMU machine, as iris_preview.desktop drives one: the
+# screen and the input over QMP, the screen over VNC instead where the
+# display is GL, and the guest's word on its windows from a command run in
+# it, over ssh.
+import ritzlib.fs { path_join, read_file_bytes_capped, temp_dir, mkdir, discard_file, discard_tree }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.random { random_nonzero_u32 }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import imaging.image { Image }
+import iris_preview.child { output_of }
+import iris_preview.desktop { Button, Desktop, Input, Look, ScreenSize }
+import iris_preview.ppm { ppm_decode }
+import iris_preview.qmp { QMP_PATIENCE_MS, Qmp, QmpError }
+import iris_preview.rfb { Rfb, RfbError }
+
+# The guest's command that prints what is on show, and its word for what
+# `iris.ui.check` finds.
+pub const GUEST_LOOK: StrView = "/bin/prism-a11y"
+pub const GUEST_CHECK: StrView = "--check"
+
+# How long the guest's command may take, a login included.
+const GUEST_MS: i64 = 30000
+
+# The largest screendump read: 8192 by 8192.
+const MAX_DUMP: i64 = 201326700
+const OWNER_ONLY: i32 = 0x1C0
+
+# The most an absolute pointer axis reads, at the far edge of the screen.
+const AXIS_MAX: i64 = 32767
+
+# A Prism in a QEMU machine.
+pub struct QemuDesktop
+    qmp: Qmp
+    vnc: Option<Rfb>            # the screen, where screendump has none
+    guest: Vec<String>          # what runs a command in the guest; empty: nothing does
+    dumps: String               # a directory of our own for QEMU's screendumps
+
+impl QemuDesktop
+    # The machine whose QMP socket is `socket`, its screen read from the VNC
+    # socket `vnc` when one is given, asked about its windows by `guest`
+    # with a command added.
+    pub fn connect(
+        socket: StrView, vnc: Option<StrView>, guest: Vec<String>
+    ) -> Result<QemuDesktop, String>
+        let screen: Option<Rfb> = match vnc
+            Some(path) =>
+                match Rfb.connect(path, QMP_PATIENCE_MS)
+                    Ok(r) => Some(r)
+                    Err(e) => return Err(e.describe())
+            None => None
+        match Qmp.connect(socket, QMP_PATIENCE_MS)
+            Ok(qmp) => QemuDesktop.over(qmp, screen, guest)
+            Err(e) => Err(e.describe())
+
+    # The machine `qmp` and `vnc` are connected to.
+    pub fn over(qmp: Qmp, vnc: Option<Rfb>, guest: Vec<String>) -> Result<QemuDesktop, String>
+        let dumps: String = own_dir()?
+        Ok(QemuDesktop { qmp: qmp, vnc: vnc, guest: guest, dumps: dumps })
+
+    # The screen QEMU's screendump writes.
+    fn dumped(self: @&QemuDesktop) -> Result<Image, String>
+        let path: String = path_join(self.dumps.as_view(), "screen.ppm")
+        var args: Json = Json.object()
+        let _named: bool = args.set_field("filename", Json.text(path.as_view()))
+        match self.qmp.command("screendump", args)
+            Ok(_) => pass
+            Err(e) =>
+                var why: String = e.describe()
+                match e
+                    Refused(_) =>
+                        let _hint: bool = why.push_str("; a GL display is read with --vnc SOCKET")
+                    _ => pass
+                return Err(why)
+        defer discard_file(path.as_view())
+        match read_file_bytes_capped(path.as_view(), MAX_DUMP)
+            Ok(bytes) =>
+                match ppm_decode(@bytes)
+                    Ok(image) => Ok(image)
+                    Err(e) => Err(string_from(e.describe()))
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "the screendump: {e.message()}")
+                Err(why)
+
+impl Drop for QemuDesktop
+    fn drop(self: @&QemuDesktop)
+        discard_tree(self.dumps.as_view())
+
+impl Desktop for QemuDesktop
+    fn screen(self: @&QemuDesktop) -> Result<Image, String>
+        match @&self.vnc
+            Some(vnc) =>
+                match vnc.screen()
+                    Ok(image) => return Ok(image)
+                    Err(e) => return Err(e.describe())
+            None => pass
+        self.dumped()
+
+    fn send(self: @&QemuDesktop, inputs: [Input]) -> Result<(), String>
+        var events: Vec<Json> = vec_new<Json>()
+        for input in inputs
+            put_events(@&events, input)
+        var args: Json = Json.object()
+        let _set: bool = args.set_field("events", Json.Array(events))
+        match self.qmp.command("input-send-event", args)
+            Ok(_) => Ok(())
+            Err(e) => Err(e.describe())
+
+    fn pause(self: @&QemuDesktop, ms: i64)
+        sleep_ms(ms)
+
+    fn has_guest(self: @QemuDesktop) -> bool
+        not self.guest.is_empty()
+
+    fn look(self: @&QemuDesktop, look: Look) -> Result<Json, String>
+        var argv: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.guest.len()
+            argv.push(self.guest[i].as_view())
+        argv.push(GUEST_LOOK)
+        match look
+            Tree => pass
+            Check => argv.push(GUEST_CHECK)
+        let said: Vec<u8> = output_of(argv[0], argv[1..argv.len()], GUEST_MS)?
+        let text: String = string_from_bytes(said[0..said.len()])
+        match json_parse(text.as_view().trim())
+            Ok(answer) => Ok(answer)
+            Err(_) =>
+                var why: String = string_new()
+                format_into(@&why, "{GUEST_LOOK} in the guest did not print JSON: {text.as_view().take(200)}")
+                Err(why)
+
+# Adds QMP's events for `input` to `events`.
+fn put_events(events: @&Vec<Json>, input: Input)
+    match input
+        Key(code, down) =>
+            var key: Json = Json.object()
+            var data: Json = Json.object()
+            let _set: bool = key.set_field("type", Json.text("qcode")) and
+                key.set_field("data", Json.text(code)) and
+                data.set_field("down", Json.Bool(down)) and data.set_field("key", key)
+            events.push(event("key", data))
+        Button(button, down) =>
+            var data: Json = Json.object()
+            let _set: bool = data.set_field("down", Json.Bool(down)) and
+                data.set_field("button", Json.text(button_name(button)))
+            events.push(event("btn", data))
+        Point { x, y, screen } =>
+            events.push(axis("x", x, screen.width))
+            events.push(axis("y", y, screen.height))
+
+# `{"type": kind, "data": data}`.
+fn event(kind: StrView, data: Json) -> Json
+    var out: Json = Json.object()
+    let _set: bool = out.set_field("type", Json.text(kind)) and out.set_field("data", data)
+    out
+
+# The absolute axis `name` at pixel `at` of `extent`, clamped to the screen.
+fn axis(name: StrView, at: i64, extent: i64) -> Json
+    let last: i64 = if extent > 1 then extent - 1 else 1
+    let held: i64 = if at < 0 then 0 else if at > last then last else at
+    var data: Json = Json.object()
+    let value: i64 = (held * AXIS_MAX + last / 2) / last
+    let _set: bool = data.set_field("axis", Json.text(name)) and
+        data.set_field("value", Json.Number(value))
+    event("abs", data)
+
+fn button_name(button: Button) -> StrView
+    match button
+        Left => "left"
+        WheelUp => "wheel-up"
+        WheelDown => "wheel-down"
+
+# A new directory only this user can read, for pictures of a screen.
+fn own_dir() -> Result<String, String>
+    var why: String = string_new()
+    let base: StrView = match temp_dir()
+        Ok(d) => d
+        Err(e) =>
+            format_into(@&why, "no temporary directory: {e.message()}")
+            return Err(why)
+    let tag: u32 = match random_nonzero_u32()
+        Ok(n) => n
+        Err(e) =>
+            format_into(@&why, "no random name: {e.message()}")
+            return Err(why)
+    var name: String = string_new()
+    format_into(@&name, "iris-mcp-{tag}")
+    let dir: String = path_join(base, name.as_view())
+    match mkdir(dir.as_view(), OWNER_ONLY)
+        Ok(_) => Ok(dir)
+        Err(e) =>
+            format_into(@&why, "{dir.as_view()}: {e.message()}")
+            Err(why)

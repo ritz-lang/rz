@@ -492,8 +492,10 @@ it from the tree it already has. It serves two consumers:
    `ui.press(Key.Down)`, `ui.click(node)` drive an app headlessly, by meaning
    rather than coordinates; `ui.click_at(node, Point { x, y })` presses at a
    point measured from a node's top-left, for an app that asks where. This is the API every Iris consumer's tests use.
-2. **Assistive technology**, through a prismd endpoint, later. The tree's
-   shape is fixed now so that endpoint is a transport, not a redesign.
+2. **Assistive technology**, through prismd's endpoint `prism.a11y`
+   (`projects/prism/docs/ARCHITECTURE_V2.md`, "Accessibility"). The endpoint
+   is a transport: an app's `Host` answers it with this tree. Its one
+   consumer today is `iris-mcp --prism` (§14.7).
 
 A text field's node reports its text as its value (`ui.value(node)`). A
 password field's is a `Role.Password` node with no value: it reports only
@@ -773,7 +775,7 @@ one of its scenes; "where they left it" is V1's.
 | 2 | What runs in it | The app's own `App<M>` under the same `Host` that runs it on Prism, on a `DisplayPort` held in memory. |
 | 3 | Reload | **Rebuild, restart, replay the inputs.** Not a serialised State, not a message log, not a code swap. |
 | 4 | An agent's access | `iris-mcp`, a stdio MCP server over the same supervisor. Every tool answers for the sources as they are on disk. |
-| 5 | Running Prism | The same tools with `--prism`: pixels and raw input over QMP first, roles through §7.3's endpoint after. |
+| 5 | Running Prism | The same tools with `--prism`: pixels and raw input over QMP, roles through §7.3's endpoint. |
 | 6 | View syntax | **Nothing to add.** A State prints as `{app:?}`, through the derived `Debug` (LANGUAGE_SPEC §2.6). |
 
 ### 14.2 Where the two seconds go
@@ -967,20 +969,25 @@ face's ascent and descent (1.32 em), so a descender loses its bottom row.
 ### 14.7 On a running Prism
 
 The last look is at the real desktop: its compositor, its scale and the
-windows beside the app. `iris-mcp --prism SOCKET` offers the same tools there,
-in two steps:
+windows beside the app. `iris-mcp --prism SOCKET` offers the same tools there.
+`make -C projects/indium prism AGENT=on` boots such a desktop and prints the
+command. The tools reach it two ways:
 
-1. **Pixels and raw input.** The server speaks QMP itself. A screenshot is a
+1. **Pixels and raw input**, over `SOCKET`. The server speaks QMP itself. A screenshot is a
    `screendump`, or a VNC read when the display is GL and `screendump` has
    nothing to read; clicks go to a point and keys through
    `input-send-event`, as `indium/tools/prism_session.py` does for the boot gates.
-2. **Roles and names**, through the accessibility endpoint §7.3 reserves: an
-   app's `Host` gives prismd its tree, prismd adds where the surface is, and a
-   guest command prints it, run over ssh. This reads what other windows say, so it is a
-   capability of the logged-in session, on only in development images.
+2. **Roles and names**, through §7.3's endpoint. `--guest COMMAND` runs
+   `/bin/prism-a11y` in the guest, as `ssh` does, and it prints each window's
+   place and its app's tree. This reads what other windows say, so the
+   endpoint answers only a login of the user whose session is on the
+   display, and only on a development image booted with `a11y=on`.
 
-`check` and `tree` need step 2. `state`, `theme` and `reset` stay the
-preview's alone. There is no reload: a changed app reaches Prism in a new
+Without `--guest` a tool that names a node, and `open`, `tree` and `check`,
+say what they lack; `screenshot`, `type`, `press`, and a pointer given a
+point of the screen work alone. `open` starts an app from the launcher, as a
+person does, and the tools then speak of its window. `state`, `resize`,
+`theme` and `reset` stay the preview's alone. There is no reload: a changed app reaches Prism in a new
 image, and through `rz install` once the desktop has it.
 
 ### 14.8 The view syntax
@@ -1001,7 +1008,7 @@ be met by §14.2's steps, this is the decision to reopen.
 | V2, built | #7126: `iris.ui.check` | |
 | V3, built | #7127: `iris-mcp` | V1, V2 |
 | V4 | #7128: derived `Debug` for enums, `Option`, `Vec` | |
-| V5 | #7129: `iris-mcp --prism` | V3 |
+| V5, built | #7129: `iris-mcp --prism` | V3 |
 
 V0 is useful alone: an agent that can run a command and open a PNG has the
 edit and view half of the loop.

@@ -335,6 +335,32 @@ a program that is not reading holds up neither the terminal nor its keys. rzsh d
 `dumb`, and a pasted line end is a space there: nothing pasted runs before
 the user presses Enter. There is no primary selection and no history.
 
+### Accessibility
+
+prismd serves the name `prism.a11y`, on which a program of the logged-in user
+reads what the windows on show say of themselves: `/bin/prism-a11y`, for
+`iris-mcp --prism` (`projects/iris/docs/DESIGN.md` §14.7). Reading another
+window's text is a capability, and three things guard it:
+
+- **The boot.** init gives prismd the name only when the boot line has
+  `a11y=on` and the image has `/bin/prism-a11y`. The Makefile puts it in the
+  developer's image alone, so a release has no endpoint to turn on.
+- **CONNECT on the name**, which sshd's sessions hold. A program of the
+  desktop session holds none, so an app can't read its neighbours.
+- **The session's key.** prismd makes a random one when a session's window
+  manager connects and sends it in `TreeKey`; prism-wm keeps it in the
+  user's home (`~/.prism-a11y`, mode 0600). An ask without it is refused, so
+  one user's login can't read another's desktop. The key dies with the
+  session, and nothing is answered while the secure layer is up.
+
+A connection carries one ask (`protocol/tree.ritz`). prismd answers one about
+the desk itself, with the screen and its windows. For one about a window it
+lends the connection to the app in `DescribeTree { surface, handle, check }`,
+and the app's `Host` writes its tree there as JSON (`apphost/told.ritz`), so
+no window's text passes through prismd. A client that is no Iris `Host`
+writes an empty text, and its window has no tree. prismd takes the app's end
+back when the asker hangs up, and after ten seconds at most.
+
 ### Configuration
 
 `Configure` carries the size the WM chose. A client redraws at that size

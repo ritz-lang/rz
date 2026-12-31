@@ -14,6 +14,7 @@ import ritzlib.strview { StrView }
 
 import iris_preview.args { MAX_SCALE, MAX_SIDE }
 import iris_preview.step { MAX_WAIT_MS, Offset }
+import prism.a11y.report { put_field }
 
 # The protocol revision this server speaks.
 pub const MCP_REVISION: StrView = "2025-06-18"
@@ -28,8 +29,14 @@ pub const INVALID_REQUEST: i64 = -32600
 pub const METHOD_NOT_FOUND: i64 = -32601
 pub const INVALID_PARAMS: i64 = -32602
 
-# How to start, as `initialize` tells the agent; the parts are joined.
-const INSTRUCTIONS: []StrView = [
+# What a set of tools acts on.
+pub enum Backing
+    Preview                     # an app's preview, rebuilt as its sources change
+    Prism                       # a running Prism desktop (`--prism`)
+
+# How to start on a preview, as `initialize` tells the agent; the parts are
+# joined.
+const PREVIEW_INSTRUCTIONS: []StrView = [
     "Drives an Iris app's preview. `open` a package (`open {package}` lists its scenes), ",
     "then look with `screenshot`, `tree`, `state` and `check`, and act with `click`, ",
     "`type`, `press` and the rest, naming nodes by the role and name `tree` shows. ",
@@ -37,9 +44,14 @@ const INSTRUCTIONS: []StrView = [
     "tool shows it, or fails with the compiler's message."
 ]
 
-# Sets `key` of the object `out` to `value`.
-pub fn put_field(out: @&Json, key: StrView, value: Json)
-    let _set: bool = out.set_field(key, value)
+# The same on a running Prism.
+const PRISM_INSTRUCTIONS: []StrView = [
+    "Drives a running Prism desktop. `open` an app by its name in the launcher, then look ",
+    "with `screenshot`, `tree` and `check`, and act with `click`, `type`, `press` and the ",
+    "rest, naming nodes by the role and name `tree` shows, or a point of the screen by ",
+    "`at` alone. Once an app is open the tools speak of its window. The apps are the ",
+    "image's: an edit reaches them with the next image."
+]
 
 # The JSON-RPC result line for the request `id`.
 pub fn rpc_result(id: Json, result: Json) -> String
@@ -87,8 +99,8 @@ pub fn one_text(text: StrView) -> Result<Vec<Json>, String>
     Ok(out)
 
 # What `initialize` answers: the revision, a tools capability, and how to
-# start.
-pub fn initialized() -> Json
+# start on `backing`.
+pub fn initialized(backing: Backing) -> Json
     var tools: Json = Json.object()
     put_field(@&tools, "listChanged", Json.Bool(false))
     var capabilities: Json = Json.object()
@@ -97,7 +109,10 @@ pub fn initialized() -> Json
     put_field(@&info, "name", Json.text(SERVER_NAME))
     put_field(@&info, "version", Json.text(SERVER_VERSION))
     var how: String = string_new()
-    for part in INSTRUCTIONS
+    let parts: [StrView] = match backing
+        Preview => @PREVIEW_INSTRUCTIONS
+        Prism => @PRISM_INSTRUCTIONS
+    for part in parts
         let _part: bool = how.push_str(part)
     var out: Json = Json.object()
     put_field(@&out, "protocolVersion", Json.text(MCP_REVISION))
@@ -114,6 +129,12 @@ pub fn text_arg(args: @Json, field: StrView) -> Result<StrView, String>
             var why: String = string_new()
             format_into(@&why, "this tool needs `{field}`, as text")
             Err(why)
+
+# `what` and the name the agent gave that names nothing: "no key is called X".
+pub fn named(what: StrView, name: StrView) -> String
+    var why: String = string_new()
+    format_into(@&why, "{what} {name}")
+    why
 
 # The number in `field` of `args`, or `otherwise` when there is none. Err
 # when the field is there and not a whole number.
@@ -181,12 +202,16 @@ impl Props
         put_field(@&schema, "properties", xy.json)
         put_field(@&self.json, name, schema)
 
-    # Adds `role`, `name`, `nth` and `at`, which name a node and a point in it.
-    fn add_node(self: @&Props)
+    # Adds `role`, `name`, `nth` and `at`, which name a node of `backing` and
+    # a point in it.
+    fn add_node(self: @&Props, backing: Backing)
         self.add("role", "string", "as `tree` shows it: button, text field, status, ...")
         self.add("name", "string", "the accessible name")
         self.add("nth", "integer", "which of the nodes with this role and name, from 0")
-        self.add_point("at", "a point from the node's top-left; its middle when not given")
+        let at: StrView = match backing
+            Preview => "a point from the node's top-left; its middle when not given"
+            Prism => "a point from the node's top-left, or from the screen's with no `role`"
+        self.add_point("at", at)
 
 # A schema of JSON type `kind`, described.
 fn typed(kind: StrView, does: StrView) -> Json
@@ -211,12 +236,30 @@ fn tool(name: StrView, does: StrView, props: Props, needed: [StrView]) -> Json
     put_field(@&out, "inputSchema", schema)
     out
 
-# The tools, as `tools/list` answers.
-pub fn tool_list() -> Json
-    let nothing: [StrView] = []
-    let node: [StrView] = ["role", "name"]
+# The tools there are on `backing`, as `tools/list` answers.
+pub fn tool_list(backing: Backing) -> Json
     var tools: Vec<Json> = vec_new<Json>()
+    match backing
+        Preview => tools.push(preview_open())
+        Prism => tools.push(prism_open())
+    add_shared(@&tools, backing)
+    match backing
+        Preview => add_preview_only(@&tools)
+        Prism => pass
+    var out: Json = Json.object()
+    put_field(@&out, "tools", Json.Array(tools))
+    out
 
+# `open` on a running Prism.
+fn prism_open() -> Json
+    var open: Props = Props.new()
+    open.add("package", "string", "the app, by the name the launcher starts it with: calc")
+    let package: [StrView] = ["package"]
+    let does: StrView = "Starts an app from the launcher; the tools then speak of its window."
+    tool("open", does, open, package)
+
+# `open` on a preview.
+fn preview_open() -> Json
     var open: Props = Props.new()
     open.add("package", "string", "a directory under projects/, as calc or jamz")
     open.add("scene", "string", "a scene's name; with none, `open` lists them")
@@ -224,33 +267,43 @@ pub fn tool_list() -> Json
     open.add("height", "integer", "the window's height in logical pixels")
     open.add_bounded("scale", "device pixels per logical pixel", 1, MAX_SCALE)
     let package: [StrView] = ["package"]
-    tools.push(tool("open", "Starts a package's preview on a scene and watches its sources.",
-        open, package))
+    let does: StrView = "Starts a package's preview on a scene and watches its sources."
+    tool("open", does, open, package)
 
+# Adds the tools every backing has.
+fn add_shared(tools: @&Vec<Json>, backing: Backing)
+    let nothing: [StrView] = []
+    let drag_needs: [StrView] = ["to", "role", "name"]
+    # On a screen a point will do, so only a preview's tools need the node.
+    let dragged: [StrView] = match backing
+        Preview => drag_needs
+        Prism => drag_needs[0..1]
+    let node: [StrView] = match backing
+        Preview => drag_needs[1..3]
+        Prism => nothing
     var shot: Props = Props.new()
-    shot.add_node()
+    shot.add_node(backing)
     tools.push(tool("screenshot", "The frame as a PNG, or the part one node covers.",
         shot, nothing))
     tools.push(tool("tree", "Every node, a line each: role, name, [x y width height], state.",
         Props.new(), nothing))
 
     var click: Props = Props.new()
-    click.add_node()
+    click.add_node(backing)
     tools.push(tool("click", "Clicks a node; two with no wait between are a double-click.",
         click, node))
     var twice: Props = Props.new()
-    twice.add_node()
+    twice.add_node(backing)
     tools.push(tool("double_click", "Double-clicks a node.", twice, node))
 
     var drag: Props = Props.new()
-    drag.add_node()
-    drag.add_point("to", "the end, from the node's top-left")
-    let dragged: [StrView] = ["role", "name", "to"]
+    drag.add_node(backing)
+    drag.add_point("to", "the end, from where `at` is measured")
     tools.push(tool("drag", "Presses on a node, moves to `to` and releases there.",
         drag, dragged))
 
     var wheel: Props = Props.new()
-    wheel.add_node()
+    wheel.add_node(backing)
     wheel.add("notches", "integer", "how far; toward the end when positive")
     tools.push(tool("wheel", "Turns the wheel over a node.", wheel, node))
 
@@ -267,8 +320,16 @@ pub fn tool_list() -> Json
     var wait: Props = Props.new()
     wait.add_bounded("ms", "milliseconds", 0, MAX_WAIT_MS)
     let ms: [StrView] = ["ms"]
-    tools.push(tool("wait", "Moves the app's time on; it stands still otherwise.", wait, ms))
+    let waits: StrView = match backing
+        Preview => "Moves the app's time on; it stands still otherwise."
+        Prism => "Waits as long as it says."
+    tools.push(tool("wait", waits, wait, ms))
+    tools.push(tool("check", "What is wrong with the frame: cut text, overflow, contrast, ...",
+        Props.new(), nothing))
 
+# Adds the tools a preview alone has.
+fn add_preview_only(tools: @&Vec<Json>)
+    let nothing: [StrView] = []
     tools.push(tool("state", "The app's State as text, as its scene describes it.",
         Props.new(), nothing))
 
@@ -284,11 +345,5 @@ pub fn tool_list() -> Json
     let named: [StrView] = ["name"]
     tools.push(tool("theme", "Draws the app in the theme of this name.", theme, named))
 
-    tools.push(tool("check", "What is wrong with the frame: cut text, overflow, contrast, ...",
-        Props.new(), nothing))
     tools.push(tool("reset", "Empties the input log and starts the scene again.",
         Props.new(), nothing))
-
-    var out: Json = Json.object()
-    put_field(@&out, "tools", Json.Array(tools))
-    out

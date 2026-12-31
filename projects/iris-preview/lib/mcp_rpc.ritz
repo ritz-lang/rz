@@ -1,0 +1,116 @@
+# mcp_rpc: the Model Context Protocol's half of `iris-mcp`: JSON-RPC a line
+# at a time, over any set of tools. The preview's tools are
+# iris_preview.mcp, a running Prism's iris_preview.prism_tools.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris_preview.lines { Lines }
+import iris_preview.mcp_wire {
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Backing, initialized,
+    rpc_error, rpc_result, send_answer, text_item, tool_list
+}
+import prism.a11y.report { put_field }
+
+# The longest request line read, in bytes, and a read's: a tool call is a
+# short object.
+pub const MAX_REQUEST: i64 = 1048576
+pub const READ_CHUNK: i64 = 4096
+
+const TOO_LONG: StrView = "a request line that long"
+
+# A set of tools an agent calls by name.
+pub trait ToolSet
+    # What the tools act on, which decides the ones there are.
+    fn backing(self: @Self) -> Backing
+
+    # The content the tool `name` answers `args` with, or why it failed.
+    fn call(self: @&Self, name: StrView, args: @Json) -> Result<Vec<Json>, String>
+
+# The answer `tools` give the JSON-RPC message `line`, or None for a
+# notification or a reply, which have none.
+pub fn handle_line<T: ToolSet>(tools: @&T, line: StrView) -> Option<String>
+    let message: Json = match json_parse(line)
+        Ok(j) => j
+        Err(e) => return Some(rpc_error(Json.Null, PARSE_ERROR, e.message()))
+    let id: Json = match message.get_field("id")
+        Some(i) => i.clone()
+        None => return None
+    let method: StrView = match message.string_field("method")
+        Some(m) => m
+        None =>
+            let reply: bool = message.get_field("result").is_some() or
+                message.get_field("error").is_some()
+            return if reply then None else Some(rpc_error(id, INVALID_REQUEST, "no `method`"))
+    match method
+        "initialize" => Some(rpc_result(id, initialized(tools.backing())))
+        "ping" => Some(rpc_result(id, Json.object()))
+        "tools/list" => Some(rpc_result(id, tool_list(tools.backing())))
+        "tools/call" =>
+            let params: Json = match message.get_field("params")
+                Some(p) => p.clone()
+                None => Json.object()
+            let name: StrView = match params.string_field("name")
+                Some(n) => n
+                None => return Some(rpc_error(id, INVALID_PARAMS, "no tool `name`"))
+            let args: Json = match params.get_field("arguments")
+                Some(a) => a.clone()
+                None => Json.object()
+            Some(rpc_result(id, tool_result(tools.call(name, @args))))
+        _ => Some(rpc_error(id, METHOD_NOT_FOUND, "no such method"))
+
+# A tool call's result: its content, and `isError` when it failed.
+fn tool_result(answered: Result<Vec<Json>, String>) -> Json
+    var result: Json = Json.object()
+    match answered
+        Ok(content) =>
+            put_field(@&result, "content", Json.Array(content))
+            put_field(@&result, "isError", Json.Bool(false))
+        Err(why) =>
+            var content: Vec<Json> = vec_new<Json>()
+            content.push(text_item(why.as_view()))
+            put_field(@&result, "content", Json.Array(content))
+            put_field(@&result, "isError", Json.Bool(true))
+    result
+
+# Has `tools` answer each whole line `lines` holds on `answers`. False when
+# a line ran past what `lines` keeps, which ends the session.
+pub fn answer_lines<T: ToolSet>(
+    tools: @&T, lines: @&Lines, answers: @Fd
+) -> Result<bool, Errno>
+    loop
+        let found: Option<String> = match lines.next()
+            Ok(f) => f
+            Err(_) =>
+                send_answer(answers, rpc_error(Json.Null, INVALID_REQUEST, TOO_LONG))?
+                return Ok(false)
+        let line: String = match found
+            Some(l) => l
+            None => return Ok(true)
+        match handle_line(tools, line.as_view())
+            Some(answer) => send_answer(answers, answer)?
+            None => pass
+
+# Has `tools` answer the request lines of `requests` on `answers` until they
+# end. Err when either can't be used.
+pub fn serve_tools<T: ToolSet>(tools: @&T, requests: @Fd, answers: @Fd) -> Result<(), Errno>
+    var lines: Lines = Lines.new(MAX_REQUEST)
+    var chunk: [READ_CHUNK]u8 = [0; READ_CHUNK]
+    let buf: [u8] = @chunk
+    loop
+        let n: i64 = match requests.read(buf)
+            Ok(n) => n
+            Err(e) =>
+                match e
+                    Intr => continue
+                    _ => return Err(e)
+        if n == 0
+            return Ok(())
+        lines.feed(buf[0..n])
+        if not answer_lines(tools, @&lines, answers)?
+            return Ok(())

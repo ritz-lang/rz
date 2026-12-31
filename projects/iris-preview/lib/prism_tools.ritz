@@ -1,0 +1,499 @@
+# prism_tools: `iris-mcp --prism`, an agent's tools on a running Prism
+# (projects/iris/docs/DESIGN.md §14.7).
+#
+# A tool that names a node by role and name reads the accessibility trees
+# the apps on show gave prismd; one that names a point needs no guest. Once
+# `open` has started an app the tools speak of its window, and before that
+# of every window. An act is given to the machine as a person's hands give
+# it, and the answer waits until the tree has stopped changing.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { int_clamp }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+import imaging.image { Image }
+import imaging.png_encode { png_encode }
+import iris.ui.key { Key }
+import iris_preview.cli { is_package_name }
+import iris_preview.desktop { Button, Desk, Desktop, Input, Look, ScreenSize, Told, Window }
+import iris_preview.keys { key_named }
+import iris_preview.mcp_nodes { Spotted, changes, spot }
+import iris_preview.mcp_rpc { ToolSet }
+import iris_preview.mcp_wire {
+    Backing, image_item, named, number_arg, offset_arg, one_text, text_arg, text_item
+}
+import iris_preview.qcode { Chord, chord_for, chord_for_char }
+import iris_preview.step { MAX_NOTCHES, MAX_WAIT_MS, Offset, Step }
+
+# Between the parts of one act: the guest's input is polled, and a press and
+# a release in one poll would be neither.
+const HAND_MS: i64 = 40
+# Between the presses of a double-click, well inside a double-click's time.
+const DOUBLE_MS: i64 = 30
+# How many moves a drag makes on its way.
+const DRAG_STEPS: i64 = 8
+
+# The furthest a point is taken from where it is measured, and the largest
+# scale, past any screen's: their sums and products stay small.
+const MAX_REACH: i64 = 1048576
+const MAX_DESK_SCALE: i64 = 16
+
+# How long the tree is given to start changing after an act, and to stop.
+const QUIET_MS: i64 = 400
+const SETTLE_MS: i64 = 5000
+const LOOK_GAP_MS: i64 = 100
+
+# How long the launcher, and then the app, get to come up.
+const LAUNCHER_MS: i64 = 10000
+const APP_MS: i64 = 30000
+
+# The key that calls the launcher under Alt, and the window manager whose
+# window it is.
+const LAUNCHER_CHAR: u32 = '`'
+const LAUNCHER_OWNER: StrView = "prism-wm"
+
+const NEEDS_GUEST: StrView = "what is on show needs --guest, and a Prism booted with a11y=on"
+
+# The tools over the desktop `D`.
+pub struct PrismTools<D>
+    desktop: D
+    opened: Option<i64>         # the pid of the app `open` started
+
+impl<D: Desktop> PrismTools<D>
+    # Tools over `desktop`, nothing opened yet.
+    pub fn new(desktop: D) -> PrismTools<D>
+        PrismTools { desktop: desktop, opened: None }
+
+    # The desktop, as the tools have left it.
+    pub fn desktop(self: @PrismTools<D>) -> @D
+        @self.desktop
+
+    # `open`: starts the app `args` name from the launcher, as a person does,
+    # and waits for its window.
+    fn open(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        let app: StrView = text_arg(args, "package")?
+        if not is_package_name(app)
+            return Err(string_from("`package` is an app's name, as \"calc\""))
+        if args.get_field("scene").is_some()
+            return Err(string_from("a running app has no scenes: those are the preview's"))
+        let before: Desk = self.desk(Look.Tree)?
+        self.press(Key.Alt(LAUNCHER_CHAR))?
+        self.await_launcher()?
+        self.type_keys(app)?
+        self.press(Key.Enter)?
+        self.opened = Some(self.await_app(app, @before)?)
+        let shown: String = self.settled("")?
+        var text: String = string_new()
+        format_into(@&text, "opened {app}\n{shown.as_view()}")
+        one_text(text.as_view())
+
+    # Waits for the launcher to have the keyboard.
+    fn await_launcher(self: @&PrismTools<D>) -> Result<(), String>
+        var waited: i64 = 0
+        while waited < LAUNCHER_MS
+            let desk: Desk = self.desk(Look.Tree)?
+            for window in desk.windows
+                if window.focused and window.app.eq(LAUNCHER_OWNER)
+                    return Ok(())
+            self.desktop.pause(LOOK_GAP_MS)
+            waited += LOOK_GAP_MS
+        Err(string_from("the launcher did not come up: is a user logged in?"))
+
+    # Waits for a window of `app` that `before` lacks and that says what is
+    # in it: its pid.
+    fn await_app(self: @&PrismTools<D>, app: StrView, before: @Desk) -> Result<i64, String>
+        var waited: i64 = 0
+        while waited < APP_MS
+            let desk: Desk = self.desk(Look.Tree)?
+            for window in desk.windows
+                if window.app.eq(app) and window.told.is_some() and not has_pid(before, window.pid)
+                    return Ok(window.pid)
+            self.desktop.pause(LOOK_GAP_MS)
+            waited += LOOK_GAP_MS
+        # The launcher, still up when it knows no such app, would take the
+        # next keys.
+        self.press(Key.Escape)?
+        Err(named("the launcher started no window of", app))
+
+    # The screen as a PNG, or the part of it one node covers.
+    fn screenshot(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        var image: Image = self.desktop.screen()?
+        if args.string_field("role").is_some()
+            let spot: Place = self.spotted(args)?
+            image = cut(@image, @spot)?
+        match png_encode(@image)
+            Ok(png) =>
+                var out: Vec<Json> = vec_new<Json>()
+                out.push(image_item(@png))
+                Ok(out)
+            Err(e) => Err(string_from(e.describe()))
+
+    # What `iris.ui.check` finds wrong in the windows the tools speak of.
+    fn check(self: @&PrismTools<D>) -> Result<Vec<Json>, String>
+        let desk: Desk = self.desk(Look.Check)?
+        var text: String = string_new()
+        for window in desk.windows
+            match @window.told
+                Some(told) =>
+                    for finding in told.findings
+                        format_into(@&text, "{finding.as_view()}\n")
+                None => pass
+        if text.len() == 0
+            return one_text("clean: nothing to report")
+        one_text(text.as_view())
+
+    # `times` clicks where `args` point.
+    fn click(self: @&PrismTools<D>, args: @Json, times: i64) -> Result<Vec<Json>, String>
+        let at: Aim = self.aimed(args)?
+        var said: String = string_new()
+        for _i in 0..times
+            format_into(@&said, "{at.say_click().as_view()}\n")
+        let before: Option<String> = self.before()?
+        self.move_to(at.point, at.screen)?
+        for i in 0..times
+            if i > 0
+                self.desktop.pause(DOUBLE_MS)
+            self.button(Button.Left, true)?
+            self.desktop.pause(DOUBLE_MS)
+            self.button(Button.Left, false)?
+        self.acted(said, before)
+
+    # A press where `args` point, moved to `to` and released there.
+    fn drag(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        if args.get_field("to").is_none()
+            return Err(string_from("a drag needs `to`, a point from where `at` is measured"))
+        let at: Aim = self.aimed(args)?
+        let to: Offset = offset_arg(args, "to", at.at)?
+        let end: Offset = at.reach(to)
+        let before: Option<String> = self.before()?
+        self.move_to(at.point, at.screen)?
+        self.button(Button.Left, true)?
+        self.desktop.pause(HAND_MS)
+        for step in 1..DRAG_STEPS + 1
+            let way: Offset = Offset {
+                x: at.point.x + (end.x - at.point.x) * step / DRAG_STEPS,
+                y: at.point.y + (end.y - at.point.y) * step / DRAG_STEPS
+            }
+            self.move_to(way, at.screen)?
+        self.button(Button.Left, false)?
+        self.acted(at.say_drag(to), before)
+
+    # The wheel turned `notches` where `args` point.
+    fn wheel(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        let at: Aim = self.aimed(args)?
+        let notches: i64 = number_arg(args, "notches", 1)?
+        if not (0 - MAX_NOTCHES <= notches <= MAX_NOTCHES)
+            var why: String = string_new()
+            format_into(@&why, "`notches` is at most {MAX_NOTCHES} either way")
+            return Err(why)
+        let turned: Button = if notches < 0 then Button.WheelUp else Button.WheelDown
+        let before: Option<String> = self.before()?
+        self.move_to(at.point, at.screen)?
+        for _i in 0..(if notches < 0 then 0 - notches else notches)
+            self.button(turned, true)?
+            self.button(turned, false)?
+            self.desktop.pause(HAND_MS)
+        self.acted(at.say_wheel(notches), before)
+
+    fn type_text(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        let text: StrView = text_arg(args, "text")?
+        let _typable: Vec<Chord> = chords_of(text)?
+        let before: Option<String> = self.before()?
+        self.type_keys(text)?
+        self.acted(line_of(Step.Type(string_from(text))), before)
+
+    fn press_tool(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        let name: StrView = text_arg(args, "key")?
+        let key: Key = match key_named(name)
+            Some(k) => k
+            None => return Err(named("no key is called", name))
+        let before: Option<String> = self.before()?
+        self.press(key)?
+        self.acted(line_of(Step.Press(key)), before)
+
+    fn wait(self: @&PrismTools<D>, args: @Json) -> Result<Vec<Json>, String>
+        let ms: i64 = number_arg(args, "ms", -1)?
+        if not (0 <= ms <= MAX_WAIT_MS)
+            var why: String = string_new()
+            format_into(@&why, "`ms` is 0 to {MAX_WAIT_MS}")
+            return Err(why)
+        let before: Option<String> = self.before()?
+        self.desktop.pause(ms)
+        self.acted(line_of(Step.Wait(ms)), before)
+
+    # The windows the tools speak of, as the guest says they are: the opened
+    # app's, or every one before an `open`.
+    fn desk(self: @&PrismTools<D>, look: Look) -> Result<Desk, String>
+        if not self.desktop.has_guest()
+            return Err(string_from(NEEDS_GUEST))
+        let answer: Json = self.desktop.look(look)?
+        Desk.read(@answer)
+
+    # `desk`, but the opened app's windows alone. Err when it has none left.
+    fn shown(self: @&PrismTools<D>, look: Look) -> Result<Desk, String>
+        let all: Desk = self.desk(look)?
+        let pid: i64 = match self.opened
+            Some(p) => p
+            None => return Ok(all)
+        var windows: Vec<Window> = all.windows
+        var i: i64 = windows.len()
+        while i > 0
+            i -= 1
+            if windows[i].pid != pid
+                windows.remove_at(i)
+        if windows.is_empty()
+            return Err(string_from("the opened app has no window any more: `open` it again"))
+        Ok(Desk { screen: all.screen, windows: windows })
+
+    # The tree of every window the tools speak of.
+    fn tree(self: @&PrismTools<D>) -> Result<String, String>
+        let desk: Desk = self.shown(Look.Tree)?
+        var out: String = string_new()
+        for window in desk.windows
+            let one: String = window.describe()
+            let _more: bool = out.push_str(one.as_view())
+        Ok(out)
+
+    # The tree an act is about to change, or None with no guest to ask.
+    fn before(self: @&PrismTools<D>) -> Result<Option<String>, String>
+        if self.desktop.has_guest() then Ok(Some(self.tree()?)) else Ok(None)
+
+    # What an act that `said` its steps came to: the lines of the tree that
+    # changed since `before`, once it has settled.
+    fn acted(self: @&PrismTools<D>, said: String, before: Option<String>) -> Result<Vec<Json>, String>
+        var text: String = said
+        match @before
+            Some(was) =>
+                let now: String = self.settled(was.as_view())?
+                let changed: String = changes(was.as_view(), now.as_view())
+                if changed.len() == 0
+                    let _same: bool = text.push_str("nothing in the tree changed\n")
+                else
+                    format_into(@&text, "changed:\n{changed.as_view()}")
+            None => self.desktop.pause(QUIET_MS)
+        one_text(text.as_view())
+
+    # The tree once two looks in a row agree. One that is still `was` is
+    # given QUIET_MS to change first; one that never stops is taken as it is
+    # after SETTLE_MS.
+    fn settled(self: @&PrismTools<D>, was: StrView) -> Result<String, String>
+        var last: String = self.tree()?
+        var waited: i64 = 0
+        while waited < SETTLE_MS
+            self.desktop.pause(LOOK_GAP_MS)
+            waited += LOOK_GAP_MS
+            let now: String = self.tree()?
+            let still: bool = now.eq_string(@last)
+            last = now
+            if still and (waited >= QUIET_MS or not last.eq(was))
+                break
+        Ok(last)
+
+    # Where `args` point: at a node by its role and name, or with no `role`
+    # at the pixel of the screen `at` gives.
+    fn aimed(self: @&PrismTools<D>, args: @Json) -> Result<Aim, String>
+        if args.string_field("role").is_some()
+            let place: Place = self.spotted(args)?
+            let at: Offset = offset_arg(args, "at", place.node.middle())?
+            let point: Offset = place.pixel(at)
+            return Ok(Aim { point: point, at: at, screen: place.screen, node: Some(place) })
+        if args.get_field("at").is_none()
+            return Err(string_from("name a node by `role` and `name`, or a point of the screen by `at`"))
+        let image: Image = self.desktop.screen()?
+        let at: Offset = offset_arg(args, "at", Offset { x: -1, y: -1 })?
+        if not (0 <= at.x < image.width) or not (0 <= at.y < image.height)
+            var why: String = string_new()
+            format_into(@&why, "`at` is a point of the screen, {image.width}x{image.height}")
+            return Err(why)
+        let screen: ScreenSize = ScreenSize { width: image.width, height: image.height }
+        Ok(Aim { point: at, at: at, screen: screen, node: None })
+
+    # The node `args` name by `role`, `name` and `nth`, among those of the
+    # windows the tools speak of. Err lists the nearest names.
+    fn spotted(self: @&PrismTools<D>, args: @Json) -> Result<Place, String>
+        let role_name: StrView = text_arg(args, "role")?
+        let name: StrView = text_arg(args, "name")?
+        let nth: i64 = number_arg(args, "nth", 0)?
+        let desk: Desk = self.shown(Look.Tree)?
+        var nodes: Vec<Json> = vec_new<Json>()
+        var owners: Vec<Corner> = vec_new<Corner>()
+        for window in desk.windows
+            match @window.told
+                Some(told) =>
+                    for node in told.nodes.items()
+                        nodes.push(node.clone())
+                        owners.push(Corner { x: window.x, y: window.y, scale: told.scale })
+                None => pass
+        let all: Json = Json.Array(nodes)
+        let node: Spotted = spot(@all, role_name, name, nth)?
+        let corner: Corner = owners[node.index]
+        Ok(Place { node: node, corner: corner, screen: desk.screen })
+
+    fn button(self: @&PrismTools<D>, button: Button, down: bool) -> Result<(), String>
+        self.give(Input.Button(button, down))
+
+    fn move_to(self: @&PrismTools<D>, to: Offset, screen: ScreenSize) -> Result<(), String>
+        self.give(Input.Point { x: to.x, y: to.y, screen: screen })?
+        self.desktop.pause(HAND_MS)
+        Ok(())
+
+    fn give(self: @&PrismTools<D>, input: Input) -> Result<(), String>
+        let one: [1]Input = [input]
+        self.desktop.send(@one)
+
+    # Presses and releases `key`.
+    fn press(self: @&PrismTools<D>, key: Key) -> Result<(), String>
+        match chord_for(key)
+            Some(chord) => self.strike(@chord)
+            None => Err(string_from("no key of a US keyboard is that"))
+
+    fn type_keys(self: @&PrismTools<D>, text: StrView) -> Result<(), String>
+        let chords: Vec<Chord> = chords_of(text)?
+        for i in 0..chords.len()
+            self.strike(@chords[i])?
+        Ok(())
+
+    # Presses the keys of `chord` in order and releases them in the other.
+    fn strike(self: @&PrismTools<D>, chord: @Chord) -> Result<(), String>
+        let codes: Vec<StrView> = chord.codes()
+        for i in 0..codes.len()
+            self.give(Input.Key(codes[i], true))?
+        self.desktop.pause(HAND_MS)
+        var i: i64 = codes.len()
+        while i > 0
+            i -= 1
+            self.give(Input.Key(codes[i], false))?
+        self.desktop.pause(HAND_MS)
+        Ok(())
+
+impl<D: Desktop> ToolSet for PrismTools<D>
+    fn backing(self: @PrismTools<D>) -> Backing
+        Backing.Prism
+
+    fn call(self: @&PrismTools<D>, name: StrView, args: @Json) -> Result<Vec<Json>, String>
+        match name
+            "open" => self.open(args)
+            "screenshot" => self.screenshot(args)
+            "tree" =>
+                let shown: String = self.tree()?
+                one_text(shown.as_view())
+            "click" => self.click(args, 1)
+            "double_click" => self.click(args, 2)
+            "drag" => self.drag(args)
+            "wheel" => self.wheel(args)
+            "type" => self.type_text(args)
+            "press" => self.press_tool(args)
+            "wait" => self.wait(args)
+            "check" => self.check()
+            "state" | "resize" | "theme" | "reset" =>
+                Err(named("a running Prism has no such tool, only a preview:", name))
+            _ => Err(named("no tool is called", name))
+
+# A window's top-left on the screen, and its physical pixels to a logical one.
+struct Corner
+    x: i64
+    y: i64
+    scale: i64
+
+# A node on show and where its window is.
+struct Place
+    node: Spotted
+    corner: Corner
+    screen: ScreenSize
+
+impl Place
+    # The pixel of the screen at `at`, logical pixels from the node's top-left.
+    fn pixel(self: @Place, at: Offset) -> Offset
+        let scale: i64 = int_clamp(self.corner.scale, 1, MAX_DESK_SCALE)
+        Offset {
+            x: held(self.corner.x) + (held(self.node.x) + held(at.x)) * scale,
+            y: held(self.corner.y) + (held(self.node.y) + held(at.y)) * scale
+        }
+
+# `length` held to MAX_REACH either way: an app or an agent may say any
+# number.
+fn held(length: i64) -> i64
+    int_clamp(length, 0 - MAX_REACH, MAX_REACH)
+
+# Where a pointer tool acts.
+struct Aim
+    point: Offset               # the pixel of the screen
+    at: Offset                  # the same as the tool was told it
+    screen: ScreenSize
+    node: Option<Place>         # None: `at` is the pixel itself
+
+impl Aim
+    # The pixel of the screen `to` names, measured from where `at` is.
+    fn reach(self: @Aim, to: Offset) -> Offset
+        match @self.node
+            Some(place) => place.pixel(to)
+            None => Offset { x: held(to.x), y: held(to.y) }
+
+    fn say_click(self: @Aim) -> String
+        match @self.node
+            Some(place) => Step.Click(place.node.target(self.at)).describe()
+            None => self.say("click at")
+
+    fn say_drag(self: @Aim, to: Offset) -> String
+        match @self.node
+            Some(place) => line_of(Step.Drag { target: place.node.target(self.at), to: to })
+            None =>
+                var out: String = self.say("drag at")
+                format_into(@&out, " to {to.x},{to.y}\n")
+                out
+
+    fn say_wheel(self: @Aim, notches: i64) -> String
+        match @self.node
+            Some(place) =>
+                line_of(Step.Wheel { target: place.node.target(self.at), notches: notches })
+            None =>
+                var out: String = string_new()
+                format_into(@&out, "wheel {notches} at {self.at.x},{self.at.y}\n")
+                out
+
+    fn say(self: @Aim, what: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "{what} {self.at.x},{self.at.y}")
+        out
+
+# The part of the screen `image` that `place`'s node covers.
+fn cut(image: @Image, place: @Place) -> Result<Image, String>
+    let from: Offset = place.pixel(Offset { x: 0, y: 0 })
+    let to: Offset = place.pixel(Offset { x: place.node.width, y: place.node.height })
+    let left: i64 = if from.x < 0 then 0 else from.x
+    let top: i64 = if from.y < 0 then 0 else from.y
+    let right: i64 = if to.x > image.width then image.width else to.x
+    let bottom: i64 = if to.y > image.height then image.height else to.y
+    match image.crop(left, top, right - left, bottom - top)
+        Ok(part) => Ok(part)
+        Err(_) => Err(string_from("the node shows no pixels"))
+
+# True when `desk` has a window of the process `pid`.
+fn has_pid(desk: @Desk, pid: i64) -> bool
+    for window in desk.windows
+        if window.pid == pid
+            return true
+    false
+
+# `step` as a line of what an act did.
+fn line_of(step: Step) -> String
+    var out: String = step.describe()
+    let _nl: bool = out.push_str("\n")
+    out
+
+# The chords that type `text`. Err names the first character no key types.
+fn chords_of(text: StrView) -> Result<Vec<Chord>, String>
+    var out: Vec<Chord> = vec_new<Chord>()
+    let bytes: [u8] = text.as_bytes()
+    var i: i64 = 0
+    while i < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, i)
+        match chord_for_char(unit.cp)
+            Some(chord) => out.push(chord)
+            None => return Err(named("no key of a US keyboard types", text.slice(i, i + unit.len)))
+        i += unit.len
+    Ok(out)
