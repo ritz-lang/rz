@@ -62,6 +62,7 @@ typedef unsigned char u8;
 #define POLLIN 1
 #define EPERM 1
 #define EAGAIN 11
+#define EINVAL 22
 #define ENODEV 19
 #define ENETUNREACH 101
 
@@ -537,6 +538,37 @@ static i64 readable(i64 sock, i64 ms) {
     return sys3(SYS_poll, (i64)&p, 1, ms);
 }
 
+/* A socket bound to 127.0.0.1 sends nothing out of the guest, and nothing
+ * from outside reaches it, even once it has sent to eth0's address. */
+static void loopback_stays_in(void) {
+    struct in4 lo = at4(8603, 127, 1);
+    u8 far[16], own[16];
+    gateway_into(far);
+    far[2] = 0;
+    far[3] = 9;
+    i64 s = sys3(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    i64 r = sys3(SYS_bind, s, (i64)&lo, sizeof lo);
+    r = r == 0 ? sys3(SYS_connect, s, (i64)far, sizeof far) : r;
+    result("a stream on 127.0.0.1 connects outside: EINVAL", r == -EINVAL, "ret", r);
+    sys3(SYS_close, s, 0, 0);
+    i64 d = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    r = sys3(SYS_bind, d, (i64)&lo, sizeof lo);
+    r = r == 0 ? sys6(SYS_sendto, d, (i64)"out", 3, 0, (i64)far, sizeof far) : r;
+    result("a datagram from 127.0.0.1 to outside: EINVAL", r == -EINVAL, "ret", r);
+    r = sys3(SYS_connect, d, (i64)far, sizeof far);
+    result("and so is a datagram connect", r == -EINVAL, "ret", r);
+    int named = own_into(own, 8604);
+    r = named ? sys6(SYS_sendto, d, (i64)"own", 3, 0, (i64)own, sizeof own) : -1;
+    result("one to eth0's own address is sent", r == 3, "ret", r);
+    own_into(own, 8603);
+    i64 tx = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    i64 sent = sys6(SYS_sendto, tx, (i64)"in", 2, 0, (i64)own, sizeof own);
+    r = readable(d, 1000);
+    result("and eth0's address does not lead to 127.0.0.1", sent == 2 && r == 0, "ret", sent == 2 ? r : sent);
+    sys3(SYS_close, tx, 0, 0);
+    sys3(SYS_close, d, 0, 0);
+}
+
 /* Send one ICMP message of `type` with sequence number `seq`. */
 static i64 send_icmp(i64 sock, u8 type, u8 seq, const u8 *to) {
     u8 m[ECHO_BYTES] = {type, 0, 0, 0, ECHO_IDENT >> 8, ECHO_IDENT & 0xFF, 0, seq};
@@ -665,6 +697,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     inet6_servers();
     port_picked_at_bind();
     datagrams_from_both_sides();
+    loopback_stays_in();
     /* Last: it gives up root. */
     echoes();
     /* One write, so the verdict reaches a shared log whole. */

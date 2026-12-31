@@ -4235,12 +4235,17 @@ static void test_unix_seqpacket(void) {
     i64 r = sys3(SYS_bind, srv, &at, atlen);
     i64 lr = sys2(SYS_listen, srv, 4);
     check("a seqpacket socket binds and listens", srv >= 0 && r == 0 && lr == 0, srv < 0 ? srv : r ? r : lr);
+    int alive = 1;
+    sys5(SYS_setsockopt, srv, 1, 9, &alive, sizeof alive);
     i64 cli = sys3(SYS_socket, 1, 5, 0);
     r = sys3(SYS_connect, cli, &at, atlen);
     check("a seqpacket socket connects", r == 0, r);
     int len = sizeof got;
     i64 acc = sys3(SYS_accept, srv, &got, &len);
     check("and is accepted, unnamed", acc >= 0 && len == 2, acc);
+    len = sizeof alive;
+    r = sys5(SYS_getsockopt, acc, 1, 9, &alive, &len);
+    check("without its unix listener's SO_KEEPALIVE", r == 0 && alive == 0, r ? r : alive);
     r = sys6(SYS_sendto, cli, (i64)"first", 5, 0, 0, 0);
     i64 r2 = sys6(SYS_sendto, cli, (i64)"second", 6, 0, 0, 0);
     check("two messages", r == 5 && r2 == 6, r);

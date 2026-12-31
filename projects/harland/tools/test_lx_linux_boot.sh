@@ -462,7 +462,7 @@ if stage == "install":
 elif stage == "net":
     marks = [
         b"linuxinit: start",
-        b"nettest: done 53/53",
+        b"nettest: done 58/58",
         # lx's last write of a run: the whole of nettest's output came first.
         b"\x1b]5465;native\x07",
         b"/16 brd 10.88.255.255 scope global eth0",
