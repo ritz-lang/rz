@@ -71,7 +71,7 @@ headers whose load rejects the whole image on one mismatch
 (`image.ritz:191`), is read only to convert an old disk, once
 (`fs/storage_claim.ritz`).
 
-Directories are one flat blob of at most `MAX_DIR_ENTRIES` (4096) records
+Directories are one flat blob of at most `MAX_DIR_ENTRIES` (65536) records
 (`namespace.ritz:66`, `:400`). Each record is `DiskDirEntry`, 320 bytes,
 mostly a 256-byte name (`dir_entry.ritz`). A write descends in a loop and
 keeps the ancestors it relinks in a heap vector (`commit`,

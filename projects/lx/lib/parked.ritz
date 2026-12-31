@@ -1,0 +1,210 @@
+# parked: the second links that keep files reachable for the write-back of
+# their shared pages without a host descriptor each.
+#
+# A shared mapping writes its pages back through the host descriptor it was
+# made with. A guest may map more files than the host gives descriptors, so
+# once many are open a new mapping holds a link instead: a second name of
+# the file, in the file's own directory, that no guest path may name. lxk
+# opens the file by it for each write-back. The guest may rename or unlink
+# every name of its own; the link still leads to the file, and goes with
+# the last page that writes through it.
+#
+# Paths here are guest paths. The caller makes, opens and removes the links
+# on the host.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import lib.fd { HOST_FD_CAP }
+import lib.guestpath { PathBuf, PATH_BUF_CAP }
+
+# A mapping made through this host descriptor or a higher one holds a link:
+# the host gives the lowest free number, so half of them are open by then.
+pub const PARK_FROM: i64 = HOST_FD_CAP / 2
+# Directories that hold links at once.
+pub const PARK_DIRS: i64 = 32
+
+const LEAF_PREFIX: StrView = ".lx-wb-"
+const SERIAL_DIGITS: i64 = 16
+
+struct ParkDir
+    links: i64                  # the links in it: 0 is a free entry
+    path: PathBuf               # empty once a rename made it too long to keep
+
+# One link. All zero is one never used.
+pub struct ParkedLink
+    serial: u64                 # names it; the next free link's index + 1 while `holds` is 0
+    holds: i32                  # the lines and calls that use it
+    dir: i32
+
+pub struct ParkedLinks
+    links: Span<ParkedLink>
+    top: i64                    # past the highest link ever used
+    free: i64                   # the first link given back, its index + 1
+    serial: u64                 # the next link's
+    dirs: [PARK_DIRS]ParkDir
+
+# Whether `path` ends in a link's name, which is not there for the guest.
+pub fn is_parked_name(path: StrView) -> bool
+    let slash: i64 = path.rfind("/")      # path.len when there is none
+    let leaf: StrView = if slash >= path.len then path else path.skip(slash + 1)
+    if leaf.len != LEAF_PREFIX.len + SERIAL_DIGITS or not leaf.starts_with(LEAF_PREFIX)
+        return false
+    for b in leaf.skip(LEAF_PREFIX.len)
+        if not ('0' <= b <= '9' or 'a' <= b <= 'f')
+            return false
+    true
+
+# The directory of absolute path `path`: `/` for a name at the root.
+pub fn dir_of(path: StrView) -> StrView
+    let slash: i64 = path.rfind("/")
+    if slash == 0 or slash >= path.len then "/" else path.take(slash)
+
+fn hex_digit(n: u64) -> u8
+    if n < 10 then '0' + (n as u8) else 'a' + ((n - 10) as u8)
+
+impl ParkedLinks
+    # Keep links in `links`, all zero. Guests that share a directory name
+    # theirs apart when each starts from its own `serial`.
+    pub fn use_links(self: @&ParkedLinks, links: Span<ParkedLink>, serial: u64)
+        self.links = links
+        self.serial = serial
+
+    fn is_live(self: @ParkedLinks, id: i64) -> bool
+        0 <= id < self.top and self.links[id].holds > 0
+
+    # The entry of directory `path`, a new one if it has none.
+    fn dir_entry(self: @&ParkedLinks, path: StrView) -> Option<i64>
+        var vacant: Option<i64> = None
+        for d in 0..PARK_DIRS
+            if self.dirs[d].links == 0
+                vacant = Some(d)
+            else if self.dirs[d].path.view().eq(path)
+                return Some(d)
+        let d: i64 = vacant?
+        match self.dirs[d].path.set(path)
+            Ok(_) => Some(d)
+            Err(_) => None
+
+    # A link in directory `dir`, held once, for the caller to make on the
+    # host by its name. None when there is no room for it.
+    pub fn add(self: @&ParkedLinks, dir: StrView) -> Option<i64>
+        if self.free == 0 and self.top >= self.links.len
+            return None
+        let d: i64 = self.dir_entry(dir)?
+        var id: i64 = self.top
+        if self.free > 0
+            id = self.free - 1
+            self.free = self.links[id].serial as i64
+        else
+            self.top += 1
+        self.links[id] = ParkedLink { serial: self.serial, holds: 1, dir: d as i32 }
+        self.serial = self.serial +% 1
+        self.dirs[d].links += 1
+        Some(id)
+
+    # The name of link `id` is taken on the host: give it another.
+    pub fn rename(self: @&ParkedLinks, id: i64)
+        if self.is_live(id)
+            self.links[id].serial = self.serial
+            self.serial = self.serial +% 1
+
+    pub fn hold(self: @&ParkedLinks, id: i64)
+        if self.is_live(id)
+            self.links[id].holds += 1
+
+    # One hold fewer. True for the last: the caller removes the link from
+    # the host and forgets it.
+    pub fn release(self: @&ParkedLinks, id: i64) -> bool
+        if not self.is_live(id)
+            return false
+        if self.links[id].holds == 1
+            return true
+        self.links[id].holds -= 1
+        false
+
+    pub fn forget(self: @&ParkedLinks, id: i64)
+        if not self.is_live(id)
+            return
+        self.dirs[self.links[id].dir as i64].links -= 1
+        self.links[id].holds = 0
+        self.links[id].serial = self.free as u64
+        self.free = id + 1
+
+    # The path of link `id`. None when it is not live, or its directory's
+    # path no longer fits.
+    pub fn path_of(self: @ParkedLinks, id: i64) -> Option<PathBuf>
+        if not self.is_live(id)
+            return None
+        var path: PathBuf = self.dirs[self.links[id].dir as i64].path
+        if path.len == 0 or path.len + 1 + LEAF_PREFIX.len + SERIAL_DIGITS > PATH_BUF_CAP
+            return None
+        if path.len > 1
+            path.bytes[path.len] = '/'
+            path.len += 1
+        for b in LEAF_PREFIX
+            path.bytes[path.len] = b
+            path.len += 1
+        for digit in 0..SERIAL_DIGITS
+            let shift: u64 = ((SERIAL_DIGITS - 1 - digit) * 4) as u64
+            path.bytes[path.len] = hex_digit((self.links[id].serial >> shift) & 15)
+            path.len += 1
+        Some(path)
+
+    # The first live link from `from` on, in any directory.
+    pub fn next_live(self: @ParkedLinks, from: i64) -> Option<i64>
+        for id in from..self.top
+            if self.links[id].holds > 0
+                return Some(id)
+        None
+
+    # The first link from `from` on in directory `dir`.
+    pub fn next_in(self: @ParkedLinks, dir: StrView, from: i64) -> Option<i64>
+        for id in from..self.top
+            if self.links[id].holds > 0 and self.dirs[self.links[id].dir as i64].path.view().eq(dir)
+                return Some(id)
+        None
+
+    # Whether any directory holds a link.
+    pub fn is_empty(self: @ParkedLinks) -> bool
+        for d in 0..PARK_DIRS
+            if self.dirs[d].links > 0
+                return false
+        true
+
+    # Link `id` belongs in directory `dir` from now on, where the caller
+    # moves it on the host. False, with nothing changed, when there is no
+    # room for the directory.
+    pub fn move_to(self: @&ParkedLinks, id: i64, dir: StrView) -> bool
+        if not self.is_live(id)
+            return false
+        let d: i64 = match self.dir_entry(dir)
+            Some(entry) => entry
+            None => return false
+        self.dirs[self.links[id].dir as i64].links -= 1
+        self.dirs[d].links += 1
+        self.links[id].dir = d as i32
+        true
+
+    # Directory `from` is now `to`: the links in it and below it went along.
+    pub fn dir_renamed(self: @&ParkedLinks, from: StrView, to: StrView)
+        for d in 0..PARK_DIRS
+            if self.dirs[d].links == 0
+                continue
+            let was: PathBuf = self.dirs[d].path
+            let path: StrView = was.view()
+            if not path.starts_with(from) or (path.len > from.len and path.get(from.len) != '/')
+                continue
+            let tail: StrView = path.skip(from.len)
+            if to.len + tail.len > PATH_BUF_CAP
+                self.dirs[d].path.len = 0
+                continue
+            var moved: PathBuf = PathBuf.empty()
+            for b in to
+                moved.bytes[moved.len] = b
+                moved.len += 1
+            for b in tail
+                moved.bytes[moved.len] = b
+                moved.len += 1
+            self.dirs[d].path = moved

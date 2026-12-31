@@ -135,8 +135,8 @@ import lib.layout {
     AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD, EALREADY,
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
-    ENOSYS, ENOTDIR, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX,
-    F_GETPIPE_SZ, F_SETPIPE_SZ, EXDEV,
+    ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX,
+    FIONCLEX, F_GETPIPE_SZ, F_SETPIPE_SZ, EXDEV,
     F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK,
     LINUX_CLOSE, LINUX_CLOSE_RANGE,
     LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
@@ -203,7 +203,8 @@ import lib.xattr {
 import lib.linux {
     class_perm, creation_mode, dir_creation_mode, setgid_needs_group,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
-    bytes_view, drop_dirent, join_path, path_ino, put_stat_device, put_stat_owner, stat_class,
+    bytes_view, drop_dirent, drop_parked_dirents,
+    join_path, path_ino, put_stat_device, put_stat_owner, stat_class,
     host_dirents,
     write_dirent, DT_DIR,
     write_linux_stat, write_statx, write_sysinfo, write_uname,
@@ -215,11 +216,12 @@ import lib.guestpath {
     guest_absolute, guest_link_target, host_link_target, host_path, link_destination,
     names_parent, resolved_path, walk_long_path, walk_path,
 }
-import lib.fcache { FileCache, LineSync, PagesPast }
+import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
+import lib.parked { ParkedLink, ParkedLinks, PARK_FROM, dir_of, is_parked_name }
 import lib.pagecache { Confirmed, Insert, PageCache }
 import lib.freshpage { filled_or_wiped }
 import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp }
-import lib.names { FileNames, home_ino }
+import lib.names { FileNames, NameSlot, home_ino }
 import lib.shmnames { ShmNames }
 import lib.space { AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
@@ -521,7 +523,7 @@ var g_dest: [GUEST_PATH_CAP]u8
 var g_root: PathBuf
 var g_binds: Binds
 # The strings the exec under way passes on.
-var g_words: ExecWords
+var g_words: *ExecWords
 var g_space: [120]u8
 var g_times: [32]u8
 var g_tmp: i64
@@ -549,6 +551,11 @@ var g_plan: GuestPlan
 var g_arena_used: *u8
 var g_refs: *i64
 var g_cache: *FileCache
+var g_parked: *ParkedLinks
+# A host descriptor kept open on the null device while there are parked
+# links, and closed for the moment one is opened: a write-back finds a free
+# descriptor when the guest has every other.
+var g_spare: Option<i64> = None
 var g_ra: *ReadAhead
 # Programs' clean file pages, kept for the next exec of the same file.
 var g_pc: *PageCache
@@ -1103,10 +1110,13 @@ fn keep_path(path: @PathBuf) -> i64
     path.len
 
 # Where the guest path lives on the host. Err is ENAMETOOLONG.
-# A name reserved for the owner table is not there for the guest.
+# A name lxk keeps for itself is not there for the guest.
 fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
-    if is_owner_file(guest)
+    if is_owner_file(guest) or is_parked_name(guest)
         return Err(ENOENT)
+    placed_on_host(guest)
+
+fn placed_on_host(guest: StrView) -> Result<PathBuf, i64>
     match host_path(g_root.view(), @g_binds, guest)
         Ok(p) => Ok(p)
         Err(_) => Err(ENAMETOOLONG)
@@ -3644,7 +3654,8 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
     if got > buf.len or not host_dirents(buf[0..got], @g_path, n, in_home, g_names)
         return EINVAL
     let shown: i64 = drop_dirent(buf[0..got], OWNERS_GUEST_PATH.skip(1))
-    let left: i64 = drop_dirent(buf[0..shown], OWNERS_TEMP_GUEST_PATH.skip(1))
+    let named: i64 = drop_dirent(buf[0..shown], OWNERS_TEMP_GUEST_PATH.skip(1))
+    let left: i64 = drop_parked_dirents(buf[0..named])
     if left == 0
         return dents_host(fd, va, count)
     let copied: i64 = copy_to_user_at(va, @raw, 0, left)
@@ -3801,33 +3812,185 @@ fn mmap_anon(placing: Placing, bytes: u64, prot: u64, shared: bool) -> i64
     log_dec('p', 't', bytes)
     ENOMEM
 
-# Remember a page in the cache. A line that writes back holds its host
-# descriptor until its last writable mapping goes. A full cache keeps no line.
-fn remember(ino: u64, gpa: u64, off: u64, sync: LineSync)
-    if not g_cache.insert(ino, gpa, off, sync)
-        return
+# The cache line of page `gpa`, or None.
+fn page_line(gpa: u64) -> Option<i64>
+    let index: i64 = ref_slot(gpa)
+    if g_cache.holds(index) then Some(index) else None
+
+# One more line or call writes where `sync` says.
+fn hold_sync(sync: LineSync)
     match sync
         LineSync.WriteTo(host) => g_host_refs.hold(host)
+        LineSync.Parked(id) => g_parked.hold(id)
         LineSync.Keep => pass
+
+fn release_sync(sync: LineSync)
+    match sync
+        LineSync.WriteTo(host) =>
+            let _closed: Closed = apply_close(ClosePlan.Host(host))
+        LineSync.Parked(id) =>
+            if g_parked.release(id)
+                remove_parked(id)
+        LineSync.Keep => pass
+
+# Remember a page in the cache. A line that writes back holds its host
+# descriptor or its parked link until its last writable mapping goes.
+fn remember(ino: u64, gpa: u64, off: u64, sync: LineSync)
+    if g_cache.insert(ref_slot(gpa), ino, gpa, off, sync)
+        hold_sync(sync)
+
+# Where the host has parked link `id`.
+fn parked_host(id: i64) -> Option<PathBuf>
+    let path: PathBuf = g_parked.path_of(id)?
+    match placed_on_host(path.view())
+        Ok(host) => Some(host)
+        Err(_) => None
+
+fn remove_parked(id: i64)
+    match parked_host(id)
+        Some(host) =>
+            let _gone: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
+        None => pass
+    g_parked.forget(id)
+    if g_parked.is_empty()
+        close_spare()
+
+const NULL_DEVICE: StrView = "/dev/null"
+
+fn open_spare()
+    if g_spare.is_some()
+        return
+    let got: i64 = hypercall(NATIVE_OPEN, NULL_DEVICE.ptr as i64, NULL_DEVICE.len, 0, 0)
+    if got >= 0
+        g_spare = Some(got)
+
+fn close_spare()
+    match g_spare
+        Some(host) =>
+            let _closed: i64 = hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+        None => pass
+    g_spare = None
+
+# The guest name that leads to file `ino`, open as descriptor slot `slot`,
+# or None when neither the name it was opened by nor the one the cache
+# keeps does any more.
+fn live_name(slot: i64, ino: u64) -> Option<PathBuf>
+    var opened: PathBuf = PathBuf.empty()
+    match g_fds.copy_path(slot, @opened.bytes)
+        Ok(n) => opened.len = n
+        Err(_) => pass
+    if opened.len > 0 and name_key(opened.view()) == ino
+        return Some(opened)
+    let known: PathBuf = PathBuf.from(g_cache.name_of(ino)?).unwrap_or(PathBuf.empty())
+    if known.len > 0 and name_key(known.view()) == ino then Some(known) else None
+
+# Tries at a link whose name another guest's takes.
+const PARK_TRIES: i64 = 8
+
+# A parked link to file `ino`, open as descriptor slot `slot` on `host`,
+# which the caller holds. None when the file cannot have one.
+fn park(slot: i64, host: i64, ino: u64) -> Option<i64>
+    let name: PathBuf = live_name(slot, ino)?
+    let from: PathBuf = match host_of_view(name.view())
+        Ok(path) => path
+        Err(_) => return None
+    # A link made first would name the file without its unflushed writes.
+    if hypercall(NATIVE_FSYNC, host, 0, 0, 0) < 0 or commit_writes_at(name.view()) < 0
+        return None
+    let id: i64 = g_parked.add(dir_of(name.view()))?
+    for _ in 0..PARK_TRIES
+        let to: PathBuf = match parked_host(id)
+            Some(path) => path
+            None => break
+        let made: i64 = name_host(NATIVE_LINK, @from, @to)
+        if made == 0
+            open_spare()
+            return Some(id)
+        if made != EEXIST
+            break
+        g_parked.rename(id)
+    g_parked.forget(id)
+    None
+
+# Where the stores of a new writable mapping of file `ino` go: through the
+# descriptor `host` it is mapped by, or a parked link once many are open.
+# The caller holds what it names (hold_sync) and releases it after the map.
+fn sync_through(slot: i64, host: i64, ino: u64) -> LineSync
+    if host >= PARK_FROM
+        match park(slot, host, ino)
+            Some(id) => return LineSync.Parked(id)
+            None => pass
+    g_host_refs.hold(host)
+    LineSync.WriteTo(host)
+
+# A host descriptor on the file `sync` writes to, for one use, or an errno.
+fn sync_open(sync: LineSync) -> i64
+    match sync
+        LineSync.WriteTo(host) => host
+        LineSync.Keep => EBADF
+        LineSync.Parked(id) =>
+            let path: PathBuf = match parked_host(id)
+                Some(found) => found
+                None => return ENOENT
+            close_spare()
+            let got: i64 = hypercall(NATIVE_OPEN, @path.bytes[0] as i64, path.len, O_RDWR as i64, 0)
+            if got < 0
+                open_spare()
+            got
+
+# The use of sync_open's `host` is over.
+fn sync_close(sync: LineSync, host: i64)
+    match sync
+        LineSync.Parked(_) =>
+            let _closed: i64 = hypercall(NATIVE_CLOSE, host, 0, 0, 0)
+            open_spare()
+        LineSync.WriteTo(_) => pass
+        LineSync.Keep => pass
+
+# The links in guest directory `dir`, which the guest is removing, go to the
+# directory above. False when one could not.
+fn unpark_dir(dir: StrView) -> bool
+    let above: StrView = dir_of(dir)
+    var next: Option<i64> = g_parked.next_in(dir, 0)
+    loop
+        let id: i64 = match next
+            Some(found) => found
+            None => return true
+        let from: PathBuf = match parked_host(id)
+            Some(path) => path
+            None => return false
+        if not g_parked.move_to(id, above)
+            return false
+        let moved: i64 = match parked_host(id)
+            Some(to) => name_host(NATIVE_RENAME, @from, @to)
+            None => ENAMETOOLONG
+        if moved < 0
+            let _back: bool = g_parked.move_to(id, dir)
+            return false
+        next = g_parked.next_in(dir, id + 1)
+
+# The guest is over: no link of its is left on the host.
+fn remove_all_parked()
+    var next: Option<i64> = g_parked.next_live(0)
+    loop
+        match next
+            Some(id) =>
+                remove_parked(id)
+                next = g_parked.next_live(id + 1)
+            None => return
 
 # Another mapping, whose stores go where `sync` says, shares `line`.
 fn join_line(line: i64, sync: LineSync)
-    match sync
-        LineSync.WriteTo(host) =>
-            if g_cache.add_writer(line, host)
-                g_host_refs.hold(host)
-        LineSync.Keep => pass
+    if g_cache.add_writer(line, sync)
+        hold_sync(sync)
 
 # A mapping of `line` that may write is gone.
 fn leave_line(line: i64)
-    match g_cache.drop_writer(line)
-        LineSync.WriteTo(host) =>
-            let _closed: Closed = apply_close(ClosePlan.Host(host))
-        LineSync.Keep => pass
+    release_sync(g_cache.drop_writer(line))
 
 # Fill `[dest, dest + bytes)` from the file at `off`. A cached private page
 # is copied. A cached shared page is aliased. A miss reads the file, a run
-# at a time (lib.readrun), and zeros a short tail. A full cache keeps the bytes and skips the line.
+# at a time (lib.readrun), and zeros a short tail.
 # Only shared pages enter the cache. A private mapping may be changed
 # without writing the file or changing what another mapping reads.
 # `host` is left at the position it had.
@@ -3883,9 +4046,7 @@ fn fill_pages(
         match find_leaf(read_cr3(), va)
             Some(leaf) =>
                 if shared
-                    let sealed: bool = match sync
-                        LineSync.Keep => true
-                        LineSync.WriteTo(_) => false
+                    let sealed: bool = not sync.writes()
                     pte_store(leaf.table, leaf.slot, pte_file_shared(leaf.raw, sealed))
                     # A TLB that has the page as dirty would not mark a store.
                     defer_invlpg(va)
@@ -3944,15 +4105,10 @@ fn mmap_file(
     let may_write: bool = is_shared and g_fds.may_map(slot, true, true).is_ok()
     if may_write and not g_host_refs.tracks(host)
         return ENFILE
-    let sync: LineSync = if may_write then LineSync.WriteTo(host) else LineSync.Keep
     let ino: u64 = match g_cache.file_of(host)
         Some(file) => file
         None => return EBADF
     if not space_allows(bytes)
-        return ENOMEM
-    # A page without a line is never written back: refuse the mapping rather
-    # than lose what is stored in it.
-    if is_shared and writable and bytes / PAGE > g_cache.room()
         return ENOMEM
     let got: u64 = match place_mapping(bytes, placing)
         Ok(at) => at
@@ -3961,7 +4117,10 @@ fn mmap_file(
         release_fresh(got, bytes)
         log_dec('p', 't', bytes)
         return ENOMEM
-    if not refill_file(got, bytes, off, host, ino, is_shared, sync)
+    let sync: LineSync = if may_write then sync_through(slot, host, ino) else LineSync.Keep
+    let filled: bool = refill_file(got, bytes, off, host, ino, is_shared, sync)
+    release_sync(sync)
+    if not filled
         release_fresh(got, bytes)
         return EFAULT
     mark_past_eof(got, bytes, off, host, ino, is_shared)
@@ -4542,19 +4701,27 @@ fn close_native(fd: i64)
     g_cache.closed(fd)
     let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
 
-# Write a cached page back through the host descriptor its mapping holds,
-# leaving that descriptor's offset where it was. A line that keeps its
-# bytes writes nothing.
+# Write a cached page back through the host descriptor or the parked link
+# its mapping holds, leaving that descriptor's offset where it was. A line
+# that keeps its bytes writes nothing.
 fn write_cache(line: i64) -> bool
-    let host: i64 = match g_cache.sync_of(line)
-        LineSync.WriteTo(h) => h
+    let sync: LineSync = g_cache.sync_of(line)
+    match sync
         LineSync.Keep => return true
-    write_back(host, g_cache.gpa_of(line), g_cache.off_of(line))
+        LineSync.WriteTo(_) => pass
+        # Opened anew, its descriptor names no file for ra_written.
+        LineSync.Parked(_) => g_ra.drop_file(g_cache.ino_of(line).unwrap_or(0))
+    let host: i64 = sync_open(sync)
+    if host < 0
+        return false
+    let written: bool = write_back(host, g_cache.gpa_of(line), g_cache.off_of(line))
+    sync_close(sync, host)
+    written
 
 # Write the file page leaf `raw` maps back to its file. True when it has no
 # line: nothing may write such a page.
 fn write_page(raw: u64) -> bool
-    match g_cache.find_page(raw & PTE_ADDR)
+    match page_line(raw & PTE_ADDR)
         Some(line) => write_cache(line)
         None => true
 
@@ -4575,7 +4742,7 @@ fn settle_level(table: u64, depth: i64)
 # parent's, which still runs.
 fn settle_process(slot: i64)
     let cr3: u64 = g_tasks[slot].cr3
-    if g_cache.top > 0 and cr3 != 0 and g_tasks[slot].vfork_parent.is_none()
+    if not g_cache.is_empty() and cr3 != 0 and g_tasks[slot].vfork_parent.is_none()
         settle_level(cr3 & PTE_ADDR, 0)
 
 # The guest ends with its first process, whatever else still runs.
@@ -4586,6 +4753,7 @@ fn settle_guest()
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
                 if not g_tasks[slot].thread
                     settle_process(slot)
+    remove_all_parked()
 
 fn write_back(host: i64, gpa: u64, off: u64) -> bool
     let gpa_i: i64 = match fits_i64(gpa)
@@ -4690,7 +4858,7 @@ fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
 # stored to through this leaf, and its line goes with the last mapping.
 fn drop_user_page(raw: u64)
     let gpa: u64 = raw & PTE_ADDR
-    let line: Option<i64> = if file_shared(raw) then g_cache.find_page(gpa) else None
+    let line: Option<i64> = if file_shared(raw) then page_line(gpa) else None
     if owes_file(raw)
         let _written: bool = write_page(raw)
     match line
@@ -5196,7 +5364,7 @@ fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
     if target_n == 0
         return ENOENT
     let asked: StrView = bytes_view(@g_dest, target_n)
-    if is_owner_file(asked)
+    if is_owner_file(asked) or is_parked_name(asked)
         return EACCES
     let target: PathBuf = match host_link_target(g_root.view(), @g_binds, asked)
         Ok(t) => t
@@ -5402,6 +5570,14 @@ fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
 fn linux_mkdir(path_va: u64, mode: u64) -> i64
     linux_mkdirat(cwd_fd(), path_va, mode)
 
+# Remove the directory g_path[0..n], at `host`, which the host finds not
+# empty: parked links may be all it holds.
+fn remove_parked_dir(n: i64, host: @PathBuf) -> i64
+    let dir: PathBuf = keyed_name(bytes_view(@g_path, n), FinalLink.Keep)
+    if not unpark_dir(dir.view())
+        return ENOTEMPTY
+    hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+
 fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     if flags != 0 and flags != AT_REMOVEDIR
         return EINVAL
@@ -5421,7 +5597,9 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     if allowed < 0
         return allowed
     if flags == AT_REMOVEDIR
-        let removed: i64 = hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+        var removed: i64 = hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
+        if removed == ENOTEMPTY and not g_parked.is_empty()
+            removed = remove_parked_dir(n, @host)
         if removed == 0
             g_owners.forget(key)
             g_shm.forget_all()
@@ -5462,6 +5640,7 @@ fn file_unnamed(ino: u64)
 # by `to` in its place. One below it takes the key its new name gives: its
 # pages, descriptors and locks follow it there.
 fn names_moved(from: StrView, to: StrView)
+    g_parked.dir_renamed(from, to)
     var next: Option<i64> = g_cache.named_under(from, 0)
     loop
         let at: i64 = match next
@@ -5536,6 +5715,10 @@ fn commit_writes_at(path: StrView) -> i64
                 next = g_fds.host_named(path, slot + 1)
             None => return 0
 
+# Link or rename, as `nr` says, one host path to another.
+fn name_host(nr: i64, from: @PathBuf, to: @PathBuf) -> i64
+    hypercall(nr, @from.bytes[0] as i64, from.len, @to.bytes[0] as i64, to.len)
+
 # `nr` is link or rename. The source is copied aside so resolving the
 # destination can reuse g_path.
 fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
@@ -5576,9 +5759,10 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let before: u64 = g_names.inode(src)
     let over: u64 = g_names.inode(dst)
     let replaces: bool = nr != NATIVE_LINK and over != before and g_names.links(over) <= 1
-    let rc: i64 = hypercall(
-        nr, @from_host.bytes[0] as i64, from_host.len, @to_host.bytes[0] as i64, to_host.len
-    )
+    var rc: i64 = name_host(nr, @from_host, @to_host)
+    # The directory a rename replaces may hold parked links alone.
+    if rc == ENOTEMPTY and nr != NATIVE_LINK and not g_parked.is_empty() and unpark_dir(to_name.view())
+        rc = name_host(nr, @from_host, @to_host)
     if rc == 0
         if nr == NATIVE_LINK
             g_names.link(src, dst)
@@ -6008,8 +6192,8 @@ fn linux_mprotect(addr: u64, len: u64, prot: u64) -> i64
     protect(addr, addr + bytes, prot & (PROT_READ | PROT_WRITE | PROT_EXEC))
 
 # Whether each shared file page at `start` may be made writable: EACCES for
-# a file not open for writing, ENOMEM for a page the full cache keeps no
-# line of, whose stores would be lost.
+# a file not open for writing, ENOMEM for a page with no line, whose stores
+# would be lost.
 fn stores_kept(start: u64, bytes: u64) -> Result<(), i64>
     for page in 0..(bytes / PAGE) as i64
         let raw: u64 = match find_leaf(read_cr3(), start + (page as u64) * PAGE)
@@ -6019,7 +6203,7 @@ fn stores_kept(start: u64, bytes: u64) -> Result<(), i64>
             continue
         if not may_write_file(raw)
             return Err(EACCES)
-        if g_cache.find_page(raw & PTE_ADDR).is_none()
+        if page_line(raw & PTE_ADDR).is_none()
             return Err(ENOMEM)
     Ok(())
 
@@ -7769,7 +7953,7 @@ fn share_leaf(src: u64, dst: u64, slot: i64, raw: u64)
             pte_store(src, slot, shared)
         pte_store(dst, slot, pte_forked(shared))
         if may_write_file(raw)
-            match g_cache.find_page(gpa)
+            match page_line(gpa)
                 Some(line) => join_line(line, g_cache.sync_of(line))
                 None => pass
         let idx: i64 = ref_slot(gpa)
@@ -9958,15 +10142,15 @@ fn regrow(host: i64, ino: u64, size: u64)
     var pages: [BUS_BATCH]u64 = [0; BUS_BATCH]
     var unmarked: bool = false
     loop
-        let found: PagesPast = g_cache.pages_regrown(ino, size, 0, @pages)
-        if found.count == 0
+        let count: i64 = g_cache.pages_regrown(ino, size, @pages)
+        if count == 0
             break
         let batch: [u64] = @pages
-        for p in 0..found.count
+        for p in 0..count
             reload_page(host, pages[p])
         for i in 0..g_task_top
             if task_live(i) and owns_tables(i)
-                unmarked = unbus_leaves(g_tasks[i].cr3 & PTE_ADDR, 0, batch.to(found.count)) or unmarked
+                unmarked = unbus_leaves(g_tasks[i].cr3 & PTE_ADDR, 0, batch.to(count)) or unmarked
     if unmarked
         tables_changed()
         shoot_down(None)
@@ -9976,7 +10160,7 @@ fn regrow(host: i64, ino: u64, size: u64)
 # as the host has it now. A page the host cannot read stays as it is: the
 # zeros bus_past_end left. `host` keeps its position.
 fn reload_page(host: i64, gpa: u64)
-    let off: u64 = match g_cache.find_page(gpa)
+    let off: u64 = match page_line(gpa)
         Some(line) => g_cache.off_of(line)
         None => return
     let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
@@ -10023,7 +10207,7 @@ fn regrown_at(va: u64) -> bool
     let leaf: LeafRef = match find_leaf(read_cr3(), va)
         Some(found) => found
         None => return false
-    let line: i64 = match g_cache.find_page(leaf.raw & PTE_ADDR)
+    let line: i64 = match page_line(leaf.raw & PTE_ADDR)
         Some(l) => l
         None => return false
     if not g_cache.is_cut(line)
@@ -11612,11 +11796,11 @@ fn fail_exec() -> i64
 # pointer, or 0 when it does not fit.
 fn write_exec_stack(image: @Image, base: u64, given: @PathBuf) -> u64
     let room: u64 = STACK_HI - EXEC_STACK_LO
-    let plan: StackPlan = match plan_exec_stack(STACK_HI, room, @g_words, given.view())
+    let plan: StackPlan = match plan_exec_stack(STACK_HI, room, g_words, given.view())
         Ok(p) => p
         Err(_) => return 0
     var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
-    match write_exec_vector(@vector, @plan, image.entry, image.phdr, image.phent, image.phnum, base, @g_words)
+    match write_exec_vector(@vector, @plan, image.entry, image.phdr, image.phent, image.phnum, base, g_words)
         Ok(_) => pass
         Err(_) => return 0
     var random: [AT_RANDOM_BYTES]u8 = [0; AT_RANDOM_BYTES]
@@ -20551,13 +20735,13 @@ fn growth_refused(addr: u64, old: u64, new: u64) -> i64
             Err(_) => return EAGAIN
     match growth_of(addr + old - PAGE)
         Zeros => 0
-        FilePages(_, _, _) => if more / PAGE > g_cache.room() then ENOMEM else 0
+        FilePages(_, _, _) => 0
         Nothing => ENOMEM
 
 # What the pages after a mapping's last one would hold.
 enum Growth
     Zeros                       # private anonymous memory
-    FilePages(u64, u64, i64)    # a shared file's: the file, their offset, a host descriptor
+    FilePages(u64, u64, LineSync)   # a shared file's: the file, their offset, where stores go
     Nothing                     # lxk cannot tell
 
 fn growth_of(last: u64) -> Growth
@@ -20568,15 +20752,16 @@ fn growth_of(last: u64) -> Growth
         return Growth.Zeros
     if not file_shared(raw)
         return Growth.Nothing
-    let line: i64 = match g_cache.find_page(raw & PTE_ADDR)
+    let line: i64 = match page_line(raw & PTE_ADDR)
         Some(i) => i
         None => return Growth.Nothing
     let ino: u64 = match g_cache.ino_of(line)
         Some(file) => file
         None => return Growth.Nothing
-    match g_cache.sync_of(line)
-        LineSync.WriteTo(host) => Growth.FilePages(ino, g_cache.off_of(line) + PAGE, host)
-        LineSync.Keep => Growth.Nothing
+    let sync: LineSync = g_cache.sync_of(line)
+    if not sync.writes()
+        return Growth.Nothing
+    Growth.FilePages(ino, g_cache.off_of(line) + PAGE, sync)
 
 # Extend the mapping at `addr` to `new` bytes, over free space or space of
 # its own that maps nothing: its address, or an errno, with only the `old`
@@ -20591,11 +20776,15 @@ fn grow_mapping(addr: u64, old: u64, new: u64) -> i64
     let filled: bool = match growth
         Zeros => true
         Nothing => false
-        FilePages(ino, off, host) =>
-            let sync: LineSync = LineSync.WriteTo(host)
+        FilePages(ino, off, sync) =>
+            let host: i64 = sync_open(sync)
+            if host < 0
+                release_fresh(from, more)
+                return ENOMEM
             let read: bool = map_user_range(from, more) and refill_file(from, more, off, host, ino, true, sync)
             if read
                 mark_past_eof(from, more, off, host, ino, true)
+            sync_close(sync, host)
             read
     if not filled or not extend_spans(addr, old, new)
         release_fresh(from, more)
@@ -21932,8 +22121,14 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_loopback = span_from_ptr<LoopSock>(plan.loop_gpa as *LoopSock, SOCK_CAP)
     g_shm = plan.shm_gpa as *ShmNames
     g_names = plan.names_gpa as *FileNames
+    g_names.use_slots(span_from_ptr<NameSlot>(plan.name_slots_gpa as *NameSlot, plan.name_slots))
     g_owners = plan.owners_gpa as *OwnerTable
     g_cache = plan.fcache_gpa as *FileCache
+    g_cache.use_lines(span_from_ptr<CacheLine>(plan.lines_gpa as *CacheLine, plan.ref_pages))
+    g_parked = plan.parked_gpa as *ParkedLinks
+    let links: *ParkedLink = plan.links_gpa as *ParkedLink
+    g_parked.use_links(span_from_ptr<ParkedLink>(links, plan.ref_pages), read_tsc())
+    g_words = plan.words_gpa as *ExecWords
     g_ra = plan.ra_table_gpa as *ReadAhead
     g_pc = plan.pc_table_gpa as *PageCache
     # Half the copy pool at most: the rest is the programs' own memory.
