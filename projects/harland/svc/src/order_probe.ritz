@@ -6,10 +6,13 @@
 #     check        once the crashed service is back, stop it, restart what
 #                  depends on it, and ask for what must be refused
 #     verbs        list, start, stop, enable and disable services
+#     mark NAME    leave one more mark for NAME, and exit 0
+#     mark-slow NAME   the same, 2.5 s before it exits
 #
 # svcd's own lines show the order; check and verbs print how each request
-# exited.
+# exited, and a mark which one it is for NAME and when it was left.
 
+import ritzlib.command { Child }
 import ritzlib.fs { path_exists, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
@@ -17,7 +20,8 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import run_svc { run_svc }
+import ritzlib.timer { now_nanos }
+import run_svc { begin_svc, run_svc }
 
 const CRASHED_MARK: StrView = "/tmp/order_probe.crashed"
 const BACK_MARK: StrView = "/tmp/order_probe.back"
@@ -25,6 +29,8 @@ const OFF_RECORD: StrView = "/var/etc/services/verb_off.state"
 const EXIT_CRASH: i32 = 3
 const EXIT_USAGE: i32 = 2
 const POLL_MS: i64 = 100
+const SLOW_MS: i64 = 2500
+const NS_PER_MS: i64 = 1000000
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 2
@@ -34,6 +40,8 @@ pub fn main(args: Span<StrView>) -> i32
         "crash-once" => crash_once()
         "check" => check()
         "verbs" => verbs()
+        "mark" => leave_mark(args, 0)
+        "mark-slow" => leave_mark(args, SLOW_MS)
         _ => EXIT_USAGE
 
 fn hold() -> i32
@@ -46,6 +54,29 @@ fn crash_once() -> i32
         return EXIT_CRASH
     mark(BACK_MARK)
     hold()
+
+# Add a mark to the file of `args`'s NAME, a byte each, and stay `stay_ms`.
+fn leave_mark(args: Span<StrView>, stay_ms: i64) -> i32
+    if args.len < 3
+        return EXIT_USAGE
+    let name: StrView = args[2]
+    var path: String = string_new()
+    format_into(@&path, "/tmp/order_probe.marks.{name}")
+    var marks: String = string_new()
+    if path_exists(path.as_view())
+        match read_file(path.as_view())
+            Ok(before) => marks = before
+            Err(e) =>
+                print("[order_probe] could not read {path.as_view()}: {e.name()}\n")
+                return EXIT_CRASH
+    marks.push_str("+")
+    match write_file(path.as_view(), marks.as_view())
+        Ok(_) => print("[order_probe] {name} mark {marks.len()} at {now_nanos() / NS_PER_MS} ms\n")
+        Err(e) =>
+            print("[order_probe] could not write {path.as_view()}: {e.name()}\n")
+            return EXIT_CRASH
+    sleep_ms(stay_ms)
+    0
 
 fn mark(path: StrView)
     match write_file(path, "1\n")
@@ -81,8 +112,30 @@ fn verbs() -> i32
     ask(["start", "order_heir"])
     ask(["handover", "verb_off"])
     ask(["start"])
+    ask(["start", "tick_off"])
+    ask(["status", "tick_off"])
+    ask(["enable", "--now", "tick_off"])
+    ask(["status", "tick_off"])
+    sleep_ms(SLOW_MS)
+    ask(["disable", "--now", "tick_off"])
+    sleep_ms(SLOW_MS)
+    stop_while_starting()
     print("[order_probe] verbs checked\n")
     hold()
+
+# Stop tick_hang, a job that never ends, while a start of it waits for that.
+fn stop_while_starting()
+    let words: []StrView = ["svc", "start", "tick_hang"]
+    var starting: Child = match begin_svc(@words)
+        Ok(c) => c
+        Err(why) =>
+            print("[order_probe] start tick_hang: {why}\n")
+            return
+    sleep_ms(SLOW_MS)
+    ask(["stop", "tick_hang"])
+    match starting.wait()
+        Ok(code) => print("[order_probe] start tick_hang exited {code}\n")
+        Err(e) => print("[order_probe] start tick_hang was lost: {e.name()}\n")
 
 fn print_record()
     match read_file(OFF_RECORD)

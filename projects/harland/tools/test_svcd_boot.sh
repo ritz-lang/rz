@@ -47,7 +47,23 @@
 #     `svc list`, `svc status` and `svc enable` each see or change;
 #   - a stop of health_drain waits for its Drained, and one of health_stuck,
 #     which never drains, for its drain_ms;
-#   - a verb without its right is refused, naming the right.
+#   - a verb without its right is refused, naming the right;
+#   - tick_off, a disabled 1 s timer, runs only when it is started, from
+#     `svc enable --now` on by its timer, and not after `svc disable --now`;
+#   - tick_hang, a job that never ends, is stopped while its start waits.
+#
+# And the tick services, one-shots that leave marks (docs/SUPERVISOR.md 19):
+#
+#   - tick_setup runs once, at boot, before tick_every, which requires it;
+#   - tick_every leaves three marks and more, 2 s apart, each run in a job
+#     of its own;
+#   - tick_boot leaves one mark, 3 s after svcd's start, and no other;
+#   - tick_slow is still running when its next run is due, which is skipped;
+#   - tick_prep and tick_needed, not due for a week, run once each because
+#     tick_setup at boot and tick_boot at its time want them, and first;
+#   - tick_missed, whose planted record says it last ran long ago, runs once
+#     when the boot has settled;
+#   - tick_stuck is ended at its 500 ms health_ms, a failure not retried.
 #
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -102,8 +118,10 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+printf 'due_ms 1000\nstarted_ms 1000\nended_ms 1500\n' > "$WORK/missed.record"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --services "$MANIFESTS" --output "$WORK/initramfs.qcow2" >/dev/null \
+    --services "$MANIFESTS" --file "$WORK/missed.record:var/lib/svcd/timers/tick_missed" \
+    --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
@@ -139,7 +157,11 @@ while kill -0 "$QEMU_PID" 2>/dev/null; do
         && grep -aq "^\[order_probe\] checked" "$SERIAL" \
         && grep -aq "^\[order_probe\] verbs checked" "$SERIAL" \
         && grep -aq "^\[svcd\] health_mute failed" "$SERIAL" \
-        && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" && break
+        && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" \
+        && grep -aq "^\[order_probe\] every mark 3 " "$SERIAL" \
+        && grep -aq "^\[order_probe\] boot mark 1 " "$SERIAL" \
+        && grep -aq "^\[order_probe\] missed mark 1 " "$SERIAL" \
+        && grep -aq "^\[order_probe\] slow mark 2 " "$SERIAL" && break
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
     [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
     sleep 1
@@ -290,6 +312,50 @@ hung=$(grep -ac "^\[svcd\] health_deaf hung: 3 pings in a row without a pong" "$
     || fail "health_deaf did not answer its first Ping in each run"
 has "[svcd] restarting health_mute in 250 ms" || fail "health_mute's first crash was not restarted after 250 ms"
 
+# The marks each tick service left, and the jobs it ran in.
+marks() { grep -ac "^\[order_probe\] $1 mark " "$LOG"; }
+jobs_of() { sed -n "s/^\[svcd\] started $1 pid [0-9]* job \([0-9]*\) .*/\1/p" "$LOG"; }
+every=$(marks every)
+[ "$every" -ge 3 ] || fail "tick_every left $every mark(s), not three"
+[ "$(jobs_of tick_every | sort -u | wc -l)" -eq "$(jobs_of tick_every | wc -l)" ] \
+    || fail "two runs of tick_every shared a job"
+# From one mark to the next: 2 s from the start of a run, and what a loaded
+# host adds; never less than the interval by more than the start's own jitter.
+gap=$(sed -n 's/^\[order_probe\] every mark [0-9]* at \([0-9]*\) ms/\1/p' "$LOG" \
+    | awk 'NR > 1 { d = $1 - last; if (min == "" || d < min) min = d } { last = $1 } END { print min }')
+[ -n "$gap" ] && [ "$gap" -ge 1500 ] || fail "tick_every's marks are as close as '$gap' ms, not 2000"
+[ "$(marks boot)" -eq 1 ] || fail "tick_boot left $(marks boot) mark(s), not one"
+[ "$(marks prep)" -eq 1 ] || fail "tick_prep, which tick_setup wants, left $(marks prep) mark(s), not one"
+[ "$(marks needed)" -eq 1 ] || fail "tick_needed, which tick_boot wants, left $(marks needed) mark(s), not one"
+[ "$(marks missed)" -eq 1 ] || fail "tick_missed left $(marks missed) mark(s), not one"
+order=$(sed -n 's/^\[order_probe\] \(prep\|setup\|needed\|boot\) mark .*/\1/p' "$LOG" | tr '\n' ' ')
+[ "$order" = "prep setup needed boot " ] || fail "what tick_setup and tick_boot want did not run before each: $order"
+has "[svcd] tick_missed missed a run while the machine was off" || fail "svcd did not say that tick_missed missed a run"
+grep -aq "its run was not recorded\|the record of its last run" "$LOG" && fail "a record was not read or not written"
+[ "$(marks setup)" -eq 1 ] || fail "tick_setup left $(marks setup) mark(s), not one"
+first_tick=$(sed -n 's/^\[order_probe\] \(setup\|every\) mark .*/\1/p' "$LOG" | head -n 1)
+[ "$first_tick" = "setup" ] || fail "tick_every ran before tick_setup, which it requires"
+has "[svcd] tick_setup finished in " || fail "svcd did not say that tick_setup finished"
+has "[svcd] tick_slow is still starting: skipped the run now due" || fail "no run of tick_slow was skipped"
+has "[svcd] tick_stuck ran past its 500 ms: ended" || fail "tick_stuck was not ended at its limit"
+[ "$(grep -ac "^\[svcd\] started tick_stuck " "$LOG")" -eq 1 ] || fail "tick_stuck did not run exactly once"
+
+# A disabled timer, and what the verbs make of it.
+off_marks() { grep -ac "^\[order_probe\] off mark " <<<"$1"; }
+[ "$(off_marks "$(sed '/^\[order_probe\] start exited/q' "$LOG")")" -eq 0 ] || fail "tick_off, disabled, ran before it was started"
+has "[svcd] passed: started tick_off, which ran and exited 0" || fail "svc start tick_off did not pass at its exit 0"
+has "[order_probe] start tick_off exited 0" || fail "svc start tick_off did not exit 0"
+status=$(between "start tick_off" "status tick_off")
+grep -aqx 'last_run_end = "ended"' <<<"$status" || fail "svc status tick_off did not say its run ended"
+grep -aq "^next_run" <<<"$status" && fail "svc status gave tick_off, disabled, a next run"
+[ "$(off_marks "$(sed '/^\[order_probe\] enable --now tick_off exited/q' "$LOG")")" -eq 2 ] || fail "a start and an enable --now did not run tick_off once each"
+grep -aqE "^next_run_in_ms = [0-9]+$" <<<"$(sed -n '/^\[order_probe\] enable --now tick_off exited/,$p' "$LOG")" || fail "svc status gave tick_off, enabled, no next run"
+[ "$(marks off)" -ge 3 ] || fail "tick_off's timer did not run it once it was enabled"
+[ "$(off_marks "$(sed -n '/^\[order_probe\] disable --now tick_off exited/,$p' "$LOG")")" -eq 0 ] || fail "tick_off ran after svc disable --now"
+has "[order_probe] stop tick_hang exited 0" || fail "tick_hang could not be stopped while its start waited"
+has "[svcd] failed: tick_hang did not start: it stopped before it was ready" || fail "the start of tick_hang was not told of the stop"
+has "[order_probe] start tick_hang exited 1" || fail "the start of tick_hang, stopped, did not exit 1"
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, the probes, init) ---"
     grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|init)\]" "$LOG" | tail -n 80
@@ -303,6 +369,8 @@ echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was
 echo "PASS: a chain by requires started base first, stopped base last and outlived the base's crash"
 echo "PASS: a cycle, a missing service and what requires one were named and not started"
 echo "PASS: svc listed, started, stopped, enabled and disabled a service, and each refusal named the missing right"
+echo "PASS: a disabled timer ran when it was started, by its timer once enabled, and not once disabled again"
 echo "PASS: a stop waited for Drained, and ended a service that never drained at its drain_ms"
 echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
+echo "PASS: a 2 s timer left $every marks 2 s apart, a timer after boot left one, a run still going was not stacked, one past its limit was ended, what a run wants ran first, and a missed run ran once"
 exit 0

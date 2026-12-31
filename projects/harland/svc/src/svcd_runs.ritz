@@ -1,0 +1,185 @@
+# svcd_runs: what svcd keeps of a one-shot's runs: its timer, the run going
+# on, and how the last one ended (docs/SUPERVISOR.md section 19). Whether a
+# run may start is the service's state to say (src/svcd.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.tz { TimeZone }
+import svc_schedule { Schedule }
+import svc_status { LastRun, NextRun, RunEnd, ScheduleFacts }
+import svc_timer { Clocks, JobTimer, Run, RunRecord }
+import svcd_timers { TIMERS_DIR, clocks_at, load_record, save_record }
+
+# Whether a service's timer is its manifest's.
+enum TimerSet
+    NotYet                      # svcd has just started
+    Current
+    Replaced                    # a swap changed the manifest
+    Off                         # the service is disabled: it has none
+
+# A one-shot's runs. A service that keeps running has none.
+pub struct JobRuns
+    timer: Option<JobTimer>     # None without a [timer]
+    timer_set: TimerSet
+    due: Option<Run>            # the timer's run the next start is; None for a request's
+    began_ms: i64               # when the last run started, on svcd's clock
+    last: Option<LastRun>
+    record: Option<RunRecord>   # of the timed run going on, to record its end in
+
+pub fn job_runs_new() -> JobRuns
+    JobRuns {
+        timer: None, timer_set: TimerSet.NotYet, due: None, began_ms: 0, last: None,
+        record: None,
+    }
+
+impl JobRuns
+    # Note that a run of one-shot `name` starts, and for a timer's run record
+    # it first, so that one a power cut ends is not run again for it.
+    pub fn begin(self: @&JobRuns, name: StrView, now_ms: i64)
+        let clocks: Clocks = clocks_at(now_ms)
+        self.began_ms = now_ms
+        self.last = Some(LastRun { started_ms: clocks.wall_ms, end: RunEnd.Running })
+        let run: Run = match self.due
+            Some(r) => r
+            None => return
+        self.due = None
+        var timer: JobTimer = match self.timer
+            Some(t) => t
+            None => return
+        timer.on_start(clocks)
+        self.timer = Some(timer)
+        match clocks.wall_ms
+            Some(started_ms) =>
+                if timer.schedule.keeps_record()
+                    let due_ms: i64 = run.due_ms.unwrap_or(started_ms)
+                    let record = RunRecord {
+                        due_ms: due_ms, started_ms: started_ms, ended_ms: None,
+                    }
+                    self.record = Some(record)
+                    save(name, @record)
+            None => pass
+
+    # Note that the run of `name` ended, in its record if it has one.
+    pub fn end(self: @&JobRuns, name: StrView, now_ms: i64)
+        let run: LastRun = match self.last
+            Some(r) => r
+            None => return
+        let took_ms: i64 = now_ms - self.began_ms
+        self.last = Some(LastRun { started_ms: run.started_ms, end: RunEnd.Took(took_ms) })
+        match self.record
+            Some(r) =>
+                var ended: RunRecord = r
+                ended.ended_ms = Some(r.started_ms + took_ms)
+                save(name, @ended)
+            None => pass
+        self.record = None
+
+    # The manifest changed: the next arm sets the timer from it anew.
+    pub fn replace_timer(self: @&JobRuns)
+        match self.timer_set
+            NotYet | Off => pass
+            Current | Replaced => self.timer_set = TimerSet.Replaced
+
+    # Have no timer until turn_on: the service `name` is disabled. Its last
+    # run is still known.
+    pub fn turn_off(self: @&JobRuns, name: StrView, schedule: Option<Schedule>)
+        match self.timer_set
+            NotYet =>
+                match schedule
+                    Some(s) =>
+                        let _ = self.recall(name, s)
+                    None => pass
+            Current | Replaced | Off => pass
+        self.timer_set = TimerSet.Off
+        self.timer = None
+
+    # Have the next arm set the timer again, counting from then. It missed
+    # nothing while it was off.
+    pub fn turn_on(self: @&JobRuns)
+        match self.timer_set
+            Off => self.timer_set = TimerSet.Replaced
+            NotYet | Current | Replaced => pass
+
+    # Set the timer of `name` to its manifest's `schedule`, if it is not set.
+    pub fn arm(
+        self: @&JobRuns, name: StrView, schedule: Option<Schedule>, clocks: Clocks,
+        zone: @TimeZone,
+    )
+        let from: TimerSet = self.timer_set
+        match from
+            Off => return
+            NotYet | Current | Replaced => self.timer_set = TimerSet.Current
+        match schedule
+            Some(s) =>
+                match from
+                    NotYet => self.arm_first(name, s, clocks, zone)
+                    Replaced =>
+                        self.timer = Some(JobTimer.replacing(self.timer, s, clocks, zone))
+                    Current | Off => pass
+            None => self.timer = None
+
+    # Set the timer as svcd starts, from the record of the last boot's run.
+    fn arm_first(
+        self: @&JobRuns, name: StrView, schedule: Schedule, clocks: Clocks, zone: @TimeZone,
+    )
+        let record: Option<RunRecord> = self.recall(name, schedule)
+        self.timer = Some(JobTimer.new(schedule, record, clocks, zone))
+
+    # Learn the last run of `name` from its record, if it keeps one.
+    fn recall(self: @&JobRuns, name: StrView, schedule: Schedule) -> Option<RunRecord>
+        let record: Option<RunRecord> = match schedule.keeps_record()
+            true => recorded_run(name)
+            false => None
+        self.last = match record
+            Some(r) => Some(run_recorded(r))
+            None => None
+        record
+
+    # The timer's run that is due now, if one is.
+    pub fn take_due(self: @&JobRuns, clocks: Clocks, zone: @TimeZone) -> Option<Run>
+        var timer: JobTimer = self.timer?
+        let run: Option<Run> = timer.take_due(clocks, zone)
+        self.timer = Some(timer)
+        run
+
+    # The run the timer missed while the machine was off, if one is owed.
+    pub fn take_owed(self: @&JobRuns) -> Option<Run>
+        var timer: JobTimer = self.timer?
+        let run: Option<Run> = timer.take_owed()
+        self.timer = Some(timer)
+        run
+
+    # What `svc status` says of them.
+    pub fn facts(self: @JobRuns, now_ms: i64) -> ScheduleFacts
+        let next: NextRun = match self.timer
+            Some(timer) =>
+                match timer.due_in_ms(clocks_at(now_ms))
+                    Some(ms) => NextRun.InMs(ms)
+                    None => if timer.wants_clock() then NextRun.NoClock else NextRun.Never
+            None => NextRun.Never
+        ScheduleFacts { last_run: self.last, next: next }
+
+# A run in an earlier boot, as its record has it: one with no end was going
+# when the machine went off.
+fn run_recorded(record: RunRecord) -> LastRun
+    let end: RunEnd = match record.ended_ms
+        Some(ended_ms) => RunEnd.Took(ended_ms - record.started_ms)
+        None => RunEnd.Interrupted
+    LastRun { started_ms: Some(record.started_ms), end: end }
+
+fn save(name: StrView, record: @RunRecord)
+    match save_record(TIMERS_DIR, name, record)
+        Ok(_) => pass
+        Err(e) => print("[svcd] {name}: its run was not recorded: {e.name()}\n")
+
+# The record of timer `name`'s last run; None, with the reason on the
+# console, when it can't be read.
+fn recorded_run(name: StrView) -> Option<RunRecord>
+    match load_record(TIMERS_DIR, name)
+        Ok(found) => found
+        Err(e) =>
+            let why: String = e.describe()
+            print("[svcd] {name}: the record of its last run: {why.as_view()}\n")
+            None

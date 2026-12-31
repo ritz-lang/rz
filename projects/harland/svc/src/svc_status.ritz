@@ -16,10 +16,19 @@
 #     last_exit = 137
 #     last_exit_reason = "memory" # exit, memory or health
 #     last_limit = "memory"       # the last limit it hit
+#     last_run = "2027-01-01T03:00:00Z"
+#     last_run_end = "ended"      # running, ended or interrupted
+#     took_ms = 120               # how long a run that ended took
+#     next_run_in_ms = 86390000
 #
 # A run that ended at its job's memory limit, exit 137 with a kill counted
 # on the job, has the reason `memory`; one svcd ended for its health
-# (src/svc_health.ritz), `health`.
+# (src/svc_health.ritz), or a one-shot's past its `health_ms`, `health`.
+#
+# Only a one-shot (section 19) has the last four keys. `last_run` is when it
+# last started, in UTC, left out when no wall clock told; `interrupted` is a
+# run the machine went off under. A calendar that waits for a wall clock has
+# `next_run = "no clock"` in place of the last.
 #
 # A list is a line a service: name, state, enabled or disabled, and how
 # long it has been in that state.
@@ -27,10 +36,11 @@
 # Pure: test/test_svc_status.ritz runs it on the host.
 
 import ritzlib.config { ConfigLayer }
+import ritzlib.datetime { UnixTime, UtcDateTime, UtcOffset }
 import ritzlib.gvec { Vec }
 import ritzlib.job { JobUsage }
 import ritzlib.option { Option }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlValue }
 import svc_enabled { Enabled, layer_word }
@@ -38,14 +48,13 @@ import svc_enabled { Enabled, layer_word }
 # The exit status of a process the kernel ended at its job's memory limit:
 # 128 + 9, as for a kill.
 pub const KILLED_STATUS: i32 = 137
-
 const MS_PER_S: i64 = 1000
 
 # Why a service's process ended.
 pub enum ExitReason
     Exit            # it exited, or was killed for another reason
     Memory          # it touched a page past its job's memory limit
-    Health          # svcd ended it: not Ready in time, or no Pong
+    Health          # svcd ended it: not Ready in time, no Pong, or past its time limit
 
 # How a service's last run ended.
 pub struct LastExit
@@ -83,6 +92,27 @@ pub struct LiveRun
     job: Option<u64>
     uptime_ms: i64
     usage: Option<JobUsage>     # when it could be read
+# How a one-shot's last run ended.
+pub enum RunEnd
+    Running
+    Took(i64)       # ms
+    Interrupted     # it had not when the machine went off
+
+# A one-shot's last run.
+pub struct LastRun
+    started_ms: Option<i64>     # wall ms; None with no wall clock then
+    end: RunEnd
+
+# When a timer runs its one-shot next.
+pub enum NextRun
+    InMs(i64)
+    NoClock                     # a calendar, and the wall clock is not known
+    Never
+
+# What only a one-shot has.
+pub struct ScheduleFacts
+    last_run: Option<LastRun>
+    next: NextRun
 
 # What svcd knows of a service when it is asked.
 pub struct StatusFacts
@@ -96,6 +126,7 @@ pub struct StatusFacts
     restarts: i64
     last_exit: Option<LastExit>
     memory_hits: u64            # processes ended at its memory limit, every run
+    schedule: Option<ScheduleFacts>     # None for a service that keeps running
 
 impl ExitReason
     fn word(self: ExitReason) -> StrView
@@ -157,6 +188,9 @@ pub fn status_body(name: StrView, enabled: @Enabled, facts: @StatusFacts) -> Str
         None => pass
     if facts.memory_hits > 0
         text_key(@&out, "last_limit", "memory")
+    match facts.schedule
+        Some(s) => s.keys_into(@&out)
+        None => pass
     out
 
 impl LiveRun
@@ -181,3 +215,36 @@ pub fn list_line(name: StrView, state: StrView, enabled: @Enabled, since_ms: i64
     var out: String = string_new()
     format_into(@&out, "{name} {state} {enabled.word()} {since_ms / MS_PER_S}s\n")
     out
+
+impl ScheduleFacts
+    fn keys_into(self: @ScheduleFacts, out: @&String)
+        match self.last_run
+            Some(run) => run.keys_into(out)
+            None => pass
+        match self.next
+            InMs(ms) => format_into(out, "next_run_in_ms = {ms}\n")
+            NoClock => text_key(out, "next_run", "no clock")
+            Never => pass
+
+impl LastRun
+    fn keys_into(self: @LastRun, out: @&String)
+        match self.started_ms
+            Some(ms) => text_key(out, "last_run", utc_text(ms).as_view())
+            None => pass
+        match self.end
+            Running => text_key(out, "last_run_end", "running")
+            Took(ms) =>
+                text_key(out, "last_run_end", "ended")
+                format_into(out, "took_ms = {ms}\n")
+            Interrupted => text_key(out, "last_run_end", "interrupted")
+
+# `wall_ms` as RFC 3339 has it, to the second; the bare seconds for a time
+# past its years.
+fn utc_text(wall_ms: i64) -> String
+    let seconds: i64 = wall_ms / MS_PER_S
+    match UtcDateTime.from_unix(UnixTime { seconds: seconds, nanos: 0 })
+        Ok(when) =>
+            match when.to_rfc3339(UtcOffset.zero())
+                Ok(text) => text
+                Err(_) => string_from_i64(seconds)
+        Err(_) => string_from_i64(seconds)

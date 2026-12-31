@@ -1022,12 +1022,13 @@ None of it is built yet unless a section says so. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
 Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
 service with `serves` and no control page is `ready` as soon as its program
-starts until O4 holds its names; until O4 and O5, nothing causes the events
-of `listening`, an idle stop or a timer; shutdown is O7's. Built (O2): the
-verbs of §21.2 but `logs`, `install`, `remove` and `instance`, for system
-services, with their rights (§21.3); a stop's `Drain`; and the record of
-§17.2. Not built from §17.2: a manifest is read once, when svcd starts, not
-at each start of its service.
+starts until O4 holds its names; until O4, nothing causes the events of
+`listening` or an idle stop; shutdown is O7's. Built (O2): the verbs of
+§21.2 but `logs`, `install`, `remove` and `instance`, for system services,
+with their rights (§21.3); a stop's `Drain`; and the record of §17.2. Not
+built from §17.2: a manifest is read once, when svcd starts, not at each
+start of its service. Built (O5): the one-shots, timers and missed runs of
+§19, and the `kind`, `health_ms` and `[timer]` keys of §24 that they need.
 
 ### 15.1 The states
 
@@ -1387,6 +1388,7 @@ does not have is skipped. Anything else is a parse error.
   logged. Runs never stack. A failed run does not stop the timer.
 - `svc start NAME` runs the job now and does not move the schedule.
   `svc disable` stops the timer from the next boot, `--now` at once.
+  `svc enable --now` sets it from then, and runs the job now.
 
 ### 19.3 Missed runs
 

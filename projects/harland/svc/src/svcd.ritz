@@ -81,6 +81,15 @@
 # (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
 # the file can't change between the check and the start.
 #
+# A manifest with `kind = "oneshot"` is a program that runs and ends
+# (docs/SUPERVISOR.md section 19): exit 0 leaves it inactive, and settles
+# what depends on it for this boot; anything else is a failure. One past its
+# `health_ms` is ended, a failure too. With a [timer] it runs when that is
+# due (src/svc_timer.ritz) and not at boot. A run due while the last one is
+# still going is skipped, and one missed while the machine was off
+# (src/svcd_timers.ritz) runs once the boot's services have settled, one
+# timer at a time.
+#
 # Once every service has been up for a while (src/svc_ready.ritz) a svcd
 # holding DATASET tells the kernel that this boot came up, so the next one
 # keeps the system it runs from (ritzlib.dataset).
@@ -120,14 +129,16 @@ import ritzlib.svc_control {
     LAPS_MAX, STANDBY_FLAG,
 }
 import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.tz { TimeZone }
 import svc_admin { admin_service }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Managed, Manifest, NameGrant,
-    SwapMode, parse_manifest, services_dir,
+    ServiceKind, SwapMode, parse_manifest, services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
 import svc_ready { Readiness }
+import svc_schedule { Schedule }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step }
 import svc_swap { Asker, SwapOutcome, WATCH_MS, WatchWindow, swap_record, watch_none }
@@ -138,6 +149,7 @@ import svc_status {
 import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
 import svc_enabled { Enabled }
 import svc_rehearse { Action, Clearance, EnableAsk, Ledger, Outcome, Request, ledger_new }
+import svc_timer { Clocks, Run }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
     check_schema, control_new, start_candidate,
@@ -156,6 +168,8 @@ import svc_numbers { Numbers, numbers_new }
 import svc_store {
     EnableStore, Lasting, RecordError, load_numbers, numbers_path, save_numbers, var_is_kept,
 }
+import svcd_runs { JobRuns, job_runs_new }
+import svcd_timers { clocks_at }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
@@ -326,6 +340,7 @@ struct Service
     next_copy: Option<String>   # svcd's copy of a binary, which its next start runs
     enabled: Enabled            # whether it starts at boot
     state: State
+    finished: bool              # its last start ended in exit 0, not wanted again
     since_ms: i64               # when it came to that state
     running: Option<Running>    # set while its program runs
     run_since_ms: i64           # when that program became the service's
@@ -341,6 +356,7 @@ struct Service
     health: Health              # with a control page: Ready and the Pings of this run
     ping_seq: u32               # the request whose answer is the last Ping's Pong
     watch: WatchWindow          # after a swap: a failure rolls back
+    runs: JobRuns               # a one-shot's, and its timer
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -396,6 +412,7 @@ impl Service
         let replaced: Build = replace_value<Build>(@&self.current, next)
         self.keep_previous(replaced)
         self.watch.open(now_ms)
+        self.runs.replace_timer()
 
     # Keep `build` to roll back to; a build kept before goes.
     fn keep_previous(self: @&Service, build: Build)
@@ -411,6 +428,7 @@ impl Service
             Some(kept) =>
                 let failed: Build = replace_value<Build>(@&self.current, kept)
                 failed.discard()
+                self.runs.replace_timer()
                 true
             None => false
 
@@ -459,9 +477,18 @@ impl Service
             None => unreachable("svcd causes only the events a state allows")
         self.state = next.state
         self.since_ms = now_ms
+        match event
+            Start | Launch => self.finished = false
+            Finish => self.finished = true
+            _ => pass
         match next.state
             Waiting(_) => pass
             _ => self.held_by = None
+        match next.state
+            Waiting | Starting => pass
+            Inactive | Listening | Ready | Stopping | Failed => self.runs.due = None
+        if from.runs() and not next.state.runs()
+            self.runs.end(self.name(), now_ms)
         next.effect
 
     # Move by `event`, a Stop or a Restart. A ready service with a control
@@ -534,6 +561,7 @@ impl Service
                 self.state = State.Failed(Reason.Unended)
                 self.since_ms = now_ms
                 self.held_by = None
+                self.runs.due = None
                 let pid: i32 = running.child.pid()
                 print("[svcd] {self.name()} failed: pid {pid}'s job is held, ")
                 print("to be ended at its next start or stop\n")
@@ -553,8 +581,11 @@ impl Service
         self.running
 
     # Whether the service has done its part of the system's start: it is
-    # ready, or it is not to run until something asks for it.
+    # ready, or it is not to run until something asks for it. A timer's runs
+    # are no part of it.
     fn is_up(self: @Service) -> bool
+        if self.manifest().timer.is_some()
+            return true
         match self.state
             Ready | Inactive | Listening => true
             Waiting | Starting | Stopping | Failed => false
@@ -602,10 +633,12 @@ impl Service
                 self.on_exit(EXIT_LOST, now_ms)
 
     # Start the program. A service with a control page is ready once it
-    # says so there; any other once it runs.
+    # says so there; any other once it runs. A one-shot is never ready.
     fn launch(self: @&Service, holdings: @Holdings, now_ms: i64)
         self.step(Event.Launch, now_ms)
         self.take_staged()
+        if self.is_one_shot()
+            self.runs.begin(self.name(), now_ms)
         match start_service(holdings, self.manifest(), self.program(), Role.First)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
@@ -620,7 +653,7 @@ impl Service
                 self.start_error = None
                 if supervised
                     self.health = health_new(now_ms, self.manifest().health_ms)
-                else
+                else if not self.is_one_shot()
                     self.step(Event.Ready, now_ms)
             Err(e) =>
                 let why: String = e.describe()
@@ -650,15 +683,76 @@ impl Service
             Hung(why) =>
                 let what: String = why.describe()
                 print("[svcd] {self.name()} hung: {what.as_view()}\n")
-                var child: Child = running.child
-                child.stop()
-                self.last_exit = Some(LastExit { code: KILLED_STATUS, reason: ExitReason.Health })
-                self.on_crash(now_ms)
+                self.end_unhealthy(running, now_ms)
 
-    # When check_health has something to look at next; None for a service
-    # running without a control page, or not running. Ready is looked for
-    # every PAGE_POLL_MS while it starts.
+    # End the service's program for its health, a crash.
+    fn end_unhealthy(self: @&Service, running: Running, now_ms: i64)
+        var child: Child = running.child
+        child.stop()
+        self.last_exit = Some(LastExit { code: KILLED_STATUS, reason: ExitReason.Health })
+        self.on_crash(now_ms)
+
+    fn is_one_shot(self: @Service) -> bool
+        self.manifest().kind == ServiceKind.OneShot
+
+    # Whether a one-shot's last start ended in exit 0.
+    fn has_finished(self: @Service) -> bool
+        self.is_one_shot() and self.finished
+
+    # Whether the service rests until something runs it: a swap of it starts
+    # nothing.
+    fn rests(self: @Service) -> bool
+        match self.state
+            Inactive | Listening | Failed => true
+            Waiting | Starting | Ready | Stopping => false
+
+    # When a one-shot's run reaches its manifest's limit; None while none
+    # runs, and for a manifest with none.
+    fn run_limit_ms(self: @Service) -> Option<i64>
+        let limit_ms: i64 = self.manifest().health_ms
+        if limit_ms == 0 or not self.is_one_shot() or not self.state.runs()
+            return None
+        Some(self.runs.began_ms + limit_ms)
+
+    # End a one-shot that has run past its limit, as a failure.
+    fn check_run_limit(self: @&Service, now_ms: i64)
+        if now_ms < self.run_limit_ms().unwrap_or(now_ms + 1)
+            return
+        match self.running
+            Some(running) =>
+                print("[svcd] {self.name()} ran past its {self.manifest().health_ms} ms: ended\n")
+                self.end_unhealthy(running, now_ms)
+            None => pass
+
+    # Set the timer the manifest asks for, if it is not set.
+    fn arm_timer(self: @&Service, clocks: Clocks, zone: @TimeZone)
+        let schedule: Option<Schedule> = self.manifest().timer
+        self.runs.arm(self.name(), schedule, clocks, zone)
+
+    # Have no timer until `svc enable --now`.
+    fn turn_timer_off(self: @&Service)
+        let schedule: Option<Schedule> = self.manifest().timer
+        self.runs.turn_off(self.name(), schedule)
+
+    # Start the timer's `run`, or skip it while the last one goes on. False
+    # when it is skipped.
+    fn start_run(self: @&Service, run: Run, now_ms: i64) -> bool
+        match self.state
+            Inactive | Failed =>
+                self.runs.due = Some(run)
+                self.begin_start(now_ms)
+                true
+            Listening | Waiting | Starting | Ready | Stopping =>
+                let state: StrView = self.state.word()
+                print("[svcd] {self.name()} is still {state}: skipped the run now due\n")
+                false
+
+    # When check_health or check_run_limit has something to look at next;
+    # None for a service running without a control page or a limit, or not
+    # running. Ready is looked for every PAGE_POLL_MS while it starts.
     fn health_due_ms(self: @Service, now_ms: i64) -> Option<i64>
+        if self.is_one_shot()
+            return self.run_limit_ms()
         let running: Running = match self.running
             Some(r) => r
             None => return None
@@ -704,7 +798,10 @@ impl Service
             print("[svcd] {self.name()} exited {code}\n")
             self.on_crash(now_ms)
             return
-        print("[svcd] {self.name()} exited {code}; not restarted\n")
+        if code == 0 and self.is_one_shot()
+            print("[svcd] {self.name()} finished in {now_ms - self.runs.began_ms} ms\n")
+        else
+            print("[svcd] {self.name()} exited {code}; not restarted\n")
         if code == 0
             self.step(Event.Finish, now_ms)
         else
@@ -1060,9 +1157,12 @@ struct Supervisor
     enables: EnableStore        # the records of which start at boot
     starts: Vec<StartUnderway>
     stops: Vec<StopUnderway>
+    zone: TimeZone              # the machine's, as svcd starts: a calendar's times are in it
+    catching_up: Option<i64>    # the service whose missed run was started last
 
-# The services with a manifest in `dir`: those that are enabled are waiting to
-# start, and those that never can are failed and named on the console.
+# The services with a manifest in `dir`: the enabled are waiting to start, or
+# for their timer, and those that never can are failed and named on the
+# console.
 fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
     var found: Manifests = load_manifests(dir)
     let graph: Graph = graph_new(@found.supervised, @found.kernel)
@@ -1081,15 +1181,27 @@ fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
                 print("[svcd] {service.name()} not started: {why.as_view()}\n")
                 service.step(Event.GiveUp(Reason.Dependencies), 0)
             None =>
-                if service.enabled.on
-                    service.step(Event.Start(0), 0)
-                else
+                if not service.enabled.on
                     print("[svcd] {service.name()} is disabled\n")
+                    service.turn_timer_off()
+                else if service.manifest().timer.is_none()
+                    service.step(Event.Start(0), 0)
         services.push(service)
-    Supervisor {
+    var sup = Supervisor {
         holdings: holdings, graph: graph, services: services, numbers: numbers_new(),
         enables: enables, starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
+        zone: local_zone(), catching_up: None,
     }
+    sup.start_wanted()
+    sup
+
+# The machine's time zone, or UTC, with the reason on the console.
+fn local_zone() -> TimeZone
+    match TimeZone.local()
+        Ok(zone) => zone
+        Err(e) =>
+            print("[svcd] no local time zone, timers run in UTC: {e.describe().as_view()}\n")
+            TimeZone.utc()
 
 impl Supervisor
     fn find(self: @Supervisor, name: StrView) -> Option<i64>
@@ -1134,9 +1246,83 @@ impl Supervisor
                 Starting | Ready =>
                     self.services[i].poll(now_ms)
                     self.services[i].check_health(now_ms)
+                    self.services[i].check_run_limit(now_ms)
                     self.services[i].look_at_watch(now_ms)
+                    if self.services[i].has_finished()
+                        self.graph.note_finished(i)
                 Stopping(_) => self.services[i].look_at_drain(now_ms)
                 _ => pass
+
+    # Set each timer its manifest asks for that is not set: at svcd's start,
+    # and after a swap.
+    fn arm_timers(self: @&Supervisor, clocks: Clocks)
+        for i in 0..self.services.len()
+            if self.graph.fault(i).is_some()
+                continue
+            self.services[i].arm_timer(clocks, @self.zone)
+
+    # Start the runs that are due. One missed while the machine was off
+    # waits for the boot's services to settle, and for the one before it.
+    fn run_timers(self: @&Supervisor, clocks: Clocks)
+        self.arm_timers(clocks)
+        for i in 0..self.services.len()
+            match self.services[i].runs.take_due(clocks, @self.zone)
+                Some(run) => self.start_run(i, run, clocks.svcd_ms)
+                None => pass
+        if self.is_catching_up() or not self.has_settled()
+            return
+        for i in 0..self.services.len()
+            match self.services[i].runs.take_owed()
+                Some(run) =>
+                    let name: StrView = self.graph.name(i)
+                    print("[svcd] {name} missed a run while the machine was off\n")
+                    self.catching_up = Some(i)
+                    self.start_run(i, run, clocks.svcd_ms)
+                    return
+                None => pass
+
+    # Start service `i`'s timed `run`, with what it requires and wants.
+    fn start_run(self: @&Supervisor, i: i64, run: Run, now_ms: i64)
+        if self.services[i].start_run(run, now_ms)
+            let _ = self.start_inactive(i, now_ms)
+
+    # Whether the last missed run started still goes on.
+    fn is_catching_up(self: @Supervisor) -> bool
+        match self.catching_up
+            Some(i) => self.services[i].state.is_active()
+            None => false
+
+    # Whether no service of the boot is on its way up: each runs, rests or
+    # has failed.
+    fn has_settled(self: @Supervisor) -> bool
+        for i in 0..self.services.len()
+            if self.services[i].manifest().timer.is_some()
+                continue
+            match self.services[i].state
+                Waiting | Starting | Stopping => return false
+                Inactive | Listening | Ready | Failed => pass
+        true
+
+    # When the next timer is due, on svcd's clock.
+    fn timers_due_ms(self: @Supervisor, clocks: Clocks) -> Option<i64>
+        var due: Option<i64> = None
+        for i in 0..self.services.len()
+            match self.services[i].runs.timer
+                Some(timer) =>
+                    match timer.due_in_ms(clocks)
+                        Some(ms) => due = earliest(due, Some(clocks.svcd_ms + ms))
+                        None => pass
+                None => pass
+        due
+
+    # Set going what the services about to start require and want: one with a
+    # timer of its own does not wait for that.
+    fn start_wanted(self: @&Supervisor)
+        for i in 0..self.services.len()
+            match self.services[i].state
+                Waiting(_) =>
+                    let _ = self.start_inactive(i, 0)
+                Inactive | Listening | Starting | Ready | Stopping | Failed => pass
 
     # Start service `i` if its dependencies let it.
     fn try_start(self: @&Supervisor, i: i64, now_ms: i64)
@@ -1176,9 +1362,10 @@ impl Supervisor
                 return false
         true
 
-    # When the next waiting service may start, or the page of a running or a
-    # draining one is next to look at. One held by a dependency moves in the round that
-    # settles it, so it has no time of its own.
+    # When the next waiting service may start, or a running one's health or
+    # time limit, or a draining one's page, is next to look at. One held by a
+    # dependency moves in the round that settles it, so it has no time of its
+    # own.
     fn due_ms(self: @Supervisor, now_ms: i64) -> Option<i64>
         let states: Vec<State> = self.states()
         var due: Option<i64> = None
@@ -1201,9 +1388,11 @@ impl Supervisor
                 names.push(string_from(self.graph.name(i)))
         names
 
+    # A one-shot's start is answered at its exit, which only a stop may bring:
+    # it holds nothing up.
     fn is_changing(self: @Supervisor, i: i64) -> bool
         for s in 0..self.starts.len()
-            if self.starts[s].service == i
+            if self.starts[s].service == i and not self.services[i].is_one_shot()
                 return true
         for s in 0..self.stops.len()
             if self.stops[s].plan.holds(i)
@@ -1289,7 +1478,7 @@ impl Supervisor
     # Whether `start` is over, its caller answered.
     fn is_start_over(self: @Supervisor, start: @StartUnderway, now_ms: i64) -> bool
         let service: @Service = @self.services[start.service]
-        match start_progress(service.state)
+        match start_progress(service.state, service.has_finished())
             Underway => return false
             Up => self.answer_started(start)
             Down => self.answer_not_started(start, now_ms)
@@ -1309,6 +1498,8 @@ impl Supervisor
             Start => "started"
             Restart => "restarted"
         format_into(@&detail, "{verb} {service.name()}")
+        if service.has_finished()
+            detail.push_str(", which ran and exited 0")
         match service.running
             Some(running) =>
                 format_into(@&detail, " pid {running.child.pid()} from {service.program()}")
@@ -1374,6 +1565,7 @@ impl Supervisor
             why: self.why(i, now_ms), start_error: start_error, manifest: service.manifest().layer,
             run: run, requires: requires, restarts: service.crash_restarts,
             last_exit: service.last_exit, memory_hits: hits,
+            schedule: if service.is_one_shot() then Some(service.runs.facts(now_ms)) else None,
         }
 
     # A line for each service, in the manifests' order.
@@ -1532,6 +1724,7 @@ fn enable(sup: @&Supervisor, at: i64, caller: CapHandle, ask: EnableAsk, now_ms:
         answer(@caller, Outcome.Passed, done.as_view())
         return
     done.push_str("; ")
+    sup.services[at].runs.turn_on()
     sup.start(at, caller, done, now_ms)
 
 # `svc disable`: record that service `at` does not start at boot, and stop it
@@ -1544,6 +1737,7 @@ fn disable(sup: @&Supervisor, at: i64, caller: CapHandle, ask: EnableAsk)
         answer(@caller, Outcome.Passed, done.as_view())
         return
     done.push_str("; ")
+    sup.services[at].turn_timer_off()
     sup.stop(at, caller, done)
 
 # Record whether service `at` is enabled, as `ask` says: what was done, for
@@ -1888,14 +2082,18 @@ fn swap_live(
 
 # End service `at` and have the next round start `next`, `why` it is not
 # live: what was done, for the verdict. A new build that fails in the watch
-# window rolls back.
+# window rolls back. A one-shot at rest stays so: its next run is `next`'s.
 fn swap_afresh(
     sup: @&Supervisor, at: i64, next: Build, why: StrView, now_ms: i64,
 ) -> String
+    var done: String = string_new()
+    if next.manifest.kind == ServiceKind.OneShot and sup.services[at].rests()
+        sup.services[at].install(next, now_ms)
+        format_into(@&done, "{why}, its next run is from {sup.services[at].program()}")
+        return done
     sup.services[at].begin_restart(Leave.AtOnce, now_ms)
     sup.services[at].install(next, now_ms)
     let _ = sup.start_inactive(at, now_ms)
-    var done: String = string_new()
     let program: StrView = sup.services[at].program()
     format_into(@&done, "{why}, restarting stop-start from {program}")
     done
@@ -2380,6 +2578,7 @@ fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
         run_since_ms: 0,
         draining: None,
         held_by: None,
+        finished: false,
         restarts: restarts_new(),
         crash_restarts: 0,
         start_error: None,
@@ -2390,6 +2589,7 @@ fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
         health: health_ready(0),
         ping_seq: 0,
         watch: watch_none(),
+        runs: job_runs_new(),
     }
 
 pub fn main(args: Span<StrView>) -> i32
@@ -2430,12 +2630,15 @@ pub fn main(args: Span<StrView>) -> i32
     var ready: Readiness = Readiness.Starting
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
+        let clocks: Clocks = clocks_at(now_ms)
         sup.round(now_ms)
+        sup.run_timers(clocks)
         if ready.came_up(sup.all_up(), now_ms) and sup.holdings.dataset.is_some()
             report_ready()
         desk.callers.listen(now_ms)
         serve_requests(@&desk, @&sup, now_ms)
-        var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms(now_ms))
+        let services_due: Option<i64> = earliest(sup.due_ms(now_ms), sup.timers_due_ms(clocks))
+        var due: Option<i64> = earliest(desk.callers.due_ms(), services_due)
         let rehearsing: bool = desk.trials.len() > 0
         # A request that waits behind no rehearsal is due now.
         let busy: Vec<String> = sup.busy()

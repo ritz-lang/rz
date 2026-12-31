@@ -8,7 +8,10 @@
 #     after = ["netd"]             # services that start first, if they start at all
 #     wants = []                   # services it starts, and does without if they fail
 #     requires = []                # services it starts, and fails without
-#     restart = "on-failure"       # on-failure | always | never
+#     kind = "service"             # service | oneshot: a program that runs
+#                                  # and ends (docs/SUPERVISOR.md 19.1)
+#     restart = "on-failure"       # on-failure | always | never; a one-shot
+#                                  # never by default, and always is refused
 #     enabled = true               # false: not started at boot, until `svc
 #                                  # enable` records otherwise (17.2)
 #     managed = "supervisor"       # supervisor | kernel (listed, not started)
@@ -20,7 +23,8 @@
 #     control = false              # true: a control page shared with svcd
 #                                  # (ritzlib.svc_control), one seed more
 #     health_ms = 5000             # with control: how long it has to say
-#                                  # Ready, 1 to 600000
+#                                  # Ready, 1 to 600000; for a one-shot,
+#                                  # how long it may run, 0 for no limit
 #     swap = "live"                # live | overlap | stop-start: how `svc swap`
 #                                  # replaces it (docs/SUPERVISOR.md 7.1);
 #                                  # overlap needs control
@@ -59,6 +63,13 @@
 #     rights = ["swap"]            # what that server lets it ask for: a word
 #                                  # of that service, or none
 #
+#     [timer]                      # a one-shot's: when it runs (19.2)
+#     every = "6h"                 # this long after each run started, or
+#     calendar = "mon-fri 03:00"   # at a local time, or
+#     after_boot = "2m"            # once; beside every, the first run
+#     missed = "run"               # run | skip: what a run missed while the
+#                                  # machine was off does
+#
 # Anything else is a refusal, not a guess: an unknown key or kind, a right
 # the kind or the service does not have, a cap other than connect with no
 # rights, an exec that is not an absolute path free of "..", a dependency
@@ -93,12 +104,20 @@ import svc_admin {
     ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
 }
 pub import svc_restart { RestartPolicy }
+import svc_schedule {
+    EVERY_MIN_MS, MissedRun, Schedule, When, parse_calendar, parse_duration_ms,
+}
 
 # The only namespace the kernel can hand out today: the whole tree.
 const NAMESPACE_ROOT: StrView = "/"
 
 # What a device cap that names no class or address covers.
 const DEFAULT_DEVICE_CLASS: DeviceClass = DeviceClass.Net
+
+# What a service's program does.
+pub enum ServiceKind
+    Service                     # it keeps running
+    OneShot                     # it runs and ends: exit 0 is success
 
 # Who starts the service and restarts it.
 pub enum Managed
@@ -169,6 +188,8 @@ pub struct NameGrant
 pub struct Manifest
     name: String
     exec: String
+    kind: ServiceKind
+    timer: Option<Schedule>     # when a one-shot runs; None: at boot
     args: Vec<String>
     after: Vec<String>
     wants: Vec<String>
@@ -182,7 +203,8 @@ pub struct Manifest
     spawns: bool                # seeded SPAWN on its own job, to start programs
     logins: Option<LoginService>    # what svcd lends it for its sessions; None for most services
     control: bool               # seeded a control page shared with svcd
-    health_ms: i64              # with a control page: how long it has to say Ready
+    health_ms: i64              # how long a service has to say Ready on its control page,
+                                # or a one-shot may run: 0 for no limit
     swap: SwapMode
     drain_ms: i64               # how long it has to finish once told to drain
     cpu: CpuShare
@@ -203,7 +225,7 @@ impl Manifest
     # The first thing `next`, a new build's manifest, grants the service
     # that this one does not, for the trusted prompt to ask about
     # (docs/SUPERVISOR.md 7.1 step 1); None when it asks for nothing more.
-    # Its exec, arguments, order, limits and swap may change freely.
+    # Its exec, arguments, order, limits, swap and schedule may change freely.
     pub fn growth(self: @Manifest, next: @Manifest) -> Option<String>
         var out: String = string_new()
         for i in 0..next.caps.len()
@@ -246,7 +268,8 @@ impl Manifest
             let n: @NameGrant = @self.names[i]
             names.push(NameGrant { name: n.name.clone(), rights: n.rights, grant: n.grant })
         Manifest {
-            name: self.name.clone(), exec: self.exec.clone(), args: owned_texts(@self.args),
+            name: self.name.clone(), exec: self.exec.clone(), kind: self.kind, timer: self.timer,
+            args: owned_texts(@self.args),
             after: owned_texts(@self.after), wants: owned_texts(@self.wants),
             requires: owned_texts(@self.requires), restart: self.restart, managed: self.managed,
             enabled: self.enabled, layer: self.layer,
@@ -294,6 +317,10 @@ pub enum ManifestError
     TooManyCaps(i64)                    # how many seeds the manifest asks for
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
     OverlapWithoutControl               # swap = "overlap" with no control page to drain it on
+    OneShotMayNot(StrView)              # a key, or a key and its value, only a service has
+    TimerOfAService                     # a [timer] without kind = "oneshot"
+    NoSchedule                          # a [timer] that says no time
+    TwoSchedules(StrView)               # the key beside `calendar`
     LoginsNotAllowed(String)            # `logins = true` on a service not in LOGIN_SERVICES
 
 impl ManifestError
@@ -327,6 +354,12 @@ impl ManifestError
             OutOfRange(k, v) => format_into(@&out, "`{k} = {v}` is out of range")
             OverlapWithoutControl =>
                 format_into(@&out, "`swap = \"overlap\"` needs `control = true`")
+            OneShotMayNot(k) => format_into(@&out, "a one-shot may not have `{k}`")
+            TimerOfAService => format_into(@&out, "a [timer] needs `kind = \"oneshot\"`")
+            NoSchedule =>
+                format_into(@&out, "a [timer] needs `every`, `calendar` or `after_boot`")
+            TwoSchedules(k) =>
+                format_into(@&out, "a [timer] may not have `calendar` beside `{k}`")
             LoginsNotAllowed(n) =>
                 format_into(@&out, "`{n.as_view()}` may not start login sessions: only ")
                 for i in 0..LOGIN_SERVICES.len
@@ -405,6 +438,8 @@ const CONNECT_KIND: StrView = "connect"
 # its grants and devices.
 const USERS_SEEDS: i64 = 1
 const SEAT_JOB_SEEDS: i64 = 1
+# The keys of a [timer].
+const TIMER_KEYS: [4]StrView = ["every", "calendar", "after_boot", "missed"]
 # The keys of a connect cap.
 const CONNECT_KEYS: [3]StrView = ["kind", "service", "rights"]
 
@@ -505,7 +540,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     var names: Vec<NameGrant> = served_names(@doc)?
     let beside: i64 = names.len() + seeds_beside(spawns) + sources + seeds_beside(control)
     let caps: Vec<CapGrant> = caps_of(@doc, beside, @&names)?
-    let health_ms: i64 = health_ms_of(@doc)?
+    let kind: ServiceKind = service_kind_of(@doc)?
+    let health_ms: i64 = health_ms_of(@doc, kind)?
     let swap: SwapMode = swap_of(@doc)?
     if swap == SwapMode.Overlap and not control
         return Err(ManifestError.OverlapWithoutControl)
@@ -515,15 +551,23 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let after: Vec<String> = names_of(@doc, "after")?
     let wants: Vec<String> = names_of(@doc, "wants")?
     let requires: Vec<String> = names_of(@doc, "requires")?
-    let restart: RestartPolicy = restart_of(@doc)?
+    let restart: RestartPolicy = restart_of(@doc, kind)?
     let managed: Managed = managed_of(@doc)?
     let enabled: bool = flag_or(@doc, "enabled", true)?
+    let timer: Option<Schedule> = timer_of(@doc)?
+    match kind
+        OneShot => one_shot_ok(@doc, control, restart, managed)?
+        Service =>
+            if timer.is_some()
+                return Err(ManifestError.TimerOfAService)
     let cpu: CpuShare = cpu_of(@doc, layer)?
     let limits: JobLimits = limits_of(@doc)?
 
     Ok(Manifest {
         name: string_from(name),
         exec: string_from(exec),
+        kind: kind,
+        timer: timer,
         args: args,
         after: after,
         wants: wants,
@@ -554,7 +598,7 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("control") or key.eq("cpu") or key.eq("memory_mib") or key.eq("cpu_weight") or
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
         key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
-        key.eq("enabled")
+        key.eq("enabled") or key.eq("kind") or key.eq("timer")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -619,10 +663,93 @@ fn service_named(name: StrView) -> Result<String, ManifestError>
         return Err(ManifestError.BadName(string_from(name)))
     Ok(string_from(name))
 
-fn restart_of(doc: @TomlDocument) -> Result<RestartPolicy, ManifestError>
+fn service_kind_of(doc: @TomlDocument) -> Result<ServiceKind, ManifestError>
+    let word: StrView = match doc.get("kind")
+        Some(v) => text_of(v, "kind")?
+        None => return Ok(ServiceKind.Service)
+    match word
+        "service" => Ok(ServiceKind.Service)
+        "oneshot" => Ok(ServiceKind.OneShot)
+        _ => Err(ManifestError.BadValue("kind", string_from(word)))
+
+# OneShotMayNot for what only a service that keeps running can have: a name
+# to serve, a control page to say Ready on, a restart after a clean exit.
+fn one_shot_ok(
+    doc: @TomlDocument, control: bool, restart: RestartPolicy, managed: Managed,
+) -> Result<(), ManifestError>
+    if doc.get("serves").is_some()
+        return Err(ManifestError.OneShotMayNot("serves"))
+    if control
+        return Err(ManifestError.OneShotMayNot("control"))
+    if restart == RestartPolicy.Always
+        return Err(ManifestError.OneShotMayNot("restart = \"always\""))
+    if managed == Managed.Kernel
+        return Err(ManifestError.OneShotMayNot("managed = \"kernel\""))
+    Ok(())
+
+# The [timer] table; None without one.
+fn timer_of(doc: @TomlDocument) -> Result<Option<Schedule>, ManifestError>
+    let table: @TomlValue = match doc.get("timer")
+        Some(v) => v
+        None => return Ok(None)
+    if not table.is_table()
+        return Err(ManifestError.WrongType(string_from("timer")))
+    only_keys(table, @TIMER_KEYS)?
+    Ok(Some(Schedule { when: when_of(table)?, missed: missed_of(table)? }))
+
+fn when_of(table: @TomlValue) -> Result<When, ManifestError>
+    let every_ms: Option<i64> = duration_of(table, "every", EVERY_MIN_MS)?
+    let boot_ms: Option<i64> = duration_of(table, "after_boot", 0)?
+    match table.get_field("calendar")
+        Some(v) =>
+            if every_ms.is_some()
+                return Err(ManifestError.TwoSchedules("every"))
+            if boot_ms.is_some()
+                return Err(ManifestError.TwoSchedules("after_boot"))
+            let text: StrView = text_of(v, "calendar")?
+            return match parse_calendar(text)
+                Some(c) => Ok(When.OnCalendar(c))
+                None => Err(ManifestError.BadValue("calendar", string_from(text)))
+        None => pass
+    match every_ms
+        Some(ms) => Ok(When.Every { every_ms: ms, first_ms: boot_ms })
+        None =>
+            match boot_ms
+                Some(ms) => Ok(When.AfterBoot(ms))
+                None => Err(ManifestError.NoSchedule)
+
+# The ms of the duration at `key`, at least `min_ms`; None when absent.
+fn duration_of(
+    table: @TomlValue, key: StrView, min_ms: i64,
+) -> Result<Option<i64>, ManifestError>
+    let text: StrView = match table.get_field(key)
+        Some(v) => text_of(v, key)?
+        None => return Ok(None)
+    match parse_duration_ms(text)
+        Some(ms) =>
+            if ms >= min_ms
+                return Ok(Some(ms))
+        None => pass
+    Err(ManifestError.BadValue(key, string_from(text)))
+
+fn missed_of(table: @TomlValue) -> Result<MissedRun, ManifestError>
+    let word: StrView = match table.get_field("missed")
+        Some(v) => text_of(v, "missed")?
+        None => return Ok(MissedRun.Run)
+    match word
+        "run" => Ok(MissedRun.Run)
+        "skip" => Ok(MissedRun.Skip)
+        _ => Err(ManifestError.BadValue("missed", string_from(word)))
+
+# A service is restarted on a failure unless it says otherwise, a one-shot
+# never.
+fn restart_of(doc: @TomlDocument, kind: ServiceKind) -> Result<RestartPolicy, ManifestError>
     let word: StrView = match doc.get("restart")
         Some(v) => text_of(v, "restart")?
-        None => return Ok(RestartPolicy.OnFailure)
+        None =>
+            return match kind
+                Service => Ok(RestartPolicy.OnFailure)
+                OneShot => Ok(RestartPolicy.Never)
     if word.eq("on-failure")
         return Ok(RestartPolicy.OnFailure)
     if word.eq("always")
@@ -696,10 +823,12 @@ fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
         None => pass
     Ok(limits)
 
-# How long a service with a control page has to say Ready.
-fn health_ms_of(doc: @TomlDocument) -> Result<i64, ManifestError>
-    let ms: Option<i64> = integer_in(doc, "health_ms", 1, HEALTH_MS_MAX)?
-    Ok(ms.unwrap_or(HEALTH_MS_DEFAULT))
+# How long a service with a control page has to say Ready, or a one-shot may
+# run: 0, its default, for no limit.
+fn health_ms_of(doc: @TomlDocument, kind: ServiceKind) -> Result<i64, ManifestError>
+    match kind
+        Service => Ok(integer_in(doc, "health_ms", 1, HEALTH_MS_MAX)?.unwrap_or(HEALTH_MS_DEFAULT))
+        OneShot => Ok(integer_in(doc, "health_ms", 0, HEALTH_MS_MAX)?.unwrap_or(0))
 
 # The integer at `key`, from `lo` to `hi`; None when absent.
 fn integer_in(

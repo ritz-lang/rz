@@ -1,0 +1,266 @@
+# Host tests for a timer's next run (src/svc_timer.ritz): intervals and
+# runs after boot on svcd's clock, calendars by the wall clock through its
+# steps, the runs missed while the machine was off, and the record they are
+# known by.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.tz { TimeZone }
+import svc_schedule { Calendar, MissedRun, Schedule, When, parse_calendar }
+import svc_timer { Clocks, Run, RunRecord, JobTimer, parse_run_record }
+
+const MINUTE: i64 = 60000
+const HOUR: i64 = 60 * MINUTE
+const DAY: i64 = 24 * HOUR
+# 2027-01-01 00:00 UTC, a Friday, in ms.
+const NEW_YEAR: i64 = 1798761600000
+
+fn at(svcd_ms: i64, wall_ms: i64) -> Clocks
+    Clocks { svcd_ms: svcd_ms, wall_ms: Some(wall_ms) }
+
+fn unclocked(svcd_ms: i64) -> Clocks
+    Clocks { svcd_ms: svcd_ms, wall_ms: None }
+
+fn every(every_ms: i64, first_ms: Option<i64>, missed: MissedRun) -> Schedule
+    Schedule { when: When.Every { every_ms: every_ms, first_ms: first_ms }, missed: missed }
+
+[[test_helper]]
+fn daily_at_three(missed: MissedRun) -> Schedule
+    let calendar: Calendar = parse_calendar("03:00").unwrap()
+    Schedule { when: When.OnCalendar(calendar), missed: missed }
+
+fn ran(started_ms: i64) -> Option<RunRecord>
+    Some(RunRecord { due_ms: started_ms, started_ms: started_ms, ended_ms: None })
+
+fn timer(schedule: Schedule, record: Option<RunRecord>, clocks: Clocks) -> JobTimer
+    let zone: TimeZone = TimeZone.utc()
+    JobTimer.new(schedule, record, clocks, @zone)
+
+fn take(t: @&JobTimer, clocks: Clocks) -> Option<Run>
+    let zone: TimeZone = TimeZone.utc()
+    t.take_due(clocks, @zone)
+
+# The wall time a run was due; -1 for no run.
+fn due_of(run: Option<Run>) -> i64
+    match run
+        Some(r) => r.due_ms.unwrap_or(0)
+        None => -1
+
+fn due_in(t: @JobTimer, clocks: Clocks) -> i64
+    t.due_in_ms(clocks).unwrap_or(-1)
+
+[[test]]
+fn test_an_interval_first_runs_one_interval_in_then_from_each_start() -> i32
+    var t: JobTimer = timer(every(2000, None, MissedRun.Run), None, unclocked(100))
+    assert due_in(@t, unclocked(100)) == 2000
+    assert take(@&t, unclocked(2099)).is_none(), "a ms early"
+    assert take(@&t, unclocked(2100)).is_some(), "due"
+    assert take(@&t, unclocked(2100)).is_none(), "once"
+    t.on_start(unclocked(2600))
+    assert due_in(@t, unclocked(2600)) == 2000, "it waited 500 ms to start"
+    0
+
+[[test]]
+fn test_an_interval_late_by_several_runs_once() -> i32
+    var t: JobTimer = timer(every(2000, None, MissedRun.Run), None, unclocked(0))
+    assert take(@&t, unclocked(11000)).is_some(), "five are due"
+    assert take(@&t, unclocked(11000)).is_none(), "one runs"
+    assert due_in(@t, unclocked(11000)) == 2000, "the next is a whole interval off"
+    0
+
+[[test]]
+fn test_an_interval_does_not_follow_a_clock_step() -> i32
+    var t: JobTimer = timer(every(HOUR, None, MissedRun.Run), None, at(0, NEW_YEAR))
+    assert take(@&t, at(MINUTE, NEW_YEAR + DAY)).is_none(), "a step forward"
+    assert due_in(@t, at(MINUTE, NEW_YEAR - DAY)) == HOUR - MINUTE, "a step back"
+    0
+
+[[test]]
+fn test_after_boot_beside_every_is_the_first_run() -> i32
+    var t: JobTimer = timer(every(HOUR, Some(30000), MissedRun.Run), None, unclocked(0))
+    assert due_in(@t, unclocked(0)) == 30000
+    assert take(@&t, unclocked(30000)).is_some()
+    assert due_in(@t, unclocked(30000)) == HOUR, "then the interval"
+    0
+
+[[test]]
+fn test_after_boot_alone_runs_once() -> i32
+    let schedule = Schedule { when: When.AfterBoot(1000), missed: MissedRun.Run }
+    var t: JobTimer = timer(schedule, None, unclocked(5))
+    assert take(@&t, unclocked(999)).is_none()
+    assert take(@&t, unclocked(1000)).is_some(), "counted from svcd's start"
+    assert t.due_in_ms(unclocked(1000)).is_none(), "nothing more is due"
+    assert take(@&t, unclocked(DAY)).is_none(), "not a day later"
+    0
+
+[[test]]
+fn test_a_calendar_runs_at_its_time_each_day() -> i32
+    let start: i64 = NEW_YEAR + 2 * HOUR
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), None, at(0, start))
+    assert not t.owes_run(), "a new timer has missed nothing"
+    assert due_in(@t, at(0, start)) == HOUR
+    assert take(@&t, at(HOUR - 1, start + HOUR - 1)).is_none(), "a ms early"
+    assert due_of(take(@&t, at(HOUR, start + HOUR))) == NEW_YEAR + 3 * HOUR
+    assert due_in(@t, at(HOUR, start + HOUR)) == DAY, "then the next day"
+    0
+
+[[test]]
+fn test_a_step_forward_over_several_due_times_runs_once() -> i32
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), None, at(0, NEW_YEAR))
+    let stepped: Clocks = at(1000, NEW_YEAR + 3 * DAY + 12 * HOUR)
+    assert due_of(take(@&t, stepped)) == NEW_YEAR + 3 * HOUR, "for the first of them"
+    assert take(@&t, stepped).is_none(), "and no other"
+    assert due_in(@t, stepped) == 15 * HOUR, "the next 03:00"
+    0
+
+[[test]]
+fn test_a_step_back_does_not_repeat_a_run() -> i32
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), None, at(0, NEW_YEAR))
+    let three: i64 = NEW_YEAR + 3 * HOUR
+    assert take(@&t, at(3 * HOUR, three)).is_some()
+    let back: i64 = three - HOUR
+    assert take(@&t, at(3 * HOUR + 1000, back)).is_none(), "02:00 again"
+    assert take(@&t, at(4 * HOUR + 1000, three)).is_none(), "03:00 again: it ran"
+    assert due_in(@t, at(4 * HOUR + 1000, three)) == DAY
+    0
+
+[[test]]
+fn test_a_step_back_before_the_run_brings_an_earlier_one_nearer() -> i32
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), None, at(0, NEW_YEAR + 4 * HOUR))
+    let back: Clocks = at(1000, NEW_YEAR + 2 * HOUR)
+    assert take(@&t, back).is_none()
+    assert due_in(@t, back) == HOUR, "today's 03:00 has not run"
+    0
+
+[[test]]
+fn test_a_clock_that_was_years_ahead_does_not_stop_the_timer() -> i32
+    let wrong: i64 = NEW_YEAR + 3000 * DAY
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), None, at(0, wrong))
+    assert take(@&t, at(3 * HOUR, wrong + 3 * HOUR)).is_some()
+    let right: Clocks = at(4 * HOUR, NEW_YEAR)
+    assert take(@&t, right).is_none()
+    assert due_in(@t, right) == 3 * HOUR
+    let kept: JobTimer = timer(daily_at_three(MissedRun.Run), ran(wrong), at(0, NEW_YEAR))
+    assert due_in(@kept, at(0, NEW_YEAR)) == 3 * HOUR, "nor does its record"
+    0
+
+[[test]]
+fn test_a_calendar_waits_for_a_wall_clock() -> i32
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), ran(NEW_YEAR - 9 * DAY), unclocked(0))
+    assert t.wants_clock() and not t.owes_run(), "nothing is missed before it is known"
+    assert take(@&t, unclocked(DAY)).is_none()
+    assert t.due_in_ms(unclocked(DAY)).is_none()
+    assert take(@&t, at(DAY, NEW_YEAR)).is_none(), "it is known: worked out from now"
+    assert not t.wants_clock()
+    assert due_in(@t, at(DAY, NEW_YEAR)) == 3 * HOUR
+    0
+
+[[test]]
+fn test_a_calendar_missed_while_off_is_owed_once() -> i32
+    let boot: Clocks = at(0, NEW_YEAR + 12 * HOUR)
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), ran(NEW_YEAR - 5 * DAY), boot)
+    assert t.owes_run()
+    assert due_of(t.take_owed()) == NEW_YEAR - 5 * DAY + 3 * HOUR, "due when the first was"
+    assert t.take_owed().is_none(), "however many were missed"
+    assert due_in(@t, boot) == 15 * HOUR, "the schedule goes on"
+    0
+
+[[test]]
+fn test_a_calendar_not_due_while_off_owes_nothing() -> i32
+    let boot: Clocks = at(0, NEW_YEAR + 12 * HOUR)
+    let t: JobTimer = timer(daily_at_three(MissedRun.Run), ran(NEW_YEAR + 3 * HOUR), boot)
+    assert not t.owes_run(), "today's ran, though a power cut ended it"
+    0
+
+[[test]]
+fn test_missed_skip_owes_nothing() -> i32
+    let boot: Clocks = at(0, NEW_YEAR + 12 * HOUR)
+    let daily: JobTimer = timer(daily_at_three(MissedRun.Skip), ran(NEW_YEAR - 5 * DAY), boot)
+    assert not daily.owes_run(), "a calendar"
+    let hourly: JobTimer = timer(every(HOUR, None, MissedRun.Skip), ran(NEW_YEAR), boot)
+    assert not hourly.owes_run(), "an interval"
+    0
+
+[[test]]
+fn test_a_run_due_before_the_owed_one_starts_is_that_run() -> i32
+    var t: JobTimer = timer(daily_at_three(MissedRun.Run), ran(NEW_YEAR - 5 * DAY), at(0, NEW_YEAR))
+    assert take(@&t, at(3 * HOUR, NEW_YEAR + 3 * HOUR)).is_some()
+    assert not t.owes_run(), "one run, not two"
+    0
+
+[[test]]
+fn test_an_interval_goes_on_from_the_last_boot() -> i32
+    let boot: Clocks = at(0, NEW_YEAR)
+    let near: JobTimer = timer(every(DAY, None, MissedRun.Run), ran(NEW_YEAR - 10 * HOUR), boot)
+    assert not near.owes_run(), "10 of its 24 hours have passed"
+    assert due_in(@near, boot) == 14 * HOUR
+    var far: JobTimer = timer(every(DAY, None, MissedRun.Run), ran(NEW_YEAR - 50 * HOUR), boot)
+    assert due_of(far.take_owed()) == NEW_YEAR - 26 * HOUR, "due a day after it started"
+    far.on_start(at(500, NEW_YEAR + 500))
+    assert due_in(@far, at(500, NEW_YEAR + 500)) == DAY, "counted from the run it owed"
+    let ahead: JobTimer = timer(every(DAY, None, MissedRun.Run), ran(NEW_YEAR + HOUR), boot)
+    assert due_in(@ahead, boot) == DAY, "a record from the future says nothing"
+    0
+
+# The timer of `schedule` once a swap's manifest brings it in place of `old`.
+fn replacing(old: Option<JobTimer>, schedule: Schedule, clocks: Clocks) -> JobTimer
+    let zone: TimeZone = TimeZone.utc()
+    JobTimer.replacing(old, schedule, clocks, @zone)
+
+[[test]]
+fn test_a_swap_does_not_run_an_after_boot_job_again() -> i32
+    let schedule = Schedule { when: When.AfterBoot(1000), missed: MissedRun.Run }
+    let old: JobTimer = timer(schedule, None, unclocked(0))
+    let late: JobTimer = replacing(Some(old), schedule, unclocked(5000))
+    assert late.due_in_ms(unclocked(5000)).is_none(), "its time has passed"
+    let early: JobTimer = replacing(Some(old), schedule, unclocked(400))
+    assert due_in(@early, unclocked(400)) == 600, "its time is still from svcd's start"
+    0
+
+[[test]]
+fn test_a_swap_keeps_an_interval_counting_from_the_last_run() -> i32
+    let hourly: Schedule = every(HOUR, Some(1000), MissedRun.Run)
+    var old: JobTimer = timer(hourly, None, at(0, NEW_YEAR))
+    assert take(@&old, at(1000, NEW_YEAR + 1000)).is_some()
+    old.on_start(at(1000, NEW_YEAR + 1000))
+    let now: Clocks = at(MINUTE + 1000, NEW_YEAR + MINUTE + 1000)
+    let new: JobTimer = replacing(Some(old), hourly, now)
+    assert due_in(@new, now) == HOUR - MINUTE and not new.owes_run()
+    let first: JobTimer = replacing(None, hourly, now)
+    assert due_in(@first, now) == HOUR, "with no timer before, one interval in"
+    0
+
+[[test]]
+fn test_only_a_calendar_and_a_long_interval_keep_a_record() -> i32
+    assert every(HOUR, None, MissedRun.Run).keeps_record()
+    assert not every(HOUR - 1000, None, MissedRun.Run).keeps_record(), "shorter than an hour"
+    assert daily_at_three(MissedRun.Skip).keeps_record(), "for its step back, and svc status"
+    assert not (Schedule { when: When.AfterBoot(HOUR), missed: MissedRun.Run }).keeps_record()
+    0
+
+[[test]]
+fn test_a_record_reads_back_as_it_was_written() -> i32
+    let running = RunRecord { due_ms: 5, started_ms: 7, ended_ms: None }
+    match parse_run_record(running.text().as_view())
+        Some(r) =>
+            assert r.due_ms == 5 and r.started_ms == 7, "the times"
+            assert r.ended_ms.is_none(), "not ended"
+        None =>
+            assert false, "it parses"
+    let ended = RunRecord { due_ms: 5, started_ms: 7, ended_ms: Some(9) }
+    match parse_run_record(ended.text().as_view())
+        Some(r) =>
+            assert r.ended_ms.unwrap_or(0) == 9, "ended"
+        None =>
+            assert false, "it parses"
+    0
+
+[[test]]
+fn test_a_damaged_record_is_none() -> i32
+    let bad: []StrView = [
+        "", "due_ms 5\n", "started_ms 5\n", "due_ms 5\nstarted_ms x\n", "due_ms 5\nstarted_ms -7\n",
+        "due_ms5\nstarted_ms7\n",
+    ]
+    for text in bad
+        assert parse_run_record(text).is_none(), "not a record"
+    0
