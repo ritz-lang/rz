@@ -15,10 +15,11 @@ user network shows the guest as 10.0.2.2:PORT.
       digest: its index, manifest, config and layers, each checked
   oci_registry_fixture.py serve --port PORT --log FILE [--transcript PATH]
                                 [--repo NAME:TAG] [--image NAME:TAG@sha256:HEX]
-                                [--lifetime S]
+                                [--layered NAME:TAG] [--lifetime S]
       each --transcript is served as the --repo in the same place (default
       library/alpine:3.20 for the first), and each --image from the cache
-      fetch-image filled, so one registry holds several
+      fetch-image filled, so one registry holds several. --layered is the
+      first --transcript's image with one small layer more, LAYERED_FILES
 
 `serve` prints `ready` once it listens. Every request is logged to FILE as
 `GET <path> <status> <bytes>`. Exit 3 when PORT is taken or the transcript
@@ -26,17 +27,22 @@ cannot be had, 1 on any other failure.
 """
 
 import argparse
+import gzip
 import hashlib
 import http.server
+import io
 import json
 import os
 import pathlib
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
 
 EXIT_SETUP = 3
+# What a --layered image's own layer holds.
+LAYERED_FILES = {"srv/app": b"the top layer\n"}
 LOCK = pathlib.Path(__file__).resolve().parents[2] / "oci/test/fixtures/transcripts.lock"
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json",
                "application/vnd.docker.distribution.manifest.list.v2+json")
@@ -208,6 +214,39 @@ def catalog(data):
     return docs, top
 
 
+def digest_of(body):
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def layered(docs, top):
+    """catalog's answer for the image under `top` with LAYERED_FILES in one
+    layer more. The layers below are the same blobs."""
+    kind, body = docs[top]
+    if kind in INDEX_TYPES:
+        body = docs[next(m["digest"] for m in json.loads(body)["manifests"]
+                         if m.get("platform", {}).get("architecture") == "amd64")][1]
+    manifest = json.loads(body)
+    config = json.loads(docs[manifest["config"]["digest"]][1])
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w", format=tarfile.USTAR_FORMAT) as out:
+        for name, data in LAYERED_FILES.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            out.addfile(info, io.BytesIO(data))
+    layer = gzip.compress(tar.getvalue(), mtime=0)
+    config["rootfs"]["diff_ids"].append(digest_of(tar.getvalue()))
+    config_body = json.dumps(config).encode()
+    manifest["config"].update(digest=digest_of(config_body), size=len(config_body))
+    manifest["layers"].append(dict(manifest["layers"][0], digest=digest_of(layer), size=len(layer)))
+    manifest["mediaType"] = MANIFEST_TYPES[0]
+    manifest_body = json.dumps(manifest).encode()
+    out = {part["digest"]: docs[part["digest"]] for part in manifest["layers"][:-1]}
+    out[digest_of(layer)] = ("application/octet-stream", layer)
+    out[digest_of(config_body)] = ("application/octet-stream", config_body)
+    out[digest_of(manifest_body)] = (MANIFEST_TYPES[0], manifest_body)
+    return out, digest_of(manifest_body)
+
+
 class Registry(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -272,6 +311,13 @@ def serve(args):
         docs, top = catalog(data)
         name, _, tag = repo.rpartition(":")
         repos[name] = (docs, top, tag)
+    if args.layered:
+        if not names:
+            print("--layered needs a --transcript", file=sys.stderr)
+            return 1
+        docs, top, _ = repos[names[0].rpartition(":")[0]]
+        name, _, tag = args.layered.rpartition(":")
+        repos[name] = (*layered(docs, top), tag)
     for ref in args.image:
         name, tag, digest = split_image(ref)
         repos[name] = (image_docs(digest, from_cache), digest, tag)
@@ -303,6 +349,7 @@ def main():
     s.add_argument("--transcript", action="append", default=[])
     s.add_argument("--repo", action="append")
     s.add_argument("--image", action="append", default=[])
+    s.add_argument("--layered")
     s.add_argument("--lifetime", type=int, default=3600)
     args = parser.parse_args()
     if args.cmd == "fetch":

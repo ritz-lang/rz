@@ -342,6 +342,33 @@ overrides win in order and fall back, and after a reboot the account added
 at run time logs in, the `/var/etc` override stands and the `/run/etc` one
 is gone.
 
+### 10. Trees
+
+A directory of `/var` or of a home can be a dataset of its own, a **tree**
+(`fs/trees.ritz`, `fs/tree_sets.ritz`, `Persist.tree_step`; `TreeMake` to
+`TreeRemove`, `ritzlib.subtree`). It is sealed by one snapshot, cloned from
+that at no cost in data, and removed whole. lx keeps an image's layers and a
+container's rootfs in trees (OCI.md §4).
+
+- **The name is the record.** A tree's dataset is named by its directory's
+  path, `/` and `%` written `%2F` and `%25`, which no home's name starts with.
+  The pool's list of datasets, read once per mount, says which directories
+  are trees. So a tree keeps its place: a rename of it, or of a directory
+  above it, is `EBUSY`. A tree holds no other tree.
+- **Paths.** A path in a tree goes to its dataset, which holds it from its own
+  root. A rename or a link across the edge is `EXDEV`, as at a home's.
+- **The key is the parent's.** A tree of a home is keyed with the home's key,
+  loaded when a path in it is first used and dropped with the home's; a tree of
+  `/var` has none, as `/var` has none. A clone is made only within one home
+  (`EXDEV`), so nothing of a home is readable under another's key.
+- **Removal** is `EBUSY` while a clone is there or a file is open. The
+  directory stays, empty, and the blocks only the tree held are free some
+  commits later.
+- **Shadows.** A truncating open's shadow must be in the file's own dataset, so
+  each tree has a `/.kfs-shadow`, which no listing shows and no path reaches.
+- A power cut in any step leaves the directory empty or the tree whole
+  (`test_homes`, on a RAM disk; `tools/test_lx_oci_boot.sh`, on a kernel).
+
 ## Decided
 
 - **The shipped `/src` is read-only** (#6768, yes): the boot tests and `rz

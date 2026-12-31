@@ -12,14 +12,24 @@
 #       `exit 3` is lx's exit status 3
 #   5   `lx ps -a` lists both runs, exited 0 and 3; `lx rmi` refuses the
 #       image they were made from
-#   6   `lx rm` each container, then `lx rmi alpine:3.20` untags it and
-#       frees its blobs; `lx images` lists nothing
+#   6   `lx run layered:1 -- cat /srv/app`, alpine with a small layer more:
+#       the storage pool grows by far less than alpine's files, which the two
+#       images share
+#   7   a run of alpine changes a file of the image and its owner; the next
+#       run of alpine sees neither
+#   8   `lx rm` each container, then `lx rmi` each image untags it and frees
+#       its blobs and its layers; `lx images` lists nothing, and the pool has
+#       its space back
+#
+# /var, where init's image store is, is a storage pool's.
 #
 # Each step prints `oci: ...` on the serial line; the first to fail is
 # `oci: FAIL <what>`, and init exits 1.
 
+import ritzlib.fs { fs_space, list_dir, path_join, sync }
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -36,6 +46,19 @@ const RELEASE: StrView = "PRETTY_NAME=\"Alpine Linux v3.20\""
 const PULL_POLLS: i64 = 60000
 const POLLS: i64 = 15000
 const EXIT_CODE: i32 = 3
+const LAYERED: StrView = "layered:1"
+const LAYERED_TEXT: StrView = "the top layer"
+# What alpine's files take unpacked is over 7 MiB. An image over it, its
+# container and what they are kept in must stay well under that.
+const SHARED_BYTES: i64 = 3 * 1024 * 1024
+const ALPINE_BYTES: i64 = 7 * 1024 * 1024
+# The store's own directories and the pool's trees, which outlive the images.
+const LEFT_BYTES: i64 = 1024 * 1024
+const POOL_ROOT: StrView = "/var"
+# Commits after which what a removal let go of is free.
+const SYNCS: i64 = 6
+const CHANGE: StrView = "echo changed > /etc/os-release; chown 7 /etc/passwd; stat -c owner=%u /etc/passwd"
+const LOOK: StrView = "stat -c owner=%u /etc/passwd; cat /etc/os-release"
 const IN_USE: StrView = "lx: alpine:3.20 is used by 2 container(s); lx rm them, or lx rmi -f"
 
 fn run_release() -> Result<(), StrView>
@@ -111,7 +134,51 @@ fn list_and_refuse() -> Result<(), StrView>
     eprint("\noci: images and ps list them; rmi refuses an image in use\n")
     Ok(())
 
-fn remove_all() -> Result<(), StrView>
+# Bytes of the storage pool in use, once what was let go of is free.
+fn used_bytes() -> Result<i64, StrView>
+    for _ in 0..SYNCS
+        match sync()
+            Ok(_) => pass
+            Err(_) => return Err("sync")
+    match fs_space(POOL_ROOT)
+        Ok(s) => Ok((s.blocks - s.free) * s.fragment_size)
+        Err(_) => Err("statfs /var")
+
+# How many layers the store keeps.
+fn layer_count() -> Result<i64, StrView>
+    let store: ContainerStore = ContainerStore.of_caller()
+    match list_dir(path_join(store.root(), "layers").as_view())
+        Ok(names) => Ok(names.len())
+        Err(_) => Err("list the layers")
+
+fn run_layered(before: i64) -> Result<(), StrView>
+    let alpine: i64 = used_bytes()?
+    eprint("\noci: alpine and two containers take {alpine - before} bytes\n")
+    if alpine - before < ALPINE_BYTES
+        return Err("alpine is not in the storage pool")
+    if layer_count()? != 1
+        return Err("alpine is not one layer")
+    let argv: [6]StrView = [LX, "run", LAYERED, "--", "cat", "/srv/app"]
+    if not ran(@argv, LAYERED_TEXT, PULL_POLLS, 0)
+        return Err("lx run layered:1 -- cat /srv/app")
+    let both: i64 = used_bytes()?
+    eprint("\noci: layered and its container take {both - alpine} more\n")
+    if layer_count()? != 2 or both - alpine > SHARED_BYTES
+        return Err("the images do not share alpine's layer")
+    eprint("\noci: two images share alpine's layer\n")
+    Ok(())
+
+fn change_apart() -> Result<(), StrView>
+    let change: [7]StrView = [LX, "run", IMAGE, "--", "sh", "-c", CHANGE]
+    if not ran(@change, "owner=7", POLLS, 0)
+        return Err("a container does not own its files")
+    let look: [8]StrView = [LX, "run", "--rm", IMAGE, "--", "sh", "-c", LOOK]
+    if not ran(@look, "owner=0", POLLS, 0) or not ran(@look, RELEASE, POLLS, 0)
+        return Err("a container's change is in the image")
+    eprint("\noci: a container's writes and owners stay its own\n")
+    Ok(())
+
+fn remove_all(before: i64) -> Result<(), StrView>
     let store: ContainerStore = ContainerStore.of_caller()
     let list: Vec<Container> = match store.list()
         Ok(l) => l
@@ -124,6 +191,17 @@ fn remove_all() -> Result<(), StrView>
     var rmi: [3]StrView = [LX, "rmi", IMAGE]
     if not ran(@rmi, "Untagged: alpine:3.20", POLLS, 0)
         return Err("lx rmi alpine:3.20")
+    if layer_count()? != 2
+        return Err("lx rmi took a layer layered:1 needs")
+    var last: [3]StrView = [LX, "rmi", LAYERED]
+    if not ran(@last, "Deleted: 2 layer(s)", POLLS, 0)
+        return Err("lx rmi layered:1")
+    if layer_count()? != 0
+        return Err("a layer left after lx rmi")
+    let left: i64 = used_bytes()? - before
+    eprint("\noci: {left} bytes more in use than at the start\n")
+    if left > LEFT_BYTES
+        return Err("lx rmi did not give the space back")
     match read_tags(store.root())
         Ok(tags) =>
             if tags.len != 0
@@ -140,11 +218,14 @@ fn remove_all() -> Result<(), StrView>
 fn steps() -> Result<(), StrView>
     let port: u16 = set_mirror()?
     eprint("\noci: mirror http://10.0.2.2:{port}\n")
+    let before: i64 = used_bytes()?
     run_release()?
     run_removed()?
     run_shell()?
     list_and_refuse()?
-    remove_all()
+    run_layered(before)?
+    change_apart()?
+    remove_all(before)
 
 pub fn main(_args: Span<StrView>) -> i32
     eprint("oci: start\n")

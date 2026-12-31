@@ -170,7 +170,7 @@ by blocking.
 | Shm | `0xAxx` | `ShmMap` 0xA01, `ShmWait` 0xA02, `ShmCreate` 0xA04 |
 | System | `0xBxx` | `Mmap` 0xB01, `AcpiPoweroff` 0xB03, `GetRandom` 0xB05, `SysfsRegister` 0xB06, `PcmPlay` 0xB07 |
 | Vm | `0xCxx` | `VmCreate` 0xC01, `VcpuRun` 0xC05 |
-| Dataset | `0xDxx` | `DatasetClone` 0xD01, `DatasetConfirm` 0xD03, `DatasetReady` 0xD06 |
+| Dataset | `0xDxx` | `DatasetClone` 0xD01, `DatasetConfirm` 0xD03, `DatasetReady` 0xD06, `TreeClone` 0xD09 |
 | Pager | `0xExx` | `PagerServe` 0xE01, `ObjectSupply` 0xE06, `ObjectMap` 0xE0E |
 | Debug | `0xFxx` | `DebugPrint` 0xF01 |
 
@@ -383,7 +383,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   pool's system dataset; `/home/<user>` is a dataset of its own under the
   user's key, from the first login that hands the kernel that key, and
   reads as locked (`EACCES`) while no session holds it
-  ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §8). A
+  ([`PERSISTENT_TREE.md`](PERSISTENT_TREE.md) §8). A directory below
+  either can be made a dataset too, a tree (§10, `ritzlib.subtree`). A
   pool from before both persisted holds one subtree at its root; the mount
   moves it, once, under `/var`, or under `/home` when the command line
   still carries the older `home-mount` word, which routes nothing now.

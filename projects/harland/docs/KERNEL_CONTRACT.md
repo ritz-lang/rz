@@ -801,6 +801,22 @@ nothing.
 | `0xD05` | `DatasetDiscard` | WRITE | Removes the clone. NoEnt, Busy (a file of it is open) |
 | `0xD06` | `DatasetReady` | BOOT | This boot came up: its trial, if it is one, is over |
 
+A directory of the storage pool sealed, cloned and removed whole
+([PERSISTENT_TREE.md](PERSISTENT_TREE.md), "Trees";
+`K/syscall/runtime/tree.ritz`, wrapped by `ritzlib.subtree`). These need no
+DATASET capability: the caller's NAMESPACE capabilities must allow the right
+named at the path, else Perm. Each takes (path, path_len), and `TreeClone`
+(origin, origin_len, path, path_len). What a call did is on the disk when it
+returns. NoDev where no storage pool holds the path, RoFs when the pool takes
+no writes, Acces in a locked home.
+
+| Number | Call | Right | What it does |
+|---|---|---|---|
+| `0xD07` | `TreeMake` | CREATE | The empty directory is a tree from now on. Exist (it is one), NotEmpty, NotDir, NoEnt, Inval (in a tree, holding one, or `/var`, `/home` or a home itself), NameTooLong |
+| `0xD08` | `TreeSeal` | WRITE | Keeps the tree as it is, for clones; it may still change. Exist (sealed before), Inval (no tree) |
+| `0xD09` | `TreeClone` | READ of the origin, CREATE | The empty directory is a tree that holds what the origin held when sealed. NoEnt (not sealed), Inval, Xdev (not of one home), NoSpc, and as `TreeMake` |
+| `0xD0A` | `TreeRemove` | DELETE | Frees what only the tree holds; its directory stays, empty. Busy (it has a clone, or an open file), Inval (no tree) |
+
 ---
 
 ### Memory object syscalls

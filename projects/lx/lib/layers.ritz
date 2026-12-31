@@ -1,0 +1,364 @@
+# layers: the unpacked layers of the image store, one sealed tree each
+# (docs/OCI.md, section 4).
+#
+# `<store>/layers/<chain>-<random>/` is a layer: `rootfs`, a tree
+# (ritzlib.subtree) that holds what a root filesystem holds once this layer
+# is on the ones below it, and `links`, the absolute links in it for
+# place_links (lib.islandfs), NUL-ended. `<chain>` is the hex of the OCI chain
+# ID, which names exactly that content: a layer is made as a clone of the one
+# below, so images that share their first layers share their blocks, and a
+# container's rootfs is a clone of its image's top layer.
+#
+# `links` is written last, once the tree is sealed: a directory without it
+# is a layer being made, or one whose lx stopped. Two runs that make one layer
+# at once make two directories, and either serves.
+#
+# Trees need Harland's storage pool. Without one a container's rootfs has
+# the layers unpacked into it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir, is_file, list_dir, mkdir, mkdir_all, path_join, read_file, remove_dir_all, rename,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.subtree { subtree_clone, subtree_init, subtree_remove, subtree_seal }
+
+import oci.error { PullError }
+import oci.image { BlobReader, StoredImage, Tagged, open_blob, read_tags, stored_image }
+import oci.store { digest_hex }
+import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
+
+import lib.islandfs { IslandFs, place_links }
+
+const LAYERS: StrView = "layers"
+const ROOTFS: StrView = "rootfs"
+const LINKS: StrView = "links"
+# What `links` is called while it is written, and while its layer is removed.
+const LINKS_ASIDE: StrView = "links.new"
+# rwx------ for a layer's directory, rwxr-xr-x for its rootfs, whose own mode
+# comes with the image's `/`.
+const LAYER_MODE: i32 = 448
+const ROOTFS_MODE: i32 = 493
+
+# The trees a layer store is built from. PoolTrees is Harland's.
+pub trait TreeOps
+    # ritzlib.subtree's subtree_init, _seal, _clone and _remove.
+    fn make(self: @&Self, path: StrView) -> Result<(), Errno>
+    fn seal(self: @&Self, path: StrView) -> Result<(), Errno>
+    fn clone_to(self: @&Self, origin: StrView, path: StrView) -> Result<(), Errno>
+    fn remove(self: @&Self, path: StrView) -> Result<(), Errno>
+
+# The storage pool's trees.
+pub struct PoolTrees
+
+impl TreeOps for PoolTrees
+    fn make(self: @&PoolTrees, path: StrView) -> Result<(), Errno>
+        subtree_init(path)
+
+    fn seal(self: @&PoolTrees, path: StrView) -> Result<(), Errno>
+        subtree_seal(path)
+
+    fn clone_to(self: @&PoolTrees, origin: StrView, path: StrView) -> Result<(), Errno>
+        subtree_clone(origin, path)
+
+    fn remove(self: @&PoolTrees, path: StrView) -> Result<(), Errno>
+        subtree_remove(path)
+
+# Why a container's rootfs was not filled, or a layer not removed.
+pub enum LayersError
+    Image(PullError)            # the store's image, tags or blobs do not read
+    Unpack(String, UnpackError) # the layer's digest, and why it did not apply
+    WrongContent(String)        # the digest of a layer that is not what the config names
+    Io(StrView, Errno)          # what was being done, and why it failed
+
+impl LayersError
+    # One line: what went wrong.
+    pub fn describe(self: @LayersError) -> String
+        var out: String = string_new()
+        match self
+            Image(e) => format_into(@&out, "image: {e.describe().as_view()}")
+            Unpack(layer, e) =>
+                format_into(@&out, "layer {layer.as_view()}: {e.describe().as_view()}")
+            WrongContent(layer) =>
+                format_into(@&out, "layer {layer.as_view()}: not the content its image names")
+            Io(step, e) => format_into(@&out, "{step}: {e.message()}")
+        out
+
+# A finished layer.
+struct Layer
+    rootfs: String
+    links: Vec<String>
+
+# Which layers `collect_layers` may remove.
+pub enum Collect
+    Finished                    # those no tag needs
+    All                         # and those not finished, which fails a run making one now
+
+# Fill the empty directory `rootfs` with `image`, of the store at `root`: a
+# clone of its top layer, making the layers the store does not have yet.
+# Each layer is checked against the content the image's config names.
+pub fn fill_rootfs<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, rootfs: StrView
+) -> Result<(), LayersError>
+    let chain: Vec<String> = imaged(image.chain_ids())?
+    if chain.is_empty()
+        return Ok(())
+    let links: Vec<String> = match top_layer(trees, root, image, @chain)?
+        Some(top) =>
+            did<()>("clone the image", trees.clone_to(top.rootfs.as_view(), rootfs))?
+            top.links
+        None => unpack_all(root, image, rootfs)?
+    did<()>("place the image's links", place_links(rootfs, @links))
+
+# The image's top layer, made with those below it when the store lacks them.
+# None where there are no trees.
+fn top_layer<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, chain: @Vec<String>
+) -> Result<Option<Layer>, LayersError>
+    var next: i64 = chain.len()
+    var below: Option<Layer> = None
+    while next > 0 and below.is_none()
+        below = find_layer(root, chain[next - 1].as_view())?
+        if below.is_none()
+            next -= 1
+    while next < chain.len()
+        let id: StrView = chain[next].as_view()
+        below = match below
+            Some(under) => Some(add_layer(trees, root, image, next, id, under)?)
+            None =>
+                match first_layer(trees, root, image, id)?
+                    Some(made) => Some(made)
+                    None => return Ok(None)
+        next += 1
+    Ok(below)
+
+# The image's base layer, made. None where there are no trees.
+fn first_layer<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, id: StrView
+) -> Result<Option<Layer>, LayersError>
+    let dir: String = fresh_dir(root, id)?
+    let rootfs: String = path_join(dir.as_view(), ROOTFS)
+    match trees.make(rootfs.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            did("remove a layer", remove_dir_all(dir.as_view()))?
+            match e
+                Errno.NoDev | Errno.NoSys => return Ok(None)
+                _ => return Err(LayersError.Io("make a layer", e))
+    Ok(Some(finish_layer(trees, root, image, 0, dir, vec_new<String>())?))
+
+# Layer `at` of the image, made over `under`.
+fn add_layer<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, at: i64, id: StrView, under: Layer
+) -> Result<Layer, LayersError>
+    let dir: String = fresh_dir(root, id)?
+    let rootfs: String = path_join(dir.as_view(), ROOTFS)
+    match trees.clone_to(under.rootfs.as_view(), rootfs.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            did("remove a layer", remove_dir_all(dir.as_view()))?
+            return Err(LayersError.Io("clone a layer", e))
+    finish_layer(trees, root, image, at, dir, under.links)
+
+# Unpack layer `at` into the new tree of `dir`, seal it and say that it is
+# finished. A layer that fails is removed.
+fn finish_layer<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, at: i64, dir: String, links: Vec<String>
+) -> Result<Layer, LayersError>
+    match fill_layer(trees, root, image, at, dir.as_view(), links)
+        Ok(noted) => Ok(Layer { rootfs: path_join(dir.as_view(), ROOTFS), links: noted })
+        Err(e) =>
+            # Why it failed is what the caller is told; what is left of it
+            # has no `links`, and `lx rmi` removes it
+            let _ = drop_layer(trees, dir.as_view())
+            Err(e)
+
+fn fill_layer<T: TreeOps>(
+    trees: @&T, root: StrView, image: @StoredImage, at: i64, dir: StrView, links: Vec<String>
+) -> Result<Vec<String>, LayersError>
+    let rootfs: String = path_join(dir, ROOTFS)
+    let noted: Vec<String> = unpack_layer(root, image, at, rootfs.as_view(), links)?
+    did<()>("seal a layer", trees.seal(rootfs.as_view()))?
+    var text: String = string_new()
+    for i in 0..noted.len()
+        text.push_str(noted[i].as_view())
+        text.push(0)
+    let aside: String = path_join(dir, LINKS_ASIDE)
+    let done: String = path_join(dir, LINKS)
+    did("finish a layer", write_file(aside.as_view(), text.as_view()))?
+    did("finish a layer", rename(aside.as_view(), done.as_view()))?
+    Ok(noted)
+
+# Every layer of the image unpacked into `rootfs`: the absolute links in it.
+fn unpack_all(
+    root: StrView, image: @StoredImage, rootfs: StrView
+) -> Result<Vec<String>, LayersError>
+    var links: Vec<String> = vec_new<String>()
+    for i in 0..image.layers.len()
+        links = unpack_layer(root, image, i, rootfs, links)?
+    Ok(links)
+
+# Layer `at` of the image applied to `rootfs` as it is read: a layer is
+# never held whole. `links`, and those the layer brought. WrongContent when it
+# is not what the config names, which is what its chain ID promises.
+fn unpack_layer(
+    root: StrView, image: @StoredImage, at: i64, rootfs: StrView, links: Vec<String>
+) -> Result<Vec<String>, LayersError>
+    let digest: StrView = image.layers[at].as_view()
+    var fs: IslandFs = IslandFs.new(rootfs, links)
+    var blob: BlobReader = imaged(open_blob(root, digest))?
+    let applied: Result<UnpackResult, UnpackError> = unpack_gzip_from(@&blob, @&fs, caps_default())
+    blob.close()
+    match applied
+        Ok(got) =>
+            if not got.diff_id.as_view().eq(image.diff_ids[at].as_view())
+                return Err(LayersError.WrongContent(string_from(digest)))
+        Err(e) => return Err(LayersError.Unpack(string_from(digest), e))
+    Ok(fs.into_links())
+
+# The finished layer the chain ID `id` names.
+fn find_layer(root: StrView, id: StrView) -> Result<Option<Layer>, LayersError>
+    let hex: StrView = imaged(digest_hex(id))?
+    let dirs: Vec<String> = layer_dirs(root)?
+    for i in 0..dirs.len()
+        let dir: StrView = dirs[i].as_view()
+        if not chain_of(dir).eq(hex)
+            continue
+        let links: String = path_join(dir, LINKS)
+        if is_file(links.as_view())
+            let noted: Vec<String> = did("read a layer", links_in(links.as_view()))?
+            return Ok(Some(Layer { rootfs: path_join(dir, ROOTFS), links: noted }))
+    Ok(None)
+
+# The paths in the `links` file at `path`.
+fn links_in(path: StrView) -> Result<Vec<String>, Errno>
+    let text: String = read_file(path)?
+    var out: Vec<String> = vec_new<String>()
+    var rest: StrView = text.as_view()
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte(0)
+        out.push(string_from(rest.take(end)))
+        rest = rest.skip(end + 1)
+    Ok(out)
+
+# The directory of every layer, finished or not.
+fn layer_dirs(root: StrView) -> Result<Vec<String>, LayersError>
+    let layers: String = path_join(root, LAYERS)
+    var out: Vec<String> = vec_new<String>()
+    if not is_dir(layers.as_view())
+        return Ok(out)
+    let names: Vec<String> = did("list the layers", list_dir(layers.as_view()))?
+    for i in 0..names.len()
+        out.push(path_join(layers.as_view(), names[i].as_view()))
+    Ok(out)
+
+# The chain in the name of a layer's directory.
+fn chain_of(dir: StrView) -> StrView
+    let name: StrView = dir.skip(dir.rfind("/") + 1)
+    name.take(name.find_byte('-'))
+
+# A new layer's directory, with an empty rootfs in it.
+fn fresh_dir(root: StrView, id: StrView) -> Result<String, LayersError>
+    let hex: StrView = imaged(digest_hex(id))?
+    var raw: [8]u8 = [0; 8]
+    did("draw a layer's name", random_fill(@raw))?
+    let salt: String = hex_encode(@raw)
+    let layers: String = path_join(root, LAYERS)
+    did("make the layer store", mkdir_all(layers.as_view()))?
+    var name: String = string_new()
+    format_into(@&name, "{hex}-{salt.as_view()}")
+    let dir: String = path_join(layers.as_view(), name.as_view())
+    let rootfs: String = path_join(dir.as_view(), ROOTFS)
+    did("make a layer's directory", mkdir(dir.as_view(), LAYER_MODE))?
+    did("make a layer's directory", mkdir(rootfs.as_view(), ROOTFS_MODE))?
+    Ok(dir)
+
+# Remove the layers of the store at `root` that no tag needs, and give their
+# blocks back: how many. One a container or another layer was cloned from
+# stays until that is gone.
+pub fn collect_layers<T: TreeOps>(
+    trees: @&T, root: StrView, which: Collect
+) -> Result<i64, LayersError>
+    let live: Vec<String> = live_chains(root)?
+    var freed: i64 = 0
+    loop
+        let before: i64 = freed
+        let dirs: Vec<String> = layer_dirs(root)?
+        for i in 0..dirs.len()
+            let dir: StrView = dirs[i].as_view()
+            if is_wanted(dir, @live, which)
+                continue
+            if drop_layer(trees, dir)?
+                freed += 1
+        # A layer is free once the ones made over it are gone
+        if freed == before
+            return Ok(freed)
+
+fn is_wanted(dir: StrView, live: @Vec<String>, which: Collect) -> bool
+    if not is_file(path_join(dir, LINKS).as_view())
+        return match which
+            Finished => true
+            All => false
+    for i in 0..live.len()
+        if chain_of(dir).eq(live[i].as_view())
+            return true
+    false
+
+# The chains, in hex, of every layer a tagged image has.
+fn live_chains(root: StrView) -> Result<Vec<String>, LayersError>
+    var out: Vec<String> = vec_new<String>()
+    let tags: Vec<Tagged> = imaged(read_tags(root))?
+    for i in 0..tags.len()
+        let image: StoredImage = imaged(stored_image(root, tags[i].digest()))?
+        # An image without a chain never had a layer made
+        match image.chain_ids()
+            Ok(chain) =>
+                for k in 0..chain.len()
+                    out.push(string_from(imaged(digest_hex(chain[k].as_view()))?))
+            Err(_) => pass
+    Ok(out)
+
+# Remove the layer at `dir`. False, and it stays as it was, while something
+# is cloned from it. It stops being a finished layer before its tree goes, so
+# a crash in between leaves none that is finished and empty.
+fn drop_layer<T: TreeOps>(trees: @&T, dir: StrView) -> Result<bool, LayersError>
+    let links: String = path_join(dir, LINKS)
+    let aside: String = path_join(dir, LINKS_ASIDE)
+    let finished: bool = is_file(links.as_view())
+    if finished
+        did("remove a layer", rename(links.as_view(), aside.as_view()))?
+    if not remove_tree(trees, path_join(dir, ROOTFS).as_view())?
+        if finished
+            did("keep a layer", rename(aside.as_view(), links.as_view()))?
+        return Ok(false)
+    did("remove a layer", remove_dir_all(dir))?
+    Ok(true)
+
+# Remove the tree at `rootfs`, if one is there. False while something is
+# cloned from it.
+fn remove_tree<T: TreeOps>(trees: @&T, rootfs: StrView) -> Result<bool, LayersError>
+    match trees.remove(rootfs)
+        Ok(_) => Ok(true)
+        Err(e) =>
+            match e
+                # No tree was made there yet, or it is gone already
+                Errno.Inval | Errno.NoEnt | Errno.NoDev | Errno.NoSys => Ok(true)
+                Errno.Busy => Ok(false)
+                _ => Err(LayersError.Io("remove a layer", e))
+
+fn imaged<V>(r: Result<V, PullError>) -> Result<V, LayersError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(LayersError.Image(e))
+
+fn did<V>(step: StrView, r: Result<V, Errno>) -> Result<V, LayersError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(LayersError.Io(step, e))

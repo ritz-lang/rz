@@ -5,15 +5,16 @@
 #     lx images                                 the tags in the store
 #     lx ps [-a]                                running containers; -a all
 #     lx rm [-f] CONTAINER...                   delete exited containers
-#     lx rmi [-f] IMAGE...                      untag, free unshared blobs
+#     lx rmi [-f] IMAGE...                      untag, free unshared blobs and layers
 #     lx start CONTAINER                        run one `lx daemon` created
 #
 # The store is the caller's (lib.container ContainerStore.of_caller):
-# ~/.local/share/lx in a login, /var/lib/lx for init. A run unpacks the
-# image's layers into a new container's rootfs, then starts `lx --root` on
-# it, which confines itself to that rootfs before the guest starts; this
-# process stays outside, waits, and records the exit. The entrypoint's exit status is
-# `lx run`'s; a run that never started is 125, as Docker's is. Harland only.
+# ~/.local/share/lx in a login, /var/lib/lx for init. A run clones the
+# image's top layer into a new container's rootfs (lib.layers), then starts
+# `lx --root` on it, which confines itself to that rootfs before the guest
+# starts; this process stays outside, waits, and records the exit. The
+# entrypoint's exit status is `lx run`'s; a run that never started is 125, as
+# Docker's is. Harland only.
 #
 # Each container is its own port on netd's lx0 bridge (docs/OCI.md
 # section 5): its island asks netd for the port and writes the address it
@@ -42,18 +43,16 @@ import oci.config { ConfigError, IslandConfig, RunUser, merge }
 import oci.publish { PortPublish }
 import oci.error { PullError }
 import oci.image {
-    BlobReader, StoredImage, Tagged, collect_blobs, find_tag, open_blob, read_tags, remove_tag,
-    stored_image,
+    StoredImage, Tagged, collect_blobs, find_tag, read_tags, remove_tag, stored_image,
 }
 import oci.pull { ImageRef, PullOutcome, parse_image, pull }
-import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
 
 import lib.container {
     Container, ContainerError, ContainerSpec, ContainerStore, IslandNet, Peer, PortWords,
     RunRequest, RunWordsError, Status,
     LX_PATH, ROOT_USER, SHORT_ID, island_words, lx_settings, parse_run,
 }
-import lib.islandfs { IslandFs }
+import lib.layers { Collect, LayersError, PoolTrees, collect_layers, fill_rootfs }
 import lib.linuxcmd { EXIT_NOT_STARTED }
 import lib.mirror { Mirror, MirrorError, MIRROR_PATH, parse_mirror }
 import lib.port { PublishError, run_published }
@@ -68,7 +67,7 @@ pub enum ImagesError
     Words(RunWordsError)
     Pull(PullError)
     Config(ConfigError)
-    Unpack(StrView, UnpackError)    # the layer's digest, and why it did not apply
+    Layers(LayersError)             # the rootfs was not filled, or a layer not removed
     Store(ContainerError)
     Mirror(MirrorError)
     MirrorUnreadable(Errno)         # the mirror setting exists and cannot be read
@@ -87,7 +86,7 @@ impl ImagesError
             Words(e) => out.push_string(@e.describe())
             Pull(e) => format_into(@&out, "pull: {e.describe().as_view()}")
             Config(e) => format_into(@&out, "image config: {e.describe().as_view()}")
-            Unpack(layer, e) => format_into(@&out, "layer {layer}: {e.describe().as_view()}")
+            Layers(e) => out.push_string(@e.describe())
             Store(e) => out.push_string(@e.describe())
             Mirror(e) => format_into(@&out, "{MIRROR_PATH}: {e.describe()}")
             MirrorUnreadable(e) => format_into(@&out, "{MIRROR_PATH}: {e.message()}")
@@ -193,9 +192,14 @@ pub fn lx_rm(words: Span<StrView>) -> i32
         match store.remove(name, force)
             Ok(_) => print("{name}\n")
             Err(e) => code = said(@ImagesError.Store(e), EXIT_FAILED)
+    # An image untagged while a container used it leaves its layers to this
+    match free_layers(@store, Collect.Finished)
+        Ok(_) => pass
+        Err(e) => code = said(@e, EXIT_FAILED)
     code
 
-# `lx rmi [-f] IMAGE...`: untag each, then free the blobs no tag needs.
+# `lx rmi [-f] IMAGE...`: untag each, then free the blobs no tag needs and
+# the layers no tag and no container does.
 pub fn lx_rmi(words: Span<StrView>) -> i32
     let force: bool = words.len > 0 and words[0].eq("-f")
     let names: Span<StrView> = if force then words.slice(1, words.len) else words
@@ -213,7 +217,16 @@ pub fn lx_rmi(words: Span<StrView>) -> i32
             if n > 0
                 print("Deleted: {n} blob(s)\n")
         Err(e) => code = said(@ImagesError.Pull(e), EXIT_FAILED)
+    match free_layers(@store, Collect.All)
+        Ok(n) =>
+            if n > 0
+                print("Deleted: {n} layer(s)\n")
+        Err(e) => code = said(@e, EXIT_FAILED)
     code
+
+fn free_layers(store: @ContainerStore, which: Collect) -> Result<i64, ImagesError>
+    var trees = PoolTrees {}
+    layered<i64>(collect_layers(@&trees, store.root(), which))
 
 # Print `e` and give `code`.
 fn said(e: @ImagesError, code: i32) -> i32
@@ -323,7 +336,7 @@ fn start_container(store: @ContainerStore, id: StrView) -> Result<i32, ImagesErr
     stored(store.exited(id, code))?
     outcome
 
-# Unpack container `id`'s image into its rootfs, then run its island: the
+# Fill container `id`'s rootfs from its image, then run its island: the
 # exit code.
 fn start(store: @ContainerStore, id: StrView) -> Result<i32, ImagesError>
     let found: Container = stored(store.find(id))?
@@ -338,22 +351,9 @@ fn start(store: @ContainerStore, id: StrView) -> Result<i32, ImagesError>
     let image: StoredImage = pulled(stored_image(store.root(), found.digest.as_view()))?
     let cfg: IslandConfig = merged(@image, @req)?
     let rootfs: String = store.rootfs(id)
-    unpack_layers(store.root(), @image, rootfs.as_view())?
+    var trees = PoolTrees {}
+    layered<()>(fill_rootfs(@&trees, store.root(), @image, rootfs.as_view()))?
     island(@req, @cfg, store, id)
-
-# Each layer of `image`, from the store at `root`, base first, applied to
-# `rootfs` as it is read: a layer is never held whole, compressed or not.
-fn unpack_layers(root: StrView, image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError>
-    var fs: IslandFs = IslandFs.new(rootfs)
-    for i in 0..image.layers.len
-        let layer: StrView = image.layers[i].as_view()
-        var blob: BlobReader = pulled(open_blob(root, layer))?
-        let applied: Result<UnpackResult, UnpackError> = unpack_gzip_from(@&blob, @&fs, caps_default())
-        blob.close()
-        match applied
-            Ok(_) => pass
-            Err(e) => return Err(ImagesError.Unpack(layer, e))
-    Ok(())
 
 # Run `lx --root` over container `id`'s rootfs as its own lx0 port, publish
 # its ports, and wait for it: the guest's exit code. Without -i the guest
@@ -433,6 +433,11 @@ fn pulled<T>(r: Result<T, PullError>) -> Result<T, ImagesError>
     match r
         Ok(v) => Ok(v)
         Err(e) => Err(ImagesError.Pull(e))
+
+fn layered<T>(r: Result<T, LayersError>) -> Result<T, ImagesError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(ImagesError.Layers(e))
 
 fn worded<T>(r: Result<T, RunWordsError>) -> Result<T, ImagesError>
     match r

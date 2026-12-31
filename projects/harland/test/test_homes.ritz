@@ -1,5 +1,6 @@
 # Harland - each home a keyed dataset of the storage pool (fs/homes.ritz,
-# fs/persist.ritz unlock_home and lock_homes)
+# fs/persist.ritz unlock_home and lock_homes), and the trees in it and in
+# /var (tree_step)
 #
 # On a RAM disk: a home's key makes its dataset and moves the plain
 # directory there into it, a power cut anywhere in that leaves every file,
@@ -29,7 +30,7 @@ import fs.homes { home_of_path }
 import fs.open_plan { WriteMode }
 import fs.persist {
     FileCommit, HomeState, Persist, PoolChange, PublishAs, RemoveKind, SaveGate, Shadow,
-    SyncMark, persist_new
+    SyncMark, TreePair, TreeStep, persist_new
 }
 import klog { klog, klog_serial, ring_clear, ring_copy }
 import syscall.errno { Errno }
@@ -1394,4 +1395,279 @@ fn test_an_owed_homes_lock_stays_owed_when_the_gate_turns_it_away() -> i32
             assert n == 1, "paid on the next turn"
         Err(_) =>
             assert false, "the owed lock is paid"
+    0
+
+# ============================================================================
+# Trees
+# ============================================================================
+
+const BASE: StrView = "/home/aaron/base"
+const COPY: StrView = "/home/aaron/copy"
+# Files a base is filled with, and the bytes of each.
+const BIG_BYTES: i64 = 1000000
+# The most a clone may take of the pool: its own first nodes and its log.
+const CLONE_BYTES: u64 = 262144
+const BLOCK_BYTES: u64 = 4096
+
+fn pair(origin: StrView, clone: StrView) -> TreeStep
+    TreeStep.Clone(TreePair { origin: origin, clone: clone })
+
+[[test_helper]]
+fn put_big(p: @&Persist, path: StrView, fill: u8)
+    var bytes: Vec<u8> = vec_zeroed<u8>(BIG_BYTES)
+    for i in 0..BIG_BYTES
+        bytes[i] = ((i * 31 + i / 4096) & 0xFF) as u8 ^ fill
+    let c: FileCommit = FileCommit {
+        path: path, data: bytes[0..BIG_BYTES], mode: WriteMode.Set(384), mtime: 7, excl: false
+    }
+    ok(p.write_file(@c))
+
+# A new directory at `path`, and a tree.
+[[test_helper]]
+fn planted(p: @&Persist, path: StrView)
+    ok(p.mkdir(path, 493))
+    ok(p.tree_step(TreeStep.Make(path)))
+
+[[test_helper]]
+fn cloned(p: @&Persist, origin: StrView, clone: StrView)
+    ok(p.mkdir(clone, 493))
+    ok(p.tree_step(pair(origin, clone)))
+
+# aaron's home open, with the sealed tree BASE holding `conf` and `dir/f`.
+[[test_helper]]
+fn sealed_base(p: @&Persist)
+    unlocked(p, AARON, AARON_KEY, "moved")
+    planted(p, BASE)
+    put(p, "/home/aaron/base/conf", "from the base")
+    ok(p.mkdir("/home/aaron/base/dir", 493))
+    put(p, "/home/aaron/base/dir/f", "deep")
+    ok(p.tree_step(TreeStep.Seal(BASE)))
+
+# Free bytes once what the last commits let go is free.
+[[test_helper]]
+fn free_bytes(p: @&Persist) -> u64
+    for _ in 0..4
+        ok(p.save())
+    match p.space()
+        Ok(s) => s.free
+        Err(_) =>
+            assert false, "the pool has a size"
+            0
+
+[[test]]
+fn test_a_clone_holds_the_sealed_tree_and_changes_apart_from_it() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    put(@&p, "/home/aaron/base/late", "after the seal")
+    cloned(@&p, BASE, COPY)
+    reads(@&p, "/home/aaron/copy/conf", "from the base")
+    reads(@&p, "/home/aaron/copy/dir/f", "deep")
+    refused(text_at(@&p, "/home/aaron/copy/late"), Errno.NoEnt)
+    put(@&p, "/home/aaron/copy/conf", "the copy's")
+    ok(p.chmod("/home/aaron/copy/dir", 448))
+    ok(p.remove("/home/aaron/copy/dir/f", RemoveKind.File))
+    reads(@&p, "/home/aaron/base/conf", "from the base")
+    reads(@&p, "/home/aaron/base/dir/f", "deep")
+    match p.stat("/home/aaron/base/dir")
+        Ok(st) => assert (st.mode & 511) == 493, "the origin's mode stays"
+        Err(_) => assert false, "the directory stats"
+    0
+
+[[test]]
+fn test_a_clone_takes_no_room_for_its_data_and_a_removed_one_gives_back_its_own() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    let empty: u64 = free_bytes(@&p)
+    planted(@&p, BASE)
+    put_big(@&p, "/home/aaron/base/big", 0)
+    ok(p.tree_step(TreeStep.Seal(BASE)))
+    let filled: u64 = free_bytes(@&p)
+    assert empty - filled > BIG_BYTES as u64 / 2, "the base takes room"
+    cloned(@&p, BASE, COPY)
+    let shared: u64 = free_bytes(@&p)
+    assert filled - shared < CLONE_BYTES, "the clone shares the file"
+    put_big(@&p, "/home/aaron/copy/own", 0x5A)
+    ok(p.tree_step(TreeStep.Remove(COPY)))
+    let without: u64 = free_bytes(@&p)
+    assert without + CLONE_BYTES > filled, "what the clone wrote is free again"
+    ok(p.tree_step(TreeStep.Remove(BASE)))
+    assert free_bytes(@&p) + CLONE_BYTES > empty, "and what the base held"
+    0
+
+[[test]]
+fn test_a_tree_stays_while_a_clone_of_it_does_and_its_directory_outlives_it() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    cloned(@&p, BASE, COPY)
+    refused(p.tree_step(TreeStep.Remove(BASE)), Errno.Busy)
+    reads(@&p, "/home/aaron/base/conf", "from the base")
+    ok(p.tree_step(TreeStep.Remove(COPY)))
+    ok(p.tree_step(TreeStep.Remove(BASE)))
+    assert names_in(@&p, BASE).is_empty(), "an empty directory"
+    ok(p.remove(BASE, RemoveKind.Dir))
+    refused(p.stat(BASE), Errno.NoEnt)
+    0
+
+[[test]]
+fn test_a_homes_trees_are_sealed_under_its_key_and_locked_with_it() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    put(@&p, "/home/aaron/base/private-name", "aaron-tree-text")
+    locked(@&p, nobody, 1)
+    refused(text_at(@&p, "/home/aaron/base/conf"), Errno.Acces)
+    refused(p.entries(BASE), Errno.Acces)
+    refused(p.tree_step(TreeStep.Remove(BASE)), Errno.Acces)
+    refused(p.tree_step(pair(BASE, COPY)), Errno.Acces)
+    assert not on_disk(@r, "aaron-tree-text") and not on_disk(@r, "private-name"), "sealed"
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    refused(text_at(@&q, "/home/aaron/base/conf"), Errno.Acces)
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    reads(@&q, "/home/aaron/base/private-name", "aaron-tree-text")
+    cloned(@&q, BASE, COPY)
+    reads(@&q, "/home/aaron/copy/conf", "from the base")
+    0
+
+[[test]]
+fn test_a_tree_of_var_needs_no_key_and_survives_a_reboot() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    planted(@&p, "/var/base")
+    put(@&p, "/var/base/f", "kept")
+    ok(p.tree_step(TreeStep.Seal("/var/base")))
+    cloned(@&p, "/var/base", "/var/copy")
+    put(@&p, "/var/copy/f", "changed")
+    var mark: SyncMark = p.sync_mark()
+    ok(p.fsync(@&mark))
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    reads(@&q, "/var/base/f", "kept")
+    reads(@&q, "/var/copy/f", "changed")
+    refused(q.tree_step(TreeStep.Remove("/var/base")), Errno.Busy)
+    0
+
+[[test]]
+fn test_no_tree_is_cloned_from_one_home_to_another() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    unlocked(@&p, JIMMY, JIMMY_KEY, "moved")
+    ok(p.mkdir("/home/jimmy/copy", 493))
+    refused(p.tree_step(pair(BASE, "/home/jimmy/copy")), Errno.Xdev)
+    ok(p.mkdir("/var/copy", 493))
+    refused(p.tree_step(pair(BASE, "/var/copy")), Errno.Xdev)
+    0
+
+[[test]]
+fn test_only_an_empty_directory_in_no_tree_becomes_one() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    put(@&p, "/home/aaron/file", "x")
+    ok(p.mkdir("/home/aaron/full", 493))
+    ok(p.mkdir("/home/aaron/full/sub", 493))
+    refused(p.tree_step(TreeStep.Make("/home/aaron/file")), Errno.NotDir)
+    refused(p.tree_step(TreeStep.Make("/home/aaron/full")), Errno.NotEmpty)
+    refused(p.tree_step(TreeStep.Make("/home/aaron/none")), Errno.NoEnt)
+    refused(p.tree_step(TreeStep.Make(BASE)), Errno.Exist)
+    refused(p.tree_step(TreeStep.Make("/home/aaron/base/dir")), Errno.Inval)
+    let whole: [5]StrView = ["/var", "/home", AARON, "/bin", "/"]
+    for path in whole
+        refused(p.tree_step(TreeStep.Make(path)), Errno.Inval)
+    0
+
+[[test]]
+fn test_a_clone_needs_a_sealed_tree() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    planted(@&p, BASE)
+    ok(p.mkdir(COPY, 493))
+    refused(p.tree_step(pair(BASE, COPY)), Errno.NoEnt)
+    ok(p.mkdir("/home/aaron/plain", 493))
+    refused(p.tree_step(pair("/home/aaron/plain", COPY)), Errno.Inval)
+    refused(p.tree_step(TreeStep.Seal("/home/aaron/plain")), Errno.Inval)
+    refused(p.tree_step(TreeStep.Remove("/home/aaron/plain")), Errno.Inval)
+    ok(p.tree_step(TreeStep.Seal(BASE)))
+    refused(p.tree_step(TreeStep.Seal(BASE)), Errno.Exist)
+    0
+
+[[test]]
+fn test_a_tree_keeps_its_place_and_its_files_stay_in_it() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    ok(p.mkdir("/home/aaron/store", 493))
+    planted(@&p, "/home/aaron/store/t")
+    put(@&p, "/home/aaron/store/t/f", "f")
+    refused(p.rename("/home/aaron/store/t", "/home/aaron/t"), Errno.Busy)
+    refused(p.rename("/home/aaron/store", "/home/aaron/moved"), Errno.Busy)
+    refused(p.remove("/home/aaron/store/t", RemoveKind.Dir), Errno.Busy)
+    refused(p.rename("/home/aaron/store/t/f", "/home/aaron/f"), Errno.Xdev)
+    refused(p.link("/home/aaron/store/t/f", "/home/aaron/f"), Errno.Xdev)
+    ok(p.rename("/home/aaron/store/t/f", "/home/aaron/store/t/g"))
+    reads(@&p, "/home/aaron/store/t/g", "f")
+    0
+
+[[test]]
+fn test_a_truncating_open_publishes_in_a_tree_and_its_shadows_never_show() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    let path: StrView = "/home/aaron/base/conf"
+    match p.shadow_new(path, 420)
+        Ok(s) =>
+            ok(p.write_at(@s.h, 0, span_from_strview("published")))
+            let how: PublishAs = PublishAs { durable: true, keep: false, excl: false }
+            match p.publish(s, path, how)
+                Ok(_) => pass
+                Err(_) => assert false, "the shadow is published"
+        Err(_) => assert false, "a shadow in the tree"
+    reads(@&p, path, "published")
+    let listed: String = names_in(@&p, BASE)
+    assert listed.len() == 9, "`conf ` and `dir `"
+    match p.open_dir(BASE)
+        Ok(d) =>
+            match p.entries_page(@d, 0, 100)
+                Ok(page) => assert page.entries.len() == 2, "a page of it neither"
+                Err(_) => assert false, "the page reads"
+        Err(_) => assert false, "the tree opens"
+    refused(p.stat("/home/aaron/base/.kfs-shadow"), Errno.NoEnt)
+    refused(p.mkdir("/home/aaron/base/.kfs-shadow/x", 493), Errno.NoEnt)
+    put(@&p, "/home/aaron/base/dir/.kfs-shadow", "a file like any other")
+    assert names_in(@&p, "/home/aaron/base/dir").as_view().contains(".kfs-shadow "), "below"
+    0
+
+# A power cut at any write of a clone leaves the base whole and the clone
+# there with all it holds, or a directory that can still become one.
+[[test]]
+fn test_a_clone_cut_short_is_whole_or_absent() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    sealed_base(@&p)
+    ok(p.mkdir(COPY, 493))
+    ok(p.save())
+    var writes: i64 = 0
+    loop
+        var cut: Rig = rig_cut(@r)
+        var q: Persist = booted(@cut)
+        unlocked(@&q, AARON, AARON_KEY, "unlocked")
+        cut.disk.allowed = writes
+        let done: bool = q.tree_step(pair(BASE, COPY)).is_ok()
+        var after: Rig = rig_cut(@cut)
+        var b: Persist = booted(@after)
+        unlocked(@&b, AARON, AARON_KEY, "unlocked")
+        if text_at(@&b, "/home/aaron/copy/conf").is_err()
+            assert not done, "a clone that reported Ok is there"
+            ok(b.tree_step(pair(BASE, COPY)))
+        reads(@&b, "/home/aaron/copy/conf", "from the base")
+        reads(@&b, "/home/aaron/base/conf", "from the base")
+        if done
+            break
+        writes += 1
+        assert writes < 500, "the clone ends"
     0
