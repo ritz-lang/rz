@@ -32,7 +32,7 @@
 # device 0, never a vvfat directory on IDE: OVMF reads the ~400 MB TAR
 # through virtio in under a second, through IDE in most of a minute.
 # \harland\cmdline is `-- run=/test/selfbuild_check
-# /home/harland/rz/PACKAGE BIN [release]`, so init starts the program, prints "[init] run
+# /home/harland/rz/PACKAGE BIN [release] [jobs=N]`, so init starts the program, prints "[init] run
 # /test/selfbuild_check exited N" and powers off.
 #
 # selfbuild_check (projects/harland/tier1/src/selfbuild_check.ritz) checks that
@@ -72,7 +72,8 @@
 #                        reference (BIN.reference) and the guest's BIN into
 #                        DIR
 #        SMP=N           the guest's CPUs (default 4); the guest's rz runs
-#                        as many build steps at once
+#                        as many build steps at once unless JOBS is set
+#        JOBS=N          rz's -j on the guest (default: the guest's CPUs)
 #        GUEST_MEM=M     the guest's memory (default 2G)
 #        PEAK_BUDGET_MIB=N  the most the boot may use at once (default 640)
 #        REFERENCE=0     no host reference build and no hash check: a
@@ -117,6 +118,7 @@ esac
 # selfbuild_check's argument for the release profile.
 GUEST_PROFILE=""
 [ "$PROFILE" = release ] && GUEST_PROFILE=" release"
+GUEST_JOBS="${JOBS:+ jobs=$JOBS}"
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -210,7 +212,7 @@ if [ -n "$LOAD" ]; then
     printf '%s\n' "-- run=/test/selfbuild_check load /etc/load_jobs" > "$WORK/cmdline"
     LOAD_FILES=(--file "$LOAD:/etc/load_jobs")
 else
-    printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
+    printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE$GUEST_JOBS" > "$WORK/cmdline"
 fi
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     "${LOAD_FILES[@]}" \
