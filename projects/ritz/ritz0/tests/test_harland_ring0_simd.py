@@ -6,22 +6,20 @@ ring-0 code and returns to it must touch none. harland/tools/
 check_ring0_simd.py walks the linked kernel's call graph from the handlers,
 not following the calls its SAVED and NO_RESUME lists name, and through the
 indirect calls its HOOKS list resolves. indium/tools/build_os.sh runs it on
-every staged harland.elf.
+every staged harland.elf, so the kernel itself is checked there, each list
+entry included: one the image passes without is an error.
 
-The walk is tested on small images clang assembles, and on the kernel
-`./rz build harland` produces: clean as it is, and red, naming the path,
-once one of its user-only guards is taken away.
+The walk is tested here on small images clang assembles, which cost no
+kernel build.
 """
 
 import importlib.util
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[4]
-KERNEL = ROOT / "projects" / "harland" / "build" / "debug" / "harland.elf"
 CHECKER = ROOT / "projects" / "harland" / "tools" / "check_ring0_simd.py"
 
 
@@ -154,6 +152,28 @@ def test_a_stale_list_is_an_error(checker, tmp_path):
 
 
 @pytest.mark.integration
+def test_an_entry_that_guards_nothing_is_stale(checker, tmp_path):
+    # `quiet` is in the image and under the handler, but nothing past it uses
+    # vector code: the list would keep it only out of habit.
+    elf = _image(
+        tmp_path,
+        {
+            "irq_handler": "    call user_point\n    call quiet\n",
+            "user_point": "    xorps %xmm0, %xmm0\n",
+            "quiet": "    nop\n",
+        },
+    )
+    for saved, no_resume in (
+        (["user_point", "quiet"], []),
+        (["user_point"], ["quiet"]),
+    ):
+        with pytest.raises(
+            checker.StaleList, match=r"quiet .*guards nothing.*delete it"
+        ):
+            _problems(checker, elf, saved=saved, no_resume=no_resume)
+
+
+@pytest.mark.integration
 def test_the_cli_exits_2_when_the_image_lacks_the_handlers(tmp_path):
     elf = _image(tmp_path, {"start": "    nop\n"})
     r = subprocess.run(
@@ -164,38 +184,3 @@ def test_the_cli_exits_2_when_the_image_lacks_the_handlers(tmp_path):
     )
     assert r.returncode == 2, r.stdout + r.stderr
     assert "stale" in r.stderr
-
-
-@pytest.fixture(scope="module")
-def kernel_graph(checker):
-    # `rz build` is incremental: a no-op when the image is current.
-    subprocess.run(
-        [str(ROOT / "rz"), "build", "harland"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-    )
-    assert shutil.which("objdump") is not None, "objdump is needed to read the kernel"
-    return checker.parse(checker.disassemble(str(KERNEL)))
-
-
-@pytest.mark.integration
-def test_the_kernel_has_no_vector_code_under_a_ring0_handler(checker, kernel_graph):
-    found = checker.problems(
-        kernel_graph, checker.ROOTS, checker.SAVED, checker.NO_RESUME, checker.HOOKS
-    )
-    assert found == [], found[:10]
-
-
-@pytest.mark.integration
-def test_the_kernel_goes_red_without_the_mailbox_kicks_user_only_guard(
-    checker, kernel_graph
-):
-    saved = [name for name in checker.SAVED if name != "sched_user_safe_point"]
-    found = checker.problems(
-        kernel_graph, checker.ROOTS, saved, checker.NO_RESUME, checker.HOOKS
-    )
-    assert found, "the VM code the kick's safe point reaches uses XMM"
-    assert any("sched_user_safe_point" in line and "%xmm" in line for line in found), (
-        found[:5]
-    )

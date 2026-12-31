@@ -10,21 +10,20 @@ instruction whose opcode starts with a VEX (C4/C5) or EVEX (62) prefix is
 refused, so AVX, AVX-512, the %k mask ops and the VEX-encoded BMI integer
 ops (andn, shlx, ...) are all caught, while VMX/SVM's `vm*` mnemonics,
 which are not VEX, pass. indium/tools/build_os.sh runs it on every
-compiler's staged image, so no boot test consumes one that fails it.
+compiler's staged image, so no boot test consumes one that fails it: the
+kernel and its loaders are checked there.
 
-The checker is tested here on code clang assembles, and on the kernel
-`./rz build harland` produces.
+The checker is tested here on code clang assembles, which costs no kernel
+build.
 """
 
 import importlib.util
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[4]
-BUILD = ROOT / "projects" / "harland" / "build" / "debug"
 CHECKER = ROOT / "projects" / "harland" / "tools" / "check_no_avx.py"
 
 
@@ -113,14 +112,3 @@ def test_the_cli_exits_2_on_an_unreadable_binary(tmp_path):
                        capture_output=True, text=True, check=False)
     assert r.returncode == 2, r.stdout + r.stderr
 
-
-@pytest.mark.integration
-def test_kernel_and_loaders_have_no_vex_instruction(checker):
-    # `rz build` is incremental: a no-op when the image is current.
-    subprocess.run([str(ROOT / "rz"), "build", "harland"], cwd=ROOT, check=True,
-                   capture_output=True)
-    if shutil.which("objdump") is None:
-        pytest.skip("no objdump")
-    for binary in ("harland.elf", "BOOTX64.EFI", "HWINV.EFI"):
-        found = _check(checker, BUILD / binary)
-        assert not found, f"VEX in {binary}: {sorted(found)[:10]}"

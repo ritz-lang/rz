@@ -14,8 +14,10 @@ through the indirect calls HOOKS lists, and does not follow the calls in
 SAVED (they run only when a process was interrupted, after the save) or
 NO_RESUME (the interrupted ring-0 code never runs again). A function on the
 way that touches %xmm, %ymm, %zmm or the vector state fails the check, with
-its call path. So does a reachable indirect call HOOKS does not list, and a
-listed name the image no longer has: a stale list would pass anything.
+its call path. So does a reachable indirect call HOOKS does not list, a
+listed name the image no longer has, and a SAVED or NO_RESUME entry the
+image passes without: a stale list would pass anything, and an entry nothing
+needs would let vector code under it through unseen.
 indium/tools/build_os.sh runs it on every harland.elf it stages.
 
     check_ring0_simd.py KERNEL.elf    exit 0 clean, 1 found, 2 error
@@ -36,22 +38,16 @@ SAVED: Mapping[str, str] = {
     "sched_user_safe_point": "exceptions.ritz, the mailbox kick: `if cs & 3 != 0`",
     "shm_detach_expired": "proc/sched.ritz sched_tick_global: `if from_user`",
     "frames_taken_back": "exception_handler's OutOfMemory arm: `if from_process(cs)`",
-    "kill_out_of_memory": "exception_handler's OutOfMemory arm: `if from_process(cs)`",
-    "job_limit_reached": "exception_handler's AtLimit arm: `if from_process(cs)`",
     "file_page_fault": "exception_handler: `from_process(cs) and file_page_fault(frame)`",
     "rdb_trap": "exception_handler: `cs & 3 != 0 and rdb_trap(..)`",
-    "stretch_name_current": "exception_handler: `if from_process(frame.cs)`",
     "simd_trap_catch": "tests the frame's CS itself; armed only by the simd-trap self-test",
 }
 
 # After these the interrupted ring-0 code never runs again.
 NO_RESUME: Mapping[str, str] = {
     "process_kill_current": "the process dies, a fault on its syscall's IRETQ included",
-    "log_user_fault": "called only just before process_kill_current",
-    "fbcon_panic_begin": "the panic path, which halts",
     "panic_screen_log_tail": "the panic path, which halts",
     "klog_crash_export": "runs after the halt banner",
-    "halt_loop": "halts",
 }
 
 # The functions a handler reaches that call through a pointer, and what the
@@ -153,10 +149,10 @@ def problems(
 ) -> List[str]:
     """Each vector use and each unlisted indirect call a root reaches, as
     one line naming its call path. Raises StaleList for a listed name the
-    image lacks, or a hook caller with no indirect call."""
-    stops = set()
-    for base in list(saved) + list(no_resume):
-        stops.update(_symbols(graph, base))
+    image lacks, a hook caller with no indirect call, or, on an image that
+    passes, a SAVED or NO_RESUME entry that guards nothing."""
+    saved = list(saved)
+    entries = {base: _symbols(graph, base) for base in saved + list(no_resume)}
     targets: Dict[str, List[str]] = {}
     for caller, callees in hooks.items():
         for symbol in _symbols(graph, caller):
@@ -166,6 +162,30 @@ def problems(
                 )
             targets[symbol] = [t for c in callees for t in _symbols(graph, c)]
 
+    roots = list(roots)
+    stops = {s for symbols in entries.values() for s in symbols}
+    found = _walk(graph, roots, stops, targets)
+    if found:
+        return found
+    # A stop is needed only if the walk finds something once it is gone.
+    for base, symbols in entries.items():
+        if not _walk(graph, roots, stops.difference(symbols), targets):
+            listed = "SAVED" if base in saved else "NO_RESUME"
+            raise StaleList(
+                f"{base} in {listed} guards nothing: no vector code or unlisted "
+                "indirect call is reached through it; delete it"
+            )
+    return found
+
+
+def _walk(
+    graph: Mapping[str, Function],
+    roots: Iterable[str],
+    stops: Set[str],
+    targets: Mapping[str, List[str]],
+) -> List[str]:
+    """What problems() reports, for the walk from `roots` that does not
+    enter `stops` and follows each hook caller to its `targets`."""
     parent: Dict[str, Optional[str]] = {}
     todo: List[str] = []
     for base in roots:
