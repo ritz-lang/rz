@@ -4,8 +4,8 @@
 # The key is the file's identity and the page's file offset, so every map
 # of one page shares its line, in any address space. Who maps the page and
 # who stored to it is in the page tables (lib.cow), so a fork adds no line.
-# A full table does not evict: a miss reads the file again. A private copy
-# is not a line.
+# A line's index is its page's own number in guest memory, so there is one
+# for every page a mapping can hold. A private copy is not a line.
 #
 # A file's key is what its name gave when it was opened, so the cache keeps
 # the name too: when a directory above the file is renamed, the caller gives
@@ -17,13 +17,18 @@
 # behind in lib.names: opened by its new name, it is another file.
 
 import ritzlib.option { Option }
+import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 
 import lib.fd { HOST_FD_CAP }
 import lib.guestpath { PathBuf, PATH_BUF_CAP }
 
-# Pages it remembers: 16 MiB of file mappings at once.
-pub const LINE_CAP: i64 = 4096
+# Chains of lines, by page and by file. A power of two.
+const BUCKET_BITS: u64 = 14
+const BUCKETS: i64 = 16384
+const FIBONACCI: u64 = 0x9E3779B97F4A7C15
+# pages_past's cursor once it has read every line.
+const NO_MORE: i64 = -1
 # The identities of files whose last name is gone. lib.linux path_ino sets
 # the bit above, so no name has one.
 const NAMELESS: u64 = 0x4000000000000000
@@ -36,17 +41,31 @@ pub const KNOWN_CAP: i64 = 1024
 pub enum LineSync
     Keep                # nowhere: no mapping of the page may write
     WriteTo(i64)        # the host descriptor the line holds
+    Parked(i64)         # the parked link the line holds (lib.parked)
+
+impl LineSync
+    # Whether a line's stores reach its file.
+    pub fn writes(self) -> bool
+        match self
+            LineSync.Keep => false
+            LineSync.WriteTo(_) => true
+            LineSync.Parked(_) => true
 
 # One cached page. `gpa` holds the bytes. `writers` counts the mappings
 # that may write it: with the last, the line lets its descriptor go, since
 # the host shows a file's new bytes to other descriptors once it closes.
+# All zero is a line of no page. The links name a line by its index + 1, so
+# 0 ends a chain.
 pub struct CacheLine
-    used: bool
-    sync: LineSync
-    writers: i64
     ino: u64                            # the file
     gpa: u64
     off: u64
+    sync: LineSync
+    writers: i32
+    page_next: i32                      # in the chain of its page's bucket
+    file_next: i32                      # in the chain of its file's bucket
+    file_prev: i32
+    used: bool
     cut: bool                           # a truncate left the page past the file's end
 
 # A file that descriptors or lines know by `key`, and the name it was
@@ -57,25 +76,100 @@ struct KnownFile
     refs: i64                           # the descriptors and lines that use `key`
     name: PathBuf
 
-# What pages_past found: `count` pages, and the line it stopped at, the
-# cache's top when it read them all.
+# What pages_past found: `count` pages, and where it stopped, for the next
+# call to go on from.
 pub struct PagesPast
     count: i64
     next: i64
 
-# `LINE_CAP` lines. A zero value is an empty cache. Lines are taken lowest
-# first, so a search ends at `top`, past the highest one ever used.
+# A zero value is an empty cache with no room for a line: use_lines gives
+# it some.
 pub struct FileCache
-    lines: [LINE_CAP]CacheLine
-    top: i64
-    last_found: i64                     # where find_page looks first
+    lines: Span<CacheLine>
+    count: i64                          # lines in use
+    by_page: [BUCKETS]i32               # the first line of each chain
+    by_file: [BUCKETS]i32
     files: [HOST_FD_CAP]u64             # the file each host descriptor has open
     nameless: u64                       # files that lost their last name
     known: [KNOWN_CAP]KnownFile
     known_top: i64                      # past the highest entry ever used
     cuts: i64                           # lines `cut`: none, and a growth has nothing to do
 
+fn bucket(key: u64) -> i64
+    ((key *% FIBONACCI) >> (64 - BUCKET_BITS)) as i64
+
+fn file_bucket(ino: u64) -> i64
+    bucket(ino)
+
+fn page_bucket(ino: u64, off: u64) -> i64
+    bucket(ino ^ (off *% FIBONACCI))
+
 impl FileCache
+    # Keep the lines in `lines`, one per page of guest memory, all zero.
+    pub fn use_lines(self: @&FileCache, lines: Span<CacheLine>)
+        self.lines = lines
+
+    # Whether the cache holds any page.
+    pub fn is_empty(self: @FileCache) -> bool
+        self.count == 0
+
+    # Whether `index` is a page the cache holds.
+    pub fn holds(self: @FileCache, index: i64) -> bool
+        0 <= index < self.lines.len and self.lines[index].used
+
+    # The first line of file `ino` from link `at` of its chain on, or None.
+    fn file_line(self: @FileCache, ino: u64, at: i32) -> Option<i64>
+        var link: i32 = at
+        while link > 0
+            let i: i64 = (link - 1) as i64
+            if self.lines[i].ino == ino
+                return Some(i)
+            link = self.lines[i].file_next
+        None
+
+    fn first_of(self: @FileCache, ino: u64) -> Option<i64>
+        self.file_line(ino, self.by_file[file_bucket(ino)])
+
+    fn after(self: @FileCache, line: i64) -> Option<i64>
+        self.file_line(self.lines[line].ino, self.lines[line].file_next)
+
+    # Put line `index` in the chains its file and offset give.
+    fn chain(self: @&FileCache, index: i64)
+        let link: i32 = (index + 1) as i32
+        let line: @&CacheLine = @&self.lines[index]
+        let page: i64 = page_bucket(line.ino, line.off)
+        line.page_next = self.by_page[page]
+        self.by_page[page] = link
+        let file: i64 = file_bucket(line.ino)
+        line.file_prev = 0
+        line.file_next = self.by_file[file]
+        if line.file_next > 0
+            self.lines[(line.file_next - 1) as i64].file_prev = link
+        self.by_file[file] = link
+
+    fn unchain(self: @&FileCache, index: i64)
+        let link: i32 = (index + 1) as i32
+        let next: i32 = self.lines[index].file_next
+        let prev: i32 = self.lines[index].file_prev
+        if next > 0
+            self.lines[(next - 1) as i64].file_prev = prev
+        if prev > 0
+            self.lines[(prev - 1) as i64].file_next = next
+        else
+            self.by_file[file_bucket(self.lines[index].ino)] = next
+        let page: i64 = page_bucket(self.lines[index].ino, self.lines[index].off)
+        let after: i32 = self.lines[index].page_next
+        if self.by_page[page] == link
+            self.by_page[page] = after
+            return
+        var at: i32 = self.by_page[page]
+        while at > 0
+            let i: i64 = (at - 1) as i64
+            if self.lines[i].page_next == link
+                self.lines[i].page_next = after
+                return
+            at = self.lines[i].page_next
+
     # Host descriptor `host` now has file `ino` open, as `name`.
     pub fn opened(self: @&FileCache, host: i64, ino: u64, name: StrView)
         if host < 0 or host >= HOST_FD_CAP
@@ -150,6 +244,12 @@ impl FileCache
                     self.known[i].name.len = 0
             None => pass
 
+    # The name file `key` is known by, or None. A view into the cache, good
+    # until its entry changes.
+    pub fn name_of(self: @FileCache, key: u64) -> Option<StrView>
+        let i: i64 = self.known_of(key)?
+        if self.known[i].name.len == 0 then None else Some(self.known[i].name.view())
+
     # The key of known file `index`. 0 for a free entry.
     pub fn key_at(self: @FileCache, index: i64) -> u64
         if index < 0 or index >= KNOWN_CAP then 0 else self.known[index].key
@@ -197,10 +297,7 @@ impl FileCache
 
     # Whether a shared mapping holds a page of file `ino`.
     pub fn maps_file(self: @FileCache, ino: u64) -> bool
-        for i in 0..self.top
-            if self.lines[i].used and self.lines[i].ino == ino
-                return true
-        false
+        self.first_of(ino).is_some()
 
     # File `from` is known as `to` from now on: its pages and the
     # descriptors open on it follow.
@@ -210,9 +307,15 @@ impl FileCache
         for host in 0..HOST_FD_CAP
             if self.files[host] == from
                 self.files[host] = to
-        for i in 0..self.top
-            if self.lines[i].used and self.lines[i].ino == from
-                self.lines[i].ino = to
+        var next: Option<i64> = self.first_of(from)
+        loop
+            let i: i64 = match next
+                Some(line) => line
+                None => break
+            next = self.after(i)
+            self.unchain(i)
+            self.lines[i].ino = to
+            self.chain(i)
         match self.known_of(from)
             Some(i) =>
                 match self.known_of(to)
@@ -236,131 +339,119 @@ impl FileCache
 
     # The line of file `ino`'s page at `off`, or None.
     pub fn find(self: @FileCache, ino: u64, off: u64) -> Option<i64>
-        for i in 0..self.top
-            let line: @CacheLine = @self.lines[i]
-            if line.used and line.off == off and line.ino == ino
+        var link: i32 = self.by_page[page_bucket(ino, off)]
+        while link > 0
+            let i: i64 = (link - 1) as i64
+            if self.lines[i].off == off and self.lines[i].ino == ino
                 return Some(i)
+            link = self.lines[i].page_next
         None
+
+    # Where a call that starts at `from` goes on in file `ino`'s lines.
+    fn resume(self: @FileCache, ino: u64, from: i64) -> Option<i64>
+        if from == 0
+            return self.first_of(ino)
+        if self.holds(from - 1) then Some(from - 1) else None
 
     # Up to `out.len` of file `ino`'s cached pages at file offset `end` or
-    # past it, read from line `from` on: how many it wrote, and the line to
-    # go on from.
+    # past it, in no order: how many it wrote, and where to go on from. The
+    # first call starts `from` 0.
     pub fn pages_past(self: @FileCache, ino: u64, end: u64, from: i64, out: [u64]) -> PagesPast
-        var found: PagesPast = PagesPast { count: 0, next: self.top }
-        let start: i64 = if from < 0 then 0 else from
-        for i in start..self.top
-            let line: @CacheLine = @self.lines[i]
-            if line.used and line.ino == ino and line.off >= end
+        var found: PagesPast = PagesPast { count: 0, next: NO_MORE }
+        var at: Option<i64> = self.resume(ino, from)
+        loop
+            let i: i64 = match at
+                Some(line) => line
+                None => return found
+            if self.lines[i].off >= end
                 if found.count == out.len
-                    found.next = i
+                    found.next = i + 1
                     return found
-                out[found.count] = line.gpa
+                out[found.count] = self.lines[i].gpa
                 found.count += 1
-        found
-
-    # The line of page `gpa`, or None. A page is often asked for again, and
-    # a mapping's pages in the order their lines lie in.
-    pub fn find_page(self: @&FileCache, gpa: u64) -> Option<i64>
-        for step in 0..self.top
-            let i: i64 = (self.last_found + step) % self.top
-            if self.lines[i].used and self.lines[i].gpa == gpa
-                self.last_found = i
-                return Some(i)
-        None
+            at = self.after(i)
 
     # The cached page. 0 when `index` is not a live line.
     pub fn gpa_of(self: @FileCache, index: i64) -> u64
-        if index < 0 or index >= LINE_CAP or not self.lines[index].used
-            return 0
-        self.lines[index].gpa
+        if self.holds(index) then self.lines[index].gpa else 0
 
     # The file offset of a live line, or 0.
     pub fn off_of(self: @FileCache, index: i64) -> u64
-        if index < 0 or index >= LINE_CAP or not self.lines[index].used
-            return 0
-        self.lines[index].off
+        if self.holds(index) then self.lines[index].off else 0
 
     # The file of a live line, or None.
     pub fn ino_of(self: @FileCache, index: i64) -> Option<u64>
-        if index < 0 or index >= LINE_CAP or not self.lines[index].used
-            return None
-        Some(self.lines[index].ino)
+        if self.holds(index) then Some(self.lines[index].ino) else None
 
     # Where the line's stores go. Keep when `index` is not a live line.
     pub fn sync_of(self: @FileCache, index: i64) -> LineSync
-        if index < 0 or index >= LINE_CAP or not self.lines[index].used
-            return LineSync.Keep
-        self.lines[index].sync
+        if self.holds(index) then self.lines[index].sync else LineSync.Keep
 
-    # A mapping that writes through `host` joins line `index`. True when the
-    # line took `host`, which the caller then holds for it: a line that
+    # A mapping that writes where `sync` says joins line `index`. True when
+    # the line took `sync`, which the caller then holds for it: a line that
     # already writes keeps its own.
-    pub fn add_writer(self: @&FileCache, index: i64, host: i64) -> bool
-        if index < 0 or index >= LINE_CAP or not self.lines[index].used
+    pub fn add_writer(self: @&FileCache, index: i64, sync: LineSync) -> bool
+        if not self.holds(index) or not sync.writes()
             return false
         self.lines[index].writers += 1
-        match self.lines[index].sync
-            LineSync.WriteTo(_) => false
-            LineSync.Keep =>
-                self.lines[index].sync = LineSync.WriteTo(host)
-                true
+        if self.lines[index].sync.writes()
+            return false
+        self.lines[index].sync = sync
+        true
 
     # A mapping of line `index` that may write is gone. With the last one,
-    # the descriptor the line held, which the caller releases.
+    # what the line held, which the caller releases.
     pub fn drop_writer(self: @&FileCache, index: i64) -> LineSync
         let sync: LineSync = self.sync_of(index)
-        match sync
-            LineSync.Keep => return sync
-            LineSync.WriteTo(_) => pass
+        if not sync.writes()
+            return sync
         self.lines[index].writers -= 1
         if self.lines[index].writers > 0
             return LineSync.Keep
         self.lines[index].sync = LineSync.Keep
         sync
 
-    # How many more pages it can remember.
-    pub fn room(self: @FileCache) -> u64
-        var free: u64 = (LINE_CAP - self.top) as u64
-        for i in 0..self.top
-            if not self.lines[i].used
-                free += 1
-        free
-
-    # Remember a page for its first mapping. False when the table is full.
-    pub fn insert(self: @&FileCache, ino: u64, gpa: u64, off: u64, sync: LineSync) -> bool
-        for i in 0..LINE_CAP
-            if not self.lines[i].used
-                let writers: i64 = match sync
-                    LineSync.WriteTo(_) => 1
-                    LineSync.Keep => 0
-                self.lines[i] = CacheLine {
-                    used: true, sync: sync, writers: writers, ino: ino, gpa: gpa, off: off,
-                    cut: false,
-                }
-                if i >= self.top
-                    self.top = i + 1
-                self.hold(ino, "")
-                return true
-        false
+    # Remember page `gpa`, number `index` of guest memory, for its first
+    # mapping. False when the cache has no such line or it is in use.
+    pub fn insert(
+        self: @&FileCache, index: i64, ino: u64, gpa: u64, off: u64, sync: LineSync
+    ) -> bool
+        if index < 0 or index >= self.lines.len or self.lines[index].used
+            return false
+        self.lines[index] = CacheLine {
+            ino: ino, gpa: gpa, off: off, sync: sync, writers: if sync.writes() then 1 else 0,
+            page_next: 0, file_next: 0, file_prev: 0, used: true, cut: false,
+        }
+        self.chain(index)
+        self.count += 1
+        self.hold(ino, "")
+        true
 
     # Forget line `index`, whose page no mapping holds.
     pub fn forget(self: @&FileCache, index: i64)
-        if 0 <= index < LINE_CAP and self.lines[index].used
-            if self.lines[index].cut
-                self.cuts -= 1
-            self.lines[index].used = false
-            self.lines[index].cut = false
-            self.release(self.lines[index].ino)
+        if not self.holds(index)
+            return
+        if self.lines[index].cut
+            self.cuts -= 1
+        self.unchain(index)
+        self.lines[index].used = false
+        self.lines[index].cut = false
+        self.count -= 1
+        self.release(self.lines[index].ino)
 
     # Mark file `ino`'s pages at offset `end` or past it cut by a truncate:
     # how many it marked.
     pub fn mark_cut(self: @&FileCache, ino: u64, end: u64) -> i64
         var marked: i64 = 0
-        for i in 0..self.top
-            let line: @&CacheLine = @&self.lines[i]
-            if line.used and line.ino == ino and line.off >= end and not line.cut
-                line.cut = true
+        var at: Option<i64> = self.first_of(ino)
+        loop
+            let i: i64 = match at
+                Some(line) => line
+                None => break
+            if self.lines[i].off >= end and not self.lines[i].cut
+                self.lines[i].cut = true
                 marked += 1
+            at = self.after(i)
         self.cuts += marked
         marked
 
@@ -370,21 +461,23 @@ impl FileCache
 
     # Whether line `index` is a page a truncate cut.
     pub fn is_cut(self: @FileCache, index: i64) -> bool
-        0 <= index < LINE_CAP and self.lines[index].used and self.lines[index].cut
+        self.holds(index) and self.lines[index].cut
 
     # Up to `out.len` of file `ino`'s cut pages that start inside a file of
-    # `size` bytes, read from line `from` on, each unmarked as it is given.
-    pub fn pages_regrown(self: @&FileCache, ino: u64, size: u64, from: i64, out: [u64]) -> PagesPast
-        var found: PagesPast = PagesPast { count: 0, next: self.top }
-        let start: i64 = if from < 0 then 0 else from
-        for i in start..self.top
-            let line: @&CacheLine = @&self.lines[i]
-            if line.used and line.cut and line.ino == ino and line.off < size
-                if found.count == out.len
-                    found.next = i
-                    return found
-                out[found.count] = line.gpa
-                found.count += 1
-                line.cut = false
+    # `size` bytes, each unmarked as it is given: how many. 0 when no such
+    # page is left.
+    pub fn pages_regrown(self: @&FileCache, ino: u64, size: u64, out: [u64]) -> i64
+        var given: i64 = 0
+        var at: Option<i64> = self.first_of(ino)
+        loop
+            let i: i64 = match at
+                Some(line) => line
+                None => return given
+            if given == out.len
+                return given
+            if self.lines[i].cut and self.lines[i].off < size
+                out[given] = self.lines[i].gpa
+                given += 1
+                self.lines[i].cut = false
                 self.cuts -= 1
-        found
+            at = self.after(i)

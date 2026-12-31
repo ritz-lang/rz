@@ -1,10 +1,21 @@
-# The file page cache: one line per page of a file, no eviction.
+# The file page cache: one line per page of guest memory, no eviction.
+import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.option { Option }
+import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.fcache { FileCache, LineSync, PagesPast, LINE_CAP, KNOWN_CAP }
+import lib.fcache { CacheLine, FileCache, LineSync, PagesPast, KNOWN_CAP }
 import lib.guestpath { PATH_BUF_CAP }
 import lib.fd { HOST_FD_CAP }
+
+const LINES: i64 = 64
+
+fn page_number(gpa: u64) -> i64
+    (gpa / 4096) as i64
+
+# Page `gpa` in the line its number gives, as lxk keeps it.
+fn remember(cache: @&FileCache, ino: u64, gpa: u64, off: u64, sync: LineSync) -> bool
+    cache.insert(page_number(gpa), ino, gpa, off, sync)
 
 # The host descriptor a line writes back through. Fails the test when the
 # line keeps its bytes.
@@ -12,6 +23,9 @@ import lib.fd { HOST_FD_CAP }
 fn writer_of(sync: LineSync) -> i64
     match sync
         LineSync.WriteTo(host) => host
+        LineSync.Parked(_) =>
+            assert false, "the line writes through a descriptor"
+            -1
         LineSync.Keep =>
             assert false, "the line writes back"
             -1
@@ -21,6 +35,8 @@ fn keeps(sync: LineSync)
     match sync
         LineSync.Keep => pass
         LineSync.WriteTo(_) =>
+            assert false, "the line keeps its bytes"
+        LineSync.Parked(_) =>
             assert false, "the line keeps its bytes"
 
 [[test_helper]]
@@ -33,40 +49,53 @@ fn line_of(cache: @FileCache, ino: u64, off: u64) -> i64
 
 [[test]]
 fn test_cache_remembers_a_page_until_it_is_forgotten() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.insert(77, 0x2000, 8192, LineSync.WriteTo(7)), "the line fits"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x2000, 8192, LineSync.WriteTo(7)), "the line fits"
     let line: i64 = line_of(@cache, 77, 8192)
     assert cache.find(77, 4096).is_none() and cache.find(78, 8192).is_none(), "no other page's"
     assert cache.ino_of(line).unwrap_or(0) == 77, "its file"
     assert cache.gpa_of(line) == (0x2000 as u64), "the cached page"
     assert cache.off_of(line) == (8192 as u64), "the file offset"
     assert writer_of(cache.sync_of(line)) == 7, "the descriptor it writes through"
-    assert cache.find_page(0x2000).unwrap_or(-1) == line, "the page names its line"
+    assert line == 2 and cache.holds(line), "the page's number names its line"
     cache.forget(line)
     assert cache.find(77, 8192).is_none(), "the line is gone"
     assert cache.ino_of(line).is_none() and cache.ino_of(-1).is_none(), "and its file"
-    assert cache.find_page(0x2000).is_none(), "and the page"
+    assert not cache.holds(line) and cache.is_empty(), "and the page"
     keeps(cache.sync_of(line))
     0
 
 [[test]]
-fn test_every_page_is_found_whatever_was_found_before_it() -> i32
+fn test_a_files_other_pages_stay_found_as_its_lines_go() -> i32
+    var lines: [8]CacheLine = [CacheLine {}; 8]
     var cache: FileCache = FileCache {}
-    for i in 0..4
-        assert cache.insert(77, 0x1000 * (i as u64 + 1), 4096 * (i as u64), LineSync.Keep)
-    let order: [6]i64 = [3, 0, 1, 1, 3, 2]
-    for want in order
-        assert cache.find_page(0x1000 * (want as u64 + 1)).unwrap_or(-1) == want, "its line"
-    assert cache.find_page(0x9000).is_none(), "no line has this page"
+    cache.use_lines(@lines)
+    for i in 1..5
+        let at: u64 = (i as u64) * 4096
+        assert cache.insert(i, 77, at, at, LineSync.Keep), "a line per page"
+    var out: [8]u64 = [0; 8]
+    for gone in [3, 2, 4, 1]
+        cache.forget(gone)
+        let left: i64 = cache.pages_past(77, 0, 0, @out).count
+        var live: i64 = 0
+        for i in 1..5
+            if cache.holds(i)
+                live += 1
+        assert left == live, "the pages that are left, each once"
+    assert not cache.maps_file(77) and cache.is_empty(), "none"
     0
 
 [[test]]
 fn test_a_line_holds_one_descriptor_until_its_last_writer_goes() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.insert(77, 0x3000, 0, LineSync.Keep), "a reader's page"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x3000, 0, LineSync.Keep), "a reader's page"
     let line: i64 = line_of(@cache, 77, 0)
-    assert cache.add_writer(line, 5), "a writer joins"
-    assert not cache.add_writer(line, 6), "a second one writes through the first"
+    assert cache.add_writer(line, LineSync.WriteTo(5)), "a writer joins"
+    assert not cache.add_writer(line, LineSync.WriteTo(6)), "a second one writes through the first"
     assert writer_of(cache.sync_of(line)) == 5, "the first writer's descriptor"
     keeps(cache.drop_writer(line))
     assert writer_of(cache.sync_of(line)) == 5, "one writer is left"
@@ -74,25 +103,29 @@ fn test_a_line_holds_one_descriptor_until_its_last_writer_goes() -> i32
     keeps(cache.sync_of(line))
     keeps(cache.drop_writer(line))
     assert cache.find(77, 0).is_some(), "the reader still holds the page"
-    assert cache.add_writer(line, 8), "a later writer brings its own"
-    assert not cache.add_writer(line + 1, 6), "no line there"
+    assert cache.add_writer(line, LineSync.WriteTo(8)), "a later writer brings its own"
+    assert not cache.add_writer(line + 1, LineSync.WriteTo(6)), "no line there"
     0
 
 [[test]]
 fn test_a_page_first_mapped_by_a_writer_counts_it() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.insert(77, 0x3000, 0, LineSync.WriteTo(5))
-    assert not cache.add_writer(0, 5), "a fork's mapping joins"
-    keeps(cache.drop_writer(0))
-    assert writer_of(cache.drop_writer(0)) == 5, "with the second one gone"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x3000, 0, LineSync.WriteTo(5))
+    assert not cache.add_writer(3, LineSync.WriteTo(5)), "a fork's mapping joins"
+    keeps(cache.drop_writer(3))
+    assert writer_of(cache.drop_writer(3)) == 5, "with the second one gone"
     0
 
 [[test]]
 fn test_a_new_file_shares_nothing_with_the_unlinked_one() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/f")
-    assert cache.insert(77, 0x3000, 4096, LineSync.WriteTo(4)), "the old file's page"
-    assert cache.insert(88, 0x4000, 4096, LineSync.Keep), "another file's"
+    assert remember(@&cache, 77, 0x3000, 4096, LineSync.WriteTo(4)), "the old file's page"
+    assert remember(@&cache, 88, 0x4000, 4096, LineSync.Keep), "another file's"
     let old: u64 = cache.unnamed(77)
     cache.opened(5, 77, "/f")
     assert cache.find(77, 4096).is_none(), "the new file has no page yet"
@@ -109,9 +142,11 @@ fn test_a_new_file_shares_nothing_with_the_unlinked_one() -> i32
 
 [[test]]
 fn test_a_renamed_file_keeps_its_pages() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/f")
-    assert cache.insert(77, 0x3000, 0, LineSync.Keep)
+    assert remember(@&cache, 77, 0x3000, 0, LineSync.Keep)
     cache.renamed(77, 99)
     assert cache.file_of(4).unwrap_or(0) == 99, "the descriptor follows"
     assert cache.find(99, 0).is_some(), "the page follows"
@@ -120,7 +155,9 @@ fn test_a_renamed_file_keeps_its_pages() -> i32
 
 [[test]]
 fn test_a_descriptor_never_opened_has_no_file() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(-1, 77, "/f")
     cache.opened(HOST_FD_CAP, 77, "/f")
     assert cache.file_of(-1).is_none(), "below the table"
@@ -129,32 +166,69 @@ fn test_a_descriptor_never_opened_has_no_file() -> i32
     0
 
 [[test]]
-fn test_cache_reports_full() -> i32
+fn test_a_page_past_guest_memory_or_in_use_gets_no_line() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    for i in 0..LINE_CAP
-        let off: u64 = (i as u64) * 4096
-        if not cache.insert(77, 0x1000 + off, off, LineSync.Keep)
-            assert false, "every slot fills"
-    assert not cache.insert(78, 0x1000, 0, LineSync.Keep), "a full table misses"
-    assert cache.room() == 0, "no room"
+    assert not cache.insert(0, 77, 0, 0, LineSync.Keep), "no line before use_lines"
+    cache.use_lines(@lines)
+    assert not cache.insert(-1, 77, 0, 0, LineSync.Keep), "below guest memory"
+    assert not cache.insert(LINES, 77, 0, 0, LineSync.Keep), "past guest memory"
+    assert cache.insert(LINES - 1, 77, 0, 0, LineSync.Keep), "the last page"
+    assert not cache.insert(LINES - 1, 78, 0, 0, LineSync.Keep), "a page has one line"
+    0
+
+# More pages than chains, of a few files: every chain holds several lines.
+const MANY: i64 = 40000
+
+[[test]]
+fn test_many_lines_are_each_found_moved_and_forgotten() -> i32
+    var store: Vec<CacheLine> = vec_with_cap<CacheLine>(MANY)
+    for _ in 0..MANY
+        store.push(CacheLine {})
+    var cache: FileCache = FileCache {}
+    cache.use_lines(span_from_ptr<CacheLine>(store.as_ptr(), MANY))
+    for i in 0..MANY
+        let file: u64 = 100 + (i % 7) as u64
+        let at: u64 = (i as u64) * 4096
+        assert cache.insert(i, file, at, at, LineSync.Keep), "a line per page"
+    cache.renamed(103, 900)
+    var i: i64 = 0
+    while i < MANY
+        cache.forget(i)
+        i += 2
+    for k in 0..MANY
+        let was: u64 = 100 + (k % 7) as u64
+        let file: u64 = if was == 103 then 900 else was
+        let want: i64 = if k % 2 == 1 then k else -1
+        assert cache.find(file, (k as u64) * 4096).unwrap_or(-1) == want, "its own line, or none"
+    assert not cache.maps_file(103) and cache.maps_file(900), "the renamed file's pages moved"
     0
 
 [[test]]
-fn test_cache_room_counts_the_pages_it_can_still_remember() -> i32
+fn test_a_line_holds_a_parked_link_as_it_does_a_descriptor() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.room() == LINE_CAP as u64, "an empty table"
-    assert cache.insert(77, 0x2000, 0, LineSync.Keep), "the line fits"
-    assert cache.room() == (LINE_CAP - 1) as u64, "one line fewer"
-    cache.forget(line_of(@cache, 77, 0))
-    assert cache.room() == LINE_CAP as u64, "a forgotten line is free"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x3000, 0, LineSync.Parked(9)), "mapped through a link"
+    assert not cache.add_writer(3, LineSync.WriteTo(5)), "a second writer goes through the link"
+    assert not cache.add_writer(3, LineSync.Keep), "a reader is no writer"
+    keeps(cache.drop_writer(3))
+    match cache.drop_writer(3)
+        LineSync.Parked(id) => assert id == 9, "the caller releases the link"
+        LineSync.WriteTo(_) => assert false, "the line held no descriptor"
+        LineSync.Keep => assert false, "the last writer gives the link back"
+    assert not LineSync.Keep.writes(), "Keep writes nothing"
+    assert LineSync.Parked(9).writes() and LineSync.WriteTo(5).writes(), "the others do"
     0
 
 [[test]]
 fn test_cache_maps_file_while_a_line_holds_its_page() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     assert not cache.maps_file(77), "an empty cache maps nothing"
-    assert cache.insert(77, 0x2000, 0, LineSync.Keep)
-    assert cache.insert(78, 0x3000, 0, LineSync.Keep)
+    assert remember(@&cache, 77, 0x2000, 0, LineSync.Keep)
+    assert remember(@&cache, 78, 0x3000, 0, LineSync.Keep)
     assert cache.maps_file(77) and cache.maps_file(78)
     assert not cache.maps_file(79), "a file with no line"
     match cache.find(77, 0)
@@ -176,7 +250,9 @@ fn known_under(cache: @FileCache, dir: StrView, from: i64) -> i64
 
 [[test]]
 fn test_named_under_finds_a_directory_and_what_lies_below_it() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/in/f")
     cache.opened(5, 88, "/a.b/f")
     cache.opened(6, 66, "/a")
@@ -191,7 +267,9 @@ fn test_named_under_finds_a_directory_and_what_lies_below_it() -> i32
 
 [[test]]
 fn test_a_moved_name_takes_the_new_directory_in_place_of_the_old() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/in/f")
     let at: i64 = known_under(@cache, "/a", 0)
     match cache.moved_name(at, 2, "/moved")
@@ -200,6 +278,8 @@ fn test_a_moved_name_takes_the_new_directory_in_place_of_the_old() -> i32
     assert cache.named_under("/a", 0).is_none(), "nothing is under the old name"
     assert known_under(@cache, "/moved/in", 0) == at, "and the file is under the new one"
     assert cache.key_at(at) == 77, "the caller gives it its new key"
+    assert cache.name_of(77).unwrap_or("").eq("/moved/in/f"), "found by its key"
+    assert cache.name_of(78).is_none(), "no file of that key"
     assert cache.name_at(at).eq("/moved/in/f"), "the name the cache keeps"
     assert cache.name_at(KNOWN_CAP).len == 0, "no entry past the table"
     cache.opened(5, 88, "/longer/f")
@@ -216,7 +296,9 @@ fn test_a_moved_name_takes_the_new_directory_in_place_of_the_old() -> i32
 
 [[test]]
 fn test_a_moved_name_that_does_not_fit_leaves_the_file_no_name() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/f")
     var long: [PATH_BUF_CAP]u8 = ['d'; PATH_BUF_CAP]
     long[0] = '/'
@@ -229,9 +311,11 @@ fn test_a_moved_name_that_does_not_fit_leaves_the_file_no_name() -> i32
 
 [[test]]
 fn test_a_file_is_known_while_a_descriptor_or_a_line_uses_it() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/f")
-    assert cache.insert(77, 0x3000, 0, LineSync.Keep), "a mapped page"
+    assert remember(@&cache, 77, 0x3000, 0, LineSync.Keep), "a mapped page"
     cache.closed(4)
     assert cache.file_of(4).is_none(), "the descriptor is closed"
     let at: i64 = known_under(@cache, "/a", 0)
@@ -245,7 +329,9 @@ fn test_a_file_is_known_while_a_descriptor_or_a_line_uses_it() -> i32
 
 [[test]]
 fn test_a_file_renamed_onto_a_known_key_is_one_file() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/f")
     cache.opened(5, 99, "/b/f")
     cache.renamed(77, 99)
@@ -259,7 +345,9 @@ fn test_a_file_renamed_onto_a_known_key_is_one_file() -> i32
 
 [[test]]
 fn test_an_unlinked_file_has_no_name_a_rename_reaches() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/f")
     let key: u64 = cache.unnamed(77)
     assert cache.named_under("/a", 0).is_none(), "no name"
@@ -268,7 +356,9 @@ fn test_an_unlinked_file_has_no_name_a_rename_reaches() -> i32
 
 [[test]]
 fn test_a_removed_name_of_a_file_that_lives_on_is_forgotten() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(4, 77, "/a/f")
     cache.name_gone(77, "/b/g")
     assert known_under(@cache, "/a", 0) >= 0, "another name of the file goes: it keeps its own"
@@ -284,23 +374,30 @@ fn test_a_removed_name_of_a_file_that_lives_on_is_forgotten() -> i32
 
 [[test]]
 fn test_pages_past_an_end_come_in_batches() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.insert(77, 0x2000, 0, LineSync.Keep), "page 0"
-    assert cache.insert(77, 0x3000, 4096, LineSync.Keep), "page 1"
-    assert cache.insert(78, 0x4000, 4096, LineSync.Keep), "another file's"
-    assert cache.insert(77, 0x5000, 8192, LineSync.Keep), "page 2"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x2000, 0, LineSync.Keep), "page 0"
+    assert remember(@&cache, 77, 0x3000, 4096, LineSync.Keep), "page 1"
+    assert remember(@&cache, 78, 0x4000, 4096, LineSync.Keep), "another file's"
+    assert remember(@&cache, 77, 0x5000, 8192, LineSync.Keep), "page 2"
     var out: [1]u64 = [0]
-    let first: PagesPast = cache.pages_past(77, 4096, 0, @out)
-    assert first.count == 1 and out[0] == 0x3000, "page 1 first"
-    let second: PagesPast = cache.pages_past(77, 4096, first.next, @out)
-    assert second.count == 1 and out[0] == 0x5000, "then page 2, not the other file's"
-    let last: PagesPast = cache.pages_past(77, 4096, second.next, @out)
-    assert last.count == 0, "nothing more"
+    var seen: u64 = 0
+    var from: i64 = 0
+    for _ in 0..2
+        let found: PagesPast = cache.pages_past(77, 4096, from, @out)
+        assert found.count == 1, "one page a batch"
+        seen += out[0]
+        from = found.next
+    assert seen == 0x3000 + 0x5000, "pages 1 and 2, not the other file's"
+    assert cache.pages_past(77, 4096, from, @out).count == 0, "nothing more"
     0
 
 [[test]]
 fn test_a_closed_descriptor_names_no_file() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     cache.opened(7, 77, "/f")
     assert cache.file_of(7).unwrap_or(0) == 77, "open on file 77"
     cache.closed(7)
@@ -311,26 +408,29 @@ fn test_a_closed_descriptor_names_no_file() -> i32
 
 [[test]]
 fn test_a_cut_page_comes_back_when_the_file_grows_past_it() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
-    assert cache.insert(77, 0x2000, 0, LineSync.Keep), "page 0"
-    assert cache.insert(77, 0x3000, 4096, LineSync.Keep), "page 1"
-    assert cache.insert(77, 0x4000, 8192, LineSync.Keep), "page 2"
+    cache.use_lines(@lines)
+    assert remember(@&cache, 77, 0x2000, 0, LineSync.Keep), "page 0"
+    assert remember(@&cache, 77, 0x3000, 4096, LineSync.Keep), "page 1"
+    assert remember(@&cache, 77, 0x4000, 8192, LineSync.Keep), "page 2"
     assert not cache.has_cuts(), "nothing cut"
     assert cache.mark_cut(77, 4096) == 2, "a truncate to 4096 cuts pages 1 and 2"
+    assert cache.is_cut(3) and not cache.is_cut(2), "page 1 is cut, page 0 is not"
     assert cache.has_cuts(), "cut pages to watch for"
     var out: [4]u64 = [0; 4]
-    let back: PagesPast = cache.pages_regrown(77, 8192, 0, @out)
-    assert back.count == 1 and out[0] == 0x3000, "a regrow to 8192 brings back page 1"
+    assert cache.pages_regrown(77, 8192, @out) == 1 and out[0] == 0x3000, "page 1 is back"
     assert cache.has_cuts(), "page 2 is still cut"
-    let none: PagesPast = cache.pages_regrown(77, 8192, 0, @out)
-    assert none.count == 0, "page 1 is back once"
+    assert cache.pages_regrown(77, 8192, @out) == 0, "page 1 is back once"
     cache.forget(line_of(@cache, 77, 8192))
     assert not cache.has_cuts(), "a forgotten line is no cut to watch"
     0
 
 [[test]]
 fn test_a_file_is_asked_through_any_descriptor_open_on_it() -> i32
+    var lines: [LINES]CacheLine = [CacheLine {}; LINES]
     var cache: FileCache = FileCache {}
+    cache.use_lines(@lines)
     assert cache.host_with(77).is_none(), "none open"
     cache.opened(9, 77, "/f")
     assert cache.host_with(77).unwrap_or(-1) == 9, "descriptor 9"

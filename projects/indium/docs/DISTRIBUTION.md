@@ -1055,7 +1055,7 @@ The whole tree exposed two limits of goliath, the guest's filesystem:
 
 - **A directory held at most 256 entries**, and the loader dropped the
   rest. The tracked tree has directories of 814 (`ritz0/tests`), 369 and
-  282 entries. The limit is now 4096 (`MAX_DIR_ENTRIES`), and the stager
+  282 entries. The limit is now 65536 (`MAX_DIR_ENTRIES`), and the stager
   refuses a tree with a directory past it, so outgrowing it fails on the
   host, not on the guest.
 - **Loading rewrote every directory on each file's path.** With the source
