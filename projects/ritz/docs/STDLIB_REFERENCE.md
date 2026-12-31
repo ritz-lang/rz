@@ -933,7 +933,7 @@ must not outlive it.
 | `m.len()` | `fn() -> i64` | How many bytes are mapped |
 | `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the memory of the whole pages inside bytes `[start, end)` (the last page counts as whole; the range is clamped to the mapping). On Linux a page given back reads from its file again when next touched, or as zero if anonymous; Harland gives nothing back. `Err` from madvise(2) |
 | `MappedMemory.of_file` | `fn(fd: i32, len: i64, access: FileAccess) -> Result<MappedMemory, Errno>` | The first `len` bytes of the file behind `fd`, mapped `FileAccess.ReadPrivate` or `FileAccess.ReadWriteShared`; `Err(Inval)` for `len <= 0`, `BadF` for a closed fd, `Acces` for an fd without the mode `access` needs. Linux only. Takes the descriptor's number so `ritzlib.mapping` imports no `ritzlib.fd`; programs call `ritzlib.file_mapping`'s `map_read` / `map_shared`, which take an `@Fd` and give a `MappedFile` |
-| `protect_pages` | `fn(start: i64, len: i64, access: PageAccess) -> Result<(), Errno>` | Set the pages `[start, start + len)` to `PageAccess.NoAccess`, `Read` or `ReadWrite` (an `enum: i32` of mprotect(2)'s prot bits: 0, 1, 3); they need not come from this module (a program's own read-only data). `start` must be page-aligned, the last page counts as whole. `Err(Inval)` for a misaligned start, `NoMem` for a range not mapped, from mprotect(2). Linux only |
+| `protect_pages` | `fn(start: i64, len: i64, access: PageAccess) -> Result<(), Errno>` | Set the pages `[start, start + len)` to `PageAccess.NoAccess`, `Read`, `ReadWrite` or `ReadExec` (an `enum: i32` of mprotect(2)'s prot bits: 0, 1, 3, 5); they need not come from this module (a program's own read-only data). `start` must be page-aligned, the last page counts as whole. `Err(Inval)` for a misaligned start, `NoMem` for a range not mapped, from mprotect(2). Linux only |
 
 A mapping that must outlive every frame (one a global's view points into)
 is held behind a pointer allocated once, since a global can't hold a `Drop`
@@ -3329,6 +3329,7 @@ fn spin_cycles(spins: i64) -> u64
 | `cpuid(leaf: u32, subleaf: u32) -> CpuidRegs` | CPUID; check leaf 0's `eax` (the maximum) first |
 | `read_xcr0() -> Option<u64>` | XCR0, the state the OS saves; `None` without OSXSAVE |
 | `read_tsc() -> u64` | RDTSC: cycles at the nominal rate, monotonic on one CPU |
+| `read_tsc_fenced() -> u64` | the same, once every earlier store is seen by every CPU |
 | `cpu_relax()` | PAUSE: one turn of a spin-wait; keeps the loop |
 | `black_box(x: i64) -> i64` | `x` through a barrier: the work that made it stays |
 | `black_box_bytes(bytes: [u8])` | the bytes are taken as read and written here |

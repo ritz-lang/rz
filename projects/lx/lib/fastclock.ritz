@@ -18,6 +18,16 @@
 # so a host clock stepped back reads flat for the length of the hold. That
 # hold is on the host's clock; the island's wall clock, published beside
 # the count, is applied after it, so a clock set back reads back.
+#
+# A program reads the count too, through the vDSO (lib.vdso), and cannot
+# record what it answered. A ShownClock's publisher therefore takes the
+# count it replaces to have answered programs as late as it could: it sends
+# them to the system call, reads the counter, and makes what the old count
+# gives there an answer given. The call they make meanwhile reads a whole
+# copy, so neither it nor they wait for the publisher. Nor can a call learn
+# of a program's answer, so its counter must be one read after the call
+# began (read_tsc_fenced): an earlier one can give an earlier time.
+import ritzlib.cpu { read_tsc_fenced }
 import ritzlib.option { Option }
 import lib.clocks { WallClock }
 import lib.tscclock { Count, Reading, TscClock }
@@ -93,6 +103,10 @@ impl FastClock
         self.publish(@count)
         self.settle(ns)
 
+    # The count readers take. The caller holds the kernel lock.
+    fn count(self: @FastClock) -> Count
+        self.copies[(atomic_load(@self.seq as *u64) & 1) as i64].count
+
     # The copy no reader takes, which the publisher may write.
     fn spare(self: @FastClock) -> i64
         ((atomic_load(@self.seq as *u64) +% 1) & 1) as i64
@@ -136,6 +150,38 @@ impl FastClock
             latest = was
         latest
 
+# A FastClock that programs read as well.
+pub struct ShownClock
+    clock: FastClock
+    swapping: u64           # 1 while programs may not answer from the count
+
+impl ShownClock
+    pub fn new() -> ShownClock
+        ShownClock { clock: FastClock.new(), swapping: 0 }
+
+    # Whether the published count should be renewed at counter `tsc`
+    # (Count.is_due). The caller holds the kernel lock.
+    pub fn is_due(self: @ShownClock, tsc: u64) -> bool
+        self.clock.count().is_due(tsc)
+
+    # Send programs to the system call until `locked_sync`: the counter once
+    # none can answer from the count published now. The caller holds the
+    # kernel lock.
+    pub fn stop_programs(self: @&ShownClock) -> u64
+        atomic_store(@self.swapping as *u64, 1)
+        # Fenced, as a program reads the counter before it loads `swapping`.
+        read_tsc_fenced()
+
+    # FastClock.locked_sync, held as well to any answer a program had from
+    # the count it replaces by `stopped`, stop_programs' value. The caller
+    # holds the kernel lock.
+    pub fn locked_sync(self: @&ShownClock, clock: @&TscClock, reading: @Reading, stopped: u64) -> u64
+        match self.clock.count().latest_by(stopped)
+            Some(given) => clock.floor(self.clock.settle(given), stopped)
+            None => pass
+        let ns: u64 = self.clock.locked_sync(clock, reading)
+        atomic_store(@self.swapping as *u64, 0)
+        ns
 
 # The island's time at counter `tsc`, without waiting for `lock`. A fresh
 # count answers. Taken, while the lock is free, for a count that is stale,

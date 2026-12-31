@@ -10334,7 +10334,269 @@ static int execs_at_once(void) {
     return bad;
 }
 
-static int exec_smp_checks(void) {
+/* The vDSO, which AT_SYSINFO_EHDR names: found and called as a libc does. */
+#define AT_SYSINFO_EHDR 33
+#define SYS_getcpu_K 309
+#define SYS_gettimeofday_K 96
+#define SYS_time_K 201
+#define SYS_sched_setaffinity_V 203
+#define NS_PER_S 1000000000UL
+
+static u64 aux_value(u64 *sp, u64 key);
+
+typedef i64 (*clock_fn)(i64, u64 *);
+typedef i64 (*day_fn)(u64 *, u32 *);
+typedef i64 (*time_fn)(i64 *);
+typedef i64 (*cpu_fn)(u32 *, u32 *);
+
+static struct {
+    clock_fn clock_gettime;
+    day_fn gettimeofday;
+    time_fn time;
+    cpu_fn getcpu;
+} vdso;
+
+static int same(const char *a, const char *b) {
+    return len(a) == len(b) && has(a, len(a), b);
+}
+
+/* The function `name`, at version LINUX_2.6, of the object at `base`; 0
+   when it has none. */
+static u64 vdso_symbol(u64 base, const char *name) {
+    const char *image = (const char *)base;
+    const u64 *dynamic = 0;
+    const char *heads = image + *(const u64 *)(image + 32);
+    for (int i = 0; i < *(const unsigned short *)(image + 56); i++) {
+        if (*(const u32 *)(heads + 56 * i) == 2) {
+            dynamic = (const u64 *)(image + *(const u64 *)(heads + 56 * i + 16));
+        }
+    }
+    const char *names = 0, *symbols = 0, *versions = 0, *verdef = 0;
+    const u32 *hash = 0;
+    for (; dynamic != 0 && dynamic[0] != 0; dynamic += 2) {
+        const char *at = image + dynamic[1];
+        names = dynamic[0] == 5 ? at : names;
+        symbols = dynamic[0] == 6 ? at : symbols;
+        hash = dynamic[0] == 4 ? (const u32 *)at : hash;
+        versions = dynamic[0] == 0x6ffffff0 ? at : versions;
+        verdef = dynamic[0] == 0x6ffffffc ? at : verdef;
+    }
+    if (names == 0 || symbols == 0 || hash == 0 || versions == 0 || verdef == 0) {
+        return 0;
+    }
+    for (u32 i = 1; i < hash[1]; i++) {
+        const char *symbol = symbols + 24 * i;
+        const char *def = verdef;
+        while (*(const unsigned short *)(def + 4) != ((const unsigned short *)versions)[i]) {
+            u32 next = *(const u32 *)(def + 16);
+            if (next == 0) {
+                return 0;
+            }
+            def += next;
+        }
+        const char *version = names + *(const u32 *)(def + *(const u32 *)(def + 12));
+        if (same(names + *(const u32 *)symbol, name) && same(version, "LINUX_2.6")) {
+            return base + *(const u64 *)(symbol + 8);
+        }
+    }
+    return 0;
+}
+
+/* Find the vDSO and its functions from the initial stack `sp`: whether all
+   are there. */
+static int find_vdso(u64 *sp) {
+    u64 base = aux_value(sp, AT_SYSINFO_EHDR);
+    if (base == 0 || !has((const char *)base, 4, "\177ELF")) {
+        return 0;
+    }
+    vdso.clock_gettime = (clock_fn)vdso_symbol(base, "__vdso_clock_gettime");
+    vdso.gettimeofday = (day_fn)vdso_symbol(base, "__vdso_gettimeofday");
+    vdso.time = (time_fn)vdso_symbol(base, "__vdso_time");
+    vdso.getcpu = (cpu_fn)vdso_symbol(base, "__vdso_getcpu");
+    return vdso.clock_gettime != 0 && vdso.gettimeofday != 0 && vdso.time != 0 && vdso.getcpu != 0;
+}
+
+static u64 ns_by_call(i64 clock) {
+    u64 t[2];
+    sys2(SYS_clock_gettime, clock, t);
+    return t[0] * NS_PER_S + t[1];
+}
+
+static u64 ns_by_vdso(i64 clock) {
+    u64 t[2] = {0, 0};
+    return vdso.clock_gettime(clock, t) == 0 ? t[0] * NS_PER_S + t[1] : 0;
+}
+
+/* How many of `rounds` answers of the vDSO for `clock` are not between the
+   answers of a system call before it and one after. */
+static int outside_calls(i64 clock, int rounds) {
+    int bad = 0;
+    for (int i = 0; i < rounds; i++) {
+        u64 before = ns_by_call(clock), got = ns_by_vdso(clock), after = ns_by_call(clock);
+        bad += got < before || got > after;
+    }
+    return bad;
+}
+
+#define CLOCK_READS 5000
+#define CLOCK_BATCHES 20
+
+/* The ns a read of the monotonic clock takes, `read` the way to do it: the
+   best batch, which a busy host took the CPU from least. */
+static i64 ns_per_read(u64 (*read)(i64)) {
+    u64 best = ~0ul;
+    for (int batch = 0; batch < CLOCK_BATCHES; batch++) {
+        u64 start = ns_by_call(1);
+        for (int i = 0; i < CLOCK_READS; i++) {
+            read(1);
+        }
+        u64 took = ns_by_call(1) - start;
+        best = took < best ? took : best;
+    }
+    return (i64)best / CLOCK_READS;
+}
+
+/* `c6test vdso`, exec'd: 0 when the vDSO is there and tells the time. */
+static int vdso_after_exec(u64 *sp) {
+    return find_vdso(sp) && outside_calls(1, 100) == 0 ? 0 : 1;
+}
+
+static void test_vdso(u64 *sp) {
+    int found = find_vdso(sp);
+    check("AT_SYSINFO_EHDR names an object with the four functions", found, 0);
+    if (!found) {
+        return;
+    }
+    int bad = outside_calls(0, 10000);
+    check("the vDSO's realtime clock is between two calls' answers", bad == 0, bad);
+    bad = outside_calls(1, 10000);
+    check("the vDSO's monotonic clock is between two calls' answers", bad == 0, bad);
+    bad = outside_calls(3, 100);
+    check("a thread's CPU clock through the vDSO is too", bad == 0, bad);
+    u64 t[2];
+    i64 r = vdso.clock_gettime(99, t);
+    check("the vDSO refuses a clock there is not", r == -EINVAL, r);
+
+    u64 before[2], day[2] = {0, 0}, after[2];
+    u32 zone[2] = {1, 1};
+    sys2(SYS_gettimeofday_K, before, 0);
+    r = vdso.gettimeofday(day, zone);
+    sys2(SYS_gettimeofday_K, after, 0);
+    u64 us = day[0] * 1000000 + day[1];
+    check("the vDSO's gettimeofday is between two calls' answers",
+          r == 0 && before[0] * 1000000 + before[1] <= us && us <= after[0] * 1000000 + after[1]
+              && zone[0] == 0 && zone[1] == 0, r);
+    i64 low = sys1(SYS_time_K, 0), stored = 0, now = vdso.time(&stored), high = sys1(SYS_time_K, 0);
+    check("the vDSO's time is between two calls' answers",
+          low <= now && now <= high && stored == now, now - low);
+    u32 cpu = 99, node = 99, called = 98;
+    r = vdso.getcpu(&cpu, &node);
+    sys3(SYS_getcpu_K, &called, 0, 0);
+    check("the vDSO's getcpu gives the only CPU", r == 0 && cpu == called && node == 0, cpu);
+
+    i64 page = (i64)aux_value(sp, AT_SYSINFO_EHDR) - 4096;
+    const u64 *words = (const u64 *)page;
+    u64 rest = 0;
+    /* Each is 17 words: a sequence number, two copies of 7, the latest answer, a flag. */
+    for (int i = 2 * 17; i < 512; i++) {
+        rest |= words[i];
+    }
+    check("the clock page holds the two clocks and nothing else", rest == 0, 0);
+    r = store_dies_of((volatile char *)page);
+    check("a store to the clock page is SIGSEGV", r == SIGSEGV_K, r);
+    r = store_dies_of((volatile char *)page + 4096);
+    check("a store to the vDSO is SIGSEGV", r == SIGSEGV_K, r);
+    r = sys2(SYS_clock_gettime, 1, page);
+    check("a call's store to the clock page is EFAULT", r == -EFAULT, r);
+    i64 n = slurp("/proc/self/maps");
+    check("/proc/self/maps names both", n > 0 && has(buf, n, "r--p 00000000 00:00 0 [vvar]\n")
+              && has(buf, n, "r-xp 00000000 00:00 0 [vdso]\n"), n);
+
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, outside_calls(1, 100) == 0 ? 0 : 1);
+    }
+    int status = status_of(child);
+    check("a forked child reads the clock through it", status == 0, status);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        char *argv[] = {"c6test", "vdso", 0};
+        char *envp[] = {0};
+        sys3(SYS_execve, "/proc/self/exe", argv, envp);
+        sys1(SYS_exit, 9);
+    }
+    status = status_of(child);
+    check("an exec'd program finds it and reads the clock", status == 0, status);
+
+    i64 by_vdso = ns_per_read(ns_by_vdso), by_call = ns_per_read(ns_by_call);
+    out("c6: a clock read takes ");
+    out_num(by_vdso);
+    out(" ns through the vDSO, ");
+    out_num(by_call);
+    out(" ns by call\n");
+    check("a clock read through the vDSO makes no call", by_vdso * 2 < by_call, by_vdso);
+}
+
+/* Two threads on two vCPUs that read one clock, by the vDSO and one time in
+   16 by a call, each READS_EACH times: no answer is before one either had
+   when the read began. */
+#define READS_EACH 1000000
+static volatile u64 clock_latest;
+static volatile i64 clock_steps_back;
+static volatile int clock_readers;
+static volatile int clock_done;
+static volatile u32 clock_cpus;
+
+static void read_the_clock(void) {
+    u64 mask = 1UL << __atomic_fetch_add(&clock_readers, 1, __ATOMIC_SEQ_CST);
+    sys3(SYS_sched_setaffinity_V, 0, 8, &mask);
+    while (clock_readers < 2) {
+        sys0(SYS_sched_yield);
+    }
+    u32 cpu = 0;
+    vdso.getcpu(&cpu, 0);
+    __atomic_fetch_or(&clock_cpus, 1U << cpu, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < READS_EACH; i++) {
+        u64 before = __atomic_load_n(&clock_latest, __ATOMIC_SEQ_CST);
+        u64 got = i % 16 == 0 ? ns_by_call(1) : ns_by_vdso(1);
+        if (got < before) {
+            __atomic_fetch_add(&clock_steps_back, 1, __ATOMIC_SEQ_CST);
+        }
+        while (got > before
+               && !__atomic_compare_exchange_n(&clock_latest, &before, got, 0, __ATOMIC_SEQ_CST,
+                                               __ATOMIC_SEQ_CST)) {
+        }
+    }
+    __atomic_fetch_add(&clock_done, 1, __ATOMIC_SEQ_CST);
+}
+
+static void clock_thread(void) {
+    read_the_clock();
+    for (;;) {
+        sys0(SYS_pause);
+    }
+}
+
+static void test_vdso_on_two_cpus(u64 *sp) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        if (!find_vdso(sp)) {
+            sys1(SYS_exit_group, 1);
+        }
+        start_thread(&exec_stacks[0][2048], clock_thread);
+        read_the_clock();
+        while (clock_done < 2) {
+            sys0(SYS_sched_yield);
+        }
+        sys1(SYS_exit_group, clock_steps_back != 0 ? 2 : clock_cpus != 3 ? 3 : 0);
+    }
+    int status = status_of(child);
+    check("the clock never steps back for two vCPUs reading it by the vDSO and by calls",
+          status == 0, status);
+}
+
+static int exec_smp_checks(u64 *sp) {
+    test_vdso_on_two_cpus(sp);
     const char *self = "/proc/self/exe";
     int status = exec_case(3, 0, 1, 0, self, 0);
     check("exec by the leader ends three threads computing on other vCPUs", status == 0, status);
@@ -11017,7 +11279,7 @@ void start_c(u64 *sp) {
         sys1(SYS_exit, tally("epoll "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
-        sys1(SYS_exit, exec_smp_checks());
+        sys1(SYS_exit, exec_smp_checks(sp));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "after-wait")) {
         sys1(SYS_exit_group, after_wait());
@@ -11037,6 +11299,10 @@ void start_c(u64 *sp) {
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "root")) {
         sys1(SYS_exit, root_checks());
     }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "vdso")) {
+        sys1(SYS_exit, vdso_after_exec(sp));
+    }
+    test_vdso(sp);
     sys1(SYS_exit, main());
 }
 

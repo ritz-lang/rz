@@ -1,0 +1,419 @@
+# vdso: the two pages lxk shows every program, so it reads the clock and its
+# CPU's number without a system call.
+#
+# The clock page holds the published clocks (lib.fastclock) and nothing
+# else. The page after it is a small ELF shared object, given to a program
+# as AT_SYSINFO_EHDR, whose code reads them. It is position independent: it
+# finds the clock page one page below its own, so a hosted test runs it
+# wherever the two pages are.
+#
+# A read takes the copy of the count that the clock's sequence number names,
+# as FastClock.published does, and gives the same time for the same counter.
+# It cannot record its answer, the page being read-only to it: a publisher
+# keeps the clock at or past every answer the count it replaces could have
+# given (ShownClock.locked_sync). Each function makes the system call it
+# stands for when it cannot answer: a clock the page does not hold, a count
+# that is stale, untimed or being swapped for another, one behind an answer
+# already given, or publishes that overlapped every try.
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+
+import libvm.machine { PAGE }
+import lib.fastclock { ShownClock }
+
+# What the clock page holds, from its start.
+pub struct ClockPage
+    real: ShownClock
+    mono: ShownClock
+
+# Why the shared object could not be written.
+pub enum VdsoError
+    Short                   # less than a page to write it to
+    CodeTooLong             # the code does not fit after the headers
+
+# Where the code's functions lie in lxk's image, and where it ends. It
+# starts at clock_gettime.
+struct VdsoCode
+    clock_gettime: u64
+    gettimeofday: u64
+    time: u64
+    getcpu: u64
+    end: u64
+
+# The selector whose segment's limit is the number of the CPU, for ring 3.
+pub const CPU_SEL: u64 = 0x4B
+
+# The segment CPU_SEL names on vCPU `cpu`: present, ring 3's, data, and
+# `cpu` its limit in bytes.
+pub fn cpu_descriptor(cpu: u16) -> u64
+    0x0040F30000000000 | (cpu as u64)
+
+# Fill in the VdsoCode at %rdi. The code it describes follows it.
+#
+# The numbers in the text are the offsets of ShownClock's fields (0 seq, 8
+# copies, 120 latest_ns, 128 swapping), 136, its size, the offsets in a copy
+# (0 base_tsc, 8 base_ns, 16 rate, 24 fresh_ticks, 32 fresh_until, 40 and 48
+# the wall clock's ahead_ns and behind_ns), 56, its size, FRESH_NS
+# (250000000), and a bit for each clockid of a clock: 0x121 for the realtime
+# ones, 0x2D2 for the monotonic.
+[[naked]]
+fn vdso_code(out: *VdsoCode)
+    asm x86_64:
+        leaq 2f(%rip), %rax
+        movq %rax, (%rdi)
+        leaq 3f(%rip), %rax
+        movq %rax, 8(%rdi)
+        leaq 4f(%rip), %rax
+        movq %rax, 16(%rdi)
+        leaq 5f(%rip), %rax
+        movq %rax, 24(%rdi)
+        leaq 9f(%rip), %rax
+        movq %rax, 32(%rdi)
+        retq
+
+        # clock_gettime(%edi clock, %rsi timespec)
+        2:
+        leaq 2b(%rip), %r8
+        andq $-4096, %r8
+        subq $4096, %r8
+        cmpl $9, %edi
+        ja 23f
+        movl $0x121, %eax
+        btl %edi, %eax
+        jc 22f
+        movl $0x2D2, %eax
+        btl %edi, %eax
+        jnc 23f
+        addq $136, %r8
+        22:
+        call 6f
+        jc 23f
+        call 7f
+        movq %rdx, (%rsi)
+        movq %rcx, 8(%rsi)
+        xorl %eax, %eax
+        retq
+        23:
+        movl $228, %eax
+        syscall
+        retq
+
+        # gettimeofday(%rdi timeval, %rsi timezone), either of them null
+        3:
+        leaq 3b(%rip), %r8
+        andq $-4096, %r8
+        subq $4096, %r8
+        call 6f
+        jc 34f
+        testq %rdi, %rdi
+        jz 32f
+        call 7f
+        imulq $274877907, %rcx, %rcx
+        shrq $38, %rcx
+        movq %rdx, (%rdi)
+        movq %rcx, 8(%rdi)
+        32:
+        testq %rsi, %rsi
+        jz 33f
+        movq $0, (%rsi)
+        33:
+        xorl %eax, %eax
+        retq
+        34:
+        movl $96, %eax
+        syscall
+        retq
+
+        # time(%rdi seconds), which may be null
+        4:
+        leaq 4b(%rip), %r8
+        andq $-4096, %r8
+        subq $4096, %r8
+        call 6f
+        jc 43f
+        call 7f
+        movq %rdx, %rax
+        testq %rdi, %rdi
+        jz 42f
+        movq %rax, (%rdi)
+        42:
+        retq
+        43:
+        movl $201, %eax
+        syscall
+        retq
+
+        # getcpu(%rdi cpu, %rsi node), either of them null
+        5:
+        movl $0x4B, %eax
+        lsll %eax, %eax
+        jnz 54f
+        testq %rdi, %rdi
+        jz 52f
+        movl %eax, (%rdi)
+        52:
+        testq %rsi, %rsi
+        jz 53f
+        movl $0, (%rsi)
+        53:
+        xorl %eax, %eax
+        retq
+        54:
+        movl $309, %eax
+        syscall
+        retq
+
+        # The island's time on the ShownClock at %r8, in %rax; carry set for
+        # none. Keeps %rdi and %rsi. %r9 is the copy read, and the tries left
+        # are on the stack. The first fence keeps the counter's read after all
+        # that came before the call, the second before the loads of
+        # `swapping`, then the sequence number: a publisher sets the one
+        # before it moves the other on, and clears it after.
+        6:
+        pushq $4
+        62:
+        movq (%r8), %r10
+        movl %r10d, %r9d
+        andl $1, %r9d
+        imulq $56, %r9, %r9
+        leaq 8(%r8,%r9), %r9
+        movq 120(%r8), %r11
+        lfence
+        rdtsc
+        lfence
+        shlq $32, %rdx
+        orq %rdx, %rax
+        cmpq 32(%r9), %rax
+        ja 66f
+        movl $0, %ecx
+        subq (%r9), %rax
+        cmovbq %rcx, %rax
+        movq 24(%r9), %rdx
+        cmpq %rdx, %rax
+        jb 63f
+        testq %rdx, %rdx
+        jz 66f
+        movq %rdx, %rcx
+        xorl %edx, %edx
+        divq %rcx
+        imulq $250000000, %rax, %rcx
+        movq %rdx, %rax
+        63:
+        movq 16(%r9), %rdx
+        testq %rdx, %rdx
+        jz 66f
+        imulq %rdx, %rax
+        movl $0x80000000, %edx
+        addq %rdx, %rax
+        shrq $32, %rax
+        addq %rcx, %rax
+        addq 8(%r9), %rax
+        cmpq %r11, %rax
+        jb 66f
+        subq 48(%r9), %rax
+        jb 66f
+        addq 40(%r9), %rax
+        jc 66f
+        cmpq $0, 128(%r8)
+        jne 66f
+        cmpq (%r8), %r10
+        jne 65f
+        popq %r10
+        clc
+        retq
+        65:
+        pause
+        decq (%rsp)
+        jnz 62b
+        66:
+        popq %r10
+        stc
+        retq
+
+        # %rax nanoseconds as %rdx seconds and %rcx nanoseconds: a division by
+        # 10^9 as a multiplication, exact for every u64.
+        7:
+        movq %rax, %rcx
+        shrq $9, %rax
+        movabsq $0x44B82FA09B5A53, %rdx
+        mulq %rdx
+        shrq $11, %rdx
+        imulq $1000000000, %rdx, %rax
+        subq %rax, %rcx
+        retq
+        9:
+
+# The version every symbol has, and the object's name, as Linux's.
+const VERSION: StrView = "LINUX_2.6"
+const SONAME: StrView = "linux-vdso.so.1"
+const SYMBOLS: i64 = 4
+
+# Where each part lies in the page.
+const EHDR_BYTES: i64 = 64
+const PHDR_BYTES: i64 = 56
+const PHDRS: i64 = 2
+const SYM_BYTES: i64 = 24
+const SYMTAB_AT: i64 = EHDR_BYTES + PHDRS * PHDR_BYTES
+const HASH_AT: i64 = SYMTAB_AT + (SYMBOLS + 1) * SYM_BYTES
+const HASH_BYTES: i64 = 4 * (2 + 1 + SYMBOLS + 1)
+const VERSYM_AT: i64 = HASH_AT + HASH_BYTES
+const VERDEF_AT: i64 = VERSYM_AT + 16
+const VERDEF_BYTES: i64 = 28               # an Elf64_Verdef and its one Elf64_Verdaux
+const DYNAMIC_AT: i64 = VERDEF_AT + 2 * VERDEF_BYTES
+const DYNAMIC_BYTES: i64 = 10 * 16
+const STRTAB_AT: i64 = DYNAMIC_AT + DYNAMIC_BYTES
+const CODE_AT: i64 = 0x400
+
+const PT_LOAD: u32 = 1
+const PT_DYNAMIC: u32 = 2
+const PF_R: u32 = 4
+const PF_RX: u32 = 5
+const STT_FUNC_GLOBAL: u8 = 0x12
+const VER_FLG_BASE: u16 = 1
+# The version index of the object itself, and of VERSION.
+const VERSION_BASE: u16 = 1
+const VERSION_LINUX: u16 = 2
+
+const DT_HASH: u64 = 4
+const DT_STRTAB: u64 = 5
+const DT_SYMTAB: u64 = 6
+const DT_STRSZ: u64 = 10
+const DT_SYMENT: u64 = 11
+const DT_SONAME: u64 = 14
+const DT_VERSYM: u64 = 0x6FFFFFF0
+const DT_VERDEF: u64 = 0x6FFFFFFC
+const DT_VERDEFNUM: u64 = 0x6FFFFFFD
+
+# The shared object being written: its page, and the end of its strings.
+struct Writer
+    page: [u8]
+    strings_end: i64
+
+impl Writer
+    # Add `text` and its NUL to the string table: its offset there.
+    fn string(self: @&Writer, text: StrView) -> u32
+        let at: i64 = self.strings_end
+        for i in 0..text.len
+            self.page[at + i] = text.get(i)
+        self.page[at + text.len] = 0
+        self.strings_end = at + text.len + 1
+        (at - STRTAB_AT) as u32
+
+    fn header(self: @&Writer)
+        let magic: [8]u8 = [0x7F, 'E', 'L', 'F', 2, 1, 1, 0]
+        for i in 0..magic.len
+            self.page[i] = magic[i]
+        endian_write_u16_le(self.page, 16, 3)                      # ET_DYN
+        endian_write_u16_le(self.page, 18, 62)                     # EM_X86_64
+        endian_write_u32_le(self.page, 20, 1)
+        endian_write_u64_le(self.page, 32, EHDR_BYTES as u64)      # e_phoff
+        endian_write_u16_le(self.page, 52, EHDR_BYTES as u16)
+        endian_write_u16_le(self.page, 54, PHDR_BYTES as u16)
+        endian_write_u16_le(self.page, 56, PHDRS as u16)
+
+    # Program header `index`: `bytes` at `at`, linked at address `at`.
+    fn segment(self: @&Writer, index: i64, kind: u32, flags: u32, at: i64, bytes: i64, align: u64)
+        let w: i64 = EHDR_BYTES + index * PHDR_BYTES
+        endian_write_u32_le(self.page, w, kind)
+        endian_write_u32_le(self.page, w + 4, flags)
+        endian_write_u64_le(self.page, w + 8, at as u64)
+        endian_write_u64_le(self.page, w + 16, at as u64)
+        endian_write_u64_le(self.page, w + 24, at as u64)
+        endian_write_u64_le(self.page, w + 32, bytes as u64)
+        endian_write_u64_le(self.page, w + 40, bytes as u64)
+        endian_write_u64_le(self.page, w + 48, align)
+
+    # Symbol `index`, from 1: the function `name`, the `bytes` at `at`. The
+    # hash table has one bucket, whose chain is the symbols in order. The
+    # object has no sections, and readers want only that the symbol's index
+    # of one is not 0.
+    fn function(self: @&Writer, index: i64, name: StrView, at: i64, bytes: i64)
+        let w: i64 = SYMTAB_AT + index * SYM_BYTES
+        let name_at: u32 = self.string(name)
+        endian_write_u32_le(self.page, w, name_at)
+        self.page[w + 4] = STT_FUNC_GLOBAL
+        endian_write_u16_le(self.page, w + 6, 1)
+        endian_write_u64_le(self.page, w + 8, at as u64)
+        endian_write_u64_le(self.page, w + 16, bytes as u64)
+        endian_write_u16_le(self.page, VERSYM_AT + 2 * index, VERSION_LINUX)
+        let next: i64 = if index < SYMBOLS then index + 1 else 0
+        endian_write_u32_le(self.page, HASH_AT + 4 * (3 + index), next as u32)
+
+    fn hash_header(self: @&Writer)
+        endian_write_u32_le(self.page, HASH_AT, 1)
+        endian_write_u32_le(self.page, HASH_AT + 4, (SYMBOLS + 1) as u32)
+        endian_write_u32_le(self.page, HASH_AT + 8, 1)
+
+    # Version definition `index`, of `name`, whose string is at `name_at`;
+    # `next` is how far on the one after it is, 0 for the last.
+    fn version(self: @&Writer, index: u16, flags: u16, name: StrView, name_at: u32, next: i64)
+        let w: i64 = VERDEF_AT + ((index - VERSION_BASE) as i64) * VERDEF_BYTES
+        endian_write_u16_le(self.page, w, 1)
+        endian_write_u16_le(self.page, w + 2, flags)
+        endian_write_u16_le(self.page, w + 4, index)
+        endian_write_u16_le(self.page, w + 6, 1)
+        endian_write_u32_le(self.page, w + 8, elf_hash(name))
+        endian_write_u32_le(self.page, w + 12, 20)
+        endian_write_u32_le(self.page, w + 16, next as u32)
+        endian_write_u32_le(self.page, w + 20, name_at)
+
+    # The dynamic section, once every string is in; DT_NULL ends it.
+    fn dynamic(self: @&Writer, soname_at: u32)
+        let entries: [9](u64, u64) = [
+            (DT_SONAME, soname_at as u64), (DT_HASH, HASH_AT as u64), (DT_STRTAB, STRTAB_AT as u64),
+            (DT_SYMTAB, SYMTAB_AT as u64), (DT_STRSZ, (self.strings_end - STRTAB_AT) as u64),
+            (DT_SYMENT, SYM_BYTES as u64), (DT_VERSYM, VERSYM_AT as u64),
+            (DT_VERDEF, VERDEF_AT as u64), (DT_VERDEFNUM, 2),
+        ]
+        for i in 0..entries.len
+            let (tag, value) = entries[i]
+            endian_write_u64_le(self.page, DYNAMIC_AT + i * 16, tag)
+            endian_write_u64_le(self.page, DYNAMIC_AT + i * 16 + 8, value)
+
+# The System V ABI's hash of a symbol's or a version's name.
+fn elf_hash(name: StrView) -> u32
+    var hash: u32 = 0
+    for byte in name
+        hash = (hash << 4) +% (byte as u32)
+        let top: u32 = hash & 0xF0000000
+        hash = (hash ^ (top >> 24)) & ~top
+    hash
+
+# Write the shared object into the first page of `dest`, which must be all
+# zeros. The clock page goes one page below where it is mapped.
+pub fn write_vdso(dest: [u8]) -> Result<(), VdsoError>
+    if dest.len < PAGE as i64
+        return Err(VdsoError.Short)
+    var code: VdsoCode = VdsoCode { clock_gettime: 0, gettimeofday: 0, time: 0, getcpu: 0, end: 0 }
+    vdso_code(@&code)
+    let start: u64 = code.clock_gettime
+    let code_bytes: i64 = (code.end - start) as i64
+    if code_bytes > (PAGE as i64) - CODE_AT
+        return Err(VdsoError.CodeTooLong)
+    # The code is lxk's own text, `code_bytes` of it from `start`.
+    let text: [u8] = span_from_ptr<u8>(start as *u8, code_bytes)
+    for i in 0..code_bytes
+        dest[CODE_AT + i] = text[i]
+
+    var w: Writer = Writer { page: dest[0..PAGE as i64], strings_end: STRTAB_AT + 1 }
+    w.header()
+    w.segment(0, PT_LOAD, PF_RX, 0, CODE_AT + code_bytes, PAGE)
+    w.segment(1, PT_DYNAMIC, PF_R, DYNAMIC_AT, DYNAMIC_BYTES, 8)
+    w.hash_header()
+    let names: [SYMBOLS]StrView = [
+        "__vdso_clock_gettime", "__vdso_gettimeofday", "__vdso_time", "__vdso_getcpu",
+    ]
+    let starts: [SYMBOLS + 1]u64 = [
+        code.clock_gettime, code.gettimeofday, code.time, code.getcpu, code.end,
+    ]
+    for i in 0..SYMBOLS
+        let at: i64 = CODE_AT + (starts[i] - start) as i64
+        w.function(i + 1, names[i], at, (starts[i + 1] - starts[i]) as i64)
+    let soname_at: u32 = w.string(SONAME)
+    let version_at: u32 = w.string(VERSION)
+    w.version(VERSION_BASE, VER_FLG_BASE, SONAME, soname_at, VERDEF_BYTES)
+    w.version(VERSION_LINUX, 0, VERSION, version_at, 0)
+    w.dynamic(soname_at)
+    Ok(())
