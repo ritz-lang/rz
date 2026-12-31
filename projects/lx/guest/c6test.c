@@ -6237,6 +6237,39 @@ static void test_capabilities(void) {
     check("PR_SET_SECCOMP without CAP_SYS_ADMIN", refused == 0, refused);
 }
 
+#define PR_GET_TSC_K 25
+#define PR_SET_TSC_K 26
+#define SIGSEGV_K 11
+
+/* A child in PR_SET_TSC mode `mode` that reads the TSC twice: its wait
+   status. */
+static int tsc_child(int mode) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        if (sys2(SYS_prctl, PR_SET_TSC_K, mode) != 0) {
+            sys1(SYS_exit, 3);
+        }
+        int got = 0;
+        sys2(SYS_prctl, PR_GET_TSC_K, &got);
+        if (got != mode) {
+            sys1(SYS_exit, 4);
+        }
+        u32 lo, hi;
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+        sys1(SYS_exit, 0);
+    }
+    return status_of(child);
+}
+
+/* LTP's prctl10: PR_TSC_SIGSEGV makes RDTSC kill the task. */
+static void test_tsc_mode(void) {
+    int allowed = tsc_child(1);
+    check("PR_TSC_ENABLE reads the TSC", allowed == 0, allowed);
+    int faulted = tsc_child(2);
+    check("PR_TSC_SIGSEGV kills on RDTSC", (faulted & 0x7f) == SIGSEGV_K, faulted);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6259,6 +6292,7 @@ int main(void) {
     test_cpu_time();
     test_misc_calls();
     test_capabilities();
+    test_tsc_mode();
     test_futex();
     test_dev();
     test_proc();
