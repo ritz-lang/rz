@@ -128,6 +128,7 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     "projects/lx/guest/gdbprog",
     "projects/lx/guest/gdbprog-pie",
     "projects/lx/guest/smptest",
+    "projects/lx/guest/speedtest",
 })
 
 # Compiler-emitted LLVM IR starts with this line (ritz0 and clang both write

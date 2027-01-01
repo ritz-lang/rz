@@ -157,7 +157,8 @@ def _lx_accelerator():
     vmx, svm = "flags\t\t: fpu vmx sse\n", "flags\t\t: fpu svm sse\n"
     tcg = ("tcg", mx.LX_TCG_CPU)
     assert mx.lx_machine("kvm", vmx) == ("kvm", "host")
-    assert mx.lx_machine("kvm", svm) == tcg, "KVM without VMX"
+    assert mx.lx_machine("kvm", svm) == ("kvm", "host")
+    assert mx.lx_machine("kvm", "flags\t\t: fpu sse\n") == tcg, "KVM with neither"
     assert mx.lx_machine("tcg", vmx) == tcg, "TCG lends no VMX"
     assert mx.lx_machine("kvm", "vmx flags\t: x\n") == tcg, "only the flags line counts"
 
@@ -167,7 +168,8 @@ def _row_accelerator():
     row = mx.ROW_BY_KEY
     assert mx.row_accel(row["harland-linux"], "kvm", vmx) == "kvm", "a plain row: the bench's"
     assert mx.row_accel(row["native-lx"], "kvm", vmx) == "kvm", "lx on VMX"
-    assert mx.row_accel(row["native-lx"], "kvm", "flags\t\t: svm\n") == "tcg", "lx with no VMX"
+    assert mx.row_accel(row["native-lx"], "kvm", "flags\t\t: svm\n") == "kvm", "lx on SVM"
+    assert mx.row_accel(row["native-lx"], "kvm", "flags\t\t: sse\n") == "tcg", "lx with neither"
     # test_lx_vf_boot.sh forces TCG: a VF's interrupt binds to SVM's vCPUs only.
     assert mx.row_accel(row[mx.LX_VF_KEY], "kvm", vmx) == "tcg", "the VF row is always TCG"
 

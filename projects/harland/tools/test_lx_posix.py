@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lx_posix import inventory, results
+from lx_posix import MEMORY_KB, boot_cap, case_command, inventory, results
 
 
 class PosixTests(unittest.TestCase):
@@ -54,6 +54,18 @@ class PosixTests(unittest.TestCase):
         self.assertEqual(status(5, 5), "pass")
         self.assertEqual(status(0, 5), "exit0")
         self.assertEqual(status(1, 0), "exit1")
+
+    def test_a_boot_has_time_for_its_cases_that_run_until_t0_stops_them(self):
+        want = {"quick": 0, "endless": 142, "endless too": 142}
+        quick = boot_cap(["quick"], want)
+        self.assertEqual(boot_cap(["quick", "endless", "endless too"], want), quick + 2 * 300)
+
+    def test_a_case_that_fills_memory_runs_under_a_limit_and_no_other_does(self):
+        greedy = next(iter(MEMORY_KB))
+        self.assertEqual(case_command("dir/quick.run-test", ["a b"]),
+                         "/suite/t0 300 ./quick.run-test 'a b'")
+        self.assertEqual(case_command(greedy, []),
+                         f"(ulimit -v {MEMORY_KB[greedy]}; exec /suite/t0 300 ./{Path(greedy).name})")
 
     def test_only_a_started_case_can_be_interrupted(self):
         from lx_posix import interrupted_case

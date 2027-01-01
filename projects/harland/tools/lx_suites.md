@@ -86,9 +86,8 @@ The runner preserves complete records and schedules the remaining cases
 after the interruption for a fresh boot. Use a fresh output directory and
 `--batch N` for a zero-based diagnostic batch.
 `LX_BACKEND` picks the guests' backend ("Backends", below).
-`stress/threads/fork/fork_s-c1` judges how fork's latency grows with the
-number of processes: it fails under TCG and passes under KVM, so run it with
-`--only fork_s-c1` and `LX_BACKEND=svm-kvm` or `vmx`.
+Don't run `stress/threads/fork/fork_s-c1` on a Linux host to compare: it forks
+until a limit stops it. Give it a container with `--pids-limit 1100`.
 
 The Python runners use the workspace boot gate for named case failures.
 An entry must identify the case and the exact failure status. A changed
@@ -96,6 +95,16 @@ failure or an unexpected pass fails the gate. Missing reports, incomplete
 boots and missing targets always fail. The shell runner compares the Alpine
 Linux reference with the checked-in transcript, then compares the guest
 with Linux for both shells and both sets of utilities.
+
+## Speed
+
+```sh
+LX_BACKEND=svm-kvm bash "$tools/lx_speed.sh"
+```
+
+It prints what system calls, page faults, pipes, forks and execs cost under
+lx, beside the same binary (`projects/lx/guest/speedtest.c`) on the host. It
+judges nothing. Use `vmx` on an Intel host.
 
 ## Guest smoke tests
 

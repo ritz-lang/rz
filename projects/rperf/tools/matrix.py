@@ -714,10 +714,10 @@ LX_RPERF = "/opt/rperf-linux"
 
 def lx_machine(accel: str, cpuinfo: str) -> tuple[str, str]:
     """QEMU's (accelerator, CPU) for a Harland that runs lx, a guest of its
-    own: KVM where the host CPU has VMX for Harland's VMX backend, else its
-    SVM backend under TCG."""
+    own: KVM where the host CPU has VMX or SVM for Harland's backend of that
+    name, else its SVM backend under TCG."""
     flags = next((line for line in cpuinfo.splitlines() if line.startswith("flags")), "")
-    if accel == "kvm" and "vmx" in flags.split():
+    if accel == "kvm" and not {"vmx", "svm"}.isdisjoint(flags.split()):
         return "kvm", "host"
     return "tcg", LX_TCG_CPU
 

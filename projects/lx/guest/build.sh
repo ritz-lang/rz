@@ -51,3 +51,5 @@ gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -f
 # nettest is raw syscalls too: harland's test_lx_linux_boot.sh runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o nettest nettest.c
+# speedtest is run by harland's lx_speed.sh, in the guest and on the host.
+musl-gcc -Wall -Wextra -Werror -static -no-pie -march=x86-64 -O2 -s -o speedtest speedtest.c
