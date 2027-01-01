@@ -1,0 +1,110 @@
+# goliathd.handles: the handles one exchange holds open
+#
+# A client names an open file or directory by the id the service gave it.
+# The id indexes this table and nothing else, and carries the slot's
+# generation, so an id the client forged, or kept past its close, finds
+# nothing: the slot is empty or its generation has moved on.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.volume { FileHandle, DirHandle }
+import storage_abi.exchange { STORE_HANDLES_MAX }
+
+const HANDLE_SLOTS: i64 = STORE_HANDLES_MAX as i64
+const HANDLE_SLOT_BITS: u32 = 8                  # 256 slots
+const HANDLE_SLOT_MASK: u32 = 0xFF
+const HANDLE_GENERATION_MAX: u32 = 0x00FF_FFFF   # what fits above the slot bits
+
+# What an open file may do: the open's flags, kept with the handle.
+pub enum Access
+    ReadOnly
+    ReadWrite
+
+impl Access
+    pub fn writes(self: Access) -> bool
+        match self
+            ReadOnly => false
+            ReadWrite => true
+
+# What an id names.
+pub enum Held
+    File(FileHandle, Access)
+    Dir(DirHandle)
+
+pub enum HandleError
+    Full                                  # STORE_HANDLES_MAX are open
+    Taken                                 # install: the id's slot holds one, or it is no id
+
+struct Slot
+    generation: u32                       # the id's high bits; never 0
+    held: Option<Held>
+
+pub struct Handles
+    slots: Vec<Slot>
+
+impl Handles
+    pub fn new() -> Handles
+        var slots: Vec<Slot> = vec_new<Slot>()
+        for _ in 0..HANDLE_SLOTS
+            slots.push(Slot { generation: 1, held: None })
+        Handles { slots: slots }
+
+    # A new id for `h`, in the first free slot.
+    pub fn open(self: @&Handles, h: Held) -> Result<u32, HandleError>
+        for i in 0..HANDLE_SLOTS
+            if self.slots[i].held.is_none()
+                self.slots[i].held = Some(h)
+                return Ok((self.slots[i].generation << HANDLE_SLOT_BITS) | i as u32)
+        Err(HandleError.Full)
+
+    # `h` under `id`, which another exchange's table gave: a spawn's share
+    # (STORE_SHARE). The slot takes the id's generation; Taken when it holds
+    # a handle, or `id` has generation 0, which no table gives.
+    pub fn install(self: @&Handles, id: u32, h: Held) -> Result<(), HandleError>
+        let i: i64 = Handles.slot_of(id)
+        let generation: u32 = id >> HANDLE_SLOT_BITS
+        if generation == 0 or self.slots[i].held.is_some()
+            return Err(HandleError.Taken)
+        self.slots[i] = Slot { generation: generation, held: Some(h) }
+        Ok(())
+
+    # What `id` names, or None for an id this table did not give or has
+    # closed.
+    pub fn get(self: @Handles, id: u32) -> Option<Held>
+        let i: i64 = Handles.slot_of(id)
+        if self.slots[i].generation != id >> HANDLE_SLOT_BITS
+            return None
+        self.slots[i].held
+
+    # Close `id`: what it named, or None as get() would give. The slot's next
+    # id differs from this one.
+    pub fn close(self: @&Handles, id: u32) -> Option<Held>
+        let i: i64 = Handles.slot_of(id)
+        if self.slots[i].generation != id >> HANDLE_SLOT_BITS
+            return None
+        let was: Option<Held> = self.slots[i].held
+        if was.is_some()
+            self.free(i)
+        was
+
+    # Every handle still open, each closed here: the client is gone.
+    pub fn drain(self: @&Handles) -> Vec<Held>
+        var out: Vec<Held> = vec_new<Held>()
+        for i in 0..HANDLE_SLOTS
+            match self.slots[i].held
+                Some(h) =>
+                    out.push(h)
+                    self.free(i)
+                None => pass
+        out
+
+    # Slot `i` empty, its next id different from the last.
+    fn free(self: @&Handles, i: i64)
+        self.slots[i].held = None
+        let g: u32 = self.slots[i].generation
+        self.slots[i].generation = if g == HANDLE_GENERATION_MAX then 1 else g + 1
+
+    # The slot, and so the grant page entry, an id names.
+    pub fn slot_of(id: u32) -> i64
+        (id & HANDLE_SLOT_MASK) as i64

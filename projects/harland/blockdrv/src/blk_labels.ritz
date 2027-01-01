@@ -1,0 +1,292 @@
+# blk_labels: the disk this process drives, as a Goliath 2 device
+#
+# Byte n of the pool is byte n of the disk, as far as pool_cover_bytes
+# allows: the user-space twin of the kernel's KernelDisk (kernel
+# fs/g2.ritz). Each call is a whole transfer (block_device.ritz), so it
+# waits for the disk; a pool wraps this in CombinedWrites, so blocks
+# written end to end cost one transfer.
+#
+# In a gather pass (docs/STORAGE_SERVICE.md section 5.3) a read is not
+# waited for: it is queued, and says DeviceError.Pending, and the service
+# takes the next request. land() takes what the disk has finished, and the
+# same read asked again is answered from it once. A write or a flush first
+# waits for every read in flight, and a landed read it overwrites is
+# dropped, so no landed bytes are older than the disk.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import cryptosec.hash { HashError, hash_256_in }
+import cryptosec.vector_section { ProcessVectors }
+import goliath.pool { pool_cover_bytes }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import blockdrv.blk_hw { BlkHw }
+import blockdrv.block_device { TransferError, blk_flush, blk_read, blk_write }
+import blockdrv.virtio_blk { Completion, SECTOR_BYTES, Slot, VirtioBlk }
+
+# One kind of request the pool has asked of the disk: how many, the
+# sectors they moved, and the time spent in them.
+pub struct BlkTally
+    calls: i64
+    sectors: i64
+    ns: i64
+
+# What the pool has asked of the disk since it was opened: the kernel's
+# /sys/storage/io counts, for the same reader.
+pub struct BlkIo
+    reads: BlkTally
+    writes: BlkTally
+    flushes: BlkTally
+    failures: i64
+
+const NO_TALLY: BlkTally = BlkTally { calls: 0, sectors: 0, ns: 0 }
+
+fn counted(t: @&BlkTally, bytes: i64, since: Instant)
+    t.calls += 1
+    t.sectors += bytes / SECTOR_BYTES
+    t.ns += since.elapsed().as_nanos()
+
+# A device that can queue a read in a gather pass, for goliathd.
+pub trait Gathering
+    # Reads from here on may be queued, and say Pending; or not.
+    fn gather(self: @&Self, on: bool)
+    # Whether a read was queued since the pass began.
+    fn queued(self: @Self) -> bool
+    # Take the reads the device has finished: how many landed.
+    fn land(self: @&Self) -> i64
+    # Reads landed since the device was opened: a request waiting on one
+    # is worth running again once this has moved.
+    fn landed(self: @Self) -> u64
+    # Reads queued and not landed.
+    fn reads_in_flight(self: @Self) -> i64
+    # Ask for an interrupt when a read finishes: true when one has
+    # already, and the caller must not sleep.
+    fn arm(self: @&Self) -> bool
+    fn disarm(self: @&Self)
+
+# A read the disk holds for a gather pass.
+struct Flying
+    slot: Slot
+    byte: i64
+    len: i64
+    since: Instant
+
+# A finished read, kept for the one ask it answers.
+struct Landed
+    byte: i64
+    len: i64
+    bytes: Vec<u8>                # empty when the read failed
+    ok: bool
+
+# Landed reads kept: past it the oldest goes, read again if asked.
+const LANDED_MAX: i64 = 64
+
+pub struct BlkLabels<H>
+    disk: VirtioBlk<H>
+    bytes: i64                    # what the pool may cover
+    io: BlkIo
+    gathering: bool
+    queued: bool
+    flying: Vec<Flying>
+    landed: Vec<Landed>
+    landed_count: u64
+
+impl<H: BlkHw> BlkLabels<H>
+    # The pool device over `disk`, which is up and active.
+    pub fn new(disk: VirtioBlk<H>) -> BlkLabels<H>
+        let bytes: i64 = pool_cover_bytes(disk.sectors() as i64 * SECTOR_BYTES)
+        BlkLabels {
+            disk: disk, bytes: bytes,
+            io: BlkIo { reads: NO_TALLY, writes: NO_TALLY, flushes: NO_TALLY, failures: 0 },
+            gathering: false, queued: false, flying: vec_new<Flying>(), landed: vec_new<Landed>(),
+            landed_count: 0,
+        }
+
+    pub fn io(self: @BlkLabels<H>) -> BlkIo
+        self.io
+
+    # The disk, for its interrupt and its counters.
+    pub fn disk(self: @&BlkLabels<H>) -> @&VirtioBlk<H>
+        @&self.disk
+
+    # The first sector of `len` bytes at `byte`, when both are whole sectors
+    # inside what the pool covers.
+    fn sector_of(self: @BlkLabels<H>, byte: i64, len: i64) -> Result<u64, DeviceError>
+        if byte < 0 or len < 0 or byte % SECTOR_BYTES != 0 or len % SECTOR_BYTES != 0
+            return Err(DeviceError.OutOfRange)
+        if byte > self.bytes - len
+            return Err(DeviceError.OutOfRange)
+        Ok((byte / SECTOR_BYTES) as u64)
+
+    fn done(self: @&BlkLabels<H>, r: Result<(), TransferError>) -> Result<(), DeviceError>
+        match r
+            Ok(_) => Ok(())
+            Err(_) =>
+                self.io.failures += 1
+                Err(DeviceError.Failed)
+
+    # The landed read of `into.len` bytes at `byte`, copied into `into`
+    # and forgotten; None when there is none.
+    fn take_landed(self: @&BlkLabels<H>, byte: i64, into: [u8]) -> Option<Result<(), DeviceError>>
+        for i in 0..self.landed.len()
+            if self.landed[i].byte == byte and self.landed[i].len == into.len
+                let found: Landed = self.landed.remove(i)
+                if not found.ok
+                    return Some(Err(DeviceError.Failed))
+                into.copy_from(span_from_vec<u8>(@found.bytes))
+                return Some(Ok(()))
+        None
+
+    # Queue the read of `len` bytes at `byte` (sector `first`), unless it
+    # is queued already: false when it cannot be, as a read longer than
+    # one request or with no slot free, and must be read in place.
+    fn queue_read(self: @&BlkLabels<H>, byte: i64, first: u64, len: i64) -> bool
+        for i in 0..self.flying.len()
+            if self.flying[i].byte == byte and self.flying[i].len == len
+                return true
+        if len > self.disk.request_max()
+            return false
+        let slot: Slot = match self.disk.take()
+            Some(s) => s
+            None => return false
+        if self.disk.submit_read(slot, first, len).is_err()
+            self.disk.release(slot)
+            return false
+        self.disk.kick()
+        self.flying.push(Flying { slot: slot, byte: byte, len: len, since: Instant.now() })
+        true
+
+    # Keep what completion `c` of a queued read brought, and free its slot.
+    fn keep(self: @&BlkLabels<H>, c: Completion)
+        for i in 0..self.flying.len()
+            if self.flying[i].slot.index == c.slot.index
+                let read: Flying = self.flying.remove(i)
+                var bytes: Vec<u8> = vec_new<u8>()
+                let ok: bool = c.result.is_ok()
+                if ok
+                    match self.disk.data(c.slot)
+                        Some(data) =>
+                            bytes = vec_zeroed<u8>(read.len)
+                            span_from_vec<u8>(@bytes).copy_from(data[0..read.len])
+                            counted(@&self.io.reads, read.len, read.since)
+                        None => unreachable("a completion's slot is the caller's")
+                else
+                    self.io.failures += 1
+                self.put_landed(Landed { byte: read.byte, len: read.len, bytes: bytes, ok: ok })
+                break
+        self.disk.release(c.slot)
+
+    fn put_landed(self: @&BlkLabels<H>, l: Landed)
+        if self.landed.len() >= LANDED_MAX
+            self.landed.remove_at(0)
+        self.landed.push(l)
+        self.landed_count += 1
+
+    # Every read in flight failed with the disk: their asks say so.
+    fn lose_flying(self: @&BlkLabels<H>)
+        while self.flying.len() > 0
+            let read: Flying = self.flying.remove(0)
+            self.io.failures += 1
+            self.put_landed(Landed { byte: read.byte, len: read.len, bytes: vec_new<u8>(), ok: false })
+
+    # Wait for every queued read: a whole transfer needs the disk to itself.
+    fn settle(self: @&BlkLabels<H>)
+        while self.flying.len() > 0
+            match self.disk.wait()
+                Ok(c) => self.keep(c)
+                Err(_) =>
+                    self.lose_flying()
+                    return
+
+    # Forget the landed reads that `len` bytes at `byte` overwrite.
+    fn drop_landed(self: @&BlkLabels<H>, byte: i64, len: i64)
+        var i: i64 = 0
+        while i < self.landed.len()
+            let l: @Landed = @self.landed[i]
+            if l.byte < byte + len and byte < l.byte + l.len
+                self.landed.remove_at(i)
+            else
+                i += 1
+
+impl<H: BlkHw> Gathering for BlkLabels<H>
+    fn gather(self: @&BlkLabels<H>, on: bool)
+        self.gathering = on
+        if on
+            self.queued = false
+
+    fn queued(self: @BlkLabels<H>) -> bool
+        self.queued
+
+    fn land(self: @&BlkLabels<H>) -> i64
+        var n: i64 = 0
+        while self.flying.len() > 0
+            match self.disk.reap()
+                Ok(done) =>
+                    match done
+                        Some(c) =>
+                            self.keep(c)
+                            n += 1
+                        None => return n
+                Err(_) =>
+                    n += self.flying.len()
+                    self.lose_flying()
+                    return n
+        n
+
+    fn landed(self: @BlkLabels<H>) -> u64
+        self.landed_count
+
+    fn reads_in_flight(self: @BlkLabels<H>) -> i64
+        self.flying.len()
+
+    fn arm(self: @&BlkLabels<H>) -> bool
+        self.disk.arm()
+
+    fn disarm(self: @&BlkLabels<H>)
+        self.disk.disarm()
+
+impl<H: BlkHw> LabelDevice for BlkLabels<H>
+    fn byte_count(self: @BlkLabels<H>) -> i64
+        self.bytes
+
+    fn read_at(self: @&BlkLabels<H>, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        let first: u64 = self.sector_of(byte, into.len)?
+        if into.len == 0
+            return Ok(())
+        match self.take_landed(byte, into)
+            Some(r) => return r
+            None => pass
+        if self.gathering and self.queue_read(byte, first, into.len)
+            self.queued = true
+            return Err(DeviceError.Pending)
+        self.settle()
+        let start: Instant = Instant.now()
+        let r: Result<(), TransferError> = blk_read<H>(@&self.disk, first, into)
+        self.done(r)?
+        counted(@&self.io.reads, into.len, start)
+        Ok(())
+
+    fn write_at(self: @&BlkLabels<H>, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        let first: u64 = self.sector_of(byte, from.len)?
+        if from.len == 0
+            return Ok(())
+        self.settle()
+        self.drop_landed(byte, from.len)
+        let start: Instant = Instant.now()
+        let r: Result<(), TransferError> = blk_write<H>(@&self.disk, first, from)
+        self.done(r)?
+        counted(@&self.io.writes, from.len, start)
+        Ok(())
+
+    fn flush(self: @&BlkLabels<H>) -> Result<(), DeviceError>
+        self.settle()
+        let start: Instant = Instant.now()
+        let r: Result<(), TransferError> = blk_flush<H>(@&self.disk)
+        self.done(r)?
+        counted(@&self.io.flushes, 0, start)
+        Ok(())
+
+    fn digest(self: @&BlkLabels<H>, alg: u8, data: [u8], out: [u8]) -> Result<(), HashError>
+        hash_256_in<ProcessVectors>(alg, data, out, @&ProcessVectors {})
