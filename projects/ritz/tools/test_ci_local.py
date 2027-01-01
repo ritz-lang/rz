@@ -986,6 +986,10 @@ SCALING = ("scaling INCONCLUSIVE: every boot lost over 3% of its CPU time to the
            "speedup at 16 CPUs: 5.41")
 
 
+FLICK = ("pointer flick INCONCLUSIVE: the host held QEMU off its CPUs for 62% of the flicks, more "
+         "than 40%: 14 of 100 arrow placements were over the 16667us budget")
+
+
 def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     """A live-swap boot whose CPUs all ran too slow (harland
     tools/blackout_judge.py, its blackouts or its late echoes), a boot test
@@ -996,16 +1000,17 @@ def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     from the failures, each once, the last line counts them, and the exit
     stays 0."""
     output = (f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[test-all] {BESIDE}\n{BESIDE}\n"
-              f"[build-all] {ECHO}\n[boots] {CALL}\n{CALL}\n[boots] {SCALING}\n{SCALING}\n")
+              f"[build-all] {ECHO}\n[boots] {CALL}\n{CALL}\n[boots] {SCALING}\n{SCALING}\n"
+              f"[boots] {FLICK}\n{FLICK}\n")
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output=output)
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert "⚠ INCONCLUSIVE: 5 check(s)" in out, out
+    assert "⚠ INCONCLUSIVE: 6 check(s)" in out, out
     assert all(out.count(f"  - {line}") == 1
-               for line in (INCONCLUSIVE, BESIDE, ECHO, CALL, SCALING)), out
+               for line in (INCONCLUSIVE, BESIDE, ECHO, CALL, SCALING, FLICK)), out
     last = out.strip().splitlines()[-1]
-    assert last.startswith("✓ all steps passed") and "5 INCONCLUSIVE" in last, last
+    assert last.startswith("✓ all steps passed") and "6 INCONCLUSIVE" in last, last
     # A judged blackout adds no heading.
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output="  a blackout of 4000 us: judged\n")

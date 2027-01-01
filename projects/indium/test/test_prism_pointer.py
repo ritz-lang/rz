@@ -5,6 +5,7 @@ desktop, and passes only a frame that differs by one arrow."""
 
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
@@ -49,17 +50,6 @@ def test_flick_alternates_the_two_ends_and_ends_on_the_last():
         == (50, 120)
 
 
-def test_flick_report_reads_the_first_long_flick():
-    lines = [
-        "prism: pointer flick 1 moves, 1 frames, mean 900us, slowest 900us, 0 over 16667us",
-        "prism: desktop 1, 3 panes, rows",
-        "prism: pointer flick 100 moves, 97 frames, mean 4000us, slowest 15000us, 0 over 16667us",
-        "prism: pointer flick 120 moves, 1 frames, mean 1us, slowest 1us, 0 over 16667us",
-    ]
-    assert prism_session.flick_report(lines) == (100, 97, 4000, 15000, 0, 16667)
-    assert prism_session.flick_report(lines[:2]) is None
-
-
 def test_flick_verdict_allows_a_few_late_placements_however_late():
     allowed = prism_session.FLICK_OVER_ALLOWED
     assert prism_session.flick_verdict((100, 100, 2400, 13000, 0, 16667)) is None
@@ -73,32 +63,6 @@ def test_flick_verdict_allows_a_few_late_placements_however_late():
 # The host's share of a late placement: a loaded host deschedules the
 # guest's vCPU, and its run-queue wait is lateness no guest code caused
 # (prism/docs/POINTER.md, "Host preemption").
-
-LONG_FLICK = "prism: pointer flick 100 moves, 97 frames, mean 4000us, slowest 40000us, 3 over 16667us"
-
-
-def test_flick_detail_reads_the_lists_of_the_flick_it_reports():
-    lines = [
-        "prism: pointer flick reads 0",
-        "prism: pointer flick 1 moves, 1 frames, mean 900us, slowest 900us, 0 over 16667us",
-        "prism: pointer flick reads 0 50000",
-        "prism: desktop 1, 3 panes, rows",
-        "prism: pointer flick reads 100000",
-        "prism: pointer flick late -10+20000 49000+30000",
-        LONG_FLICK,
-        "prism: pointer flick reads 7",
-    ]
-    detail = prism_session.flick_detail(lines)
-    assert detail is not None
-    assert detail.reads_us == [0, 50000, 100000]
-    assert detail.late == [(-10, 20000), (49000, 30000)]
-    assert prism_session.flick_detail(lines[:2]) is None
-
-
-def test_flick_detail_of_a_session_that_lists_nothing_is_empty():
-    detail = prism_session.flick_detail([LONG_FLICK])
-    assert detail is not None and detail.reads_us == [] and detail.late == []
-
 
 def test_flick_origin_is_the_host_second_of_the_promptest_read():
     sends = [10.0, 10.05, 10.10]
@@ -249,7 +213,7 @@ def test_build_flicks_leave_out_the_placements_the_host_held():
 
 def test_build_pace_is_judged_only_when_the_host_let_the_guest_run():
     unjudged = prism_session.build_pace_unjudged
-    assert prism_session.BUILD_HOST_HELD_PERCENT == 40
+    assert prism_session.HOST_HELD_PERCENT == 40
     assert unjudged(True, 0.0, 32.0) is None
     assert unjudged(True, 4.0, 10.0) is None
     why = unjudged(True, 4.2, 10.0)
@@ -301,3 +265,130 @@ def test_build_exit_is_the_status_the_shell_printed():
     assert prism_session.build_exit([typed, "  compile lib.cells"]) is None, "the typed line is no status"
     assert prism_session.build_exit([typed, "BUILT=0", "~/src>"]) == 0
     assert prism_session.build_exit(["BUILT=1", "/>"]) == 1
+
+
+# A flick reported in pieces: QEMU held for longer than the flick's quiet
+# (pointer_lag.ritz's FLICK_QUIET_US) ends one report and starts the next.
+
+def _piece(moves: int, late: list[tuple[int, int]] = (), mean: int = 200, slowest: int = 400):
+    summary = (moves, moves, mean, slowest, len(late), 16667)
+    return summary, prism_session.FlickDetail([i * 50000 for i in range(moves)], list(late))
+
+
+def test_flick_done_counts_the_moves_of_every_piece():
+    # A boot on a busy disk reported its 100 moves in these five pieces.
+    parts = [_piece(n) for n in (15, 42, 13, 27, 3)]
+    assert prism_session.flick_done(parts, sent=100, waited=0.0)
+    assert not prism_session.flick_done(parts[:4], sent=100, waited=0.0), "3 moves are still to come"
+    assert not prism_session.flick_done([], sent=100, waited=1e9)
+
+
+def test_flick_done_takes_what_came_once_the_wait_is_over():
+    least = prism_session.FLICK_MIN_MOVES
+    over = prism_session.FLICK_TIMEOUT_S + 1
+    assert prism_session.flick_done([_piece(least)], sent=100, waited=over)
+    assert not prism_session.flick_done([_piece(least - 1)], sent=100, waited=over)
+
+
+def test_flick_whole_sums_the_pieces_and_weighs_their_means():
+    whole = prism_session.flick_whole([(10, 8, 1000, 5000, 0, 16667), (30, 24, 2000, 90000, 3, 16667)])
+    assert whole == (40, 32, 1750, 90000, 3, 16667)
+    assert prism_session.flick_whole([(4, 0, 0, 0, 0, 16667)]) == (4, 0, 0, 0, 0, 16667)
+
+
+def test_flick_parts_held_pairs_each_piece_with_its_own_moves():
+    sends = [2.0 + i * 0.05 for i in range(20)]
+    # The host held QEMU inside the second piece's late placement only.
+    wait = _held_wait([(2.60, 2.63)])
+    parts = [_piece(10, [(100000, 40000)]), _piece(10, [(100000, 40000)])]
+    held = prism_session.flick_parts_held(parts, sends, wait)
+    assert [len(h) for h in held] == [1, 1]
+    assert held[0][0][1] <= 200, held
+    assert abs(held[1][0][1] - 30000) <= 200, held
+
+
+def test_a_flick_is_unjudged_only_past_the_share_the_host_may_hold():
+    unjudged = prism_session.host_held_unjudged
+    assert prism_session.HOST_HELD_PERCENT == 40
+    assert unjudged(2.0, 5.0) is None
+    why = unjudged(2.1, 5.0)
+    assert why is not None and "42% of the flicks" in why, why
+
+
+def test_disk_sleep_is_read_from_a_threads_state(tmp_path):
+    """The state follows a name that may itself hold spaces and brackets."""
+    fds = []
+    for i, text in enumerate(["7 (CPU 0/KVM) D 1 1\n", "8 (a) D (b) S 1 1\n"]):
+        (tmp_path / f"s{i}").write_text(text)
+        fds.append(os.open(tmp_path / f"s{i}", os.O_RDONLY))
+    try:
+        assert prism_session.asleep_on_disk(fds) == [True, False]
+        gone = os.dup(fds[0])
+        os.close(gone)
+        assert prism_session.asleep_on_disk([gone]) == [False], "a thread that has exited"
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def test_only_the_threads_that_can_stop_the_guest_are_watched_for_disk_sleep(tmp_path):
+    """A worker asleep on the guest's own disk read holds nothing up; a vCPU,
+    or the main loop under QEMU's big lock, does."""
+    tasks = []
+    for tid, comm in ((101, "qemu-system-x86"), (102, "CPU 0/KVM"), (103, "worker"), (104, "CPU 1/TCG")):
+        task = tmp_path / "101" / "task" / str(tid)
+        task.mkdir(parents=True)
+        (task / "comm").write_text(comm + "\n")
+        tasks.append(task)
+    assert [t.name for t in prism_session.guest_holders(tasks)] == ["101", "102", "104"]
+
+
+def test_a_sampler_counts_disk_sleep_as_the_hosts_hold(tmp_path):
+    task = tmp_path / "101" / "task" / "101"
+    task.mkdir(parents=True)
+    (task / "comm").write_text("CPU 0/KVM\n")
+    (task / "schedstat").write_text("5 0 1\n")
+    (task / "stat").write_text("101 (CPU 0/KVM) D 1 1\n")
+    started = time.monotonic()
+    sampler = prism_session.QemuSampler(0, tasks=[task])
+    time.sleep(0.2)
+    sampler.close()
+    ended = time.monotonic()
+    held = sampler.wait.held(started, ended)
+    assert 0.1 < held <= ended - started, held
+
+
+# What QEMU writes for the harness stays off the host's disk while it runs: a
+# write there stops the guest for as long as the disk takes.
+
+def test_the_serial_log_is_in_memory_until_the_tail_closes(tmp_path):
+    log = tmp_path / "serial.log"
+    tail = prism_session.SerialTail(log)
+    try:
+        with log.open("w") as f:
+            f.write("one\n")
+        assert tail.wait_for("one", 2.0)
+        home = log.resolve()
+        assert home.is_relative_to(prism_session.MEMORY_DIR), home
+    finally:
+        tail.close()
+    assert log.is_file() and not log.is_symlink() and log.read_text() == "one\n"
+    assert not home.parent.exists(), "nothing is left in memory"
+
+
+def test_the_serial_log_of_a_boot_that_wrote_none_is_no_file(tmp_path):
+    log = tmp_path / "serial.log"
+    prism_session.SerialTail(log).close()
+    assert not log.exists() and not log.is_symlink()
+
+
+def test_a_host_with_no_memory_dir_writes_where_it_was_told(tmp_path, monkeypatch):
+    monkeypatch.setattr(prism_session, "MEMORY_DIR", tmp_path / "none")
+    log = tmp_path / "serial.log"
+    tail = prism_session.SerialTail(log)
+    try:
+        log.write_text("one\n")
+        assert tail.wait_for("one", 2.0) and not log.is_symlink()
+    finally:
+        tail.close()
+    assert log.read_text() == "one\n"

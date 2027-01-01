@@ -81,7 +81,7 @@ flicks between two terminals while one of them builds steven with the guest's
 by the session's own time (`BUILD_LATE_PERCENT`). The kernel runs the compilers as batch work, so
 they yield to the session (`harland/docs/SMP_USER.md` section 4).
 A host that held QEMU off its CPUs for more than 40% of the flicks
-(`BUILD_HOST_HELD_PERCENT`) is not judged by that limit, and the stage says
+(`HOST_HELD_PERCENT`) is not judged by that limit, and the stage says
 so: with the guest's four CPUs busy, one held CPU stalls the others, and the
 lateness follows the host's load on any kernel. The mailbox check beside it
 is judged on every host.
@@ -91,7 +91,9 @@ With desktop 1 showing three rows, `prism_session.py` throws the tablet
 between the centres of the top and bottom rows at 20 Hz for 5 s (100
 moves, each a focus change), ending on the bottom row. It then requires the
 report on COM1, inside the allowance above, and the focus on the pane under
-the pointer.
+the pointer. A flick that fails while the host held QEMU for more than 40% of
+it (`HOST_HELD_PERCENT`) is printed as `pointer flick INCONCLUSIVE:`, which
+the gate's summary lists, and does not fail the stage.
 
 ```bash
 SKIP_BUILD=1 ACCEL=kvm PRISM_STAGES=serial bash projects/indium/tools/test_prism_boot.sh
@@ -116,6 +118,10 @@ apart. `prism_session.py` does this for every flick:
    and a held main loop keeps QEMU's big lock from every vCPU. Charging
    only the busiest vCPU's own wait excused 9 to 16 of 61 to 83 late
    placements at 96 burners; the sum, 28 to 35 of 63 to 74.
+   A vCPU or the main loop asleep on a disk (state `D` in
+   `/proc/PID/task/TID/stat`) is held too: it is not runnable, so the
+   run-queue wait does not show it. QEMU's workers are left out, since the
+   guest runs on while they read its disk.
 2. **It lays the guest's times on the host's clock.** It keeps the host
    second it sent each move. No motion is read before it is sent, so the
    promptest of the session's `reads` fixes where the flick's first motion
@@ -126,13 +132,32 @@ apart. `prism_session.py` does this for every flick:
    the budget was the host's (`flick_host_held`, `flick_verdict`). A late
    placement the session did not list counts as the session's.
 
+A hold longer than the 300 ms that ends a flick makes the session report one
+flick in pieces, each opening with the moves that queued behind the hold.
+The harness adds the pieces up (`flick_done`, `flick_whole`): the flick is
+reported once every move it sent is in one of them, and it is judged whole.
+
 The flick then prints `FLICK HOST`: the host's load, how long it held
 QEMU over the flick, and how many late placements that explains. Without
 schedstat, or with no QEMU found, nothing is discounted and the check is
 the old one.
 
-A whole-frame repaint on the arrow's path costs guest CPU time, not
-run-queue wait, so the discount does not hide it.
+The harness also keeps QEMU off the host's disk where it can. QEMU writes
+COM1's log and each screendump with its big lock held, so on a disk at its
+limit one blocked write stops every vCPU and the tablet with them. Both files
+are in `/dev/shm` while the boot runs, and the log is at its own path once it
+ends. Stalls put into the log's writes show what the two measures see
+(KVM, serial stage, one boot each):
+
+| Write stalled for | How often | Before | Now |
+|---|---|---|---|
+| 50 ms | every 150 ms | fail: 33 of 100 late, none the host's | pass: 33 late, 33 the host's |
+| 400 ms | every 900 ms | fail: no report of 50 moves | pass: 100 moves in 7 pieces |
+
+A whole-frame repaint on the arrow's path costs guest CPU time, not a wait
+for a CPU or a disk, so the discount does not hide it: a session made to
+repaint the frame before each placement had 100 of 100 late and none the
+host's, and failed.
 
 The login's key-to-frame check (`KEYLAG login` and `relogin`,
 `keylag_verdict`) takes off the same hold, over each key's span from

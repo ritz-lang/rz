@@ -134,7 +134,7 @@ runs: a flick it ended under is not counted, and BUILD_FLICKS_LEAST must be.
 At most BUILD_LATE_PERCENT of all the arrow's placements may be over the
 session's budget by its own time. On
 TCG, which shares one host thread's pace with the build, and on a host that
-held QEMU off its CPUs for more than BUILD_HOST_HELD_PERCENT of the flicks,
+held QEMU off its CPUs for more than HOST_HELD_PERCENT of the flicks,
 they are printed and not judged. The build must exit 0. Prints `BUILD FLICK`
 per flick, `BUILD FLICKS`, `BUILD PACE judged` or `BUILD PACE not judged:
 <why>`, `BUILD took` and `PASS`.
@@ -194,9 +194,11 @@ import contextlib
 import mmap
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -330,9 +332,9 @@ FLICK_REPORT = re.compile(
 FLICK_READS = re.compile(r"prism: pointer flick reads((?: -?\d+)+)$")
 FLICK_LATE = re.compile(r"prism: pointer flick late((?: -?\d+\+\d+)+)$")
 # The session counts placements over its budget, one 60 Hz frame. A host
-# that deschedules QEMU makes placements late by any amount, whatever the
-# session does: the harness samples QEMU's threads' run-queue wait
-# (HostWait) and discounts it from the placement it fell in.
+# that deschedules QEMU, or keeps it waiting on a disk, makes placements
+# late by any amount, whatever the session does: the harness samples both
+# (HostWait) and discounts them from the placement they fell in.
 # A session that holds the arrow behind its own work makes most placements
 # late with the host idle. The flick passes with at most FLICK_OVER_ALLOWED
 # of its 100 over the budget by the session's own time
@@ -354,13 +356,15 @@ BUILD_LATE_PERCENT = 10
 # Past this share of the flicks' time with QEMU held off its CPUs, the
 # guest's CPUs stall one another in ways HostWait cannot take off a
 # placement, and the lateness is the host's load (prism/docs/POINTER.md).
-BUILD_HOST_HELD_PERCENT = 40
+# The build's flicks are then not judged, and a flick on an idle desktop
+# that fails is INCONCLUSIVE.
+HOST_HELD_PERCENT = 40
 # From a flick's last move to the end of its report on the console: past
 # pointer_lag.ritz's FLICK_QUIET_US.
 BUILD_REPORT_S = 1.5
 # From the typed command to the first flick: past the copy, into the steps.
 BUILD_SETTLE_S = 5.0
-# How often QEMU's threads' run-queue wait is sampled during the flick.
+# How often QEMU's threads' waits are sampled during the flick.
 HOST_SAMPLE_S = 0.001
 # QEMU's vCPU threads, by the name it gives them.
 VCPU_THREAD = re.compile(r"CPU \d+/(KVM|TCG|HVF|WHPX)")
@@ -1764,17 +1768,6 @@ def flick(qmp: fbcon_screen.Qmp, width: int, height: int,
     return sends
 
 
-def flick_report(lines: list[str]) -> tuple[int, int, int, int, int, int] | None:
-    """The session's report of the first flick of at least FLICK_MIN_MOVES
-    moves: (moves, frames, mean us, slowest us, frames over the session's
-    budget, that budget in us), or None before it is on the console."""
-    for line in lines:
-        m = FLICK_REPORT.search(line)
-        if m is not None and int(m.group(1)) >= FLICK_MIN_MOVES:
-            return tuple(int(g) for g in m.groups())
-    return None
-
-
 class FlickDetail(NamedTuple):
     """What the session listed of a flick: when each motion was read, and
     each late placement as (when its wait began, how long it was), all in
@@ -1783,28 +1776,11 @@ class FlickDetail(NamedTuple):
     late: list[tuple[int, int]]
 
 
-def flick_detail(lines: list[str]) -> FlickDetail | None:
-    """The lists of the flick flick_report reads: the `reads` and `late`
-    lines between the summary before it and its own; None before it is on
-    the console."""
-    reads: list[int] = []
-    late: list[tuple[int, int]] = []
-    for line in lines:
-        if m := FLICK_READS.search(line):
-            reads += [int(v) for v in m.group(1).split()]
-        elif m := FLICK_LATE.search(line):
-            late += [tuple(int(v) for v in item.split("+")) for item in m.group(1).split()]
-        elif m := FLICK_REPORT.search(line):
-            if int(m.group(1)) >= FLICK_MIN_MOVES:
-                return FlickDetail(reads, late)
-            reads, late = [], []
-    return None
-
-
 def flick_parts(lines: list[str]) -> list[tuple[tuple[int, int, int, int, int, int], FlickDetail]]:
     """Every report the session made in `lines`, each with its lists. A
-    session that stalls longer than its flick's quiet reports one flick of
-    the pointer in several parts."""
+    guest that stalls longer than its flick's quiet, by its own work or
+    because QEMU was held, reports one flick of the pointer in several
+    parts."""
     parts = []
     reads: list[int] = []
     late: list[tuple[int, int]] = []
@@ -1819,6 +1795,24 @@ def flick_parts(lines: list[str]) -> list[tuple[tuple[int, int, int, int, int, i
     return parts
 
 
+def flick_done(parts: list[tuple[tuple[int, int, int, int, int, int], FlickDetail]],
+               sent: int, waited: float) -> bool:
+    """Whether the session has reported the flick of `sent` moves, `waited`
+    seconds after its last: every move is in `parts`, or the wait is over
+    and at least FLICK_MIN_MOVES are (a guest stalled for a second has no
+    buffer left for the tablet's moves, and QEMU drops them)."""
+    moves = sum(report[0] for report, _ in parts)
+    return moves >= sent or (waited > FLICK_TIMEOUT_S and moves >= FLICK_MIN_MOVES)
+
+
+def flick_whole(reports: list[tuple[int, int, int, int, int, int]]) -> tuple[int, int, int, int, int, int]:
+    """The reports of one flick's parts as the one report of them all."""
+    moves = sum(r[0] for r in reports)
+    frames = sum(r[1] for r in reports)
+    mean = sum(r[1] * r[2] for r in reports) // frames if frames else 0
+    return moves, frames, mean, max(r[3] for r in reports), sum(r[4] for r in reports), reports[0][5]
+
+
 def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
     """The host's monotonic second of the flick's first motion read, from
     when each move was sent and when the session read it: no read comes
@@ -1829,9 +1823,9 @@ def flick_origin(sends: list[float], reads_us: list[int]) -> float | None:
 
 
 class HostWait:
-    """Samples of how long each of QEMU's threads has waited runnable for a
-    host CPU (/proc/PID/task/TID/schedstat, nanoseconds), by host monotonic
-    second."""
+    """Samples of how long each of QEMU's threads has waited for the host, in
+    nanoseconds, by host monotonic second: runnable with no CPU
+    (/proc/PID/task/TID/schedstat), or asleep on a disk."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1845,10 +1839,11 @@ class HostWait:
 
     def held(self, t0: float, t1: float) -> float:
         """Seconds between host seconds `t0` and `t1` the host held QEMU off
-        its CPUs: in each interval between samples, the threads' waits
-        summed, at most the interval, and linear inside it. One held vCPU
-        stalls the others that wait on it, and the main loop holds QEMU's
-        big lock, so any one thread waiting is the guest held."""
+        its CPUs, waiting for one or for a disk: in each interval between
+        samples, the threads' waits summed, at most the interval, and linear
+        inside it. One held vCPU stalls the others that wait on it, and the
+        main loop holds QEMU's big lock, so any one thread waiting is the
+        guest held."""
         with self._lock:
             at, waits = self._at, self._waits
             total = 0.0
@@ -1905,17 +1900,47 @@ def thread_waits(fds: list[int], last: list[int]) -> list[int]:
     return waits
 
 
-class QemuSampler:
-    """Samples QEMU's threads, and the task directories `also` names, into a
-    HostWait every HOST_SAMPLE_S while it runs; one that found no QEMU
-    samples only those."""
+def guest_holders(tasks: list[Path]) -> list[Path]:
+    """Those of QEMU's threads whose sleep stops the guest: its vCPUs, and
+    the main loop, which sleeps with QEMU's big lock. A worker asleep on the
+    guest's own disk read holds nothing up."""
+    holders = []
+    for task in tasks:
+        with contextlib.suppress(OSError):
+            if task.name == task.parent.parent.name \
+                    or VCPU_THREAD.fullmatch((task / "comm").read_text().strip()):
+                holders.append(task)
+    return holders
 
-    def __init__(self, pid: int, also: list[Path] = ()):
+
+def asleep_on_disk(fds: list[int]) -> list[bool]:
+    """Whether each thread is in uninterruptible sleep, by the state in the
+    /proc stat open at `fds`; a thread that has exited is not."""
+    asleep = []
+    for fd in fds:
+        try:
+            asleep.append(os.pread(fd, 512, 0).rsplit(b")", 1)[1].split()[0] == b"D")
+        except (OSError, IndexError):
+            asleep.append(False)
+    return asleep
+
+
+class QemuSampler:
+    """Samples the threads of the QEMU under `pid` (or `tasks`), and the task
+    directories `also` names, into a HostWait every HOST_SAMPLE_S while it
+    runs; one that found no QEMU samples only those."""
+
+    def __init__(self, pid: int, also: list[Path] = (), tasks: list[Path] | None = None):
         self.wait = HostWait()
         self._fds = []
-        for task in qemu_threads(pid) + list(also):
+        self._state_fds = []
+        found = qemu_threads(pid) if tasks is None else tasks
+        for task in found + list(also):
             with contextlib.suppress(OSError):
                 self._fds.append(os.open(task / "schedstat", os.O_RDONLY))
+        for task in guest_holders(found):
+            with contextlib.suppress(OSError):
+                self._state_fds.append(os.open(task / "stat", os.O_RDONLY))
         # How many threads it samples, kept past close.
         self.threads = len(self._fds)
         self._stop = threading.Event()
@@ -1924,17 +1949,25 @@ class QemuSampler:
 
     def _run(self) -> None:
         waits = [0] * len(self._fds)
+        slept = [0] * len(self._state_fds)
+        last = time.monotonic()
         while self._fds and not self._stop.is_set():
             waits = thread_waits(self._fds, waits)
-            self.wait.add(time.monotonic(), waits)
+            asleep = asleep_on_disk(self._state_fds)
+            now = time.monotonic()
+            # A thread found asleep slept since the last sample.
+            slept = [s + (round((now - last) * 1e9) if a else 0) for s, a in zip(slept, asleep)]
+            last = now
+            self.wait.add(now, waits + slept)
             self._stop.wait(HOST_SAMPLE_S)
 
     def close(self) -> None:
         self._stop.set()
         self._thread.join()
-        for fd in self._fds:
+        for fd in self._fds + self._state_fds:
             os.close(fd)
         self._fds = []
+        self._state_fds = []
 
 
 def qemu_argv(qemu: list[str], qmp: str) -> list[str]:
@@ -1959,6 +1992,18 @@ def flick_host_held(detail: FlickDetail, sends: list[float],
             continue
         start = origin + since / 1e6
         held.append((lag, min(lag, round(wait.held(start, start + lag / 1e6) * 1e6))))
+    return held
+
+
+def flick_parts_held(parts: list[tuple[tuple[int, int, int, int, int, int], FlickDetail]],
+                     sends: list[float], wait: HostWait) -> list[list[tuple[int, int]]]:
+    """flick_host_held of each of a flick's `parts`: a part's reads pair with
+    the moves after those of the parts before it."""
+    held = []
+    first = 0
+    for report, detail in parts:
+        held.append(flick_host_held(detail, sends[first:], wait))
+        first += report[0]
     return held
 
 
@@ -2005,9 +2050,16 @@ def build_pace_unjudged(kvm: bool, held_s: float, span_s: float) -> str | None:
     seconds the host held QEMU off its CPUs."""
     if not kvm:
         return "TCG shares the build's host thread"
-    if held_s * 100 > span_s * BUILD_HOST_HELD_PERCENT:
+    return host_held_unjudged(held_s, span_s)
+
+
+def host_held_unjudged(held_s: float, span_s: float) -> str | None:
+    """Why a flick's lateness would measure the host and not the guest, or
+    None: the host held QEMU off its CPUs for `held_s` of its `span_s`
+    seconds."""
+    if held_s * 100 > span_s * HOST_HELD_PERCENT:
         return (f"the host held QEMU off its CPUs for {held_s * 100 / span_s:.0f}% of the flicks, "
-                f"more than {BUILD_HOST_HELD_PERCENT}%")
+                f"more than {HOST_HELD_PERCENT}%")
     return None
 
 
@@ -3430,16 +3482,38 @@ def serial_file(qemu_argv: list[str]) -> Path | None:
     return None
 
 
+# Where a file QEMU writes while it runs is kept until the boot ends. QEMU
+# writes COM1's log and a screendump with its big lock held, so a write that
+# waits for a busy disk stops every vCPU and the input devices with it. As
+# harland's tools/live_dir.sh, which the shell boots use.
+MEMORY_DIR = Path(os.environ.get("LIVE_RAM", "/dev/shm"))
+
+
+def memory_dir() -> Path | None:
+    """A new directory in memory, the caller's to remove; None, with a line
+    that says so, on a host with no MEMORY_DIR to write."""
+    try:
+        return Path(tempfile.mkdtemp(prefix="rz-live.", dir=MEMORY_DIR))
+    except OSError:
+        print(f"live files on disk: cannot write {MEMORY_DIR}; a wait can be the host's disk")
+        return None
+
+
 class SerialTail:
     """COM1's log as the guest writes it, each whole line stamped with the
     host's monotonic second it was read. Removes the log first: QEMU writes
-    a new one, and an old boot's lines must not fire anything."""
+    a new one, and an old boot's lines must not fire anything. Until close,
+    which puts it at `path`, the log is in memory (MEMORY_DIR) behind a
+    link there."""
 
     POLL_S = 0.005
 
     def __init__(self, path: Path):
         self._path = path
         path.unlink(missing_ok=True)
+        self._memory = memory_dir()
+        if self._memory is not None:
+            path.symlink_to(self._memory / path.name)
         self._lines: list[tuple[float, str]] = []
         # Reentrant, so an action fired under it may read the lines.
         self._lock = threading.RLock()
@@ -3525,6 +3599,13 @@ class SerialTail:
     def close(self) -> None:
         self._stop.set()
         self._thread.join()
+        if self._memory is not None:
+            written = self._memory / self._path.name
+            self._path.unlink(missing_ok=True)
+            if written.exists():
+                shutil.copyfile(written, self._path)
+            shutil.rmtree(self._memory, ignore_errors=True)
+            self._memory = None
 
 
 def splash_burst(keys: str) -> list[dict]:
@@ -4051,6 +4132,9 @@ def watch(args: argparse.Namespace) -> int:
     # path with no file.
     marker_shot = shots / SPLASH_MARKER_SHOT
     marker_shot.unlink(missing_ok=True)
+    # Where the loop dumps the screen each turn.
+    shot_memory = memory_dir()
+    shot = (shot_memory or shots) / "shot.ppm"
     try:
         with open(shots / "qemu.out", "wb") as qemu_out:
             qemu = subprocess.Popen(
@@ -4062,6 +4146,8 @@ def watch(args: argparse.Namespace) -> int:
     except OSError as e:
         if tail is not None:
             tail.close()
+        if shot_memory is not None:
+            shutil.rmtree(shot_memory, ignore_errors=True)
         print(f"SETUP ERROR: QEMU could not be started: {e}", file=sys.stderr)
         return EXIT_SETUP
 
@@ -4155,7 +4241,6 @@ def watch(args: argparse.Namespace) -> int:
                 break
             # Read before the screendump: a login up by then is on it.
             login_was_up = tail is not None and phase == "splash" and tail.wait_for(LOGIN_MARKER, 0)
-            shot = shots / "shot.ppm"
             shot.unlink(missing_ok=True)
             with timeline.dump():
                 from_host = False
@@ -4898,6 +4983,7 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "chord-back", shot, text)
                     print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
                     if has_tablet:
+                        flick_from = len(tail.lines()) if tail else 0
                         host_wait = QemuSampler(qemu.pid)
                         flick_sends = flick(qmp, width, height, rects)
                         print(f"FLICK sent {len(flick_sends)} moves between the top and bottom rows "
@@ -4916,37 +5002,44 @@ def watch(args: argparse.Namespace) -> int:
             # inside the pointer's budget.
             if phase == "flick-settled":
                 rects = tiled_rects("rows", 3, width, height)
-                report = flick_report([line for _, line in tail.lines()]) if tail else None
+                parts = flick_parts([line for _, line in tail.lines()[flick_from:]]) if tail else []
+                waited = time.monotonic() - phase_at
                 focused = tiles_problem(width, height, rgb, "rows", rects, 2) is None
-                if focused and (tail is None or report is not None):
+                if focused and (tail is None or flick_done(parts, len(flick_sends), waited)):
                     save(shots, "flick", shot, text)
-                    if host_wait is not None:
-                        host_wait.close()
-                    if report is not None:
-                        moves, frames, mean, slowest, over, budget = report
+                    flick_until = time.monotonic()
+                    host_wait.close()
+                    if parts:
+                        whole = flick_whole([report for report, _ in parts])
+                        moves, frames, mean, slowest, over, budget = whole
                         print(f"FLICK {moves} moves, {frames} arrow frames, mean {mean}us, "
-                              f"slowest {slowest}us, {over} over {budget}us")
-                        detail = flick_detail([line for _, line in tail.lines()])
-                        late_held = ([] if detail is None
-                                     else flick_host_held(detail, flick_sends, host_wait.wait))
+                              f"slowest {slowest}us, {over} over {budget}us"
+                              + (f", reported in {len(parts)} pieces" if len(parts) > 1 else ""))
+                        held = flick_parts_held(parts, flick_sends, host_wait.wait)
+                        late_held = [late for part in held for late in part]
                         print(flick_host_line(host_wait, flick_sends, late_held, budget))
-                        if detail is not None:
-                            (shots / "flick-host.txt").write_text(
-                                flick_host_table(detail, late_held, budget))
-                        problem = flick_verdict(report, late_held)
-                        if problem is not None:
+                        (shots / "flick-host.txt").write_text("".join(
+                            flick_host_table(detail, part, budget)
+                            for (_, detail), part in zip(parts, held)))
+                        problem = flick_verdict(whole, late_held)
+                        unjudged = host_held_unjudged(
+                            host_wait.wait.held(flick_sends[0], flick_until), flick_until - flick_sends[0])
+                        if problem is not None and unjudged is not None and frames > 0:
+                            print(f"pointer flick INCONCLUSIVE: {unjudged}: {problem}")
+                        elif problem is not None:
                             why = f"the pointer stuttered in the flick: {problem}"
                             break
                     print("FLICK focus ended on the pane under the pointer")
                     pointer_to(qmp, width, height, *row_gap_grip(width, height))
                     phase_at = time.monotonic()
                     phase = "drag-hover"
-                elif time.monotonic() - phase_at > FLICK_TIMEOUT_S:
-                    if host_wait is not None:
-                        host_wait.close()
+                elif waited > FLICK_TIMEOUT_S:
+                    host_wait.close()
                     save(shots, "flick-unsettled", shot, text)
+                    told = sum(report[0] for report, _ in parts)
                     why = ("after the flick the focus was not on the pane under the pointer"
-                           if not focused else "the session never reported the flick")
+                           if not focused
+                           else f"the session reported {told} of the flick's {len(flick_sends)} moves")
                     break
                 time.sleep(0.1)
                 continue
@@ -6183,10 +6276,8 @@ def watch(args: argparse.Namespace) -> int:
                     else:
                         print("BUILD FLICK not counted: the build ended before it did")
                         parts = []
-                    first = 0
-                    for (moves, frames, mean, slowest, over, budget), detail in parts:
-                        late_held = flick_host_held(detail, flick_sends[first:], host_wait.wait)
-                        first += moves
+                    held = flick_parts_held(parts, flick_sends, host_wait.wait)
+                    for ((moves, frames, mean, slowest, over, budget), _), late_held in zip(parts, held):
                         build_flicks.append(((moves, frames, mean, slowest, over, budget), late_held))
                         print(f"BUILD FLICK {flicked}: {moves} moves, {frames} arrow frames, "
                               f"mean {mean}us, slowest {slowest}us, {over} over {budget}us")
@@ -6690,12 +6781,11 @@ def watch(args: argparse.Namespace) -> int:
                 why = "pass"
                 break
             time.sleep(0.15)
-        if rc != 0 and (shots / "shot.ppm").exists():
-            last = shots / "shot.ppm"
-            width, height, rgb = fbcon_screen.read_ppm(last.read_bytes())
+        if rc != 0 and shot.exists():
+            width, height, rgb = fbcon_screen.read_ppm(shot.read_bytes())
             face = faces["LARGE" if width > large_at else "SMALL"]
             lines = decode(width, height, rgb, face)
-            save(shots, "last", last, sample_text(width, height, rgb) + "\n" + "\n".join(lines))
+            save(shots, "last", shot, sample_text(width, height, rgb) + "\n" + "\n".join(lines))
     except (OSError, ConnectionError, ValueError) as e:
         why = f"{type(e).__name__}: {e}"
     finally:
@@ -6714,6 +6804,10 @@ def watch(args: argparse.Namespace) -> int:
             tail.close()
         if host_wait is not None:
             host_wait.close()
+        if shot_memory is not None:
+            if shot.exists():
+                shutil.copyfile(shot, shots / "shot.ppm")
+            shutil.rmtree(shot_memory, ignore_errors=True)
         print(timeline.report(shots))
 
     if rc != 0:

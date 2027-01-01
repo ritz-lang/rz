@@ -1285,7 +1285,11 @@ stage_serial() {
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a wrong password was denied, harland logged in, exit logged out, and the login came back in the same process (pid $(login_pids "$log" | head -1))"
     echo "PASS: Alt+Tab repaints only the two rims"
-    echo "PASS: the arrow kept up with a 20 Hz pointer flick between two panes"
+    if printf '%s\n' "$out" | grep -q '^pointer flick INCONCLUSIVE: '; then
+        echo "PASS: the focus followed a 20 Hz pointer flick between two panes; the arrow's pace was not judged (pointer flick INCONCLUSIVE above says why)"
+    else
+        echo "PASS: the arrow kept up with a 20 Hz pointer flick between two panes"
+    fi
     echo "PASS: rz, ssh, scp, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: the kernel scanned the session out on the virtio-gpu at ${GOP_WIDTH}x${GOP_HEIGHT}"
     echo "Indium first frame, serial file: $(frame_time "$out")s"
