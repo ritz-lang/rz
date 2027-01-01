@@ -1734,6 +1734,44 @@ fn may_close(slot: i64) -> bool
         Host => has_turn(g_fds.host_of(slot))
         Empty | Stdio | Pipe | Socket | Synth | Epoll | Object => true
 
+# The host's lseek of `host`: the new position, or its errno.
+fn host_seek(host: i64, offset: i64, whence: i64) -> Result<u64, i64>
+    let at: i64 = hypercall(NATIVE_LSEEK, host, offset, whence, 0)
+    if at < 0 then Err(at) else Ok(at as u64)
+
+# The position of host file `host`, or the host's errno.
+fn host_position(host: i64) -> Result<u64, i64>
+    match g_cache.places.known(host)
+        Some(at) => Ok(at)
+        None => host_seek(host, 0, SEEK_CUR)
+
+# The host is about to use its own position of `host`, and may move it: give
+# it the one lxk's reads left. A host call that puts the position back where
+# it found it needs no settling.
+fn settle_position(host: i64) -> Result<(), i64>
+    match g_cache.places.owed(host)
+        Some(at) =>
+            let _placed: u64 = host_seek(host, at as i64, SEEK_SET)?
+        None => pass
+    g_cache.places.forget(host)
+    Ok(())
+
+# lseek(2) of host file `host`, `whence` a valid one.
+fn seek_host(host: i64, offset: i64, whence: i64) -> Result<u64, i64>
+    if whence == SEEK_CUR
+        if offset == 0
+            return host_position(host)
+        settle_position(host)?
+    let at: u64 = host_seek(host, offset, whence)?
+    g_cache.places.told(host, at)
+    Ok(at)
+
+# A position as a call returns it.
+fn position_result(got: Result<u64, i64>) -> i64
+    match got
+        Ok(at) => at as i64
+        Err(e) => e
+
 # Make a call on host file `host` that does not wait for the disk: `n` bytes
 # at guest-physical `gpa`, at `at` in the file or, for -1, at its position.
 # Its result, or None when the task waits: its call then runs again and comes
@@ -1769,6 +1807,10 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
             let ticket: u64 = match take_turn(host)
                 Some(t) => t
                 None => return None
+            if at < 0 and kind != HostCall.Sync
+                match settle_position(host)
+                    Ok(_) => pass
+                    Err(e) => return Some(e)
             FileCall {
                 host: host, fd: -1, kind: kind, len: n, at: at, end: CallEnd.Asked, ticket: ticket
             }
@@ -1871,6 +1913,9 @@ fn file_call_here(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> i64
         Write => NATIVE_WRITE
         Sync => return hypercall(NATIVE_FSYNC, host, 0, 0, 0)
     if at < 0
+        match settle_position(host)
+            Ok(_) => pass
+            Err(e) => return e
         return hypercall(op, host, gpa as i64, n as i64, 0)
     let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
     if was < 0
@@ -1959,7 +2004,7 @@ struct RaRead
     at: ReadAt
 
 # Whether a read names its offset or moves the descriptor's position. The runs
-# are read at an offset, so a read at the position seeks past what it took.
+# are read at an offset, so lxk moves the position itself (lib.hostpos).
 enum ReadAt
     Offset
     Position
@@ -2043,10 +2088,9 @@ fn cached_read(host: i64, buf: UserBuf, done: u64, want: u64, at: Option<u64>) -
                 return RaStep.Pass
             start + done
         None =>
-            let pos: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
-            if pos < 0
-                return RaStep.Pass
-            pos as u64
+            match host_position(host)
+                Ok(pos) => pos
+                Err(_) => return RaStep.Pass        # a stream
     let read = RaRead { host: host, file: file, off: off, at: place }
     let now: Check = ra_now()
     match g_ra.find(file, off, want)
@@ -2100,11 +2144,7 @@ fn served(read: @RaRead, buf: UserBuf, done: u64, n: u64) -> RaStep
     g_ra.note_read(read.file, read.off, copied)
     match read.at
         Offset => pass
-        Position =>
-            let past: i64 = (read.off + copied) as i64
-            let pos: i64 = hypercall(NATIVE_LSEEK, read.host, past, SEEK_SET, 0)
-            if pos < 0
-                return RaStep.Failed(pos)
+        Position => g_cache.places.moved(read.host, read.off + copied)
     RaStep.Served(copied)
 
 # How a transfer waits.
@@ -3738,6 +3778,7 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
         return directory_prefix(fd, va, count, g_path, n)
     var raw: [4096]u8
     let room: i64 = if count > PAGE then raw.len else count as i64
+    g_cache.places.forget(host)         # the host moves it
     let got: i64 = hypercall(NATIVE_GETDENTS, host, @raw[0] as i64, room, 0)
     if got <= 0
         return got
@@ -5525,7 +5566,7 @@ fn linux_sysinfo(va: u64) -> i64
     0
 
 # The new file offset, or an errno. A pipe, a terminal and a synthesized
-# file have no offset. The host descriptor's position is the one reads use.
+# file have no offset.
 fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
@@ -5541,7 +5582,7 @@ fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
                 return ENODEV
             if not has_turn(host)
                 return 0
-            hypercall(NATIVE_LSEEK, host, offset as i64, whence as i64, 0)
+            position_result(seek_host(host, offset as i64, whence as i64))
 
 fn cwd_fd() -> u64
     AT_FDCWD as u64
@@ -6592,9 +6633,11 @@ fn lock_base(slot: i64, from: LockFrom) -> Result<u64, i64>
         LockFrom.Start => return Ok(0)
         LockFrom.Position | LockFrom.End => pass
     let host: i64 = g_fds.host_of(slot)
+    if from == LockFrom.Position
+        return host_position(host)
     let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
-    if was < 0 or from == LockFrom.Position
-        return if was < 0 then Err(was) else Ok(was as u64)
+    if was < 0
+        return Err(was)
     let end: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_END, 0)
     let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
     if end < 0 or back < 0
@@ -20906,7 +20949,7 @@ fn size_limited(slot: i64, count: u64, at: Option<u64>) -> WriteLimit
             let now: i64 = if g_fds.appends(slot)
                 host_size(host)
             else
-                hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+                position_result(host_position(host))
             if now < 0
                 return WriteLimit.Bytes(count)
             if (now as u64) < done then 0 else (now as u64) - done
@@ -21346,7 +21389,7 @@ fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64) -> i64
 # Where a sendfile reads: the descriptor's position, or the user's offset.
 fn sendfile_start(host: i64, offset: u64) -> i64
     if offset == 0
-        return hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+        return position_result(host_position(host))
     match load_user_u64(offset)
         Ok(value) => if (value as i64) < 0 then EINVAL else value as i64
         Err(e) => e
@@ -21388,7 +21431,7 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
         if start < 0
             return start
     let moved: i64 = if offset == 0
-        hypercall(NATIVE_LSEEK, host, start + done, SEEK_SET, 0)
+        position_result(seek_host(host, start + done, SEEK_SET))
     else
         store_user_u64(offset, (start + done) as u64)
     if moved < 0 then moved else done
@@ -21525,7 +21568,7 @@ fn copy_start(end: @CopyEnd) -> Option<u64>
         None =>
             if not has_turn(end.host)
                 return None
-            Some(hypercall(NATIVE_LSEEK, end.host, 0, SEEK_CUR, 0) as u64)
+            Some(position_result(host_position(end.host)) as u64)
 
 # Copy up to `count` bytes, going on from write_done. The count, or an errno
 # when none was copied.
@@ -21571,7 +21614,7 @@ fn copy_piece(from: @CopyEnd, to: @CopyEnd, done: u64, left: u64) -> Option<i64>
     let kept: i64 = if wrote < 0 then 0 else wrote
     if from.va == 0 and kept < (read as i64)
         # The position goes back over what was read and not written.
-        let _ = hypercall(NATIVE_LSEEK, from.host, kept - (read as i64), SEEK_CUR, 0)
+        let _ = seek_host(from.host, kept - (read as i64), SEEK_CUR)
     Some(wrote)
 
 # Whether the guest may read `n` bytes at `va`.

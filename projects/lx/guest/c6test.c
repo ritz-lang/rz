@@ -3903,6 +3903,297 @@ static void test_read_ahead_coherence(void) {
     sys1(SYS_unlink, path);
 }
 
+/* Reads at the position that lxk's read-ahead runs serve move it in lxk
+ * alone. Each row reads some pages in order, then uses the position in one
+ * other way, which must see it where the reads left it. */
+#define POS_PAGES 40
+
+/* The child of a fork reads the next page of `fd`: its first byte. */
+static int ra_child_next(i64 fd) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, ra_next(fd));
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return (status >> 8) & 0xff;
+}
+
+static void test_read_position_shared(const char *path) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    int seen = ra_in_order(fd, 0, 3, '0');
+    i64 twin = sys1(SYS_dup, fd);
+    char c = ra_next(twin);
+    char d = ra_next(fd);
+    check("position: a dup reads on from it and moves it", seen == 3 && c == '3' && d == '4', c);
+
+    c = ra_child_next(fd);
+    d = ra_next(fd);
+    check("position: a forked child reads on from it and moves it", c == '5' && d == '6', c);
+
+    i64 own = sys3(SYS_open, path, 0, 0);
+    c = ra_next(own);
+    d = ra_next(fd);
+    check("position: another open has its own", c == '0' && d == '7', c);
+    sys1(SYS_close, own);
+
+    sys1(SYS_close, fd);
+    c = ra_next(twin);
+    check("position: a dup keeps it when the first descriptor closes", c == '8', c);
+    sys1(SYS_close, twin);
+
+    fd = sys3(SYS_open, path, 0, 0);
+    c = ra_next(fd);
+    check("position: a descriptor's number opened again starts at 0", c == '0', c);
+    sys1(SYS_close, fd);
+}
+
+static void test_read_position_seeks(const char *path) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    int seen = ra_in_order(fd, 0, 3, '0');
+    i64 r = sys3(SYS_lseek, fd, 0, 1);
+    check("position: lseek tells it", seen == 3 && r == 3 * RA_PAGE, r);
+    r = sys3(SYS_lseek, fd, RA_PAGE, 1);
+    char c = ra_next(fd);
+    check("position: lseek moves on from it", r == 4 * RA_PAGE && c == '4', r);
+    r = sys3(SYS_lseek, fd, -6 * RA_PAGE, 1);
+    c = ra_next(fd);
+    check("position: a refused lseek leaves it", r == -22 && c == '5', r);
+    r = sys3(SYS_lseek, fd, -RA_PAGE, 2);
+    c = ra_next(fd);
+    check("position: lseek from the end moves it", r == (POS_PAGES - 1) * RA_PAGE
+          && c == '0' + POS_PAGES - 1, r);
+
+    sys3(SYS_lseek, fd, 0, 0);
+    seen = ra_in_order(fd, 0, 2, '0');
+    char page[RA_PAGE];
+    r = sys4(SYS_pread64, fd, page, RA_PAGE, 9 * RA_PAGE);
+    c = ra_next(fd);
+    check("position: pread leaves it", seen == 2 && r == RA_PAGE && page[0] == '9' && c == '2', c);
+    sys1(SYS_close, fd);
+}
+
+/* A read of a whole run goes to the host itself, at the host's position. */
+static void test_read_position_large(const char *path) {
+    static char big[32 * RA_PAGE];
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    int seen = ra_in_order(fd, 0, 2, '0');
+    i64 r = sys3(SYS_read, fd, big, sizeof big);
+    char c = ra_next(fd);
+    check("position: a large read starts at it and moves it",
+          seen == 2 && r == (i64)sizeof big && big[0] == '2' && c == '0' + 34, big[0]);
+    sys1(SYS_close, fd);
+}
+
+static void test_read_position_writes(void) {
+    static const char path[] = "/tmp/c6-pos-w";
+    i64 fd = sys3(SYS_open, path, 01102, 0644);
+    ra_write_pages(fd, 8, 'a', 1);
+    sys3(SYS_lseek, fd, 0, 0);
+    int seen = ra_in_order(fd, 0, 2, 'a');
+    i64 r = sys3(SYS_write, fd, "W", 1);
+    i64 at = sys3(SYS_lseek, fd, 0, 1);
+    char page[RA_PAGE];
+    sys4(SYS_pread64, fd, page, RA_PAGE, 2 * RA_PAGE);
+    check("position: a write goes at it and moves it",
+          seen == 2 && r == 1 && at == 2 * RA_PAGE + 1 && page[0] == 'W' && page[1] == 'c', at);
+    sys1(SYS_close, fd);
+
+    i64 app = sys3(SYS_open, path, 02 | O_APPEND_, 0);
+    sys3(SYS_lseek, app, 0, 0);
+    seen = ra_in_order(app, 0, 2, 'a');
+    r = sys3(SYS_write, app, "E", 1);
+    at = sys3(SYS_lseek, app, 0, 1);
+    sys4(SYS_pread64, app, page, 1, 8 * RA_PAGE);
+    check("position: an O_APPEND write goes at the end and leaves it there",
+          seen == 2 && r == 1 && at == 8 * RA_PAGE + 1 && page[0] == 'E', at);
+    sys3(SYS_lseek, app, 3 * RA_PAGE, 0);
+    char c = ra_next(app);
+    check("position: an O_APPEND descriptor reads where it seeks", c == 'd', c);
+    sys1(SYS_close, app);
+    sys1(SYS_unlink, path);
+}
+
+static void test_read_position_copy(const char *path) {
+    static const char to[] = "/tmp/c6-pos-c";
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    i64 out = sys3(SYS_open, to, 01102, 0644);
+    int seen = ra_in_order(fd, 0, 2, '0');
+    i64 r = sys6(SYS_copy_file_range, fd, 0, out, 0, RA_PAGE, 0);
+    char page[RA_PAGE];
+    page[0] = 0;
+    sys4(SYS_pread64, out, page, RA_PAGE, 0);
+    char c = ra_next(fd);
+    check("position: copy_file_range reads at it and moves it",
+          seen == 2 && r == RA_PAGE && page[0] == '2' && c == '3', c);
+    sys1(SYS_close, out);
+    sys1(SYS_close, fd);
+
+    /* Pages 2 on, from the position, to page 0 and then onto themselves. */
+    i64 w = sys3(SYS_open, to, 01102, 0644);
+    ra_write_pages(w, 4, 'a', 1);
+    i64 in = sys3(SYS_open, to, 0, 0);
+    seen = ra_in_order(in, 0, 2, 'a');
+    i64 onto = 2 * RA_PAGE;
+    i64 met = sys6(SYS_copy_file_range, in, 0, w, (i64)&onto, RA_PAGE, 0);
+    i64 start = 0;
+    r = sys6(SYS_copy_file_range, in, 0, w, (i64)&start, RA_PAGE, 0);
+    check("position: copy_file_range compares ranges from it",
+          seen == 2 && met == -EINVAL && r == RA_PAGE, r);
+    sys1(SYS_close, in);
+    sys1(SYS_close, w);
+    sys1(SYS_unlink, to);
+}
+
+/* The start of the lock another process holds on `fd`'s file, in pages. */
+static int ra_child_lock_page(i64 fd) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct flock64 held = {1, 0, 0, 0, 0};
+        i64 r = sys3(SYS_fcntl, fd, F_GETLK_, &held);
+        sys1(SYS_exit, r == 0 ? held.start / RA_PAGE : 99);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return (status >> 8) & 0xff;
+}
+
+/* A child that may write ten bytes past page 2: how many of a hundred
+ * written at `fd`'s position go. */
+static int ra_child_limited_write(i64 fd) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        u64 lim[2] = {2 * RA_PAGE + 10, 2 * RA_PAGE + 10};
+        sys4(SYS_prlimit64, 0, RLIMIT_FSIZE, lim, 0);
+        char text[100] = {0};
+        sys1(SYS_exit, sys3(SYS_write, fd, text, sizeof text));
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return (status >> 8) & 0xff;
+}
+
+static void test_read_position_limits(const char *path) {
+    i64 fd = sys3(SYS_open, path, 02, 0);
+    int seen = ra_in_order(fd, 0, 2, '0');
+    struct flock64 here = {1, 1, 0, 1, 0};
+    i64 r = sys3(SYS_fcntl, fd, F_SETLK_, &here);
+    int page = ra_child_lock_page(fd);
+    check("position: a lock from it starts there", seen == 2 && r == 0 && page == 2, page);
+    int wrote = ra_child_limited_write(fd);
+    check("position: RLIMIT_FSIZE counts from it", wrote == 10, wrote);
+    sys1(SYS_close, fd);
+}
+
+static void test_read_position_sendfile(const char *path) {
+    static const char to[] = "/tmp/c6-pos-s";
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    i64 out = sys3(SYS_open, to, 01102, 0644);
+    int seen = ra_in_order(fd, 0, 2, '0');
+    i64 r = sys4(SYS_sendfile, out, fd, 0, RA_PAGE);
+    char page[RA_PAGE];
+    page[0] = 0;
+    sys4(SYS_pread64, out, page, RA_PAGE, 0);
+    char c = ra_next(fd);
+    check("position: sendfile reads at it and moves it",
+          seen == 2 && r == RA_PAGE && page[0] == '2' && c == '3', c);
+
+    /* The target's position is the one its own reads left. */
+    ra_write_pages(out, 3, 'p', 1);
+    sys3(SYS_lseek, out, 0, 0);
+    c = ra_next(out);
+    r = sys4(SYS_sendfile, out, fd, 0, RA_PAGE);
+    sys4(SYS_pread64, out, page, RA_PAGE, RA_PAGE);
+    check("position: sendfile writes at the target's", c == '2' && r == RA_PAGE && page[0] == '4',
+          page[0]);
+    sys1(SYS_close, out);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, to);
+}
+
+#define SYS_io_uring_setup 425
+#define SYS_io_uring_enter 426
+#define RING_OFF_CQ 0x8000000
+#define RING_OFF_SQES 0x10000000
+#define RING_READ 22
+
+static u32 *ring_word(char *ring, u32 at) {
+    return (u32 *)(ring + at);
+}
+
+/* A one-entry io_uring reads `n` bytes at `fd`'s own position into `to`: the
+ * completion's result. struct io_uring_params gives the offsets, in words. */
+static i64 ring_read_here(i64 fd, char *to, i64 n) {
+    u32 params[30] = {0};
+    i64 ring = sys2(SYS_io_uring_setup, 1, params);
+    if (ring < 0) {
+        return ring;
+    }
+    char *asked = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, 0);
+    char *done = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, RING_OFF_CQ);
+    u64 *sqe = (u64 *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, RING_OFF_SQES);
+    const u32 *sq = params + 10;
+    const u32 *cq = params + 20;
+    i64 got = -1;
+    if ((i64)asked > 0 && (i64)done > 0 && (i64)sqe > 0) {
+        sqe[0] = RING_READ | ((u64)fd << 32);
+        sqe[1] = (u64)-1;
+        sqe[2] = (u64)to;
+        sqe[3] = (u64)n;
+        *ring_word(asked, sq[6]) = 0;
+        *(volatile u32 *)ring_word(asked, sq[1]) = 1;
+        sys6(SYS_io_uring_enter, ring, 1, 1, 1, 0, 0);
+        got = *(volatile int *)(done + cq[5] + 8);
+    }
+    sys2(SYS_munmap, asked, RA_PAGE);
+    sys2(SYS_munmap, done, RA_PAGE);
+    sys2(SYS_munmap, sqe, RA_PAGE);
+    sys1(SYS_close, ring);
+    return got;
+}
+
+static void test_read_position_ring(const char *path) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    int seen = ra_in_order(fd, 0, 2, '0');
+    static char page[RA_PAGE];
+    i64 r = ring_read_here(fd, page, RA_PAGE);
+    char c = ra_next(fd);
+    check("position: an io_uring read starts at it and moves it",
+          seen == 2 && r == RA_PAGE && page[0] == '2' && c == '3', r);
+    sys1(SYS_close, fd);
+}
+
+static void test_directory_position(void) {
+    static char list[RA_PAGE];
+    i64 dir = sys3(SYS_open, "/tmp", O_DIRECTORY_, 0);
+    i64 r = sys3(SYS_lseek, dir, 0, 0);
+    i64 n;
+    i64 listed = 0;
+    while ((n = sys3(SYS_getdents64, dir, list, sizeof list)) > 0) {
+        listed += n;
+    }
+    i64 at = sys3(SYS_lseek, dir, 0, 1);
+    check("position: listing a directory moves it", r == 0 && listed > 0 && at > 0, at);
+    sys1(SYS_close, dir);
+}
+
+static void test_read_position(void) {
+    static const char path[] = "/tmp/c6-pos";
+    i64 w = sys3(SYS_open, path, 01102, 0644);
+    ra_write_pages(w, POS_PAGES, '0', 1);
+    sys1(SYS_close, w);
+    test_read_position_shared(path);
+    test_read_position_seeks(path);
+    test_read_position_large(path);
+    test_read_position_writes();
+    test_read_position_sendfile(path);
+    test_read_position_copy(path);
+    test_read_position_ring(path);
+    test_read_position_limits(path);
+    test_directory_position();
+    sys1(SYS_unlink, path);
+}
+
 /* A page of initialised data that is a whole page of the file: lxk keeps
  * it in its page cache between execs and maps it copy-on-write. */
 static volatile char kept_page[4096] __attribute__((aligned(4096))) = {1, 2, 3};
@@ -9912,6 +10203,7 @@ int main(void) {
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();
+    test_read_position();
     test_kept_program_pages();
     test_wide_program();
     test_file_calls();
