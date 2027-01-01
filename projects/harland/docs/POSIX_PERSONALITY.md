@@ -325,7 +325,7 @@ pub enum SyscallGroup: u64
 `Was` is the discriminant this value replaced. `Value` is the live
 number, `(group << 8) | index`.
 
-File (group 1), 36 calls:
+File (group 1), 37 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -365,6 +365,7 @@ File (group 1), 36 calls:
 | WriteNow | — | 34 | 0x122 |
 | ReadNow | — | 35 | 0x123 |
 | FileStart | — | 36 | 0x124 |
+| FirstLink | — | 37 | 0x125 |
 
 `WriteNow(fd, buf, len)` is `Write` that never waits for room: a pipe or a
 pty with none is `-EAGAIN`, one with too little takes what fits, and any

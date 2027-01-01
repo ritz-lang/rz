@@ -38,7 +38,7 @@ import fs.syscall {
     fs_pty_winsize, fs_pty_set_winsize, fs_sync, sys_fsync, sys_ftruncate, sys_link,
     sys_chmod, sys_fchmod, sys_set_modified, SetModified, fs_fd_flags, fs_set_fd_flags
 }
-import fs.kfs { kfs_symlink, kfs_readlink }
+import fs.kfs { FoundLink, kfs_first_link, kfs_symlink, kfs_readlink }
 import fs.passage_tree { tree_passage_names }
 import fs.statfs { sys_statfs, Statfs }
 import syscall.runtime.fileio { dir_entries, fd_read_to, fd_write_from, listing_room }
@@ -48,14 +48,15 @@ import syscall.runtime.pipe {
 import syscall.runtime.pty { pty_read_now, pty_read_wait, pty_write_wait, pty_write_now, pty_changed }
 import tty.pty { PtyWinsize }
 import ritzlib.gvec { Vec }
-import ritzlib.span { span_from_ptr, span_from_vec }
+import ritzlib.span { span_from_ptr, span_from_strview, span_from_vec }
 import fs.stat { Stat, stat_at, stat_null, stat_of_pool_entry, stat_passage }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno, errno_rc }
 import goliath.path { GOLIATH_PATH_MAX }
 import syscall.runtime.upath {
-    UserPath, user_cstr_in, user_cstr_raw, user_path_following, user_path_in, user_text_raw,
+    UserPath, user_cstr_in, user_cstr_raw, user_path_exact, user_path_following, user_path_in,
+    user_text_raw,
 }
 import fs.links { Follow }
 import syscall.runtime.process { current_pid }
@@ -530,6 +531,74 @@ fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> Path
     for i in 0..n
         out[i] = target.get(i)
     PathAttempt { forward: false, value: n }
+
+# A FirstLink answer's shift for the link's end; its target's length is
+# below it.
+const LINK_END_SHIFT: i64 = 32
+
+# first_link(path, path_len, buf, buf_len): the first symbolic link on
+# `path`, which must be absolute and normal, its last name included. 0 when
+# it holds none, or leaves the tree first; else the offset in `path` where
+# the link's name ends, shifted LINK_END_SHIFT, plus the length of its
+# target, written to `buf`. NameTooLong when the target does not fit.
+# Reading a link needs READ there, and asking READ at `path`. The answer
+# says what was there, never what a later call will find.
+pub fn sys_first_link_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
+        klog("[syscall] first_link denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    if cpu_index() == PROC_BSP_CPU
+        return first_link_body(rdi, rsi, rdx, r10, true).value
+    if not kfs_publish_enter()
+        return first_link_forward(rdi, rsi, rdx, r10)
+    let attempt: PathAttempt = first_link_body(rdi, rsi, rdx, r10, false)
+    kfs_publish_leave()
+    if attempt.forward
+        return first_link_forward(rdi, rsi, rdx, r10)
+    attempt.value
+
+# Move this AP first_link to the BSP and answer there, as readlink_forward.
+fn first_link_forward(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    forwards_note_late(Syscall.FirstLink as u64, cpu_index(), forwards_caller())
+    sched_forward()
+    let value: i64 = first_link_body(rdi, rsi, rdx, r10, true).value
+    sched_return_home()
+    value
+
+# first_link's answer. On the BSP (`here`) a pool path with no link is
+# stat'ed and kept, so an AP's next ask of it is answered there.
+fn first_link_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, here: bool) -> PathAttempt
+    # On the stack, as stat_body's.
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let names: u64 = kfs_pool_names()
+    let path: StrView = match user_path_exact(rdi, rsi, @path_buf)
+        Ok(p) => p
+        Err(e) => return PathAttempt { forward: false, value: e as i64 }
+    if not cap_ns_allows(current_pid(), path, CAP_RIGHT_READ)
+        return PathAttempt { forward: false, value: Errno.Perm as i64 }
+    var target_buf: [GOLIATH_PATH_MAX]u8
+    let found: Option<FoundLink> = match kfs_first_link(path, @target_buf)
+        Ok(answer) => answer
+        Err(e) => return refused_or_forward(e, here)
+    match found
+        Some(link) => PathAttempt { forward: false, value: link_to_user(path, @link, rdx, r10) }
+        None =>
+            if here and kfs_is_durable(path)
+                kfs_pool_keep(path, kfs_pool_stat(path), names)
+            PathAttempt { forward: false, value: 0 }
+
+# first_link's answer for `link` on `path`, its target written to the
+# caller's `buf`, `len` bytes.
+fn link_to_user(path: StrView, link: @FoundLink, buf: u64, len: u64) -> i64
+    if not cap_ns_allows(current_pid(), path.take(link.end), CAP_RIGHT_READ)
+        return Errno.Perm as i64
+    let n: i64 = link.target.len
+    if n as u64 > len
+        return Errno.NameTooLong as i64
+    if uptr_check_write(buf as *u8, n as u64) != 0
+        return Errno.Fault as i64
+    span_from_ptr<u8>(buf as *u8, n).copy_from(span_from_strview(link.target))
+    (link.end << LINK_END_SHIFT) | n
 
 # ftruncate(fd, length): Linux's number and ABI. The resize writes
 # the namespace, so it needs CAP_RIGHT_WRITE.

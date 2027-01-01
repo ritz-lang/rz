@@ -186,6 +186,12 @@ pub fn names_parent(path: StrView) -> bool
         rest = rest.skip(slash + 1)
     false
 
+# Where the name after offset `from` of the normalised absolute path `path`
+# ends; `from` is where a name ends, or 1 for the first one's directory `/`.
+pub fn name_end(path: StrView, from: i64) -> i64
+    let start: i64 = if from <= 1 then 1 else from + 1
+    start + path.skip(start).find_byte('/')
+
 # One bind: the guest directory `guest` is the host directory `host`.
 pub struct Bound
     guest: PathBuf
@@ -223,6 +229,22 @@ impl Binds
     # The bind whose host directory holds `stored`, the deepest when two do.
     fn by_host(self: @Binds, stored: StrView) -> Option<i64>
         self.deepest(stored, BindSide.Host)
+
+    # How much of the normalised guest path `path` the host holds as one run
+    # of names after the one at `from`, where a name starts: up to the next
+    # bind's directory. That directory itself is a run of its own, since
+    # the host may call it by another name.
+    pub fn run_end(self: @Binds, path: StrView, from: i64) -> i64
+        let first: i64 = name_end(path, from)
+        var end: i64 = path.len
+        for k in 0..self.len
+            let dir: StrView = self.at[k].guest.view()
+            if dir.len < first or not path_holds(dir, path)
+                continue
+            let before: i64 = if dir.len == first then first else dir.rfind("/")
+            if before < end
+                end = before
+        end
 
     fn deepest(self: @Binds, path: StrView, side: BindSide) -> Option<i64>
         var best: Option<i64> = None
@@ -283,12 +305,25 @@ pub fn link_destination(link: StrView, target: StrView) -> Result<PathBuf, PathE
         return Err(PathError.NoCwd)
     guest_absolute(link.take(slash + 1), target)
 
-# Reads one guest link. lxk's asks the host; a test's is a table.
+# What a LinkReader found ahead on a path.
+pub enum LinkAhead
+    Clear(i64)          # no name that ends at or before this offset is a link
+    At(LinkAt)          # the first link
+
+# A link on a path: the offset where its name ends, and its target as the
+# guest sees it. The view is the reader's and holds until its next
+# first_link.
+pub struct LinkAt
+    end: i64
+    target: StrView
+
+# Finds the links on a guest path. lxk's asks the host; a test's is a table.
 pub trait LinkReader
-    # The target of the link at the absolute guest path `guest`, as the
-    # guest sees it; None when `guest` is no link. The view is the reader's
-    # and holds until its next read_link.
-    fn read_link(self: @&Self, guest: StrView) -> Option<StrView>
+    # What is ahead on the absolute, normalised guest path `path`, whose
+    # names ending at or before offset `from` are known to be no link. The
+    # answer covers the name after `from` at least, and as much of the rest
+    # as one look gives.
+    fn first_link(self: @&Self, path: StrView, from: i64) -> LinkAhead
 
 # What resolved_path does with a link in the last component.
 pub enum FinalLink
@@ -307,11 +342,51 @@ pub trait DirSearch
 
 # What one walk works in: the part of the path still to walk, at the end of
 # `room` so a link's target goes in front of it, and the directories walked,
-# in `at`. Its walks write it in place, nothing in it is zeroed first, and
-# the paths a walk gives are views into it, good until its next walk.
+# in `at`. Its walks write it in place, and the paths a walk gives are views
+# into it, good until its next walk.
+#
+# `ahead` is the last path links were looked for on, and its names up to
+# `clear` are none. They stay so for its later walks until forget_links: one
+# call may look a path up several times, and Linux looks it up once.
 pub struct PathWalk
     room: [LINUX_PATH_MAX]u8
     at: PathBuf
+    ahead: PathBuf
+    clear: i64
+
+impl PathWalk
+    # A walk's room that knows of no path.
+    pub fn new() -> PathWalk
+        PathWalk {}
+
+    # Look for every link again: another task may have made one since.
+    pub fn forget_links(self: @&PathWalk)
+        self.clear = 0
+
+    # Whether every name on `path` is known to be no link.
+    fn is_clear(self: @PathWalk, path: StrView) -> bool
+        path.len <= self.clear and path_holds(path, self.ahead.view())
+
+    # Set `ahead` to `at` and the plain names `left` starts with, the whole
+    # run one look for links can cover: a `..` after a link leads elsewhere
+    # than its text says. The path's last name stays out under `keep_last`.
+    fn set_ahead(self: @&PathWalk, left: StrView, keep_last: bool)
+        self.ahead.len = self.at.len
+        let room: [u8] = @self.ahead.bytes
+        room[0..self.at.len].copy_from(self.at.view().as_bytes())
+        var rest: StrView = left
+        while rest.len > 0
+            let slash: i64 = rest.find_byte('/')
+            let name: StrView = rest.take(slash)
+            rest = rest.skip(slash + 1)
+            if name.len == 0 or name.eq(".")
+                continue
+            if name.eq("..") or (keep_last and only_slashes(rest))
+                return
+            let before: i64 = self.ahead.len
+            if self.ahead.fold(name).is_err()
+                self.ahead.len = before     # the walk itself finds it too long
+                return
 
 # Where a walk through a guest path ended. A path is a view into its PathWalk.
 pub enum Walk
@@ -358,7 +433,22 @@ pub fn walk_path<R: LinkReader, S: DirSearch>(
     let room: [u8] = @walk.room
     var rest: Rest = Rest.holding(room[(LINUX_PATH_MAX - PATH_BUF_CAP)..LINUX_PATH_MAX], path)?
     walk.at.to_root()
-    walk_rest(links, search, "/", @&rest, @&walk.at, last)
+    walk_rest(links, search, "/", @&rest, walk, last)
+
+# Whether the absolute, normalised guest path `path` holds no link, its last
+# name included: false too when one look does not cover it. What it
+# learns serves the walks that follow.
+pub fn holds_no_link<R: LinkReader>(walk: @&PathWalk, links: @&R, path: StrView) -> bool
+    if walk.is_clear(path)
+        return true
+    walk.clear = 0
+    if walk.ahead.set(path).is_err()
+        return false
+    match links.first_link(walk.ahead.view(), 0)
+        LinkAhead.Clear(end) =>
+            walk.clear = end
+            end >= path.len
+        LinkAhead.At(_) => false
 
 # walk_path of `path` against the absolute `base`, for a path of up to
 # LINUX_PATH_MAX bytes. Nothing is folded first: `..` goes to the parent of
@@ -374,7 +464,7 @@ pub fn walk_long_path<R: LinkReader, S: DirSearch>(
             return Err(PathError.NoCwd)
         rest.prepend(base)?
     walk.at.to_root()
-    walk_rest(links, search, "/", @&rest, @&walk.at, last)
+    walk_rest(links, search, "/", @&rest, walk, last)
 
 # walk_long_path for a task whose root is the directory at the absolute guest
 # path `root` (chroot): an absolute path, and an absolute link's target,
@@ -389,7 +479,7 @@ pub fn walk_under_root<R: LinkReader, S: DirSearch>(
     if not start.starts_with("/")
         return Err(PathError.NoCwd)
     walk.at.set(start)?
-    walk_rest(links, search, root, @&rest, @&walk.at, last)
+    walk_rest(links, search, root, @&rest, walk, last)
 
 # Where a task whose root is `root` sees the absolute path `path`: below its
 # root, or marked as getcwd(2) marks a directory outside it.
@@ -401,6 +491,12 @@ pub fn seen_from_root(root: StrView, path: StrView) -> Result<PathBuf, PathError
     var marked: PathBuf = PathBuf.from("(unreachable)")?
     marked.push_str(path)?
     Ok(marked)
+
+fn only_slashes(text: StrView) -> bool
+    for b in text
+        if b != '/'
+            return false
+    true
 
 # The part of a path not walked yet, at the end of a caller's buffer so a
 # link's target goes in front of it without moving it.
@@ -422,11 +518,7 @@ impl Rest
 
     # True when only slashes, or nothing, are left.
     fn is_done(self: @Rest) -> bool
-        let left: StrView = self.view()
-        for b in left
-            if b != '/'
-                return false
-        true
+        only_slashes(self.view())
 
     # The next component, taken off the front with the slashes before it.
     fn take(self: @&Rest) -> StrView
@@ -449,45 +541,57 @@ impl Rest
         self.room[self.start..(self.start + text.len)].copy_from(span_from_strview(text))
         Ok(())
 
-# The walk of the functions above from `at`, which holds the directories
+# The walk of the functions above from `walk.at`, which holds the directories
 # walked, with no link left in them; `left` is what follows. An absolute
 # target starts at `root`, which `..` does not leave. Each name is folded
 # onto `at` in place and taken off again when it is a link, so a walk copies
-# no path.
+# no path. Links are looked for a run of names at a time (set_ahead), and the
+# one found waits in `found` until the walk has searched the directories
+# before it.
 fn walk_rest<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, root: StrView, left: @&Rest, at: @&PathBuf, last: FinalLink
+    links: @&R, search: @&S, root: StrView, left: @&Rest, walk: @&PathWalk, last: FinalLink
 ) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
         Keep => true
     var hops: i64 = 0
+    var found: Option<LinkAt> = None
     while not left.is_done()
-        if not search.may_search(at.view())
+        if not search.may_search(walk.at.view())
             return Ok(Walk.Unsearchable)
         let before: i64 = left.start
         let name: StrView = left.take()
         if name.eq(".")
             continue
         if name.eq("..")
-            if not at.view().eq(root)
-                at.pop_component()
+            if not walk.at.view().eq(root)
+                walk.at.pop_component()
             continue
-        let parent: i64 = at.len
-        at.fold(name)?
+        let parent: i64 = walk.at.len
+        walk.at.fold(name)?
         if keep_last and left.is_done()
-            return Ok(Walk.Reached(at.view()))
-        match links.read_link(at.view())
-            Some(target) =>
-                at.len = parent
-                if hops >= LINKS_MAX
-                    left.start = before
-                    return Ok(Walk.Looped(joined(at, left.view())))
-                hops += 1
-                left.prepend(target)?
-                if target.starts_with("/")
-                    at.set(root)?
-            None => pass
-    Ok(Walk.Reached(at.view()))
+            return Ok(Walk.Reached(walk.at.view()))
+        if found.is_none() and not walk.is_clear(walk.at.view())
+            walk.set_ahead(left.view(), keep_last)
+            walk.clear = 0
+            match links.first_link(walk.ahead.view(), parent)
+                LinkAhead.Clear(end) => walk.clear = end
+                LinkAhead.At(link) => found = Some(link)
+        let link: LinkAt = match found
+            Some(ahead) => ahead
+            None => continue
+        if walk.at.len < link.end
+            continue
+        found = None
+        walk.at.len = parent
+        if hops >= LINKS_MAX
+            left.start = before
+            return Ok(Walk.Looped(joined(@&walk.at, left.view())))
+        hops += 1
+        left.prepend(link.target)?
+        if link.target.starts_with("/")
+            walk.at.set(root)?
+    Ok(Walk.Reached(walk.at.view()))
 
 # `rest` folded onto `at`, or None when that does not fit a PathBuf.
 fn joined(at: @&PathBuf, rest: StrView) -> Option<StrView>

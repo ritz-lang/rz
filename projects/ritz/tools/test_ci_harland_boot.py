@@ -355,7 +355,7 @@ SMP_DISPLAY_OK = (
 SMP_QUEUES_OK = "[smp-user] queues OK: cpu 3 and cpu 2 pipe, pty, channel and shm forwarded 0\n"
 SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close forwarded 0\n"
 SMP_POOL_OK = ("[smp-user] pool fs OK: cpu 3 lstat forwarded 2 of 8, read forwarded 1 of 5,"
-               " fstat forwarded 1 of 5, close forwarded 0\n")
+               " fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10\n")
 SMP_LOCK_OK = "[smp-user] home lock OK: an open file's copy wiped\n"
 SMP_LOCK_LATER_OK = "[smp-user] owed home lock OK: made at the pool's thread's turn\n"
 # A thread pinned to the isolated cpu 1 took no tick and no interrupt in 10 s,
