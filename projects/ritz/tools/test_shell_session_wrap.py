@@ -76,13 +76,14 @@ def _output_that_repeats_the_line_wrapped_is_kept():
 
 
 CAT = "cat /sys/storage/state"
-LEASE = b"[resolvd] lease servers: 10.0.2.3:53\r\n"
+# As COM1 carries it: a service ends its line with `\n` alone.
+LEASE = b"[resolvd] lease servers: 10.0.2.3:53\n"
 
 
-def _cat(echo: bytes, answer: bytes = b"mounted\r\n") -> str | None:
+def _cat(echo: bytes, answer: bytes = b"mounted\n") -> str | None:
     """wrong_answer for `cat /sys/storage/state` wanting `mounted`, when the
     guest sends `echo`, then `answer` and the prompt."""
-    return ss.wrong_answer(_typed(CAT, echo + b"\r\n" + answer + b"/> "), CAT, ["mounted"])
+    return ss.wrong_answer(_typed(CAT, echo + b"\n" + answer + b"/> "), CAT, ["mounted"])
 
 
 def _a_service_line_inside_the_echo_is_not_output():
@@ -90,7 +91,11 @@ def _a_service_line_inside_the_echo_is_not_output():
 
 
 def _a_service_line_before_and_inside_the_echo():
-    assert _cat(b"[resolvd] serving\r\nc" + LEASE + CAT[1:].encode()) is None
+    assert _cat(b"[resolvd] serving\nc" + LEASE + CAT[1:].encode()) is None
+
+
+def _a_service_line_that_ends_in_cr_lf_inside_the_echo():
+    assert _cat(b"c" + LEASE.replace(b"\n", b"\r\n") + CAT[1:].encode()) is None
 
 
 def _the_service_line_keeps_a_line_of_its_own():
@@ -99,12 +104,12 @@ def _the_service_line_keeps_a_line_of_its_own():
 
 
 def _two_service_lines_and_a_wrap_inside_the_echo():
-    echo = b"cat " + LEASE + b"/sys/st\r\n" + b"[   13.240259] kfs: x\r\n" + b"orage/state"
+    echo = b"cat " + LEASE + b"/sys/st\r\n" + b"[   13.240259] kfs: x\n" + b"orage/state"
     assert _cat(echo) is None
 
 
 def _a_wrong_answer_beside_a_service_line_fails():
-    assert _cat(b"c" + LEASE + CAT[1:].encode(), b"locked\r\n") is not None
+    assert _cat(b"c" + LEASE + CAT[1:].encode(), b"locked\n") is not None
 
 
 def _a_missing_answer_beside_a_service_line_fails():
@@ -112,7 +117,7 @@ def _a_missing_answer_beside_a_service_line_fails():
 
 
 def _a_line_that_is_not_a_service_line_is_not_echo():
-    assert _cat(b"c" + b"lease servers\r\n" + CAT[1:].encode()) is not None
+    assert _cat(b"c" + b"lease servers\n" + CAT[1:].encode()) is not None
 
 
 def _a_long_line_with_brackets_is_joined_quickly():
@@ -125,12 +130,14 @@ def _a_long_line_with_brackets_is_joined_quickly():
 @pytest.mark.unit
 def test_console_sets_a_service_line_inside_an_echo_apart():
     """A service logs on the console beside rzsh, so its line can land
-    between two bytes of a typed line's echo (#7586's sealed-write FAIL).
-    One row per case."""
+    between two bytes of a typed line's echo (the sealed-write FAIL of #7586
+    and #7789). One row per case."""
     assert_rows(lambda case: case(), [
         ("a service line inside the echo is not output",
          (_a_service_line_inside_the_echo_is_not_output,)),
         ("a service line before and inside the echo", (_a_service_line_before_and_inside_the_echo,)),
+        ("a service line that ends in CR LF inside the echo",
+         (_a_service_line_that_ends_in_cr_lf_inside_the_echo,)),
         ("the service line keeps a line of its own", (_the_service_line_keeps_a_line_of_its_own,)),
         ("two service lines and a wrap inside the echo",
          (_two_service_lines_and_a_wrap_inside_the_echo,)),

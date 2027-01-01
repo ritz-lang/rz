@@ -644,11 +644,13 @@ PROGRESS = []
 WRAP = b"\r\n"
 
 
-# A whole service line (SERVICE_LINE's shape, through its `\r\n`), as it lands
+# A whole service line (SERVICE_LINE's shape, through its line end), as it lands
 # between two bytes of an echo: the service wrote it while rzsh was echoing.
+# Services and the kernel end a line with a bare `\n`, which COM1 carries as it
+# is: unlike WRAP, it has no `\r`. One that did send a `\r` is taken too.
 # Its first byte, `[`, is never WRAP's, so a gap of wraps and service lines
 # reads one way only and the pattern does not backtrack across a long line.
-_SERVICE_LINE_BYTES = rb"\[[^\]\r\n]+\] [^\r\n]*\r\n"
+_SERVICE_LINE_BYTES = rb"\[[^\]\r\n]+\] [^\r\n]*\r?\n"
 
 
 def _echo_pattern(line: bytes) -> re.Pattern | None:
@@ -702,7 +704,7 @@ class Console:
         for n in range(1, len(found.groups()) + 1):
             start, end = found.span(n)
             echo += self.buf[at:start]
-            logged += b"".join(ln + WRAP for ln in self.buf[start:end].split(WRAP) if ln)
+            logged += b"".join(re.findall(_SERVICE_LINE_BYTES, self.buf[start:end]))
             at = end
         echo += self.buf[at:found.end()]
         self.buf = self.buf[:found.start()] + logged + echo + self.buf[found.end():]
