@@ -1,0 +1,109 @@
+# blk_grants: a disk controller on the grants a DriverBoot record names
+# (docs/STORAGE_SERVICE.md section 9.1): its register window (DrvMmioMap),
+# its DMA runs (DrvDmaAlloc) and its interrupt (DrvNotifyWait). PciRegs is
+# the DeviceRegs of an NVMe or an AHCI controller; blk_pci has virtio's.
+
+import ritzlib.driver { drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr, span_of_bytes }
+import ritzlib.strview { StrView }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, Wake }
+import driver_abi.boot {
+    AHCI_ABAR_MIN, AHCI_WINDOW_ABAR, BLOCK_KIND_AHCI, BLOCK_KIND_NVME, DRIVER_BOOT_MAGIC,
+    DriverBoot, NVME_REGS_MIN, NVME_WINDOW_REGS,
+}
+import driver_abi.wait { WaitEvent, WaitRequest }
+import nic.grants { MapError, dma_run, map_window }
+import nic.nic { DmaRun }
+
+# One zeroed run of `bytes` in the DMA domain of `irq`'s device.
+pub fn granted_run(irq: u64, bytes: u64) -> Result<DmaRun, Errno>
+    match dma_run(irq, bytes)
+        Ok(run) => Ok(run)
+        Err(why) =>
+            match why
+                Dma(e) => Err(e)
+                Mmio(e) => Err(e)
+                Window => Err(Errno.Inval)
+
+# Sleep until `irq` fires or `ms` pass.
+pub fn granted_park(irq: u64, ms: u64) -> Result<Wake, Errno>
+    var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+    var req = WaitRequest {
+        sources: null, source_count: 0, out_cap: 1, out: @event, deadline: ms,
+        out_count: 0, flags: 0,
+    }
+    let no_notes: [1]WaitEvent = [event]
+    let notes: [WaitEvent] = @no_notes
+    drv_notify_wait<WaitEvent>(irq, span_of_bytes<WaitRequest>(@&req), notes[0..0])?
+    Ok(if req.out_count == 0 then Wake.Timeout else Wake.Interrupt)
+
+# Why a boot record gives no controller's registers.
+pub enum RegsError
+    Kind(u16)                        # DriverBoot.kind is no NVMe and no AHCI controller
+    Boot                             # the record does not name that kind's one window
+    Map(MapError)
+
+impl RegsError
+    pub fn name(self: RegsError) -> StrView
+        match self
+            Kind(_) => "the device is no NVMe or AHCI controller"
+            Boot => "the DriverBoot record was refused"
+            Map(_) => "the register window was refused"
+
+# A controller's registers, as mapped, and the handle its interrupt and its
+# DMA runs hang on.
+pub struct PciRegs
+    base: u64
+    bytes: u64
+    irq: u64
+    vector: u16
+
+impl PciRegs
+    # Map the controller `boot` describes. Nothing about the device is
+    # changed, so a live one can still be adopted.
+    pub fn map(boot: @DriverBoot) -> Result<PciRegs, RegsError>
+        let kind: u8 = match boot.kind
+            BLOCK_KIND_NVME => NVME_WINDOW_REGS
+            BLOCK_KIND_AHCI => AHCI_WINDOW_ABAR
+            _ => return Err(RegsError.Kind(boot.kind))
+        let need: u32 = if boot.kind == BLOCK_KIND_NVME then NVME_REGS_MIN else AHCI_ABAR_MIN
+        if boot.magic != DRIVER_BOOT_MAGIC or boot.window_count != 1 or
+            boot.windows[0].cfg_type != kind
+            return Err(RegsError.Boot)
+        match map_window(boot, 0, need)
+            Ok(va) => Ok(PciRegs {
+                base: va, bytes: boot.windows[0].length as u64, irq: boot.irq, vector: boot.msix_rx,
+            })
+            Err(e) => Err(RegsError.Map(e))
+
+    # The first byte of its registers.
+    pub fn registers(self: @PciRegs) -> [u8]
+        span_from_ptr<u8>(self.base as *u8, 1)
+
+impl DeviceRegs for PciRegs
+    fn window(self: @PciRegs) -> u64
+        self.bytes
+
+    fn rd(self: @&PciRegs, at: u64) -> u32
+        volatile_load((self.base + at) as *u32)
+
+    fn wr(self: @&PciRegs, at: u64, v: u32)
+        volatile_store((self.base + at) as *u32, v)
+
+    fn queue_vector(self: @PciRegs) -> u16
+        self.vector
+
+    fn now_ms(self: @&PciRegs) -> i64
+        Instant.now().nanos / NANOS_PER_MS
+
+impl DeviceGrants for PciRegs
+    fn dma_run(self: @&PciRegs, bytes: u64) -> Result<DmaRun, Errno>
+        granted_run(self.irq, bytes)
+
+    fn park(self: @&PciRegs, ms: u64) -> Result<Wake, Errno>
+        granted_park(self.irq, ms)
+
+const NANOS_PER_MS: i64 = 1_000_000

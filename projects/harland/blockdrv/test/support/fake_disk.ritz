@@ -1,8 +1,5 @@
 # A virtio disk that is plain memory: the registers, a small disk, and a
 # device side that finishes requests when, and in the order, a test says.
-#
-# Device addresses are the CPU's plus IOVA_SHIFT, so a driver that hands
-# the device a CPU address (or the reverse) reaches nothing.
 
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
@@ -12,16 +9,17 @@ import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_ptr }
-import blockdrv.blk_hw {
-    BlkHw, QueueSetup, STATUS_DRIVER_OK, STATUS_FEATURES_OK, Wake,
-}
+import blockdrv.blk_hw { BlkHw, DeviceGrants, QueueSetup, STATUS_FEATURES_OK, Wake }
+import blockdrv.disk { Disk }
+import blockdrv.virtio_blk { VirtioQueue }
 import nic.nic { DmaRun }
+import test.support.fake_memory { FakeMemory, cpu, fake_memory }
+
+# A driver of a FakeDisk.
+pub type FakeDriver = Disk<VirtioQueue<FakeHw>>
 
 pub const FAKE_SECTORS: i64 = 2048
 const SECTOR: i64 = 512
-const IOVA_SHIFT: u64 = 0x5000_0000_0000
-const PAGE: i64 = 4096
 
 # VERSION_1, ACCESS_PLATFORM and FLUSH: QEMU's disk.
 pub const FAKE_FEATURES: u64 = 0x3_0000_0200
@@ -46,7 +44,6 @@ pub struct FakeDisk
     unsteady: bool                   # its size never holds still
     refuse_features: bool
     refuse_vector: bool
-    refuse_dma: bool
     refuse_park: bool
     # The requests a park lets finish. Without it a parked driver waits
     # for ever, as on a dead disk.
@@ -58,7 +55,7 @@ pub struct FakeDisk
     queue: Option<QueueSetup>
     seen: u16                        # avail entries taken
     pending: Vec<u16>                # heads taken and not finished, oldest first
-    runs: Vec<Vec<u8>>
+    memory: FakeMemory
     disk: Vec<u8>
     doorbells: i64
     flushes: i64
@@ -68,15 +65,12 @@ pub struct FakeDisk
 pub fn fake_disk() -> FakeDisk
     FakeDisk {
         features: FAKE_FEATURES, accepted: 0, status: 0, queue_max: 256, segment_max: 0,
-        stuck: false, unsteady: false, refuse_features: false, refuse_vector: false, refuse_dma: false,
+        stuck: false, unsteady: false, refuse_features: false, refuse_vector: false,
         refuse_park: false, serve_on_park: true, answer: 0, answers: true, short: 0,
-        queue: None, seen: 0, pending: vec_new<u16>(), runs: vec_new<Vec<u8>>(),
+        queue: None, seen: 0, pending: vec_new<u16>(), memory: fake_memory(),
         disk: vec_zeroed<u8>(FAKE_SECTORS * SECTOR), doorbells: 0, flushes: 0, parks: 0,
         resets: 0,
     }
-
-fn cpu(iova: u64, len: i64) -> [u8]
-    span_from_ptr<u8>((iova - IOVA_SHIFT) as *u8, len)
 
 struct Desc
     addr: u64
@@ -223,14 +217,9 @@ impl BlkHw for FakeHw
     fn ring_doorbell(self: @&FakeHw)
         self.disk.doorbells += 1
 
+impl DeviceGrants for FakeHw
     fn dma_run(self: @&FakeHw, bytes: u64) -> Result<DmaRun, Errno>
-        if self.disk.refuse_dma
-            return Err(Errno.NoMem)
-        let run: Vec<u8> = vec_zeroed<u8>(bytes as i64 + PAGE)
-        let base: u64 = run.as_ptr() as u64
-        self.disk.runs.push(run)
-        let virt: u64 = (base + PAGE as u64 - 1) / PAGE as u64 * PAGE as u64
-        Ok(DmaRun { virt: virt, iova: virt + IOVA_SHIFT })
+        self.disk.memory.give(bytes)
 
     fn park(self: @&FakeHw, ms: u64) -> Result<Wake, Errno>
         self.disk.parks += 1

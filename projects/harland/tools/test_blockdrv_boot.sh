@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boot Harland in mode=services with a second virtio disk behind the IOMMU
+# Boot Harland in mode=services with a second disk behind the IOMMU
 # that `service-disk=` leaves for a service, and let svcd start
 # /test/blkprobe on it (blockdrv/src/blkprobe.ritz, from the manifest in
 # svc/test/fixtures/services_blkprobe). The checks:
@@ -8,7 +8,9 @@
 #     KiB blocks, in order and scattered, at depth 1 and at depth 8, and
 #     every sector read back as it was written;
 #   - a megabyte went through the BlockDevice a Goliath pool runs on;
-#   - the disk's interrupt woke a parked read;
+#   - one sector the disk cannot read failed, and none of the reads in flight
+#     with it;
+#   - the disk's interrupt ended a sleep;
 #   - the disk image on the host holds what the last pass wrote;
 #   - no panic, exception or kernel complaint.
 #
@@ -16,6 +18,7 @@
 #
 #   bash projects/harland/tools/test_blockdrv_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   DISK=nvme ...             an NVMe disk, or ahci a SATA one (service_disk.sh)
 #   KEEP_WORK=DIR ...         keep the serial log there
 #   COMPILER=ritz1 ...        which OS image (default ritz1)
 #   WORK_DIR=DIR ...          where the disk image goes (default `mktemp -d`'s
@@ -32,9 +35,10 @@ HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
 MANIFESTS="$PROJECTS_DIR/harland/svc/test/fixtures/services_blkprobe"
 
-# Where QEMU puts the disk.
-DISK_ADDRESS="00:09.0"
+. "$SCRIPT_DIR/service_disk.sh"
 DISK_MIB=128
+# Past what blkprobe writes; blkprobe.toml names it.
+BAD_SECTOR=200000
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -91,7 +95,8 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 SERIAL="$WORK/serial.log"
-echo "=== Boot: mode=services, svcd starting blkprobe, timeout ${TIMEOUT}s"
+service_disk_args service iommu_platform=on
+echo "=== Boot: mode=services, svcd starting blkprobe on a disk of kind $DISK, timeout ${TIMEOUT}s"
 : >"$SERIAL"
 qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
@@ -102,8 +107,8 @@ qemu-system-x86_64 -audio none \
     -drive "format=raw,file=fat:rw:$WORK/esp" \
     -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
-    -device virtio-blk-pci,drive=service,addr=09.0,disable-legacy=on,iommu_platform=on \
-    -drive "file=$WORK/service.img,format=raw,if=none,id=service" \
+    "${SERVICE_DISK_ARGS[@]}" \
+    -drive "driver=blkdebug,image.driver=file,image.filename=$WORK/service.img,inject-error.0.event=none,inject-error.0.iotype=read,inject-error.0.sector=$BAD_SECTOR,if=none,id=service" \
     -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
     -netdev user,id=net0 \
     -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
@@ -131,9 +136,10 @@ has() { grep -aqF -- "$1" "$LOG"; }
 grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$LOG" && fail "kernel exception or panic"
 bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || ok=0
 has "[blkprobe] FAIL" && fail "$(grep -aF "[blkprobe] FAIL" "$LOG" | head -n 1)"
-has "[blkprobe] $((DISK_MIB * 2048)) sectors, depth 60" || fail "the disk's size or depth is not as expected"
+has "[blkprobe] $((DISK_MIB * 2048)) sectors, depth $DISK_DEPTH" || fail "the disk's size or depth is not as expected"
 has "[blkprobe] block device: 1 MiB written, flushed and read back" || fail "no transfer through the BlockDevice"
-grep -aqE "\[blkprobe\] [1-9][0-9]* of 64 parked reads woken by the disk" "$LOG" || fail "no parked read was woken"
+has "[blkprobe] sector $BAD_SECTOR failed, and none of the reads beside it" || fail "no bad sector told from its neighbours"
+grep -aqE "\[blkprobe\] parked reads: [1-9][0-9]* sleeps ended by the disk" "$LOG" || fail "the disk ended no sleep"
 for depth in 1 8; do
     for pass in "sequential write: 512 of 131072" "sequential read: 512 of 131072" \
                 "random write: 16384 of 4096" "random read: 16384 of 4096"; do
@@ -174,5 +180,5 @@ if [ "$ok" -eq 0 ]; then
     exit 1
 fi
 grep -aF "[blkprobe]" "$LOG"
-echo "PASS: blkprobe wrote and read a disk of its own at depth 1 and 8, and the image holds what it wrote"
+echo "PASS: blkprobe wrote and read a disk of its own ($DISK) at depth 1 and 8, and the image holds what it wrote"
 exit 0

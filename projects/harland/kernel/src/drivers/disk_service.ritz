@@ -1,0 +1,171 @@
+# drivers/disk_service.ritz - the probe of a disk left for a service
+#
+# On a boot that translates DMA, the disk `service-disk=` names
+# (drivers/service_disk.ritz) goes to the service that asks for it with
+# DeviceAssign. The kernel keeps PCI, bus mastering, the interrupt's routing
+# and the private domain: a probe resets the disk, isolates it, then lets it
+# master the bus, routes its interrupt and records its register windows. It
+# sets up no queue; the owner does, after its own reset. A virtio disk's is
+# drivers/virtio/blk_service.ritz; an NVMe controller's and an AHCI HBA's are
+# here.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import driver_abi.boot {
+    AHCI_ABAR_MIN, AHCI_WINDOW_ABAR, BLOCK_KIND_AHCI, BLOCK_KIND_NVME, NVME_REGS_MIN,
+    NVME_WINDOW_REGS,
+}
+import drivers.ahci.ahci { ahci_take_ownership }
+import drivers.disk_mmio { DiskMmio, disk_mmio }
+import drivers.disk_regs {
+    DiskReset, ahci_hba_reset, ahci_queue_regs, nvme_disable, nvme_queue_regs,
+}
+import drivers.iommu.ir { dma_translation_on }
+import drivers.msix { Msi, MsixInfo, MsixRanges, msix_ranges }
+import drivers.nic {
+    DeviceGrant, DeviceIrq, DeviceReset, device_msix_bsp, device_private_domain,
+    device_ring1_allowed, nic_msi_bsp,
+}
+import drivers.pci { PciDevice, pci_dev_sid, pci_dma_requesters, pci_enable_memory }
+import drivers.service_disk { DiskKind, ServiceDisk, disk_refused, service_disk }
+import drivers.virtio.blk_service { virtio_disk_probe }
+import drivers.virtio.window { PhysRange, phys_range, vio_window_add, window_below_msix }
+import mm.pmm { PAGE_SIZE }
+import mm.vmm { vmm_map_mmio }
+
+# The MSI-X entries an NVMe controller's owner may use, both on one vector:
+# the admin completion queue is always on entry 0, and the I/O one goes on
+# entry 1.
+const NVME_MSIX_ENTRIES: u16 = 2
+
+const NVME_BAR: i32 = 0
+const AHCI_BAR: i32 = 5
+# The HBA's registers and its 32 ports': what its owner may map of the ABAR.
+const AHCI_REGS_LEN: u64 = 0x1100
+
+var nvme_disk_msix: MsixInfo
+# An HBA on MSI has no MSI-X table.
+var ahci_disk_msix: MsixInfo
+
+# The grant of the disk left for a service. None when the boot line leaves
+# none, or, logged, when this machine can't isolate it.
+pub fn service_disk_probe() -> Option<DeviceGrant>
+    let disk: ServiceDisk = service_disk()?
+    if not dma_translation_on()
+        return disk_refused(disk.dev, "DMA is not translated")
+    match disk.kind
+        Virtio => virtio_disk_probe(disk.dev)
+        Nvme => nvme_disk_probe(disk.dev)
+        Ahci => ahci_disk_probe(disk.dev)
+
+# The controller's registers in BAR `n`, when they are memory of their own:
+# `need` bytes of it, in no page another device could have a part of.
+fn registers(dev: *PciDevice, n: i32, need: u64) -> Option<PhysRange>
+    let bar: u64 = dev.bar[n]
+    let len: u64 = dev.bar_size[n]
+    if dev.bar_is_io[n] != 0 or bar == 0 or bar % PAGE_SIZE != 0
+        return None
+    if len < need or len < PAGE_SIZE
+        return None
+    Some(phys_range(bar, len))
+
+# Isolate the disk `dev`, which was just reset, and let it master the bus:
+# its private domain, or why not.
+fn isolate(dev: *PciDevice) -> Result<u32, StrView>
+    let dom: u32 = match device_private_domain(dev)
+        Some(d) => d
+        None => return Err("it is not isolated")
+    if not device_ring1_allowed(dev, dom)
+        return Err("translation, remapping or blocked compatibility format is off")
+    Ok(dom)
+
+# What a probe found of the disk, for its grant.
+struct Probed
+    kind: u16
+    dom: u32
+    vector: u8
+    reset: DeviceReset
+    irq: DeviceIrq
+    msix: *MsixInfo
+    window: u64
+    window_type: u8
+
+fn grant_of(dev: *PciDevice, p: Probed) -> DeviceGrant
+    var grant = DeviceGrant {
+        kind: p.kind, pci_device: dev.device_id, vector: p.vector,
+        requesters: pci_dma_requesters(dev), dom: p.dom, reset: p.reset, irq: p.irq,
+        msix: p.msix, window_count: 1, window_ids: [0, 0, 0, 0, 0, 0, 0, 0],
+        window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0,
+    }
+    grant.window_ids[0] = p.window
+    grant.window_types[0] = p.window_type
+    grant
+
+fn nvme_disk_probe(dev: *PciDevice) -> Option<DeviceGrant>
+    let bar: PhysRange = match registers(dev, NVME_BAR, NVME_REGS_MIN as u64)
+        Some(r) => r
+        None => return disk_refused(dev, "BAR0 is not its registers in memory")
+    pci_enable_memory(dev)
+    let regs: u64 = vmm_map_mmio(bar.base, PAGE_SIZE)
+    if regs == 0
+        return disk_refused(dev, "BAR0 did not map")
+    var mmio: DiskMmio = disk_mmio(regs)
+    let end: DiskReset = nvme_disable<DiskMmio>(@&mmio)
+    if end != DiskReset.Done
+        return disk_refused(dev, end.name())
+    let dom: u32 = match isolate(dev)
+        Ok(d) => d
+        Err(why) => return disk_refused(dev, why)
+    let causes: StrView = "admin and requests"
+    let routed: Option<u8> = device_msix_bsp(
+        dev, @nvme_disk_msix, "nvme", causes, NVME_MSIX_ENTRIES)
+    let vector: u8 = match routed
+        Some(v) => v
+        None => return disk_refused(dev, "MSI-X is not on at the BSP")
+    let guard: MsixRanges = msix_ranges(dev)
+    let len: u64 = window_below_msix(bar, guard.table, guard.pba)
+    if len < NVME_REGS_MIN as u64
+        return disk_refused(dev, "its registers share a page with its MSI-X table or PBA")
+    let aim: PhysRange = nvme_queue_regs(bar.base)
+    let sid: u32 = pci_dev_sid(dev)
+    let window: u64 = match vio_window_add(bar.base, len, 0, guard.table, guard.pba, aim, sid)
+        Some(id) => id
+        None => return disk_refused(dev, "BAR0 could not be recorded as a window")
+    Some(grant_of(dev, Probed {
+        kind: BLOCK_KIND_NVME, dom: dom, vector: vector, reset: DeviceReset.Nvme(regs),
+        irq: DeviceIrq.Msix(nvme_disk_msix.table_virt, NVME_MSIX_ENTRIES as u32),
+        msix: @nvme_disk_msix, window: window, window_type: NVME_WINDOW_REGS,
+    }))
+
+fn ahci_disk_probe(dev: *PciDevice) -> Option<DeviceGrant>
+    let bar: PhysRange = match registers(dev, AHCI_BAR, AHCI_ABAR_MIN as u64)
+        Some(r) => r
+        None => return disk_refused(dev, "BAR5 is not its registers in memory")
+    pci_enable_memory(dev)
+    let regs: u64 = vmm_map_mmio(bar.base, PAGE_SIZE)
+    if regs == 0
+        return disk_refused(dev, "BAR5 did not map")
+    if ahci_take_ownership(regs).is_err()
+        return disk_refused(dev, "the firmware kept it")
+    var mmio: DiskMmio = disk_mmio(regs)
+    let end: DiskReset = ahci_hba_reset<DiskMmio>(@&mmio)
+    if end != DiskReset.Done
+        return disk_refused(dev, end.name())
+    let dom: u32 = match isolate(dev)
+        Ok(d) => d
+        Err(why) => return disk_refused(dev, why)
+    let msi: Msi = match nic_msi_bsp(dev, "ahci", "requests")
+        Some(m) => m
+        None => return disk_refused(dev, "MSI is not on at the BSP")
+    let guard: MsixRanges = msix_ranges(dev)
+    let len: u64 = if bar.len < AHCI_REGS_LEN then bar.len else AHCI_REGS_LEN
+    let aim: PhysRange = ahci_queue_regs(bar.base)
+    let sid: u32 = pci_dev_sid(dev)
+    let window: u64 = match vio_window_add(bar.base, len, 0, guard.table, guard.pba, aim, sid)
+        Some(id) => id
+        None => return disk_refused(dev, "BAR5 could not be recorded as a window")
+    Some(grant_of(dev, Probed {
+        kind: BLOCK_KIND_AHCI, dom: dom, vector: msi.vector, reset: DeviceReset.Ahci(regs),
+        irq: DeviceIrq.Msi(msi), msix: @ahci_disk_msix, window: window,
+        window_type: AHCI_WINDOW_ABAR,
+    }))

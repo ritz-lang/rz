@@ -1,0 +1,331 @@
+# An AHCI HBA that is plain memory: its registers, a small disk on one port,
+# and a device side that does the commands when, and in the order, a test
+# says. IDENTIFY DEVICE finishes as it is issued.
+
+import ritzlib.endian {
+    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
+    endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import blockdrv.ahci_queue { AhciQueue }
+import blockdrv.ahci_regs {
+    GHC_HR, GHC_IE, HBA_CAP, HBA_GHC, HBA_PI, PORT_BYTES, PORT_CI, PORT_CLB, PORT_CMD, PORT_IE,
+    PORT_IS, PORT_SACT, PORT_SCTL, PORT_SERR, PORT_SIG, PORT_SSTS,
+}
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, Wake }
+import blockdrv.disk { Disk }
+import nic.nic { DmaRun }
+import test.support.fake_memory { FakeMemory, cpu, fake_memory }
+
+# A driver of a FakeAhci.
+pub type AhciDriver = Disk<AhciQueue<AhciHw>>
+
+pub const AHCI_BYTES: i64 = 1024 * 1024
+const SECTOR: i64 = 512
+
+# Six ports' registers, as QEMU's HBA has.
+pub const AHCI_WINDOW: u64 = 0x400
+const PORTS: u32 = 0x3F
+const PORTS_AT: u64 = 0x100
+
+const CMD_ST: u32 = 1
+const CMD_FRE: u32 = 0x10
+const CMD_FR: u32 = 0x4000
+const CMD_CR: u32 = 0x8000
+const IS_REGISTER_FIS: u32 = 1
+const IS_QUEUED_FIS: u32 = 8
+const IS_TASK_FILE_ERROR: u32 = 0x4000_0000
+const SIG_DISK: u32 = 0x0101
+const SIG_PACKET: u32 = 0xEB14_0101
+const LINK_UP: u32 = 0x113
+
+const READ_DMA: u8 = 0x25
+const WRITE_DMA: u8 = 0x35
+const READ_QUEUED: u8 = 0x60
+const WRITE_QUEUED: u8 = 0x61
+const FLUSH: u8 = 0xEA
+const IDENTIFY: u8 = 0xEC
+
+# What the test makes of the HBA and its drive. The defaults are healthy.
+pub struct FakeAhci
+    regs: Vec<u32>
+    window: u64
+    port: i64                        # the one with the disk
+    packet_ports: u32                # those with a drive that is no disk
+    stuck: bool                      # GHC.HR never clears
+    unplugged: bool                  # no link comes up again
+    refuse_park: bool
+    # The commands a park lets finish. Without it a parked driver waits for
+    # ever, as on a dead disk.
+    serve_on_park: bool
+    ncq: bool
+    queue_depth: i64
+    lba48: bool
+    cached: bool
+    block_bytes: i64
+    claimed_blocks: Option<u64>      # the size it says it has, None for the truth
+    bad_block: i64                   # a request of it fails; -1 for none
+    halted: bool                     # a command failed and the port stopped
+    pending: Vec<i64>                # slots taken and not finished, oldest first
+    disk: Vec<u8>
+    memory: FakeMemory
+    now: i64
+    resets: i64
+    link_resets: i64
+    flushes: i64
+    parks: i64
+    crowded: i64                     # commands to go alone, issued beside others
+
+pub fn fake_ahci() -> FakeAhci
+    var f = FakeAhci {
+        regs: vec_zeroed<u32>((AHCI_WINDOW / 4) as i64), window: AHCI_WINDOW, port: 0,
+        packet_ports: 0, stuck: false, unplugged: false, refuse_park: false,
+        serve_on_park: true, ncq: true, queue_depth: 32, lba48: true, cached: true,
+        block_bytes: SECTOR, claimed_blocks: None, bad_block: -1, halted: false, pending: vec_new<i64>(),
+        disk: vec_zeroed<u8>(AHCI_BYTES), memory: fake_memory(), now: 0, resets: 0,
+        link_resets: 0, flushes: 0, parks: 0, crowded: 0,
+    }
+    # 64-bit, NCQ, 32 slots, six ports.
+    f.regs[(HBA_CAP / 4) as i64] = 0xC000_1F05
+    f.regs[(HBA_PI / 4) as i64] = PORTS
+    f
+
+# A command as the drive has it.
+struct Given
+    code: u8
+    block: i64
+    count: i64
+    slot: i64
+    writes: bool
+    data: u64
+    bytes: i64
+
+impl FakeAhci
+    # The driver's end of this HBA, which must outlive it.
+    pub fn plug(self: @&FakeAhci) -> AhciHw
+        AhciHw { dev: self as *FakeAhci }
+
+    # Set byte `at` of the disk.
+    pub fn put(self: @&FakeAhci, at: i64, byte: u8)
+        self.disk[at] = byte
+
+    pub fn set(self: @&FakeAhci, at: u64, v: u32)
+        self.regs[(at / 4) as i64] = v
+
+    fn get(self: @FakeAhci, at: u64) -> u32
+        self.regs[(at / 4) as i64]
+
+    # Register `reg` of the disk's port.
+    pub fn of_port(self: @FakeAhci, reg: u64) -> u32
+        self.get(self.at(reg))
+
+    pub fn at(self: @FakeAhci, reg: u64) -> u64
+        PORTS_AT + self.port as u64 * PORT_BYTES + reg
+
+    # The commands issued and not finished.
+    pub fn waiting(self: @FakeAhci) -> i64
+        self.pending.len
+
+    # Whether the port would interrupt now.
+    pub fn interrupts(self: @FakeAhci) -> bool
+        (self.get(HBA_GHC) & GHC_IE) != 0 and
+            (self.of_port(PORT_IS) & self.of_port(PORT_IE)) != 0
+
+    # The link drops and comes back: the port stops.
+    pub fn flap(self: @&FakeAhci)
+        self.halted = true
+        self.raise(0x40)
+
+    fn raise(self: @&FakeAhci, bits: u32)
+        self.set(self.at(PORT_IS), self.of_port(PORT_IS) | bits)
+
+    fn drop_bit(self: @&FakeAhci, reg: u64, slot: i64)
+        let was: u32 = self.of_port(reg)
+        self.set(self.at(reg), was - (was & 1 << slot as u32))
+
+    fn given(self: @FakeAhci, slot: i64) -> Given
+        let list: u64 = self.of_port(PORT_CLB + 4) as u64 << 32 | self.of_port(PORT_CLB) as u64
+        let header: [u8] = cpu(list + slot as u64 * 32, 32)
+        let table: u64 = endian_read_u64_le(header, 8)
+        let fis: [u8] = cpu(table, 20)
+        let segment: [u8] = cpu(table + 128, 16)
+        let code: u8 = fis[2]
+        let queued: bool = code == READ_QUEUED or code == WRITE_QUEUED
+        let queued_count: u32 = fis[3] as u32 | fis[11] as u32 << 8
+        let count: u32 = if queued then queued_count else fis[12] as u32 | fis[13] as u32 << 8
+        let segments: i64 = endian_read_u16_le(header, 2) as i64
+        let block: u32 = endian_read_u32_le(fis, 4) & 0xFF_FFFF
+        Given {
+            code: code, block: block as i64 | (endian_read_u32_le(fis, 8) & 0xFF_FFFF) as i64 << 24,
+            count: count as i64, slot: if queued then (fis[12] >> 3) as i64 else slot,
+            writes: (endian_read_u16_le(header, 0) & 0x40) != 0,
+            data: endian_read_u64_le(segment, 0),
+            bytes: segments * (endian_read_u32_le(segment, 12) as i64 + 1),
+        }
+
+    # Do the `n`th oldest command and say so.
+    pub fn finish(self: @&FakeAhci, n: i64)
+        let slot: i64 = self.pending.remove(n)
+        let c: Given = self.given(slot)
+        let queued: bool = c.code == READ_QUEUED or c.code == WRITE_QUEUED
+        if c.block <= self.bad_block < c.block + c.count or c.slot != slot
+            self.fail(slot, queued)
+            return
+        self.serve(c)
+        self.drop_bit(PORT_CI, slot)
+        self.drop_bit(PORT_SACT, slot)
+        self.raise(if queued then IS_QUEUED_FIS else IS_REGISTER_FIS)
+
+    # The drive reports an error and drops what it had queued. One that went
+    # alone leaves CI, as on QEMU.
+    fn fail(self: @&FakeAhci, slot: i64, queued: bool)
+        self.pending.clear()
+        self.halted = true
+        self.raise(IS_TASK_FILE_ERROR)
+        if not queued
+            self.drop_bit(PORT_CI, slot)
+
+    pub fn finish_all(self: @&FakeAhci)
+        while self.waiting() > 0
+            self.finish(0)
+
+    fn serve(self: @&FakeAhci, c: Given)
+        if c.code == FLUSH
+            self.flushes += 1
+        if c.code == IDENTIFY
+            self.describe(c.data)
+        let at: i64 = c.block * self.block_bytes
+        let writes: bool = c.code == WRITE_DMA or c.code == WRITE_QUEUED
+        let reads: bool = c.code == READ_DMA or c.code == READ_QUEUED
+        if c.bytes != c.count * self.block_bytes or c.writes != writes
+            return
+        let there: [u8] = self.disk[at..at + c.bytes]
+        if writes
+            there.copy_from(cpu(c.data, c.bytes))
+        if reads
+            cpu(c.data, c.bytes).copy_from(there)
+
+    fn describe(self: @FakeAhci, at: u64)
+        let page: [u8] = cpu(at, SECTOR)
+        page.fill(0)
+        endian_write_u16_le(page, 75 * 2, self.queue_depth as u16 - 1)
+        endian_write_u16_le(page, 76 * 2, self.ncq as u16 << 8)
+        endian_write_u16_le(page, 83 * 2, 0x4000 | self.lba48 as u16 << 10)
+        endian_write_u16_le(page, 85 * 2, self.cached as u16 << 5)
+        let blocks: u64 = match self.claimed_blocks
+            Some(n) => n
+            None => (AHCI_BYTES / self.block_bytes) as u64
+        endian_write_u64_le(page, 100 * 2, blocks)
+        endian_write_u16_le(page, 106 * 2, 0x4000 | (self.block_bytes != SECTOR) as u16 << 12)
+        endian_write_u32_le(page, 117 * 2, (self.block_bytes / 2) as u32)
+
+    fn links_up(self: @&FakeAhci)
+        for port in 0..6
+            let at: u64 = PORTS_AT + port as u64 * PORT_BYTES
+            let packet: bool = (self.packet_ports >> port as u32 & 1) != 0
+            let there: bool = port == self.port or packet
+            self.set(at + PORT_SSTS, if there and not self.unplugged then LINK_UP else 0)
+            self.set(at + PORT_SIG, if packet then SIG_PACKET else SIG_DISK)
+
+    fn reset(self: @&FakeAhci)
+        self.resets += 1
+        for i in 0..6 * PORT_BYTES as i64 / 4
+            self.regs[PORTS_AT as i64 / 4 + i] = 0
+        self.pending.clear()
+        self.halted = false
+        self.links_up()
+
+    fn control(self: @&FakeAhci, v: u32)
+        if (v & GHC_HR) != 0
+            self.reset()
+            self.set(HBA_GHC, if self.stuck then v else 0)
+            return
+        self.set(HBA_GHC, v)
+
+    # The engines follow their bits at once. Stopping the port forgets its
+    # commands.
+    fn command(self: @&FakeAhci, at: u64, v: u32)
+        let kept: u32 = v - (v & (CMD_CR | CMD_FR))
+        let taking: u32 = if (v & CMD_ST) != 0 then CMD_CR else 0
+        let receiving: u32 = if (v & CMD_FRE) != 0 then CMD_FR else 0
+        self.set(at, kept | taking | receiving)
+        if at == self.at(PORT_CMD) and taking == 0
+            self.set(self.at(PORT_CI), 0)
+            self.set(self.at(PORT_SACT), 0)
+            self.pending.clear()
+            self.halted = false
+
+    fn link_control(self: @&FakeAhci, at: u64, v: u32)
+        self.set(at, v)
+        if (v & 0xF) == 1
+            self.link_resets += 1
+            self.set(at - PORT_SCTL + PORT_SSTS, 0)
+        else
+            self.links_up()
+            self.raise(0x40)
+
+    fn issue(self: @&FakeAhci, v: u32)
+        self.set(self.at(PORT_CI), self.of_port(PORT_CI) | v)
+        if self.halted or (self.of_port(PORT_CMD) & CMD_CR) == 0
+            return
+        for slot in 0..32
+            if (v >> slot as u32 & 1) == 0
+                continue
+            let code: u8 = self.given(slot).code
+            if code != READ_QUEUED and code != WRITE_QUEUED and self.waiting() > 0
+                self.crowded += 1
+            self.pending.push(slot)
+            if code == IDENTIFY
+                self.finish(self.waiting() - 1)
+
+    fn write(self: @&FakeAhci, at: u64, v: u32)
+        if at == HBA_GHC
+            self.control(v)
+            return
+        if at < PORTS_AT
+            self.set(at, self.get(at) - (self.get(at) & v))
+            return
+        match (at - PORTS_AT) % PORT_BYTES
+            PORT_IS | PORT_SERR => self.set(at, self.get(at) - (self.get(at) & v))
+            PORT_CMD => self.command(at, v)
+            PORT_SCTL => self.link_control(at, v)
+            PORT_SACT => self.set(at, self.get(at) | v)
+            PORT_CI => self.issue(v)
+            _ => self.set(at, v)
+
+# The FakeAhci a driver drives.
+pub struct AhciHw
+    dev: *FakeAhci
+
+impl DeviceRegs for AhciHw
+    fn window(self: @AhciHw) -> u64
+        self.dev.window
+
+    fn rd(self: @&AhciHw, at: u64) -> u32
+        self.dev.get(at)
+
+    fn wr(self: @&AhciHw, at: u64, v: u32)
+        self.dev.write(at, v)
+
+    fn queue_vector(self: @AhciHw) -> u16
+        0
+
+    # A millisecond a look, so a wait that never ends does.
+    fn now_ms(self: @&AhciHw) -> i64
+        self.dev.now += 1
+        self.dev.now
+
+impl DeviceGrants for AhciHw
+    fn dma_run(self: @&AhciHw, bytes: u64) -> Result<DmaRun, Errno>
+        self.dev.memory.give(bytes)
+
+    fn park(self: @&AhciHw, ms: u64) -> Result<Wake, Errno>
+        self.dev.parks += 1
+        if self.dev.refuse_park
+            return Err(Errno.Perm)
+        if self.dev.serve_on_park
+            self.dev.finish_all()
+        Ok(if self.dev.interrupts() then Wake.Interrupt else Wake.Timeout)

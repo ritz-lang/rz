@@ -1,28 +1,55 @@
 # drivers/service_disk.ritz - the disk the kernel leaves for a service
 #
-# The boot word `service-disk=ADDRESS` (boot_options.ritz) names a virtio
-# disk by PCI address. The kernel's storage stack then counts and drives the
-# other disks as if this one were absent, and a service takes it with
-# DeviceAssign (drivers/virtio/blk_service.ritz probes it). A word that names
-# anything else changes nothing and is logged: only a virtio disk has a
-# reset the kernel can read back when its owner dies.
+# The boot word `service-disk=ADDRESS` (boot_options.ritz) names a disk's
+# controller by PCI address: a virtio disk, an NVMe controller or an AHCI HBA,
+# the three whose reset the kernel can read back when their owner dies. The
+# kernel's storage stack then counts and drives the other disks as if this
+# one were absent, and a service takes it with DeviceAssign
+# (drivers/disk_service.ritz probes it). A word that names anything else
+# changes nothing and is logged.
 
 import klog { klog }
-import drivers.nic { klog_sid }
+import drivers.nic { DeviceGrant, klog_sid }
 import drivers.pci {
-    PciDevice, VIRTIO_DEVICE_BLOCK, pci_dev_sid, pci_disable_bus_master, pci_find_virtio_nth,
+    PCI_CLASS_STORAGE, PciDevice, VIRTIO_DEVICE_BLOCK, pci_dev_sid, pci_disable_bus_master,
+    pci_find_virtio_nth, pci_get_device, pci_get_device_count,
 }
 import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# What drives the disk a service was left.
+pub enum DiskKind
+    Virtio
+    Nvme
+    Ahci
+
+impl DiskKind
+    pub fn name(self: DiskKind) -> StrView
+        match self
+            Virtio => "virtio-blk"
+            Nvme => "nvme"
+            Ahci => "ahci"
+
+# A disk a service was left.
+pub struct ServiceDisk
+    dev: *PciDevice
+    kind: DiskKind
+
+const PCI_SUBCLASS_SATA: u8 = 0x06
+const PCI_PROGIF_AHCI: u8 = 0x01
+const PCI_SUBCLASS_NVM: u8 = 0x08
+const PCI_PROGIF_NVME: u8 = 0x02
 
 # The disk left for a service, null when none is. Written once, by
 # service_disk_leave, before any driver looks for a disk.
 var disk_left: *PciDevice = null
+var disk_left_kind: DiskKind = DiskKind.Virtio
 
-# The virtio disk left for a service, or None when this boot leaves none.
-pub fn service_disk() -> Option<*PciDevice>
+# The disk left for a service, or None when this boot leaves none.
+pub fn service_disk() -> Option<ServiceDisk>
     if disk_left == null
         return None
-    Some(disk_left)
+    Some(ServiceDisk { dev: disk_left, kind: disk_left_kind })
 
 # Whether the kernel left `dev` for a service (fs/sysdata.ritz names no
 # driver for it).
@@ -33,13 +60,34 @@ fn virtio_disk(n: i32) -> Option<*PciDevice>
     let dev: *PciDevice = pci_find_virtio_nth(VIRTIO_DEVICE_BLOCK, n)
     if dev == null then None else Some(dev)
 
-fn virtio_disk_at(sid: u32) -> Option<*PciDevice>
+fn is_virtio_disk(wanted: *PciDevice) -> bool
     var n: i32 = 0
-    while true
-        let dev: *PciDevice = virtio_disk(n)?
-        if pci_dev_sid(dev) == sid
-            return Some(dev)
+    loop
+        match virtio_disk(n)
+            Some(dev) =>
+                if dev == wanted
+                    return true
+            None => return false
         n += 1
+
+# What kind of disk controller `dev` is, None for one no service can drive.
+fn disk_kind(dev: *PciDevice) -> Option<DiskKind>
+    if is_virtio_disk(dev)
+        return Some(DiskKind.Virtio)
+    if dev.class_code != PCI_CLASS_STORAGE
+        return None
+    if dev.subclass == PCI_SUBCLASS_NVM and dev.prog_if == PCI_PROGIF_NVME
+        return Some(DiskKind.Nvme)
+    if dev.subclass == PCI_SUBCLASS_SATA and dev.prog_if == PCI_PROGIF_AHCI
+        return Some(DiskKind.Ahci)
+    None
+
+fn disk_at(sid: u32) -> Option<ServiceDisk>
+    for i in 0..pci_get_device_count()
+        let dev: *PciDevice = pci_get_device(i)
+        if pci_dev_sid(dev) == sid
+            return Some(ServiceDisk { dev: dev, kind: disk_kind(dev)? })
+    None
 
 # The kernel's own virtio disk `n`, in PCI order and without the one left
 # for a service, or None past the last.
@@ -63,15 +111,28 @@ pub fn kernel_virtio_disk_count() -> i32
 
 # Leave the disk at PCI requester id `sid` for a service, before the kernel
 # drives any: stop the DMA firmware may have left on in it, and log which it
-# is.
+# is. An HBA goes with every disk on it.
 pub fn service_disk_leave(sid: u32)
     klog("[blk] service-disk ")
     klog_sid(sid)
-    let dev: *PciDevice = match virtio_disk_at(sid)
+    let disk: ServiceDisk = match disk_at(sid)
         Some(found) => found
         None =>
-            klog(": no virtio disk there; the kernel keeps every disk\n")
+            klog(": no disk a service can drive there; the kernel keeps every disk\n")
             return
-    disk_left = dev
+    disk_left = disk.dev
+    disk_left_kind = disk.kind
+    pci_disable_bus_master(disk.dev)
+    klog(": left for a service (")
+    klog(disk.kind.name())
+    klog("), the kernel does not drive it\n")
+
+# The disk `dev` is there and nobody gets it: its DMA stays off.
+pub fn disk_refused(dev: *PciDevice, why: StrView) -> Option<DeviceGrant>
     pci_disable_bus_master(dev)
-    klog(": left for a service, the kernel does not drive it\n")
+    klog("[device] block ")
+    klog_sid(pci_dev_sid(dev))
+    klog(": ")
+    klog(why)
+    klog("; no service can take it on this boot\n")
+    None

@@ -1,0 +1,275 @@
+# ahci_queue: one SATA disk behind an AHCI port (AHCI 1.3.1, ATA8-ACS).
+# ahci_bringup starts one or takes it over, and disk drives it.
+#
+# Slot i's request is command slot i. Reads and writes are queued in the
+# drive (NCQ), up to 32 at once. A drive without NCQ, and a flush, take the
+# port alone: such a command waits until the port is empty, and holds those
+# submitted after it.
+#
+# A failed command stops the port, and the drive drops the others it had
+# queued. The port is reset and each of them is done again by itself, so the
+# one that fails is told from those that shared its queue.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import blockdrv.ahci_regs {
+    AtaCommand, COMMAND_SLOTS, Direction, HBA_IS, IE_WANTED, IS_FATAL, PORT_CI, PORT_IE,
+    PORT_IS, PORT_SACT, port_at, restart_port, write_command,
+}
+import blockdrv.arena { Arena }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, Wake }
+import blockdrv.disk {
+    BlkOp, DeviceFault, DiskQueue, Finished, Request, RequestError, SECTOR_BYTES,
+}
+import blockdrv.frozen { AhciRecord, QueueRecord }
+
+# ATA commands (ATA8-ACS section 7), each with a 48-bit address.
+const ATA_READ_DMA: u8 = 0x25
+const ATA_WRITE_DMA: u8 = 0x35
+const ATA_READ_QUEUED: u8 = 0x60
+const ATA_WRITE_QUEUED: u8 = 0x61
+const ATA_FLUSH: u8 = 0xEA
+const DEVICE_LBA: u8 = 0x40
+const TAG_SHIFT: u16 = 3
+
+# Each look reads the port's registers, which on a virtual machine leaves it.
+const POLL_SPINS: i64 = 200
+
+const REFUSED: u32 = 1
+
+# How the port's commands were given to it.
+enum Issue
+    Queued                           # NCQ: they finish in SACT
+    Alone                            # one command, which finishes in CI
+
+pub struct AhciQueue<R: DeviceRegs + DeviceGrants>
+    hw: R
+    arena: Arena
+    port: u8
+    ncq: bool
+    depth: i64                       # 1 to COMMAND_SLOTS
+    block_bytes: i64
+    requests: [COMMAND_SLOTS]Request
+    # One bit a slot. A slot is in one of the five at most.
+    waiting: u32                     # submitted, and not the port's yet
+    replay: u32                      # lost with a failed queue: done alone
+    issued: u32                      # the port's
+    done: u32                        # finished, and not yet taken by poll()
+    failed: u32                      # of those, the ones the drive refused
+    how: Issue
+    alarmed: bool                    # the port stopped with no command on it
+    turn: i64                        # where the next command to go alone is looked for
+
+pub struct AhciPort
+    port: u8
+    ncq: bool
+    depth: i64
+    block_bytes: i64
+
+# The queue of the running, idle port `p` of the HBA on `hw`.
+pub fn ahci_queue<R: DeviceRegs + DeviceGrants>(hw: R, arena: Arena, p: AhciPort) -> AhciQueue<R>
+    let none = Request { op: BlkOp.Flush, sector: 0, bytes: 0 }
+    AhciQueue<R> {
+        hw: hw, arena: arena, port: p.port, ncq: p.ncq, depth: p.depth,
+        block_bytes: p.block_bytes, requests: [none; COMMAND_SLOTS], waiting: 0, replay: 0,
+        issued: 0, done: 0, failed: 0, how: Issue.Alone,
+        alarmed: false, turn: 0,
+    }
+
+fn bit(slot: i64) -> u32
+    1 << slot as u32
+
+# The first slot of `mask`, which is not 0, from `from` on and round.
+fn slot_from(mask: u32, from: i64) -> i64
+    for i in 0..COMMAND_SLOTS
+        let slot: i64 = (from + i) % COMMAND_SLOTS
+        if (mask & bit(slot)) != 0
+            return slot
+    unreachable("a mask with a bit set")
+
+impl<R: DeviceRegs + DeviceGrants> AhciQueue<R>
+    fn at(self: @AhciQueue<R>, reg: u64) -> u64
+        port_at(self.port as i64) + reg
+
+    # The waiting flushes.
+    fn flushes(self: @AhciQueue<R>) -> u32
+        var mask: u32 = 0
+        for slot in 0..self.depth
+            if (self.waiting & bit(slot)) != 0 and self.requests[slot].op == BlkOp.Flush
+                mask = mask | bit(slot)
+        mask
+
+    # Give the port what it can take now.
+    fn issue(self: @&AhciQueue<R>)
+        if self.issued != 0 and self.how == Issue.Alone
+            return
+        if self.replay != 0
+            self.issue_alone(self.replay)
+            return
+        if self.waiting == 0
+            return
+        let flushes: u32 = self.flushes()
+        if flushes != 0
+            self.issue_alone(flushes)
+        else if self.ncq
+            self.issue_queued()
+        else
+            self.issue_alone(self.waiting)
+
+    # One command of `mask`, if the port is empty.
+    fn issue_alone(self: @&AhciQueue<R>, mask: u32)
+        if self.issued != 0
+            return
+        let slot: i64 = slot_from(mask, self.turn)
+        self.turn = slot + 1
+        let r: Request = self.requests[slot]
+        let c: AtaCommand = match r.op
+            Read => self.transfer(ATA_READ_DMA, r)
+            Write => self.transfer(ATA_WRITE_DMA, r)
+            Flush => AtaCommand {
+                code: ATA_FLUSH, features: 0, count: 0, lba: 0, device: DEVICE_LBA,
+            }
+        self.lay(slot, c, r)
+        self.waiting = self.waiting - (self.waiting & bit(slot))
+        self.replay = self.replay - (self.replay & bit(slot))
+        self.issued = bit(slot)
+        self.how = Issue.Alone
+        fence()
+        self.hw.wr(self.at(PORT_CI), self.issued)
+
+    fn issue_queued(self: @&AhciQueue<R>)
+        let mask: u32 = self.waiting
+        for slot in 0..self.depth
+            if (mask & bit(slot)) == 0
+                continue
+            let r: Request = self.requests[slot]
+            let code: u8 = match r.op
+                Read => ATA_READ_QUEUED
+                Write | Flush => ATA_WRITE_QUEUED
+            # A queued command's length is in its features, its tag in its count.
+            var c: AtaCommand = self.transfer(code, r)
+            c.features = c.count
+            c.count = slot as u16 << TAG_SHIFT
+            self.lay(slot, c, r)
+        self.waiting = 0
+        self.issued = self.issued | mask
+        self.how = Issue.Queued
+        # The commands are visible before the port is told of them, and the
+        # port knows a command is queued before it takes it.
+        fence()
+        self.hw.wr(self.at(PORT_SACT), mask)
+        self.hw.wr(self.at(PORT_CI), mask)
+
+    fn transfer(self: @AhciQueue<R>, code: u8, r: Request) -> AtaCommand
+        AtaCommand {
+            code: code, features: 0, count: (r.bytes / self.block_bytes) as u16,
+            lba: r.sector / (self.block_bytes / SECTOR_BYTES) as u64, device: DEVICE_LBA,
+        }
+
+    fn lay(self: @AhciQueue<R>, slot: i64, c: AtaCommand, r: Request)
+        let way: Direction = match r.op
+            Read => Direction.FromDrive
+            Write => Direction.ToDrive
+            Flush => Direction.NoData
+        write_command(@self.arena, slot, c, way, self.arena.data(slot), r.bytes)
+
+    # The commands of the port it has finished with.
+    fn gone(self: @&AhciQueue<R>) -> u32
+        let reg: u64 = match self.how
+            Queued => PORT_SACT
+            Alone => PORT_CI
+        let kept: u32 = self.hw.rd(self.at(reg)) & self.issued
+        self.issued - kept
+
+    fn stopped(self: @&AhciQueue<R>) -> bool
+        (self.hw.rd(self.at(PORT_IS)) & IS_FATAL) != 0
+
+    # Take what the port has finished, and get it going again when a command
+    # failed.
+    fn collect(self: @&AhciQueue<R>) -> Result<(), DeviceFault>
+        if self.issued == 0
+            return if self.alarmed then self.restart() else Ok(())
+        let gone: u32 = self.gone()
+        # A queued command that is gone succeeded, whatever became of the
+        # others. One that went alone is gone either way.
+        if gone != 0 and self.how == Issue.Queued
+            self.finish(gone)
+            return Ok(())
+        if self.stopped()
+            return self.recover()
+        self.finish(gone)
+        Ok(())
+
+    fn finish(self: @&AhciQueue<R>, mask: u32)
+        self.issued = self.issued - mask
+        self.done = self.done | mask
+
+    # A command failed. The one that went alone is it. Of a queue, those the
+    # port still holds are done again.
+    fn recover(self: @&AhciQueue<R>) -> Result<(), DeviceFault>
+        match self.how
+            Alone =>
+                self.failed = self.failed | self.issued
+                self.finish(self.issued)
+            Queued =>
+                self.finish(self.gone())
+                self.replay = self.replay | self.issued
+                self.issued = 0
+        self.restart()
+
+    fn restart(self: @&AhciQueue<R>) -> Result<(), DeviceFault>
+        self.alarmed = false
+        if restart_port<R>(@&self.hw, self.at(0)) then Ok(()) else Err(DeviceFault.Stopped)
+
+impl<R: DeviceRegs + DeviceGrants> DiskQueue for AhciQueue<R>
+    fn submit(self: @&AhciQueue<R>, slot: i64, r: Request)
+        self.requests[slot] = r
+        self.waiting = self.waiting | bit(slot)
+
+    fn kick(self: @&AhciQueue<R>)
+        self.issue()
+
+    # A Finished's detail is REFUSED for a command the drive did not do.
+    fn poll(self: @&AhciQueue<R>) -> Result<Option<Finished>, DeviceFault>
+        if self.done == 0
+            self.collect()?
+            self.issue()
+        if self.done == 0
+            return Ok(None)
+        let slot: i64 = slot_from(self.done, 0)
+        let mask: u32 = bit(slot)
+        let detail: u32 = if (self.failed & mask) != 0 then REFUSED else 0
+        self.done = self.done - mask
+        self.failed = self.failed - (self.failed & mask)
+        Ok(Some(Finished { slot: slot, id: slot as u32, detail: detail }))
+
+    fn outcome(self: @AhciQueue<R>, done: Finished, r: Request) -> Result<(), RequestError>
+        if done.detail == 0 then Ok(()) else Err(RequestError.Io)
+
+    # What the port has reported is cleared before it may interrupt, so the
+    # next command to finish raises a new one; then the port is looked at once
+    # more for one that finished in between.
+    fn arm(self: @&AhciQueue<R>) -> bool
+        if self.done != 0
+            return true
+        let seen: u32 = self.hw.rd(self.at(PORT_IS))
+        if (seen & IS_FATAL) != 0
+            self.alarmed = true
+            return true
+        self.hw.wr(self.at(PORT_IS), seen)
+        self.hw.wr(HBA_IS, 1 << self.port as u32)
+        self.hw.wr(self.at(PORT_IE), IE_WANTED)
+        self.gone() != 0
+
+    fn disarm(self: @&AhciQueue<R>)
+        self.hw.wr(self.at(PORT_IE), 0)
+
+    fn sleep(self: @&AhciQueue<R>, ms: u64) -> Result<Wake, Errno>
+        self.hw.park(ms)
+
+    fn spins(self: @AhciQueue<R>) -> i64
+        POLL_SPINS
+
+    fn record(self: @AhciQueue<R>) -> QueueRecord
+        QueueRecord.Ahci(AhciRecord { port: self.port })

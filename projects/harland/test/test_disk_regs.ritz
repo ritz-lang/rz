@@ -1,0 +1,176 @@
+# The kernel's resets of an NVMe controller and an AHCI HBA
+# (kernel/src/drivers/disk_regs.ritz) against registers that are plain
+# memory: what is written, what is waited for and how a stuck one is told;
+# and the window of either, which an owner that is not isolated is refused.
+
+import ritzlib.strview { StrView }
+import drivers.disk_regs {
+    DiskRegs, DiskReset, ahci_hba_mask, ahci_hba_reset, ahci_queue_regs, nvme_disable,
+    nvme_queue_regs,
+}
+import driver_abi.dma { DmaMode }
+import drivers.dma_trust { queue_regs_mappable }
+import drivers.virtio.window {
+    PhysRange, VioWindow, phys_range, phys_range_none, vio_window_add, vio_window_find,
+    vio_window_guarded, vio_window_queue_regs, window_below_msix,
+}
+
+const CAP: u64 = 0x00
+const GHC: u64 = 0x04
+const CC: u64 = 0x14
+const CSTS: u64 = 0x1C
+const RUNNING: u32 = 0x0046_0001
+const AE: u32 = 0x8000_0000
+const IE: u32 = 2
+const HR: u32 = 1
+
+enum Model
+    Nvme
+    Ahci
+
+# A controller that finishes its reset `delay` looks at the clock after it
+# was asked to, each look a millisecond.
+struct FakeRegs
+    model: Model
+    cap: u32
+    cc: u32
+    csts: u32
+    ghc: u32
+    gone: bool
+    delay: i64
+    looks: i64
+    asked: u64                       # the last wait, in microseconds
+    resets: i64
+
+fn fake(model: Model) -> FakeRegs
+    FakeRegs {
+        model: model, cap: 2 << 24, cc: RUNNING, csts: 1, ghc: AE | IE, gone: false, delay: 3,
+        looks: 0, asked: 0, resets: 0,
+    }
+
+impl FakeRegs
+    fn settle(self: @&FakeRegs)
+        if self.looks < self.delay
+            return
+        match self.model
+            Nvme => self.csts = 0
+            Ahci => self.ghc = 0
+
+impl DiskRegs for FakeRegs
+    fn rd(self: @&FakeRegs, at: u64) -> u32
+        if self.gone
+            return 0xFFFF_FFFF
+        match at
+            CAP => self.cap
+            GHC => self.ghc
+            CC => self.cc
+            CSTS => self.csts
+            _ => 0
+
+    fn wr(self: @&FakeRegs, at: u64, v: u32)
+        if at == CC
+            self.cc = v
+            self.resets += 1
+        if at == GHC
+            self.ghc = v
+            if (v & HR) != 0
+                self.resets += 1
+
+    fn wait_from_now(self: @&FakeRegs, us: u64)
+        self.asked = us
+        self.looks = 0
+        self.settle()
+
+    fn waited(self: @&FakeRegs) -> bool
+        self.looks += 1
+        self.settle()
+        self.looks as u64 * 1000 >= self.asked
+
+[[test]]
+fn test_nvme_is_disabled_and_waited_for() -> i32
+    var regs = fake(Model.Nvme)
+    assert nvme_disable(@&regs).name().eq("reset"), "RDY cleared"
+    assert regs.cc == RUNNING - 1, "only EN is cleared"
+    assert regs.csts == 0 and regs.looks == 3, "waited until it did"
+    assert regs.asked == 1_000_000, "as long as CAP.TO says"
+    0
+
+[[test]]
+fn test_nvme_that_names_no_timeout_gets_half_a_second() -> i32
+    var regs = fake(Model.Nvme)
+    regs.cap = 0
+    let _end: DiskReset = nvme_disable(@&regs)
+    assert regs.asked == 500_000, "one unit"
+    0
+
+[[test]]
+fn test_nvme_that_stays_ready_is_stuck() -> i32
+    var regs = fake(Model.Nvme)
+    regs.delay = 1_000_000
+    assert nvme_disable(@&regs).name().eq("CSTS.RDY never cleared"), "it is told"
+    assert regs.looks == 1000, "after CAP.TO"
+    0
+
+[[test]]
+fn test_ahci_is_reset_and_left_in_ahci_mode() -> i32
+    var regs = fake(Model.Ahci)
+    assert ahci_hba_reset(@&regs).name().eq("reset"), "HR cleared"
+    assert regs.resets == 1, "one reset"
+    assert regs.ghc == AE, "AHCI mode, interrupts off"
+    assert regs.asked == 1_000_000, "a second at most"
+    0
+
+[[test]]
+fn test_ahci_that_stays_in_reset_is_stuck() -> i32
+    var regs = fake(Model.Ahci)
+    regs.delay = 1_000_000
+    assert ahci_hba_reset(@&regs).name().eq("GHC.HR never cleared"), "it is told"
+    0
+
+[[test]]
+fn test_a_controller_that_is_gone_is_told_at_once() -> i32
+    var nvme = fake(Model.Nvme)
+    nvme.gone = true
+    assert nvme_disable(@&nvme).name().eq("the controller is gone"), "an NVMe"
+    var ahci = fake(Model.Ahci)
+    ahci.gone = true
+    assert ahci_hba_reset(@&ahci).name().eq("the controller is gone"), "an HBA"
+    assert nvme.looks == 0 and ahci.looks == 0, "not waited for"
+    0
+
+[[test]]
+fn test_ahci_mask_keeps_the_mode() -> i32
+    var regs = fake(Model.Ahci)
+    ahci_hba_mask(@&regs)
+    assert regs.ghc == AE, "only IE is cleared"
+    0
+
+# ============================================================================
+# What an owner may map
+# ============================================================================
+
+const BAR: u64 = 0xFEB0_0000
+const SID: u32 = 0x48
+
+# A window of `len` bytes at BAR of a disk whose DMA is aimed from `aim`.
+[[test_helper]]
+fn window_of(len: u64, table: PhysRange, aim: PhysRange) -> VioWindow
+    let id: u64 = vio_window_add(BAR, len, 0, table, phys_range_none(), aim, SID).unwrap()
+    vio_window_find(id).unwrap()
+
+# DrvMmioMap asks both: whether the window aims the disk's DMA, and whether
+# its owner may map one that does.
+[[test]]
+fn test_a_disk_that_is_not_isolated_keeps_its_queue_registers() -> i32
+    # QEMU's controller: 16 KiB, its MSI-X table at 8 KiB.
+    let table: PhysRange = phys_range(BAR + 0x2000, 65 * 16)
+    let len: u64 = window_below_msix(phys_range(BAR, 0x4000), table, phys_range_none())
+    assert len == 0x2000, "the registers and the doorbells"
+    let nvme: VioWindow = window_of(len, table, nvme_queue_regs(BAR))
+    assert vio_window_queue_regs(nvme), "ASQ and ACQ are in it"
+    assert not vio_window_guarded(nvme), "the MSI-X table is not"
+    let ahci: VioWindow = window_of(0x1000, phys_range_none(), ahci_queue_regs(BAR))
+    assert vio_window_queue_regs(ahci), "PxCLB and PxFB are in it"
+    assert not queue_regs_mappable(DmaMode.Isolated, false), "refused"
+    assert queue_regs_mappable(DmaMode.Isolated, true), "an isolated disk's owner maps it"
+    0

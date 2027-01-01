@@ -1,0 +1,425 @@
+# disk: a disk driven by the service that owns it (docs/STORAGE_SERVICE.md
+# sections 5.10 and 9.2), whatever its controller. A Disk keeps the slots,
+# the checks and the waiting; its DiskQueue (virtio_blk, nvme_queue,
+# ahci_queue) speaks to the device.
+#
+# A request borrows a slot of the arena. The caller takes a slot, fills it
+# for a write, submits it, and gets it back from reap() with the request's
+# result; it reads what a read brought and releases the slot. As many
+# requests are in flight as there are slots or places in the device's queue,
+# whichever is less.
+#
+# What a completion names is checked against the driver's own table and
+# never against memory the device can write.
+#
+# A caller polls reap() while requests are in flight and arms the interrupt
+# before it parks; park() and wait() do that for one that has nothing else
+# to wait for.
+
+import ritzlib.cpu { cpu_relax }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.arena { Arena, SLOTS_MAX }
+import blockdrv.blk_hw { Wake }
+import blockdrv.frozen { BlkFrozen, QueueRecord }
+
+# The unit a request's place and length are counted in, whatever the disk's
+# own blocks are.
+pub const SECTOR_BYTES: i64 = 512
+
+const PARK_MS: u64 = 1000
+# A device that finishes nothing for this many parks has stopped. A host's
+# fsync can take most of it.
+const PARKS_MAX: i64 = 120
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+pub enum BlkOp
+    Read
+    Write
+    Flush
+
+# Why the device did not do a request.
+pub enum RequestError
+    Io
+    Unsupported
+    Torn                             # completed with its status or its data unwritten
+    Status(u32)                      # a status the device's kind does not define
+
+impl RequestError
+    pub fn name(self: RequestError) -> StrView
+        match self
+            Io => "the device reported an I/O error"
+            Unsupported => "the device does not support the request"
+            Torn => "the device completed a request it had not finished"
+            Status(_) => "the device wrote an unknown status"
+
+# One slot of the arena, from take() until release().
+pub struct Slot
+    index: i64
+
+# What a request asked for.
+pub struct Request
+    op: BlkOp
+    sector: u64
+    bytes: i64
+
+# A request the device has finished with. Its slot is the caller's again.
+pub struct Completion
+    slot: Slot
+    request: Request
+    result: Result<(), RequestError>
+
+enum SlotState
+    Free
+    Held                             # the caller's: to fill, to read or to release
+    InFlight(Request)                # the device's
+
+# Why a request was not submitted. The slot is still the caller's.
+pub enum SubmitError
+    NotHeld                          # the slot is free or in flight
+    Length                           # no bytes, a part of a sector, or more than request_max()
+    Blocks                           # it starts or ends inside one of the disk's blocks
+    Range                            # past the end of the disk
+    ReadOnly                         # the disk takes no writes, or none before activate()
+    WriteThrough                     # nothing to flush: every completed write is durable
+    Frozen
+    Fault(DeviceFault)
+
+impl SubmitError
+    pub fn name(self: SubmitError) -> StrView
+        match self
+            NotHeld => "the slot is not the caller's"
+            Length => "a bad request length"
+            Blocks => "not whole blocks of the disk"
+            Range => "past the end of the disk"
+            ReadOnly => "the disk is read-only"
+            WriteThrough => "the disk has nothing to flush"
+            Frozen => "the driver is frozen"
+            Fault(_) => "the device broke its queue"
+
+# The device broke the queue's rules. Nothing it still holds can be told
+# from what it finished, so the driver stops until it is brought up again.
+pub enum DeviceFault
+    UnknownRequest(u32)              # it completed a request that is not in flight
+    Stopped                          # a request never finished, or the device failed
+
+pub enum WaitError
+    Idle                             # nothing is in flight
+    Fault(DeviceFault)
+    Interrupt(Errno)                 # the interrupt wait was refused
+
+impl WaitError
+    pub fn name(self: WaitError) -> StrView
+        match self
+            Idle => "nothing is in flight"
+            Fault(_) => "the device broke its queue or stopped"
+            Interrupt(_) => "the interrupt wait was refused"
+
+# ============================================================================
+# The device's queue
+# ============================================================================
+
+# A request the device says it is done with.
+pub struct Finished
+    slot: i64                        # below the depth the queue was made with
+    id: u32                          # what the device called it
+    detail: u32                      # how it ended, for the queue's outcome()
+
+# One controller's queue of requests, idle when a Disk is made over it.
+pub trait DiskQueue
+    # Give the device slot `slot`'s request. It hears of it at the next
+    # kick().
+    fn submit(self: @&Self, slot: i64, r: Request)
+    fn kick(self: @&Self)
+    # The next request the device has finished, each once, or None.
+    fn poll(self: @&Self) -> Result<Option<Finished>, DeviceFault>
+    # What finished request `r` came to.
+    fn outcome(self: @Self, done: Finished, r: Request) -> Result<(), RequestError>
+    # Let the device interrupt when it finishes a request. True when one is
+    # finished already.
+    fn arm(self: @&Self) -> bool
+    fn disarm(self: @&Self)
+    # Sleep until the device interrupts or `ms` pass.
+    fn sleep(self: @&Self, ms: u64) -> Result<Wake, Errno>
+    # The polls worth making before a park: a millisecond or so, longer than
+    # a request takes on a disk that is keeping up.
+    fn spins(self: @Self) -> i64
+    # Where the idle queue stands, for a successor.
+    fn record(self: @Self) -> QueueRecord
+
+# ============================================================================
+# The driver
+# ============================================================================
+
+# Why a driver will not freeze.
+pub enum BlkFreezeRefusal
+    InFlight(i64)                    # this many requests are the device's
+    Fault(DeviceFault)
+
+enum DriverState
+    Running
+    Frozen
+    Broken(DeviceFault)
+
+pub enum Writes
+    Refused                          # until activate(): this driver changes nothing
+    Allowed
+
+# Whether a completed write is durable.
+pub enum WriteCache
+    Through                          # it is
+    Back                             # once a flush after it completes
+
+pub enum Media
+    Writable
+    ReadOnly
+
+# What the device says of its disk.
+pub struct DiskLimits
+    sectors: u64
+    request_max: i64                 # the longest request in bytes, whole blocks
+    block_bytes: i64                 # the disk's own block: a request is whole ones
+    cache: WriteCache
+    media: Media
+
+pub struct Disk<Q: DiskQueue>
+    queue: Q
+    arena: Arena
+    slots: [SLOTS_MAX]SlotState
+    free: [SLOTS_MAX]i64             # the free slots, the last released on top
+    free_count: i64
+    depth: i64
+    in_flight: i64
+    limits: DiskLimits
+    writes: u64
+    allowed: Writes
+    state: DriverState
+
+# A driver over an idle queue of `depth` places, every slot free. It refuses
+# writes until activate(). `writes` is an earlier driver's count.
+pub fn disk_over<Q: DiskQueue>(
+    queue: Q, arena: Arena, depth: i64, limits: DiskLimits, writes: u64,
+) -> Disk<Q>
+    let slots: i64 = if depth > arena.slots() then arena.slots() else depth
+    var free: [SLOTS_MAX]i64 = [0; SLOTS_MAX]
+    for i in 0..slots
+        free[i] = slots - 1 - i
+    Disk<Q> {
+        queue: queue, arena: arena, slots: [SlotState.Free; SLOTS_MAX], free: free,
+        free_count: slots, depth: slots, in_flight: 0, limits: limits, writes: writes,
+        allowed: Writes.Refused, state: DriverState.Running,
+    }
+
+impl<Q: DiskQueue> Disk<Q>
+    # The most requests in flight at once.
+    pub fn depth(self: @Disk<Q>) -> i64
+        self.depth
+
+    pub fn in_flight(self: @Disk<Q>) -> i64
+        self.in_flight
+
+    # The longest request, in bytes: at most SLOT_BYTES, whole blocks.
+    pub fn request_max(self: @Disk<Q>) -> i64
+        self.limits.request_max
+
+    # The disk's size in 512-byte sectors.
+    pub fn sectors(self: @Disk<Q>) -> u64
+        self.limits.sectors
+
+    # The disk's own block, in bytes: every request is whole ones.
+    pub fn block_bytes(self: @Disk<Q>) -> i64
+        self.limits.block_bytes
+
+    # Write requests submitted since the disk was last reset, an earlier
+    # driver's included.
+    pub fn writes(self: @Disk<Q>) -> u64
+        self.writes
+
+    # Whether a completed write needs a flush to be durable.
+    pub fn caches_writes(self: @Disk<Q>) -> bool
+        self.limits.cache == WriteCache.Back
+
+    # Take writes from here on.
+    pub fn activate(self: @&Disk<Q>)
+        self.allowed = Writes.Allowed
+
+    # A free slot, the caller's until its request is submitted and again
+    # once it completes. None when every slot is out.
+    pub fn take(self: @&Disk<Q>) -> Option<Slot>
+        if self.free_count == 0
+            return None
+        self.free_count -= 1
+        let i: i64 = self.free[self.free_count]
+        self.slots[i] = SlotState.Held
+        Some(Slot { index: i })
+
+    # Give a slot back. One that is not the caller's is left as it is.
+    pub fn release(self: @&Disk<Q>, slot: Slot)
+        if not self.holds(slot)
+            return
+        self.slots[slot.index] = SlotState.Free
+        self.free[self.free_count] = slot.index
+        self.free_count += 1
+
+    fn holds(self: @Disk<Q>, slot: Slot) -> bool
+        if slot.index < 0 or slot.index >= self.depth
+            return false
+        match self.slots[slot.index]
+            Held => true
+            Free | InFlight => false
+
+    # The slot's SLOT_BYTES of data: a request moves the first of them. None
+    # while the slot is not the caller's. The device can write them at any
+    # time, so what is checked is a copy.
+    pub fn data(self: @Disk<Q>, slot: Slot) -> Option<[u8]>
+        if not self.holds(slot)
+            return None
+        Some(self.arena.data_bytes(slot.index))
+
+    # Read `bytes` at `sector` into the slot. The device hears of it at the
+    # next kick(), as of every request.
+    pub fn submit_read(
+        self: @&Disk<Q>, slot: Slot, sector: u64, bytes: i64,
+    ) -> Result<(), SubmitError>
+        self.check_transfer(sector, bytes)?
+        self.submit(slot, Request { op: BlkOp.Read, sector: sector, bytes: bytes })
+
+    # Write the slot's first `bytes` at `sector`.
+    pub fn submit_write(
+        self: @&Disk<Q>, slot: Slot, sector: u64, bytes: i64,
+    ) -> Result<(), SubmitError>
+        self.check_transfer(sector, bytes)?
+        if not self.may_write()
+            return Err(SubmitError.ReadOnly)
+        self.submit(slot, Request { op: BlkOp.Write, sector: sector, bytes: bytes })?
+        self.writes += 1
+        Ok(())
+
+    # Make every write that has completed durable. One still in flight is
+    # not covered.
+    pub fn submit_flush(self: @&Disk<Q>, slot: Slot) -> Result<(), SubmitError>
+        if not self.caches_writes()
+            return Err(SubmitError.WriteThrough)
+        self.submit(slot, Request { op: BlkOp.Flush, sector: 0, bytes: 0 })
+
+    fn check_transfer(self: @Disk<Q>, sector: u64, bytes: i64) -> Result<(), SubmitError>
+        if bytes <= 0 or bytes > self.limits.request_max or bytes % SECTOR_BYTES != 0
+            return Err(SubmitError.Length)
+        let block: i64 = self.limits.block_bytes
+        if bytes % block != 0 or sector % (block / SECTOR_BYTES) as u64 != 0
+            return Err(SubmitError.Blocks)
+        let sectors: u64 = self.limits.sectors
+        if sector > sectors or (bytes / SECTOR_BYTES) as u64 > sectors - sector
+            return Err(SubmitError.Range)
+        Ok(())
+
+    fn may_write(self: @Disk<Q>) -> bool
+        match self.limits.media
+            ReadOnly => false
+            Writable => self.allowed == Writes.Allowed
+
+    fn submit(self: @&Disk<Q>, slot: Slot, r: Request) -> Result<(), SubmitError>
+        match self.state
+            Running => pass
+            Frozen => return Err(SubmitError.Frozen)
+            Broken(fault) => return Err(SubmitError.Fault(fault))
+        if not self.holds(slot)
+            return Err(SubmitError.NotHeld)
+        self.slots[slot.index] = SlotState.InFlight(r)
+        self.in_flight += 1
+        self.queue.submit(slot.index, r)
+        Ok(())
+
+    # Tell the device of every request submitted since the last kick.
+    pub fn kick(self: @&Disk<Q>)
+        self.queue.kick()
+
+    # The next request the device has finished, in the order it finished
+    # them, or None for none yet. After an Err the driver does nothing more.
+    pub fn reap(self: @&Disk<Q>) -> Result<Option<Completion>, DeviceFault>
+        match self.state
+            Broken(fault) => return Err(fault)
+            Running | Frozen => pass
+        let next: Option<Finished> = match self.queue.poll()
+            Ok(found) => found
+            Err(fault) => return Err(self.broke(fault))
+        let done: Finished = match next
+            Some(f) => f
+            None => return Ok(None)
+        let r: Request = match self.slots[done.slot]
+            InFlight(request) => request
+            Free | Held => return Err(self.broke(DeviceFault.UnknownRequest(done.id)))
+        self.slots[done.slot] = SlotState.Held
+        self.in_flight -= 1
+        Ok(Some(Completion {
+            slot: Slot { index: done.slot }, request: r, result: self.queue.outcome(done, r),
+        }))
+
+    fn broke(self: @&Disk<Q>, fault: DeviceFault) -> DeviceFault
+        self.state = DriverState.Broken(fault)
+        fault
+
+    # Let the device interrupt when it finishes a request. True when one is
+    # finished already: reap it, and do not park.
+    pub fn arm(self: @&Disk<Q>) -> bool
+        self.queue.arm()
+
+    # Ask for no more interrupts.
+    pub fn disarm(self: @&Disk<Q>)
+        self.queue.disarm()
+
+    # Sleep until the device finishes a request or `ms` pass, and say which.
+    pub fn park(self: @&Disk<Q>, ms: u64) -> Result<Wake, Errno>
+        defer self.disarm()
+        if self.arm()
+            return Ok(Wake.Finished)
+        self.queue.sleep(ms)
+
+    # The next finished request, kicked and waited for: polled while the disk
+    # keeps up, then parked for. A device that finishes nothing for two
+    # minutes is Stopped, and the driver with it.
+    pub fn wait(self: @&Disk<Q>) -> Result<Completion, WaitError>
+        self.kick()
+        if self.in_flight == 0
+            return Err(WaitError.Idle)
+        for _ in 0..self.queue.spins()
+            match self.reap()
+                Ok(done) =>
+                    match done
+                        Some(c) => return Ok(c)
+                        None => cpu_relax()
+                Err(fault) => return Err(WaitError.Fault(fault))
+        for _ in 0..PARKS_MAX
+            match self.park(PARK_MS)
+                Ok(_) => pass
+                Err(e) => return Err(WaitError.Interrupt(e))
+            match self.reap()
+                Ok(done) =>
+                    match done
+                        Some(c) => return Ok(c)
+                        None => pass
+                Err(fault) => return Err(WaitError.Fault(fault))
+        Err(WaitError.Fault(self.broke(DeviceFault.Stopped)))
+
+    # Stop, and say where the queue stands, for the successor that adopts it.
+    # Refused while the device holds a request. Slots the caller holds are
+    # forgotten by the successor.
+    pub fn freeze(self: @&Disk<Q>) -> Result<BlkFrozen, BlkFreezeRefusal>
+        match self.state
+            Broken(fault) => return Err(BlkFreezeRefusal.Fault(fault))
+            Running | Frozen => pass
+        if self.in_flight > 0
+            return Err(BlkFreezeRefusal.InFlight(self.in_flight))
+        self.state = DriverState.Frozen
+        Ok(BlkFrozen { arena: self.arena, writes: self.writes, queue: self.queue.record() })
+
+    # Carry on after a freeze() nobody adopted.
+    pub fn thaw(self: @&Disk<Q>)
+        match self.state
+            Frozen => self.state = DriverState.Running
+            Running | Broken => pass

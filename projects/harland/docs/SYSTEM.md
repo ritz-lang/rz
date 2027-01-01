@@ -47,7 +47,8 @@ network stack live in ring 0; the network driver and the TCP/IP stack do not
 
 The command line has the form `kernel words -- init words`. The kernel words
 are the boot flags (`boot-test`, `klog-dump`, `storage-format`, ...) and
-`service-disk=BB:DD.F`, a virtio disk left for a service to own (
+`service-disk=BB:DD.F`, a disk's controller (virtio, NVMe or AHCI) left for a
+service to own (
 [`K/boot_options.ritz`](../kernel/src/boot_options.ritz)). One splitter,
 [`../boot_abi/src/cmdline.ritz`](../boot_abi/src/cmdline.ritz), serves both
 the kernel and init. Userland reads the whole line at `/sys/boot/cmdline`.

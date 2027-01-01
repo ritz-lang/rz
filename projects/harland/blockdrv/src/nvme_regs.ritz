@@ -1,0 +1,162 @@
+# nvme_regs: an NVMe controller's registers and the queue pairs it reads
+# (NVM Express base specification 1.4, sections 3 and 4).
+
+import ritzlib.option { Option }
+import blockdrv.arena { offset_by }
+import blockdrv.blk_hw { DeviceRegs }
+import nic.nic { DmaRun }
+
+pub const REG_CAP: u64 = 0x00                # 64 bits: what the controller can do
+pub const REG_CC: u64 = 0x14                 # configuration
+pub const REG_CSTS: u64 = 0x1C               # status
+pub const REG_AQA: u64 = 0x24                # the admin queues' sizes
+pub const REG_ASQ: u64 = 0x28                # 64 bits: the admin submission queue
+pub const REG_ACQ: u64 = 0x30                # 64 bits: the admin completion queue
+const REG_DOORBELLS: u64 = 0x1000
+
+pub const CC_EN: u32 = 1
+# Enabled, 64-byte submission and 16-byte completion entries, 4 KiB pages,
+# the NVM command set, round robin.
+pub const CC_RUNNING: u32 = 0x0046_0001
+pub const CSTS_RDY: u32 = 1
+pub const CSTS_CFS: u32 = 2                  # the controller failed
+# What a read of a device that is not there gives.
+pub const REG_GONE: u32 = 0xFFFF_FFFF
+
+const TIMEOUT_UNIT_MS: i64 = 500             # CAP.TO's
+const CSS_NVM: u64 = 1
+
+# CAP, decoded.
+pub struct Capabilities
+    bits: u64
+
+impl Capabilities
+    # The most entries a queue may have, 2 to 65536 in a sound controller.
+    pub fn entries_max(self: Capabilities) -> i64
+        (self.bits & 0xFFFF) as i64 + 1
+
+    # How long the controller may take to start or stop.
+    pub fn ready_ms(self: Capabilities) -> i64
+        let units: i64 = (self.bits >> 24 & 0xFF) as i64
+        if units == 0 then TIMEOUT_UNIT_MS else units * TIMEOUT_UNIT_MS
+
+    # Whether it runs the NVM command set on 4 KiB pages.
+    pub fn drivable(self: Capabilities) -> bool
+        (self.bits >> 37 & CSS_NVM) != 0 and (self.bits >> 48 & 0xF) == 0
+
+    # The doorbell of queue `qid`'s submission tail, or its completion head.
+    pub fn sq_bell(self: Capabilities, qid: u64) -> u64
+        REG_DOORBELLS + 2 * qid * self.stride()
+
+    pub fn cq_bell(self: Capabilities, qid: u64) -> u64
+        self.sq_bell(qid) + self.stride()
+
+    fn stride(self: Capabilities) -> u64
+        4 << (self.bits >> 32 & 0xF)
+
+# A submission entry (section 4.2).
+pub struct Command
+    opcode: u16
+    cid: u16                         # what its completion calls it
+    nsid: u32
+    reserved: u64
+    metadata: u64
+    prp1: u64                        # its data's first page
+    prp2: u64                        # the second, or a list of the rest
+    dw10: u32
+    dw11: u32
+    dw12: u32
+    dw13: u32
+    dw14: u32
+    dw15: u32
+
+pub const COMMAND_BYTES: u64 = 64
+
+# A command with no data and no arguments.
+pub fn command(opcode: u16, cid: u16, nsid: u32) -> Command
+    Command {
+        opcode: opcode, cid: cid, nsid: nsid, reserved: 0, metadata: 0, prp1: 0, prp2: 0,
+        dw10: 0, dw11: 0, dw12: 0, dw13: 0, dw14: 0, dw15: 0,
+    }
+
+# A completion entry (section 4.6), as the device writes it.
+struct Entry
+    result: u32
+    reserved: u32
+    sq_head: u16
+    sq_id: u16
+    cid: u16
+    status: u16                      # the phase tag, then the status
+
+pub const ENTRY_BYTES: u64 = 16
+
+# A completion, copied out of the device's reach.
+pub struct Finish
+    cid: u16
+    status: u16                      # its type and code; 0 is success
+
+const STATUS_BITS: u16 = 0x7FF
+
+# A submission queue and the completion queue it reports to, of `entries`
+# each.
+pub struct QueuePair
+    sq: DmaRun
+    cq: DmaRun
+    entries: u16
+    sq_bell: u64
+    cq_bell: u64
+    sq_tail: u16
+    cq_head: u16
+    phase: u16                       # the tag of a completion not yet taken
+
+impl QueuePair
+    # Queue a command. The device hears of it at the next doorbell. The
+    # caller has at most entries - 1 of them unfinished.
+    pub fn push(self: @&QueuePair, c: Command)
+        let at: DmaRun = offset_by(self.sq, self.sq_tail as u64 * COMMAND_BYTES)
+        let entry: *Command = at.virt as *Command
+        *entry = c
+        self.sq_tail = self.after(self.sq_tail)
+
+    fn after(self: @QueuePair, index: u16) -> u16
+        if index + 1 == self.entries then 0 else index + 1
+
+    fn entry(self: @QueuePair, index: u16) -> @Entry
+        let at: *Entry = offset_by(self.cq, index as u64 * ENTRY_BYTES).virt as *Entry
+        @*at
+
+    # Whether a completion waits to be taken.
+    pub fn ready(self: @QueuePair) -> bool
+        (volatile_load(@self.entry(self.cq_head).status) & 1) == self.phase
+
+    # The next completion, or None.
+    pub fn next(self: @&QueuePair) -> Option<Finish>
+        if not self.ready()
+            return None
+        # The tag is seen before the rest of the entry and the data.
+        fence()
+        let e: @Entry = self.entry(self.cq_head)
+        let status: u16 = volatile_load(@e.status) >> 1 & STATUS_BITS
+        let done = Finish { cid: volatile_load(@e.cid), status: status }
+        self.cq_head = self.after(self.cq_head)
+        if self.cq_head == 0
+            self.phase = self.phase ^ 1
+        Some(done)
+
+    # Whether every command queued has finished and been taken: none is
+    # waiting, and the last one finished says the device had read them all.
+    pub fn idle(self: @QueuePair) -> bool
+        if self.ready()
+            return false
+        let last: u16 = if self.cq_head == 0 then self.entries - 1 else self.cq_head - 1
+        volatile_load(@self.entry(last).sq_head) == self.sq_tail
+
+# Tell the device of the commands queued.
+pub fn ring_sq<R: DeviceRegs>(hw: @&R, q: @QueuePair)
+    # The entries are visible before the doorbell.
+    fence()
+    hw.wr(q.sq_bell, q.sq_tail as u32)
+
+# Give the device back the completion entries taken.
+pub fn ring_cq<R: DeviceRegs>(hw: @&R, q: @QueuePair)
+    hw.wr(q.cq_bell, q.cq_head as u32)

@@ -1,0 +1,80 @@
+# What an NVMe controller and a SATA drive say of themselves, by one that
+# lies: a size or a block that does not fit is no disk, and stops nothing.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.ahci_bringup { ahci_up }
+import blockdrv.disk { SECTOR_BYTES }
+import blockdrv.nvme_bringup { nvme_up }
+import test.support.fake_ahci { AhciHw, FakeAhci, fake_ahci }
+import test.support.fake_nvme { FakeNvme, NvmeHw, fake_nvme }
+
+const NO_DISK: StrView = "the controller has no disk to drive"
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn nvme_end(dev: @&FakeNvme) -> StrView
+    match nvme_up<NvmeHw>(dev.plug(), 1)
+        Ok(_) => "up"
+        Err(why) => why.name()
+
+fn ahci_end(dev: @&FakeAhci) -> StrView
+    match ahci_up<AhciHw>(dev.plug(), 1)
+        Ok(_) => "up"
+        Err(why) => why.name()
+
+# A block count whose sectors overflow 64 bits once a block is eight of them.
+[[test]]
+fn test_nvme_refuses_a_size_past_its_counter() -> i32
+    for blocks in [U64_MAX, 1 << 61, (1 << 56) + 1]
+        var dev = fake_nvme()
+        dev.block_shift = 12
+        dev.claimed_blocks = Some(blocks)
+        assert nvme_end(@&dev).eq(NO_DISK), "no disk is that long"
+    0
+
+# A block of 2^shift bytes, a shift that is past 63 or under a sector's.
+[[test]]
+fn test_nvme_refuses_a_block_it_cannot_shift_by() -> i32
+    for shift in [0, 8, 13, 64, 255]
+        var dev = fake_nvme()
+        dev.claimed_blocks = Some(2048)
+        dev.block_shift = shift as u8
+        assert nvme_end(@&dev).eq(NO_DISK), "no such block"
+    0
+
+# A size word past the 48 bits an ATA command can address.
+[[test]]
+fn test_ahci_refuses_a_size_past_its_commands() -> i32
+    for blocks in [U64_MAX, (1 << 48) + 1, 0]
+        var dev = fake_ahci()
+        dev.block_bytes = 4096
+        dev.claimed_blocks = Some(blocks)
+        assert ahci_end(@&dev).eq(NO_DISK), "no drive is that long"
+    0
+
+# A block of four billion words, and one of none, which would divide by 0.
+[[test]]
+fn test_ahci_refuses_a_block_it_cannot_carry() -> i32
+    for bytes in [0x1_FFFF_FFFE, 0]
+        var dev = fake_ahci()
+        dev.block_bytes = bytes
+        dev.claimed_blocks = Some(2048)
+        assert ahci_end(@&dev).eq(NO_DISK), "no such block"
+    0
+
+# The largest disks there can be: taken, and no request runs off their end.
+[[test]]
+fn test_the_largest_disks_keep_their_end() -> i32
+    var sata = fake_ahci()
+    sata.claimed_blocks = Some(1 << 48)
+    var a = ahci_up<AhciHw>(sata.plug(), 1).unwrap()
+    let s = a.take().unwrap()
+    assert a.submit_read(s, 1 << 48, SECTOR_BYTES).is_err(), "past the SATA disk's end"
+    assert a.submit_read(s, U64_MAX, SECTOR_BYTES).is_err(), "far past it"
+    var nvme = fake_nvme()
+    nvme.claimed_blocks = Some(1 << 56)
+    var n = nvme_up<NvmeHw>(nvme.plug(), 1).unwrap()
+    let t = n.take().unwrap()
+    assert n.submit_read(t, 1 << 56, SECTOR_BYTES).is_err(), "past the NVMe disk's end"
+    assert n.submit_read(t, U64_MAX, SECTOR_BYTES).is_err(), "far past it"
+    0

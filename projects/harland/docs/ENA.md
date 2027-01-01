@@ -91,7 +91,7 @@ BSP; the queue pair interrupts on entry 1, the boot record's RX entry.
 
 netd gets two windows (`driver_abi.boot`): `ENA_WINDOW_REGS`, BAR0 from its
 first byte up to the first page of its MSI-X table or PBA, which the kernel
-keeps (`kernel/src/drivers/ena/window.ritz`), and `ENA_WINDOW_LLQ`, BAR2
+keeps (`window_below_msix`, `kernel/src/drivers/virtio/window.ritz`), and `ENA_WINDOW_LLQ`, BAR2
 whole. `DrvMmioMap` maps both uncached: the LLQ is not write-combined yet,
 which costs TX speed, not correctness. netd matches `NIC_KIND_ENA` once
 (`system/src/nicboot.ritz`), allocates the eight runs and runs its loop on
@@ -115,7 +115,7 @@ complete them), RX (fill the next posted buffer) and the AENQ. Every
 bring-up error is reached, each admin step held silent, refused and
 answered with the wrong id, and both rings run past three phase laps.
 
-`test/test_ena_window.ritz` holds the register window's bound,
+`test/test_window_below_msix.ritz` holds the register window's bound,
 `system/test/test_nicboot.ritz` the record netd accepts, and
 `ritz0/tests/test_harland_ena_ring1.py` the probe's order and the one-owner
 rule. No QEMU boot reaches the device.

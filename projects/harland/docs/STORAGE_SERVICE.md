@@ -370,7 +370,7 @@ checker only if it fits; `goliathd --check DEVICE` covers the same ground.
 
 | Mechanism | Today [c] | Needed | Section |
 |---|---|---|---|
-| A storage device a process can own | built for virtio-blk (ST1): DEVICE names devices, and the table of them is `K/drivers/device_table.ritz` | the NVMe and AHCI resets, and a freeze of several devices at once | 9 |
+| A storage device a process can own | built for virtio-blk (ST1), NVMe and AHCI (ST12): DEVICE names devices, and the table of them is `K/drivers/device_table.ritz` | a freeze of several devices at once | 9 |
 | An exchange with a named service | one kernel slot for netd (`K/syscall/runtime/net.ritz:99-110, 489-537`): one exchange a process, 64 in all, 8.2 MiB each, allocated whole | the registry of #7021 hands out exchanges, sized by the service, whose arena pages are allocated when touched | 5.2 |
 | Memory objects with a pager | SHM objects: allocated whole, 16 MiB at most, 96 in all, mapped whole (`K/mm/shm.ritz:57-62, 151-196, 352-389`); no fault reaches another process | sparse objects of any size, mapped in part, whose missing pages are asked of the service that made them | 5.4 to 5.8 |
 | Write tracking | a write fault on a present read-only page kills the process; accessed and dirty bits are unused (`K/mm/vmm.ritz:25-26`) | a clean page is mapped read-only; the first write marks it dirty | 5.7 |
@@ -893,10 +893,16 @@ runs where it can block (SMP_USER.md section 2). Verified execution
   reaps completions in the service's loop: it polls while requests are in
   flight and parks on the interrupt when none are. virtio-blk's queue, one
   NVMe queue pair (one thread wants no more) and AHCI's 32 NCQ slots replace
-  one request per device. virtio-blk is built (`projects/harland/blockdrv`):
-  a request is one arena slot of up to 136 KiB, and its depth is the smaller
-  of the arena's slots (60 by default) and a third of the queue's
-  descriptors. It polls for a bounded time before it parks.
+  one request per device. All three are built (`projects/harland/blockdrv`):
+  one generic driver (`src/disk.ritz`) keeps the slots, the checks and the
+  waiting over a queue of each kind, and a request is one arena slot of up
+  to 136 KiB. The depth is the smaller of the arena's slots (60 by default)
+  and what the device's queue holds: a third of a virtio queue's
+  descriptors, one less than an NVMe queue's entries (128 at most), the
+  command slots an HBA and its drive share. It polls for a bounded time
+  before it parks. A SATA drive gives up its whole queue when one command
+  fails, so the driver resets the port and does each of the others again by
+  itself: only the request that fails is told it failed.
 - **One DMA arena,** of `DrvDmaAlloc` runs (4 MiB each,
   `driver_abi/src/dma.ritz:7`), 8 MiB by default: 60 records in flight. It
   is the only memory in the device's domain (8.2).
@@ -941,6 +947,23 @@ size, so only the reads compare like with like. Again:
 `WORK_DIR=<tmpfs dir> BENCH="--size 256M --files 1 --sync-ops 1"
 projects/rperf/tools/disk_layers.sh pool`, and `WORK_DIR=<tmpfs dir>
 projects/harland/tools/test_blockdrv_boot.sh`.
+
+QEMU's NVMe and AHCI models in the same guest, the lowest and highest of
+eight runs each, the image on the host's tmpfs, the host at a load of 200 on
+192 CPUs [m]:
+
+| Disk | Pass | MB/s, depth 1 | MB/s, depth 8 |
+|---|---|---|---|
+| NVMe | read, 128 KiB | 1201 to 2062 | 2556 to 4302 |
+| NVMe | write, 128 KiB | 1108 to 1813 | 2117 to 3097 |
+| NVMe | read, 4 KiB scattered | 37 to 102 | 125 to 171 |
+| AHCI | read, 128 KiB | 427 to 1707 | 1963 to 2556 |
+| AHCI | write, 128 KiB | 330 to 1121 | 1619 to 2247 |
+| AHCI | read, 4 KiB scattered | 39 to 52 | 83 to 97 |
+
+Every doorbell of these two, and every look at an AHCI port, leaves the
+virtual machine, which a real controller's does not. Again: the same script
+with `DISK=nvme` or `DISK=ahci`.
 
 ## 6. The swap
 
@@ -1084,7 +1107,7 @@ GOLIATH2_FORMAT.md section 13), because a mount or a key load is not it [c]:
 | Open handles: per exchange, the handle id, dataset, inode, rights and flags; a truncating open's shadow file and the shadow numbering (`K/fs/pool_fd.ritz:41-67`); open snapshots | **the handover record** | holds them in the adopting open, before anything can reap |
 | Mapped files | the kernel's list of objects that have mappers | held the same way |
 | Ring indices, owed requests | the handover record | |
-| Each device's queue state (virtio: the ring indices; NVMe: queue heads and tails) | the handover record, as netd's `VirtioFrozen` (`system/src/nic_snapshot.ritz`) | adopts the queues at their addresses |
+| Each device's queue state (virtio: the ring indices; NVMe: queue heads and tails; AHCI: the port alone) | the handover record, as netd's `VirtioFrozen` (`system/src/nic_snapshot.ritz`) | adopts the queues at their addresses |
 | The state it must find: per pool, the group number, the uberblock's slot and hash; per dataset, the log's end and its blocks, the next inode number and the newest time; the deferred frees, the key-table entries in use, the devices that missed a write | the handover record, as a hint B verifies where the device can tell | refuses to adopt if the device disagrees |
 | Master keys | kept memory, secret (8.3) | moves with the name; B derives its working keys under the salt A recorded for it in Prepare |
 | What is applied and what is durable, a dataset | the ledger, in kept memory (7) | checks that they are equal |
@@ -1539,12 +1562,13 @@ state is saved for it (5.10).
   the one device in both scopes: none is `NoDev`, one the handle does not
   cover `Perm`, several `Inval`.
 - **The kernel leaves a disk alone when it is told to.** The boot word
-  `service-disk=BB:DD.F` names a virtio disk by PCI address, on segment 0: the
+  `service-disk=BB:DD.F` names a virtio disk, an NVMe controller or an AHCI
+  HBA by PCI address, on segment 0: the
   kernel's own storage stack counts and drives the other disks as if it were
   absent, and its bus mastering is off until a service's grant. A word that
-  names anything else is logged, and the kernel keeps every disk. One disk,
-  virtio only, until the resets below exist and goliathd owns them all. A
-  disk that does not offer `VIRTIO_F_ACCESS_PLATFORM` goes to nobody: its DMA
+  names anything else is logged, and the kernel keeps every disk. One
+  controller, until goliathd owns them all; an HBA goes with every disk on
+  it. A virtio disk that does not offer `VIRTIO_F_ACCESS_PLATFORM` goes to nobody: its DMA
   goes past the IOMMU, whatever domain it is in.
 - **An owner that let go reaches nothing.** When a device is handed over, or
   its owner drops the IRQ, the kernel takes the device's register pages out of
@@ -1552,8 +1576,7 @@ state is saved for it (5.10).
   allocate no DMA and wake it for no interrupt.
 - **Reset and quiet are per device.** `DeviceReset`
   (`K/drivers/device_reset.ritz`) is the kernel's own check that a dead
-  owner's device is silent before anyone else gets it. virtio-blk is built;
-  NVMe and AHCI come with their drivers (ST12):
+  owner's device is silent before anyone else gets it:
 
 | Device | Reset the kernel performs and reads back |
 |---|---|
@@ -1564,8 +1587,12 @@ state is saved for it (5.10).
 The kernel keeps no driver: it knows three reset sequences and which
 registers a process may not map. `DrvMmioMap` already refuses the MSI-X
 table and, for a requester it cannot isolate, the registers that hold queue
-addresses (`drv_mmio_map`, `K/syscall/runtime/driver.ritz`); the NVMe admin and I/O
-queue base registers and AHCI's command-list base join that rule.
+addresses (`drv_mmio_map`, `K/syscall/runtime/driver.ritz`): an NVMe
+controller's ASQ and ACQ, through which its I/O queues are created, and each
+AHCI port's command list and received-FIS base are among them
+(`K/drivers/disk_regs.ritz`). The owner gets one window: an NVMe
+controller's BAR0 below its MSI-X table, an HBA's ABAR
+(`K/drivers/disk_service.ritz`).
 
 ### 9.2 Assign, freeze, hand over
 
@@ -1587,12 +1614,32 @@ queue base registers and AHCI's command-list base join that rule.
   virtio-net offers it today (NETD_LIVE_SWAP.md, "What runs today"). A's
   queues are empty at Freeze, so a driver that cannot adopt loses nothing
   by a reset: the swap still works, and the blackout grows by the device's
-  bring-up (tens of ms for virtio-blk, up to seconds for an NVMe controller
-  with a long `CAP.TO`) [e]. virtio-blk adopts today: `freeze` gives a
-  record of the queue, the arena and the write count, and `blk_take_over`
-  checks it against the device's own registers and rings, adopts, and resets
-  the device when they disagree. Either way the new driver writes nothing
-  until `activate`. NVMe and AHCI adoption come with their drivers (ST12).
+  bring-up. All three disks adopt: `freeze` gives a record of the queue, the
+  arena and the write count, and `drive_take_over` (`blockdrv`'s
+  `src/drive.ritz`) checks it against the device's own registers and rings,
+  adopts, and resets the device when they disagree. Either way the new
+  driver writes nothing to the disk until `activate`.
+
+  What the disk's part of a swap costs, from the owner's `freeze` to the
+  new owner's first sector read, without the record's way between them
+  (`DISK=<kind> projects/harland/tools/test_blk_assign_boot.sh`, a debug
+  build under KVM with a 4 MiB arena; the lowest, the median and the highest
+  of nine runs, the disk's image on the host's tmpfs, the host at a load of
+  200 on 192 CPUs) [m]:
+
+  | Disk | Adopted | Reset instead |
+  |---|---|---|
+  | virtio-blk | 0.60, 0.72, 0.91 ms | 5.8, 6.4, 10.0 ms |
+  | NVMe | 0.57, 0.67, 0.78 ms | 9.3, 9.7, 11.7 ms |
+  | AHCI | 0.63, 0.75, 5.0 ms | 6.0, 6.8, 10.7 ms |
+
+  With the image on the host's own busy disk, five runs each, the medians
+  were 0.76 to 0.86 ms adopted and 21 to 87 ms reset, and the worst 151 and
+  356 ms: what the disk behind the model is doing counts too.
+
+  On hardware the reset is the device's own: a real NVMe controller may take
+  up to its `CAP.TO`, seconds on some, and a SATA drive's link and signature
+  tens to hundreds of ms [e].
 
 ### 9.3 DMA domains
 
@@ -1904,7 +1951,7 @@ than one CPU.
 | ST9 #7157 | 2 | the page cache: files as memory objects; `read` by mapping; `mmap`; `Spawn` from the object; the ledger; objects across a swap and a crash (5.4 to 5.9, 7) | ST5, ST6, ST8 |
 | ST10 #7158 | 3 | encryption in the service: secret kept memory, sealed datasets, the key requests, the unlock client and authd (8) | ST5, ST6, ST9 |
 | ST11 #7159 | 4 | svcd: the root-critical class (SUPERVISOR.md 23; 6.6) | #7106, #7109 |
-| ST12 #7160 | 4 | `blockdrv`: NVMe and AHCI, their resets, adoption or the reset fallback (9.1, 9.2) | ST2 |
+| ST12 #7160 (built) | 4 | `blockdrv`: NVMe and AHCI, their resets, adoption or the reset fallback (9.1, 9.2) | ST2 |
 | ST13 #7161 | 4 | machines without DMA translation: trusted DMA (9.4) | ST1, ST-D2 |
 | ST14 #7162 | 4 | boot from the service: the boot set, the root pool, `/etc`, rescue, every boot mode (3.3, 3.4) | ST9, ST10, ST11, ST12, ST13 |
 | ST15 #7163 | 4 | the kernel's storage stack and CAP_TYPE_BLOCK are deleted (3.2, 9.7) | ST14 |
