@@ -40,6 +40,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
@@ -239,7 +240,9 @@ class Census:
     def run_one(self, name: str) -> None:
         index = time.monotonic_ns() // 1000
         work = self.out / "work" / str(index)
-        (work / "tmp").mkdir(parents=True)
+        work.mkdir(parents=True)
+        # Short: a boot makes unix sockets in it, and their paths end at 107 bytes.
+        tmp = Path(tempfile.mkdtemp(prefix="c", dir=self.args.tmp))
         load = os.getloadavg()[0]
         start = ci_local._now()
         t0 = time.monotonic()
@@ -247,7 +250,7 @@ class Census:
             rc = subprocess.run(
                 [sys.executable, __file__, "attempt", name, str(index), str(work / "log-dir")],
                 stdout=f, stderr=subprocess.STDOUT,
-                env={**os.environ, "TMPDIR": str(work / "tmp"),
+                env={**os.environ, "TMPDIR": str(tmp),
                      qemu_log.LOG_ENV: str(work / "guests")}).returncode
         secs = time.monotonic() - t0
         logs = (work / "log-dir").read_text() if (work / "log-dir").exists() else ""
@@ -256,7 +259,7 @@ class Census:
             output = (work / "output.txt").read_text(errors="replace")
             checks = failing_checks(output, ci_local.suite_results(self.steps[name], logs or None)[1], rc)
         guests = len(qemu_log.read(work / "guests"))
-        shutil.rmtree(work / "tmp", ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
         kept = ""
         if rc != 0:
             dest = self.out / "fail" / f"{ci_local._slug(name, 0)[3:]}-{index}"
@@ -300,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--label", default="beside")
     r.add_argument("--cpus", type=cpu_set, help="the CPUs every boot is pinned to, as 0-7,12")
     r.add_argument("--step", action="append", default=[], help="only steps whose name holds this")
+    r.add_argument("--tmp", type=Path, help="where each boot's TMPDIR goes (default: this TMPDIR); keep it short")
     r.add_argument("--until", type=float, help="start nothing after this Unix time")
     r.add_argument("--boot-gib", type=float, default=2.0)
     r.add_argument("--space", type=float, default=3.0, help="seconds between two starts")
