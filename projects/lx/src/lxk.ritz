@@ -7019,6 +7019,7 @@ fn end_guest(code: u64) -> i64
     save_owners()
     if g_argc == 0
         return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
+    px_dump()
     store_u64(EXIT_GPA, EXIT_MAGIC)
     store_u64(EXIT_GPA + 8, code)
     stop()
@@ -7432,9 +7433,11 @@ fn tables_changed()
     atomic_store(@g_pt_changes, g_pt_changes + 1)
 
 fn zero_page(gpa: u64)
+    g_px_zeroed += 1
     span_at(gpa, PAGE as i64).zero()
 
 fn copy_page(dst: u64, src: u64)
+    g_px_copied += 1
     let _copied: i64 = span_at(dst, PAGE as i64).copy_from(span_at(src, PAGE as i64))
 
 fn alloc_table() -> u64
@@ -7566,6 +7569,7 @@ enum WriteFix
 # Make a write to `va` possible: resolve a protection lxk set, or give a
 # copy-on-write share a page of its own.
 fn fix_fault(va: u64) -> WriteFix
+    g_px_write += 1
     if not vm_prots().writable(va)
         return WriteFix.Refused
     match find_leaf(read_cr3(), va)
@@ -7656,6 +7660,7 @@ fn first_touch(va: u64, wait: DiskWait) -> Touch
 # the absent pages of its fault-around window with it. NotLazy under
 # PROT_NONE, which faults as an unbacked page does.
 fn image_touch(page: u64, wait: DiskWait) -> Touch
+    g_px_image += 1
     if vm_prots().first_touch(page).is_none()
         return Touch.NotLazy
     var run: FileRun = FileRun.empty()
@@ -7782,7 +7787,9 @@ fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touc
         None => return Touch.NotLazy
     let filled: Touch = fill_image_page(cr3, run, map, page)
     match filled
-        Touch.Backed => restrict_leaf(cr3, page, prot)
+        Touch.Backed =>
+            g_px_filled += 1
+            restrict_leaf(cr3, page, prot)
         Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => pass
     filled
 
@@ -8333,7 +8340,9 @@ fn plant(slot: i64)
     if cr3 != 0 and (cr3 != read_cr3() or atomic_load(tlb_seen_of(g_cpu)) != g_pt_changes)
         let taken: [u8] = span_at(g_plan.arena_map_gpa, g_plan.arena_pages)
         match g_plan.root_of(cr3, taken)
-            TaskRoot.Boot | TaskRoot.Table => write_cr3(cr3)
+            TaskRoot.Boot | TaskRoot.Table =>
+                g_px_roots += 1
+                write_cr3(cr3)
             TaskRoot.Forged =>
                 end_forged_root(slot, cr3)
                 return
@@ -8621,6 +8630,7 @@ fn wake_waiters(group: i64, target: i64)
 # running at once that word, not PARK_GPA, tells the host whose halt is a
 # park.
 fn park_halt(why: u64) -> i64
+    px(if why == PARK_READY then PX_PARK_READY else PX_PARK_IDLE)
     g_ra_epoch +%= 1
     store_u32(cpu_page() + PC_PARK, why as u32)
     g_ring_new = false
@@ -12654,6 +12664,13 @@ fn access_allowed(va: u64, write: bool) -> bool
 # A page fault: 0 when it was fixed and the instruction can run again,
 # else the signal the user task takes for it.
 pub fn pf_handle() -> i64
+    px(PX_FAULT)
+    let back: i64 = px_pf_handle()
+    if back == 0
+        px(PX_RING3)
+    back
+
+fn px_pf_handle() -> i64
     let err: u64 = load_u64(cpu_page() + PC_PF_ERR)
     let cr2: u64 = load_u64(cpu_page() + PC_PF_CR2)
     if (err & PF_USER) == 0
@@ -12829,6 +12846,11 @@ fn beyond_file(va: u64) -> bool
 # Linux, where a fault's signal cannot wait. The fault handler that chose
 # `sig` still holds the kernel lock, and this drops it.
 pub fn user_fault(sig: i64)
+    px(PX_FAULT_LEAVES)
+    px_user_fault(sig)
+    px(PX_RING3)
+
+fn px_user_fault(sig: i64)
     capture()
     let slot: i64 = g_cur
     if doomed() or sig == FAULT_WAITS or sig == FAULT_RESUMES
@@ -14427,6 +14449,12 @@ fn arm_cpu()
     wrmsr(MSR_SFMASK, SFMASK)
 
 pub fn lxk_on_resume() -> i64
+    px(PX_RESUME)
+    let back: i64 = px_on_resume()
+    px(PX_RING3)
+    back
+
+fn px_on_resume() -> i64
     lock_kernel()
     g_entered[g_cpu] = true
     start_entry()
@@ -21773,6 +21801,12 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
 # The running task's slice ended: it goes to the back of the ready tasks,
 # and host completions and expired sleeps are taken before choosing.
 pub fn lxk_on_tick() -> i64
+    px(PX_TICK)
+    let back: i64 = px_on_tick()
+    px(PX_RING3)
+    back
+
+fn px_on_tick() -> i64
     if slice_moot()
         return 0
     lock_kernel()
@@ -21825,6 +21859,12 @@ fn keep_rerun_under_way()
 # interrupt comes the same way, and its stack runs at once. The value is
 # ipi_entry's calling convention, as lxk_on_tick's is: always 0.
 pub fn lxk_on_ipi() -> i64
+    px(PX_IPI)
+    let back: i64 = px_on_ipi()
+    px(PX_RING3)
+    back
+
+fn px_on_ipi() -> i64
     lock_kernel()
     start_entry()
     capture()
@@ -22063,6 +22103,12 @@ fn store_unlocked(va: u64, bytes: [u8]) -> bool
     true
 
 pub fn lxk_on_syscall() -> i64
+    px(PX_CALL + ((load_u64(save_slot(SAVE_NR)) & 511) as i64))
+    let back: i64 = px_on_syscall()
+    px(PX_RING3)
+    back
+
+fn px_on_syscall() -> i64
     match clock_without_lock()
         Answered => return 0
         Taken => pass
@@ -23045,3 +23091,91 @@ pub fn enter_scheduled()
         movq %gs:0x10, %r11
         swapgs
         iretq
+
+# Profile: cycles by what this guest was doing. One set for all vCPUs, which
+# take turns on VMX.
+const PX_RING3: i64 = 0
+const PX_TICK: i64 = 1
+const PX_IPI: i64 = 2
+const PX_RESUME: i64 = 3
+const PX_FAULT: i64 = 4
+const PX_FAULT_LEAVES: i64 = 5
+const PX_PARK_IDLE: i64 = 6
+const PX_PARK_READY: i64 = 7
+const PX_CALL: i64 = 16
+const PX_STATES: i64 = 528
+const PX_PIDS: i64 = 256
+var g_px_now: i64
+var g_px_at: u64
+var g_px_n: [528]u64
+var g_px_c: [528]u64
+var g_px_pid_c: [256]u64
+var g_px_pid_n: [256]u64
+var g_px_zeroed: u64
+var g_px_copied: u64
+var g_px_filled: u64
+var g_px_image: u64
+var g_px_write: u64
+var g_px_roots: u64
+
+fn px(state: i64)
+    let at: u64 = read_tsc()
+    if g_px_at != 0
+        let spent: u64 = at -% g_px_at
+        g_px_c[g_px_now] += spent
+        if g_px_now == PX_RING3 and task_ok(g_cur)
+            let pid: i64 = (g_tasks[g_cur].tgid as i64) & (PX_PIDS - 1)
+            g_px_pid_c[pid] += spent
+            g_px_pid_n[pid] += 1
+    g_px_n[state] += 1
+    g_px_now = state
+    g_px_at = at
+
+fn px_digits(buf: @&[96]u8, from: i64, value: u64) -> i64
+    var tmp: [20]u8 = [0; 20]
+    var x: u64 = value
+    var n: i64 = 0
+    loop
+        tmp[n] = ((x % 10) + ('0' as u64)) as u8
+        n += 1
+        x = x / 10
+        if x == 0
+            break
+    for i in 0..n
+        buf[from + i] = tmp[n - 1 - i]
+    from + n
+
+fn px_line(what: StrView, which: i64, n: u64, c: u64)
+    var buf: [96]u8 = [0; 96]
+    var at: i64 = 0
+    for b in "[px] "
+        buf[at] = b
+        at += 1
+    for b in what
+        buf[at] = b
+        at += 1
+    buf[at] = ' '
+    at = px_digits(@&buf, at + 1, which as u64)
+    buf[at] = ' '
+    at = px_digits(@&buf, at + 1, n)
+    buf[at] = ' '
+    at = px_digits(@&buf, at + 1, c)
+    buf[at] = '\n'
+    at += 1
+    for i in 0..at
+        put_byte(LOG_GPA + (i as u64), buf[i])
+    let _wrote: i64 = write_host_now(2, LOG_GPA, at)
+
+fn px_dump()
+    for i in 0..PX_STATES
+        if g_px_n[i] != 0 or g_px_c[i] != 0
+            px_line("state", i, g_px_n[i], g_px_c[i])
+    for i in 0..PX_PIDS
+        if g_px_pid_n[i] != 0
+            px_line("pid", i, g_px_pid_n[i], g_px_pid_c[i])
+    px_line("zeroed", 0, g_px_zeroed, 0)
+    px_line("copied", 0, g_px_copied, 0)
+    px_line("filled", 0, g_px_filled, 0)
+    px_line("imagefaults", 0, g_px_image, 0)
+    px_line("writefaults", 0, g_px_write, 0)
+    px_line("roots", 0, g_px_roots, 0)

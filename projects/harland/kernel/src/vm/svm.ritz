@@ -710,6 +710,7 @@ fn vm_running(id: i64) -> bool
 
 # Free VM slot `vm`, whose id is `id`. The caller holds g_vm_lock.
 fn free_vm(vm: i64, id: i64)
+    kx_dump()
     for c in 0..VCPU_CAP
         if g_vcpu[c].used and g_vcpu[c].vm == id
             vcpu_release(c)
@@ -1811,7 +1812,12 @@ fn vmx_trap(vm: i64, basic: u32, length: u32) -> VmxTrap
 # The hypercall of `vi`, `length` bytes long. False when RIP cannot step
 # past it in `vi`'s own VMCS (finish_call).
 fn vmx_call(vi: i64, length: u32) -> bool
-    match guest_call(vi, vmx_ss_cpl(vmx_guest_ss_ar()))
+    let kx_nr: i64 = (g_vcpu[vi].gpr[GPR_RAX] & 1023) as i64
+    let kx_from: u64 = rdtsc()
+    let kx_call: CallStep = guest_call(vi, vmx_ss_cpl(vmx_guest_ss_ar()))
+    g_kx_hyper_n[kx_nr] += 1
+    g_kx_hyper_c[kx_nr] += rdtsc() -% kx_from
+    match kx_call
         CallStep.Done(result) =>
             var vmcs: VcpuVmcs = VcpuVmcs.at(g_vcpu[vi].vmcb_phys)
             match finish_call(@&vmcs, length)
@@ -1827,6 +1833,17 @@ fn vmx_call(vi: i64, length: u32) -> bool
 # VMCALL and HLT advance by the VMCS instruction length. The VMCS does not
 # hold rax, so a hypercall result is written back only into that register.
 fn vmx_run_loop(vi: i64) -> i64
+    let from: u64 = rdtsc()
+    if g_kx_last != 0
+        g_kx_out_n += 1
+        g_kx_out_c += from -% g_kx_last
+    let ended: i64 = vmx_run_inner(vi)
+    g_kx_last = rdtsc()
+    g_kx_runs += 1
+    g_kx_run_c += g_kx_last -% from
+    ended
+
+fn vmx_run_inner(vi: i64) -> i64
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0
         return Errno.Fault as i64
@@ -1841,7 +1858,11 @@ fn vmx_run_loop(vi: i64) -> i64
             return vmx_end(vm, 0, false)
         let simd: SimdArea = guest_simd(vi)
         simd.restore()
+        let kx_in: u64 = rdtsc()
         let step: VmxStep = vmx_launch(@g_vcpu[vi].gpr[0], g_vcpu[vi].launched)
+        let kx_out: u64 = rdtsc()
+        g_kx_guest_n += 1
+        g_kx_guest_c += kx_out -% kx_in
         simd.save()
         compiler_barrier()
         if step.entered
@@ -1849,7 +1870,11 @@ fn vmx_run_loop(vi: i64) -> i64
         let failed: bool = (step.reason & VMX_EXIT_ENTRY_FAIL) != 0
         if not step.entered or failed
             return vmx_end(vm, step.reason, false)
-        match vmx_exit(vi, vm, step)
+        let kx_step: ExitStep = vmx_exit(vi, vm, step)
+        let kx_why: i64 = (step.reason & 127) as i64
+        g_kx_exit_n[kx_why] += 1
+        g_kx_exit_c[kx_why] += rdtsc() -% kx_out
+        match kx_step
             ExitStep.Guest =>
                 exits += 1
             ExitStep.Host => pass
@@ -1865,6 +1890,7 @@ fn vmx_run_loop(vi: i64) -> i64
 # exit (VMX_EXIT_INTR_WINDOW) asked for while one still waits. False when a
 # VMCS write fails.
 fn vmx_arm_inject(vi: i64) -> bool
+    kx_start()
     let held: bool = vector_pending(vi)
     if g_vcpu[vi].launched and vmx_redeliver()
         return vmx_window(held)
@@ -2507,3 +2533,60 @@ fn runner_inside(id: i64) -> bool
             inside = true
     spin_unlock(@g_vm_lock, g)
     inside
+
+# Profile counters: cleared when a VM of more than a probe's entries ends.
+var g_kx_first: u64
+var g_kx_last: u64
+var g_kx_runs: u64
+var g_kx_run_c: u64
+var g_kx_out_n: u64
+var g_kx_out_c: u64
+var g_kx_guest_n: u64
+var g_kx_guest_c: u64
+var g_kx_exit_n: [128]u64
+var g_kx_exit_c: [128]u64
+var g_kx_hyper_n: [1024]u64
+var g_kx_hyper_c: [1024]u64
+
+fn kx_start()
+    if g_kx_first == 0
+        g_kx_first = rdtsc()
+
+fn kx_line(what: StrView, which: i64, n: u64, c: u64)
+    klog("[kx] ")
+    klog(what)
+    klog(" ")
+    klog_dec(which)
+    klog(" n=")
+    klog_dec(n as i64)
+    klog(" c=")
+    klog_dec(c as i64)
+    klog("\n")
+
+fn kx_dump()
+    if g_kx_guest_n > 1000
+        kx_line("wall", 0, 1, rdtsc() -% g_kx_first)
+        kx_line("run", 0, g_kx_runs, g_kx_run_c)
+        kx_line("outside", 0, g_kx_out_n, g_kx_out_c)
+        kx_line("guest", 0, g_kx_guest_n, g_kx_guest_c)
+        for i in 0..128
+            if g_kx_exit_n[i] != 0
+                kx_line("exit", i, g_kx_exit_n[i], g_kx_exit_c[i])
+        for i in 0..1024
+            if g_kx_hyper_n[i] != 0
+                kx_line("hyper", i, g_kx_hyper_n[i], g_kx_hyper_c[i])
+        kx_line("end", 0, 0, 0)
+    g_kx_first = 0
+    g_kx_last = 0
+    g_kx_runs = 0
+    g_kx_run_c = 0
+    g_kx_out_n = 0
+    g_kx_out_c = 0
+    g_kx_guest_n = 0
+    g_kx_guest_c = 0
+    for i in 0..128
+        g_kx_exit_n[i] = 0
+        g_kx_exit_c[i] = 0
+    for i in 0..1024
+        g_kx_hyper_n[i] = 0
+        g_kx_hyper_c[i] = 0
