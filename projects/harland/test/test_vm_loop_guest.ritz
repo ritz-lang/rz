@@ -1,0 +1,101 @@
+# The guests whose exception is raised again by its own delivery, decoded
+# from their bytes, and what the host makes of the exits they give.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.option { Option }
+
+import vm.contain { svm_looping_fault }
+import vm.inject { GuestFault, LOOPING_EXCEPTIONS, looping_fault, own_event }
+import vm.loop_guest { FaultLoop, guest_write_loop_page, LOOP_GPA }
+import vm.vmx_ctl { vmx_debug_control, vmx_debug_status, vmx_exit_int1 }
+import vm.vtimer { cut_short_interrupt }
+
+const IDT_32_AC: i64 = 0x188       # the host's IDT at 100h, vector 17
+const IDT_64_DB: i64 = 0x410       # the guest's own at 400h, vector 1
+const GDTR: i64 = 0x290
+const GDT: i64 = 0x300
+const IST1: i64 = 0x524            # IST 1 of the TSS at 500h
+
+[[test_helper]]
+fn event_of(fault: Option<GuestFault>) -> u32
+    match fault
+        Some(f) => f.event()
+        None => 0
+
+[[test]]
+fn test_db_and_ac_are_the_looping_exceptions() -> i32
+    assert LOOPING_EXCEPTIONS == ((1 << 1) | (1 << 17)), "a bit for each vector"
+    assert event_of(looping_fault(1)) == 0x8000_0301, "#DB: valid, exception"
+    assert event_of(looping_fault(17)) == 0x8000_0B11, "#AC: valid, error code, exception"
+    for vector in 0..32
+        let listed: bool = (LOOPING_EXCEPTIONS & ((1 << vector) as u32)) != 0
+        assert looping_fault(vector as u32).is_some() == listed, "every vector that exits is raised"
+    0
+
+[[test]]
+fn test_svm_exits_name_the_looping_exceptions() -> i32
+    assert event_of(svm_looping_fault(0x41)) == 0x8000_0301, "#DB"
+    assert event_of(svm_looping_fault(0x51)) == 0x8000_0B11, "#AC"
+    for code in [0x01 as u32, 0x11, 0x46, 0x61, 0x71, 0x81]
+        assert svm_looping_fault(code).is_none(), "another exit"
+    0
+
+[[test]]
+fn test_only_an_interrupt_is_kept_from_a_cut_short_delivery() -> i32
+    assert cut_short_interrupt(0x8000_0020).unwrap_or(0) == 0x20, "an external interrupt"
+    assert cut_short_interrupt(0x20).is_none(), "no event was in flight"
+    assert cut_short_interrupt(0x8000_0B11).is_none(), "the #AC itself"
+    assert cut_short_interrupt(0x8000_0480).is_none(), "an int 80h runs again"
+    assert cut_short_interrupt(0x8000_0000).is_none(), "vector 0 is no interrupt"
+    0
+
+[[test]]
+fn test_a_fault_goes_in_before_the_event_its_exit_cut_short() -> i32
+    let timer: u64 = 0x8000_0020
+    assert own_event(Some(GuestFault.Alignment), timer).unwrap_or(0) == 0x8000_0B11, "the fault"
+    assert own_event(None, timer).unwrap_or(0) == timer, "the event, when no fault waits"
+    assert own_event(None, 0).is_none(), "neither"
+    0
+
+[[test]]
+fn test_vmx_debug_registers_read_as_the_handler_expects() -> i32
+    assert vmx_debug_status(0xFFFF_0FF0, 0x4000) == 0xFFFF_4FF0, "a single step"
+    assert vmx_debug_status(0xFFFF_0FF3, 0x1) == 0xFFFF_0FF1, "old matches go, the new one is set"
+    assert vmx_debug_status(0xFFFF_4FF0, 0x2000) == 0xFFFF_6FF0, "causes accumulate"
+    assert vmx_debug_status(0xFFFF_0FF0, 0x1_0000) == 0xFFFF_0FF0, "no bit of another meaning"
+    assert vmx_debug_control(0x2401) == 0x401, "general detect ends"
+    assert vmx_exit_int1(0x8000_0501), "int1"
+    assert not vmx_exit_int1(0x8000_0301), "a #DB the CPU raised"
+    0
+
+[[test]]
+fn test_alignment_guest_takes_its_fault_in_ring_3_on_the_bad_stack() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_loop_page(@page, LOOP_GPA, FaultLoop.Alignment), "image"
+    assert endian_read_u64_le(@page, IDT_32_AC) == 0x0010_8E00_001B_0050, "gate: 1Bh:100050h"
+    assert endian_read_u16_le(@page, GDTR) == 39, "five descriptors"
+    assert endian_read_u32_le(@page, GDTR + 2) == 0x10_0300, "the GDT"
+    assert endian_read_u64_le(@page, GDT + 24) == 0x00CF_FB00_0000_FFFF, "18h: ring-3 code"
+    assert endian_read_u32_le(@page, 0x15) % 4 == 2, "esp is misaligned"
+    assert (endian_read_u32_le(@page, 0x1A) & 0x4_0000) != 0, "RFLAGS.AC"
+    assert endian_read_u32_le(@page, 0x21) == 0x10_0040, "the ring-3 entry"
+    0
+
+[[test]]
+fn test_debug_guest_breaks_on_its_own_frame() -> i32
+    var page: [4096]u8 = [0; 4096]
+    assert guest_write_loop_page(@page, LOOP_GPA, FaultLoop.Debug), "image"
+    assert endian_read_u64_le(@page, IDT_64_DB) == 0x0010_8E01_0008_00C0, "gate: IST 1, 1000C0h"
+    assert endian_read_u64_le(@page, 0x800) == (LOOP_GPA | 3), "the page maps itself"
+    let top: u64 = endian_read_u64_le(@page, IST1)
+    assert endian_read_u32_le(@page, 0x91) as u64 == top - 8, "DR0 is the frame's first push"
+    assert endian_read_u32_le(@page, 0x99) == 0x9_0402, "DR7: G0, writes, 8 bytes"
+    0
+
+[[test]]
+fn test_loop_guest_refuses_a_page_it_does_not_fit() -> i32
+    var short: [4095]u8 = [0; 4095]
+    var page: [4096]u8 = [0; 4096]
+    assert not guest_write_loop_page(@short, LOOP_GPA, FaultLoop.Debug), "short page"
+    assert not guest_write_loop_page(@page, LOOP_GPA + 4096, FaultLoop.Debug), "another address"
+    0

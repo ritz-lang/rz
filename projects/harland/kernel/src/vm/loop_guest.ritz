@@ -1,0 +1,170 @@
+# The guests that make the CPU raise an exception each time it delivers that
+# same exception: a loop inside event delivery, where no instruction
+# completes and a CPU whose host does not intercept the exception takes no
+# interrupt. The vm-contain boot test (vm/probe.ritz) runs them.
+#
+# Each is one page at LOOP_GPA, entered at its first byte in 32-bit mode
+# with paging off, as every guest is.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.span
+
+import vm.guest { GUEST_IDT_AT }
+
+pub enum FaultLoop
+    Alignment           # #AC: a ring-3 handler entered on a misaligned stack
+    Debug               # #DB: a breakpoint on the stack its handler's frame goes to
+
+# Where the guests are linked.
+pub const LOOP_GPA: u64 = 0x100000
+# What a guest that does not loop leaves in eax at its last exit.
+pub const LOOP_HANDLED: u32 = 0x5001            # its exception's handler ran
+pub const LOOP_NOT_RAISED: u32 = 0x5002         # the CPU raised no exception
+
+const PAGE_BYTES: i64 = 4096
+
+const GDTR_AT: i64 = 0x290
+const IDTR_AT: i64 = 0x298
+const GDT_AT: i64 = 0x300
+const WORD_BYTES: i64 = 8
+
+const CODE_32: u64 = 0x00CF_9B00_0000_FFFF
+const CODE_64: u64 = 0x00AF_9B00_0000_FFFF
+const DATA: u64 = 0x00CF_9300_0000_FFFF
+const USER_CODE_32: u64 = 0x00CF_FB00_0000_FFFF
+const USER_DATA: u64 = 0x00CF_F300_0000_FFFF
+
+const KERNEL_CODE_SELECTOR: u64 = 0x08
+const USER_CODE_SELECTOR: u64 = 0x1B
+
+# Ring 0 turns on CR0.AM and leaves for ring 3 with RFLAGS.AC set and esp
+# two past a dword; the first load there is misaligned.
+const ALIGN_ENTRY: [38]u8 = [
+    0x0F, 0x01, 0x15, 0x90, 0x02, 0x10, 0x00,   # lgdt [GDTR_AT]
+    0x0F, 0x20, 0xC0,                           # mov eax, cr0
+    0x0D, 0x00, 0x00, 0x04, 0x00,               # or eax, AM
+    0x0F, 0x22, 0xC0,                           # mov cr0, eax
+    0x6A, 0x23,                                 # push user data selector
+    0x68, 0x02, 0x0E, 0x10, 0x00,               # push the misaligned esp
+    0x68, 0x02, 0x00, 0x04, 0x00,               # push eflags, AC set
+    0x6A, 0x1B,                                 # push user code selector
+    0x68, 0x40, 0x00, 0x10, 0x00,               # push ALIGN_USER_AT
+    0xCF,                                       # iretd
+]
+const ALIGN_USER_AT: i64 = 0x40
+# Ring 3 can't halt, so it ends the run by a store to guest-physical 0, which
+# no VM here maps.
+const ALIGN_USER: [14]u8 = [
+    0x8B, 0x04, 0x24,                           # mov eax, [esp]
+    0xB8, 0x02, 0x50, 0x00, 0x00,               # mov eax, LOOP_NOT_RAISED
+    0x36, 0xA3, 0x00, 0x00, 0x00, 0x00,         # mov ss:[0], eax
+]
+const ALIGN_HANDLER_AT: i64 = 0x50
+const ALIGN_HANDLER: [11]u8 = [
+    0xB8, 0x01, 0x50, 0x00, 0x00,               # mov eax, LOOP_HANDLED
+    0x36, 0xA3, 0x00, 0x00, 0x00, 0x00,         # mov ss:[0], eax
+]
+
+# Into long mode. The page is its own tables at every level: entry 0 points
+# back at it, and entry 256 maps it at its own address. Entry 0 lies over the
+# first instruction, a jump, and is written once that has run.
+const DEBUG_ENTRY: [2]u8 = [0xEB, 0x0E]         # jmp DEBUG_LONG_AT
+const DEBUG_LONG_AT: i64 = 0x10
+const DEBUG_LONG: [65]u8 = [
+    0x0F, 0x01, 0x15, 0x90, 0x02, 0x10, 0x00,   # lgdt [GDTR_AT]
+    0xC7, 0x05, 0x00, 0x00, 0x10, 0x00,
+    0x03, 0x00, 0x10, 0x00,                     # mov dword [LOOP_GPA], TABLE_ENTRY
+    0xB8, 0x20, 0x00, 0x00, 0x00,               # mov eax, PAE
+    0x0F, 0x22, 0xE0,                           # mov cr4, eax
+    0xB8, 0x00, 0x00, 0x10, 0x00,               # mov eax, LOOP_GPA
+    0x0F, 0x22, 0xD8,                           # mov cr3, eax
+    0xB9, 0x80, 0x00, 0x00, 0xC0,               # mov ecx, EFER
+    0xB8, 0x00, 0x01, 0x00, 0x00,               # mov eax, LME
+    0x31, 0xD2,                                 # xor edx, edx
+    0x0F, 0x30,                                 # wrmsr
+    0x0F, 0x20, 0xC0,                           # mov eax, cr0
+    0x0D, 0x00, 0x00, 0x00, 0x80,               # or eax, PG
+    0x0F, 0x22, 0xC0,                           # mov cr0, eax
+    0xEA, 0x80, 0x00, 0x10, 0x00, 0x08, 0x00,   # jmp 08h:DEBUG_CODE_AT
+]
+const TABLE_ENTRY: u64 = LOOP_GPA | 3           # present, writable
+const TABLE_SELF_AT: i64 = 0x800                # entry 256
+
+# An 8-byte write breakpoint on the top of IST 1, then a write there.
+const DEBUG_CODE_AT: i64 = 0x80
+const DEBUG_CODE: [45]u8 = [
+    0xB8, 0x18, 0x00, 0x00, 0x00,                       # mov eax, TSS selector
+    0x0F, 0x00, 0xD8,                                   # ltr ax
+    0x0F, 0x01, 0x1C, 0x25, 0x98, 0x02, 0x10, 0x00,     # lidt [IDTR_AT]
+    0xB8, 0xF8, 0x0C, 0x10, 0x00,                       # mov eax, IST_TOP - 8
+    0x0F, 0x23, 0xC0,                                   # mov dr0, rax
+    0xB8, 0x02, 0x04, 0x09, 0x00,                       # mov eax, G0 | write | 8 bytes
+    0x0F, 0x23, 0xF8,                                   # mov dr7, rax
+    0x89, 0x04, 0x25, 0xF8, 0x0C, 0x10, 0x00,           # mov [IST_TOP - 8], eax
+    0xB8, 0x02, 0x50, 0x00, 0x00,                       # mov eax, LOOP_NOT_RAISED
+    0xF4,                                               # hlt
+]
+const DEBUG_HANDLER_AT: i64 = 0xC0
+const DEBUG_HANDLER: [6]u8 = [0xB8, 0x01, 0x50, 0x00, 0x00, 0xF4]   # mov eax, LOOP_HANDLED; hlt
+
+const IDT_64_AT: i64 = 0x400
+const GATE_64_BYTES: i64 = 16
+const TSS_AT: i64 = 0x500
+const TSS_IST1_AT: i64 = 0x24
+const TSS_LIMIT: u64 = 0x67
+const TSS_AVAILABLE: u64 = 0x89
+const IST_TOP: u64 = LOOP_GPA + 0xD00
+
+const VECTOR_DB: i64 = 1
+const VECTOR_AC: i64 = 17
+const INTERRUPT_GATE: u64 = 0x8E
+
+fn put_bytes(page: [u8], at: i64, bytes: [u8])
+    for b in 0..bytes.len
+        page[at + b] = bytes[b]
+
+# A GDT of `entries` and the pseudo-descriptor that loads it.
+fn put_gdt(page: [u8], entries: [u64])
+    for e in 0..entries.len
+        endian_write_u64_le(page, GDT_AT + e * WORD_BYTES, entries[e])
+    endian_write_u16_le(page, GDTR_AT, (entries.len * WORD_BYTES - 1) as u16)
+    endian_write_u32_le(page, GDTR_AT + 2, LOOP_GPA as u32 + GDT_AT as u32)
+
+# An interrupt gate to page offset `handler`: a whole 32-bit gate, or the low
+# half of a 64-bit one, whose stack is IST `ist`.
+fn gate(handler: i64, selector: u64, ist: u64) -> u64
+    let to: u64 = LOOP_GPA + handler as u64
+    (to & 0xFFFF) | (selector << 16) | (ist << 32) | (INTERRUPT_GATE << 40) | ((to >> 16) << 48)
+
+fn put_alignment(page: [u8])
+    put_bytes(page, 0, @ALIGN_ENTRY)
+    put_bytes(page, ALIGN_USER_AT, @ALIGN_USER)
+    put_bytes(page, ALIGN_HANDLER_AT, @ALIGN_HANDLER)
+    put_gdt(page, [0 as u64, CODE_32, DATA, USER_CODE_32, USER_DATA])
+    let at: i64 = GUEST_IDT_AT + VECTOR_AC * WORD_BYTES
+    endian_write_u64_le(page, at, gate(ALIGN_HANDLER_AT, USER_CODE_SELECTOR, 0))
+
+fn put_debug(page: [u8])
+    put_bytes(page, 0, @DEBUG_ENTRY)
+    put_bytes(page, DEBUG_LONG_AT, @DEBUG_LONG)
+    put_bytes(page, DEBUG_CODE_AT, @DEBUG_CODE)
+    put_bytes(page, DEBUG_HANDLER_AT, @DEBUG_HANDLER)
+    endian_write_u64_le(page, TABLE_SELF_AT, TABLE_ENTRY)
+    let tss: u64 = TSS_LIMIT | ((LOOP_GPA + TSS_AT as u64) << 16) | (TSS_AVAILABLE << 40)
+    put_gdt(page, [0 as u64, CODE_64, DATA, tss, 0])
+    endian_write_u64_le(page, TSS_AT + TSS_IST1_AT, IST_TOP)
+    let at: i64 = IDT_64_AT + VECTOR_DB * GATE_64_BYTES
+    endian_write_u64_le(page, at, gate(DEBUG_HANDLER_AT, KERNEL_CODE_SELECTOR, 1))
+    endian_write_u16_le(page, IDTR_AT, ((VECTOR_DB + 1) * GATE_64_BYTES - 1) as u16)
+    endian_write_u64_le(page, IDTR_AT + 2, LOOP_GPA + IDT_64_AT as u64)
+
+# Fill `page`, which the VM maps at `gpa`, with the guest that loops on
+# `which`. False when `page` is short or `gpa` is not LOOP_GPA.
+pub fn guest_write_loop_page(page: [u8], gpa: u64, which: FaultLoop) -> bool
+    if page.len < PAGE_BYTES or gpa != LOOP_GPA
+        return false
+    page.zero()
+    match which
+        FaultLoop.Alignment => put_alignment(page)
+        FaultLoop.Debug => put_debug(page)
+    true

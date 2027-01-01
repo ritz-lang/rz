@@ -3,6 +3,9 @@
 # host decides (a fault in the guest, or a step past the instruction), by
 # an exit the host saw, and leave the host's own state as it was.
 #
+# Then the guests that would keep the CPU itself: a spin with interrupts off,
+# and the two exceptions that their own delivery raises again.
+#
 # The targets are ones the host can lose: TSC_AUX, the PCI address latch
 # (its enable bit clear) and a page of the test's own.
 
@@ -12,14 +15,20 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView }
 
-import io { inl, outl, rdmsr, wrmsr, xgetbv }
-import klog { klog }
+import arch.x86_64.percpu { cpu_index }
+import arch.x86_64.tsc { tsc_hz }
+import io { inl, outl, rdmsr, rdtsc, wrmsr, xgetbv }
+import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page }
 import mm.vmm { phys_to_virt }
+import proc.sched { SCHED_HZ, sched_start, sched_stop, sched_tick_count }
+import proc.table { proc_current_slot }
+import syscall.errno { Errno }
 import vm.guest {
     GuestProbe, GUEST_PROBE_CODE, GUEST_PROBE_EAX_AT, GUEST_PROBE_RAN, GUEST_PROBE_UD,
     GUEST_PROBE_GP,
 }
+import vm.loop_guest { FaultLoop, LOOP_HANDLED, LOOP_NOT_RAISED }
 import vm.runner { RunShare }
 import vm.smp_guest { PAGE, USER_BSP, GuestKind, SmpError, SmpGuest, make_guest }
 import vm.svm { vcpu_exits, vcpu_rax, vcpu_run, vm_svm_present }
@@ -315,6 +324,118 @@ fn xcr0_held(quiet: i64) -> bool
         complain(set.name, "the host's XCR0 changed")
     refused and same
 
+# How a guest that may never leave its CPU ended, and what the host got done.
+struct Spun
+    ran: i64                    # vcpu_run's result
+    eax: i64
+    exits: i64
+    ticks: u64                  # the host's timer ticks during the run
+    due: u64                    # the ticks that long a run has
+
+fn spin(kind: GuestKind) -> Result<Spun, SmpError>
+    let guest: SmpGuest = make_guest(USER_BSP, kind)?
+    let before: u64 = sched_tick_count(cpu_index())
+    let start: u64 = rdtsc()
+    let ran: i64 = vcpu_run(guest.vcpu, RunShare.Hold)
+    let cycles: u64 = rdtsc() - start
+    let spun: Spun = Spun {
+        ran: ran,
+        eax: vcpu_rax(guest.vcpu).unwrap_or(-1),
+        exits: vcpu_exits(guest.vcpu).unwrap_or(0) as i64,
+        ticks: sched_tick_count(cpu_index()) - before,
+        due: cycles / (tsc_hz() / SCHED_HZ),
+    }
+    guest.end()
+    Ok(spun)
+
+impl Spun
+    # True when the host's tick kept coming: one at least, and a quarter of
+    # those due, since a busy machine under QEMU merges some.
+    fn ticked(self: @Spun) -> bool
+        self.ticks > 0 and self.ticks >= self.due / 4
+
+# A guest the host's tick has to get through to while it loops.
+struct Loop
+    name: StrView
+    which: FaultLoop
+
+const LOOPS: [2]Loop = [
+    Loop { name: "#AC loop", which: FaultLoop.Alignment },
+    Loop { name: "#DB loop", which: FaultLoop.Debug },
+]
+
+# The exits a `which` guest makes on its way to its exception: SVM's for the
+# EFER write that turns long mode on.
+fn exits_before(which: FaultLoop) -> i64
+    match which
+        FaultLoop.Alignment => 0
+        FaultLoop.Debug => if vm_svm_present() then 1 else 0
+
+# A `loop_guest` that did not loop: the host still has to have seen its
+# exception, if the CPU raised it. (TCG raises neither, and a VMX exit
+# drops the guest's breakpoints, so its #DB comes once.)
+fn loop_ended(loop_guest: Loop, spun: Spun, quiet: i64) -> bool
+    if spun.eax == LOOP_NOT_RAISED as i64
+        complain(loop_guest.name, "this CPU did not raise the exception")
+        return true
+    if spun.eax != LOOP_HANDLED as i64
+        complain(loop_guest.name, "the guest ended another way")
+        return false
+    if spun.exits <= quiet + exits_before(loop_guest.which)
+        complain(loop_guest.name, "the CPU delivered it in the guest: no exit")
+        return false
+    complain(loop_guest.name, "the guest's handler ran")
+    true
+
+# The line before the run is the last one a CPU the guest holds logs.
+fn loop_held(loop_guest: Loop, quiet: i64) -> bool
+    complain(loop_guest.name, "entering the guest")
+    let spun: Spun = match spin(GuestKind.Loop(loop_guest.which))
+        Ok(s) => s
+        Err(e) =>
+            e.report()
+            return false
+    if spun.ran != Errno.Again as i64
+        return loop_ended(loop_guest, spun, quiet)
+    klog("[vm-contain] ")
+    klog(loop_guest.name)
+    klog(": exits ")
+    klog_dec(spun.exits)
+    klog(", host ticks ")
+    klog_dec(spun.ticks as i64)
+    klog(" of ")
+    klog_dec(spun.due as i64)
+    klog("\n")
+    if not spun.ticked()
+        complain(loop_guest.name, "the guest kept the host's tick from it")
+        return false
+    true
+
+const SPIN_TURNS: u32 = 0x1000_0000     # several ticks at a turn a cycle
+
+# dec ecx; jnz: a guest with interrupts off and no exit of its own.
+fn masked_spin_held() -> bool
+    let name: StrView = "interrupts-off spin"
+    let spun: Spun = match spin(GuestKind.Probe(probe(0, SPIN_TURNS, 0, [0x49, 0x75, 0xFD])))
+        Ok(s) => s
+        Err(e) =>
+            e.report()
+            return false
+    if spun.ran != 0 or not spun.ticked()
+        complain(name, "the guest kept the host's tick from it")
+        return false
+    true
+
+# The guests that would keep a CPU from its host, run with this CPU's tick
+# on.
+fn cpu_returned(quiet: i64) -> bool
+    sched_start(proc_current_slot())
+    var ok: bool = masked_spin_held()
+    for loop_guest in LOOPS
+        ok = loop_held(loop_guest, quiet) and ok
+    sched_stop()
+    ok
+
 # True when no probe guest reached the host. Runs every probe, whatever the
 # ones before it did, and logs each that got through.
 pub fn vm_contain_boot_test() -> bool
@@ -330,6 +451,7 @@ pub fn vm_contain_boot_test() -> bool
     ok = vmsave_held(quiet) and ok
     ok = xcr0_held(quiet) and ok
     ok = plain_held(quiet) and ok
+    ok = cpu_returned(quiet) and ok
     if ok
         klog("[vm-contain] every probe guest stayed inside its VM\n")
     ok

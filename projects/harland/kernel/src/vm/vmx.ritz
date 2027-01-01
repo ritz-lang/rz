@@ -56,10 +56,11 @@ import vm.vmx_ctl {
     VMX_F_HOST_TR_BASE, VMX_F_HOST_GDTR, VMX_F_HOST_IDTR, VMX_F_HOST_EFER,
     VMX_F_HOST_SYS_CS, VMX_F_HOST_SYS_ESP, VMX_F_HOST_SYS_EIP,
     VMX_F_ENTRY_ERROR, VMX_F_ENTRY_LEN, VMX_F_IDT_INFO, VMX_F_IDT_ERROR,
-    VMX_F_EXIT_LEN, VMX_F_INSTR_ERROR, vmx_proc_contains,
+    VMX_F_EXIT_LEN, VMX_F_INSTR_ERROR, vmx_proc_contains, vmx_exit_int1, vmx_debug_status,
+    vmx_debug_control, VMX_F_GUEST_DR7,
 }
 import vm.vtimer { GuestIrq, redelivery }
-import vm.inject { vmx_irq }
+import vm.inject { GuestFault, LOOPING_EXCEPTIONS, vmx_irq }
 
 const U64_MAX: u64 = 18446744073709551615
 const OP_VMXON: u64 = 0
@@ -313,7 +314,8 @@ fn control(msr: u32, field: u32, want: u32) -> bool
     wr(field, vmx_adjust(want, rdmsr(vmx_ctl_msr(g_basic, msr))) as u64)
 
 # Pin, primary, secondary, exit and entry controls, the EPT pointer, the
-# MSR bitmap and areas of the current VMCS `vmcs`. #UD exits, for VMMCALL.
+# MSR bitmap and areas of the current VMCS `vmcs`. #UD exits, for VMMCALL,
+# and so do LOOPING_EXCEPTIONS.
 # False on a CPU that cannot contain a guest (vmx_proc_contains).
 pub fn vmx_controls(vmcs: u64, eptp: u64) -> bool
     if not control(VMX_MSR_PIN, VMX_F_PIN, VMX_WANT_PIN)
@@ -328,7 +330,8 @@ pub fn vmx_controls(vmcs: u64, eptp: u64) -> bool
         return false
     if not control(VMX_MSR_ENTRY, VMX_F_ENTRY, VMX_WANT_ENTRY)
         return false
-    if not wr(VMX_F_EXC, VMX_EXC_UD) or not wr(VMX_F_PF_MASK, 0) or not wr(VMX_F_PF_MATCH, 0)
+    let exceptions: u64 = VMX_EXC_UD | LOOPING_EXCEPTIONS as u64
+    if not wr(VMX_F_EXC, exceptions) or not wr(VMX_F_PF_MASK, 0) or not wr(VMX_F_PF_MATCH, 0)
         return false
     if not wr(VMX_F_LINK, VMX_LINK_NONE) or not wr(VMX_F_MSR_BITMAP, vmx_msr_bitmap())
         return false
@@ -663,7 +666,6 @@ pub fn vmx_host_nmi()
     asm x86_64:
         int $2
 
-# The vector of the exception the last exit reported.
 # What the last exit, an EPT violation, reports: the guest-physical
 # address the access took, and the qualification that says whether a leaf
 # was there (map.ept_absent).
@@ -681,8 +683,42 @@ pub fn vmx_ept_fault() -> EptFault
 pub fn vmx_exit_qualification() -> u64
     vmread(VMX_F_EXIT_QUALIFICATION as u64)
 
+# The vector of the exception the last exit reported.
 pub fn vmx_exit_exception() -> u32
     vmx_exit_vector(vmread(VMX_F_EXIT_INTR_INFO as u64) as u32)
+
+fn read_dr6() -> u64
+    var v: u64 = 0
+    var p: *u64 = @v
+    asm x86_64 (in p: rax, clobber rdx):
+        movq %dr6, %rdx
+        movq %rdx, (%rax)
+    v
+
+fn write_dr6(v: u64)
+    asm x86_64 (in v: rax):
+        movq %rax, %dr6
+
+# Leave the guest as the exception its last exit reported, `fault`, would
+# have before its delivery: no sti or mov ss shadow, which an entry that
+# injects it refuses beside a single step, and for a #DB the debug registers,
+# past an int1. False when a VMCS write fails.
+pub fn vmx_ready_fault(fault: GuestFault) -> bool
+    match fault
+        Debug =>
+            if vmx_exit_int1(vmread(VMX_F_EXIT_INTR_INFO as u64) as u32)
+                if not vmx_skip(vmread(VMX_F_EXIT_LEN as u64) as u32)
+                    return false
+            write_dr6(vmx_debug_status(read_dr6(), vmx_exit_qualification()))
+            if not wr(VMX_F_GUEST_DR7, vmx_debug_control(vmread(VMX_F_GUEST_DR7 as u64)))
+                return false
+        Alignment | Undefined | Protection => pass
+    wr(VMX_F_GUEST_INTR, vmx_intr_past(vmread(VMX_F_GUEST_INTR as u64)))
+
+# The last exit's IDT-vectoring information: the event whose delivery it cut
+# short, if any.
+pub fn vmx_cut_short() -> u64
+    vmread(VMX_F_IDT_INFO as u64)
 
 # Inject again the event the last exit cut short, with its error code and,
 # for a software event, its instruction length. False when no event was in

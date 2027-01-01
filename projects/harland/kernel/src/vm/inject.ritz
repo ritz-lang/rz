@@ -9,7 +9,9 @@
 # section, or between syscall entry and its stack switch, never takes one.
 # An exception, an NMI and an event an exit cut short are not held.
 
-import vm.vtimer { GuestIrq }
+import ritzlib.option { Option }
+
+import vm.vtimer { GuestIrq, redelivery }
 
 # RFLAGS.IF.
 pub const RFLAGS_IF: u64 = 0x200
@@ -82,13 +84,17 @@ pub fn vmx_irq(rflags: u64, interruptibility: u64) -> GuestIrq
 const EVENT_VALID: u32 = 0x80000000
 const EVENT_ERROR_CODE: u32 = 0x800
 const EVENT_TYPE_EXCEPTION: u32 = 0x300
+const VECTOR_DB: u32 = 1
 const VECTOR_UD: u32 = 6
 const VECTOR_GP: u32 = 13
+const VECTOR_AC: u32 = 17
 
-# A fault the host raises in a guest, at the instruction that exited.
+# An exception the host raises in a guest, where its last exit left it.
 pub enum GuestFault
     Undefined           # #UD
     Protection          # #GP, its error code 0
+    Alignment           # #AC, whose error code is always 0
+    Debug               # #DB
 
 impl GuestFault
     # The injected event: a hardware exception.
@@ -96,3 +102,27 @@ impl GuestFault
         match self
             Undefined => VECTOR_UD | EVENT_TYPE_EXCEPTION | EVENT_VALID
             Protection => VECTOR_GP | EVENT_ERROR_CODE | EVENT_TYPE_EXCEPTION | EVENT_VALID
+            Alignment => VECTOR_AC | EVENT_ERROR_CODE | EVENT_TYPE_EXCEPTION | EVENT_VALID
+            Debug => VECTOR_DB | EVENT_TYPE_EXCEPTION | EVENT_VALID
+
+# The exceptions that can be raised again by their own delivery, which the
+# CPU then starts over, taking no interrupt in between: a #AC whose ring-3
+# handler has a misaligned stack, a #DB whose frame lands on a breakpoint.
+# Both backends make them exit (bit per vector), and the host raises them.
+pub const LOOPING_EXCEPTIONS: u32 = 0x2_0002
+
+# The exception of LOOPING_EXCEPTIONS with this vector, None for another.
+pub fn looping_fault(vector: u32) -> Option<GuestFault>
+    match vector
+        VECTOR_DB => Some(GuestFault.Debug)
+        VECTOR_AC => Some(GuestFault.Alignment)
+        _ => None
+
+# The event a guest's own run left for its next entry: the `fault` waiting
+# for it, else the event its last exit cut short (`cut_short`). A fault
+# raised during a delivery goes in alone, or the cut-short event would raise
+# it again at every entry.
+pub fn own_event(fault: Option<GuestFault>, cut_short: u64) -> Option<u64>
+    match fault
+        Some(f) => Some(f.event() as u64)
+        None => redelivery(cut_short)

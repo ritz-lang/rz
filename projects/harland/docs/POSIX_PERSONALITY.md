@@ -161,6 +161,18 @@ both backends:
 | `invd`, `wbinvd`, `monitor`, `mwait` | nothing happens |
 | `vmrun`, `vmload`, `vmsave`, `stgi`, `clgi`, `skinit`, `invlpga`, the VMX instructions | `#UD` |
 
+**A guest kernel does not keep the CPU.** The host's tick exits any guest,
+one that spins with interrupts off included, with two exceptions: a `#AC`
+whose ring-3 handler has a misaligned stack, and a `#DB` whose frame lands on
+a breakpoint. Each is raised again by its own delivery, and the CPU starts
+over without taking an interrupt (the class of CVE-2015-5307 and
+CVE-2015-8104). So both exit, and the host raises them in the guest. It takes
+its own interrupts before each such entry: the entry's injection faults again
+before the CPU would take one. Without that, a looping guest left the host
+1 tick of 47. The loop then costs what any busy guest does. A hypervisor
+under Harland may intercept both for its own guests, which hides the lost
+ticks but still never ends the run.
+
 Boot test `vm-contain` runs a guest for each on the machine's backend. CR8
 has no 32-bit encoding on Intel, so only the host tests cover it.
 

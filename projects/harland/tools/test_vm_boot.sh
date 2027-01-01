@@ -11,7 +11,10 @@
 # executes RDTSCP when its CPUID reports it: on a host CPU with RDTSCP it
 # must run it, not take #UD, as Go's runtime.cputicks does on a spin. Then
 # vm-contain runs a guest per instruction that would reach the host (MSRs,
-# ports, VMSAVE, XSETBV and the rest) and sees the host unchanged after each.
+# ports, VMSAVE, XSETBV and the rest) and sees the host unchanged after each,
+# then guests that would keep the CPU: a spin with interrupts off, and an #AC
+# and a #DB that their own delivery raises again. A host CPU has to loop on
+# them, and BOOT_TIMEOUT is the watchdog of one that harland loses to one.
 #
 # LX_BACKEND picks the backend (accel.sh): vmx (the default) and svm-kvm need
 # KVM and that host CPU, nested when this host is itself a VM, and print SKIP
@@ -137,7 +140,7 @@ if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
     kill "$qpid" 2>/dev/null || true
     wait "$qpid" 2>/dev/null || true
     qpid=
-    echo "FAIL: the vm guest did not finish within ${TIMEOUT}s"
+    echo "FAIL: the vm guest did not finish within ${TIMEOUT}s: $(grep -aF '[vm-contain]' "$LOG" | tail -n 1)"
     exit 1
 fi
 
@@ -167,6 +170,18 @@ fi
 if ! grep -aqF "[boot-test] PASS vm-contain" "$LOG"; then
     fail "a guest kernel reached the host:
 $(grep -aF '[vm-contain]' "$LOG")"
+fi
+# A host CPU raises both exceptions, and loops on the #AC on either backend. On
+# VMX the #DB comes once: an exit drops the guest's breakpoints.
+LOOPS=("#AC loop")
+[ "$LX_BACKEND" = svm-kvm ] && LOOPS+=("#DB loop")
+if [ "$ACCEL" = kvm ]; then
+    for loop in "${LOOPS[@]}"; do
+        grep -aqF "[vm-contain] $loop: exits" "$LOG" || fail "the $loop guest did not loop on this CPU"
+    done
+    if grep -aqF "did not raise the exception" "$LOG"; then
+        fail "a loop guest's exception was not raised: $(grep -aF 'did not raise' "$LOG")"
+    fi
 fi
 # -cpu host gives the guest the host's RDTSCP, so a CPUID that hides it is a
 # regression too, not a pass.
