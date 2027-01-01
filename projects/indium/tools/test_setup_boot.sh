@@ -31,6 +31,13 @@
 #              is: /bin/netd owns the NIC with trusted DMA, /sys/boot/dma
 #              says `trusted` (`isolated` on the first two), and the key
 #              still logs in
+#   password   the same disk with the console driven (tools/
+#              console_password_session.py): nobody can log in there until the
+#              launch key gives the account a password over ssh; then it logs
+#              in and elevates there. Another account's, and a second one, are
+#              refused
+#   password2  the same disk: the key logs in before anybody is on the
+#              console, the home is a plain directory, and the password works
 #   userdata   setup=ec2 on another plain disk, with two keys in the user
 #              data: they log in beside the launch key, another does not, and
 #              the launch key and the marked one alone approve a sudo
@@ -204,7 +211,10 @@ cloud_disk() {
 # metadata [OPTION...]: the -netdev option that puts a metadata service with
 # the fixture's OPTIONs at its address.
 metadata() { echo ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD $*"; }
-root_volume_cmdline "$ESP" "-- mode=shell sshd=on setup=ec2" && root_volume_image "$ESP" || exit 1
+# The image's own line, so its console is the one these boots have.
+EC2_CMDLINE="$(indium_make print-ec2-cmdline)"
+[ -n "$EC2_CMDLINE" ] || fail "make print-ec2-cmdline gave no command line"
+root_volume_cmdline "$ESP" "$EC2_CMDLINE" && root_volume_image "$ESP" || exit 1
 # slirp forwards only addresses of its own network.
 CLOUD_NET="user,id=net0,net=169.254.169.0/24"
 
@@ -227,28 +237,48 @@ elevations() {
     echo "PASS: the keys that approve a sudo: ${*:3}"
 }
 
+# cloud_machine NETDEV_OPTIONS IOMMU: MACHINE, the EC2 disk's, its -netdev
+# ending with NETDEV_OPTIONS (",opt=..."), with an IOMMU or without one (on|off),
+# and PORT, the host port that reaches its sshd.
+cloud_machine() {
+    local netdev i
+    PORT=$(python3 -I -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])')
+    netdev="$CLOUD_NET,hostfwd=tcp:127.0.0.1:$PORT-:22"
+    mapfile -t MACHINE < <(indium_make print-shell-qemu OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" \
+        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$netdev" IOMMU="$2")
+    [ "${#MACHINE[@]}" -gt 0 ] || fail "make print-shell-qemu gave no machine"
+    # Added after make, which splits words on the command's spaces.
+    for i in "${!MACHINE[@]}"; do
+        [ "${MACHINE[$i]}" = "$netdev" ] && { MACHINE[$i]="$netdev$1"; netdev=""; }
+    done
+    [ -z "$netdev" ] || fail "make print-shell-qemu gave no -netdev $netdev"
+}
+
+# password_boot SESSION BOOT: one console_password_session.py boot of the EC2
+# disk, logged to setup-SESSION.log.
+password_boot() {
+    local log="$LOGS/setup-$1.log"
+    echo "--- boot: $1"
+    cloud_machine "" on
+    python3 "$SCRIPT_DIR/console_password_session.py" "$2" --log "$log" --port "$PORT" \
+        --key "$WORK/launch" --timeout "$TIMEOUT" -- "${MACHINE[@]}" -display none -no-reboot
+    checked "$log" "$?"
+}
+
 # cloud_boot SESSION NETDEV_OPTIONS IOMMU ELEVATE_KEYS KEY...: boot the EC2 disk, its
 # -netdev ending with NETDEV_OPTIONS (",opt=..."), on the machine with an
 # IOMMU or without one (IOMMU on|off). Each KEY logs in and the key `other`
 # does not; those of ELEVATE_KEYS ("a b") alone approve a sudo.
 cloud_boot() {
-    local log="$LOGS/setup-$1.log" port got name vm netdev i dma key want_dma=isolated
+    local log="$LOGS/setup-$1.log" port got name vm dma key want_dma=isolated
     local keys=("${@:5}")
     [ "$3" = off ] && want_dma=trusted
     echo "--- boot: $1"
-    port=$(python3 -I -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])')
-    netdev="$CLOUD_NET,hostfwd=tcp:127.0.0.1:$port-:22"
-    mapfile -t MACHINE < <(indium_make print-shell-qemu OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" \
-        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$netdev" IOMMU="$3")
-    [ "${#MACHINE[@]}" -gt 0 ] || fail "make print-shell-qemu gave no machine"
-    # Added after make, which splits words on the command's spaces.
-    for i in "${!MACHINE[@]}"; do
-        [ "${MACHINE[$i]}" = "$netdev" ] && { MACHINE[$i]="$netdev$2"; netdev=""; }
-    done
-    [ -z "$netdev" ] || fail "make print-shell-qemu gave no -netdev $netdev"
+    cloud_machine "$2" "$3"
+    port="$PORT"
     : > "$log"
     "${MACHINE[@]}" -display none -no-reboot -serial "file:$log" </dev/null >/dev/null 2>"$WORK/qemu.err" &
     QEMU_PID=$!
@@ -303,6 +333,8 @@ cloud_boot cloud "$(metadata "$KEY_PAIR")" on launch launch
 asked 404 200
 cloud_boot cloud2 "" on launch launch
 cloud_boot cloud3 "" off launch launch
+password_boot password set
+password_boot password2 again
 
 {
     echo "# more keys, set at launch"

@@ -7,8 +7,8 @@
 #   init / apply     terraform in iac/boot-run (LOCAL state): AMI, SG, one
 #                    t3.micro, and one peer t3.micro in the same subnet
 #                    that pings it
-#   poll             aws ec2 get-console-output --latest until rzsh's prompt, a
-#                    KERNEL PANIC, or the timeout
+#   poll             aws ec2 get-console-output --latest until the console's login
+#                    prompt, a KERNEL PANIC, or the timeout
 #   save-log         projects/indium/boot-logs/<date>-<sha>.txt
 #   terminate        aws ec2 terminate-instances (both instances), from the
 #                    EXIT trap: billing stops at shutting-down, and a halted
@@ -22,7 +22,7 @@
 # release-ami`) instead: no build and no snapshot; describe-images gives its
 # Version tag, a throwaway ed25519 key pair and a port-22 rule for this
 # host's address alone let `ssh indium@<public ip> uname -a` in once the
-# serial console shows the shell, and that line must name the version. Then
+# serial console asks for a login, and that line must name the version. Then
 # acceptance.sh walks the instance through the v1 steps, a reboot among them,
 # in what is left of the instance time; its lines go into the log. The AMI is passed to terraform as a variable, never put in its state, and no
 # snapshot is deleted: the AMI and its snapshot outlive the run, whatever
@@ -37,8 +37,8 @@
 # Never run from CI: the DEFAULT profile on Aaron's host is the only
 # credential this is meant for.
 #
-# Exit codes: 0 reached rzsh (with --ami: and passed the walkthrough); 1 a step
-# failed; 2 usage; 3 wrong account; 4 no rzsh prompt (timeout or kernel
+# Exit codes: 0 reached the login prompt (with --ami: and passed the walkthrough); 1 a step
+# failed; 2 usage; 3 wrong account; 4 no login prompt (timeout or kernel
 # panic); 5 resources left behind (LEAK); 6 no ssh answer naming the AMI's
 # version; 7 the walkthrough failed; 130 interrupted.
 #
@@ -58,9 +58,10 @@ PRICE_PER_HOUR=0.0104          # t3.micro on-demand, us-west-2, Linux
 CEILING=900                    # instance seconds per run (15 minutes)
 TERMINATE_RESERVE=60           # seconds kept back to request termination
 MAX_POLL=720
-# rzsh's prompt at a line's start: its working directory, then "> " (`/> `).
-PROMPT_RE=$'(^|\n)(~|/|\\?)[^[:space:]>]*> '
-DRY_PROMPT='/> '
+# The console's login prompt (projects/authd/src/console_login.ritz), at a
+# line's start.
+PROMPT_RE=$'(^|\n)login: '
+DRY_PROMPT='login: '
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INDIUM=$(dirname "$HERE")
@@ -89,7 +90,7 @@ Options:
   --no-build           use the existing image instead of make ec2-disk
   --no-peer            do not launch the #1851 ping peer (one instance only)
   --image PATH         the disk image (default: build/ec2-boot.img)
-  --poll-timeout SECS  how long to wait for rzsh's prompt (1-$MAX_POLL, default 360)
+  --poll-timeout SECS  how long to wait for the login prompt (1-$MAX_POLL, default 360)
   --log-dir DIR        where the log goes (default: projects/indium/boot-logs)
   --ami ID             boot this existing AMI, log in over ssh and run
                        acceptance.sh on it; no build, no snapshot, no peer,
@@ -156,7 +157,7 @@ aws_() {
             "sts get-caller-identity"*) echo "${DRY_ACCOUNT:-$EXPECTED_ACCOUNT}" ;;
             "ec2 get-console-output"*)
                 [ "${DRY_FAIL:-}" = poll ] && return 1
-                printf 'Harland kernel starting...\n[init] Starting rzsh...\n'
+                printf 'Harland kernel starting...\n[init] svcd started (pid 7)\n'
                 case ${DRY_CONSOLE:-prompt} in
                     prompt) printf '%s' "$DRY_PROMPT" ;;
                     panic) printf '*** KERNEL PANIC: dry ***\nSystem halted.\n' ;;
@@ -290,7 +291,7 @@ save_log() {
     } > "$LOG_FILE"
     # The peer's console is diagnostic, not the acceptance artefact: it tells
     # "the user-data never ran" from "it ran and got no reply". Only a boot
-    # that reached rzsh has it (the panic path must not make a second call).
+    # that reached its prompt has it (the panic path must not make a second call).
     if [ "${1:-}" = peer ] && [ -n "$PEER_INSTANCE_ID" ]; then
         local pcon
         pcon=$(aws_ ec2 get-console-output --instance-id "$PEER_INSTANCE_ID" --latest \
@@ -455,7 +456,7 @@ if [ $PEER_PING = 1 ]; then
     echo "peer $PEER_INSTANCE_ID ($PEER_IP)"
 fi
 
-step poll "up to ${POLL_TIMEOUT}s for rzsh's prompt"
+step poll "up to ${POLL_TIMEOUT}s for the login prompt"
 deadline=$(( $(date +%s) + POLL_TIMEOUT ))
 hard=$(( APPLY_START + CEILING - TERMINATE_RESERVE ))
 [ $deadline -gt $hard ] && deadline=$hard
@@ -464,8 +465,8 @@ while :; do
         --query Output)
     [ -n "$out" ] && [ "$out" != None ] && CONSOLE=$out
     if [[ $CONSOLE =~ $PROMPT_RE ]]; then
-        RESULT="reached rzsh"
-        echo "reached rzsh after $(instance_seconds)s"
+        RESULT="reached the login prompt"
+        echo "reached the login prompt after $(instance_seconds)s"
         break
     fi
     if [[ $CONSOLE == *"KERNEL PANIC"* ]]; then
@@ -475,8 +476,8 @@ while :; do
         exit 4
     fi
     if [ "$(date +%s)" -ge $deadline ]; then
-        RESULT="no rzsh prompt within ${POLL_TIMEOUT}s"
-        echo "no rzsh prompt after $(instance_seconds)s"
+        RESULT="no login prompt within ${POLL_TIMEOUT}s"
+        echo "no login prompt after $(instance_seconds)s"
         save_log
         exit 4
     fi
@@ -492,7 +493,7 @@ if [ -n "$AMI_ID" ]; then
         if SSH_OUT=$(ssh_ uname -a); then break; fi
         SSH_OUT=
         if [ "$(date +%s)" -ge $ssh_deadline ]; then
-            RESULT="reached rzsh, no ssh answer from $SSH_USER@$PUBLIC_IP"
+            RESULT="reached the login prompt, no ssh answer from $SSH_USER@$PUBLIC_IP"
             echo "run.sh: no ssh answer from $SSH_USER@$PUBLIC_IP after $(instance_seconds)s" >&2
             save_log
             exit 6

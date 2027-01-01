@@ -2,7 +2,7 @@
 
 run.sh builds the EC2 disk, uploads it as an EBS snapshot, `terraform apply`s
 one t3.micro from it (projects/indium/iac/boot-run, local state), polls the
-serial console for the rzsh prompt, saves the log under
+serial console for the login prompt, saves the log under
 projects/indium/boot-logs/ and destroys everything it created, always, from
 an EXIT trap.
 
@@ -206,9 +206,9 @@ def test_dry_run_steps_in_order_and_log_saved(env):
     assert len(logs) == 1
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}\.txt", logs[0].name), logs[0].name
     text = logs[0].read_text()
-    assert re.search(r"(?m)^/> ", text), "the log ends at rzsh's prompt"
+    assert re.search(r"(?m)^login: ", text), "the log ends at the login prompt"
     assert "t3.micro" in text and "us-west-2" in text, "log header names the instance"
-    assert "reached rzsh" in p.stdout
+    assert "reached the login prompt" in p.stdout
 
 
 @pytest.mark.integration
@@ -272,7 +272,7 @@ def test_failure_still_destroys_and_deletes_snapshot(env, step):
 def test_no_prompt_times_out_saves_log_and_destroys(env):
     p = dry(env, "--poll-timeout", "1", extra={"DRY_CONSOLE": "none"})
     assert p.returncode == 4, p.stdout + p.stderr
-    assert "no rzsh prompt" in p.stdout
+    assert "no login prompt" in p.stdout
     assert "save-log" in steps(p.stdout) and "destroy" in steps(p.stdout)
     assert len(list(env["logs"].iterdir())) == 1
 

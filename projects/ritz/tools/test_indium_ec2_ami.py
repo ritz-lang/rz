@@ -54,7 +54,7 @@ TAGGED = "1.0.0"
 DEV = "1.0.1-dev+3ceb9cc744e1"
 COMMIT = "3ceb9cc744e1" + "0" * 28
 RELEASE_CMDLINE = "quiet first-boot -- mode=prism-v2"
-EC2_CMDLINE = "-- mode=shell sshd=on setup=ec2"
+EC2_CMDLINE = "-- mode=login sshd=on setup=ec2"
 DRY_AMI = "ami-0123456789abcdef0"
 
 

@@ -2,7 +2,7 @@
 # mock endpoint, svcd and process table and a real key's signatures: what is
 # granted, that nothing is before a signature, and every way to be refused.
 
-import ritzlib.cap { CAP_RIGHT_EXECUTE }
+import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT, CAP_RIGHT_WRITE }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Message }
@@ -32,6 +32,7 @@ const MINTED: u64 = 0x5_0000_0003
 const HELD: u64 = 0x2_0000_0001
 const ALLOWED_KEY: u8 = 1
 const OTHER_KEY: u8 = 2
+const LINE: u64 = 0x7_0000_0004
 
 struct MockIo
     incoming: Vec<Incoming>
@@ -44,6 +45,10 @@ struct MockIo
     granted: Vec<u32>           # to these pids
     revoked: Vec<u64>
     lines: Vec<String>
+    known: Result<bool, Errno>  # whether the login's account has a password
+    opened: Vec<String>         # the accounts a password line was made for
+    served: i64                 # how often one was carried on
+    rights: u32                 # what the last grant gave
 
 impl ElevationIo for MockIo
     fn next_request(self: @&MockIo) -> Option<Incoming>
@@ -71,9 +76,21 @@ impl ElevationIo for MockIo
     fn nonce(self: @&MockIo) -> Result<[32]u8, Errno>
         Ok(NONCE)
 
-    fn grant(self: @&MockIo, packed: u64, pid: u32) -> Result<u64, Errno>
-        if packed != MINTED
+    fn password_known(self: @&MockIo, user: StrView) -> Result<bool, Errno>
+        self.known
+
+    fn open_password_line(self: @&MockIo, user: StrView) -> Result<u64, Errno>
+        self.opened.push(string_from(user))
+        Ok(LINE)
+
+    fn serve_password_line(self: @&MockIo, packed: u64)
+        if packed == LINE
+            self.served += 1
+
+    fn grant(self: @&MockIo, packed: u64, rights: u32, pid: u32) -> Result<u64, Errno>
+        if packed != MINTED and packed != LINE
             return Err(Errno.BadF)
+        self.rights = rights
         self.granted.push(pid)
         Ok(HELD)
 
@@ -91,7 +108,8 @@ fn desk() -> Elevations<MockIo>
         incoming: vec_new<Incoming>(), answers: vec_new<ElevateAnswer>(),
         asked: vec_new<String>(), svcd: vec_new<AskState>(), list: Ok(list_of(ALLOWED_KEY)),
         exited: false, hears: true, granted: vec_new<u32>(), revoked: vec_new<u64>(),
-        lines: vec_new<String>(),
+        lines: vec_new<String>(), known: Ok(false), opened: vec_new<String>(), served: 0,
+        rights: 0,
     }
     Elevations.new(io, "indium", SESSION)
 
@@ -436,4 +454,80 @@ fn test_elevation_takes_back_a_mint_its_login_left() -> i32
     d.end()
     let io: @&MockIo = d.io()
     assert io.revoked.len() == 1 and io.revoked[0] == MINTED, "taken back"
+    0
+
+fn for_first_password() -> ElevateRequest
+    ElevateRequest {
+        kind: ElevateKind.Password, scope: Scope.Whole, rights: CAP_RIGHT_WRITE,
+        lifetime: Lifetime.Once, reason: "first-password",
+    }
+
+# The challenge a key signs for that request.
+fn first_password_challenge() -> Vec<u8>
+    let asked = Asked {
+        user: "indium", service: "", command: "first-password",
+        action: "set this account's first password, until the command exits",
+    }
+    challenge(@asked, SESSION, NONCE).unwrap()
+
+# Take for_first_password's as far as the agent being asked to sign.
+[[test_helper]]
+fn at_the_first_password(desk: @&Elevations<MockIo>)
+    asks(desk, for_first_password())
+    desk.step(0, true)
+    assert opens(desk), "a channel to the agent, with nothing to ask svcd"
+    desk.agent(2, AgentEvent.Opened)
+    let _ = writes(desk)
+    desk.agent(3, AgentEvent.Data(one_key(ALLOWED_KEY)))
+    let _ = writes(desk)
+
+[[test]]
+fn test_a_first_password_is_let_through_once_an_allowed_key_signs() -> i32
+    var d: Elevations<MockIo> = desk()
+    at_the_first_password(@&d)
+    let io: @&MockIo = d.io()
+    assert io.opened.is_empty() and io.answers.is_empty(), "nothing before the signature"
+    let data: Vec<u8> = first_password_challenge()
+    d.agent(4, AgentEvent.Data(signed_by(ALLOWED_KEY, span_from_vec<u8>(@data))))
+    assert closes(@&d), "the agent's channel is done with"
+    assert io.opened.len() == 1 and io.opened[0].eq("indium"), "a line for the login's own account"
+    assert io.granted.len() == 1 and io.granted[0] == SUDO, "to the process that asked"
+    assert (io.rights & CAP_RIGHT_GRANT) == 0, "which cannot grant it on"
+    assert io.asked.is_empty(), "svcd has no part in it"
+    d.step(5, true)
+    assert io.served == 1, "and it is carried on"
+    assert io.lines[0].as_view().contains("pid=42 first-password: "), "logged by name"
+    io.exited = true
+    d.step(6, true)
+    assert io.revoked.len() == 1 and io.revoked[0] == LINE, "gone with the process"
+    0
+
+# A session that asks again and again can't get its user to sign away a
+# password they know.
+[[test]]
+fn test_a_first_password_is_refused_unasked_where_one_is_known() -> i32
+    var d: Elevations<MockIo> = desk()
+    d.io().known = Ok(true)
+    asks(@&d, for_first_password())
+    d.step(0, true)
+    refused_with(@&d, ElevateRefusal.PasswordKnown)
+    assert not opens(@&d), "nobody is asked to sign"
+    var unread: Elevations<MockIo> = desk()
+    unread.io().known = Err(Errno.Io)
+    asks(@&unread, for_first_password())
+    unread.step(0, true)
+    refused_with(@&unread, ElevateRefusal.Unavailable)
+    assert not opens(@&unread), "nor when nobody can tell"
+    0
+
+# A signature for a service's request is none for a password, nor the other
+# way round.
+[[test]]
+fn test_a_first_password_needs_a_signature_of_its_own() -> i32
+    var d: Elevations<MockIo> = desk()
+    at_the_first_password(@&d)
+    approves(@&d, ONCE)
+    refused_with(@&d, ElevateRefusal.NotAllowed)
+    assert d.io().opened.is_empty(), "no line is made"
+    is_not_approved_by(first_password_challenge())
     0

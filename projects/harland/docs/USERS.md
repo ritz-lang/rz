@@ -121,8 +121,14 @@ can be a job; and Prism can tell which job a window's client belongs to.
 ### Users (authd)
 
 - `authd` owns the account store: name, account id (u32, stable, never
-  reused), display name, Argon2id password hash, home path, and the login
-  bundle (which capabilities a session of this user gets).
+  reused), display name, Argon2id password hash, home path, the login
+  bundle (which capabilities a session of this user gets), whether anybody
+  knows the password, and how the home is kept.
+- An account made for an ssh key alone (`setup=ec2`) has a random password
+  nobody knows. Its home is a plain directory, never a dataset under a key,
+  and stays one after its user gives it a first password over ssh: new keys
+  are made then, as nobody can open the old ones, but sshd has to read
+  `~/.ssh/authorized_keys` while nobody is logged in.
 - The store lives at `/var/lib/authd/`; until the first save, the image's
   accounts in `/etc/authd/` stand in for it (PERSISTENT_TREE.md section 9).
   No session reaches either. authd, sshd, init and svcd hold the whole tree,
@@ -225,7 +231,8 @@ session process.
 On the text console, init runs a `login` program in place of rzsh, and it
 uses the same flow. There authd serves `authd.elevate` too, where `sudo` asks
 for a system service, and authd asks for the password on the console
-(prism `docs/ELEVATION.md` §4.4).
+(prism `docs/ELEVATION.md` §4.4). It serves `authd.password` to sshd on every
+machine, for an account's first password (§6.1 there).
 
 On a display, the seat is prism-session (`authd/lib/seat.ritz`). authd
 serves the seat's name, `authd.seat`, beside `authd` (and `authd.account`,

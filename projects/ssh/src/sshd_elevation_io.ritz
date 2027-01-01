@@ -1,32 +1,93 @@
 # sshd_elevation_io.ritz - what one login's elevation (sshd_elevation.ritz)
 # does on Harland: its endpoint is a channel whose other end the login's
 # shell is seeded with, and svcd is asked over svcd.admin, which sshd's
-# manifest gives it the `mint` right on.
+# manifest gives it the `mint` right on. A first password goes to authd over
+# authd.password, which its manifest names too.
 
-import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_SEED, CapHandle, ChannelPair, channel_create }
+import ritzlib.cap { CapHandle, ChannelPair, channel_create }
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
-import ritzlib.ipc { Message, recv, send }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Received, recv, send }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
+import ritzlib.service { service_connect }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
+import lib.callers { AUTHD_PASSWORD_SERVICE }
 import lib.elevate { ElevateAnswer, MSG_ELEVATE, put_elevate_answer }
 import lib.exited { has_exited }
+import lib.store { StoreDirs }
 import ssh.elevate_keys { ELEVATE_KEYS }
 import svc_abi.svc_ask { AdminCall, AskError, AskState }
 
+import sshd_accounts { password_known }
 import sshd_elevation { ElevationIo, Incoming }
+import sshd_first_password { PasswordRelay, RelayIo }
 
-# What the process that asked may do with its capability: connect, and seed
-# it into the command it runs.
-const GRANTED_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_SEED
+# A first password's way through sshd: the login's end of its channel, which
+# copies are granted of, sshd's end, and the connection to authd.
+struct PasswordLine
+    logins: CapHandle
+    ours: CapHandle
+    authd: Option<CapHandle>
+
+impl PasswordLine
+    fn open() -> Result<PasswordLine, Errno>
+        let pair: ChannelPair = channel_create()?
+        Ok(PasswordLine { logins: pair.endpoint_b, ours: pair.endpoint_a, authd: None })
+
+impl Drop for PasswordLine
+    fn drop(self: @&PasswordLine)
+        self.hang_up()
+        take_back(self.logins)
+        let _ = self.ours.revoke()
+
+impl RelayIo for PasswordLine
+    fn from_login(self: @&PasswordLine, msg: @&Message) -> Option<i64>
+        match recv(@self.ours, msg)
+            Ok(got) => Some(got.len())
+            Err(_) => None
+
+    fn to_login(self: @&PasswordLine, msg: @Message)
+        let _ = send(@self.ours, msg)
+
+    fn to_authd(self: @&PasswordLine, msg: @Message) -> Result<(), Errno>
+        let channel: CapHandle = service_connect(AUTHD_PASSWORD_SERVICE)?
+        self.authd = Some(channel)
+        send(@channel, msg)
+
+    fn from_authd(self: @&PasswordLine, msg: @&Message) -> Result<Option<i64>, Errno>
+        let channel: CapHandle = match self.authd
+            Some(open) => open
+            None => return Err(Errno.Pipe)
+        let came: Result<Received, Errno> = recv(@channel, msg)
+        match came
+            Ok(got) => Ok(Some(got.len()))
+            Err(e) =>
+                match e
+                    Again => Ok(None)
+                    _ => Err(e)
+
+    fn hang_up(self: @&PasswordLine)
+        match self.authd
+            Some(channel) =>
+                let _ = channel.close()
+            None => pass
+        self.authd = None
+
+# Revoke `cap` and every copy, or say that one is still out.
+fn take_back(cap: CapHandle)
+    match cap.revoke()
+        Ok(_) => pass
+        Err(e) => print("sshd: an elevation could not be taken back: {e.message()}\n")
 
 pub struct SystemElevation
     endpoint: CapHandle
     call: Option<AdminCall>
+    lines: Vec<PasswordRelay<PasswordLine>>
 
 # An elevation endpoint: sshd's end of it, and the end to seed into the
 # login's shell, which the caller revokes with the rest of what it gave.
@@ -37,12 +98,23 @@ pub struct Endpoint
 pub fn open_endpoint() -> Result<Endpoint, Errno>
     let pair: ChannelPair = channel_create()?
     Ok(Endpoint {
-        ours: SystemElevation { endpoint: pair.endpoint_a, call: None }, shells: pair.endpoint_b,
+        ours: SystemElevation {
+            endpoint: pair.endpoint_a, call: None, lines: vec_new<PasswordRelay<PasswordLine>>(),
+        },
+        shells: pair.endpoint_b,
     })
 
 impl Drop for SystemElevation
     fn drop(self: @&SystemElevation)
         let _ = self.endpoint.revoke()
+
+impl SystemElevation
+    # Which line's login's end is `packed`; None for a service's capability.
+    fn line_of(self: @&SystemElevation, packed: u64) -> Option<i64>
+        for i in 0..self.lines.len()
+            if self.lines[i].io().logins.packed() == packed
+                return Some(i)
+        None
 
 impl ElevationIo for SystemElevation
     fn next_request(self: @&SystemElevation) -> Option<Incoming>
@@ -74,14 +146,31 @@ impl ElevationIo for SystemElevation
         random_fill(raw)?
         Ok(bytes)
 
-    fn grant(self: @&SystemElevation, packed: u64, pid: u32) -> Result<u64, Errno>
-        let held: CapHandle = CapHandle.from_packed(packed).grant(pid, GRANTED_RIGHTS)?
+    fn password_known(self: @&SystemElevation, user: StrView) -> Result<bool, Errno>
+        let dirs = StoreDirs.system()
+        match password_known(@dirs, user)
+            Some(known) => Ok(known)
+            None => Err(Errno.NoEnt)
+
+    fn open_password_line(self: @&SystemElevation, user: StrView) -> Result<u64, Errno>
+        let line: PasswordLine = PasswordLine.open()?
+        let packed: u64 = line.logins.packed()
+        self.lines.push(PasswordRelay.new(line, user))
+        Ok(packed)
+
+    fn serve_password_line(self: @&SystemElevation, packed: u64)
+        match self.line_of(packed)
+            Some(i) => self.lines[i].step()
+            None => pass
+
+    fn grant(self: @&SystemElevation, packed: u64, rights: u32, pid: u32) -> Result<u64, Errno>
+        let held: CapHandle = CapHandle.from_packed(packed).grant(pid, rights)?
         Ok(held.packed())
 
     fn revoke(self: @&SystemElevation, packed: u64)
-        match CapHandle.from_packed(packed).revoke()
-            Ok(_) => pass
-            Err(e) => print("sshd: an elevation could not be taken back: {e.message()}\n")
+        match self.line_of(packed)
+            Some(i) => self.lines.remove_at(i)
+            None => take_back(CapHandle.from_packed(packed))
 
     fn has_exited(self: @&SystemElevation, pid: u32) -> bool
         has_exited(pid as i32)

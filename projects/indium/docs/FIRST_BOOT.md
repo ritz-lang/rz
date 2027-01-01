@@ -115,8 +115,8 @@ not the setup then succeeds. The kernel keeps one copy, at no path under
 
 ## EC2
 
-`setup=ec2` (an init word, after `--`) is on the EC2 disk's line. With no
-account on the machine, setup asks the instance metadata service, IMDSv2 only:
+The EC2 disk's line is `-- mode=login sshd=on setup=ec2`: a login prompt on
+the serial console, sshd, and the setup below. With no account on the machine, setup asks the instance metadata service, IMDSv2 only:
 
 1. `PUT /latest/api/token`, then with that token
 2. `GET /latest/meta-data/public-keys/0/openssh-key`
@@ -125,8 +125,8 @@ account on the machine, setup asks the instance metadata service, IMDSv2 only:
 
 The account is `indium`, an administrator without HYPERVISOR, so `linux` and
 `lx` refuse. Nobody has its password: it is random and forgotten.
-So it cannot log in on the serial console, and `sudo` there would refuse it
-`no-password`: ssh is the one way in.
+So it cannot log in on the serial console until it is given a password ("A
+password for the console"): ssh is the one way in.
 The launch key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
 key that can't log in is a machine nobody can reach. Its fingerprint goes on
@@ -177,10 +177,48 @@ elevates. An instance with no data volume has no account to find at its next
 start, so it is set up again, from whatever the user data says then. Give a
 machine whose keys matter a data volume.
 
+### A password for the console
+
+If ssh stops working, the way back in is the EC2 serial console, and that
+asks for a password. Set one while ssh works, with a key that may elevate in
+your agent:
+
+```
+$ ssh -A -t indium@<address>
+$ sudo --password -- first-password
+waiting for approval…
+the first password of indium
+password:
+once more
+password:
+password set
+recovery code: ...
+```
+
+You type it, and it is stored only as a hash and as the key that seals the
+account's own. Never put it in user data: a `password` line there is refused.
+The recovery code is shown this once.
+
+It can be done once, for the account you are logged in to. After that
+`sudo --password` is refused `password-known`. On the console the password
+logs in, and elevates (`sudo --service NAME`). `/home/indium` stays a plain
+directory, so your keys still log in after a reboot with nobody on the
+console.
+
+**To recover an instance whose ssh keys are lost:** connect to its serial
+console (EC2's "EC2 serial console", which the AWS account must allow), log in
+as `indium` with the password, and add a new public key to
+`~/.ssh/authorized_keys`. That key logs in; it does not elevate over ssh until
+its fingerprint is on `/var/lib/sshd/elevate_keys`, but the console still does.
+
 ### The data volume
 
-The data volume is not encrypted by us: there is nobody to type a passphrase.
-Turn EBS encryption on in the AMI's block device mapping.
+Indium does not encrypt the data volume itself: there is nobody to type a
+passphrase. EBS does. Our AMI maps its data volume with encryption on
+(`tools/ec2_ami.py`, `block_device_mappings`), so a launch that leaves the
+mapping alone has it. **If you map a data volume of your own, turn EBS
+encryption on for it**: the homes on it, `indium`'s among them, are plain
+directories.
 
 What else the metadata service tells an instance, and the design for hearing
 that EC2 is about to take it away: [`EC2_METADATA.md`](EC2_METADATA.md).
@@ -208,7 +246,10 @@ with its passphrase and three wrong ones; a blank disk answered at the
 keyboard, killed before the codes are saved, and answered again on the serial
 console; and plain disks behind an IMDSv2 fixture, logged in to over ssh
 with the launch key, with keys from user data, and with those alone, and a
-`sudo` asked for with each key.
+`sudo` asked for with each key. On one of them the launch key gives the account
+its console password, which logs in and elevates on the serial console, and
+after a reboot the key still logs in to a plain home
+(`tools/console_password_session.py`).
 
 `tools/test_acceptance_boot.sh` starts with setup too: it walks a release disk
 as its owner would, from the answer file to a second reboot, and is CI's

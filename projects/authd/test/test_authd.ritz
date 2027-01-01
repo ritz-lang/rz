@@ -5,10 +5,10 @@ import ritzlib.fs.temp { TempDir }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.account { AccountId, Bundle, Grant }
-import lib.authd { Added, Authd, AuthError, Credentials, JobId, NewAccount }
+import lib.account { Account, AccountId, Bundle, Grant, HomeKind }
+import lib.authd { Added, Authd, AuthError, Credentials, FirstPassword, JobId, NewAccount }
 import lib.authd { REJECT_DELAY_MS, Verdict }
 import lib.throttle { FAILURE_WINDOW_MS, LOCKOUT_MS, MAX_FAILURES, MAX_TRACKED_NAMES }
 import lib.store { AccountStore, Saved }
@@ -559,4 +559,90 @@ fn test_a_keyed_owner_goes_without_hypervisor() -> i32
     match authd.add_keyed_owner("other")
         Ok(_) => assert false, "one owner"
         Err(_) => pass
+    0
+
+# A service with the administrator and `indium`, an account only an ssh key
+# opens.
+[[test_helper]]
+fn keyed_service(dir: @TempDir) -> Authd<FakeHost>
+    var authd = service(dir)
+    assert authd.add_keyed_user(as_admin(), "indium", "indium", Bundle.admin()).is_ok(), "added"
+    authd
+
+# Why a set_first_password was refused, in AuthError's words.
+[[test_helper]]
+fn first_refusal(r: Result<FirstPassword, AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_first_password_logs_its_account_in() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = keyed_service(@dir)
+    let before: [32]u8 = authd.store().find("indium").unwrap().keys.public.to_bytes()
+    let set: FirstPassword = match authd.set_first_password("indium", "hunter2")
+        Ok(done) => done
+        Err(_) => return 1
+    assert set.saved == Saved.Durable, "it is sure to stay"
+    assert saved_password_is(@dir, "indium", "hunter2"), "the store has it"
+    logged_in(@&authd, "indium", "hunter2")
+    let account: @Account = authd.store().find("indium").unwrap()
+    assert account.has_password, "its user knows it"
+    assert account.home_kind == HomeKind.Plain, "its home stays as sshd reads it"
+    let after: [32]u8 = account.keys.public.to_bytes()
+    assert not strview_from_bytes(@after).eq(strview_from_bytes(@before)), "new keys"
+    let code = set.recovery.text()
+    assert authd.recover("indium", code.as_view(), "later").is_ok(), "its recovery code works"
+    0
+
+[[test]]
+fn test_a_first_password_never_replaces_a_known_one() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = keyed_service(@dir)
+    let known: String = AuthError.PasswordKnown.describe()
+    let admin: String = hash_text(@authd, ADMIN_NAME)
+    let ordinary = first_refusal(authd.set_first_password(ADMIN_NAME, "mine"))
+    assert ordinary.as_view().eq(known.as_view()), "an account made with a password"
+    assert hash_text(@authd, ADMIN_NAME).as_view().eq(admin.as_view()), "which is as it was"
+    assert authd.set_first_password("indium", "hunter2").is_ok(), "the first"
+    let again = first_refusal(authd.set_first_password("indium", "mine"))
+    assert again.as_view().eq(known.as_view()), "no second"
+    assert saved_password_is(@dir, "indium", "hunter2"), "the first one stays"
+    0
+
+[[test]]
+fn test_a_first_password_needs_an_account_and_a_password() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = keyed_service(@dir)
+    let nobody = first_refusal(authd.set_first_password("ghost", "hunter2"))
+    assert nobody.as_view().eq(AuthError.NoAccount.describe().as_view()), "no such account"
+    let empty = first_refusal(authd.set_first_password("indium", ""))
+    assert empty.as_view().eq(AuthError.EmptyPassword.describe().as_view()), "no empty password"
+    assert not authd.store().find("indium").unwrap().has_password, "it may still be given one"
+    0
+
+[[test]]
+fn test_a_first_password_that_is_not_saved_is_not_set() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = keyed_service(@dir)
+    let hash: String = hash_text(@authd, "indium")
+    let keys: [32]u8 = authd.store().find("indium").unwrap().keys.public.to_bytes()
+    block_saves(dir.path())
+    assert authd.set_first_password("indium", "hunter2").is_err(), "the store does not save"
+    let account: @Account = authd.store().find("indium").unwrap()
+    assert not account.has_password, "nobody has a password to it"
+    assert account.hash.encode().as_view().eq(hash.as_view()), "its hash is as it was"
+    let kept: [32]u8 = account.keys.public.to_bytes()
+    assert strview_from_bytes(@kept).eq(strview_from_bytes(@keys)), "and its keys"
+    0
+
+[[test]]
+fn test_only_an_account_without_a_password_has_a_plain_home() -> i32
+    let dir = TempDir.new().unwrap()
+    let authd = keyed_service(@dir)
+    assert authd.store().find("indium").unwrap().home_kind == HomeKind.Plain, "ssh keys alone"
+    assert authd.store().find(ADMIN_NAME).unwrap().home_kind == HomeKind.Encrypted, "a password"
     0
