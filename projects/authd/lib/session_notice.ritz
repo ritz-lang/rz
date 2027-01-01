@@ -1,0 +1,198 @@
+# session_notice: what a process that starts login sessions tells svcd about
+# them, on `svcd.admin` (projects/harland/docs/SUPERVISOR.md 22.2). A user
+# service is asked for from a session, and svcd learns whose session a job is
+# from here alone, never from the request.
+#
+# A notice is a TOML message:
+#
+#     action = "session-started"
+#     job = 41                     # the session's job
+#     account = 1000
+#     name = "aaron"
+#     home = "/home/aaron"
+#     grants = 3                   # its bundle's bits (lib/grants.ritz)
+#
+#     action = "session-held"      # the home key is held for the services job
+#     job = 41
+#
+#     action = "session-ended"
+#     job = 41
+#
+#     action = "account"           # an account there is, session or none
+#     account = 1000
+#     name = "aaron"
+#     home = "/home/aaron"
+#     grants = 3
+#
+# svcd answers session-started with the id of the account's services job
+# (services_job_body), for the starter to have the home key held for it too.
+
+import ritzlib.ascii { ascii_is_print }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, toml_parse }
+
+import lib.account { AccountId, check_name }
+import lib.grants { Bundle }
+
+const STARTED: StrView = "session-started"
+const HELD: StrView = "session-held"
+const ENDED: StrView = "session-ended"
+const ACCOUNT: StrView = "account"
+const JOB_KEY: StrView = "services_job"
+# The longest home a notice carries.
+pub const NOTICE_HOME_MAX: i64 = 255
+const ACCOUNT_ID_MAX: i64 = 0xffffffff
+
+# The account a session is of, as svcd needs it.
+pub struct SessionAccount
+    id: AccountId
+    name: String
+    home: String
+    bundle: Bundle
+
+impl SessionAccount
+    pub fn clone(self: @SessionAccount) -> SessionAccount
+        SessionAccount {
+            id: self.id, name: self.name.clone(), home: self.home.clone(), bundle: self.bundle,
+        }
+
+pub enum Notice
+    Started(u64, SessionAccount)    # this job is a session of this account
+    Held(u64)                       # the home key is held for its account's services job
+    Ended(u64)
+    Known(SessionAccount)           # an account of the machine
+
+# Why a notice is not sent, or is refused.
+pub enum NoticeError
+    Syntax                      # not TOML
+    Missing(StrView)            # a key that must be there, with a value of its kind
+    BadValue(StrView)           # a value no notice has: the key
+    UnknownAction(String)
+
+impl NoticeError
+    pub fn describe(self: @NoticeError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax => out.push_str("the notice is not TOML")
+            Missing(key) => format_into(@&out, "the notice has no `{key}`")
+            BadValue(key) => format_into(@&out, "the notice's `{key}` is not one an account has")
+            UnknownAction(word) => format_into(@&out, "`{word.as_view()}` is no notice")
+        out
+
+# Whether the message `text` is a notice, a good one or not: its action is
+# one a notice has.
+pub fn is_notice(text: StrView) -> bool
+    match toml_parse(text)
+        Ok(doc) =>
+            let word: StrView = text_at(@doc, "action").unwrap_or("")
+            word.eq(STARTED) or word.eq(HELD) or word.eq(ENDED) or word.eq(ACCOUNT)
+        Err(_) => false
+
+# Whether `home` is a home a notice can carry: an absolute path of printable
+# ASCII without a quote or a backslash, which TOML would read as more.
+fn is_home(home: StrView) -> bool
+    if not home.starts_with("/") or home.len > NOTICE_HOME_MAX
+        return false
+    for byte in home
+        if not ascii_is_print(byte) or byte == '"' or byte == '\\'
+            return false
+    true
+
+impl Notice
+    # The notice as the text svcd reads; BadValue for an account whose name
+    # or home it can't carry.
+    pub fn text(self: @Notice) -> Result<String, NoticeError>
+        var out: String = string_new()
+        match *self
+            Started(job, account) =>
+                format_into(@&out, "action = \"{STARTED}\"\njob = {job}\n")
+                account_into(@&out, @account)?
+            Held(job) => format_into(@&out, "action = \"{HELD}\"\njob = {job}\n")
+            Ended(job) => format_into(@&out, "action = \"{ENDED}\"\njob = {job}\n")
+            Known(account) =>
+                format_into(@&out, "action = \"{ACCOUNT}\"\n")
+                account_into(@&out, @account)?
+        Ok(out)
+
+fn account_into(out: @&String, account: @SessionAccount) -> Result<(), NoticeError>
+    let name: StrView = account.name.as_view()
+    let home: StrView = account.home.as_view()
+    if check_name(name).is_err()
+        return Err(NoticeError.BadValue("name"))
+    if not is_home(home)
+        return Err(NoticeError.BadValue("home"))
+    format_into(out, "account = {account.id.value}\nname = \"{name}\"\n")
+    format_into(out, "home = \"{home}\"\ngrants = {account.bundle.bits}\n")
+    Ok(())
+
+# The notice `text` holds, or why it is none.
+pub fn parse_notice(text: StrView) -> Result<Notice, NoticeError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(_) => return Err(NoticeError.Syntax)
+    let action: StrView = text_at(@doc, "action")?
+    match action
+        "session-started" => Ok(Notice.Started(job_at(@doc, "job")?, account_at(@doc)?))
+        "session-held" => Ok(Notice.Held(job_at(@doc, "job")?))
+        "session-ended" => Ok(Notice.Ended(job_at(@doc, "job")?))
+        "account" => Ok(Notice.Known(account_at(@doc)?))
+        _ => Err(NoticeError.UnknownAction(string_from(action)))
+
+fn account_at(doc: @TomlDocument) -> Result<SessionAccount, NoticeError>
+    let id: i64 = integer_at(doc, "account")?
+    if id < 0 or id > ACCOUNT_ID_MAX
+        return Err(NoticeError.BadValue("account"))
+    let name: StrView = text_at(doc, "name")?
+    if check_name(name).is_err()
+        return Err(NoticeError.BadValue("name"))
+    let home: StrView = text_at(doc, "home")?
+    if not is_home(home)
+        return Err(NoticeError.BadValue("home"))
+    let bits: i64 = integer_at(doc, "grants")?
+    if bits < 0 or bits > ACCOUNT_ID_MAX
+        return Err(NoticeError.BadValue("grants"))
+    let bundle: Bundle = match Bundle.from_bits(bits as u32)
+        Some(b) => b
+        None => return Err(NoticeError.BadValue("grants"))
+    Ok(SessionAccount {
+        id: AccountId { value: id as u32 }, name: string_from(name), home: string_from(home),
+        bundle: bundle,
+    })
+
+fn text_at(doc: @TomlDocument, key: StrView) -> Result<StrView, NoticeError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_string()
+                Some(s) => Ok(s)
+                None => Err(NoticeError.Missing(key))
+        None => Err(NoticeError.Missing(key))
+
+fn integer_at(doc: @TomlDocument, key: StrView) -> Result<i64, NoticeError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_integer()
+                Some(n) => Ok(n)
+                None => Err(NoticeError.Missing(key))
+        None => Err(NoticeError.Missing(key))
+
+# A job's id: the kernel counts them up from 1.
+fn job_at(doc: @TomlDocument, key: StrView) -> Result<u64, NoticeError>
+    let id: i64 = integer_at(doc, key)?
+    if id <= 0
+        return Err(NoticeError.BadValue(key))
+    Ok(id as u64)
+
+# svcd's answer to session-started: the account's services job is `job`.
+pub fn services_job_body(job: u64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{JOB_KEY} = {job}\n")
+    out
+
+# The job a services_job_body names, or why `text` is none.
+pub fn parse_services_job(text: StrView) -> Result<u64, NoticeError>
+    match toml_parse(text)
+        Ok(doc) => job_at(@doc, JOB_KEY)
+        Err(_) => Err(NoticeError.Syntax)

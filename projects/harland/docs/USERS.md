@@ -287,8 +287,8 @@ those two files alone, not the machine's addresses, neighbours
 or sockets. The machine's `/tmp` is not among them: a login's `TMPDIR` is
 `~/.cache/tmp/<job>`, under its user's key. sshd loads no key, so the home
 may be locked, and its sessions get `/tmp` read-write as well. The seventeen
-mounts, the owner record's and the eleven other capabilities a display
-session can hold are 29 of a spawn's 32 seeds.
+mounts, the owner record's and the thirteen other capabilities a display
+session can hold are 31 of a spawn's 32 seeds.
 
 The owner record is an eighteenth mount, `/run/authd/owners/<id>`,
 read-only: one line with the account's id, name, display name and home
@@ -344,7 +344,9 @@ encryption. Three things come on top:
 
 1. **A logged-out user stays encrypted on a running machine.** Logout
    unloads and wipes the user's key, so not even a compromised kernel
-   can read that user's files afterwards.
+   can read that user's files afterwards. A user who has a service of their
+   own running gives that up while it runs: the key goes when their last
+   service ends (SUPERVISOR.md §22.4).
 2. **Unattended boot.** With the machine key sealed in a TPM, the machine
    reboots after an update with nobody at the keyboard, and every home
    stays locked until its user logs in.

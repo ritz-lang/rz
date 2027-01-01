@@ -9,7 +9,7 @@ import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import ritzlib.boot_progress_sys { boot_progress_set }
 import ritzlib.cap {
     CapHandle, ChannelPair, channel_create, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_SEND,
-    CAP_RIGHT_RECV,
+    CAP_RIGHT_RECV, CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -30,15 +30,16 @@ import boot_mode {
     BootMode, RunCommand, ServicesLog, run_gets_gpu, run_gets_pager, run_marks_services,
 }
 import init_lent { LentCap }
+import login_jobs { LoginJobs }
 import init_caps {
     CONSOLE_JOB_RIGHTS, Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE,
     INIT_DISPLAY_HANDLE, INIT_GPU_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE,
     INIT_PAGER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE,
     INIT_SERVICE_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE, Loan,
-    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, grant_sources, service_sources,
+    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, grant_sources, service_sources, user_service_sources,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
-import svc.svc_logs { own_log }
+import svc_abi.svc_logs { own_log }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import svc.svclog_args { CONSOLE_FLAG, LinesTo, SVCLOG_PATH, collect_args }
 import libnet.attach { net_addr_snapshot }
@@ -633,17 +634,31 @@ pub fn seed_starter_files()
 
 # Start svcd on /etc/services beside `mode` when the mode asks for it:
 # the image's services (netd first) under a supervisor that restarts them,
-# their lines to `log`. When the kernel's netd runs, svcd's takes the NIC
-# from it: init waits for that and for the new lease, so the console and
-# resolvd start on the network as it stays, not on the netd about to go.
-pub fn start_services_beside(mode: @BootMode, log: ServicesLog)
+# and the users' own under `jobs`, their lines to `log`. When the kernel's
+# netd runs, svcd's takes the NIC from it: init waits for that and for the
+# new lease, so the console and resolvd start on the network as it stays, not
+# on the netd about to go.
+pub fn start_services_beside(mode: @BootMode, jobs: @Option<LoginJobs>, log: ServicesLog)
     if not mode.starts_services()
         return
     let hands_over: bool = kernel_netd_runs()
-    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", service_sources(), log)
+    var sources: Vec<Loan> = service_sources()
+    match *jobs
+        Some(j) => lend_for_users(@&sources, @j)
+        None => pass
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", sources, log)
         return
     if hands_over
         settle_network()
+
+# Add to `sources` what svcd runs the users' own services with, if it does.
+fn lend_for_users(sources: @&Vec<Loan>, jobs: @LoginJobs)
+    let services: Job = match jobs.services
+        Some(s) => s
+        None => return
+    let lent: Vec<Loan> = user_service_sources(@jobs.users, @services)
+    for i in 0..lent.len()
+        sources.push(lent[i])
 
 # Wait for svcd's netd to hold the NIC alone, then for its lease; each wait
 # is bounded, and one that runs out is logged.
