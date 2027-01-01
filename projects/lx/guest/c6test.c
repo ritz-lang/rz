@@ -2869,6 +2869,65 @@ static void test_dot_dot_after_link(void) {
     sys1(SYS_rmdir, DOTDOT_TOP);
 }
 
+#define RELINK_TOP "/tmp/c6-relink"
+
+/* The one byte of the file at `path`, or an errno. */
+static i64 first_byte(const char *path) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    if (fd < 0) {
+        return fd;
+    }
+    char byte = 0;
+    i64 n = sys3(SYS_read, fd, &byte, 1);
+    sys1(SYS_close, fd);
+    return n == 1 ? byte : n;
+}
+
+static void put_byte(const char *path, const char *byte) {
+    i64 fd = sys3(SYS_open, path, 0102, 0644);
+    sys3(SYS_write, fd, byte, 1);
+    sys1(SYS_close, fd);
+}
+
+/* A walk of a path says nothing of a later one: what a rename or a new link
+   puts at a name, in the middle of a path or at its end, the next call
+   finds. */
+static void test_relinked_path(void) {
+    sys2(SYS_mkdir, RELINK_TOP, 0755);
+    sys2(SYS_mkdir, RELINK_TOP "/a", 0755);
+    sys2(SYS_mkdir, RELINK_TOP "/b", 0755);
+    put_byte(RELINK_TOP "/a/f", "a");
+    put_byte(RELINK_TOP "/b/f", "b");
+    sys2(SYS_mkdir, RELINK_TOP "/at", 0755);
+    put_byte(RELINK_TOP "/at/f", "d");
+    i64 r = first_byte(RELINK_TOP "/at/f");
+    check("relinked path: a directory", r == 'd', r);
+    sys2(SYS_rename, RELINK_TOP "/at", RELINK_TOP "/was");
+    sys2(SYS_symlink, "a", RELINK_TOP "/at");
+    r = first_byte(RELINK_TOP "/at/f");
+    check("relinked path: a link made where the directory was", r == 'a', r);
+    sys2(SYS_symlink, "b", RELINK_TOP "/new");
+    sys2(SYS_rename, RELINK_TOP "/new", RELINK_TOP "/at");
+    r = first_byte(RELINK_TOP "/at/f");
+    check("relinked path: a link renamed over the link", r == 'b', r);
+    sys2(SYS_symlink, "../a/f", RELINK_TOP "/new");
+    sys2(SYS_rename, RELINK_TOP "/new", RELINK_TOP "/b/f");
+    r = first_byte(RELINK_TOP "/at/f");
+    check("relinked path: a link renamed over the file", r == 'a', r);
+    r = sys3(SYS_open, RELINK_TOP "/at/f", 0400000, 0);
+    check("relinked path: O_NOFOLLOW refuses the new link", r == -ELOOP, r);
+    sys1(SYS_unlink, RELINK_TOP "/at");
+    r = first_byte(RELINK_TOP "/at/f");
+    check("relinked path: the link is gone", r == -ENOENT, r);
+    sys1(SYS_unlink, RELINK_TOP "/was/f");
+    sys1(SYS_unlink, RELINK_TOP "/b/f");
+    sys1(SYS_unlink, RELINK_TOP "/a/f");
+    sys1(SYS_rmdir, RELINK_TOP "/was");
+    sys1(SYS_rmdir, RELINK_TOP "/b");
+    sys1(SYS_rmdir, RELINK_TOP "/a");
+    sys1(SYS_rmdir, RELINK_TOP);
+}
+
 static char slashes[4097];
 
 /* A path of slashes names `/` at every length below PATH_MAX; at PATH_MAX
@@ -9617,6 +9676,7 @@ int main(void) {
     test_fallocate_keep_size();
     test_chdir_through_link();
     test_dot_dot_after_link();
+    test_relinked_path();
     test_slash_paths();
     test_guest_path_cap();
     test_concurrent_long_walks();

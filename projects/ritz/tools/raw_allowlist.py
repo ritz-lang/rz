@@ -31,6 +31,8 @@ SYSCALL_PROBES = {
         "checks the integer the kernel returns for each FileStart, refused or under way",
     "projects/harland/tier1/src/minimal_syscall.ritz":
         "the smallest ring-3 program: one exit syscall in asm, no ritzlib at all",
+    "projects/harland/tier1/src/ns_view_child.ritz":
+        "checks the integer the kernel returns for each FirstLink, refused or answered",
     "projects/harland/tier1/src/readdir64_child.ritz":
         "checks the integer the kernel returns for MKDIR at the raw ABI",
     "projects/harland/tier1/src/spawn_caps_child.ritz":

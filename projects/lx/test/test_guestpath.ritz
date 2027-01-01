@@ -4,11 +4,13 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath {
-    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, PathWalk, Walk, BINDS_MAX,
+    Binds, DirSearch, FinalLink, LinkAhead, LinkAt, LinkReader, PathBuf, PathError, PathWalk, Walk,
+    BINDS_MAX,
     GUEST_PATH_CAP,
     LINKS_MAX, LINUX_PATH_MAX, PATH_BUF_CAP,
     guest_absolute, guest_link_target, host_link_target, host_path,
-    link_destination, names_parent, resolved_path, walk_long_path, walk_path,
+    holds_no_link, link_destination, name_end, names_parent, resolved_path,
+    walk_long_path, walk_path,
 }
 
 const ROOT: StrView = "/home/.linux/alpine"
@@ -317,15 +319,20 @@ struct FakeLink
 # A guest tree's links, as lxk would read them from the host.
 struct FakeLinks
     links: [4]FakeLink
-    reads: i64                  # how many links it was asked to read
+    reads: i64                  # how many times it was asked
+    name_by_name: bool          # answers for one name at a time, as at a bind
 
 impl LinkReader for FakeLinks
-    fn read_link(self: @&FakeLinks, guest: StrView) -> Option<StrView>
+    fn first_link(self: @&FakeLinks, path: StrView, from: i64) -> LinkAhead
         self.reads += 1
-        for link in self.links
-            if link.at.eq(guest)
-                return Some(link.to)
-        None
+        var end: i64 = name_end(path, from)
+        loop
+            for link in self.links
+                if link.at.eq(path.take(end))
+                    return LinkAhead.At(LinkAt { end: end, target: link.to })
+            if self.name_by_name or end >= path.len
+                return LinkAhead.Clear(end)
+            end = name_end(path, end)
 
 # Ubuntu's merged /usr: /lib is `usr/lib`, /etc/os-release is
 # `../usr/lib/os-release`, and /loop is a link to itself.
@@ -343,7 +350,7 @@ fn ubuntu_links() -> FakeLinks
 
 # True when `resolved_path` of `path` is `want`.
 fn resolves_to(links: @&FakeLinks, path: StrView, last: FinalLink, want: StrView) -> bool
-    var walk: PathWalk
+    var walk = PathWalk.new()
     match resolved_path(@&walk, links, path, last)
         Ok(found) => found.eq(want)
         Err(_) => false
@@ -419,7 +426,7 @@ fn secret_links() -> FakeLinks
 
 # True when walk_path of `path` stops at a directory it may not search.
 fn walk_refused(links: @&FakeLinks, dirs: @&FakeDirs, path: StrView, last: FinalLink) -> bool
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_path(@&room, links, dirs, path, last)
         Ok(walk) =>
             match walk
@@ -432,7 +439,7 @@ fn walk_refused(links: @&FakeLinks, dirs: @&FakeDirs, path: StrView, last: Final
 fn walk_reaches(
     links: @&FakeLinks, dirs: @&FakeDirs, path: StrView, last: FinalLink, want: StrView
 ) -> bool
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_path(@&room, links, dirs, path, last)
         Ok(walk) =>
             match walk
@@ -525,7 +532,7 @@ fn test_resolved_path_asks_no_permission() -> i32
 fn test_walk_path_reports_a_loop_rather_than_walking_past_it() -> i32
     var links = ubuntu_links()
     var dirs = refusing("/none", "/none")
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_path(@&room, @&links, @&dirs, "/loop/x", FinalLink.Follow)
         Ok(walk) =>
             match walk
@@ -565,7 +572,7 @@ fn test_walk_path_follows_a_path_longer_than_a_guest_path() -> i32
     for _ in 0..(PATH_BUF_CAP / 2)
         path.push_str("/.")
     assert path.as_view().len > PATH_BUF_CAP, "longer than a PathBuf holds"
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_long_path(@&room, @&links, @&dirs, "/", path.as_view(), FinalLink.Follow)
         Ok(walk) =>
             match walk
@@ -580,7 +587,7 @@ fn test_walk_path_reports_a_long_loop_past_links_max() -> i32
     var links = eloop_links()
     var dirs = refusing("/none", "/none")
     let path: String = eloop_path(43)
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_long_path(@&room, @&links, @&dirs, "/", path.as_view(), FinalLink.Keep)
         Ok(walk) =>
             match walk
@@ -598,7 +605,7 @@ fn test_walk_path_refuses_a_path_of_path_max() -> i32
     var dirs = refusing("/none", "/none")
     let path: String = eloop_path(LINUX_PATH_MAX / 11)
     assert path.as_view().len >= LINUX_PATH_MAX, "PATH_MAX bytes or more"
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_long_path(@&room, @&links, @&dirs, "/", path.as_view(), FinalLink.Follow)
         Ok(_) => assert false, "too long to walk"
         Err(e) =>
@@ -626,7 +633,7 @@ fn deep_links() -> FakeLinks
 fn long_walk_ends(
     links: @&FakeLinks, dirs: @&FakeDirs, base: StrView, path: StrView, last: FinalLink
 ) -> String
-    var room: PathWalk
+    var room = PathWalk.new()
     match walk_long_path(@&room, links, dirs, base, path, last)
         Ok(walk) =>
             match walk
@@ -667,7 +674,7 @@ fn test_walk_long_path_reads_no_link_for_dot_or_dot_dot() -> i32
     var dirs = refusing("/none", "/none")
     let ended: String = long_walk_ends(@&links, @&dirs, "/", "/./a/../a/./b", FinalLink.Follow)
     assert ended.as_view().eq("/a/b"), "dots folded as walked"
-    assert links.reads == 3, "only a, a again and b are read"
+    assert links.reads == 2, "a, then b: a is not read again"
     0
 
 [[test]]
@@ -725,7 +732,8 @@ fn test_walk_long_path_looks_up_every_name_to_path_max() -> i32
     let ended: String = long_walk_ends(@&links, @&dirs, "/", path.as_view(), FinalLink.Follow)
     assert ended.as_view().eq("/a"), "each `n` and back, as Linux walks `d/..`"
     assert names > 800, "far more names than a guest path holds"
-    assert links.reads == names, "every one looked up"
+    assert dirs.asked >= names, "every one looked up"
+    assert links.reads == 1, "the one name there is, read once"
     0
 
 [[test]]
@@ -763,7 +771,7 @@ fn test_path_buf_set_in_place_leaves_nothing_of_a_longer_path() -> i32
 fn test_walk_path_reuses_one_walk_for_the_next_path() -> i32
     var links = ubuntu_links()
     var dirs = refusing("/none", "/none")
-    var room: PathWalk
+    var room = PathWalk.new()
     let long: StrView = "/lib/x86_64-linux-gnu/libc.so.6"
     match walk_path(@&room, @&links, @&dirs, long, FinalLink.Follow)
         Ok(walk) =>
@@ -780,23 +788,182 @@ fn test_walk_path_reuses_one_walk_for_the_next_path() -> i32
     0
 
 # Ubuntu's links read into one buffer of the reader's, as lxk's host links
-# are: each read_link overwrites the target the last one gave.
+# are: each first_link overwrites the target the last one gave.
 struct OneBufferLinks
     links: FakeLinks
     target: PathBuf
 
 impl LinkReader for OneBufferLinks
-    fn read_link(self: @&OneBufferLinks, guest: StrView) -> Option<StrView>
-        let to: StrView = self.links.read_link(guest)?
-        match self.target.set(to)
-            Ok(_) => Some(self.target.view())
-            Err(_) => None
+    fn first_link(self: @&OneBufferLinks, path: StrView, from: i64) -> LinkAhead
+        match self.links.first_link(path, from)
+            LinkAhead.Clear(end) => LinkAhead.Clear(end)
+            LinkAhead.At(link) =>
+                match self.target.set(link.target)
+                    Ok(_) => LinkAhead.At(LinkAt { end: link.end, target: self.target.view() })
+                    Err(_) => LinkAhead.Clear(link.end)
 
 [[test]]
 fn test_walk_path_takes_each_target_before_the_reader_reads_the_next() -> i32
     var links = OneBufferLinks { links: ubuntu_links(), target: PathBuf.empty() }
-    var walk: PathWalk
+    var walk = PathWalk.new()
     match resolved_path(@&walk, @&links, "/lib/abs/os-release", FinalLink.Follow)
         Ok(found) => assert found.eq("/usr/lib/os-release"), "/lib, then /usr/lib/abs, then /etc's"
         Err(_) => assert false, "it fits"
+    0
+
+# A tree with no link, and a path of eight names in it.
+const DEEP: StrView = "/usr/lib/gcc/x86_64/15/include/sys/types.h"
+
+[[test_helper]]
+fn no_links() -> FakeLinks
+    let none = FakeLink { at: "", to: "" }
+    FakeLinks { links: [none, none, none, none], reads: 0 }
+
+# True when `walk` takes `path` to `want`.
+fn walks_to(walk: @&PathWalk, links: @&FakeLinks, path: StrView, want: StrView) -> bool
+    match resolved_path(walk, links, path, FinalLink.Follow)
+        Ok(found) => found.eq(want)
+        Err(_) => false
+
+[[test]]
+fn test_a_walk_looks_for_links_once_for_a_whole_path() -> i32
+    var links = no_links()
+    var walk = PathWalk.new()
+    assert walks_to(@&walk, @&links, DEEP, DEEP), "no link to follow"
+    assert links.reads == 1, "one look for eight names"
+    for _ in 0..10
+        walk.forget_links()
+        assert walks_to(@&walk, @&links, DEEP, DEEP), "walked again"
+    assert links.reads == 11, "one look for each later call's walk"
+    0
+
+[[test]]
+fn test_a_walk_looks_once_more_for_each_link() -> i32
+    var links = ubuntu_links()
+    var walk = PathWalk.new()
+    let via_abs: StrView = "/lib/abs/os-release"
+    assert walks_to(@&walk, @&links, via_abs, "/usr/lib/os-release"), "three links"
+    assert links.reads == 4, "one look for each link, and one that finds none"
+    0
+
+[[test]]
+fn test_a_calls_later_walks_look_no_more() -> i32
+    var links = no_links()
+    var walk = PathWalk.new()
+    assert walks_to(@&walk, @&links, DEEP, DEEP), "the first"
+    assert walks_to(@&walk, @&links, "/usr/lib/gcc", "/usr/lib/gcc"), "a directory above it"
+    assert holds_no_link(@&walk, @&links, DEEP), "the same path"
+    assert links.reads == 1, "all known from the first look"
+    assert walks_to(@&walk, @&links, "/usr/li", "/usr/li"), "half a name is another name"
+    assert links.reads == 2, "which is looked for"
+    0
+
+# lstat and readlink of a link name it, so nothing need look at it.
+[[test]]
+fn test_a_call_that_keeps_a_final_link_looks_at_its_directories_alone() -> i32
+    var links = ubuntu_links()
+    var walk = PathWalk.new()
+    for _ in 0..2
+        match resolved_path(@&walk, @&links, "/etc/os-release", FinalLink.Keep)
+            Ok(path) => assert path.eq("/etc/os-release"), "the link itself"
+            Err(_) => assert false, "it resolves"
+    assert links.reads == 1, "/etc, once for both walks"
+    0
+
+[[test]]
+fn test_a_walk_takes_dot_dot_in_two_looks() -> i32
+    var links = no_links()
+    var walk = PathWalk.new()
+    let up: StrView = "/usr/lib/gcc/x86_64/15/../../../../include/stdio.h"
+    assert walks_to(@&walk, @&links, up, "/usr/include/stdio.h"), "gcc's own spelling"
+    assert links.reads == 2, "the names before the `..`s, and the ones after"
+    0
+
+[[test]]
+fn test_a_link_made_or_replaced_since_is_seen_by_the_next_call() -> i32
+    var links = no_links()
+    var walk = PathWalk.new()
+    assert walks_to(@&walk, @&links, DEEP, DEEP), "no link yet"
+    links.links[0] = FakeLink { at: "/usr/lib", to: "/opt" }
+    walk.forget_links()
+    let moved: StrView = "/opt/gcc/x86_64/15/include/sys/types.h"
+    assert walks_to(@&walk, @&links, DEEP, moved), "a link made in the middle"
+    links.links[0] = FakeLink { at: "/usr/lib", to: "/srv" }
+    walk.forget_links()
+    let again: StrView = "/srv/gcc/x86_64/15/include/sys/types.h"
+    assert walks_to(@&walk, @&links, DEEP, again), "and replaced"
+    0
+
+[[test]]
+fn test_a_look_that_finds_a_link_is_not_taken_for_none() -> i32
+    var links = ubuntu_links()
+    var walk = PathWalk.new()
+    assert not holds_no_link(@&walk, @&links, "/etc/os-release"), "its last name is one"
+    assert not holds_no_link(@&walk, @&links, "/etc/os-release"), "asked again"
+    assert not holds_no_link(@&walk, @&links, "/lib/x"), "one above it"
+    assert holds_no_link(@&walk, @&links, "/etc/passwd"), "none"
+    0
+
+# The walk asks a reader for more when its answer stops short.
+[[test]]
+fn test_a_walk_ends_the_same_however_far_each_look_reaches() -> i32
+    let paths: []StrView = [
+        "/lib/abs/os-release", "/lib/x86_64-linux-gnu/libc.so.6", "/etc/os-release",
+        "/lib/../lib/./abs/../lib/abs", "/loop/x", "/../../lib/os-release", "/", DEEP,
+    ]
+    for path in paths
+        var far = ubuntu_links()
+        var near = ubuntu_links()
+        near.name_by_name = true
+        var far_walk = PathWalk.new()
+        var near_walk = PathWalk.new()
+        let one: StrView = resolved_path(@&far_walk, @&far, path, FinalLink.Follow).unwrap()
+        let other: StrView = resolved_path(@&near_walk, @&near, path, FinalLink.Follow).unwrap()
+        assert one.eq(other), "the same path"
+        assert far.reads <= near.reads, "in no more looks"
+    0
+
+[[test]]
+fn test_a_walk_stays_in_the_guests_root() -> i32
+    var links = no_links()
+    links.links[0] = FakeLink { at: "/srv/out", to: "../../../../etc/shadow" }
+    var walk = PathWalk.new()
+    assert walks_to(@&walk, @&links, "/../../../etc/shadow", "/etc/shadow"), "`..` at the root"
+    assert walks_to(@&walk, @&links, "/srv/out", "/etc/shadow"), "a link that climbs past it"
+    0
+
+[[test]]
+fn test_a_directory_before_a_found_link_is_still_searched() -> i32
+    var links = secret_links()
+    var dirs = refusing("/pub", "/none")
+    assert walk_refused(@&links, @&dirs, "/pub/l", FinalLink.Follow), "the link waits for /pub"
+    0
+
+[[test]]
+fn test_name_end_steps_through_a_path() -> i32
+    assert name_end("/usr/lib/x", 0) == 4, "the first name"
+    assert name_end("/usr/lib/x", 1) == 4, "from the root"
+    assert name_end("/usr/lib/x", 4) == 8, "the next"
+    assert name_end("/usr/lib/x", 8) == 10, "the last"
+    0
+
+# /data is bound, and /data/deep to another directory.
+[[test]]
+fn test_a_run_of_host_names_stops_at_a_bind() -> i32
+    let binds = island_binds()
+    assert binds.run_end("/usr/lib/x", 0) == 10, "no bind on the way"
+    assert binds.run_end("/data/f/g", 0) == 5, "a bound directory by itself"
+    assert binds.run_end("/data/f/g", 5) == 9, "then all below it"
+    assert binds.run_end("/data/f/deep/x", 5) == 14, "its own names"
+    assert binds.run_end("/data/deep/x", 5) == 10, "a deeper bind by itself"
+    assert binds.run_end("/data/deep/x", 10) == 12, "then below that"
+    assert binds.run_end("/database/f", 0) == 11, "a name that only starts as one"
+    0
+
+[[test]]
+fn test_a_run_of_host_names_stops_before_a_bind_further_down() -> i32
+    var binds = Binds {}
+    assert binds.add("/home/me/src", "/elsewhere").is_ok(), "bound"
+    assert binds.run_end("/home/me/src/a", 0) == 8, "/home and /home/me are the root's"
+    assert binds.run_end("/home/me/src/a", 8) == 12, "the bound directory"
     0

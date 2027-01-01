@@ -178,6 +178,7 @@ import lib.layout {
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_TTY_GETWINSIZE,
     NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
+    FIRST_LINK_LEN, FIRST_LINK_SHIFT, NATIVE_FIRST_LINK,
     NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
     NATIVE_POLL, NATIVE_READ, NATIVE_READ_NOW, NATIVE_FILE_START, NATIVE_RENAME, NATIVE_RMDIR,
     NATIVE_STAT, NATIVE_STATFS,
@@ -211,10 +212,11 @@ import lib.linux {
     FitError,
 }
 import lib.guestpath {
-    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, PathScratch, PathWalk, Walk,
+    Binds, DirSearch, FinalLink, LinkAhead, LinkAt, LinkReader, PathBuf, PathError, PathScratch,
+    PathWalk, Walk,
     GUEST_PATH_CAP, PATH_BUF_CAP,
     guest_link_target, host_link_target, host_path, link_destination,
-    names_parent, resolved_path, walk_long_path, walk_path,
+    holds_no_link, name_end, names_parent, resolved_path, walk_long_path, walk_path,
 }
 import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
 import lib.parked { ParkedLink, ParkedLinks, PARK_FROM, dir_of, is_parked_name }
@@ -2680,26 +2682,73 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
 struct HostLinks
 
 impl LinkReader for HostLinks
-    # A /proc, /dev or /sys path is lx's own, never the host's link.
-    # The target is a view into the vCPU's lookup buffers.
-    fn read_link(self: @&HostLinks, guest: StrView) -> Option<StrView>
-        match lookup_path(guest)
-            SynthHit.NotSynth => pass
-            SynthHit.Found | SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => return None
-        let scratch: @&PathScratch = lookup_scratch()
-        match place_on_host(@&scratch.host, guest)
-            Ok(_) => pass
-            Err(_) => return None
-        let at: i64 = @scratch.stored.bytes[0] as i64
-        let named: i64 = @scratch.host.bytes[0] as i64
-        let named_len: i64 = scratch.host.len
-        let got: i64 = host_call_as(g_walks, NATIVE_READLINK, named, named_len, at, PATH_BUF_CAP)
-        if got <= 0 or got > PATH_BUF_CAP
-            return None
-        scratch.stored.len = got
-        match scratch.target.set_guest_target(g_root.view(), g_binds, scratch.stored.view())
-            Ok(_) => Some(scratch.target.view())
-            Err(_) => None
+    # A /proc, /dev or /sys path is lx's own, never the host's link. The
+    # target is a view into the vCPU's lookup buffers.
+    fn first_link(self: @&HostLinks, path: StrView, from: i64) -> LinkAhead
+        let first: i64 = name_end(path, from)
+        let end: i64 = host_names_end(path, from)
+        if end < first
+            return LinkAhead.Clear(first)
+        match links_in_run(path.take(end), from)
+            Some(ahead) => ahead
+            None => link_at_name(path.take(first))
+
+# Where the names of `path` after `from` stop being one run of the host's:
+# at a name of lxk's own, or at a bind. `from` when the first is lxk's.
+fn host_names_end(path: StrView, from: i64) -> i64
+    let run: i64 = g_binds.run_end(path, from)
+    var end: i64 = from
+    while end < run
+        let next: i64 = name_end(path, end)
+        match lookup_path(path.take(next))
+            SynthHit.NotSynth => end = next
+            SynthHit.Found | SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => return end
+    end
+
+# The first link on the guest path `run`, whose names after `from` are one
+# run of the host's, by one host call. None when that does not say: the
+# host refused the path, or the link is above the guest's root.
+fn links_in_run(run: StrView, from: i64) -> Option<LinkAhead>
+    let scratch: @&PathScratch = lookup_scratch()
+    if place_on_host(@&scratch.host, run).is_err()
+        return None
+    let at: i64 = @scratch.stored.bytes[0] as i64
+    let named: i64 = @scratch.host.bytes[0] as i64
+    let named_len: i64 = scratch.host.len
+    let got: i64 = host_call_as(g_walks, NATIVE_FIRST_LINK, named, named_len, at, PATH_BUF_CAP)
+    if got == 0
+        return Some(LinkAhead.Clear(run.len))
+    if got < 0
+        return None
+    # The run's end is the host path's, so a name's place is counted from there.
+    let end: i64 = run.len - (named_len - (got >> FIRST_LINK_SHIFT))
+    let len: i64 = got & FIRST_LINK_LEN
+    if end <= from or end > run.len or len > PATH_BUF_CAP
+        return None
+    Some(guest_link(end, len))
+
+# Whether the guest path `name`, no link above its last name, is a link.
+fn link_at_name(name: StrView) -> LinkAhead
+    let scratch: @&PathScratch = lookup_scratch()
+    if place_on_host(@&scratch.host, name).is_err()
+        return LinkAhead.Clear(name.len)
+    let at: i64 = @scratch.stored.bytes[0] as i64
+    let named: i64 = @scratch.host.bytes[0] as i64
+    let named_len: i64 = scratch.host.len
+    let got: i64 = host_call_as(g_walks, NATIVE_READLINK, named, named_len, at, PATH_BUF_CAP)
+    if got <= 0 or got > PATH_BUF_CAP
+        return LinkAhead.Clear(name.len)
+    guest_link(name.len, got)
+
+# The link whose name ends at `end`, its `len` byte target as the host
+# stores it in the vCPU's lookup buffers. One whose target the guest has no
+# path for is passed over as no link.
+fn guest_link(end: i64, len: i64) -> LinkAhead
+    let scratch: @&PathScratch = lookup_scratch()
+    scratch.stored.len = len
+    match scratch.target.set_guest_target(g_root.view(), g_binds, scratch.stored.view())
+        Ok(_) => LinkAhead.At(LinkAt { end: end, target: scratch.target.view() })
+        Err(_) => LinkAhead.Clear(end)
 
 # The directories a task may search, as it asks: the effective ids, or the
 # real ones for access(2). A killed task may search none: the walk of the
@@ -3419,6 +3468,9 @@ struct LinkedNode
 # The node of lxk's the link at g_path[0..n] names; None when the path is
 # no link, or its target is the host's.
 fn linked_node(n: i64) -> Option<LinkedNode>
+    var links = HostLinks {}
+    if holds_no_link(@&lookup_scratch().walk, @&links, bytes_view(g_path, n))
+        return None
     var raw: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
     let got: i64 = host_readlink(n, @raw)
     if got <= 0
@@ -5386,7 +5438,9 @@ fn host_readlink(n: i64, dest: Span<u8>) -> i64
     var stored: PathBuf = PathBuf.empty()
     let stored_at: i64 = @stored.bytes[0] as i64
     let host_at: i64 = @host.bytes[0] as i64
-    let got: i64 = hypercall(NATIVE_READLINK, host_at, host.len, stored_at, PATH_BUF_CAP)
+    let got: i64 = host_call_as(
+        g_walks, NATIVE_READLINK, host_at, host.len, stored_at, PATH_BUF_CAP
+    )
     if got < 0
         return got
     if got > PATH_BUF_CAP
@@ -8268,7 +8322,8 @@ fn put_simd(regs: @TaskRegs)
     for i in 0..FX_QWORDS
         store_u64(fx + (i as u64) * 8, regs.simd[i])
 
-# lxk was entered: nothing is decided yet about how the entry ends.
+# lxk was entered: nothing is decided yet about how the entry ends, and what
+# an earlier entry's walks found no link at may be one now.
 fn start_entry()
     g_yield = false
     g_rerun = false
@@ -8276,6 +8331,7 @@ fn start_entry()
     g_wall_wake = None
     g_sleep_end = SleepEnd.Done
     g_handed = false
+    lookup_scratch().walk.forget_links()
 
 # The current task came from ring 3. If it was planted to run a fault again,
 # it has: its registers are the ones it left with. It waits no more for a
