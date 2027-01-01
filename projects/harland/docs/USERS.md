@@ -343,7 +343,9 @@ encryption. Three things come on top:
 
 1. **A logged-out user stays encrypted on a running machine.** Logout
    unloads and wipes the user's key, so not even a compromised kernel
-   can read that user's files afterwards.
+   can read that user's files afterwards. A user who has a service of their
+   own running gives that up while it runs: the key goes when their last
+   service ends (SUPERVISOR.md §22.4).
 2. **Unattended boot.** With the machine key sealed in a TPM, the machine
    reboots after an update with nobody at the keyboard, and every home
    stays locked until its user logs in.
