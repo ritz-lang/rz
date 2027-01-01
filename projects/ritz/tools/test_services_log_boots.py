@@ -14,6 +14,9 @@ BOOTS lists every boot tool whose session waits on `[netd] configured`
 must write the word into the command line it boots. A new boot that waits
 on the line joins the table.
 
+In mode=login svcd's netd always writes to its log: a session there waits
+for resolvd's `[resolvd] lease servers:` (LEASED in login_session.py).
+
 Run with:
     python3 -m pytest projects/ritz/tools/test_services_log_boots.py -q
 """
@@ -36,6 +39,9 @@ CONSOLE_WORD = "services-log=console"
 # write_text of `-- ... mode=shell|prism|prism-v2 ...`.
 WRITTEN_CMDLINE = re.compile(
     r"""(?:printf\s+'%s\\n'\s+"|write_text\(")(-- [^"\\]*\bmode=(?:shell|prism|prism-v2)\b[^"\\]*)""")
+
+# A boot tool that runs login_session.py's Session itself.
+LOGIN_SESSION = re.compile(r"^import login_session\b", re.M)
 
 # boot tool -> the session (or the tool itself) whose wait reads the line.
 BOOTS = {
@@ -64,6 +70,10 @@ def test_boots_keep_services_on_the_console():
     bad += [f"session suite {name} waits on it too: add `{CONSOLE_WORD}`"
             for name, suite in session_suite.SUITES.items()
             if suite.nic and CONSOLE_WORD not in suite.words]
+    bad += [f"{tool.relative_to(ROOT)} boots mode=login: wait for login_session.LEASED, "
+            f"not `[netd] configured`"
+            for tool in sorted(ROOT.glob("projects/*/tools/*.sh"))
+            if LOGIN_SESSION.search(tool.read_text()) and "NETD_CONFIGURED" in tool.read_text()]
     assert not bad, "\n".join(bad)
 
 

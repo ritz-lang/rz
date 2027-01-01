@@ -360,7 +360,7 @@ log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = s
 CAPTURED, NO_CAPTURE, NOT_GRANTED, forward_port, account_id = sys.argv[9:14]
 sys.path.insert(0, tools_dir)
 import login_session as login
-from shell_session import NETD_CONFIGURED, PROMPT
+from shell_session import PROMPT
 
 HOME = f"/home/{account}"
 ROOT = f"{HOME}/.linux/alpine"
@@ -427,9 +427,10 @@ class LinuxLogin(login.Session):
         self.answer(account, account)
         if not self.check(self.expect(PROMPT) is not None, f"{account} logs in", self.con.buf):
             return 1
-        if NETD_CONFIGURED not in self.con.seen:
-            self.expect(NETD_CONFIGURED)
-        self.check(NETD_CONFIGURED in self.con.seen, "netd has a lease", self.con.buf)
+        # resolvd's line: netd's own is in its log once svcd has started it.
+        if login.LEASED not in self.con.seen:
+            self.expect(login.LEASED)
+        self.check(login.LEASED in self.con.seen, "netd has a lease", self.con.buf)
 
         self.run_line("capture_check --once", lambda ls: ls[-1:] == [CAPTURED],
                       "an administrator captures packets")
