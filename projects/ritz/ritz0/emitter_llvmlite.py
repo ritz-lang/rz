@@ -5150,39 +5150,57 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """How the store target `place` is reached, by the nearest indirection
         on its way to a root (LARB R58, §13.6), from the typing pass's types:
         'ref' through an `@&T` (or `@T`) or a `:&` param, 'raw' through a
-        `*T`, 'owned' with none (a binding's own storage), 'kept' for the
-        storage of a local an async fn's future holds, None when a step is
-        untyped or isn't a field, deref or index."""
+        `*T` or a Span, whose buffer is one, 'owned' with none (a binding's
+        own storage), 'kept' for the storage of a local an async fn's future
+        holds, None when a step is untyped or isn't a field, deref or index. An element of a Vec is
+        reached as its Vec is, but a Vec that no reference or pointer is on
+        the way to gives 'ref' too: its elements are always live, and it
+        can't be indexed once it has moved, so no flag is consulted."""
         in_poll = getattr(self.current_fn_def, 'is_async_poll', False)
+        in_vec = False
         while True:
             while isinstance(place, rast.Grouped):
                 place = place.expr
             if isinstance(place, rast.Ident):
-                return 'ref' if self._lent_arg(place) is not None else 'owned'
+                return 'ref' if in_vec or self._lent_arg(place) is not None else 'owned'
             if isinstance(place, (rast.Field, rast.Index)):
                 base = place.expr
             elif isinstance(place, rast.UnaryOp) and place.op == '*':
                 base = place.operand
             else:
                 return None
+            while isinstance(base, rast.Grouped):
+                base = base.expr
             if in_poll and isinstance(place, rast.UnaryOp) and isinstance(base, rast.Ident) and base.name == 'self':
-                return 'kept'
+                return 'ref' if in_vec else 'kept'
             ty = self._place_type(base)
             if ty is None:
                 return None
             ty = resolve_alias_in(ty, self.type_aliases)
+            if isinstance(place, rast.Index) and self._is_span(ty):
+                return 'raw'
             if isinstance(ty, rast.RefType):
                 return 'ref'
             if isinstance(ty, rast.PtrType):
                 return 'raw'
+            if isinstance(place, rast.Index) and self._owns_its_elements(ty):
+                in_vec = True
             if isinstance(place, rast.UnaryOp):
                 # `*h` on a `h:& T` borrow of a non-pointer T is `h`.
-                inner = base
-                while isinstance(inner, rast.Grouped):
-                    inner = inner.expr
-                if self._lent_arg(inner) is None:
+                if self._lent_arg(base) is None:
                     return None
             place = base
+
+    def _is_span(self, ty: rast.Type) -> bool:
+        """`ty` is a Span or a reference to one."""
+        if isinstance(ty, rast.RefType):
+            ty = resolve_alias_in(ty.inner, self.type_aliases)
+        return self._buffer_field_path(ty) == ('ptr',)
+
+    def _owns_its_elements(self, ty: rast.Type) -> bool:
+        """`ty` is a Vec that drops its elements: ritzlib's, and not a
+        program's own `struct Vec` with no `Drop`."""
+        return self._buffer_field_path(ty) == ('data',) and self.move_types.is_move_only(ty)
 
     def _drop_old_through_ref(self, ptr: ir.Value, ritz_type: rast.Type) -> None:
         """A store through a reference, once v is evaluated and before it is
@@ -5259,14 +5277,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """`a[i] = v`, `g[i][j] = v`, `h.a[i] = v`, once v and the index are
         evaluated and before v is stored: drop the element's old value
         (§13.6, LARB R39, AGAST #3376). As for a field (_drop_old_field):
-        through a reference it always drops (LARB R58), through a `*T`
-        never; otherwise only an element of an array a binding owns: its
+        through a reference, or in a Vec, it always drops (LARB R58), through
+        a `*T` never; otherwise only an element of an array a binding owns: its
         drop flag is set and, for `h.a[i]`, `h.a` hasn't been moved out.
         Every element of an owned Drop array holds a value, as such an array
         must be initialised (§3.3)."""
         if self.builder.block.is_terminated:
             return
-        elem_type = self._infer_ritz_type(target)
+        elem_type = self._infer_ritz_type(target) or self._place_type(target)
         if not self.move_types.is_move_only(elem_type):
             return
         reach = self._store_reach(target)
@@ -10915,8 +10933,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # `*index_mut(@&m, k) = v`: `m`, `k` and `index_mut`, then `v`, as any
         # `*f() = v` (LARB R61).
         ptr = self._emit_expr(place.operand)
-        val = self._emit_expr(value)
-        self.builder.store(self._convert_type(val, ptr.type.pointee, value), ptr)
+        val = self._convert_type(self._emit_expr(value), ptr.type.pointee, value)
+        self._drop_old_through_ref(ptr, self._infer_ritz_type(place))
+        self.builder.store(val, ptr)
         return True
 
     # -- `.` through `Deref` / `DerefMut` (LANGUAGE_SPEC §7.7, LARB R17) --
@@ -13029,17 +13048,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _drop_old_at(self, target: rast.Expr, ptr: ir.Value) -> None:
         """An assignment expression's store (a match arm's `a[i] = v`,
         `h.t = v`, `*r = v`), once the place and v are evaluated: drop the old
-        value as the statement form does (§13.6, LARB R39/R58, AGAST #3583).
-        An index drops only an array's element, as the statement form: a
-        Vec's or a pointer's isn't the binding's to drop here."""
+        value as the statement form does (§13.6, LARB R39/R58, AGAST #3583)."""
         if isinstance(target, rast.Index):
-            base_ty = self._place_type(target.expr)
-            if base_ty is not None:
-                base_ty = resolve_alias_in(base_ty, self.type_aliases)
-                if isinstance(base_ty, rast.RefType):
-                    base_ty = resolve_alias_in(base_ty.inner, self.type_aliases)
-            if isinstance(base_ty, rast.ArrayType):
-                self._drop_old_element(target, ptr)
+            self._drop_old_element(target, ptr)
         elif isinstance(target, rast.Field):
             field_type = self._infer_ritz_type(target)
             if field_type is not None:

@@ -147,7 +147,8 @@ pub fn first_byte(path: StrView) -> Result<u8, Errno>
 
 **A `Vec` owns its elements.** Dropping a `Vec<String>` (or a `Vec` of any
 type that owns something) drops each element, then frees the buffer; `clear`,
-`truncate` and `set` drop what they discard. A type holding one needs no `Drop`
+`truncate`, `set` and a store `v[i] = x` drop what they discard, so store only
+over a slot that holds a value. A type holding one needs no `Drop`
 of its own for it. An element leaves the Vec only by moving out (`pop`,
 `remove`, `replace`); `v.get(i)` of a move-only element is refused, since the
 copy would be a second owner: borrow `@v[i]` instead.
