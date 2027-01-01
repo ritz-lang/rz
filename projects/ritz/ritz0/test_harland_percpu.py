@@ -205,8 +205,26 @@ def test_an_interrupt_that_woke_a_process_kicks_its_own_cpu_after_the_eoi():
     assert order == sorted(order), handler
     assert "lapic_eoi()" in _body(exceptions, "irq_serve")
     end = _body(_code(SCHED), "sched_user_irq_end")
-    assert end.index("if proc_repick_asked(cpu_index())") < end.index("mbox_kick_self()")
+    assert end.index("if proc_repick_asked(cpu)") < end.index("mbox_kick_self()")
     assert "sched_switch" not in end and "sched_yield" not in end
+
+
+def test_a_cpu_that_blocks_or_returns_to_user_serves_its_mailbox():
+    """A kick that lands in the kernel is spent there. A CPU that then ran a
+    process with no system call in it would never answer, and whoever posted
+    the request would wait for ever."""
+    sched = _code(SCHED)
+    block = _body(sched, "sched_block")
+    assert "mbox_has_work(cpu) and sched_idle_made[cpu]" in block
+    # The idle context drains: a CALL may park, and the caller is blocked.
+    assert block.index("mbox_has_work(cpu)") < block.index("sched_switch_to(-1)") < block.index("sched_pick(cpu)")
+    assert "mbox_drain" not in block
+    end = _body(sched, "sched_user_irq_end")
+    assert "proc_repick_asked(cpu) or mbox_has_work(cpu)" in end
+    handler = _body(_code(SRC / "arch" / "x86_64" / "exceptions.ritz"), "exception_handler")
+    assert handler.count("fault_served(frame)") == 3
+    served = _body(_code(SRC / "arch" / "x86_64" / "exceptions.ritz"), "fault_served")
+    assert "sched_user_irq_end()" in served and "from_process(frame.cs)" in served
 
 
 def test_finished_aps_stay_alive_for_the_ap_call_ipi():
