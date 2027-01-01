@@ -12,10 +12,13 @@ import cap.types {
     CapHandle, CapEntry, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_GRANT,
     cap_handle_unpack, cap_handle_invalid, cap_handle_is_valid,
 }
-import cap.table { CapTable, cap_table_get, cap_table_insert, cap_table_lookup, cap_revoke }
+import cap.table {
+    CapTable, cap_table_get, cap_table_has_room, cap_table_insert, cap_table_lookup, cap_revoke,
+}
+import proc.table { proc_account, proc_current_slot }
 import ipc.channel {
     ChannelEndpoint, ChannelPair, channel_create, channel_object, channel_from_object,
-    channel_close, channel_send, channel_recv, channel_has_messages,
+    channel_send, channel_recv, channel_has_messages,
 }
 
 # The two endpoints a new channel pair is named by. Either can send and
@@ -30,7 +33,9 @@ pub struct ChannelHandles
 #
 # Create a new channel pair, each endpoint named by a capability handle in
 # the caller's table with SEND, RECV and GRANT. Invalid handles when the
-# table is full or the caller has none.
+# caller has no table or no room in it for both, is at its channel quota, or
+# there is no memory. On the caller's own CPU, so nothing else writes its
+# table in between.
 
 pub fn sys_channel_create(caller_pid: u32) -> ChannelHandles
     var handles: ChannelHandles
@@ -38,32 +43,20 @@ pub fn sys_channel_create(caller_pid: u32) -> ChannelHandles
     handles.endpoint_b = cap_handle_invalid()
 
     let table: *CapTable = cap_table_get(caller_pid)
-    if table == 0 as *CapTable
+    if table == 0 as *CapTable or not cap_table_has_room(table, 2)
         return handles
 
-    let pair: ChannelPair = channel_create()
+    let pair: ChannelPair = channel_create(caller_pid)
     if pair.endpoint_a == 0 as *ChannelEndpoint
         return handles
 
     let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_GRANT
     let a_object: u64 = channel_object(pair.endpoint_a)
     handles.endpoint_a = cap_table_insert(table, CAP_TYPE_CHANNEL, rights, a_object)
-    if not cap_handle_is_valid(handles.endpoint_a)
-        # The channel was never named: close both endpoints outright.
-        channel_close(pair.endpoint_a)
-        channel_close(pair.endpoint_b)
-        return handles
-
     let b_object: u64 = channel_object(pair.endpoint_b)
     handles.endpoint_b = cap_table_insert(table, CAP_TYPE_CHANNEL, rights, b_object)
-    if not cap_handle_is_valid(handles.endpoint_b)
-        # The insert's reference on A goes with its entry, closing A; close
-        # B, whose peer is then closed too. No handle survives.
-        cap_revoke(table, handles.endpoint_a)
-        channel_close(pair.endpoint_b)
-        handles.endpoint_a = cap_handle_invalid()
-        return handles
-
+    if not cap_handle_is_valid(handles.endpoint_a) or not cap_handle_is_valid(handles.endpoint_b)
+        unreachable("a channel's endpoint found no room in its maker's table")
     handles
 
 # ============================================================================
@@ -101,7 +94,7 @@ pub fn sys_ipc_send(caller_pid: u32, handle: u64, msg_ptr: *Message) -> i64
     if msg_ptr == 0 as *Message
         return Errno.Inval as i64
 
-    channel_send(endpoint, msg_ptr, caller_pid) as i64
+    channel_send(endpoint, msg_ptr, caller_pid, proc_account(proc_current_slot())) as i64
 
 # ============================================================================
 # SYS_IPC_RECV

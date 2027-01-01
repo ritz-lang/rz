@@ -423,6 +423,7 @@ SYS_LOCAL_ALLOWLIST = {
     "ObjectDirty", "ObjectClean", "ObjectEvict", "ObjectRevoke", "FaultRecover", "Getcwd",
     "Exit", "Spawn", "SpawnArgs", "SpawnBg", "SpawnIo", "SpawnStart",
     "Wait", "WaitNohang", "WaitAny", "Kill",
+    "ChannelCreate", "IpcSend", "IpcRecv", "ShmCreate", "ShmMap",
 }
 
 

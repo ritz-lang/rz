@@ -511,8 +511,8 @@ fn to_bsp(call: Syscall)
     let _ = fs_settle_parked()
 
 # Whether the child of `plan` can be built on any CPU: a pipe or pty end or a
-# file for its stdio, and a handle naming an object with a count, are the
-# BSP's to give.
+# file for its stdio, and a handle naming an object with a count, are given
+# on the BSP.
 fn plan_builds_anywhere(plan: @ChildPlan) -> bool
     let me: u32 = current_pid()
     let stdio_here: bool = match plan.stdio
@@ -740,33 +740,58 @@ pub const SPAWN_IMAGE_MAX_PAGES: u64 = 4
 # The child is runnable when this returns: its pid, or a negative errno with
 # nothing changed.
 pub fn process_spawn_image(image: Span<u8>, arg0: u64, arg1: u64) -> i64
-    spawn_image(image, arg0, arg1, PROC_BSP_CPU, 0)
+    spawn_image(image, arg0, arg1, PROC_BSP_CPU, ImageGift.Nothing)
 
 # process_spawn_image, homed on CPU `cpu`, as process_spawn_program_on
 # places one (the smp-user boot test): the child's pid, or the
 # errno with nothing changed.
 pub fn process_spawn_image_on(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32) -> Result<u64, Errno>
-    errno_result(spawn_image(image, arg0, arg1, cpu, 0))
+    errno_result(spawn_image(image, arg0, arg1, cpu, ImageGift.Nothing))
+
+# A capability for a table nothing has run with yet: index 0, generation 1.
+pub struct ImageCap
+    kind: u8            # CAP_TYPE_*
+    rights: u32         # CAP_RIGHT_*
+    object: u64
+
+# What an image starts with beyond its code. Written while the child is
+# still on the BSP (proc_new_child), before proc_set_home, so it is local to
+# this CPU.
+pub enum ImageGift
+    Nothing
+    Cap(ImageCap)
+    Stdio(SpawnStdio)   # fds 0-2 from the running process's, as spawn_io maps them
+
+# process_spawn_image_on, and `gift`.
+pub fn process_spawn_image_with(
+    image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, gift: ImageGift) -> Result<u64, Errno>
+    errno_result(spawn_image(image, arg0, arg1, cpu, gift))
 
 # process_spawn_image_on, and one NAMESPACE capability with `rights` (cap/types.ritz
-# CAP_RIGHT_*) on the whole tree. An
-# image otherwise holds nothing. The grant is written while the child is
-# still on the BSP (proc_new_child), before proc_set_home, so the insert
-# is local to this CPU. The smp-user file test is the caller.
+# CAP_RIGHT_*) on the whole tree. The smp-user file test is the caller.
 pub fn process_spawn_image_ns(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32,
                               rights: u32) -> Result<u64, Errno>
-    errno_result(spawn_image(image, arg0, arg1, cpu, rights))
+    let whole_tree = ImageCap { kind: CAP_TYPE_NAMESPACE, rights: rights, object: 0 }
+    errno_result(spawn_image(image, arg0, arg1, cpu, ImageGift.Cap(whole_tree)))
 
-# One NAMESPACE capability with `rights` on the whole tree in `pid`'s table.
-# False when the table is missing or full: the caller undoes the spawn.
-fn grant_namespace(pid: u64, rights: u32) -> bool
-    let table: *CapTable = cap_table_get(pid as u32)
-    let granted: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, rights, 0)
-    cap_handle_is_valid(granted)
+# The capability of `gift`, if it is one, in `pid`'s table. False when the
+# table is missing or full: the caller undoes the spawn.
+fn give_cap(pid: u64, gift: ImageGift) -> bool
+    match gift
+        Nothing => true
+        Stdio(_) => true
+        Cap(cap) =>
+            let table: *CapTable = cap_table_get(pid as u32)
+            cap_handle_is_valid(cap_table_insert(table, cap.kind, cap.rights, cap.object))
 
-# Both spawns of an image: the pid, or a negative errno. A nonzero
-# `ns_rights` grants the namespace capability above.
-fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) -> i64
+fn gift_stdio(gift: ImageGift) -> Option<SpawnStdio>
+    match gift
+        Nothing => None
+        Cap(_) => None
+        Stdio(map) => Some(map)
+
+# Every spawn of an image: the pid, or a negative errno.
+fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, gift: ImageGift) -> i64
     if image.is_empty() or image.len() as u64 > SPAWN_IMAGE_MAX_PAGES * PAGE_SIZE
         return Errno.Inval as i64
     let parent: *Proc = proc_current()
@@ -776,7 +801,7 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) 
     let parent_pml4: u64 = vmm_get_current_pml4()
 
     let begun: i64 = spawn_child_begin(
-        parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), ChildJob.Inherited)
+        parent_pid, ChildCaps.Kernel, gift_stdio(gift), spawn_caps_empty(), ChildJob.Inherited)
     if begun < 0
         return begun
     let slot: i32 = begun as i32
@@ -794,7 +819,7 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) 
     if user_rsp == 0
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
-    if ns_rights != 0 and not grant_namespace(child_pid, ns_rights)
+    if not give_cap(child_pid, gift)
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
 

@@ -64,8 +64,9 @@ import cap.types {
 }
 import ipc.channel {
     ChannelEndpoint, channel_ref, channel_ref_copy, channel_unref, channel_close,
-    channel_from_object,
+    channel_from_object, channel_object_bits,
 }
+import ipc.quota { quota_forget }
 import proc.job { JobTable, ROOT_JOB }
 
 # ============================================================================
@@ -270,6 +271,7 @@ pub fn cap_table_free(table: *CapTable) -> i32
             entry.cap_type = CAP_TYPE_NONE
             entry.rights = 0
             entry.object_id = 0
+    quota_forget(table.pid)
     let g: SpinGuard = spin_lock(@cap_tables_lock)
     atomic_store(@table.pid, 0)
     table.active_count = 0
@@ -293,8 +295,8 @@ pub fn cap_table_frees_here(pid: u32) -> bool
             return false
     true
 
-# An entry whose object may keep something for its holder, which the BSP
-# changes. The rest are a right and no more: taking or dropping one changes
+# An entry whose object may keep something for its holder, which is given
+# back on the BSP. The rest are a right and no more: taking or dropping one changes
 # nothing but the entry.
 fn names_bsp_state(entry: *CapEntry) -> bool
     match entry.cap_type
@@ -305,7 +307,7 @@ fn names_bsp_state(entry: *CapEntry) -> bool
         _ => true
 
 # Whether seeding `handle` of `pid`'s table into a child runs on any CPU: a
-# shm handle's copy comes with a latch, which the BSP makes. True for a
+# shm handle's copy comes with a latch, made on the BSP. True for a
 # handle `pid` does not hold: the seed refuses it.
 pub fn cap_seeds_here(pid: u32, handle: CapHandle) -> bool
     let entry: *CapEntry = cap_table_lookup(cap_table_get(pid), handle)
@@ -607,7 +609,7 @@ fn insert_copy(
     # A shm handle comes with its holder's latch for the object, made here
     # so a notify reaches a peer that has not mapped it (RING1_DRIVER.md
     # "Wait and notify"). No latch to be had: no handle.
-    # The latch is the BSP's row, made before the owner writes the entry.
+    # The latch is made before the owner writes the entry.
     let had_latch: bool = cap_type == CAP_TYPE_SHM and shm_latch_held(object_id, pid as u64)
     if cap_type == CAP_TYPE_SHM and not shm_latch_create(object_id, pid as u64)
         return cap_handle_invalid()
@@ -657,6 +659,26 @@ pub fn cap_table_lookup(table: *CapTable, handle: CapHandle) -> *CapEntry
         return 0 as *CapEntry
 
     return entry
+
+# Whether `table` has `entries` free entries. It holds only while nothing
+# else writes the table: for its own process, on its own CPU.
+pub fn cap_table_has_room(table: *CapTable, entries: u32) -> bool
+    var free: u32 = 0
+    for i in 0..CAP_ENTRIES
+        if table.entries[i].cap_type == CAP_TYPE_NONE
+            free += 1
+    free >= entries
+
+# What a wait of process `pid` that listed the packed channel handle `packed`
+# sees (proc/waitset.ritz declares it extern): its endpoint's state, or
+# EVENT_PEER_CLOSE once the process no longer holds the handle. Found from
+# the handle at each look, on the process's own CPU: an entry can be revoked
+# while its holder is parked, and the endpoint freed.
+pub fn channel_handle_bits(pid: u64, packed: u64) -> u32
+    let entry: *CapEntry = cap_table_lookup(cap_table_get(pid as u32), cap_handle_unpack(packed))
+    if entry == null or entry.cap_type != CAP_TYPE_CHANNEL
+        return EVENT_PEER_CLOSE
+    channel_object_bits(entry.object_id)
 
 # ============================================================================
 # Capability Derivation
