@@ -6273,7 +6273,9 @@ specialized code. *Every* type argument participates in name mangling, joined
 by `_`: `Result<i32, StrView>` mangles to `Result$i32_StrView`, and
 `Result<i32, i32>` to `Result$i32_i32`. Only the first `$` survives: a
 nested generic argument is joined the same way, so `Box<Pair<i32, u8>>` is
-`Box$Pair_i32_u8` and `first<i64, Vec<i64>>` is `first$i64_Vec_i64`. You can
+`Box$Pair_i32_u8` and `first<i64, Vec<i64>>` is `first$i64_Vec_i64`. What an
+async fn generates (§16.4) adds a `$` of its own after that, so the poll of
+`W<u8>`'s `get` is `W$u8_get$poll`, and never its method `get_poll`. You can
 read the mangled names straight out of the emitted IR:
 
 ```bash
