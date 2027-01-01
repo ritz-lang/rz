@@ -292,6 +292,60 @@ def _beside_steal(stage: Stage) -> list[str | Measured]:
     return found
 
 
+# l4test's line before `ready beside a long call`'s case begins, the case's
+# first line, with the guest's clock as it was printed, and its last.
+_READY_NEAR = re.compile(rf"^{_OSC}l4: clock beside lock gap .*$", re.M)
+_READY_CLOCK = re.compile(rf"^{_OSC}l4: ready beside a long call from clock (\d+) us\r?$", re.M)
+_READY_GAP = re.compile(rf"^{_OSC}l4: ready beside a long call gap (\d+) us to clock (\d+) us,.*$", re.M)
+READY_LOOK_S = 0.005
+# A wait is counted once it ends and is seen a look later, and the clock's
+# line takes time to come: what the gap's window is widened by, each way.
+READY_SLACK_S = 0.010
+
+
+def ready_window(clock_us: int, came: tuple[float, float], gap_us: int, gap_end_us: int) -> tuple[float, float]:
+    """The host seconds a gap of `gap_us` that ended at `gap_end_us` on the
+    guest's clock can have spanned, and READY_SLACK_S each way. The line
+    that gave `clock_us` came between the two host seconds of `came`."""
+    end = (gap_end_us - clock_us) / 1e6
+    return came[0] + end - gap_us / 1e6 - READY_SLACK_S, came[1] + end + READY_SLACK_S
+
+
+def _ready_steal(stage: Stage) -> list[str | Measured]:
+    """The host's steal at l4test's `ready beside a long call` gap, which the
+    guest cannot tell from a wait of its own (suite_checks.py ready_gap).
+    Nothing when the boot's QEMU is unknown, names no vCPU thread or the
+    case's lines were missed: the gap is then judged whole."""
+    if stage.qemu is None or stage.next_match(_READY_NEAR, 0) is None:
+        return []
+    samples: list[tuple[float, dict[str, vcpu_steal.Times]]] = []
+    clock_us = 0
+    came: tuple[float, float] | None = None
+    last_look: float | None = None
+    window: tuple[float, float] | None = None
+    while window is None or samples[-1][0] <= window[1]:
+        ended = stage.over.is_set()
+        look = time.monotonic()
+        text = stage.text()
+        seen = time.monotonic()
+        samples.append((seen, vcpu_steal.vcpu_times(stage.qemu)))
+        if came is None and (m := _READY_CLOCK.search(text)) is not None:
+            if last_look is None:
+                return []
+            clock_us, came = int(m[1]), (last_look, seen)
+        if came is not None and window is None and (m := _READY_GAP.search(text)) is not None:
+            window = ready_window(clock_us, came, int(m[1]), int(m[2]))
+        if ended:
+            break
+        last_look = look
+        stage.sleep(READY_LOOK_S)
+    most = vcpu_steal.most_waited(samples, *window) if window is not None else None
+    if window is None or most is None:
+        return []
+    thread, steal_us = most
+    return [Measured(vcpu_steal.ready_line(steal_us, thread, round((window[1] - window[0]) * 1000)))]
+
+
 # --- suite prismd ----------------------------------------------------------
 
 AUDIO_FIXTURES = PROJECTS / "audio" / "test" / "fixtures"
@@ -430,6 +484,7 @@ DRIVERS: dict[str, Driver] = {
     "lx/disk4": Driver(_beside_steal),
     "lx/faults1": Driver(_beside_steal),
     "lx/faults4": Driver(_beside_steal),
+    "lx/threads": Driver(_ready_steal),
     "prismd/jamz-mp3": Driver(judge=lambda _log, rec: sound_problems(
         rec, AUDIO_FIXTURES / "l3_48k_320.s16", MP3_MAX_DIFF)),
     "prismd/imgview": Driver(_imgview_play),

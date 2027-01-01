@@ -30,6 +30,7 @@ IMPORTED = (
     "projects/tempest/tools/dump_session.py",
 )
 import boot_suite  # noqa: E402
+import ci_local  # noqa: E402
 import session_suite  # noqa: E402
 import suite_checks  # noqa: E402
 import suite_drivers  # noqa: E402
@@ -302,7 +303,9 @@ THREADS_LOG = [
     "l4: ring 3 beside munmap waited out 0 of 6, largest gap 19558 us over mmap, mmap up to 441218 us, "
     "mprotect up to 25328 us, munmap up to 57003 us, largest outside the ops 0 us, vcpus 0 and 3, "
     "fails at 3 of 6 or 20000 us",
-    "l4: ready beside a long call gap 14658 us, 7 calls up to 90000 us, vcpu 0 then 1, limit 20000 us",
+    "l4: ready beside a long call from clock 21000000 us",
+    "l4: ready beside a long call gap 14658 us to clock 21400000 us, 7 calls up to 90000 us, vcpu 0 then 1, "
+    "limit 20000 us",
     "l4: alone after the sibling left gap 10565 us, 7 calls beside up to 90000 us, vcpu 1, limit 20000 us",
     "l4: calls beside path walks gap 16148 us, 4 walks up to 496972 us, limit 20000 us",
     "l4: naps beside calls 804, 581 without, 38498 calls, limit 50%",
@@ -317,7 +320,7 @@ THREADS_TURNS = {
     15: "l4: ring 3 beside munmap waited out 4 of 6, largest gap 1287368 us over mmap, mmap up to 1291816 us, "
         "mprotect up to 16830 us, munmap up to 16133 us, largest outside the ops 0 us, vcpus 0 and 3, "
         "fails at 20000 us",
-    19: "l4: naps beside calls 73, 235 without, 427023 calls, no limit",
+    20: "l4: naps beside calls 73, 235 without, 427023 calls, no limit",
 }
 THREADS_VMX_LOG = [THREADS_TURNS.get(i, line) for i, line in enumerate(THREADS_LOG)]
 
@@ -681,6 +684,10 @@ def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
          (_each_disk_loop_fails_only_when_late_with_io_and_on_time_without,)),
         ("a disk loop late with I/O alone is judged against the host's steal",
          (_a_disk_loop_late_with_io_alone_is_judged_against_the_hosts_steal,)),
+        ("a ready gap is judged less the host's steal at it",
+         (_a_ready_gap_is_judged_less_the_hosts_steal_at_it,)),
+        ("a ready gap the host explains is in the gate's summary",
+         (lambda: _a_ready_gap_the_host_explains_is_in_the_gates_summary(capsys),)),
         ("a disk log without its loops' lines is a problem",
          (_a_disk_log_without_its_loops_lines_is_a_problem,)),
         ("the fault loops are judged by their own limit",
@@ -772,6 +779,55 @@ def _a_disk_loop_late_with_io_alone_is_judged_against_the_hosts_steal():
             unjudged("fsync", 40, 10, limit), f"{read_fail}, beside 2% steal of a busy vCPU thread"])),
         ("one kind's steal excuses no other", ((("fsync", 60),), [unjudged("fsync", 40, 10, 60), read_fail])),
     ])
+
+
+def _a_ready_gap_is_judged_less_the_hosts_steal_at_it():
+    """A reader left ready behind a long call fails, whatever the host took:
+    only the steal measured at the gap comes off it, and what is left is held
+    to the guest's own limit. Left under it, the gap is INCONCLUSIVE with both
+    numbers, never a pass; with nothing measured the whole gap is judged.
+    The lock-wait row is a measured one: 24.3 ms of a 28.6 ms gap spent
+    waiting for lxk's kernel lock, beside 8.5 ms of steal."""
+    def judged(gap_us, steal_us, want):
+        log = [re.sub(r"(a long call gap )\d+", rf"\g<1>{gap_us}", line) for line in THREADS_LOG]
+        if steal_us is not None:
+            log.append(f"[host] {vcpu_steal.ready_line(steal_us, 'CPU 3/TCG', 52)}")
+        got = suite_checks.lx_threads(log, "svm")
+        assert [str(f) for f in got] == want, got
+
+    what = "the thread ready beside a long call"
+    assert_rows(judged, [
+        ("under the limit passes", (19999, None, [])),
+        ("under the limit passes beside steal", (19999, 15000, [])),
+        ("nothing measured is judged whole", (20000, None, [
+            f"{what} waited 20000 us, limit 20000 us"])),
+        ("a real lock wait fails beside steal", (28608, 8500, [
+            f"{what} waited 28608 us, 20108 us of it not the host's steal, limit 20000 us"])),
+        ("the limit itself is left, so it fails", (30000, 10000, [
+            f"{what} waited 30000 us, 20000 us of it not the host's steal, limit 20000 us"])),
+        ("steal that explains it is inconclusive", (34037, 31800, [
+            f"INCONCLUSIVE {what}: waited 34037 us, over 20000 us, but the host kept a vCPU thread "
+            "waiting 31800 us then, so the host was too slow to judge it"])),
+        ("more steal than gap is inconclusive", (20609, 21300, [
+            f"INCONCLUSIVE {what}: waited 20609 us, over 20000 us, but the host kept a vCPU thread "
+            "waiting 21300 us then, so the host was too slow to judge it"])),
+    ])
+
+
+def _a_ready_gap_the_host_explains_is_in_the_gates_summary(capsys):
+    """Through the suite's run as the gate starts it: the test stays a PASS,
+    and the line it prints is one ci_local.py lists as INCONCLUSIVE."""
+    log = [line.replace("gap 14658 us to", "gap 34037 us to") for line in THREADS_LOG]
+    text = "\n".join(["SUITE lx BOOT secs=1.0", "TEST threads START", *log, "TEST threads PASS secs=9.0",
+                      "SUITE lx DONE", ""])
+    measured = {"lx/threads": [vcpu_steal.ready_line(31800, "CPU 3/TCG", 52)]}
+    capsys.readouterr()
+    run = boot_suite.run_suites(lambda w: boot_suite.BootLog(text, "off", measured=measured), ["lx"], {},
+                                checks={"lx/threads": _threads_svm}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("lx/threads", "PASS", True)]
+    assert ci_local.inconclusive_lines(capsys.readouterr().out) == [
+        "lx/threads: INCONCLUSIVE the thread ready beside a long call: waited 34037 us, over 20000 us, but the "
+        "host kept a vCPU thread waiting 31800 us then, so the host was too slow to judge it"]
 
 
 def _a_disk_log_without_its_loops_lines_is_a_problem():

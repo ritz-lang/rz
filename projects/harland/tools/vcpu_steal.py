@@ -14,12 +14,17 @@ suite_checks.py reads it back:
 <most> is the steal of the busiest-hit vCPU thread: a guest's other threads
 can wait on any one of them (lx's one vCPU waits on the BSP for each disk
 call).
+
+One gap in a guest thread's run has a line of its own, with the longest wait
+of any one vCPU thread in a window about the gap:
+
+    ready beside a long call steal <us> us of CPU 3/TCG, in the <ms> ms about its gap
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +33,7 @@ _VCPU = re.compile(r"CPU \d+/\w+")
 # what it waited for a host CPU is a few wake-ups, not the guest's.
 BUSY_SHARE = 0.10
 _LINE = re.compile(r"\[host\] beside (\w+) steal (\d+)% over .*")
+_READY = re.compile(r"\[host\] ready beside a long call steal (\d+) us of .*")
 
 
 @dataclass(frozen=True)
@@ -80,3 +86,27 @@ def steal_line(kind: str, steals: Mapping[str, int], secs: float) -> str:
 def read_steal(log: Iterable[str]) -> dict[str, int]:
     """The steal by disk call kind of the host's steal lines in a test's log."""
     return {m[1]: int(m[2]) for m in map(_LINE.fullmatch, log) if m}
+
+
+def most_waited(samples: Sequence[tuple[float, Mapping[str, Times]]], start: float,
+                end: float) -> tuple[str, int] | None:
+    """The vCPU thread that waited longest for a host CPU from `start` to
+    `end`, and its us: between the first and the last of `samples` (host
+    second, vcpu_times) in there. Waits of two threads are not added up: they
+    overlap. None without two samples in there, or a thread in both."""
+    inside = [times for at, times in samples if start <= at <= end]
+    if len(inside) < 2:
+        return None
+    waited = {name: (last.waited_ns - inside[0][name].waited_ns) // 1000
+              for name, last in inside[-1].items() if name in inside[0]}
+    return max(waited.items(), key=lambda of: of[1]) if waited else None
+
+
+def ready_line(steal_us: int, thread: str, window_ms: int) -> str:
+    """The steal line of l4test's `ready beside a long call` gap."""
+    return f"ready beside a long call steal {steal_us} us of {thread}, in the {window_ms} ms about its gap"
+
+
+def read_ready(log: Iterable[str]) -> int | None:
+    """The us of the host's ready line in a test's log; None without one."""
+    return next((int(m[1]) for m in map(_READY.fullmatch, log) if m), None)

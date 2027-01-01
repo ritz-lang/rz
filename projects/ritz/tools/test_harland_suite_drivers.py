@@ -20,6 +20,7 @@ sys.path.insert(0, str(TOOLS))
 import suite_checks  # noqa: E402
 import suite_drivers  # noqa: E402
 import vcpu_steal  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 from suite_drivers import Driver, Drivers, Measured  # noqa: E402
 
 
@@ -154,7 +155,20 @@ def _times(**threads: tuple[int, int]) -> dict[str, vcpu_steal.Times]:
 
 
 @pytest.mark.unit
-def test_steal_is_each_busy_vcpu_threads_wait_of_its_wait_and_run():
+def test_the_hosts_steal_is_read_from_qemus_threads_and_placed(tmp_path):
+    assert_rows(lambda check: check(), [
+        ("a busy vCPU thread's steal is its wait of its wait and run",
+         (_steal_is_each_busy_vcpu_threads_wait_of_its_wait_and_run,)),
+        ("vcpu_times reads QEMU's vCPU threads and nothing else",
+         (lambda: _vcpu_times_reads_qemus_vcpu_threads_and_nothing_else(tmp_path),)),
+        ("a window's steal is the one thread that waited most inside it",
+         (_a_windows_steal_is_the_one_thread_that_waited_most_inside_it,)),
+        ("the gap's window is its span on the host's clock",
+         (_the_gaps_window_is_its_span_on_the_hosts_clock,)),
+    ])
+
+
+def _steal_is_each_busy_vcpu_threads_wait_of_its_wait_and_run():
     """A thread that waited half as long as it ran lost a third; one that
     ran under BUSY_SHARE of the window was halted, its steal noise; a
     thread only one sample has is left out."""
@@ -166,8 +180,7 @@ def test_steal_is_each_busy_vcpu_threads_wait_of_its_wait_and_run():
     assert vcpu_steal.read_steal([f"[host] {line}", "l4: beside fsync steal 99% over 1.0 s: x"]) == {"fsync": 33}
 
 
-@pytest.mark.unit
-def test_vcpu_times_reads_qemus_vcpu_threads_and_nothing_else(tmp_path):
+def _vcpu_times_reads_qemus_vcpu_threads_and_nothing_else(tmp_path):
     def task(tid, comm, schedstat):
         d = tmp_path / "77" / "task" / str(tid)
         d.mkdir(parents=True)
@@ -214,6 +227,71 @@ def test_the_disk_driver_measures_steal_over_each_beside_step(tmp_path, monkeypa
     assert pids == [4242] * 3
 
 
+def _waits(*samples: tuple[float, int, int]) -> list[tuple[float, dict[str, vcpu_steal.Times]]]:
+    """Samples of CPU 0 and CPU 1's waited ms, each at its host second."""
+    return [(at, _times(CPU0=(0, zero), CPU1=(0, one))) for at, zero, one in samples]
+
+
+def _a_windows_steal_is_the_one_thread_that_waited_most_inside_it():
+    """Only what one vCPU thread waited between the samples inside the window
+    counts: two threads' waits are not added up, a stall on either side is
+    left out, and a window with no two samples in it has none."""
+    samples = _waits((1.00, 0, 0), (1.10, 90, 0), (1.12, 100, 5), (1.14, 110, 30), (1.16, 110, 30), (1.30, 400, 30))
+    assert vcpu_steal.most_waited(samples, 1.09, 1.17) == ("CPU 1/TCG", 30_000)
+    assert vcpu_steal.most_waited(samples, 1.11, 1.15) == ("CPU 1/TCG", 25_000)
+    assert vcpu_steal.most_waited(samples, 1.17, 1.29) is None
+    assert vcpu_steal.most_waited([], 0.0, 9.0) is None
+    line = vcpu_steal.ready_line(25_000, "CPU 1/TCG", 52)
+    assert line == "ready beside a long call steal 25000 us of CPU 1/TCG, in the 52 ms about its gap"
+    assert vcpu_steal.read_ready([f"[host] {line}"]) == 25_000
+    assert vcpu_steal.read_ready([line, "l4: done"]) is None, "a line the guest printed is not the host's"
+
+
+def _the_gaps_window_is_its_span_on_the_hosts_clock():
+    """The guest's clock is placed by when its `from clock` line came: after
+    the last look without it and by the first look with it. The gap's window
+    runs from the earliest to the latest it can have been, and READY_SLACK_S
+    more each way."""
+    slack = suite_drivers.READY_SLACK_S
+    # The line said 2 s, and came between host second 100.000 and 100.005.
+    assert suite_drivers.ready_window(2_000_000, (100.0, 100.005), 30_000, 2_400_000) == pytest.approx(
+        (100.370 - slack, 100.405 + slack))
+
+
+@pytest.mark.unit
+def test_the_threads_driver_measures_the_steal_at_the_ready_gap(tmp_path, monkeypatch):
+    """The gap ended 0.4 s after the stamped line: a stall of a vCPU thread
+    there is measured, and one half a second away is not."""
+    clock = [0.0]
+    log = tmp_path / "log"
+    lines = [(0.0, "l4: clock beside lock gap 9 us, 5 calls held up to 9 us, limit 20000 us\n"),
+             (1.0, "l4: ready beside a long call from clock 7000000 us\n"),
+             (1.6, "l4: ready beside a long call gap 31000 us to clock 7400000 us, 9 calls up to 9 us, "
+                   "vcpu 0 then 1, limit 20000 us\n")]
+
+    class Clocked(suite_drivers.Stage):
+        def text(self):
+            return "".join(line for at, line in lines if at <= clock[0])
+
+        def sleep(self, secs):
+            clock[0] += secs
+
+    monkeypatch.setattr(suite_drivers.time, "monotonic", lambda: clock[0])
+
+    def measured(stalled_at, qemu, want):
+        clock[0] = 0.0
+        monkeypatch.setattr(vcpu_steal, "vcpu_times", lambda _pid: _times(
+            CPU0=(0, 30 if clock[0] >= stalled_at else 0)))
+        found = suite_drivers._ready_steal(Clocked(tmp_path, log, 0, qemu))
+        assert [vcpu_steal.read_ready([f"[host] {m.line}"]) for m in found] == want
+
+    assert_rows(measured, [
+        ("a stall at the gap", (1.4, 4242, [30_000])),
+        ("a stall elsewhere", (0.9, 4242, [0])),
+        ("no QEMU to measure", (1.4, None, [])),
+    ])
+
+
 def _manifest(suite: str) -> set[str]:
     rows = [line.split() for line in (SUITES / f"{suite}.suite").read_text().splitlines()]
     return {f"{suite}/{row[0]}" for row in rows if row and not row[0].startswith("#")}
@@ -223,7 +301,8 @@ def _manifest(suite: str) -> set[str]:
 def test_every_lx_and_prismd_test_is_judged_and_every_judgement_has_a_test():
     tests = _manifest("lx") | _manifest("lx-alpine") | _manifest("prismd")
     assert set(suite_checks.CHECKS) == tests
-    assert set(suite_drivers.DRIVERS) == _manifest("prismd") | {"lx/disk1", "lx/disk4", "lx/faults1", "lx/faults4"}
+    assert set(suite_drivers.DRIVERS) == _manifest("prismd") | {
+        "lx/disk1", "lx/disk4", "lx/faults1", "lx/faults4", "lx/threads"}
 
 
 def _machine(suites: str) -> subprocess.CompletedProcess:

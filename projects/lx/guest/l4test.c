@@ -912,7 +912,10 @@ static int ring3_beside_munmap(void) {
  * populated memory in a loop, every call under lxk's kernel lock, while the
  * reader spins in ring 3 and the other vCPUs idle. Each slice end there
  * hands the vCPU to the holder; an idle vCPU must take the reader at once,
- * not leave it ready behind the holder's call. */
+ * not leave it ready behind the holder's call. The host judges the gap
+ * (harland tools/suite_checks.py), less what it measured itself taking from
+ * a vCPU then. It places the gap by the clock this prints first, before
+ * there is a holder to delay the line. */
 static int pinned_stop;
 static unsigned holders_calling;
 static long pinned_calls;
@@ -954,16 +957,24 @@ static int holder_kept(const char *name, unsigned cpu) {
     return 0;
 }
 
-/* The longest gap between two clock reads in CLOCK_SPIN_US of reading. */
-static long longest_gap_us(void) {
+static long clock_us(const struct timespec *at) {
+    return at->tv_sec * 1000000L + at->tv_nsec / 1000;
+}
+
+/* The longest gap between two clock reads in CLOCK_SPIN_US of reading, and
+ * the clock at its end. */
+struct gap { long us, end_us; };
+static struct gap longest_gap(void) {
     struct timespec from;
-    long last = 0, gap = 0;
+    long last = 0;
+    struct gap gap = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &from);
     while (last < CLOCK_SPIN_US) {
         long now = elapsed_us(&from);
-        if (now - last > gap) gap = now - last;
+        if (now - last > gap.us) gap = (struct gap){ now - last, now };
         last = now;
     }
+    gap.end_us += clock_us(&from);
     return gap;
 }
 
@@ -972,22 +983,27 @@ static int ready_beside_long_call(void) {
     void *held;
     if (pin(-1)) return 113;
     unsigned home = this_cpu();
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    printf("l4: ready beside a long call from clock %ld us\n", clock_us(&now));
+    fflush(stdout);
     pinned_stop = 0;
     pinned_calls = 0;
     start_holder(&holder, home);
     /* The holder joins this vCPU at its first call; the gaps count from its
      * first call's end. */
     while (!__atomic_load_n(&pinned_calls, __ATOMIC_ACQUIRE)) {}
-    long gap = longest_gap_us();
+    struct gap gap = longest_gap();
     unsigned ended_on = this_cpu();
     __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(holder, &held) || !held) return 114;
     if (!holder_kept("ready beside a long call", home)) return 121;
     long longest = pinned_longest_us[home], limit = gap_limit_us(1, longest);
-    printf("l4: ready beside a long call gap %ld us, %ld calls up to %ld us, vcpu %u then %u, limit %ld us\n",
-           gap, pinned_calls, longest, home, ended_on, limit);
+    printf("l4: ready beside a long call gap %ld us to clock %ld us, %ld calls up to %ld us, "
+           "vcpu %u then %u, limit %ld us\n",
+           gap.us, gap.end_us, pinned_calls, longest, home, ended_on, limit);
     fflush(stdout);
-    return gap < limit ? 0 : 115;
+    return 0;
 }
 
 /* --- alone after the sibling left: the reader, kept to its vCPU, shares it
@@ -1027,7 +1043,7 @@ static int alone_after_sibling_left(void) {
     CPU_ZERO(&away);
     CPU_SET(away_cpu, &away);
     if (sched_setaffinity(__atomic_load_n(&sibling_tid, __ATOMIC_ACQUIRE), sizeof away, &away)) return 117;
-    long gap = longest_gap_us();
+    long gap = longest_gap().us;
     __atomic_store_n(&sibling_stop, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(sib, &left) || !left) return 118;

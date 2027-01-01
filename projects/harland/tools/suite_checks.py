@@ -483,11 +483,38 @@ def _backend(name: str | None) -> str:
     return (name or os.environ.get("LX_BACKEND", "svm")).removesuffix("-kvm")
 
 
-def lx_threads(log: list[str], backend: str | None = None) -> list[str]:
+_READY_GAP = re.compile(r"l4: ready beside a long call gap (\d+) us to clock \d+ us, .*, limit (\d+) us")
+
+
+def ready_gap(log: Sequence[str]) -> list[str | Inconclusive]:
+    """l4test's thread left ready beside a long call: a gap of its limit or
+    more is a problem, unless less than that is left without the host's steal
+    at the gap (suite_drivers.py): then INCONCLUSIVE with both numbers. The
+    holder's calls excuse nothing: waiting for one is what the case looks
+    for. A log without the host's line is judged on the whole gap."""
+    found: list[str | Inconclusive] = []
+    steal = vcpu_steal.read_ready(log)
+    for m in filter(None, map(_READY_GAP.fullmatch, log)):
+        gap, limit = int(m[1]), int(m[2])
+        if gap < limit:
+            continue
+        if steal is None:
+            found.append(f"the thread ready beside a long call waited {gap} us, limit {limit} us")
+        elif gap - steal >= limit:
+            found.append(f"the thread ready beside a long call waited {gap} us, {gap - steal} us of it "
+                         f"not the host's steal, limit {limit} us")
+        else:
+            found.append(Inconclusive("the thread ready beside a long call",
+                                      f"waited {gap} us, over {limit} us, but the host kept a vCPU thread "
+                                      f"waiting {steal} us then, so the host was too slow to judge it"))
+    return found
+
+
+def lx_threads(log: list[str], backend: str | None = None) -> list[str | Inconclusive]:
     """Suite lx's threads on `backend`, suite_machine.sh's LX_BACKEND when
     not given: l4test's lines in order, its vCPUs run as that backend runs
-    them. l4test judges its own limits; a log that names the other way to
-    run them was judged by the wrong ones."""
+    them. l4test judges its own limits but ready_gap's; a log that names the
+    other way to run them was judged by the wrong ones."""
     vcpus, waited_out, fails, naps = _VCPUS_RUN[_backend(backend)]
     return _lx([
         r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
@@ -498,14 +525,16 @@ def lx_threads(log: list[str], backend: str | None = None) -> list[str]:
         rf"l4: ring 3 beside munmap {waited_out}, largest gap \d+ us over [a-z ]+, mmap up to \d+ us, "
         r"mprotect up to \d+ us, munmap up to \d+ us, largest outside the ops \d+ us, vcpus \d+ and \d+, "
         + fails,
-        r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls up to \d+ us, vcpu \d+ then \d+, limit \d+ us",
+        r"l4: ready beside a long call from clock \d+ us",
+        r"l4: ready beside a long call gap \d+ us to clock \d+ us, [1-9]\d* calls up to \d+ us, "
+        r"vcpu \d+ then \d+, limit \d+ us",
         r"l4: alone after the sibling left gap \d+ us, \d+ calls beside up to \d+ us, vcpu \d+, limit \d+ us",
         r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
         rf"l4: naps beside calls [1-9]\d*, [1-9]\d* without, [1-9]\d* calls, {naps}",
         *(rf"l4: ends beside threads by {how} ok" for how in ("kill", "kill in walks", "exit_group")),
         r"l4: ends beside a sharer of its memory ok",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
-        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"])(log)
+        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"])(log) + ready_gap(log)
 
 
 CHECKS: dict[str, Check] = {
