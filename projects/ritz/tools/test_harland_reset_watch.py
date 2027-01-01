@@ -11,11 +11,12 @@ Run with:
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ BOOT = TOOLS / "test_rz_test_boot.sh"
 sys.path[:0] = [str(TOOLS), str(Path(__file__).resolve().parent)]
 from case_table import assert_rows  # noqa: E402
 from fbcon_screen import Qmp  # noqa: E402
+from smoke_stack.harness import short_sock_dir  # noqa: E402
 from stall_dump import QmpHmp  # noqa: E402
 
 SECTOR = 512
@@ -40,27 +42,52 @@ FAULTS_AT = LOADED_AT + TRIPLE_FAULT.index(0xCC)
 POWER_OFF = bytes([0xBA, 0x04, 0x06, 0xB8, 0x00, 0x20, 0xEF, 0xF4])
 # jmp to itself
 SPIN = bytes([0xEB, 0xFE])
+# timeout(1)'s exit when it ended QEMU
+TIMED_OUT = 124
 
 
 def accels() -> list[str]:
-    return ["tcg", "kvm"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["tcg"]
+    """TCG, and KVM where accel.sh finds that QEMU starts under it: the
+    permissions of /dev/kvm do not say so."""
+    found = subprocess.run(["bash", "-c", '. "$1" && detect_accel && echo "$ACCEL"', "accels",
+                            str(TOOLS / "accel.sh")],
+                           check=True, capture_output=True, text=True).stdout.strip()
+    return ["tcg", "kvm"] if found == "kvm" else ["tcg"]
+
+
+@contextmanager
+def qmp_socket() -> Iterator[str]:
+    """A path QEMU can bind: under a gate's TMPDIR, tmp_path is too long."""
+    where = short_sock_dir("q", prefix="reset_")
+    try:
+        yield str(where / "q")
+    finally:
+        shutil.rmtree(where, ignore_errors=True)
 
 
 def run_guest(tmp_path: Path, code: bytes, accel: str, seconds: int = 60):
     """Boot `code` with the watcher beside it: QEMU's exit, then the watcher."""
     disk = tmp_path / "floppy.img"
     disk.write_bytes(code.ljust(SECTOR - 2, b"\0") + b"\x55\xaa" + bytes(FLOPPY - SECTOR))
-    sock = str(tmp_path / "q")
-    extra = subprocess.run([sys.executable, str(WATCH), "--args", sock], check=True,
-                           capture_output=True, text=True).stdout.splitlines()
-    watcher = subprocess.Popen([sys.executable, str(WATCH), "/nonexistent.elf", sock, "--cpus", "1"],
-                               stdout=subprocess.PIPE, text=True)
-    qemu = subprocess.run(
-        ["timeout", str(seconds), "qemu-system-x86_64", "-accel", accel, "-m", "32M",
-         "-display", "none", "-monitor", "none", "-serial", "none", "-audio", "none", *extra,
-         "-drive", f"file={disk},format=raw,if=floppy"],
-        capture_output=True, text=True)
-    out, _ = watcher.communicate(timeout=30)
+    with qmp_socket() as sock:
+        extra = subprocess.run([sys.executable, str(WATCH), "--args", sock], check=True,
+                               capture_output=True, text=True).stdout.splitlines()
+        watcher = subprocess.Popen(
+            [sys.executable, str(WATCH), "/nonexistent.elf", sock, "--cpus", "1"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            qemu = subprocess.run(
+                ["timeout", str(seconds), "qemu-system-x86_64", "-accel", accel, "-m", "32M",
+                 "-display", "none", "-monitor", "none", "-serial", "none", "-audio", "none",
+                 *extra, "-drive", f"file={disk},format=raw,if=floppy"],
+                capture_output=True, text=True)
+            # The watcher waits a minute for a QEMU that never started.
+            assert qemu.returncode in (0, TIMED_OUT), \
+                f"QEMU exited ({qemu.returncode}): {qemu.stderr.strip()}"
+            out, _ = watcher.communicate(timeout=30)
+        finally:
+            watcher.kill()
+            watcher.wait()
     return qemu.returncode, watcher.returncode, out
 
 
@@ -85,26 +112,28 @@ def _each_cpu_is_read_as_itself(tmp_path):
     by the next command. Here CPU 0 spins and CPU 1 still waits to be started."""
     disk = tmp_path / "floppy.img"
     disk.write_bytes(SPIN.ljust(SECTOR - 2, b"\0") + b"\x55\xaa" + bytes(FLOPPY - SECTOR))
-    sock = str(tmp_path / "q")
-    qemu = subprocess.Popen(
-        ["timeout", "60", "qemu-system-x86_64", "-accel", "tcg", "-m", "32M", "-smp", "2",
-         "-display", "none", "-monitor", "none", "-serial", "none", "-audio", "none",
-         "-qmp", f"unix:{sock},server=on,wait=off", "-drive", f"file={disk},format=raw,if=floppy"])
-    try:
-        qmp = Qmp(sock, time.monotonic() + 30)
-        deadline = time.monotonic() + 30
-        while f"EIP={LOADED_AT:08x}" not in qmp.hmp("info registers"):
-            assert time.monotonic() < deadline, "the boot sector never ran"
-            time.sleep(0.1)
-        mon = QmpHmp(qmp)
-        mon.run("cpu 1")
-        assert f"EIP={LOADED_AT:08x}" not in mon.run("info registers")
-        mon.run("cpu 0")
-        assert f"EIP={LOADED_AT:08x}" in mon.run("info registers")
-        qmp.call("quit")
-    finally:
-        qemu.terminate()
-        qemu.wait()
+    said = tmp_path / "qemu.log"
+    with qmp_socket() as sock, said.open("w") as log:
+        qemu = subprocess.Popen(
+            ["timeout", "60", "qemu-system-x86_64", "-accel", "tcg", "-m", "32M", "-smp", "2",
+             "-display", "none", "-monitor", "none", "-serial", "none", "-audio", "none",
+             "-qmp", f"unix:{sock},server=on,wait=off", "-drive", f"file={disk},format=raw,if=floppy"],
+            stderr=log)
+        try:
+            qmp = Qmp(sock, time.monotonic() + 30, qemu, said)
+            deadline = time.monotonic() + 30
+            while f"EIP={LOADED_AT:08x}" not in qmp.hmp("info registers"):
+                assert time.monotonic() < deadline, "the boot sector never ran"
+                time.sleep(0.1)
+            mon = QmpHmp(qmp)
+            mon.run("cpu 1")
+            assert f"EIP={LOADED_AT:08x}" not in mon.run("info registers")
+            mon.run("cpu 0")
+            assert f"EIP={LOADED_AT:08x}" in mon.run("info registers")
+            qmp.call("quit")
+        finally:
+            qemu.terminate()
+            qemu.wait()
 
 
 def _a_power_off_is_no_reset(tmp_path):
@@ -113,7 +142,12 @@ def _a_power_off_is_no_reset(tmp_path):
 
 def _a_guest_that_never_ends_says_nothing(tmp_path):
     qemu, watcher, out = run_guest(tmp_path, SPIN, "tcg", seconds=3)
-    assert (qemu, watcher, out) == (124, 2, "")
+    assert (qemu, watcher, out) == (TIMED_OUT, 2, "")
+
+
+def _a_qemu_that_cannot_start_says_why(tmp_path):
+    with pytest.raises(AssertionError, match="QEMU exited .*nosuch"):
+        run_guest(tmp_path, SPIN, "nosuch")
 
 
 def _the_rz_test_boot_fails_a_reset(_tmp_path):
@@ -124,12 +158,11 @@ def _the_rz_test_boot_fails_a_reset(_tmp_path):
 
 
 CHECKS = [
-    *((f"a triple fault is a reset with its registers, {accel}",
-       _a_triple_fault_is_a_reset_with_its_registers, accel) for accel in accels()),
     ("an unreadable kernel still leaves the registers", _an_unreadable_kernel_still_leaves_the_registers),
     ("each CPU is read as itself", _each_cpu_is_read_as_itself),
     ("a power-off is no reset", _a_power_off_is_no_reset),
     ("a guest that never ends says nothing", _a_guest_that_never_ends_says_nothing),
+    ("a QEMU that cannot start says why", _a_qemu_that_cannot_start_says_why),
     ("the rz test boot fails a reset", _the_rz_test_boot_fails_a_reset),
 ]
 
@@ -143,4 +176,6 @@ def test_reset_watch(tmp_path):
         own.mkdir()
         body(own, *args)
 
-    assert_rows(check, [(name, (n, *row)) for n, (name, *row) in enumerate(CHECKS)])
+    resets = [(f"a triple fault is a reset with its registers, {accel}",
+               _a_triple_fault_is_a_reset_with_its_registers, accel) for accel in accels()]
+    assert_rows(check, [(name, (n, *row)) for n, (name, *row) in enumerate(resets + CHECKS)])
