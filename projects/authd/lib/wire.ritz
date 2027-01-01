@@ -7,9 +7,10 @@
 # A request that changes the store (AddUser, Passwd, Recover, ChangePhrase)
 # ends in its request id, a u64, which a client that may re-send it draws fresh
 # (ritzlib.service_conn); 0 is none. A request without one reads as id 0,
-# so a client older than ids is still served. The version stays 1, though
-# an authd older than ids refuses one of the first three that carries an id
-# (its reader finds 8 bytes left over): a bump would make it refuse every
+# so a client older than ids is still served. FirstPassword has none: made
+# twice, it is refused the second time. The version stays 1, though an authd
+# older than ids refuses one of the first three that carries an id (its
+# reader finds 8 bytes left over): a bump would make it refuse every
 # request, logins too, and no authd that old ever ran under svcd, so no
 # rollback reaches one.
 # The reader checks every length against what is left before reading it,
@@ -49,6 +50,7 @@ enum RequestKind: u8
     SeatLogin = 8
     CheckSession = 9
     ChangePhrase = 10
+    FirstPassword = 11
 
 # A reply's kind byte.
 enum ReplyKind: u8
@@ -67,6 +69,8 @@ enum ReplyKind: u8
     AddedUnflushed = 13         # Added and Changed, whose save is Saved.Unflushed
     ChangedUnflushed = 14
     Applied = 15
+    FirstPassword = 16
+    FirstPasswordUnflushed = 17
 
 # What authd is asked. Texts view the message they were read from.
 pub enum Request
@@ -80,6 +84,7 @@ pub enum Request
     SeatLogin(StrView, StrView, Option<StrView>)    # name, password, the phrase to choose
     CheckSession(JobId, StrView)                # the asker's own session job, its password
     ChangePhrase(StrView, StrView, u64)         # the asker's password, its new phrase, its id
+    FirstPassword(StrView, StrView)             # name, the password to give it
 
 # Why authd refused a request it understood. Store, hash, entropy and job
 # failures are authd's own trouble and reach a client as Unavailable.
@@ -93,6 +98,7 @@ pub enum Refusal: u8
     NotPermitted = 7
     BadRecoveryCode = 8         # mistyped: a group does not check, or the length is wrong
     BadPhrase = 9               # empty, too long, or with a control byte
+    PasswordKnown = 10          # a first password for an account that has one
 
 impl Refusal
     # The refusal in words, for the user who asked.
@@ -107,6 +113,7 @@ impl Refusal
             NotPermitted => "only an administrator may do that"
             BadRecoveryCode => "the recovery code is mistyped"
             BadPhrase => "not a valid personal phrase"
+            PasswordKnown => "the account has a password already"
 
 # authd's answer. Texts view the message they were read from, or the store
 # they were encoded from.
@@ -124,6 +131,7 @@ pub enum Reply
     NoAccount                   # no account has that name
     NeedPhrase                  # a seat login of an account with no phrase: choose one
     Applied                     # a re-sent change, made already; its first answer was lost
+    FirstPassword(StrView, Saved)   # it is set, and the account's recovery code as printed
 
 # Why a message did not decode.
 pub enum WireError
@@ -211,6 +219,10 @@ impl Request
                 w.put_text(password)?
                 w.put_text(phrase)?
                 w.put_u64(id)
+            FirstPassword(name, new) =>
+                w.header(RequestKind.FirstPassword as u8)
+                w.put_text(name)?
+                w.put_text(new)?
         Ok(w.out)
 
 # The request in `message`; its texts view `message`.
@@ -251,6 +263,9 @@ pub fn decode_request(message: [u8]) -> Result<Request, WireError>
             let password: StrView = r.read_text()?
             let phrase: StrView = r.read_text()?
             Request.ChangePhrase(password, phrase, r.read_request_id()?)
+        FirstPassword =>
+            let name: StrView = r.read_text()?
+            Request.FirstPassword(name, r.read_text()?)
     r.finish()?
     Ok(request)
 
@@ -277,7 +292,8 @@ fn decode_add_user(r: @&Reader) -> Result<Request, WireError>
 
 impl Reply
     # The reply's bytes, or TooLong when a text is past MAX_TEXT. An Added
-    # reply carries a recovery code: the caller wipes the bytes when done.
+    # or FirstPassword reply carries a recovery code: the caller wipes the
+    # bytes when done.
     pub fn encode(self: Reply) -> Result<Vec<u8>, WireError>
         var w = Writer { out: vec_new<u8>() }
         match self
@@ -315,6 +331,11 @@ impl Reply
             NoAccount => w.header(ReplyKind.NoAccount as u8)
             NeedPhrase => w.header(ReplyKind.NeedPhrase as u8)
             Applied => w.header(ReplyKind.Applied as u8)
+            FirstPassword(code, saved) =>
+                match saved
+                    Durable => w.header(ReplyKind.FirstPassword as u8)
+                    Unflushed => w.header(ReplyKind.FirstPasswordUnflushed as u8)
+                w.put_text(code)?
         Ok(w.out)
 
 # The reply in `message`; its texts view `message`.
@@ -352,6 +373,8 @@ pub fn decode_reply(message: [u8]) -> Result<Reply, WireError>
         NoAccount => Reply.NoAccount
         NeedPhrase => Reply.NeedPhrase
         Applied => Reply.Applied
+        FirstPassword => Reply.FirstPassword(r.read_text()?, Saved.Durable)
+        FirstPasswordUnflushed => Reply.FirstPassword(r.read_text()?, Saved.Unflushed)
     r.finish()?
     Ok(reply)
 

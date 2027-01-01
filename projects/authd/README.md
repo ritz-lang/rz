@@ -21,7 +21,7 @@ login's session, sshd's included, out of `/var/lib/authd/` and the image's
 | `lib/callers.ritz` | the names authd serves, and what a client of each may ask |
 | `lib/local.ritz` | a channel served in-process, for the tools and the tests |
 | `lib/system_host.ritz` | the clock, entropy and jobs authd runs on |
-| `src/` | `adduser`, `passwd` and `grant` on a store directory; the service, `login` and `phrase` on Harland |
+| `src/` | the service's daemon, `login`, `phrase` and `first-password` on Harland, and `adduser`, `passwd` and `grant` on a store directory |
 
 ## Logins
 
@@ -91,6 +91,13 @@ adduser prints once. `unlock` gives them back only to the session a login
 created, with its account's password. passwd, and passwd `--recover` with
 the recovery code, seal the same keys under the new password: no data is
 re-encrypted.
+
+An account made for an ssh key alone has a random password and recovery code
+nobody knows. `FirstPassword`, served on `authd.password` to sshd alone,
+gives it new keys and its first password, once: an account whose user has a
+password is refused. Its home stays a plain directory (`HomeKind.Plain`),
+for which no session holds a key. `/bin/first-password` asks for it
+(`projects/prism/docs/ELEVATION.md` §6.1).
 
 ## Tools
 
