@@ -37,10 +37,12 @@ import mm.object { object_reclaim_unmapped }
 import mm.pager { pager_gone }
 import mm.uptr { uptr_check_read }
 import fs.kfs {
-    ExecImage, kfs_exec_image, kfs_flush_pending, kfs_image_exec, kfs_publish_enter,
-    kfs_publish_leave, kfs_save_later, kfs_shutdown,
+    ExecImage, kfs_exec_image, kfs_flush_pending, kfs_image_exec, kfs_image_file,
+    kfs_read_enter, kfs_read_leave, kfs_save_later, kfs_shutdown,
 }
+import sync.epoch { EpochGuard }
 import fs.vfs { O_CREAT }
+import goliath.namespace { StoredFile }
 import goliath.path { GOLIATH_PATH_MAX }
 import syscall.runtime.upath {
     UserPath, resolve_path, user_cstr_raw, user_path_following, user_path_in
@@ -51,7 +53,7 @@ import fs.syscall {
     SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX,
     spawn_stdio_inherit,
     spawn_caps_empty,
-    ImageFile, fs_image_file, fs_open_image, fs_settle_parked,
+    fs_open_image, fs_settle_parked,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
     fs_process_give_stdio, fs_ends_here, fs_gives_stdio_here,
     fs_procs_irqsave, fs_current_table,
@@ -536,16 +538,16 @@ struct FoundProgram
 
 # The shipped image's program at `path`, resolved into `name`, for this AP's
 # process, whose namespace reaches it. None when the BSP must look, which
-# then also reports any error of the path.
+# then also reports any error of the path. The program outlives the read of
+# the tree that found it (fs/kfs.ritz kfs_image_file).
 fn image_program(path: StrView, name: [u8]) -> Option<FoundProgram>
-    if not kfs_publish_enter()
-        return None
-    let found: Option<FoundProgram> = image_program_in_gate(path, name)
-    kfs_publish_leave()
+    let read: EpochGuard = kfs_read_enter()
+    let found: Option<FoundProgram> = look_up_program(path, name)
+    kfs_read_leave(read)
     found
 
-# image_program inside the publication gate, where nothing allocates.
-fn image_program_in_gate(path: StrView, name: [u8]) -> Option<FoundProgram>
+# image_program during the read of the tree, where nothing allocates.
+fn look_up_program(path: StrView, name: [u8]) -> Option<FoundProgram>
     let program: StrView = match resolve_path(path, name)
         Ok(p) => p
         Err(_) => return None
@@ -1216,25 +1218,24 @@ fn open_path(ptr: u64, len: u64, flags: i32, mode: u32) -> i64
 
 # An open on an AP, for flags that only read: the new fd when the path is a
 # file of the shipped image, None when the BSP must make the open, which
-# then also reports any error of the path. The gate covers the walk and the
-# new fd's row, both of which the BSP reads or changes with the gate closed.
+# then also reports any error of the path. The fd's row is added once the
+# read of the tree is over, which the file outlives (fs/kfs.ritz
+# kfs_image_file).
 fn open_image_here(pid: u32, ptr: u64, len: u64, flags: i32) -> Option<i64>
-    if not kfs_publish_enter()
-        return None
-    let opened: Option<i32> = match image_file_of(pid, ptr, len)
-        Some(file) => fs_open_image(file, flags)
-        None => None
-    kfs_publish_leave()
-    Some(opened? as i64)
+    let read: EpochGuard = kfs_read_enter()
+    let found: Option<StoredFile> = image_file_of(pid, ptr, len)
+    kfs_read_leave(read)
+    let file: StoredFile = found?
+    Some(fs_open_image(@file, flags)? as i64)
 
 # The shipped file the caller's path names and its namespace lets it read.
-fn image_file_of(pid: u32, ptr: u64, len: u64) -> Option<ImageFile>
+fn image_file_of(pid: u32, ptr: u64, len: u64) -> Option<StoredFile>
     var path_buf: [GOLIATH_PATH_MAX]u8
     let path: StrView = match user_path_following(ptr, len, Follow.Last, @path_buf)
         Ok(p) => p
         Err(_) => return None
     match cap_ns_view(pid, path, CAP_RIGHT_READ)
-        Reached => fs_image_file(path)
+        Reached => kfs_image_file(path)
         Passage => None
         Outside => None
 

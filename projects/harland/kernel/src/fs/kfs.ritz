@@ -69,9 +69,8 @@ import goliath.namespace {
     namespace_write_draft, namespace_write_mode, namespace_write_borrowed, namespace_mkdir,
     namespace_mkdir_mode, namespace_list, namespace_store,
     namespace_stat, namespace_chmod, namespace_chmod_file, namespace_first_link, namespace_readlink,
-    LinkHit,
-    namespace_set_publish, namespace_resolve, namespace_dir_entry, NsStat, namespace_hold,
-    namespace_unhold
+    LinkHit, StoredFile, namespace_file, namespace_hold, namespace_unhold,
+    namespace_set_may_change, namespace_set_writer, namespace_resolve, namespace_dir_entry, NsStat
 }
 import goliath.switch_point { switch_points_call }
 import proc.switch_point { kernel_switch_point }
@@ -81,7 +80,8 @@ import goliath.path { GOLIATH_PATH_MAX }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String }
 import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
-import fs.publish { LiveGate }
+import fs.epoch { Limbo }
+import sync.epoch { EpochGuard }
 import fs.file_gens { FileGens, FileStamp }
 import fs.held_file { HeldFile, HeldFiles }
 import fs.path_stats { PathStats, PathAnswer }
@@ -173,6 +173,27 @@ fn kfs_free(ctx: *u8, p: *u8, len: i64) -> i32
 fn kfs_allocator() -> Allocator
     Allocator { ctx: null, alloc: kfs_alloc, free: kfs_free }
 
+# The runtime tree's memory. What the tree frees waits in g_limbo until no AP
+# can still be reading it (fs/epoch.ritz).
+fn tree_alloc(ctx: *u8, len: i64) -> *u8
+    g_limbo.reclaim()
+    kfs_alloc(ctx, len)
+
+# A full limbo means an AP has been in one read for LIMBO_BLOCKS frees: its
+# CPU is stopped, by the host. The read posts and waits for nothing, so it
+# ends when the CPU runs again (docs/SMP_USER.md §2, the two drains).
+# -1 for null, as the heap answers it; the heap checks the rest when the block
+# leaves the limbo, and logs what it refuses.
+fn tree_free(ctx: *u8, p: *u8, len: i64) -> i32
+    if p == null
+        return -1
+    while not g_limbo.retire(span_from_ptr<u8>(p, len))
+        cpu_pause()
+    0
+
+fn tree_allocator() -> Allocator
+    Allocator { ctx: null, alloc: tree_alloc, free: tree_free }
+
 # Result<(), Errno> as the i32 the syscalls return
 fn kfs_rc(r: Result<(), Errno>) -> i32
     match r
@@ -222,14 +243,12 @@ var g_kfs_fault_persist: bool = false
 var g_kfs_fault_sync: bool = false
 # The file clock (kfs_clock), started past the image when it mounts.
 var g_kfs_clock: FileClock = FileClock { base: 0, last: 0 }
-# The publication gate of the runtime tree (docs/SMP_USER.md §2), keyed by
-# its store: a fork shares the store, so it takes that gate. The table of
-# the pool's paths (g_pool_paths) changes inside it too. Zero is published,
-# keyed to no store; kfs_init names the store.
-var g_live: LiveGate
+# What the runtime tree has freed and an AP may still be reading
+# (docs/SMP_USER.md §2, "Reading the runtime tree"). kfs_init starts it.
+var g_limbo: Limbo
 # What an AP answers for the pools without reaching them (docs/SMP_USER.md
 # §2 "Pool files", "Pool paths"): the generation of each file, the copies
-# fds hold, and what paths name, changed inside g_live's gate.
+# fds hold, and what paths name.
 # The table is made on the BSP at the first path kept, null until then.
 var g_pool_gens: FileGens
 var g_pool_held: HeldFiles
@@ -240,54 +259,25 @@ var g_pool_names: u64 = 0
 # from the RAM size.
 var g_ram: RamMounts
 
-# BSP side of the gate. An AP never calls this: the gate's depth and the
-# store's reference counts are plain words. Interrupts stay on, as
-# they do for every other BSP wait; a live commit is process context,
-# not an IRQ. A nested call finds no reader inside and does not wait.
-# The wait does not serve the mailbox: a drain, the stated exception to the
-# wait rule (docs/SMP_USER.md §2). An AP inside the gate never posts and
-# waits and takes no lock the BSP holds here, so the count falls on its own.
-fn kfs_store_begin(store: *MemoryBlobStore)
-    if cpu_index() != BSP_CPU
-        unreachable("an AP closed the publication gate")
-    g_live.begin(store)
-    while g_live.readers(store) != 0
-        cpu_pause()
-
-fn kfs_publish_begin(ns: *Namespace)
-    kfs_store_begin(namespace_store(ns))
-
-fn kfs_publish_end(ns: *Namespace)
-    g_live.end(namespace_store(ns))
-
-# Whether this CPU may change the runtime tree: only the BSP does. An AP's
+# Whether this CPU may change the runtime tree: only the BSP does, and a
+# change on an AP stops the kernel (goliath's namespace_set_writer). An AP's
 # walk scans a wide directory rather than keep a names index for it, which
-# would change the store under the BSP and allocate inside the publication
-# gate, where nothing may (docs/SMP_USER.md §2, the two drains).
+# would change the store under the BSP and allocate during the read, where
+# nothing may (docs/SMP_USER.md §2, the two drains).
 fn kfs_may_change() -> bool
     cpu_index() == BSP_CPU
 
-# An AP's Stat, Lstat or Readlink walks the runtime tree. False when its
-# gate is closed: the caller forwards, and no count is held. A walk that
-# needs the pool itself is Again (kfs_pool_*): the caller forwards then too.
-# The BSP does not call this. Its own walks are exclusive with its own
-# commits because the kernel does not preempt itself.
-pub fn kfs_publish_enter() -> bool
-    g_live.enter()
+# An AP begins to read the runtime tree: what the tree frees from here on
+# stays readable until kfs_read_leave. Between the two the AP allocates
+# nothing, takes no lock and waits for no CPU. A walk the BSP's changes keep
+# overtaking, or one that needs the pool itself, is Again, and the caller
+# forwards. The BSP needs neither call: nothing runs beside its own walks.
+pub fn kfs_read_enter() -> EpochGuard
+    g_limbo.epochs.enter(cpu_index())
 
-# Pairs with a kfs_publish_enter that returned true.
-pub fn kfs_publish_leave()
-    g_live.leave()
-
-# Keep every AP out of the gate until kfs_aps_in, and wait for those inside
-# to leave: the BSP, before it reads what an AP changes only in there, which
-# is another process's fd table (fs/syscall.ritz fs_open_image). It must not
-# park in between.
-pub fn kfs_aps_out()
-    kfs_store_begin(@g_kfs_store)
-
-pub fn kfs_aps_in()
-    g_live.end(@g_kfs_store)
+# The read is over: no pointer into the tree is kept.
+pub fn kfs_read_leave(g: EpochGuard)
+    g_limbo.epochs.leave(cpu_index(), g)
 
 # Start the kernel namespace: the runtime tree the initramfs loads into.
 # The storage device's pool is NOT opened here. kfs_mount attaches it, either at boot (StorageMode.Plain) or once
@@ -307,10 +297,11 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
     g_ram = RamMounts.new(pmm_get_total_pages() * PAGE_SIZE)
     if older == OlderSubtree.Home
         klog("kfs: home-mount: /var and /home both persist; an older pool goes under /home\n")
-    g_kfs_store = memory_store_new_in(kfs_allocator())
+    g_limbo.start(kfs_allocator())
+    g_kfs_store = memory_store_new_in(tree_allocator())
     g_kfs_ns = namespace_new(@g_kfs_store)
-    g_live = LiveGate.new(@g_kfs_store)
-    namespace_set_publish(kfs_publish_begin, kfs_publish_end, kfs_may_change)
+    namespace_set_may_change(kfs_may_change)
+    namespace_set_writer(kfs_may_change)
     switch_points_call(Some(kernel_switch_point))
     g_kfs_initialized = true
     if namespace_exists(@g_kfs_ns, "/") == false
@@ -862,18 +853,20 @@ fn staged_commit_due() -> bool
         Some(p) => p.commit_due(SAVE_WINDOW_NS)
         None => false
 
-# Whether a pool has work due for the pools' thread. The BSP's timer tick
-# asks.
+# Whether the pools' thread has work due: a pool's, or a block of the runtime
+# tree that waited on an AP's read and nothing has freed since. The BSP's
+# timer tick asks.
 pub fn kfs_work_due() -> bool
-    storage_work_due() or staged_commit_due()
+    g_limbo.waits() > 0 or storage_work_due() or staged_commit_due()
 
-# What the pools have due, a turn of their thread (fs/pool_thread.ritz):
-# the root pool's commit; then the storage pool's owed homes lock
-# (kfs_homes_lock_later), its open group's commit, the
+# What is due, a turn of the pools' thread (fs/pool_thread.ritz): the
+# runtime tree's freed blocks; the root pool's commit; then the storage
+# pool's owed homes lock (kfs_homes_lock_later), its open group's commit, the
 # next scrub step (Persist.scrub_later) and a step of sealing an open
 # home's records again (Persist.reseal_later). The pool reports a step that
 # fails; one the deep stack turned away stays due.
 pub fn kfs_work()
+    g_limbo.reclaim()
     if staged_commit_due()
         staged_commit()
     if not storage_work_due()
@@ -1311,7 +1304,8 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
 # The trees userspace sees, as a LinkTable: each path is looked up in the
 # tree it routes to, the pool when it is mounted. A link the pool holds is
 # kept in `target`, which the hit views; an AP reads what is kept of the
-# pool's paths (kept_link), so it must be inside the publication gate.
+# pool's paths (kept_link). A link of the runtime tree is viewed where it
+# lies, so an AP looks one up between kfs_read_enter and kfs_read_leave.
 struct KfsLinks
     mounts: Mounts
     target: SecretBytes
@@ -1326,7 +1320,9 @@ impl LinkTable for KfsLinks
                 let ns: *Namespace = kfs_get()
                 if ns == 0 as *Namespace
                     return Ok(None)
-                Ok(namespace_first_link(ns, path, follow_last))
+                match namespace_first_link(ns, path, follow_last)
+                    Ok(hit) => Ok(hit)
+                    Err(_) => Err(LinkError.Unread)
             Sys => Ok(None)
 
 impl KfsLinks
@@ -1357,8 +1353,9 @@ impl KfsLinks
 
 # `path` (absolute and normal) with its links followed as `follow` says,
 # into `buf`; the view is `buf`'s. Loop past LINKS_MAX links, NameTooLong
-# when a spliced path does not fit, Acces in a locked home, Again when the
-# path reaches the pool from an AP (forward the call).
+# when a spliced path does not fit, Acces in a locked home, Again when an AP
+# must forward the call: the path reaches the pool, or the runtime tree kept
+# changing under the walk.
 pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
     var links: KfsLinks = KfsLinks { mounts: kfs_mounts(), target: SecretBytes.empty() }
     match resolve_links(@&links, path, follow, buf)
@@ -1408,8 +1405,8 @@ pub fn kfs_symlink(path: StrView, target: StrView) -> Result<(), Errno>
 
 # The target of the link at `path` (readlink(2)), copied into `buf`: the
 # view is `buf`'s. Inval for a file or directory, NoEnt when nothing is
-# there, NameTooLong when it does not fit `buf`, Again from an AP for a
-# link in the pool.
+# there, NameTooLong when it does not fit `buf`, Again when an AP must
+# forward the call, as for kfs_resolve.
 pub fn kfs_readlink(path: StrView, buf: [u8]) -> Result<StrView, Errno>
     if kfs_is_durable(path)
         let target: SecretBytes = pool_at(path)?.read_link(path)?
@@ -1712,25 +1709,20 @@ pub fn kfs_pool_stat_handle(tree: Tree, h: @FileHandle) -> Result<NsStat, Errno>
 # A pool is about to change, under its save gate: end what is kept of the
 # part that does. Files of the two pools, and of a staged clone and the
 # system it is cloned from, may share a number: a change to one then ends
-# the other's copies too, which costs a forwarded call. The publication
-# gate is closed only when a kept path goes.
+# the other's copies too, which costs a forwarded call.
 pub fn pool_changing(change: PoolChange)
     match change
         File(n) => g_pool_gens.changed(n)
         Name(path) =>
             g_pool_names += 1
-            if g_pool_paths != null and g_pool_paths.touches(path)
-                kfs_store_begin(@g_kfs_store)
+            if g_pool_paths != null
                 g_pool_paths.forget(path)
-                g_live.end(@g_kfs_store)
         Everything =>
             g_pool_gens.changed_every()
             g_pool_held.wipe_every()
             g_pool_names += 1
             if g_pool_paths != null
-                kfs_store_begin(@g_kfs_store)
                 g_pool_paths.forget_every()
-                g_live.end(@g_kfs_store)
 
 # How many times the pool's names have changed: kfs_pool_keep's `names`.
 pub fn kfs_pool_names() -> u64
@@ -1757,9 +1749,7 @@ pub fn kfs_pool_keep(path: StrView, st: Result<NsStat, Errno>, names: u64)
                 return
     if g_pool_paths == null and not make_pool_paths()
         return
-    kfs_store_begin(@g_kfs_store)
     g_pool_paths.keep(path, answer, g_pool_gens.stamp(file))
-    g_live.end(@g_kfs_store)
 
 # The path table, empty: false when the heap has no room for it.
 fn make_pool_paths() -> bool
@@ -1768,20 +1758,20 @@ fn make_pool_paths() -> bool
     if room == null
         return false
     span_from_ptr<u8>(room, bytes as i64).zero()
-    kfs_store_begin(@g_kfs_store)
+    # Zeroed before an AP can see it.
+    fence()
     g_pool_paths = room as *PathStats
-    g_live.end(@g_kfs_store)
     true
 
 # What the pool path `path` names, as kept: None when the pool must be
-# asked. An AP calls it inside the publication gate.
+# asked. Any CPU.
 fn kept_answer(path: StrView) -> Option<PathAnswer>
     if g_pool_paths == null
         return None
     g_pool_paths.find(path, @g_pool_gens)
 
-# kfs_pool_stat of `path` from what is kept, for an AP inside the
-# publication gate: None when the call must be forwarded.
+# kfs_pool_stat of `path` from what is kept, for an AP: None when the call
+# must be forwarded.
 pub fn kfs_pool_kept(path: StrView) -> Option<Result<NsStat, Errno>>
     match kept_answer(path)?
         Found(st) => Some(Ok(st))
@@ -1988,20 +1978,27 @@ pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     let bytes: [u8] = memory_store_get_span(namespace_store(ns), @id)
     Ok(ExecImage { ptr: bytes.ptr, len: bytes.len as u64, owned: false, blob: Some(id), held: true })
 
-# The bytes of the shipped image's program at `path` (absolute, its links
-# followed), or None for what only kfs_exec_image finds or refuses: any other
-# path, a missing name. An AP calls it inside the publication gate. It
-# allocates nothing. The image never changes once a process runs, so no fd
-# has newer bytes, and these stay where they are: the image holds nothing.
-pub fn kfs_image_exec(path: StrView) -> Option<ExecImage>
+# The shipped image's file at `path` (absolute, its links followed), or None
+# for what only the BSP opens: any other path, a directory, a missing name.
+# An AP calls it during a read of the tree; it allocates nothing. The file
+# outlives that read: nothing changes the image once a process runs, so the
+# tree's own reference keeps the bytes where they are for good.
+pub fn kfs_image_file(path: StrView) -> Option<StoredFile>
     let ns: *Namespace = kfs_get()
     if ns == null or not route_is_image(path) or kfs_is_durable(path)
         return None
-    let id: BlobId = namespace_resolve(ns, path)
-    if blob_id_is_zero(@id)
-        return None
-    let bytes: [u8] = memory_store_get_span(namespace_store(ns), @id)
-    Some(ExecImage { ptr: bytes.ptr, len: bytes.len as u64, owned: false, blob: Some(id), held: false })
+    match namespace_file(ns, path)
+        Ok(found) => Some(found)
+        Err(_) => None
+
+# kfs_image_file's bytes, as a program. No fd has newer ones, and the image
+# holds nothing. None for what only kfs_exec_image finds or refuses.
+pub fn kfs_image_exec(path: StrView) -> Option<ExecImage>
+    let file: StoredFile = kfs_image_file(path)?
+    Some(ExecImage {
+        ptr: file.bytes.ptr, len: file.bytes.len as u64, owned: false, blob: Some(file.id),
+        held: false
+    })
 
 # What `live` holds now, copied into the kernel heap (TooBig past EXEC_MAX).
 fn live_exec_image(live: @&LiveFile) -> Result<ExecImage, Errno>

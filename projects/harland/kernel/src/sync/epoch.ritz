@@ -6,9 +6,9 @@
 #           2. read; never sleep, and keep no pointer past the leave.
 #           3. leave: put back what the word held.
 #   writer: 1. unlink the memory, so no new reader finds it.
-#           2. epoch_retire: move the global epoch on, and keep the epoch
+#           2. retire: move the global epoch on, and keep the epoch
 #              that ended with the memory.
-#           3. reuse the memory once epoch_passed says so.
+#           3. reuse the memory once every read under way began later.
 #
 # A reader that could have found the memory loaded the global epoch before
 # step 2 moved it, so its word is at most the retired epoch until it leaves.
@@ -22,12 +22,19 @@ import arch.x86_64.cpu_map { MAX_CPUS, cpus_present }
 
 extern fn cpu_index() -> i32
 
-# The epoch readers enter now, less one: zeroed memory is a valid start.
-var g_epoch: u64 = 0
-# The epoch each CPU's outermost read entered, by CPU index; 0 for none.
-var g_reading: [MAX_CPUS]u64
+const LINE_WORDS: i64 = 8       # a cache line, so that no two CPUs' marks share one
 
-# What epoch_enter found: give it back to epoch_leave.
+# One CPU's read: the epoch its outermost enter took, 0 when it is not reading.
+struct ReadMark
+    epoch: u64
+    pad: [LINE_WORDS - 1]u64
+
+# The epochs of one structure's readers. Zeroed memory is a valid start.
+pub struct Epochs
+    ended: u64                  # the epochs that ended; readers enter the next
+    marks: [MAX_CPUS]ReadMark
+
+# What enter found: give it back to leave.
 pub struct EpochGuard
     held: u64
 
@@ -35,26 +42,59 @@ pub struct EpochGuard
 pub struct Retired
     epoch: u64
 
-# This CPU reads lock-free structures until epoch_leave. It must not sleep
-# or change CPU in between.
+impl Epochs
+    # No CPU reads yet.
+    pub fn start(self: @&Epochs)
+        self.ended = 0
+        for cpu in 0..MAX_CPUS as i64
+            self.marks[cpu].epoch = 0
+
+    # CPU `cpu` reads until leave. It must not sleep or change CPU in between.
+    pub fn enter(self: @&Epochs, cpu: i32) -> EpochGuard
+        let word: *u64 = @self.marks[cpu].epoch
+        let held: u64 = atomic_load(word)
+        if held == 0
+            atomic_xchg(word, atomic_load(@self.ended) + 1)
+        EpochGuard { held: held }
+
+    pub fn leave(self: @&Epochs, cpu: i32, g: EpochGuard)
+        atomic_store(@self.marks[cpu].epoch, g.held)
+
+    # The caller has unlinked some memory: the stamp to keep with it.
+    pub fn retire(self: @&Epochs) -> Retired
+        Retired { epoch: atomic_fetch_add(@self.ended, 1) + 1 }
+
+    # The epoch every read under way began in or after. Memory retired before
+    # it is out of every reader's hands.
+    pub fn oldest_read(self: @Epochs) -> u64
+        var oldest: u64 = atomic_load(@self.ended) + 1
+        for cpu in 0..cpus_present() as i64
+            let reading: u64 = atomic_load(@self.marks[cpu].epoch)
+            if reading != 0 and reading < oldest
+                oldest = reading
+        oldest
+
+impl Retired
+    # Whether no reader can still hold the memory, given an oldest_read taken
+    # after it was retired.
+    pub fn is_before(self: @Retired, oldest: u64) -> bool
+        self.epoch < oldest
+
+# The kernel's own lock-free structures (proc/pidmap.ritz) share these.
+var g_epochs: Epochs
+
+# This CPU reads them until epoch_leave. It must not sleep or change CPU in
+# between.
 pub fn epoch_enter() -> EpochGuard
-    let word: *u64 = @g_reading[cpu_index()]
-    let held: u64 = atomic_load(word)
-    if held == 0
-        atomic_xchg(word, atomic_load(@g_epoch) + 1)
-    EpochGuard { held: held }
+    g_epochs.enter(cpu_index())
 
 pub fn epoch_leave(g: EpochGuard)
-    atomic_store(@g_reading[cpu_index()], g.held)
+    g_epochs.leave(cpu_index(), g)
 
 # The caller has unlinked some memory: the stamp to keep with it.
 pub fn epoch_retire() -> Retired
-    Retired { epoch: atomic_fetch_add(@g_epoch, 1) + 1 }
+    g_epochs.retire()
 
 # No reader can still hold memory retired at `r`.
 pub fn epoch_passed(r: Retired) -> bool
-    for cpu in 0..cpus_present()
-        let reading: u64 = atomic_load(@g_reading[cpu])
-        if reading != 0 and reading <= r.epoch
-            return false
-    true
+    r.is_before(g_epochs.oldest_read())

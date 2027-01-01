@@ -20,18 +20,22 @@ Each rule names entry functions and a function none of them may reach:
   they interrupted: it may not end it, on its own stack either. One that did
   would also leave the NMI stub without its IRETQ (isr_stubs.s isr_stub_2):
   the CPU's next NMI would be taken for nested in it and lost.
-- Stat, Lstat, Readlink and an Open's look for a shipped file
+- Stat, Lstat, Readlink, FirstLink and an Open's look for a shipped file
   (image_file_of) run on the caller's CPU, an AP too
-  (syscall/callsite.ritz), inside the publication gate, where nothing
-  allocates: a kalloc may wait for the BSP, which waits for the gate's
-  readers (docs/SMP_USER.md section 2). So their path stays on the stack:
+  (syscall/callsite.ritz), during a read of the runtime tree, where nothing
+  allocates: a kalloc may wait for the BSP, which may be waiting for that
+  read (docs/SMP_USER.md section 2, "two drains"). So their path stays on the stack:
   user_path_in, which puts it on the heap, is for the calls the BSP serves.
+
+Those calls' walks are each a read of the tree: READERS call kfs_read_enter
+and kfs_read_leave themselves. A walk outside the two finds blocks the BSP
+has already freed, which no answer shows until one is used again.
 
 This reads the linked binary's direct calls and jumps, so a path that grows
 fails whichever compiler built the kernel. Calls through a pointer are not
 followed.
 
-    check_call_paths.py BINARY    exit 0 clean, 1 a path found, 2 error
+    check_call_paths.py BINARY    exit 0 clean, 1 a path or an open walk found, 2 error
 """
 
 import re
@@ -50,13 +54,19 @@ class Rule(NamedTuple):
 
 RULES = (
     Rule(("irq_handler",), "sys_exit_impl", "an IRQ handler runs a process's exit"),
-    Rule(("sys_stat_handler", "sys_lstat_handler", "sys_readlink_handler", "image_file_of"),
-         "user_path_in", "a call an AP runs inside the publication gate puts its path on the heap"),
+    Rule(("sys_stat_handler", "sys_lstat_handler", "sys_readlink_handler", "sys_first_link_handler",
+          "image_file_of"),
+         "user_path_in", "a call an AP makes during a read of the runtime tree puts its path on the heap"),
     Rule(("exception_handler",), "sys_exit_impl", "a fault exits on the handler's stack with interrupts off",
          through=("exit_on_own_stack",)),
     Rule(("cpu_event_handler",), "exit_on_own_stack", "an NMI or #MC ends the process it interrupted"),
     Rule(("cpu_event_handler",), "sys_exit_impl", "an NMI or #MC runs a process's exit"),
 )
+
+# What walks the runtime tree on an AP, and the calls that keep what it finds.
+READERS = ("stat_path", "sys_readlink_handler", "sys_first_link_handler", "open_image_here",
+           "image_program")
+BRACKET = ("kfs_read_enter", "kfs_read_leave")
 
 _FN = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 _CALL = re.compile(r"\b(?:call|jmp)\w*\s+[0-9a-f]+ <([^>+]+)>")
@@ -89,16 +99,27 @@ def named(symbol: str, name: str) -> bool:
     return symbol == name or symbol.startswith(name + "__")
 
 
+def symbols(graph: Dict[str, Set[str]], name: str) -> List[str]:
+    """The binary's functions called `name`. NoEntry when it has none."""
+    found = sorted(s for s in graph if named(s, name))
+    if not found:
+        raise NoEntry(name)
+    return found
+
+
+def open_walks(graph: Dict[str, Set[str]]) -> List[Tuple[str, str]]:
+    """Each (reader, call of BRACKET it does not make)."""
+    return [(fn, call) for reader in READERS for fn in symbols(graph, reader)
+            for call in BRACKET if not any(named(c, call) for c in graph[fn])]
+
+
 def banned_paths(graph: Dict[str, Set[str]], rule: Rule) -> List[List[str]]:
     """The shortest call path from the rule's entries to each banned
     function they reach, not past the rule's `through`. NoEntry when an
     entry is not in the binary."""
     starts: List[str] = []
     for entry in rule.entries:
-        found = sorted(s for s in graph if named(s, entry))
-        if not found:
-            raise NoEntry(entry)
-        starts.extend(found)
+        starts.extend(symbols(graph, entry))
     came_from: Dict[str, str] = {s: "" for s in starts}
     queue = deque(starts)
     paths: List[List[str]] = []
@@ -130,17 +151,15 @@ def main(argv: List[str]) -> int:
         print(f"check_call_paths: objdump failed on {argv[1]}: {e}", file=sys.stderr)
         return 2
     graph = call_graph(dis)
-    failed = False
-    for rule in RULES:
-        try:
-            paths = banned_paths(graph, rule)
-        except NoEntry as e:
-            print(f"check_call_paths: {argv[1]} has no {e}", file=sys.stderr)
-            return 2
-        for path in paths:
-            print(f"FAIL: {rule.what}: {' -> '.join(path)}")
-        failed = failed or bool(paths)
-    if failed:
+    try:
+        fails = [f"{rule.what}: {' -> '.join(path)}" for rule in RULES for path in banned_paths(graph, rule)]
+        fails += [f"{fn} walks the runtime tree without {call}" for fn, call in open_walks(graph)]
+    except NoEntry as e:
+        print(f"check_call_paths: {argv[1]} has no {e}", file=sys.stderr)
+        return 2
+    for fail in fails:
+        print(f"FAIL: {fail}")
+    if fails:
         return 1
     print(f"check_call_paths: {argv[1]}: no entry reaches what its rule bans")
     return 0
