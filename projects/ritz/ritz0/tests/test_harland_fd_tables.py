@@ -1492,7 +1492,7 @@ fn main() -> i32
         return 4
     match fs_pipe_open()
         Ok(ends) =>
-            if ends.read != 4 or not fs_seek_is_local(4, 2) or fs_flags_are_local(4)
+            if ends.read != 4 or not fs_seek_is_local(4, 2) or not fs_flags_are_local(4)
                 return 5
         Err(_) => return 5
     if fs_process_start(2) != 0
@@ -1514,7 +1514,7 @@ fn main() -> i32
 
 SEEK_LOCAL_CLAIMS = {1: "init gets a table", 2: "init opens /a", 3: "its own file is local",
                      4: "the console and a number that is no fd are local",
-                     5: "a pipe has no position, and its flags are the BSP's", 6: "a child gets a table",
+                     5: "a pipe has no position, and any CPU may touch its flags", 6: "a child gets a table",
                      7: "the child's stdin is init's /a", 8: "a file two processes hold is the BSP's",
                      9: "it is local again once the child has exited", 10: "exit leaks nothing"}
 
@@ -1692,9 +1692,9 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     # ambient capabilities: the kernel grants what it holds
     # (both image spawns share spawn_image; the pinned one names a home,
     # a home)
-    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, 0)" in _fn(PROCESS, "process_spawn_image")
+    assert "spawn_image(image, arg0, arg1, PROC_BSP_CPU, ImageGift.Nothing)" in _fn(PROCESS, "process_spawn_image")
     image = " ".join(_fn(PROCESS, "spawn_image").split())
-    assert "spawn_child_begin( parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), ChildJob.Inherited)" in image
+    assert "spawn_child_begin( parent_pid, ChildCaps.Kernel, gift_stdio(gift), spawn_caps_empty(), ChildJob.Inherited)" in image
     assert begin.index("if kind == ChildCaps.Inherit") < begin.index("cap_inherit_ambient(")
     assert begin.index("spawn_seed_caps(") < begin.index("cap_inherit_ambient("), "seeds precede inheritance"
     # every failure after the child exists gives its slot back, the

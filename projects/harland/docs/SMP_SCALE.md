@@ -289,20 +289,29 @@ card splits heap_used by use so this can be confirmed.
 
 ### 4.2 Pipes, ptys and channels as objects any CPU may touch
 
-Today they are BSP rows (`MAX_CHANNELS` = 256). The new rule:
+Each is an object with its own leaf lock (SMP_USER.md section 2, "The leaf
+locks"), and its calls run on the caller's CPU:
 
 - A **pipe** is a ring with a leaf lock: a writer and a reader on
-  different CPUs each take the lock briefly and wake the other through the
-  atomic wakes of SMP_USER.md section 4. Single-producer,
-  single-consumer pipes get a lock-free SPSC fast path.
+  different CPUs wake each other through the atomic wakes of SMP_USER.md
+  section 4. Each side writes its own count, so a side with one fd takes no
+  lock, and one with several takes that side's.
 - A **pty** follows the same rule. Line discipline runs under the pty's
   lock, on the writer's CPU.
-- **Channels** are slab-allocated objects, found through the caller's cap
-  table, with leaf locks. The fixed tables and their limits go away; the
-  limit becomes memory and a per-process quota.
-- **shm** regions are refcounted objects. Mapping one is an address-space
-  change on the mapper's own CPU, and unmapping uses owner-side unmap
-  (SMP_USER.md section 3).
+- **Channels** are objects on the kernel heap, found through the caller's
+  cap table, with leaf locks. There is no fixed table: the limit is memory
+  and a quota of 256 per process that makes them.
+- **shm** regions are refcounted objects, their rows under one leaf lock.
+  Mapping one is an address-space change on the mapper's own CPU, and
+  unmapping uses owner-side unmap (SMP_USER.md section 3).
+
+Dropping a capability's last handle still ends on the BSP (`after_drop`), so
+IpcClose, CapClose and CapRevoke forward.
+
+`storeprobe`'s `pipe-pingpong` row (one byte to another CPU and back, KVM,
+4 CPUs, a host under load) had a median of 41.2 µs with pipe calls forwarded
+and has 11.3 µs without; 20,000 round trips forwarded 42,002 calls and now
+forward none.
 
 ### 4.3 Process lifecycle off the BSP
 

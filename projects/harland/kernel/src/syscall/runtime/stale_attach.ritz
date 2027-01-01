@@ -7,7 +7,8 @@
 # but the waits that collect these records run on the caller's own CPU
 # (DrvIrqWait, DrvNotifyWait and ShmWait are SYS_LOCAL). So on an AP the
 # process is carried to the BSP for the drops and back, as a forwarded
-# syscall is (SMP_USER.md §2 "Which syscalls run on the AP").
+# syscall is (SMP_USER.md §2 "Which syscalls run on the AP"). A ShmMap of a
+# retired object drops its handle the same way.
 
 import cap.types { CapEntry, CapHandle, CAP_TYPE_SHM, cap_handle_init }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_revoke }
@@ -29,18 +30,34 @@ const HANDLE_GENERATION_SHIFT: u64 = 32
 # `event` is an ATTACH for a shm object `pid` holds a handle to, and that
 # object is retired.
 fn retired_attach(pid: u32, event: WaitEvent) -> bool
-    if (event.bits & EVENT_ATTACH) == 0
-        return false
+    (event.bits & EVENT_ATTACH) != 0 and names_retired(pid, event.handle)
+
+# Packed handle `packed` of `pid` names a shm object that is retired.
+fn names_retired(pid: u32, packed: u64) -> bool
     let table: *CapTable = cap_table_get(pid)
     if table == null
         return false
-    let entry: *CapEntry = cap_table_lookup(table, handle_of(event))
+    let entry: *CapEntry = cap_table_lookup(table, unpacked(packed))
     entry != null and entry.cap_type == CAP_TYPE_SHM and not shm_live(entry.object_id)
 
-fn handle_of(event: WaitEvent) -> CapHandle
-    let index: u32 = (event.handle & HANDLE_INDEX_MASK) as u32
-    let generation: u32 = (event.handle >> HANDLE_GENERATION_SHIFT) as u32
+fn unpacked(packed: u64) -> CapHandle
+    let index: u32 = (packed & HANDLE_INDEX_MASK) as u32
+    let generation: u32 = (packed >> HANDLE_GENERATION_SHIFT) as u32
     cap_handle_init(index, generation)
+
+# Revoke `pid`'s shm handle `packed` if its object is retired, on the BSP: the
+# cleanup for an app that exited before the service mapped its exchange
+# (RING1_DRIVER.md "Grants").
+pub fn drop_if_retired(pid: u32, packed: u64)
+    if not names_retired(pid, packed)
+        return
+    let away: bool = cpu_index() != PROC_BSP_CPU
+    if away
+        sched_forward()
+    if names_retired(pid, packed)
+        cap_revoke(cap_table_get(pid), unpacked(packed))
+    if away
+        sched_return_home()
 
 # Revoke the handle of each retired ATTACH among the records `got` copied out
 # for process `pid`, on the BSP: a caller on an AP goes there for them and
@@ -58,6 +75,6 @@ pub fn drop_retired_attaches(pid: u32, got: @Collected)
     for i in 0..got.count
         let event: WaitEvent = got.events[i as i32]
         if retired_attach(pid, event)
-            cap_revoke(cap_table_get(pid), handle_of(event))
+            cap_revoke(cap_table_get(pid), unpacked(event.handle))
     if away
         sched_return_home()

@@ -17,7 +17,8 @@
 #   master read    the slave's output and echo, in order
 #                  Ok(0) once no slave fd is left (the program exited)
 #                  Err(Again) when there is nothing yet
-#   master write   typed input for the slave; always taken whole
+#   master write   typed input for the slave: Ok(n), up to PTY_HOLD_BYTES of it
+#                  a call (the caller comes back with the rest)
 #                  Err(Io) once no slave fd is left
 #   slave read     the line discipline's view: a line (canonical) or a byte
 #                  (raw), Ok(0) at an end of input; Ok(0) once no master fd
@@ -29,14 +30,21 @@
 # This module only moves bytes and holds state: it never blocks and never
 # wakes anyone. The fd layer (fs/syscall.ritz) binds ends to fds and the
 # syscall layer (syscall/runtime/pty.ritz) parks a reader or writer that got
-# Err(Again). It imports no hardware, so a host test
-# (projects/ritz/ritz0/tests/test_harland_pty.py) drives a pair directly.
+# Err(Again).
+#
+# Any CPU may call it (docs/SMP_USER.md §2). An fd the caller holds keeps its
+# pair allocated, so finding a pair from one takes no lock; everything in the
+# pair is under its own leaf lock, the line discipline too, which so runs on
+# the CPU of whoever writes. A hold moves PTY_HOLD_BYTES at most. A host test
+# (projects/ritz/ritz0/tests/test_harland_pty.py) drives a pair directly, with
+# the lock's IF save off (pty_irqsave).
 
 import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_new, spin_set_irqsave, spin_unlock }
 import tty.ldisc { Ldisc }
 
 # Pairs open at once, system-wide. A desktop opens a terminal per window,
@@ -45,6 +53,8 @@ pub const PTY_MAX: i32 = 64
 # Bytes the master's read queue holds: the slave's output and echo waiting
 # for the master to read.
 pub const PTY_OUT_SIZE: i64 = 4096
+# Typed bytes one hold of a pair's lock takes through the line discipline.
+pub const PTY_HOLD_BYTES: i64 = 1024
 # The size a new pty reports before anything sets one.
 pub const PTY_ROWS_DEFAULT: u16 = 24
 pub const PTY_COLS_DEFAULT: u16 = 80
@@ -72,6 +82,7 @@ pub struct PtyFg
     root_in: bool
 
 struct Pty
+    lock: SpinLock              # guards every field below
     ld: Ldisc                   # the slave's line discipline
     out: [4096]u8               # bytes waiting to be read from the master
     out_head: i64
@@ -97,33 +108,61 @@ pub fn pty_bit(pty: i32) -> u64
         return 0
     (1 as u64) << pty as u64
 
-fn pty_at(pty: i32) -> *Pty
-    g_ptys[pty]
+fn pty_slot(pty: i32) -> *u64
+    @g_ptys[pty] as *u64
 
-fn pty_live(pty: i32) -> bool
-    pty >= 0 and pty < PTY_MAX and g_ptys[pty] != null
+# Pty number `pty`, or null when it is not open.
+fn pty_at(pty: i32) -> *Pty
+    if not (0 <= pty < PTY_MAX)
+        return null
+    atomic_load(pty_slot(pty)) as *Pty
+
+# Whether a pair's lock clears IF: the kernel's does. A hosted test runs in
+# ring 3, where cli faults.
+var g_pty_irqsave: bool = true
+
+# Set what the locks of the pairs made from now on do with IF.
+pub fn pty_irqsave(on: bool)
+    g_pty_irqsave = on
+
+# A pair with its lock held, until leave().
+struct PtyTurn
+    p: *Pty
+    guard: SpinGuard
+
+impl PtyTurn
+    fn leave(self: PtyTurn)
+        spin_unlock(@self.p.lock, self.guard)
+
+# Pty `pty`, locked: None when it is not open.
+fn pty_enter(pty: i32) -> Option<PtyTurn>
+    let p: *Pty = pty_at(pty)
+    if p == null
+        return None
+    let guard: SpinGuard = spin_lock(@p.lock)
+    Some(PtyTurn { p: p, guard: guard })
 
 # A new pair with one fd on each end: its number, Err(NFile) when all
 # PTY_MAX are open, or Err(NoMem) when the heap can't hold it.
 pub fn pty_create() -> Result<i32, Errno>
-    var i: i32 = 0
-    while i < PTY_MAX
-        if g_ptys[i] == null
-            let p: *Pty = kalloc(sizeof(Pty) as u64) as *Pty
-            if p == null
-                return Err(Errno.NoMem)
-            g_ptys[i] = p
-            p.ld.reset()
-            (*p).out_head = 0
-            (*p).out_len = 0
-            (*p).masters = 1
-            (*p).slaves = 1
-            (*p).rows = PTY_ROWS_DEFAULT
-            (*p).cols = PTY_COLS_DEFAULT
-            p.fg_pid = 0
-            p.fg_root_in = false
+    let p: *Pty = kalloc(sizeof(Pty) as u64) as *Pty
+    if p == null
+        return Err(Errno.NoMem)
+    p.lock = spin_new()
+    spin_set_irqsave(@p.lock, g_pty_irqsave)
+    p.ld.reset()
+    p.out_head = 0
+    p.out_len = 0
+    p.masters = 1
+    p.slaves = 1
+    p.rows = PTY_ROWS_DEFAULT
+    p.cols = PTY_COLS_DEFAULT
+    p.fg_pid = 0
+    p.fg_root_in = false
+    for i in 0..PTY_MAX
+        if atomic_cmpxchg(pty_slot(i), 0, p as u64) == 0
             return Ok(i)
-        i = i + 1
+    kfree(p as *u8)
     Err(Errno.NFile)
 
 # The two ends of pty `pty`.
@@ -133,26 +172,36 @@ pub fn pty_master(pty: i32) -> PtyEnd
 pub fn pty_slave(pty: i32) -> PtyEnd
     PtyEnd { pty: pty, side: PtySide.Slave }
 
-# One more fd refers to `end` (a spawn handed it to a child).
+# One more fd refers to `end` (a spawn handed it to a child). The caller
+# holds an fd on it.
 pub fn pty_hold(end: PtyEnd)
-    if not pty_live(end.pty)
-        return
-    let p: *Pty = pty_at(end.pty)
-    match end.side
-        PtySide.Master => (*p).masters = p.masters + 1
-        PtySide.Slave => (*p).slaves = p.slaves + 1
+    match pty_enter(end.pty)
+        Some(t) =>
+            match end.side
+                PtySide.Master =>
+                    t.p.masters += 1
+                PtySide.Slave =>
+                    t.p.slaves += 1
+            t.leave()
+        None => pass
 
 # One fd on `end` is gone (close, or its process exited). The pair is free
-# once both ends are.
+# once both ends are. The caller holds no leaf lock: this may free memory.
 pub fn pty_release(end: PtyEnd)
-    if not pty_live(end.pty)
-        return
-    let p: *Pty = pty_at(end.pty)
+    let t: PtyTurn = match pty_enter(end.pty)
+        Some(held) => held
+        None => return
+    let p: *Pty = t.p
     match end.side
-        PtySide.Master => (*p).masters = p.masters - 1
-        PtySide.Slave => (*p).slaves = p.slaves - 1
-    if p.masters <= 0 and p.slaves <= 0
-        g_ptys[end.pty] = null
+        PtySide.Master =>
+            p.masters -= 1
+        PtySide.Slave =>
+            p.slaves -= 1
+    let last: bool = p.masters <= 0 and p.slaves <= 0
+    t.leave()
+    # With no fd left on either end nobody else can reach the pair.
+    if last
+        atomic_store(pty_slot(end.pty), 0)
         kfree(p as *u8)
 
 fn out_put(p: *Pty, c: u8)
@@ -191,27 +240,39 @@ fn drain_echo(p: *Pty)
             i = i + 1
         n = p.ld.take_echo(@buf[0], 64)
 
-# Write typed input to the slave through its line discipline.
+# Write typed input to the slave through its line discipline: how much of
+# `src` went in, PTY_HOLD_BYTES of it at most.
 pub fn pty_master_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
-    if not pty_live(pty)
-        return Err(Errno.BadF)
-    let p: *Pty = pty_at(pty)
+    let t: PtyTurn = match pty_enter(pty)
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    let r: Result<i64, Errno> = master_write(t.p, src)
+    t.leave()
+    r
+
+# pty_master_write on a pair whose lock is held.
+fn master_write(p: *Pty, src: Span<u8>) -> Result<i64, Errno>
     if p.masters <= 0
         return Err(Errno.BadF)
     if p.slaves <= 0
         return Err(Errno.Io)
-    var i: i64 = 0
-    while i < src.len()
-        p.ld.input(src.get(i))
-        i = i + 1
+    let typed: Span<u8> = src.slice(0, PTY_HOLD_BYTES)
+    for i in 0..typed.len()
+        p.ld.input(typed.get(i))
     drain_echo(p)
-    Ok(src.len())
+    Ok(typed.len())
 
 # What the master can read: the slave's output and echo, or an end of file.
 pub fn pty_master_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
-    if not pty_live(pty)
-        return Err(Errno.BadF)
-    let p: *Pty = pty_at(pty)
+    let t: PtyTurn = match pty_enter(pty)
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    let r: Result<i64, Errno> = master_read(t.p, dst)
+    t.leave()
+    r
+
+# pty_master_read on a pair whose lock is held.
+fn master_read(p: *Pty, dst: Span<u8>) -> Result<i64, Errno>
     if p.masters <= 0
         return Err(Errno.BadF)
     let n: i64 = out_take(p, dst)
@@ -223,9 +284,15 @@ pub fn pty_master_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
 
 # What the slave can read, through its line discipline.
 pub fn pty_slave_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
-    if not pty_live(pty)
-        return Err(Errno.BadF)
-    let p: *Pty = pty_at(pty)
+    let t: PtyTurn = match pty_enter(pty)
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    let r: Result<i64, Errno> = slave_read(t.p, dst)
+    t.leave()
+    r
+
+# pty_slave_read on a pair whose lock is held.
+fn slave_read(p: *Pty, dst: Span<u8>) -> Result<i64, Errno>
     if p.slaves <= 0
         return Err(Errno.BadF)
     if p.ld.readable()
@@ -236,9 +303,15 @@ pub fn pty_slave_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
 
 # What the slave writes: bytes for the master to read.
 pub fn pty_slave_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
-    if not pty_live(pty)
-        return Err(Errno.BadF)
-    let p: *Pty = pty_at(pty)
+    let t: PtyTurn = match pty_enter(pty)
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    let r: Result<i64, Errno> = slave_write(t.p, src)
+    t.leave()
+    r
+
+# pty_slave_write on a pair whose lock is held.
+fn slave_write(p: *Pty, src: Span<u8>) -> Result<i64, Errno>
     if p.slaves <= 0
         return Err(Errno.BadF)
     if p.masters <= 0
@@ -258,84 +331,102 @@ pub fn pty_slave_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
 # Whether a read of `end` would return now (bytes, or an end of file). poll's
 # POLLIN.
 pub fn pty_readable(end: PtyEnd) -> bool
-    if not pty_live(end.pty)
-        return false
-    let p: *Pty = pty_at(end.pty)
-    match end.side
+    let t: PtyTurn = match pty_enter(end.pty)
+        Some(held) => held
+        None => return false
+    let r: bool = readable(t.p, end.side)
+    t.leave()
+    r
+
+# pty_readable on a pair whose lock is held.
+fn readable(p: *Pty, side: PtySide) -> bool
+    match side
         PtySide.Master => p.out_len > 0 or p.slaves <= 0
         PtySide.Slave => p.ld.readable() or p.masters <= 0
 
 # Whether a write to `end` would return now: it is accepted, or fails at
 # once (Err(Io)). poll's POLLOUT.
 pub fn pty_writable(end: PtyEnd) -> bool
-    if not pty_live(end.pty)
-        return false
-    let p: *Pty = pty_at(end.pty)
-    match end.side
+    let t: PtyTurn = match pty_enter(end.pty)
+        Some(held) => held
+        None => return false
+    let r: bool = writable(t.p, end.side)
+    t.leave()
+    r
+
+# pty_writable on a pair whose lock is held.
+fn writable(p: *Pty, side: PtySide) -> bool
+    match side
         PtySide.Master => p.masters > 0
         PtySide.Slave => p.slaves > 0 and (p.masters <= 0 or p.out_len < PTY_OUT_SIZE)
 
 # The terminal flags of the pair (the slave's line discipline), or None.
 pub fn pty_get_flags(pty: i32) -> Option<u32>
-    if not pty_live(pty)
-        return None
-    Some(pty_at(pty).ld.get_flags())
+    let t: PtyTurn = pty_enter(pty)?
+    let flags: u32 = t.p.ld.get_flags()
+    t.leave()
+    Some(flags)
 
 pub fn pty_set_flags(pty: i32, flags: u32)
-    if not pty_live(pty)
-        return
-    pty_at(pty).ld.set_flags(flags)
+    match pty_enter(pty)
+        Some(t) =>
+            t.p.ld.set_flags(flags)
+            t.leave()
+        None => pass
 
 # Input bytes the slave's line discipline dropped, queue full.
 pub fn pty_overruns(pty: i32) -> Option<u32>
-    if not pty_live(pty)
-        return None
-    Some(pty_at(pty).ld.overruns())
+    let t: PtyTurn = pty_enter(pty)?
+    let dropped: u32 = t.p.ld.overruns()
+    t.leave()
+    Some(dropped)
 
 # Name the pair's foreground: whose Ctrl-C a write to the master raises
 # (pid 0: none). The kernel resolves tty_setfg's mode before it gets here.
 pub fn pty_set_fg(pty: i32, pid: u64, root_in: bool)
-    if not pty_live(pty)
-        return
-    let p: *Pty = pty_at(pty)
-    p.fg_pid = pid
-    p.fg_root_in = root_in
+    match pty_enter(pty)
+        Some(t) =>
+            t.p.fg_pid = pid
+            t.p.fg_root_in = root_in
+            t.leave()
+        None => pass
 
 # The pair's foreground, or None when no process was named.
 pub fn pty_fg(pty: i32) -> Option<PtyFg>
-    if not pty_live(pty)
-        return None
-    let p: *Pty = pty_at(pty)
-    if p.fg_pid == 0
-        return None
-    Some(PtyFg { pid: p.fg_pid, root_in: p.fg_root_in })
+    let t: PtyTurn = pty_enter(pty)?
+    let fg: PtyFg = PtyFg { pid: t.p.fg_pid, root_in: t.p.fg_root_in }
+    t.leave()
+    if fg.pid == 0 then None else Some(fg)
 
 # True (and cleared) when the slave's line discipline has a Ctrl-C waiting
 # to be delivered to the foreground.
 pub fn pty_take_intr(pty: i32) -> bool
-    if not pty_live(pty)
-        return false
-    pty_at(pty).ld.take_intr()
+    match pty_enter(pty)
+        Some(t) =>
+            let raised: bool = t.p.ld.take_intr()
+            t.leave()
+            raised
+        None => false
 
 # The pair's window size, or None.
 pub fn pty_winsize(pty: i32) -> Option<PtyWinsize>
-    if not pty_live(pty)
-        return None
-    Some(PtyWinsize { rows: pty_at(pty).rows, cols: pty_at(pty).cols })
+    let t: PtyTurn = pty_enter(pty)?
+    let ws: PtyWinsize = PtyWinsize { rows: t.p.rows, cols: t.p.cols }
+    t.leave()
+    Some(ws)
 
 pub fn pty_set_winsize(pty: i32, ws: PtyWinsize)
-    if not pty_live(pty)
-        return
-    let p: *Pty = pty_at(pty)
-    (*p).rows = ws.rows
-    (*p).cols = ws.cols
+    match pty_enter(pty)
+        Some(t) =>
+            t.p.rows = ws.rows
+            t.p.cols = ws.cols
+            t.leave()
+        None => pass
 
 # Pairs open now.
 pub fn pty_count() -> i32
     var n: i32 = 0
-    var i: i32 = 0
-    while i < PTY_MAX
-        if g_ptys[i] != null
-            n = n + 1
-        i = i + 1
+    for i in 0..PTY_MAX
+        if pty_at(i) != null
+            n += 1
     n
