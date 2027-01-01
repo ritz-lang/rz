@@ -40,6 +40,9 @@ BLK_CHECKS = {
     4: "the request queue was not pointed at MSI-X table entry 0",
     5: "config changes were not routed to MSI-X table entry 0",
     6: "MSI-X table entry 0 was not programmed with the disk's vector",
+    7: "with no interrupt remapping the disk's MSI-X entry was set again",
+    8: "with interrupt remapping on the disk's MSI-X entry was not set again",
+    9: "the disk lost its vector when its entry was set again",
     10: "with IF=1 a read whose completion arrives by interrupt failed: the "
         "wait spun on the used ring instead of sleeping on the vector",
     11: "the interrupt-driven read returned the wrong data",
@@ -59,8 +62,9 @@ BLK_CHECKS = {
 }
 
 BLK_PROGRAM = """\
-import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init, virtio_blk_read, virtio_blk_msix_vector, virtio_blk_irq_count, virtio_blk_irq_wait_count }
-import io { fake_msix_present, fake_msix_entry_vector, fake_cfg_vector, fake_queue_vector, fake_cpu_halts, fake_cpu_set_if, fake_dev_irq_only, fake_waitq_allow, fake_waitq_parks }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_init, virtio_blk_read, virtio_blk_msix_vector, virtio_blk_irq_count, virtio_blk_irq_wait_count, virtio_blk_remap_irqs }
+import drivers.iommu.ir { fake_ir_on }
+import io { fake_msix_present, fake_msix_set_entry, fake_msix_entry_vector, fake_cfg_vector, fake_queue_vector, fake_cpu_halts, fake_cpu_set_if, fake_dev_irq_only, fake_waitq_allow, fake_waitq_parks }
 
 var g_buf: [512]u8
 
@@ -88,6 +92,16 @@ fn main() -> i32
         return 5
     if fake_msix_entry_vector(0) != vec
         return 6
+    fake_msix_set_entry(0, 0)
+    virtio_blk_remap_irqs()
+    if fake_msix_entry_vector(0) != 0
+        return 7
+    fake_ir_on()
+    virtio_blk_remap_irqs()
+    if fake_msix_entry_vector(0) != vec
+        return 8
+    if virtio_blk_msix_vector(0) != vec
+        return 9
 
     let buf: *u8 = @g_buf[0]
     fake_dev_irq_only(true)
@@ -153,11 +167,13 @@ INPUT_CHECKS = {
     6: "the status queue was given a vector (only the event queue signals)",
     7: "a device that is not there has a vector",
     8: "the device's vector was not handed to the wake registration once",
+    9: "with interrupt remapping on the device's MSI-X entry was not set again",
 }
 
 INPUT_PROGRAM = """\
-import drivers.virtio.input { virtio_input_init, virtio_input_msix_vector }
-import io { fake_msix_present, fake_msix_entry_vector, fake_cfg_vector, fake_queue_vector }
+import drivers.virtio.input { virtio_input_init, virtio_input_msix_vector, virtio_input_remap_irqs }
+import drivers.iommu.ir { fake_ir_on }
+import io { fake_msix_present, fake_msix_set_entry, fake_msix_entry_vector, fake_cfg_vector, fake_queue_vector }
 
 var g_woken: u8 = 0
 var g_wakes: i32 = 0
@@ -186,6 +202,11 @@ fn main() -> i32
         return 6
     if virtio_input_msix_vector(1) != 0
         return 7
+    fake_msix_set_entry(0, 0)
+    fake_ir_on()
+    virtio_input_remap_irqs()
+    if fake_msix_entry_vector(0) != vec or virtio_input_msix_vector(0) != vec
+        return 9
     0
 """
 

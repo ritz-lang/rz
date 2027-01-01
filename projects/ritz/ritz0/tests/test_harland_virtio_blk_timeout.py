@@ -599,6 +599,17 @@ pub fn inl(port: u16) -> u32
     0
 """
 
+# drivers/iommu/ir.ritz: remapping is off until fake_ir_on.
+IR_STUB = """\
+var g_ir_on: bool = false
+
+pub fn fake_ir_on()
+    g_ir_on = true
+
+pub fn ir_enabled() -> bool
+    g_ir_on
+"""
+
 # drivers/msix.ritz: the device's table lives in the io stand-in.
 MSIX_STUB = """\
 import drivers.pci { PciDevice }
@@ -729,6 +740,7 @@ STUBS = {
     "drivers/nvme/nvme.ritz": NVME_STUB,
     "drivers/ahci/ahci.ritz": AHCI_STUB,
     "drivers/msix.ritz": MSIX_STUB,
+    "drivers/iommu/ir.ritz": IR_STUB,
     "mm/pmm.ritz": PMM_STUB,
     "mm/heap.ritz": HEAP_STUB,
     "mm/vmm.ritz": VMM_STUB,
