@@ -3,6 +3,7 @@
 # a subagent's own turn, and Task calls that follow one another run theirs
 # at the same time.
 
+import ritzlib.async.boxed { BoxFuture, box_future }
 import ritzlib.async.runtime { TaskId, spawn_task }
 import ritzlib.fs { path_dirname }
 import ritzlib.gvec { Vec, vec_new }
@@ -30,8 +31,7 @@ import lib.transport { Transport }
 
 import lib.session { LoopError, Session, run_user_turn_traced, session_new }
 
-# The most subagents that run at once. Each one's turn is held on the stack,
-# at some 180 KB of an 8 MB one.
+# The most subagents that run at once.
 pub const MAX_AT_ONCE: i64 = 8
 
 # Run the tool calls of the conversation's last message, the model's
@@ -127,7 +127,7 @@ async fn run_together<T: Transport, R: TurnTrace>(
     let batch: Batch = Batch {
         hooks: @session.hooks, root: root.as_view(), parent: parent.as_view(),
     }
-    run_jobs(@&jobs, 0, @batch, trace)
+    run_jobs(@&jobs, @batch, trace)
     while jobs.len() > 0
         let job: Job<T> = jobs.remove(0)
         results[job.at] = job.result
@@ -152,18 +152,19 @@ fn input_of(call: @Call) -> @Json
         Some(input) => @input
         None => unreachable("tasks_from counts only calls with an input")
 
-# Run `jobs` from `i` on at the same time, each a task of the runtime, and
-# return once all have ended. A future can only be a local, so each is held
-# in a frame of its own. An ordinary fn, as run_task is.
-fn run_jobs<T: Transport, R: TurnTrace>(
-    jobs: @&Vec<Job<T>>, i: i64, batch: @Batch, trace: @&R
-)
-    if i >= jobs.len()
-        return
-    var running = run_job(@&jobs[i], batch, trace)
-    let task: TaskId = spawn_task(@&running)
-    run_jobs(jobs, i + 1, batch, trace)
-    await end_of(task)
+# Run `jobs` at the same time, each a task of the runtime, and return once all
+# have ended. An ordinary fn: an async one dropped at an await would free the
+# futures its tasks are still running.
+fn run_jobs<T: Transport, R: TurnTrace>(jobs: @&Vec<Job<T>>, batch: @Batch, trace: @&R)
+    var turns: Vec<BoxFuture<()>> = vec_new<BoxFuture<()>>()
+    var tasks: Vec<TaskId> = vec_new<TaskId>()
+    for i in 0..jobs.len()
+        var turn: BoxFuture<()> = box_future(run_job(@&jobs[i], batch, trace))
+        if turn.valid()
+            tasks.push(spawn_task(turn.future()))
+            turns.push(turn)
+    for task in tasks
+        await end_of(task)
 
 # One tool call of a reply, copied out of it so the session can change
 # while it runs.
@@ -268,7 +269,7 @@ async fn dispatch_tool<T: Transport, R: TurnTrace>(
         defer owner.asking.yield_up()
         return await ask_user(input, trace)
     if name.eq(ToolKind.Task.name()) and session.tools.offers(ToolKind.Task)
-        return run_task(session, transport, id, input, trace)
+        return await run_task(session, transport, id, input, trace)
     if name.eq(ToolKind.ExitPlanMode.name()) and session.tools.offers(ToolKind.ExitPlanMode)
         let exit: PlanExit = await exit_plan(session.planning, input, trace)
         if exit.approved
@@ -353,18 +354,21 @@ async fn end_of(task: TaskId)
     await task.finished()
 
 # Task: a subagent, a session of its own on the same transport, does the
-# prompt's work and its final reply is the result. An ordinary fn that
-# awaits the subagent's turn where it stands: a turn's future cannot hold
-# the future of the turn its own Task call runs.
-fn run_task<T: Transport, R: TurnTrace>(
+# prompt's work and its final reply is the result. The subagent's turn is
+# boxed: a turn's future cannot hold the future of the turn its own Task call
+# runs.
+async fn run_task<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, input: @Json, trace: @&R
 ) -> ToolOutcome
     var agent: Subagent = match subagent_for(session, id, input)
         Ok(ready) => ready
         Err(outcome) => return outcome
-    let ran: Result<String, LoopError> = await run_user_turn_traced(
+    let turn: BoxFuture<Result<String, LoopError>> = box_future(run_user_turn_traced(
         @&agent.session, transport, agent.prompt.as_view(), trace
-    )
+    ))
+    if not turn.valid()
+        return no_report()
+    let ran: Result<String, LoopError> = await turn.finish()
     report_of(ran)
 
 # The subagent the Task call `id` asks for, or what is wrong with the call.
