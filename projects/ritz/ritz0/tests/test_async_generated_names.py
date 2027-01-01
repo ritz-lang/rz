@@ -23,6 +23,7 @@ import pytest
 
 import fast_link
 from ritz0_inproc import run_ritz0
+from test_table_rows import assert_runs, ritzlib_build
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
@@ -189,3 +190,135 @@ def test_a_methods_generated_names_are_on_its_flattened_fn(tmp_path):
         name = re.escape(ctor.group(1))
         assert re.search(rf'define [^@]*@"{name}\$poll"\(', ir), f"no {ctor.group(1)}$poll"
         assert re.search(rf'{name}\$Future" = type', ir), f"no {ctor.group(1)}$Future"
+
+
+# An instance's symbols keep their first `$` and join the rest by `_`
+# (LANGUAGE_SPEC §11.4).  What is generated for an instance's async method, or
+# for an instance held in a future, still can't be one of the names here, each
+# a method of the instance or a type argument.
+_INSTANCE = """\
+var g_n: i32 = 0
+
+# Pending every other call.
+fn tick() -> Option<i32>
+    g_n += 1
+    if g_n % 2 != 0
+        return None
+    Some(1)
+
+var g_drops: i32 = 0
+
+struct Loud
+    id: i32
+
+impl Drop for Loud
+    fn drop(self: @&Loud)
+        g_drops += self.id
+
+struct W<T>
+    v: T
+
+impl<T> W<T>
+    async fn get(self: @W<T>) -> i32
+        let t: i32 = await tick()
+        t + 4
+
+    async fn outer(self: @W<T>) -> i32
+        await self.get()
+
+    async fn loud(self: @W<T>, l: Loud) -> Loud
+        let t: i32 = await tick()
+        Loud { id: l.id + t }
+
+"""
+
+
+def _instance_method(name: str, awaits: str) -> tuple:
+    """`awaits`, which gives 5, beside a call of `W<T>.<name>`, which gives 7."""
+    return (_INSTANCE + f"    fn {name}(self: @W<T>) -> i32\n        7\n\n"
+            "fn main() -> i32\n    let w: W<u8> = W<u8> { v: 1 }\n"
+            f"    let plain: i32 = w.{name}()\n" + awaits + "    got * 10 + plain\n", 57)
+
+
+def _instance_of(name: str, awaits: str = "w.get()") -> tuple:
+    return (_INSTANCE + f"struct {name}\n    a: i32\n\nfn main() -> i32\n    let w: W<u8> = W<u8> {{ v: 1 }}\n"
+            f"    let z: W<{name}> = W<{name}> {{ v: {name} {{ a: 7 }} }}\n"
+            f"    let got: i32 = await {awaits}\n    got * 10 + z.v.a\n", 57)
+
+
+_GET = "    let got: i32 = await w.get()\n"
+_HELD_LOUD = ("    let p = w.loud(Loud { id: 4 })\n    let l: Loud = await p\n    let got: i32 = l.id\n")
+# The future dropped half-run drops the argument it holds.
+_DROPPED = ("    if true\n        var p = w.loud(Loud { id: 5 })\n        let done: bool = future_poll(@&p)\n"
+            "    let got: i32 = g_drops\n")
+
+_INSTANCE_RUNS = {
+    "poll": _instance_method("get_poll", _GET),
+    "held": _instance_method("get_held", _GET),
+    "drive": _instance_method("loud_drive", _HELD_LOUD),
+    "future_drop": _instance_method("loud_Future_drop", _DROPPED),
+    # A held future's result moves out of it once: no drop is run twice.
+    "held_across_an_await": (_INSTANCE + """\
+async fn go(w: @W<u8>) -> i32
+    let p = w.loud(Loud { id: 4 })
+    let t: i32 = await tick()
+    let l: Loud = await p
+    l.id + t
+
+fn main() -> i32
+    let w: W<u8> = W<u8> { v: 1 }
+    let got: i32 = await go(@w)
+    got * 10 + g_drops
+""", 69),
+    "future_type": _instance_of("u8_get_Future"),
+    "awaited_type": _instance_of("u8_outer_Awaited", "w.outer()"),
+    "block_type": ("import ritzlib.async.boxed { box_future }\n" + _instance_of("u8_get_Block")[0].replace(
+        "await w.get()", "await box_future(w.get()).finish()"), 57),
+    "lift_and_refill": (_INSTANCE.replace("struct W<T>", """\
+struct L<T>
+    v: T
+    d: i32
+
+impl<T> Drop for L<T>
+    fn drop(self: @&L<T>)
+        g_drops += 1
+
+impl<T> L<T>
+    fn lift(self: @L<T>) -> i32
+        7
+
+    fn refill(self: @L<T>) -> i32
+        8
+
+struct Pair
+    a: L<u8>
+    b: L<u8>
+
+fn eat(l: L<u8>) -> i32
+    l.d
+
+struct W<T>""") + """\
+async fn go() -> i32
+    var h: Pair = Pair { a: L<u8> { v: 1, d: 2 }, b: L<u8> { v: 1, d: 3 } }
+    let t: i32 = await tick()
+    let x: i32 = eat(h.a)
+    let u: i32 = await tick()
+    h.a = L<u8> { v: 1, d: 4 }
+    let v: i32 = await tick()
+    x * 10 + h.a.d + h.b.d + h.a.lift() + h.a.refill()
+
+fn main() -> i32
+    await go()
+""", 42),
+}
+
+
+def test_an_instances_generated_names_are_its_own(tmp_path):
+    for compiler in COMPILERS[:2]:
+        work = tmp_path / compiler
+        work.mkdir()
+        assert_runs(compiler, work, _INSTANCE_RUNS, build=ritzlib_build(RITZ1_BIN))
+    # Both compilers spell the poll as §16.4 does, on the instance's own symbol.
+    for compiler in COMPILERS[:2]:
+        ir = _ir(compiler, tmp_path, _INSTANCE_RUNS["poll"][0])
+        assert re.search(r'^define [^@]*@"?W\$u8_get(__[0-9a-f]{16})?\$poll(__[0-9a-f]{16})?"?\(', ir, re.M), compiler

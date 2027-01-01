@@ -1266,9 +1266,8 @@ def test_generated_names_are_on_the_flattened_fn_name(ritz1_bin, tmp_path):
     ir = ll.read_text()
     assert re.search(r'^%"?Acc_add\$Future"? = type', ir, re.M), ir[:2000]
     assert re.search(r'^define .*@"?Acc_add(__[0-9a-f]{16})?\$poll"?\(', ir, re.M)
-    # In IR an instance's name keeps its first `$` and spells every later one `_`.
-    assert re.search(r'^%"?pass\$i32_Future"? = type', ir, re.M)
-    assert re.search(r'^define .*@"?pass\$i32_poll(__[0-9a-f]{16})?"?\(', ir, re.M)
+    assert re.search(r'^%"?pass\$i32\$Future"? = type', ir, re.M)
+    assert re.search(r'^define .*@"?pass\$i32\$poll(__[0-9a-f]{16})?"?\(', ir, re.M)
     assert subprocess.run([str(exe)], check=False).returncode == 0
 
 
