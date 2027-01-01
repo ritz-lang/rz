@@ -1746,13 +1746,13 @@ def test_no_kernel_wide_fd_table_is_left():
         "fs_procs": r"\[FS_MAX_PROCS\]\*FsProc",
         "fs_pids": r"\[FS_MAX_PROCS\]u64",
         "fs_slot_guess": r"\[FS_MAX_PROCS\]u32",
-        "fs_current_by_cpu": r"\[64\]i32",
+        "fs_current_by_cpu": r"\[MAX_CPUS\]i32",
     }
     rest = fs
     for name, kind in index.items():
         assert re.search(rf"^var {name}: {kind}$", fs, re.M), name
         rest = rest.replace(f"var {name}:", "")
-    assert not re.search(r"^var \w+: \[(\d+|FS_MAX_PROCS)\]", rest, re.M)
+    assert not re.search(r"^var \w+: \[(\d+|FS_MAX_PROCS|MAX_CPUS)\]", rest, re.M)
 
 
 def test_init_runs_the_fd_table_tests():

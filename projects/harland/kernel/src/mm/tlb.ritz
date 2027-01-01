@@ -43,7 +43,7 @@
 
 import ritzlib.option
 import ritzlib.result
-import arch.x86_64.cpu_map { BSP_CPU, MAX_CPUS, num_cpus, cpu_map_started }
+import arch.x86_64.cpu_map { CpuSet, BSP_CPU, MAX_CPUS, num_cpus, cpu_map_started }
 import sync.mbox { MboxMsg, MBOX_UNMAP, MBOX_UNMAP_DONE }
 import sync.mbox { MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE }
 import sync.mbox {
@@ -66,7 +66,7 @@ pub const TLB_INVLPG_MAX: u64 = 32
 
 # The id of the last request each CPU sent (the sender alone writes its
 # own): a reply carrying another is a late one and is dropped.
-var tlb_request_id: [64]u64     # MAX_CPUS
+var tlb_request_id: [MAX_CPUS]u64
 
 # Flush `pages` kernel-half pages from `vaddr` on this CPU. Without PCID:
 # one invlpg each up to TLB_INVLPG_MAX, else (or with `pages` 0) a CR3
@@ -121,11 +121,15 @@ fn is_remote(cpu: i32) -> bool
         return false
     cpu == BSP_CPU or cpu_map_started(cpu) != 0
 
+# A new request id of this CPU's.
+fn tlb_next_id() -> u64
+    let me: i32 = cpu_index()
+    tlb_request_id[me] = tlb_request_id[me] + 1
+    tlb_request_id[me]
+
 # Post request `msg` (its arg[0] set to a new id) to `cpu`; the id.
 fn tlb_post(cpu: i32, msg: MboxMsg) -> u64
-    let me: i32 = cpu_index()
-    let id: u64 = tlb_request_id[me] + 1
-    tlb_request_id[me] = id
+    let id: u64 = tlb_next_id()
     var m: MboxMsg = msg
     m.arg[0] = id
     mbox_post(cpu, m)
@@ -166,25 +170,28 @@ pub fn tlb_kernel_shootdown(vaddr: u64, pages: u64) -> i32
     var req: MboxMsg = mbox_msg(MBOX_KERNEL_INVLPG)
     req.arg[2] = vaddr
     req.arg[3] = pages
-    # Every CPU's ids, posted first, so the CPUs flush in parallel.
-    var ids: [64]u64 = [0; 64]     # MAX_CPUS; 0: nothing outstanding
+    let id: u64 = tlb_next_id()
+    req.arg[0] = id
+    # Every request is posted before the first wait, so the CPUs flush in
+    # parallel.
+    var owing: CpuSet = CpuSet.empty()
     var posted: i32 = 0
     var i: i32 = 0
-    while i < MAX_CPUS
-        ids[i] = 0
-        if i < num_cpus as i32 and is_remote(i)
-            ids[i] = tlb_post(i, req)
+    while i < num_cpus as i32
+        if is_remote(i)
+            mbox_post(i, req)
+            owing = owing.with(i)
             posted = posted + 1
         i = i + 1
-    # The acks come back in any order: each one settles its CPU's id.
+    # The acks come back in any order: each one settles its CPU.
     var acked: i32 = 0
     while acked < posted
         let m: MboxMsg = match mbox_wait(MBOX_KERNEL_INVLPG_DONE, None)
             Some(reply) => reply
             None => unreachable("a wait with no deadline gave up")
         let from: i32 = m.from as i32
-        if from >= 0 and from < MAX_CPUS and ids[from] != 0 and ids[from] == m.arg[0]
-            ids[from] = 0
+        if owing.has(from) and m.arg[0] == id
+            owing = owing.without(from)
             acked = acked + 1
         else
             mbox_drop_stray(m)

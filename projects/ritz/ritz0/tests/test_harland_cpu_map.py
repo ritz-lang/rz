@@ -314,21 +314,27 @@ def _max_cpus():
     return int(m.group(1))
 
 
-def test_per_cpu_arrays_are_max_cpus_long():
-    """Array lengths must be literals, so each per-CPU array spells MAX_CPUS out.
-
-    A [16] array with MAX_CPUS = 64 is a BSS overflow once CPU 16 boots (#4184).
-    (sched/mod.ritz's cpu_sched was one; #1882 deleted the unused scheduler.)"""
-    n = _max_cpus()
-    assert n > 16, "MAX_CPUS still 16: CPUs past 16 are dropped"
+def test_no_file_spells_the_cpu_limit_again():
+    """A [16] array with MAX_CPUS = 64 was a BSS overflow once CPU 16 booted
+    (#4184): per-CPU arrays take their length from cpu_map's MAX_CPUS, and no
+    module keeps a second limit."""
+    assert _max_cpus() >= 64
+    for path in sorted(KERNEL_SRC.rglob("*.ritz")):
+        code = _code(path)
+        rel = path.relative_to(KERNEL_SRC)
+        if path != CPU_MAP:
+            assert not re.search(r"^(?:pub\s+)?const \w*(?:MAX_CPUS|_CPUS): \w+ = \d+$", code, re.M), \
+                f"{rel} spells the CPU limit again"
+        for name in re.findall(r"^(?:\s+|(?:pub\s+)?var )(\w+): \[\d+\]", code, re.M):
+            if name == "ioq":   # the NVMe driver's queues: a CPU past the 16th shares the first
+                continue
+            assert not re.search(rf"\b{name}\[cpu(?:_idx|_index\(\))?\]", code), \
+                f"{rel} indexes {name}, of a fixed length, by CPU"
     for path, names in ((CPU_MAP, ("cpu_apic_ids", "cpu_started", "cpu_boot_state")),
                         (APIC, ("ap_stack_tops",)),
                         (PERCPU, ("cpu_stack_bases",))):
-        code = _code(path)
         for name in names:
-            m = re.search(rf"^(?:pub\s+)?var {name}: \[(\d+)\]", code, re.M)
-            assert m, f"{path.name}: {name} not found"
-            assert int(m.group(1)) == n, f"{path.name}: {name} is [{m.group(1)}], MAX_CPUS is {n}"
+            assert re.search(rf"^(?:pub\s+)?var {name}: \[MAX_CPUS\]", _code(path), re.M), name
 
 
 def test_apic_x2apic_mode():

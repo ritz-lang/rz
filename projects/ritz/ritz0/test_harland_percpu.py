@@ -115,11 +115,11 @@ def test_gdt_has_one_tss_descriptor_per_cpu():
     gdt = GDT.read_text()
     max_cpus = int(re.search(r"^pub const MAX_CPUS: i32 = (\d+)$",
                              (SRC / "arch/x86_64/cpu_map.ritz").read_text(), re.M).group(1))
-    entries = int(re.search(r"^const GDT_ENTRIES: i32 = (\d+)$", gdt, re.M).group(1))
+    assert "const GDT_ENTRIES: i32 = GDT_TSS_FIRST + 2 * MAX_CPUS\n" in gdt, "a 16-byte TSS descriptor per CPU"
     first = int(re.search(r"^const GDT_TSS_FIRST: i32 = (\d+)$", gdt, re.M).group(1))
-    assert entries == first + 2 * max_cpus, "room for a 16-byte TSS descriptor per CPU"
-    assert f"var gdt: [{entries}]GdtEntry" in gdt
-    assert f"var tsses: [{max_cpus}]Tss" in gdt
+    assert (first + 2 * max_cpus) * 8 <= 65536, "the GDT limit is 16 bits"
+    assert "var gdt: [GDT_ENTRIES]GdtEntry" in gdt
+    assert "var tsses: [MAX_CPUS]Tss" in gdt
     assert "fn tss_selector(cpu_idx: i32) -> u16" in gdt
     init = _body(gdt, "gdt_init_cpu")
     assert "tss_fill(cpu_idx, rsp0, ist1, ist2, ist3, ist4, ist5)" in init

@@ -116,7 +116,7 @@ def test_tss_and_stacks_are_per_cpu():
     loads its own at bring-up; one shared TSS would let two CPUs' IRQs use
     the same stack."""
     gdt = (KERNEL / "src" / "arch" / "x86_64" / "gdt.ritz").read_text()
-    assert "var tsses: [64]Tss" in gdt
+    assert "var tsses: [MAX_CPUS]Tss" in gdt
     assert "tsses[cpu_idx].rsp0 = rsp0" in gdt
     for ist in ("ist1", "ist2", "ist3", "ist4", "ist5"):
         assert f"tsses[cpu_idx].{ist} = {ist}" in gdt, ist
