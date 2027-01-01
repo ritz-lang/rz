@@ -877,7 +877,7 @@ working on a checkout needs:
 | `/bin/netd` | harland/system | the network, an `/etc/services` service |
 | `/bin/wifid` | harland/wifi | an `/etc/services` service; exits 0 without a radio |
 | `/bin/resolvd` | dns/harland | name resolution, which init starts before a login |
-| `/bin/authd`, `/bin/login`, `/bin/phrase` | authd | the console login (`mode=login`), and changing the personal phrase |
+| `/bin/authd`, `/bin/home_opener`, `/bin/login`, `/bin/phrase` | authd | the console login (`mode=login`), which opens the account's home, and changing the personal phrase |
 | `/bin/sshd`, `/bin/ssh`, `/bin/ssh-keygen`, `/bin/scp` | ssh | logins over the network (`sshd=on`), and reaching a remote |
 | `/bin/rzsh` | rzsh | the shell, and the rescue initramfs's |
 | `/bin/ls` | ls | listing |

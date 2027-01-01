@@ -114,7 +114,7 @@ In the gate:
 | `test_netd_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_blk_assign_boot.sh`, `test_blockdrv_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh`, `test_service_names_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
 | `test_wifi_boot.sh` | the boot word `wifi-sim`, and an access point on the other end of the NIC |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
-| `test_login_boot.sh` | five boots of one storage disk, each with boot words of its own: the console login, `run=`, `mode=shell` |
+| `test_login_boot.sh` | five boots of one storage disk, each with boot words of its own: the console login, `run=`, `mode=shell`; a sixth stalls its disk under a login, over QMP |
 | `test_adele_boot.sh` | typed at rzsh against a host network fixture of its own |
 | `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against an sshd of its own on the host, with no key and no `known_hosts` |
 | `indium/tools/test_builder_boot.sh` | the builder image, its own image (`make builder-image`): a console login, then `rz build` and `rz test` of a new package |

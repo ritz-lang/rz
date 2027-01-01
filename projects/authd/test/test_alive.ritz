@@ -1,0 +1,133 @@
+# test/test_alive.ritz - a long request never leaves svcd without a Pong:
+# authd shows a sign of life before each Argon2id hash it makes, and the
+# service's host answers the Ping that waits at each one.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.svc_control { CONTROL_BYTES, Control, ControlOp, Order, Supervised, control_at }
+
+import lib.authd { Authd, Host, JobId }
+import lib.home_opener { Pulse }
+import lib.session_host { SessionDevices, SessionHost }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+fn with_aaron(dir: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    authd.host().signs_of_life = 0
+    authd
+
+[[test]]
+fn test_alive_login_shows_life_before_each_of_its_hashes() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    assert authd.login("aaron", "hunter2").is_ok(), "logged in"
+    assert authd.host().signs_of_life == 2, "the password's hash, then the keys'"
+    0
+
+[[test]]
+fn test_alive_refusals_show_life() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    let _ = authd.verify("aaron", "wrong")
+    assert authd.host().signs_of_life == 1, "a wrong password"
+    let _ = authd.verify("nobody", "wrong")
+    assert authd.host().signs_of_life == 2, "an unknown name"
+    let _ = authd.check_session(JobId { value: 999 }, "wrong")
+    assert authd.host().signs_of_life == 3, "a job that is no session"
+    0
+
+[[test]]
+fn test_alive_a_new_password_shows_life_before_each_of_its_hashes() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    assert authd.change_password("aaron", "hunter2", "hunter3").is_ok(), "changed"
+    assert authd.host().signs_of_life == 4, "verify, open, hash and seal"
+    0
+
+[[test]]
+fn test_alive_a_new_phrase_shows_life_before_its_hash() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    let job: JobId = authd.login("aaron", "hunter2").unwrap()
+    authd.host().signs_of_life = 0
+    assert authd.change_phrase(job, "hunter2", "green door by the sea").is_ok(), "changed"
+    assert authd.host().signs_of_life == 1, "the password's hash"
+    0
+
+[[test]]
+fn test_alive_a_recovery_shows_life_before_each_of_its_hashes() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let added = authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let code = added.recovery.text()
+    authd.host().signs_of_life = 0
+    assert authd.recover("aaron", code.as_view(), "hunter3").is_ok(), "recovered"
+    assert authd.host().signs_of_life == 3, "open, hash and seal"
+    0
+
+[[test]]
+fn test_alive_a_new_account_shows_life_before_each_of_its_hashes() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron(@dir)
+    assert authd.add_user(as_admin(), plain_account("jimmy", "sweet")).is_ok(), "added"
+    assert authd.host().signs_of_life == 4, "verify, hash, and a seal for each secret"
+    0
+
+# A host on the console that holds nothing.
+fn bare_host() -> SessionHost
+    let none = CapHandle.from_packed(0)
+    SessionHost.new(
+        Job.from_handle(none), none, none, none,
+        SessionDevices { gpu: None, audio: None, wifi: None }, None,
+    )
+
+# The page over `bytes`, as svcd makes it.
+[[test_helper]]
+fn fresh_page(bytes: [u8]) -> Control
+    match control_at(bytes)
+        Some(page) =>
+            page.init()
+            page
+        None =>
+            assert false, "a whole page"
+            Control { page: null }
+
+[[test]]
+fn test_alive_session_host_answers_each_ping_at_a_sign_of_life() -> i32
+    var bytes: [CONTROL_BYTES]u8 = [0; CONTROL_BYTES]
+    let page: Control = fresh_page(@bytes)
+    var host: SessionHost = bare_host()
+    host.answer_on(Supervised { handle: 0, page: page })
+    let first: u32 = page.ask(ControlOp.Ping, 0, 0, 0).unwrap()
+    assert not page.ponged(first), "nothing has answered yet"
+    host.still_working()
+    assert page.ponged(first), "a sign of life is the Pong"
+    let second: u32 = page.ask(ControlOp.Ping, 0, 0, 0).unwrap()
+    host.beat()
+    assert page.ponged(second), "so is a beat of a home's opening"
+    let third: u32 = page.ask(ControlOp.Ping, 0, 0, 0).unwrap()
+    host.sleep_ms(0)
+    assert page.ponged(third), "and a refusal's delay starts with one"
+    0
+
+[[test]]
+fn test_alive_session_host_leaves_an_order_for_the_daemon() -> i32
+    var bytes: [CONTROL_BYTES]u8 = [0; CONTROL_BYTES]
+    let page: Control = fresh_page(@bytes)
+    var host: SessionHost = bare_host()
+    host.answer_on(Supervised { handle: 0, page: page })
+    let drain: u32 = page.ask(ControlOp.Drain, 0, 0, 0).unwrap()
+    host.beat()
+    assert page.unanswered().unwrap_or(0) == drain, "the Drain still waits"
+    0
+
+[[test]]
+fn test_alive_session_host_without_svcd_has_nobody_to_answer() -> i32
+    var host: SessionHost = bare_host()
+    host.still_working()
+    assert host.running() == 0, "nothing happened"
+    0

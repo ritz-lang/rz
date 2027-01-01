@@ -2,17 +2,17 @@
 #
 # A session is a job under `users` with the `session` program in it
 # (projects/harland/docs/USERS.md, "The session process"). Before the
-# program starts, the kernel is asked to hold the account's home key for
-# the job, through the session's home mount: the key is wiped when the job
-# ends, at logout, and the session's processes never see it. It is spawned
-# with exactly its capabilities: its job, the CHANNEL and RESOLVER
-# capabilities, the account's view (lib/view.ritz), the record of whose
-# session it is (lib/session_owner.ritz), on a display a line to the seat
-# (lib/seat.ritz), CONNECT on the name its programs ask authd on
-# (lib/callers.ritz), the session's GPU, AUDIO and WIFI when authd holds them,
-# and what the account's bundle grants (lib/session_grants.ritz). All of them
-# on a display fit a spawn (SPAWN_SEEDS_MAX). Nothing else of authd's reaches
-# it.
+# program starts, the kernel is asked to hold the account's home key for the
+# job, through the session's home mount (lib/home_opener.ritz): the key is
+# wiped when the job ends, at logout, and the session's processes never see
+# it. It is spawned with exactly its capabilities: its job, the CHANNEL and
+# RESOLVER capabilities, the account's view (lib/view.ritz), the record of
+# whose session it is (lib/session_owner.ritz), on a display a line to the
+# seat (lib/seat.ritz), CONNECT on the name its programs ask authd on
+# (lib/callers.ritz), the session's GPU, AUDIO and WIFI when authd holds
+# them, and what the account's bundle grants (lib/session_grants.ritz). All
+# of them on a display fit a spawn (SPAWN_SEEDS_MAX). Nothing else of
+# authd's reaches it.
 #
 # A session outlives the authd that started it (projects/harland/docs/
 # SUPERVISOR.md 3.3): a swap, or a crash, ends authd and no session. A
@@ -56,11 +56,13 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.svc_control { Supervised }
 
 import lib.account { Account }
 import lib.authd { Host, JobId, Started }
+import lib.home_opener { Pulse, open_home }
 import lib.keys { UserKeys }
-import lib.login_env { login_environment }
+import lib.login_env { home_of, login_environment }
 import lib.scratch { scratch_path }
 import lib.callers { Hello, hello_from }
 import lib.seat { MSG_SEAT, NewSession, SeatMessage }
@@ -334,6 +336,7 @@ pub struct SessionHost
     seat: Option<DisplaySeat>          # None: the text console
     account_name: Option<CapHandle>     # CONNECT on authd's name for sessions
     sessions: Vec<Running>
+    svcd: Option<Supervised>    # the page svcd Pings on; None: nobody asks
 
 impl SessionHost
     # A host that starts sessions under `users` from `whole`, `channel`,
@@ -351,6 +354,7 @@ impl SessionHost
             seat: seat,
             account_name: None,
             sessions: vec_new<Running>(),
+            svcd: None,
         }
 
     # Give every session started from now a copy of `name`, CONNECT on
@@ -358,6 +362,10 @@ impl SessionHost
     # reaches authd.
     pub fn offer_account_name(self: @&SessionHost, name: CapHandle)
         self.account_name = Some(name)
+
+    # Answer the Pings on `page`, svcd's, during each request from now on.
+    pub fn answer_on(self: @&SessionHost, page: Supervised)
+        self.svcd = Some(page)
 
     # Whether this host serves a display's seat; false on the console.
     pub fn has_seat(self: @SessionHost) -> bool
@@ -470,7 +478,10 @@ impl SessionHost
                      grants: @&Grants) -> Result<Child, Errno>
         let name: StrView = account.name.as_view()
         let home: StrView = account.home.as_view()
-        mkdir_all(home)?
+        let mounted: String = home_of(name)
+        # The mounted home is made as it is opened; another stands elsewhere.
+        if not mounted.as_view().eq(home)
+            mkdir_all(home)?
         var view: Vec<CapHandle> = match session_view(name, Scratch.InHome, @self.whole)
             Ok(v) => v
             Err(e) =>
@@ -479,7 +490,11 @@ impl SessionHost
                     Narrow(errno) => return Err(errno)
         for i in 0..view.len()
             grants.seeds.push(view[i])
-        job.hold_home_key(@view[HOME_MOUNT], keys.home().bytes())?
+        match open_home(job, mounted.as_view(), @view[HOME_MOUNT], keys.home().bytes(), self)
+            Ok(_) => pass
+            Err(e) =>
+                eprint("authd: {mounted.as_view()} did not open: {e.message()}\n")
+                return Err(e)
         let record: CapHandle = owner_mount(@self.whole, account.owner())?
         grants.seeds.push(record)
         view.push(record)
@@ -651,11 +666,24 @@ fn end_unstarted(job: @Job, grants: @Grants, why: Errno) -> Errno
     let _ = job.handle().revoke()
     why
 
+impl Pulse for SessionHost
+    # Answer svcd's Ping, if one waits. An order is left for the daemon's
+    # loop, which finds it again once the request is done.
+    fn beat(self: @&SessionHost)
+        match self.svcd
+            Some(page) =>
+                let _ = page.serve(self.running() as u64)
+            None => pass
+
 impl Host for SessionHost
     fn now_ms(self: @&SessionHost) -> i64
         self.clock.now_ms()
 
+    fn still_working(self: @&SessionHost)
+        self.beat()
+
     fn sleep_ms(self: @&SessionHost, ms: i64)
+        self.beat()
         self.clock.sleep_ms(ms)
 
     fn fill_random(self: @&SessionHost, out: [u8]) -> Result<(), Errno>
@@ -666,6 +694,7 @@ impl Host for SessionHost
 
     fn start_session(self: @&SessionHost, account: @Account,
                      keys: @UserKeys) -> Result<Started, Errno>
+        self.beat()
         let job: Job = self.users.create_child()?
         let id = JobId { value: job.id()? }
         var grants = Grants { seeds: vec_new<CapHandle>(), lent: vec_new<CapHandle>() }

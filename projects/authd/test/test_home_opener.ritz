@@ -1,0 +1,97 @@
+# test/test_home_opener.ritz - a wait for a slow child beats all along, and
+# the opener's exit code says what came of the opening.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.job { HOME_KEY_BYTES, Job }
+import ritzlib.result { Result }
+
+import lib.home_opener { BEAT_MS, Pulse, open_home, open_seeded_home, opener_exit_code }
+import lib.home_opener { opener_outcome, wait_beating }
+
+# A Ping a second is what svcd asks (harland svc_health PING_EVERY_MS).
+const PING_MS: i64 = 1000
+
+# Counts its beats.
+struct Recorder
+    beats: i64
+
+fn recorder() -> Recorder
+    Recorder { beats: 0 }
+
+impl Pulse for Recorder
+    fn beat(self: @&Recorder)
+        self.beats += 1
+
+# The exit code of `script`, waited for with `pulse`.
+fn run_beating(script: StrView, pulse: @&Recorder) -> i32
+    var cmd: Command = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg(script)
+    var child: Child = cmd.spawn().unwrap()
+    wait_beating(@&child, pulse).unwrap()
+
+[[test]]
+fn test_wait_beating_beats_through_a_long_wait() -> i32
+    var pulse: Recorder = recorder()
+    assert run_beating("sleep 1; exit 13", @&pulse) == 13, "the child's exit code"
+    assert pulse.beats >= 2, "it beat again while the child ran"
+    assert BEAT_MS * 2 < PING_MS, "and looks twice within each Ping's second"
+    0
+
+[[test]]
+fn test_wait_beating_beats_before_it_waits() -> i32
+    var pulse: Recorder = recorder()
+    assert run_beating("exit 0", @&pulse) == 0, "the child's exit code"
+    assert pulse.beats >= 1, "a wait follows other work"
+    0
+
+# The errno `outcome` carries; 0 for Ok.
+fn errno_of(outcome: Result<(), Errno>) -> i32
+    match outcome
+        Ok(_) => 0
+        Err(e) => e.code()
+
+[[test]]
+fn test_opener_exit_code_carries_the_errno() -> i32
+    let errors: []Errno = [Errno.Acces, Errno.Busy, Errno.Perm, Errno.NoSpc, Errno.ConnRefused]
+    for e in errors
+        let code: i32 = opener_exit_code(Err(e))
+        assert errno_of(opener_outcome(code)) == e.code(), "the errno comes back"
+    assert errno_of(opener_outcome(opener_exit_code(Ok(())))) == 0, "and Ok as Ok"
+    0
+
+[[test]]
+fn test_opener_exit_code_never_says_ok_for_an_error() -> i32
+    let odd: []i32 = [0, -1, 128, 256, 70000]
+    for n in odd
+        let code: i32 = opener_exit_code(Err(Errno.Other(n)))
+        assert code == Errno.Io.code(), "an errno no exit code carries is Io"
+    0
+
+[[test]]
+fn test_opener_outcome_of_a_killed_opener_is_an_error() -> i32
+    let killed: []i32 = [128, 137, 139, -1]
+    for code in killed
+        assert errno_of(opener_outcome(code)) == Errno.Io.code(), "killed: the home is not open"
+    0
+
+[[test]]
+fn test_open_home_refuses_a_key_of_the_wrong_length() -> i32
+    var pulse: Recorder = recorder()
+    let none = CapHandle.from_packed(0)
+    let job = Job.from_handle(none)
+    let long: [HOME_KEY_BYTES + 1]u8 = [7; HOME_KEY_BYTES + 1]
+    let key: [u8] = @long
+    let lengths: []i64 = [0, HOME_KEY_BYTES - 1, HOME_KEY_BYTES + 1]
+    for n in lengths
+        let refused = open_home(@job, "/home/aaron", @none, key[0..n], @&pulse)
+        assert errno_of(refused) == Errno.Inval.code(), "before anything is started"
+    0
+
+[[test]]
+fn test_open_seeded_home_refuses_to_run_without_its_seeds() -> i32
+    let refused = open_seeded_home("/home/aaron")
+    assert errno_of(refused) == Errno.Inval.code(), "only authd starts it"
+    0

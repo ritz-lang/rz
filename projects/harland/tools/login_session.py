@@ -5,6 +5,7 @@
                      [--home new|kept] [--node NAME] [--second NAME]
                      [--homeless NAME] [--swap] -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT --stall DRIVE -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a line at once). The session:
@@ -87,6 +88,13 @@ no one has logged in, so what stops it reading a home is the missing key
 alone. Each NAME's home is listed in /home, and its ~/keepsake or ~/diary
 reads as locked and the home does not list.
 
+With --stall, USER logs in twice, each time while the storage disk, QEMU's
+DRIVE, answers nothing: the first login makes the home's dataset and the
+second opens it, so each waits on the disk. The disk is let go STALL_HOLD_S
+after the kernel says a request has waited DISK_WAITS's 2 s, which is past the
+3 s of unanswered Pings svcd calls a hang. Both logins get their shell, and
+svcd never says authd hung.
+
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
 """
@@ -102,6 +110,7 @@ import sys
 import tempfile
 import time
 
+from fbcon_screen import Qmp
 from shell_session import Console, NETD_CONFIGURED, PROMPT, is_prompt_line
 
 LOGIN_PROMPT = b"login: "
@@ -194,6 +203,16 @@ SWAP_STEPS = {
 # What the kernel says as a home's key arrives: the home made, or opened.
 MADE = "its own dataset now"
 OPENED = "unlocked"
+# What the kernel says of a disk request that waits, and how long --stall
+# holds the disk after it.
+DISK_WAITS = b"request still pending after 2 s"
+STALL_HOLD_S = 3.0
+LOGIN_FAILED = b"login: authd could not complete the request"
+# Bytes a second: one request, then nothing for minutes.
+STALLED_BPS = 1
+MOVED_MS = re.compile(rb"its own dataset now, \d+ files moved in, (\d+) ms")
+# What svcd says as it ends a service that answers no Ping.
+HUNG = b"[svcd] authd hung"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Processes of the machine, which the login did not start.
 OTHERS = {"init", "resolvd", "svcd", "authd", "login"}
@@ -718,6 +737,52 @@ class Session:
                           "does not list while locked")
         return 1 if self.failed else 0
 
+    def run_stalled(self, qmp: Qmp, drive: str) -> int:
+        """USER in and out twice, the disk stalled under each login."""
+        out = self.expect(LOGIN_PROMPT)
+        if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
+            return 1
+        if NETD_CONFIGURED not in self.con.seen:
+            self.expect(NETD_CONFIGURED)
+        for state in (MADE, OPENED):
+            job = self.log_in_stalled(qmp, drive, state)
+            if job is None or not self.log_out(job):
+                return 1
+        return 1 if self.failed else 0
+
+    def log_in_stalled(self, qmp: Qmp, drive: str, state: str) -> str | None:
+        """Log USER in while `drive` answers nothing: the session's job, or
+        None when no shell came."""
+        since = len(self.con.seen)
+        self.con.type_line(self.user)
+        if not self.check(self.expect(PASSWORD_PROMPT) is not None,
+                          "login asks for the password", self.con.buf):
+            return None
+        set_disk_bps(qmp, drive, STALLED_BPS)
+        try:
+            self.con.type_bytes(self.password.encode() + b"\r")
+            first = self.con.expect_first([DISK_WAITS, LOGIN_FAILED], self.timeout)
+            waited = first[1] if first is not None and first[0] == 0 else None
+            held = (waited or b"") + self.con.drain(STALL_HOLD_S)
+        finally:
+            set_disk_bps(qmp, drive, 0)
+        line = f"kfs: /home/{self.user}: {state}"
+        if not self.check(waited is not None and line.encode() not in held,
+                          f"the stalled disk holds the login up before `{line}`", held):
+            return None
+        out = self.until_logged_in()
+        said = self.con.seen[since:]
+        self.check(HUNG not in said, "svcd never takes authd for hung", said)
+        started = STARTED.search(said)
+        if not self.check(out is not None and started is not None,
+                          "the login outlasts the stall and reaches an rzsh prompt", said):
+            return None
+        self.check(line.encode() in said, f"the key opens the home: `{line}`", said)
+        moved = MOVED_MS.search(said)
+        if moved is not None:
+            print(f"the home's dataset took {moved.group(1).decode()} ms")
+        return started.group(1).decode()
+
     def log_out(self, number: str) -> bool:
         """`exit`: the key is wiped, the home locks, and `login: ` is back
         (True)."""
@@ -741,6 +806,15 @@ class Session:
         return self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
 
 
+def set_disk_bps(qmp: Qmp, drive: str, bps: int) -> None:
+    """Hold `drive` to `bps` bytes a second; 0 lifts the limit, and what
+    waited under it goes on at once."""
+    reply = qmp.call("block_set_io_throttle", device=drive, bps=bps, bps_rd=0, bps_wr=0,
+                     iops=0, iops_rd=0, iops_wr=0)
+    if "error" in reply:
+        raise RuntimeError(f"QEMU would not limit {drive}: {reply['error']}")
+
+
 def main(argv: list[str]) -> int:
     split = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(prog="login_session.py")
@@ -760,6 +834,8 @@ def main(argv: list[str]) -> int:
                         help="an account (password NAME) whose home its session cannot enter")
     parser.add_argument("--swap", action="store_true",
                         help="swap authd while USER is logged in (tools/authd_swap_files.sh)")
+    parser.add_argument("--stall", metavar="DRIVE",
+                        help="stall the QEMU drive DRIVE, the storage disk, under each login")
     opts = parser.parse_args(argv[:split])
     qemu = argv[split + 1:]
     if not qemu:
@@ -774,6 +850,9 @@ def main(argv: list[str]) -> int:
     qemu += ["-chardev", f"socket,id=con,path={sock_path}",
              "-serial", "none",
              "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
+    qmp_path = os.path.join(sock_dir, "qmp.sock")
+    if opts.stall:
+        qemu += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:
@@ -790,6 +869,8 @@ def main(argv: list[str]) -> int:
             session = Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
                               opts.password, opts.home, opts.node, opts.second, opts.homeless,
                               opts.swap)
+            if opts.stall:
+                return session.run_stalled(Qmp(qmp_path, time.monotonic() + opts.timeout), opts.stall)
             return session.run_locked(opts.locked) if opts.locked else session.run()
     finally:
         if proc.poll() is None:
@@ -798,6 +879,8 @@ def main(argv: list[str]) -> int:
         srv.close()
         try:
             os.unlink(sock_path)
+            if os.path.exists(qmp_path):
+                os.unlink(qmp_path)
             os.rmdir(sock_dir)
         except OSError:
             pass

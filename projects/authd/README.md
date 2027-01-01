@@ -14,6 +14,7 @@ login's session, sshd's included, out of `/var/lib/authd/` and the image's
 | `lib/keys.ritz` | an account's X25519 key pair and home key, sealed under the password and the recovery code |
 | `lib/store.ritz` | the store: `/var/lib/authd/accounts` (persistent; `/etc/authd/accounts`, the image's defaults, until the first save), saved whole by rename, mode 0600; a save whose last flush fails has still taken effect, and its user is warned that a power loss may undo it |
 | `lib/authd.ritz` | the service: verify, login, `owner_of`, adduser, passwd, unlock, recover, public keys |
+| `lib/home_opener.ritz` | a home opened in a process of its own, `/bin/home_opener`, while authd goes on answering svcd |
 | `lib/throttle.ritz` | failures per name, and the lockout |
 | `lib/wire.ritz` | requests and replies as bytes on authd's channel |
 | `lib/serve.ritz`, `lib/client.ritz` | the two ends of the channel |
@@ -37,6 +38,13 @@ authd's end of the channel is open, with no deadline: Argon2id on a slow
 machine can take a minute, and a client that gave up would leave a session
 running with nobody waiting on it. When the client has gone before the answer
 can be sent, authd ends the session it had started.
+
+svcd Pings authd once a second and ends it after three Pings with no answer,
+so a long request answers them as it goes: before each Argon2id hash, as a
+refusal's delay starts, and all the while a home opens. That last is the
+kernel's work on the disk, a first login's move of the whole home included,
+and takes as long as the disk does: `/bin/home_opener` waits for it, in the
+session's job, and authd waits for `/bin/home_opener`.
 
 ## The personal phrase
 

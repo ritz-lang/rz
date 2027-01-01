@@ -1,0 +1,127 @@
+# home_opener: open an account's home in a process of its own, so that authd
+# goes on answering svcd while the disk works.
+#
+# The kernel answers Job.hold_home_key only once the home is on disk: at an
+# account's first login that means a dataset made and every file of a plain
+# home moved into it, which a slow disk makes take seconds. A Harland process
+# is one thread, so authd has /bin/home_opener (src/home_opener.ritz) ask
+# instead, and answers svcd's Pings until it exits.
+#
+# The opener holds three capabilities: SPAWN on the job the key is held for,
+# the home's mount, and its end of a channel with one message in it, the key.
+# It makes the home's directory if there is none, has the kernel hold the
+# key, and exits with what came of it. The kernel holds the key for the job,
+# not for the process that handed it over. The opener runs in that same job,
+# before anything else does. When authd dies under it, the next authd ends
+# the job once the opener has left it (lib/session_host.ritz), and the key
+# goes with the job.
+
+import ritzlib.cap { CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CapHandle, ChannelPair }
+import ritzlib.cap { channel_create, seed_of_type }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fs { mkdir_all }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.job { CAP_TYPE_JOB, HOME_KEY_BYTES, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+pub const HOME_OPENER: StrView = "/bin/home_opener"
+# The key's message, the only one on the opener's channel.
+const MSG_HOME_KEY: u32 = 0x4148
+# How often a wait beats: well inside the second svcd gives each Ping.
+pub const BEAT_MS: i64 = 200
+# From here up an exit code is a signal's or a kill's, never an errno's.
+const EXIT_KILLED: i32 = 128
+
+# What goes on while a wait lasts.
+pub trait Pulse
+    # Called before the wait and every BEAT_MS of it.
+    fn beat(self: @&Self)
+
+# Wait for `child` to exit, however long it takes, beating `pulse`
+# meanwhile: its exit code.
+pub fn wait_beating<P: Pulse>(child: @&Child, pulse: @&P) -> Result<i32, Errno>
+    loop
+        pulse.beat()
+        match child.wait_timeout(duration_ms(BEAT_MS))?
+            Some(code) => return Ok(code)
+            None => pass
+
+# The code the opener exits with for `outcome`. An errno no exit code can
+# carry is Io's.
+pub fn opener_exit_code(outcome: Result<(), Errno>) -> i32
+    match outcome
+        Ok(_) => 0
+        Err(e) => if 0 < e.code() < EXIT_KILLED then e.code() else Errno.Io.code()
+
+# What exit code `code` of the opener says: Err(Io) for one that was killed.
+pub fn opener_outcome(code: i32) -> Result<(), Errno>
+    if code == 0
+        return Ok(())
+    if code < 0 or code >= EXIT_KILLED
+        return Err(Errno.Io)
+    Err(errno_from_raw(code))
+
+# Make the directory `path`, the home `home` is rooted at, if there is none,
+# and have the kernel hold `key` for it while `job` lives, as
+# Job.hold_home_key does, beating `pulse` until that is done. Its Errs are
+# mkdir_all's, a spawn's and hold_home_key's; Err(Io) when the opener was
+# killed. The caller wipes `key`.
+pub fn open_home<P: Pulse>(job: @Job, path: StrView, home: @CapHandle, key: [u8],
+                           pulse: @&P) -> Result<(), Errno>
+    if key.len != HOME_KEY_BYTES
+        return Err(Errno.Inval)
+    let line: ChannelPair = channel_create()?
+    defer close_line(@line)
+    send_key(@line.endpoint_a, key)?
+    let asks: Job = job.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)?
+    defer close_job(@asks)
+    let args: [StrView] = ["home_opener", path]
+    var cmd: Command = command(HOME_OPENER, args)
+    cmd.in_job(job)
+    cmd.exact_caps()
+    cmd.seed_cap(@line.endpoint_b)?
+    cmd.seed_cap(@asks.handle())?
+    cmd.seed_cap(home)?
+    var child: Child = cmd.spawn()?
+    opener_outcome(wait_beating(@&child, pulse)?)
+
+# Put `key` on `line` in one message, whose copy here is wiped.
+fn send_key(line: @CapHandle, key: [u8]) -> Result<(), Errno>
+    var msg: Message = Message.new(MSG_HOME_KEY)
+    msg.set_payload_len(key.len)
+    let payload: [u8] = @msg.payload
+    defer payload.secure_zero()
+    payload.copy_from(key)
+    send(line, @msg)
+
+# authd's ends are of no more use, whatever came of the opening.
+fn close_line(line: @ChannelPair)
+    let _ = line.close()
+
+fn close_job(job: @Job)
+    let _ = job.handle().close()
+
+# The opener's side: what open_home asks for, with the capabilities it
+# seeded, on the home `path`. Err(Inval) without them or the key.
+pub fn open_seeded_home(path: StrView) -> Result<(), Errno>
+    let line: CapHandle = seeded(CAP_TYPE_CHANNEL)?
+    let job = Job.from_handle(seeded(CAP_TYPE_JOB)?)
+    let home: CapHandle = seeded(CAP_TYPE_NAMESPACE)?
+    var msg: Message = Message.new(0)
+    # The key was sent before this process was started.
+    let len: i64 = recv(@line, @&msg)?.len()
+    let payload: [u8] = @msg.payload
+    defer payload.secure_zero()
+    if msg.msg_type() != MSG_HOME_KEY or len != HOME_KEY_BYTES
+        return Err(Errno.Inval)
+    mkdir_all(path)?
+    job.hold_home_key(@home, payload[0..HOME_KEY_BYTES])
+
+fn seeded(cap_type: u8) -> Result<CapHandle, Errno>
+    match seed_of_type(cap_type)
+        Some(handle) => Ok(handle)
+        None => Err(Errno.Inval)
