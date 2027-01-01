@@ -1,0 +1,117 @@
+# One exchange's open handles: ids the service hands out, and every id a
+# client could forge or keep after a close refused.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.volume { FileHandle, DirHandle }
+import storage_abi.exchange { STORE_HANDLES_MAX }
+import goliathd.handles { Handles, Held, Access, HandleError }
+
+fn file(ino: u64) -> Held
+    Held.File(FileHandle { dataset: 1, ino: ino }, Access.ReadWrite)
+
+[[test_helper]]
+fn opened(hs: @&Handles, h: Held) -> u32
+    match hs.open(h)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a handle opens"
+            0
+
+[[test]]
+fn test_handles_open_and_find_their_file() -> i32
+    var hs: Handles = Handles.new()
+    let id: u32 = opened(@&hs, file(42))
+    assert id != 0, "0 is never a handle"
+    match hs.get(id)
+        Some(h) =>
+            match h
+                File(f, access) =>
+                    assert f.ino == 42
+                    assert access.writes()
+                Dir(_) => assert false, "a file"
+        None => assert false, "the id finds its file"
+    0
+
+[[test]]
+fn test_handles_refuse_a_forged_id() -> i32
+    var hs: Handles = Handles.new()
+    let id: u32 = opened(@&hs, file(1))
+    assert hs.get(0).is_none(), "0"
+    assert hs.get(id + 1).is_none(), "the next slot, never opened"
+    assert hs.get(id ^ 0x100).is_none(), "the right slot, the wrong generation"
+    assert hs.get(0xFFFF_FFFF).is_none(), "all ones"
+    0
+
+[[test]]
+fn test_handles_refuse_an_id_after_its_close() -> i32
+    var hs: Handles = Handles.new()
+    let id: u32 = opened(@&hs, file(7))
+    assert hs.close(id).is_some(), "the first close finds it"
+    assert hs.get(id).is_none(), "a closed id"
+    assert hs.close(id).is_none(), "a second close"
+    let again: u32 = opened(@&hs, file(8))
+    assert again != id, "a reused slot gets a new id"
+    assert hs.get(id).is_none(), "the old id still fails"
+    0
+
+[[test]]
+fn test_handles_refuse_past_the_table() -> i32
+    var hs: Handles = Handles.new()
+    for i in 0..STORE_HANDLES_MAX as i64
+        opened(@&hs, file(i as u64))
+    match hs.open(file(9999))
+        Ok(_) => assert false, "the table is full"
+        Err(why) => assert why == HandleError.Full
+    0
+
+[[test]]
+fn test_handles_slot_of_names_the_grant_entry() -> i32
+    var hs: Handles = Handles.new()
+    let a: u32 = opened(@&hs, file(1))
+    let b: u32 = opened(@&hs, file(2))
+    assert Handles.slot_of(a) != Handles.slot_of(b)
+    assert Handles.slot_of(b) < STORE_HANDLES_MAX as i64
+    0
+
+[[test]]
+fn test_handles_drain_gives_back_every_open_one() -> i32
+    var hs: Handles = Handles.new()
+    opened(@&hs, file(1))
+    let gone: u32 = opened(@&hs, file(2))
+    opened(@&hs, Held.Dir(DirHandle { dataset: 1, ino: 3 }))
+    hs.close(gone)
+    assert hs.drain().len() == 2, "the two still open"
+    assert hs.drain().len() == 0, "none after"
+    0
+
+# A spawn's share: the parent's open goes under the parent's id into the
+# child's table, whatever generation that id carries; a taken slot and an
+# id no table gives are refused, and the child's own opens take other
+# slots.
+[[test]]
+fn test_handles_install_an_open_under_a_given_id() -> i32
+    var parent: Handles = Handles.new()
+    let first: u32 = opened(@&parent, file(1))
+    assert parent.close(first).is_some()
+    let id: u32 = opened(@&parent, file(2))
+    assert id != first, "a later generation of the slot"
+    var child: Handles = Handles.new()
+    assert child.install(id, file(7)).is_ok(), "installed in an empty slot"
+    match child.get(id)
+        Some(h) =>
+            match h
+                File(f, _) => assert f.ino == 7
+                Dir(_) => assert false, "a file"
+        None => assert false, "the parent's id finds it"
+    match child.install(id, file(8))
+        Ok(_) => assert false, "the slot is taken"
+        Err(e) => assert e == HandleError.Taken
+    match child.install(Handles.slot_of(id) as u32 + 1, file(8))
+        Ok(_) => assert false, "generation 0 is no id"
+        Err(e) => assert e == HandleError.Taken
+    let own: u32 = opened(@&child, file(9))
+    assert Handles.slot_of(own) != Handles.slot_of(id), "the child's own open takes another slot"
+    assert child.close(id).is_some()
+    assert child.get(id).is_none(), "closed like any other"
+    0

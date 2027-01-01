@@ -1,0 +1,111 @@
+# The client's half of the codec: the kinds' wire numbers, the fields each
+# kind uses, and how a request's paths and data are laid out in the arena.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import storage_abi.exchange {
+    StoreReq, STORE_ARENA_SIZE, STORE_OPEN_CREATE, STORE_OPEN_FLAGS, STORE_OPEN_WRITE, STORE_WRITE_APPEND,
+}
+import storage_abi.request {
+    StoreKind, StoreFileKind, Shape, shape_of, ArenaRange, ArenaPlacer, ReqArgs, NO_ARGS, NO_RANGE,
+    store_req,
+}
+
+[[test]]
+fn test_store_kind_numbers_are_the_wire_table() -> i32
+    assert StoreKind.Stat as u16 == 1
+    assert StoreKind.Open as u16 == 2
+    assert StoreKind.Read as u16 == 5
+    assert StoreKind.Write as u16 == 6
+    assert StoreKind.Fsync as u16 == 10
+    assert StoreKind.ReadFile as u16 == 22
+    assert StoreKind.Sync as u16 == 23
+    assert StoreKind.Share as u16 == 24
+    assert StoreFileKind.Dir as u8 == 2
+    0
+
+[[test]]
+fn test_store_kind_from_refuses_unknown_numbers() -> i32
+    assert StoreKind.from(0).is_none(), "0 is no kind"
+    assert StoreKind.from(25).is_none(), "one past the last kind"
+    assert StoreKind.from(0xFFFF).is_none()
+    assert StoreKind.from(9).is_some(), "Entries"
+    0
+
+[[test]]
+fn test_shape_of_names_each_kinds_fields() -> i32
+    let read: Shape = shape_of(StoreKind.Read)
+    assert read.handle and read.offset and read.data, "a read: handle, offset, data"
+    assert not read.path and not read.path2 and read.flags == 0 and not read.arg
+    let rename: Shape = shape_of(StoreKind.Rename)
+    assert rename.path and rename.path2, "a rename: two paths"
+    assert not rename.data and not rename.handle
+    let space: Shape = shape_of(StoreKind.Space)
+    assert space.data and not space.path and not space.handle, "space: data only"
+    let sync: Shape = shape_of(StoreKind.Sync)
+    assert not sync.path and not sync.path2 and not sync.data and not sync.handle, "sync: no fields"
+    assert sync.flags == 0 and not sync.offset and not sync.arg
+    let share: Shape = shape_of(StoreKind.Share)
+    assert share.handle and share.arg, "a share: the giver's handle and pid"
+    assert not share.path and not share.data and not share.offset
+    0
+
+# Only Open and Write take flags: Open its STORE_OPEN_*, Write its append.
+[[test]]
+fn test_shape_of_gives_flags_only_to_open_and_write() -> i32
+    assert shape_of(StoreKind.Open).flags == STORE_OPEN_FLAGS
+    assert shape_of(StoreKind.Write).flags == STORE_WRITE_APPEND, "a write's one flag"
+    for k in 1..25
+        match StoreKind.from(k as u16)
+            Some(kind) =>
+                if k != StoreKind.Open as i64 and k != StoreKind.Write as i64
+                    assert shape_of(kind).flags == 0, "no other kind takes a flag"
+            None => assert false, "1 through 24 are kinds"
+    0
+
+[[test]]
+fn test_store_req_carries_every_argument() -> i32
+    let args: ReqArgs = ReqArgs {
+        handle: 7, flags: STORE_OPEN_WRITE | STORE_OPEN_CREATE, offset: 4096, arg: 420,
+        path: ArenaRange { off: 8, len: 5 }, path2: NO_RANGE, data: ArenaRange { off: 16, len: 64 },
+    }
+    let r: StoreReq = store_req(StoreKind.Open, 99, @args)
+    assert r.kind == 2
+    assert r.tag == 99
+    assert r.handle == 7
+    assert r.flags == 3
+    assert r.offset == 4096
+    assert r.arg == 420
+    assert r.path_off == 8 and r.path_len == 5
+    assert r.path2_off == 0 and r.path2_len == 0
+    assert r.data_off == 16 and r.data_len == 64
+    assert r._pad == 0 and r._rsv == 0, "reserved fields are zero"
+    0
+
+[[test]]
+fn test_arena_placer_copies_and_aligns() -> i32
+    var arena: Vec<u8> = vec_zeroed<u8>(64)
+    var placer: ArenaPlacer = ArenaPlacer.new(span_from_vec<u8>(@arena))
+    match placer.place("/a/b".as_bytes())
+        Some(at) =>
+            assert at.off == 0 and at.len == 4
+            assert arena.get(0) == '/' and arena.get(3) == 'b', "the bytes are in the arena"
+        None => assert false, "four bytes fit"
+    match placer.reserve(16)
+        Some(at) =>
+            assert at.off == 8, "the next range starts 8-aligned"
+            assert at.len == 16
+        None => assert false, "sixteen more fit"
+    0
+
+[[test]]
+fn test_arena_placer_refuses_what_does_not_fit() -> i32
+    var arena: Vec<u8> = vec_zeroed<u8>(32)
+    var placer: ArenaPlacer = ArenaPlacer.new(span_from_vec<u8>(@arena))
+    assert placer.reserve(33).is_none(), "more than the arena"
+    assert placer.reserve(-1).is_none(), "a negative length"
+    assert placer.reserve(32).is_some(), "exactly the arena"
+    assert placer.reserve(1).is_none(), "nothing left"
+    placer.reset()
+    assert placer.reserve(32).is_some(), "free again after reset"
+    0

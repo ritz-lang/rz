@@ -81,6 +81,9 @@ ffffffff80007a05:\tcall   ffffffff80007910 <kfs_read_leave>
 ffffffff80007b00 <image_program__b108f1bd>:
 ffffffff80007b00:\tcall   ffffffff80007900 <kfs_read_enter>
 ffffffff80007b05:\tcall   ffffffff80007910 <kfs_read_leave>
+ffffffff80007c00 <open_served_off_bsp__b108f1bd>:
+ffffffff80007c00:\tcall   ffffffff80007900 <kfs_read_enter>
+ffffffff80007c05:\tcall   ffffffff80007910 <kfs_read_leave>
 """ + """
 ffffffff80008000 <exception_handler>:
 ffffffff80008000:\tcall   ffffffff80008100 <process_kill_current>

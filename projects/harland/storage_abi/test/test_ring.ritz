@@ -1,0 +1,200 @@
+# The two ends of an exchange over a region in host memory: requests in
+# order, answers in any order, and every way a peer can break the rings.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import storage_abi.exchange { StoreReq, StoreDone, STORE_DEPTH, STORE_REGION_SIZE }
+import storage_abi.request { StoreKind, NO_ARGS, store_req }
+import storage_abi.ring {
+    StoreRegion, StoreClient, StoreServer, Submit, Take, RingBroken, store_region,
+}
+
+fn region(mem: @Vec<u8>) -> StoreRegion
+    store_region(mem.as_ptr() as u64)
+
+fn req(tag: u32) -> StoreReq
+    store_req(StoreKind.Space, tag, @NO_ARGS)
+
+fn done(tag: u32) -> StoreDone
+    StoreDone { tag: tag, status: 0, value: tag as u64, aux: 0, _pad: 0 }
+
+[[test_helper]]
+fn sent(c: @&StoreClient, tag: u32)
+    match c.submit(req(tag))
+        Ok(s) =>
+            match s
+                Sent => pass
+                Full => assert false, "the ring has room"
+        Err(_) => assert false, "the ring is whole"
+
+[[test_helper]]
+fn took(s: @&StoreServer) -> u64
+    match s.take()
+        Ok(t) =>
+            match t
+                Request(seq, _) => seq
+                Empty =>
+                    assert false, "a request waits"
+                    0
+                Stalled =>
+                    assert false, "room to answer"
+                    0
+        Err(_) =>
+            assert false, "the ring is whole"
+            0
+
+[[test_helper]]
+fn answered(s: @&StoreServer, seq: u64)
+    match s.answer(seq, done(seq as u32))
+        Ok(_) => pass
+        Err(_) => assert false, "the answer posts"
+
+[[test]]
+fn test_ring_carries_a_request_and_its_answer() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    sent(@&c, 41)
+    match s.take()
+        Ok(t) =>
+            match t
+                Request(seq, r) =>
+                    assert seq == 0
+                    assert r.tag == 41
+                    assert r.kind == StoreKind.Space as u16
+                    answered(@&s, seq)
+                _ => assert false, "the request"
+        Err(_) => assert false, "whole"
+    match c.reap()
+        Ok(d) =>
+            match d
+                Some(got) => assert got.tag == 0
+                None => assert false, "the answer arrived"
+        Err(_) => assert false, "whole"
+    match c.reap()
+        Ok(d) => assert d.is_none(), "one answer"
+        Err(_) => assert false, "whole"
+    0
+
+[[test]]
+fn test_ring_holds_a_slot_until_it_is_answered() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    for i in 0..STORE_DEPTH as i64
+        sent(@&c, i as u32)
+    for _ in 0..STORE_DEPTH as i64 - 1
+        took(@&s)
+    match c.submit(req(999))
+        Ok(r) =>
+            match r
+                Full => pass
+                Sent => assert false, "taken is not answered: no slot is free"
+        Err(_) => assert false, "whole"
+    answered(@&s, 0)
+    sent(@&c, 999)
+    0
+
+[[test]]
+fn test_ring_frees_slots_only_past_answered_ones() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    for i in 0..3
+        sent(@&c, i as u32)
+    let a: u64 = took(@&s)
+    let b: u64 = took(@&s)
+    let d: u64 = took(@&s)
+    answered(@&s, d)
+    answered(@&s, b)
+    assert mem.get(0x40) == 0, "read_idx stays at the oldest unanswered"
+    assert s.holding() == 1
+    answered(@&s, a)
+    assert mem.get(0x40) == 3, "and then passes all three"
+    assert s.holding() == 0
+    0
+
+[[test]]
+fn test_ring_stalls_a_client_that_never_drains() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    for round in 0..STORE_DEPTH as i64
+        sent(@&c, round as u32)
+        let seq: u64 = took(@&s)
+        answered(@&s, seq)
+    sent(@&c, 7777)
+    match s.take()
+        Ok(t) =>
+            match t
+                Stalled => pass
+                _ => assert false, "no room for an answer: the request waits"
+        Err(_) => assert false, "a full completion ring is not a broken one"
+    match c.reap()
+        Ok(_) => pass
+        Err(_) => assert false, "whole"
+    match s.take()
+        Ok(t) =>
+            match t
+                Request(_, r) => assert r.tag == 7777, "one drained answer frees one take"
+                _ => assert false, "the request"
+        Err(_) => assert false, "whole"
+    0
+
+[[test]]
+fn test_ring_refuses_impossible_indexes() -> i32
+    var mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var s: StoreServer = StoreServer.new(region(@mem))
+    let sub_write: *u64 = mem.as_ptr() as *u64
+    *sub_write = STORE_DEPTH + 1
+    match s.take()
+        Ok(_) => assert false, "more requests than slots"
+        Err(why) =>
+            match why
+                Overfull => pass
+                Backwards => assert false, "overfull"
+    var c: StoreClient = StoreClient.new(region(@mem))
+    let done_write: *u64 = (mem.as_ptr() as u64 + 0x100) as *u64
+    *done_write = STORE_DEPTH + 1
+    match c.reap()
+        Ok(_) => assert false, "more answers than slots"
+        Err(why) =>
+            match why
+                Overfull => pass
+                Backwards => assert false, "overfull"
+    0
+
+[[test]]
+fn test_ring_park_words_cross_the_region() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    assert not c.service_parked() and not s.client_parked(), "a zeroed region is awake"
+    s.park(true)
+    c.park(true)
+    assert c.service_parked() and s.client_parked()
+    s.park(false)
+    assert not c.service_parked()
+    assert not s.has_requests()
+    sent(@&c, 1)
+    assert s.has_requests(), "the look before sleeping sees it"
+    0
+
+[[test]]
+fn test_ring_client_sees_an_answer_without_taking_it() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var c: StoreClient = StoreClient.new(region(@mem))
+    var s: StoreServer = StoreServer.new(region(@mem))
+    assert not c.answered(), "nothing sent"
+    sent(@&c, 7)
+    assert not c.answered(), "sent, not answered"
+    let seq: u64 = took(@&s)
+    answered(@&s, seq)
+    assert c.answered(), "the answer is posted"
+    assert c.answered(), "looking takes nothing"
+    match c.reap()
+        Ok(d) => assert d.is_some(), "the answer is still there"
+        Err(_) => assert false, "whole"
+    assert not c.answered(), "reaped"
+    0

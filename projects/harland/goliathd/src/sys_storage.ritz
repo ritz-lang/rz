@@ -1,0 +1,108 @@
+# goliathd.sys_storage: /sys/storage/goliathd, the instance's own files
+#
+# The kernel keeps /sys/storage for its own pool; the service registers the
+# directory below it (SysfsRegister) and answers each forwarded read from a
+# snapshot of its counters. `io` has the kernel's /sys/storage/io format,
+# so diskperf reads either.
+
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import sys_abi.serve { SysOp, SysAnswer }
+import sys_abi.sys { SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_NOMEM }
+import blockdrv.blk_labels { BlkIo }
+import storage_abi.exchange { SpaceRecord }
+import goliathd.pool { PoolStats }
+
+pub const SYS_STORAGE_PREFIX: StrView = "/sys/storage/goliathd"
+
+# The directory's listing.
+const SYS_STORAGE_FILES: StrView = "io\nrequests\nrefused\ncommits\nsyncs\nwaits\nclients\nspace\nmount\n"
+
+# What the service shows: its counters as one round left them.
+pub struct Snapshot
+    io: BlkIo
+    pool: PoolStats
+    clients: i64
+    space: SpaceRecord
+    mount: StrView                # the pool's path; lives as long as the service
+
+pub enum SysFile
+    Io
+    Requests
+    Refused
+    Commits
+    Syncs
+    Waits                         # requests that waited for a gather-pass read
+    Clients
+    Space
+    Mount
+
+pub enum SysNode
+    Root
+    File(SysFile)
+    Missing
+
+# What `path`, a full /sys path, names.
+pub fn sys_node(path: StrView) -> SysNode
+    if not path.starts_with(SYS_STORAGE_PREFIX)
+        return SysNode.Missing
+    if path.len == SYS_STORAGE_PREFIX.len
+        return SysNode.Root
+    if path.get(SYS_STORAGE_PREFIX.len) != '/'
+        return SysNode.Missing
+    match path.skip(SYS_STORAGE_PREFIX.len + 1)
+        "" => SysNode.Root
+        "io" => SysNode.File(SysFile.Io)
+        "requests" => SysNode.File(SysFile.Requests)
+        "refused" => SysNode.File(SysFile.Refused)
+        "commits" => SysNode.File(SysFile.Commits)
+        "syncs" => SysNode.File(SysFile.Syncs)
+        "waits" => SysNode.File(SysFile.Waits)
+        "clients" => SysNode.File(SysFile.Clients)
+        "space" => SysNode.File(SysFile.Space)
+        "mount" => SysNode.File(SysFile.Mount)
+        _ => SysNode.Missing
+
+# The text of `file`.
+pub fn sys_text(file: SysFile, s: @Snapshot) -> String
+    var out: String = string_new()
+    match file
+        Io =>
+            let r = s.io.reads
+            let w = s.io.writes
+            let f = s.io.flushes
+            format_into(@&out, "reads {r.calls} sectors {r.sectors} ns {r.ns}\n")
+            format_into(@&out, "writes {w.calls} sectors {w.sectors} ns {w.ns}\n")
+            format_into(@&out, "flushes {f.calls} ns {f.ns}\n")
+        Requests => format_into(@&out, "{s.pool.requests}\n")
+        Refused => format_into(@&out, "{s.pool.refused}\n")
+        Commits => format_into(@&out, "{s.pool.commits} failed {s.pool.failed_commits}\n")
+        Syncs => format_into(@&out, "{s.pool.syncs}\n")
+        Waits => format_into(@&out, "{s.pool.waits}\n")
+        Clients => format_into(@&out, "{s.clients}\n")
+        Space => format_into(@&out, "total {s.space.total} free {s.space.free} writable {s.space.writable}\n")
+        Mount => format_into(@&out, "{s.mount}\n")
+    out
+
+# The answer to one forwarded request, its reply bytes written to `out`.
+pub fn sys_answer(op: SysOp, path: StrView, s: @Snapshot, out: Span<u8>) -> SysAnswer
+    match sys_node(path)
+        Missing => SysAnswer.failed(SYS_E_NOENT)
+        Root =>
+            match op
+                Open => SysAnswer.failed(SYS_E_ISDIR)
+                Stat => SysAnswer.dir()
+                List => put(out, SYS_STORAGE_FILES, true)
+        File(f) =>
+            let text: String = sys_text(f, s)
+            match op
+                Open => put(out, text.as_view(), false)
+                Stat => SysAnswer.file_stat(text.len())
+                List => SysAnswer.failed(SYS_E_NOTDIR)
+
+fn put(out: Span<u8>, text: StrView, listing: bool) -> SysAnswer
+    if text.len > out.len
+        return SysAnswer.failed(SYS_E_NOMEM)
+    out[0..text.len].copy_from(text.as_bytes())
+    if listing then SysAnswer.listing(text.len) else SysAnswer.file(text.len)

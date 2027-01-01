@@ -1,0 +1,164 @@
+# The disk as a Goliath 2 device: whole sectors in and out, the byte count
+# a pool may cover, and every request a pool could get wrong refused.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import blockdrv.blk_bringup { blk_up }
+import blockdrv.blk_labels { BlkLabels, Gathering }
+import blockdrv.disk { SECTOR_BYTES }
+import blockdrv.virtio_blk { VirtioQueue }
+import test.support.fake_disk { FAKE_SECTORS, FakeDisk, FakeHw, fake_disk }
+
+[[test_helper]]
+fn labels(disk: @&FakeDisk) -> BlkLabels<VirtioQueue<FakeHw>>
+    var d = blk_up<FakeHw>(disk.plug(), 1).unwrap()
+    d.activate()
+    BlkLabels.new(d)
+
+fn refusal(r: Result<(), DeviceError>) -> i32
+    match r
+        Ok(_) => 0
+        Err(why) =>
+            match why
+                OutOfRange => 1
+                Failed => 2
+                Offline => 3
+                Pending => 4
+
+[[test]]
+fn test_blk_labels_cover_the_disk() -> i32
+    var disk = fake_disk()
+    let l = labels(@&disk)
+    assert l.byte_count() == FAKE_SECTORS * SECTOR_BYTES
+    0
+
+[[test]]
+fn test_blk_labels_round_trip_whole_sectors() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    var out = vec_zeroed<u8>(2 * SECTOR_BYTES)
+    for i in 0..out.len()
+        out[i] = (i % 251) as u8
+    assert refusal(l.write_at(4 * SECTOR_BYTES, @out)) == 0, "written"
+    assert disk.at(5, 1)[0] == (SECTOR_BYTES % 251) as u8, "on its sectors"
+    var back = vec_zeroed<u8>(2 * SECTOR_BYTES)
+    assert refusal(l.read_at(4 * SECTOR_BYTES, @back)) == 0, "read"
+    assert back[SECTOR_BYTES + 3] == out[SECTOR_BYTES + 3]
+    assert refusal(l.flush()) == 0
+    assert l.io().writes.calls == 1 and l.io().writes.sectors == 2
+    assert l.io().reads.calls == 1 and l.io().reads.sectors == 2
+    assert l.io().flushes.calls == 1 and l.io().flushes.sectors == 0
+    0
+
+[[test]]
+fn test_blk_labels_refuse_what_no_disk_can_do() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    assert refusal(l.read_at(1, @buf)) == 1, "a byte inside a sector"
+    assert refusal(l.read_at(0, buf[0..100])) == 1, "part of a sector"
+    assert refusal(l.read_at(-SECTOR_BYTES, @buf)) == 1, "before the disk"
+    assert refusal(l.write_at(FAKE_SECTORS * SECTOR_BYTES, @buf)) == 1, "past its end"
+    assert refusal(l.read_at(0, buf[0..0])) == 0, "nothing is nothing"
+    0
+
+[[test]]
+fn test_blk_labels_report_a_failing_disk() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    disk.answer = 1
+    assert refusal(l.read_at(0, @buf)) == 2, "an I/O error"
+    assert refusal(l.write_at(0, @buf)) == 2
+    assert l.io().failures == 2, "both counted"
+    assert l.io().reads.calls == 0, "a failure is not a read"
+    disk.answer = 0
+    assert refusal(l.read_at(0, @buf)) == 0, "and the next request works"
+    0
+
+# A disk whose sector `sector` holds `byte` in its first byte.
+fn marked(disk: @&FakeDisk, sector: i64, byte: u8)
+    disk.put(sector, 0, byte)
+
+[[test]]
+fn test_blk_labels_a_gathered_read_queues_and_lands() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    marked(@&disk, 8, 0x77)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    l.gather(true)
+    assert refusal(l.read_at(8 * SECTOR_BYTES, @buf)) == 4, "queued, not waited for"
+    assert l.queued(), "the pass is told"
+    assert l.reads_in_flight() == 1
+    assert refusal(l.read_at(8 * SECTOR_BYTES, @buf)) == 4, "asked again before it lands"
+    assert l.reads_in_flight() == 1, "one read for both asks"
+    assert l.land() == 0, "nothing finished yet"
+    disk.finish_all()
+    assert l.land() == 1
+    assert l.landed() == 1, "landed ever"
+    assert l.reads_in_flight() == 0
+    l.gather(false)
+    assert l.queued(), "still said after the pass"
+    l.gather(true)
+    assert refusal(l.read_at(8 * SECTOR_BYTES, @buf)) == 0, "the landed bytes"
+    assert not l.queued(), "a new pass has queued nothing"
+    assert buf[0] == 0x77
+    assert l.io().reads.calls == 1, "one read reached the disk"
+    0
+
+[[test]]
+fn test_blk_labels_a_read_outside_a_pass_waits() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    marked(@&disk, 3, 0x31)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    assert refusal(l.read_at(3 * SECTOR_BYTES, @buf)) == 0, "read in place"
+    assert buf[0] == 0x31
+    assert not l.queued()
+    0
+
+[[test]]
+fn test_blk_labels_a_write_settles_reads_and_drops_what_it_overwrites() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    marked(@&disk, 8, 0x11)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    l.gather(true)
+    assert refusal(l.read_at(8 * SECTOR_BYTES, @buf)) == 4
+    l.gather(false)
+    var out = vec_zeroed<u8>(SECTOR_BYTES)
+    out[0] = 0x22
+    assert refusal(l.write_at(8 * SECTOR_BYTES, @out)) == 0, "the read in flight does not hold it up"
+    assert l.reads_in_flight() == 0, "settled first"
+    assert refusal(l.read_at(8 * SECTOR_BYTES, @buf)) == 0
+    assert buf[0] == 0x22, "the write's byte, not the stale landed one"
+    0
+
+[[test]]
+fn test_blk_labels_a_landed_read_that_failed_says_so_once() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    var buf = vec_zeroed<u8>(SECTOR_BYTES)
+    l.gather(true)
+    assert refusal(l.read_at(0, @buf)) == 4
+    disk.answer = 1
+    disk.finish_all()
+    assert l.land() == 1
+    assert refusal(l.read_at(0, @buf)) == 2, "the device's failure"
+    assert l.io().failures == 1
+    disk.answer = 0
+    l.gather(false)
+    assert refusal(l.read_at(0, @buf)) == 0, "asked again, read again"
+    0
+
+[[test]]
+fn test_blk_labels_a_read_longer_than_a_request_is_not_queued() -> i32
+    var disk = fake_disk()
+    var l = labels(@&disk)
+    let long: i64 = l.disk().request_max() + SECTOR_BYTES
+    var buf = vec_zeroed<u8>(long)
+    l.gather(true)
+    assert refusal(l.read_at(0, @buf)) == 0, "read in place"
+    assert not l.queued()
+    0

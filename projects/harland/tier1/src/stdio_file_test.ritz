@@ -9,29 +9,44 @@
 # from a file goes on from where the parent's reads left it. And while a
 # child runs, another process sees its log grow.
 #
-# All on /tmp, through stdio_file_child. Each exit code names the step that
-# failed.
+# All on /tmp, or under the directory named on the command line (the
+# goliathd boot test runs it on /var, a mount the storage service serves),
+# through stdio_file_child. Each exit code names the step that failed.
+#
+#     stdio_file_test [DIR]
 
 import ritzlib.command { Child, Command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, fd_open, pipe, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND }
-import ritzlib.fs { read_file, write_file, unlink }
+import ritzlib.fs { path_join, read_file, write_file, unlink }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
 const CHILD: StrView = "/test/stdio_file_child"
-const SAVED: StrView = "/tmp/stdio-saved"
-const BOTH: StrView = "/tmp/stdio-both"
-const APPENDED: StrView = "/tmp/stdio-appended"
-const INPUT: StrView = "/tmp/stdio-input"
-const ECHOED: StrView = "/tmp/stdio-echoed"
-const GROWING: StrView = "/tmp/stdio-growing"
+const DEFAULT_DIR: StrView = "/tmp"
 # How long a step waits for a running child's write to show: 10 s.
 const SHOW_TRIES: i32 = 1000
 const SHOW_PAUSE_MS: i64 = 10
+
+# The test's files, in the directory it runs in.
+struct Files
+    saved: String
+    both: String
+    appended: String
+    input: String
+    echoed: String
+    growing: String
+
+fn files_in(dir: StrView) -> Files
+    Files {
+        saved: path_join(dir, "stdio-saved"), both: path_join(dir, "stdio-both"),
+        appended: path_join(dir, "stdio-appended"), input: path_join(dir, "stdio-input"),
+        echoed: path_join(dir, "stdio-echoed"), growing: path_join(dir, "stdio-growing"),
+    }
 
 fn fail(step: i32, what: StrView) -> i32
     print("[stdio_file_test] FAIL step {step}: {what}\n")
@@ -82,11 +97,11 @@ fn runs_clean(cmd: @Command) -> bool
         Err(_) => false
 
 # 1-2: stdout to a file, the parent's fd closed before the child writes.
-fn stdout_to_a_file() -> i32
-    match write_file(SAVED, "old")
+fn stdout_to_a_file(files: @Files) -> i32
+    match write_file(files.saved.as_view(), "old")
         Ok(_) => pass
         Err(_) => return fail(1, "the file could not be made")
-    var out: Fd = match opened(SAVED, O_WRONLY | O_TRUNC)
+    var out: Fd = match opened(files.saved.as_view(), O_WRONLY | O_TRUNC)
         Some(f) => f
         None => return fail(1, "an O_TRUNC fd")
     let say_hello: []StrView = ["say", "hello"]
@@ -100,14 +115,14 @@ fn stdout_to_a_file() -> i32
     let _ = out.close()
     if not exits_clean(@&child)
         return fail(2, "the child failed")
-    if not reads_back(SAVED, "hello")
+    if not reads_back(files.saved.as_view(), "hello")
         return fail(2, "the child's exit did not commit its stdout")
     0
 
 # 3-4: stdout and stderr to one file, then the parent's write after them.
-fn stdout_and_stderr_to_one_file() -> i32
-    let _ = unlink(BOTH)
-    var out: Fd = match opened(BOTH, O_WRONLY | O_CREAT)
+fn stdout_and_stderr_to_one_file(files: @Files) -> i32
+    let _ = unlink(files.both.as_view())
+    var out: Fd = match opened(files.both.as_view(), O_WRONLY | O_CREAT)
         Some(f) => f
         None => return fail(3, "the file could not be made")
     let both_args: []StrView = ["both"]
@@ -119,16 +134,16 @@ fn stdout_and_stderr_to_one_file() -> i32
     if not wrote(@out, "p;")
         return fail(4, "the parent's write")
     let _ = out.close()
-    if not reads_back(BOTH, "o1;e1;o2;e2;p;")
+    if not reads_back(files.both.as_view(), "o1;e1;o2;e2;p;")
         return fail(4, "a write was lost or overwritten: the fds do not share one offset")
     0
 
 # 5: an appending file, written by the parent, the child, the parent.
-fn append_from_both() -> i32
-    match write_file(APPENDED, "a;")
+fn append_from_both(files: @Files) -> i32
+    match write_file(files.appended.as_view(), "a;")
         Ok(_) => pass
         Err(_) => return fail(5, "the file could not be made")
-    var out: Fd = match opened(APPENDED, O_WRONLY | O_APPEND)
+    var out: Fd = match opened(files.appended.as_view(), O_WRONLY | O_APPEND)
         Some(f) => f
         None => return fail(5, "an O_APPEND fd")
     let say_b: []StrView = ["say", "b;"]
@@ -137,20 +152,20 @@ fn append_from_both() -> i32
     if not runs_clean(@cmd) or not wrote(@out, "c;")
         return fail(5, "the writes")
     let _ = out.close()
-    if not reads_back(APPENDED, "a;b;c;")
+    if not reads_back(files.appended.as_view(), "a;b;c;")
         return fail(5, "a write did not land at the end")
     0
 
 # 6-7: stdin from a file the parent has read some of.
-fn stdin_from_a_file() -> i32
-    match write_file(INPUT, "abc")
+fn stdin_from_a_file(files: @Files) -> i32
+    match write_file(files.input.as_view(), "abc")
         Ok(_) => pass
         Err(_) => return fail(6, "the input could not be made")
-    let _ = unlink(ECHOED)
-    var input: Fd = match opened(INPUT, O_RDONLY)
+    let _ = unlink(files.echoed.as_view())
+    var input: Fd = match opened(files.input.as_view(), O_RDONLY)
         Some(f) => f
         None => return fail(6, "a read fd")
-    var out: Fd = match opened(ECHOED, O_WRONLY | O_CREAT)
+    var out: Fd = match opened(files.echoed.as_view(), O_WRONLY | O_CREAT)
         Some(f) => f
         None => return fail(6, "the output could not be made")
     var first: [1]u8
@@ -166,7 +181,7 @@ fn stdin_from_a_file() -> i32
     if not runs_clean(@cmd)
         return fail(6, "the child failed")
     let _ = out.close()
-    if not reads_back(ECHOED, "<bc>")
+    if not reads_back(files.echoed.as_view(), "<bc>")
         return fail(6, "the child did not read on from the parent's offset")
     var rest: [4]u8
     let left: Result<i64, Errno> = input.read(@rest)
@@ -179,9 +194,9 @@ fn stdin_from_a_file() -> i32
     0
 
 # 8-10: a running child's log, watched by the parent, which holds no fd on it.
-fn log_grows() -> i32
-    let _ = unlink(GROWING)
-    var log: Fd = match opened(GROWING, O_WRONLY | O_CREAT | O_APPEND)
+fn log_grows(files: @Files) -> i32
+    let _ = unlink(files.growing.as_view())
+    var log: Fd = match opened(files.growing.as_view(), O_WRONLY | O_CREAT | O_APPEND)
         Some(f) => f
         None => return fail(8, "the log could not be made")
     var feed: Pipe = match pipe()
@@ -196,32 +211,34 @@ fn log_grows() -> i32
         Err(_) => return fail(8, "the child did not start")
     let _ = feed.read.close()
     let _ = log.close()
-    if not comes_to(GROWING, "<")
+    if not comes_to(files.growing.as_view(), "<")
         return fail(8, "the running child's first write did not show")
-    if not wrote(@feed.write, "x") or not comes_to(GROWING, "<x")
+    if not wrote(@feed.write, "x") or not comes_to(files.growing.as_view(), "<x")
         return fail(9, "the running child's next write did not show")
     let _ = feed.write.close()
-    if not exits_clean(@&child) or not reads_back(GROWING, "<x>")
+    if not exits_clean(@&child) or not reads_back(files.growing.as_view(), "<x>")
         return fail(10, "the log the child left")
     0
 
-pub fn main() -> i32
-    var r: i32 = stdout_to_a_file()
+pub fn main(args: Span<StrView>) -> i32
+    let dir: StrView = if args.len > 1 then args[1] else DEFAULT_DIR
+    let files: Files = files_in(dir)
+    var r: i32 = stdout_to_a_file(@files)
     if r == 0
-        r = stdout_and_stderr_to_one_file()
+        r = stdout_and_stderr_to_one_file(@files)
     if r == 0
-        r = append_from_both()
+        r = append_from_both(@files)
     if r == 0
-        r = stdin_from_a_file()
+        r = stdin_from_a_file(@files)
     if r == 0
-        r = log_grows()
-    let _ = unlink(SAVED)
-    let _ = unlink(BOTH)
-    let _ = unlink(APPENDED)
-    let _ = unlink(INPUT)
-    let _ = unlink(ECHOED)
-    let _ = unlink(GROWING)
+        r = log_grows(@files)
+    let _ = unlink(files.saved.as_view())
+    let _ = unlink(files.both.as_view())
+    let _ = unlink(files.appended.as_view())
+    let _ = unlink(files.input.as_view())
+    let _ = unlink(files.echoed.as_view())
+    let _ = unlink(files.growing.as_view())
     if r != 0
         return r
-    print("[stdio_file_test] PASS: a child's stdio files are its parent's open files\n")
+    print("[stdio_file_test] PASS: a child's stdio files are its parent's open files, in {dir}\n")
     0

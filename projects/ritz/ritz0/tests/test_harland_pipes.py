@@ -225,6 +225,10 @@ PIPE_FD_PRELUDE = fdt.FS_PRELUDE + """\
 import ritzlib.result
 import ritzlib.span { Span, Bytes, span_from_strview }
 import ritzlib.strview { StrView }
+
+# The child's proc slot for fs_process_give_stdio: only a served file uses
+# it (its service gives the child its own handle), and none is served here.
+const CHILD_SLOT: i32 = 1
 import fs.pipe { pipe_count }
 import fs.stat { FileKind }
 
@@ -341,7 +345,7 @@ fn spawn_with(pid: u64, map: SpawnStdio) -> bool
     # then the handover.
     if fs_process_start(pid) != 0 or fs_process_select(fs_parent_pid(pid)) != 0
         return false
-    match fs_process_give_stdio(pid, map)
+    match fs_process_give_stdio(pid, CHILD_SLOT, map)
         Ok(_) => true
         Err(_) => false
 
@@ -441,7 +445,7 @@ import fs.vfs { O_APPEND, O_TRUNC }
 fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
     if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
         return false
-    match fs_process_give_stdio(pid, map)
+    match fs_process_give_stdio(pid, CHILD_SLOT, map)
         Ok(_) => true
         Err(_) => false
 
@@ -626,7 +630,7 @@ fn write_text(fd: i32, s: StrView) -> bool
 fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
     if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
         return false
-    match fs_process_give_stdio(pid, map)
+    match fs_process_give_stdio(pid, CHILD_SLOT, map)
         Ok(_) => true
         Err(_) => false
 
@@ -726,7 +730,7 @@ fn write_text(fd: i32, s: StrView) -> bool
 fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
     if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
         return false
-    match fs_process_give_stdio(pid, map)
+    match fs_process_give_stdio(pid, CHILD_SLOT, map)
         Ok(_) => true
         Err(_) => false
 
@@ -821,7 +825,7 @@ fn main() -> i32
     # the child's fd 0 is the same open file
     if fs_process_start(2) != 0 or fs_process_select(1) != 0
         return 8
-    match fs_process_give_stdio(2, SpawnStdio { stdin: f.read, stdout: 1, stderr: 2 })
+    match fs_process_give_stdio(2, CHILD_SLOT, SpawnStdio { stdin: f.read, stdout: 1, stderr: 2 })
         Ok(_) => pass
         Err(_) => return 8
     if fs_process_select(2) != 0 or not fs_pipe_nonblocking(0) or set_flags(0, 0) != 0

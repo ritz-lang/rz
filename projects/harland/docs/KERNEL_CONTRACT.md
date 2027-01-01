@@ -979,6 +979,7 @@ learns nothing about who serves.
 | `ServiceHold` | 0x308 | name, len, limit in ms | the service's id |
 | `ServiceRelease` | 0x309 | name, len, 1 to let the waiting callers through | 0 |
 | `ServiceNarrow` | 0x408 | handle, name, len, rights in the low half and the grant word in the high | a SERVICE handle |
+| `ServiceMount` | 0x409 | name, len, prefix, len | 0 |
 
 - **`ServiceServe`** needs SERVE. Exist while another live process has the
   seat: the active one, or with the flag set, the standby's.
@@ -1010,6 +1011,13 @@ learns nothing about who serves.
   does.
 - **`ServiceNarrow`** needs DERIVE on the any-name capability; Perm on any
   other. The rights are the ones asked for that the source holds.
+- **`ServiceMount`** needs the caller to be the name's live active server;
+  Perm otherwise. From then on a file call on a path at or below the
+  prefix is a request on the caller's exchange with it
+  (docs/STORAGE_SERVICE.md 5.1), until it exits. The prefix is absolute and
+  normal (Inval), at most 128 bytes (NameTooLong), not "/", `/sys`,
+  `/boot`, the shipped image, `/dev`, `/run`, `/tmp` or `/staged` (Perm),
+  and neither holds nor lies below another's (Exist); four at most (NoSpc).
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
   attach, so a server that waits for something else loses no client.
 

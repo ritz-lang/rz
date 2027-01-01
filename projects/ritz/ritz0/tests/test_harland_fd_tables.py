@@ -547,6 +547,9 @@ pub fn kfs_mkdir(ns: *Namespace, path: StrView) -> i32
 pub fn kfs_save() -> i32
     0
 
+# A directory's mode when mkdir gives none (fs/kfs.ritz's value).
+pub const MKDIR_MODE: u32 = 493
+
 pub fn kfs_save_later() -> i32
     0
 
@@ -685,6 +688,119 @@ pub enum ErrorCode: i32
     NotFound = 1
     NotADirectory = 8
     NotAFile = 9
+"""
+
+# fs/served_fs.ritz and fs/served_form.ritz with nothing served: served_path
+# never finds a service, so fs/syscall.ritz takes the kernel's own path and
+# no other call here is reached. The served mounts have their own host tests
+# (harland/test/test_served.ritz, test_served_form.ritz, test_store_proxy.ritz
+# and test_link_rows.ritz) and boot test
+# (tools/test_goliathd_boot.sh).
+SERVED_FS_STUB = """\
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import serial { StrView }
+import syscall.errno { Errno }
+import fs.stat { Stat }
+import fs.served_form { ServedSyncs }
+
+pub struct ServedPath
+    path: StrView
+
+pub struct ServedFile
+    service: u32
+    handle: u32
+
+pub struct ServedFill
+    bytes: i64
+    next: u64
+
+pub struct Written
+    bytes: i64
+    end: u64
+
+pub fn served_path(path: StrView) -> Option<ServedPath>
+    None
+
+pub fn served_open(sp: @ServedPath, flags: i32, mode: u32) -> Result<ServedFile, Errno>
+    Err(Errno.NoEnt)
+
+pub fn served_give(f: @ServedFile, child_slot: i32, giver: u32) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_close(f: @ServedFile) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_read(f: @ServedFile, at: u64, out: [u8]) -> Result<i64, Errno>
+    Err(Errno.Io)
+
+pub fn served_write(f: @ServedFile, at: u64, data: [u8]) -> Result<i64, Errno>
+    Err(Errno.Io)
+
+pub fn served_append(f: @ServedFile, data: [u8]) -> Result<Written, Errno>
+    Err(Errno.Io)
+
+pub fn served_fstat(f: @ServedFile) -> Result<Stat, Errno>
+    Err(Errno.Io)
+
+pub fn served_size(f: @ServedFile) -> Result<u64, Errno>
+    Err(Errno.Io)
+
+pub fn served_truncate(f: @ServedFile, size: u64) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_fsync(f: @ServedFile) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_fchmod(f: @ServedFile, mode: u32) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_entries(f: @ServedFile, from: u64, out: [u8]) -> Result<ServedFill, Errno>
+    Err(Errno.Io)
+
+pub fn served_stat(sp: @ServedPath) -> Result<Stat, Errno>
+    Err(Errno.Io)
+
+pub fn served_sync(caller: u32) -> ServedSyncs
+    ServedSyncs { mounts: 0 }
+
+pub fn served_mkdir(sp: @ServedPath, mode: u32) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_unlink(sp: @ServedPath) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_rmdir(sp: @ServedPath) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_rename(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_link(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_symlink(sp: @ServedPath, target: StrView, mtime_ns: i64) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_chmod(sp: @ServedPath, mode: u32) -> Result<(), Errno>
+    Err(Errno.Io)
+
+pub fn served_set_modified(sp: @ServedPath, mtime_ns: i64) -> Result<(), Errno>
+    Err(Errno.Io)
+"""
+
+# sync_answer with no served mount: the disk's answer, NoDev without a disk.
+SERVED_FORM_STUB = """\
+import ritzlib.option { Option }
+import syscall.errno { Errno }
+
+pub struct ServedSyncs
+    mounts: i64
+
+pub fn sync_answer(disk: Option<i32>, served: @ServedSyncs) -> i32
+    match disk
+        Some(rc) => rc
+        None => Errno.NoDev as i32
 """
 
 # fs/links.ritz's Follow, the one name fs/syscall.ritz and the kfs stub take
@@ -890,10 +1006,12 @@ STUBS = {
     "fs/pool_list.ritz": POOL_LIST_STUB,
     "fs/pool_glue.ritz": POOL_GLUE_STUB,
     "io.ritz": IO_STUB,
+    "fs/served_fs.ritz": SERVED_FS_STUB,
+    "fs/served_form.ritz": SERVED_FORM_STUB,
 }
 REAL = ["mm/heap_use.ritz", "mm/user.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
         "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz",
-        "arch/x86_64/cpu_map.ritz", "proc/holders.ritz"]
+        "sync/count.ritz", "arch/x86_64/cpu_map.ritz", "proc/holders.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -941,6 +1059,10 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "m
               "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "fs/pool_list.ritz",
               "fs/file_op.ritz", "fs/op_table.ritz", "fs/pool_glue.ritz",
               "syscall/errno.ritz",
+              # fs/syscall.ritz's served mounts, none served here.
+              "fs/served_fs.ritz", "fs/served_form.ritz",
+              # A shared stdio file's holders (fs/syscall.ritz SharedFile).
+              "sync/count.ritz",
               # Every fd on a runtime-tree file shares one LiveFile.
               "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz", "io.ritz",
               "arch/x86_64/cpu_map.ritz",
@@ -1545,7 +1667,7 @@ fn main() -> i32
         return 6
     if fs_process_select(1) != 0
         return 6
-    if fs_process_give_stdio(2, SpawnStdio { stdin: 3, stdout: 1, stderr: 2 }).is_err()
+    if fs_process_give_stdio(2, 1, SpawnStdio { stdin: 3, stdout: 1, stderr: 2 }).is_err()
         return 7
     if fs_seek_is_local(3, 2) or fs_process_select(2) != 0
         return 8
@@ -1766,6 +1888,36 @@ def test_init_gets_a_table_before_it_runs():
     assert enter.index("process_create_init()") < enter.index("sched_start(")
     body = _fn(KERNEL_SRC / "main.ritz", "run_init")
     assert body.index("process_enter_init()") < body.index("jump_to_userspace(")
+
+
+def test_a_served_open_adds_its_row_where_no_table_walk_meets_it():
+    # fs_identify_open reads every process's table under its `rows`. Nothing
+    # that waits or allocates runs under it: a close parks, fs_file may, and
+    # a table with no free fd grows before the lock is taken.
+    syscall = KERNEL_SRC / "fs" / "syscall.ritz"
+    body = _fn(syscall, "fs_open_served")
+    assert "fs_served_row(p, file, flags, position)" in body
+    assert "fs_new_file(p)" not in body
+    locked = _fn(syscall, "fs_served_row")
+    assert (locked.index("if not p.fds.has_room()") < locked.index("spin_lock(@p.rows)")
+            < locked.rindex("add_served_row(p, file, flags, position)")
+            < locked.index("spin_unlock(@p.rows, g)"))
+    row = _fn(syscall, "add_served_row")
+    assert "served_close" not in locked + row
+    assert "fs_file(" not in row
+
+
+def test_a_storage_exchange_brings_its_process_to_the_bsp_to_exit():
+    # File calls leave their caller nothing of the BSP's (SYS_LEAVES_NONE),
+    # so an exchange says so itself: unmarked, a client that closed its files
+    # exits on its AP and the exchange is never given back.
+    make = _fn(KERNEL_SRC / "fs" / "store_link.ritz", "link_make")
+    assert make.index("proc_note_bsp_rows_of(slot)") < make.index("link_publish(")
+    rows = _fn(PROCESS, "exit_bsp_rows")
+    steps = ["fs_process_end()", "store_link_process_end(proc_current_slot())",
+             "served_table().drop_pid(", "store_link_service_exited(", "cap_retire_held_shm("]
+    at = [rows.index(step) for step in steps]
+    assert at == sorted(at), rows
 
 
 def test_fs_layer_does_not_import_the_process_layer():

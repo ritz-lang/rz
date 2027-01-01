@@ -1,0 +1,172 @@
+# One client call against a scripted service: the request it publishes,
+# when it notifies, how it waits, and the answers it will not accept.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import storage_abi.exchange { StoreReq, StoreDone, STORE_REGION_SIZE, STORE_ARENA_SIZE }
+import storage_abi.request { StoreKind, NO_ARGS }
+import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
+import storage_abi.client { Call, Answered, CallError, Waiter, store_call }
+
+# A service run inside the client's wait: it answers the request it finds
+# with `status`, echoing the tag (or `forge_tag` when set), and counts
+# notifies and waits.
+struct Script
+    server: StoreServer
+    status: i32
+    forge_tag: u32
+    silent: bool                  # never answers
+    notifies: i64
+    waits: i64
+    no_buffer: bool               # the caller's data is not there to copy
+    seen: StoreReq
+
+impl Waiter for Script
+    fn notify(self: @&Script) -> Result<(), CallError>
+        self.notifies += 1
+        Ok(())
+
+    fn wait(self: @&Script, client: @StoreClient) -> Result<(), CallError>
+        self.waits += 1
+        if self.waits > 3
+            return Err(CallError.Gone)
+        if self.silent
+            return Ok(())
+        match self.server.take()
+            Ok(t) =>
+                match t
+                    Request(seq, req) =>
+                        self.seen = req
+                        let tag: u32 = if self.forge_tag != 0 then self.forge_tag else req.tag
+                        let done = StoreDone { tag: tag, status: self.status, value: 5, aux: 6, _pad: 0 }
+                        self.server.answer(seq, done).unwrap()
+                    Empty | Stalled => pass
+            Err(_) => return Err(CallError.Gone)
+        Ok(())
+
+    fn copy(self: @&Script, to: [u8], from: [u8]) -> Result<(), CallError>
+        if self.no_buffer
+            return Err(CallError.Fault)
+        to.copy_from(from)
+        Ok(())
+
+fn script(mem: @Vec<u8>) -> Script
+    Script {
+        server: StoreServer.new(store_region(mem.as_ptr() as u64)), status: 0, forge_tag: 0,
+        silent: false, notifies: 0, waits: 0, no_buffer: false,
+        seen: StoreReq {
+            kind: 0, flags: 0, tag: 0, handle: 0, _pad: 0, offset: 0, arg: 0, path_off: 0, path_len: 0,
+            path2_off: 0, path2_len: 0, data_off: 0, data_len: 0, _rsv: 0,
+        },
+    }
+
+fn stat_call(path: StrView) -> Call
+    let none: [0]u8 = []
+    Call { kind: StoreKind.Stat, args: NO_ARGS, path: path, path2: "", data: 40, put: @none }
+
+[[test]]
+fn test_store_call_publishes_and_returns_the_answer() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    match store_call<Script>(@&client, @&s, 77, @stat_call("/store/x"))
+        Ok(a) =>
+            assert a.status == 0 and a.value == 5 and a.aux == 6
+            assert a.data.len == 40, "the data range it reserved"
+        Err(_) => assert false, "answered"
+    assert s.seen.tag == 77 and s.seen.kind == StoreKind.Stat as u16
+    assert s.seen.path_len == 8, "the path went into the arena"
+    assert s.waits == 1, "one wait"
+    assert s.notifies == 0, "the service was awake: no notify"
+    assert not client.service_parked()
+    0
+
+[[test]]
+fn test_store_call_notifies_a_parked_service() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.server.park(true)
+    assert store_call<Script>(@&client, @&s, 1, @stat_call("/a")).is_ok()
+    assert s.notifies == 1
+    0
+
+[[test]]
+fn test_store_call_copies_what_it_puts() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    let bytes: [3]u8 = ['a', 'b', 'c']
+    let call = Call { kind: StoreKind.Write, args: NO_ARGS, path: "", path2: "", data: 3, put: @bytes }
+    match store_call<Script>(@&client, @&s, 1, @call)
+        Ok(a) =>
+            let arena: Span<u8> = client.arena()
+            assert arena[a.data.off as i64 + 2] == 'c', "the bytes are in the data range"
+        Err(_) => assert false, "answered"
+    0
+
+[[test]]
+fn test_store_call_sends_nothing_when_its_data_is_not_there() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.no_buffer = true
+    let bytes: [3]u8 = ['a', 'b', 'c']
+    let call = Call { kind: StoreKind.Write, args: NO_ARGS, path: "", path2: "", data: 3, put: @bytes }
+    match store_call<Script>(@&client, @&s, 1, @call)
+        Ok(_) => assert false, "nothing to send"
+        Err(why) =>
+            match why
+                Fault => pass
+                _ => assert false, "Fault"
+    assert s.waits == 0, "nothing was sent"
+    assert not s.server.has_requests(), "nor left for the service to find"
+    0
+
+[[test]]
+fn test_store_call_refuses_what_does_not_fit() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    let none: [0]u8 = []
+    let big = Call { kind: StoreKind.Read, args: NO_ARGS, path: "", path2: "", data: STORE_ARENA_SIZE as i64 + 1, put: @none }
+    match store_call<Script>(@&client, @&s, 1, @big)
+        Ok(_) => assert false, "more than the arena"
+        Err(why) =>
+            match why
+                TooBig => pass
+                _ => assert false, "TooBig"
+    assert s.waits == 0, "nothing was sent"
+    0
+
+[[test]]
+fn test_store_call_refuses_a_stray_answer() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.forge_tag = 999
+    match store_call<Script>(@&client, @&s, 1, @stat_call("/a"))
+        Ok(_) => assert false, "another tag's answer"
+        Err(why) =>
+            match why
+                Stray(t) => assert t == 999
+                _ => assert false, "Stray"
+    0
+
+[[test]]
+fn test_store_call_gives_up_when_the_wait_does() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.silent = true
+    match store_call<Script>(@&client, @&s, 1, @stat_call("/a"))
+        Ok(_) => assert false, "no service answers"
+        Err(why) =>
+            match why
+                Gone => pass
+                _ => assert false, "Gone"
+    assert s.waits == 4, "it waited until the wait gave up"
+    assert mem.get(0x204) == 0, "the client is awake again"
+    0
