@@ -12,10 +12,11 @@
 #   Both run from syscalls, which enter with IF=0 (SFMASK), as the wake
 #   needs
 
+import ritzlib.span { span_from_ptr }
 import klog { klog, klog_dec }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
-import ipc.message { Message, QueuedMessage }
+import ipc.message { MSG_MAX_PAYLOAD, Message, MsgHeader, QueuedMessage }
 import driver_abi.wait { EVENT_DATA, EVENT_PEER_CLOSE }
 import proc.waitset { waitset_channels_changed }
 import sync.count { HolderCount }
@@ -207,12 +208,25 @@ pub fn channel_unref(endpoint: *ChannelEndpoint) -> bool
     endpoint != 0 as *ChannelEndpoint and endpoint.refs.down()
 
 # ============================================================================
+# Queue Entries
+# ============================================================================
+
+# Give a dequeued `entry` back to the heap with its message wiped: a message
+# can be a key or a passphrase. channel_send writes the header and
+# payload_len bytes after it, so that is all there is to wipe.
+fn queued_message_free(entry: *QueuedMessage)
+    let written: i64 = sizeof(MsgHeader) + entry.msg.header.payload_len as i64
+    span_from_ptr<u8>(entry as *u8, written).secure_zero()
+    kfree(entry as *u8)
+
+# ============================================================================
 # Channel Send
 # ============================================================================
 #
 # Send a message through a channel endpoint.
 # The message is queued on the peer's receive queue.
-# Returns 0 on success, negative on error.
+# Returns 0 on success, negative on error: Errno.Inval for a length past
+# MSG_MAX_PAYLOAD. Nothing fails once the queue entry is allocated.
 
 pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) -> i32
     if endpoint == 0 as *ChannelEndpoint
@@ -231,6 +245,12 @@ pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) 
     if (*peer).queue_count >= CHANNEL_QUEUE_MAX
         return Errno.Again as i32
 
+    # `msg` is the sender's memory, which another process can share: the
+    # length checked here is the one copied and stored.
+    let payload_len: u32 = volatile_load(@msg.header.payload_len)
+    if payload_len as u64 > MSG_MAX_PAYLOAD
+        return Errno.Inval as i32
+
     # Allocate a queue entry: a whole QueuedMessage, the 4 KiB Message and
     # its link. kalloc(4096) would leave next/sender_pid 16 bytes past the
     # block, over the next heap block's header.
@@ -242,13 +262,10 @@ pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) 
     (*entry).msg.header.msg_type = (*msg).header.msg_type
     (*entry).msg.header.flags = (*msg).header.flags
     (*entry).msg.header.seq = (*msg).header.seq
-    (*entry).msg.header.payload_len = (*msg).header.payload_len
+    entry.msg.header.payload_len = payload_len
 
-    var i: u32 = 0
-    let payload_len: u32 = (*msg).header.payload_len
-    while i < payload_len and i < 4080
-        (*entry).msg.payload[i as i32] = (*msg).payload[i as i32]
-        i = i + 1
+    for i in 0..payload_len as i64
+        entry.msg.payload[i] = msg.payload[i]
 
     (*entry).sender_pid = sender_pid
     (*entry).next = 0 as *QueuedMessage
@@ -308,21 +325,18 @@ pub fn channel_recv(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: *u32)
     (*msg).header.msg_type = (*entry).msg.header.msg_type
     (*msg).header.flags = (*entry).msg.header.flags
     (*msg).header.seq = (*entry).msg.header.seq
-    (*msg).header.payload_len = (*entry).msg.header.payload_len
+    let payload_len: u32 = entry.msg.header.payload_len
+    msg.header.payload_len = payload_len
 
-    var i: u32 = 0
-    let payload_len: u32 = (*entry).msg.header.payload_len
-    while i < payload_len and i < 4080
-        (*msg).payload[i as i32] = (*entry).msg.payload[i as i32]
-        i = i + 1
+    for i in 0..payload_len as i64
+        msg.payload[i] = entry.msg.payload[i]
 
     if sender_pid != 0 as *u32
         *sender_pid = (*entry).sender_pid
 
-    # Free the queue entry
-    kfree(entry as *u8)
+    queued_message_free(entry)
 
-    return (*msg).header.payload_len as i32
+    return payload_len as i32
 
 # ============================================================================
 # Channel Close
@@ -343,7 +357,7 @@ pub fn channel_close(endpoint: *ChannelEndpoint) -> i32
     var entry: *QueuedMessage = (*endpoint).queue_head
     while entry != 0 as *QueuedMessage
         let next: *QueuedMessage = (*entry).next
-        kfree(entry as *u8)
+        queued_message_free(entry)
         entry = next
 
     (*endpoint).queue_head = 0 as *QueuedMessage

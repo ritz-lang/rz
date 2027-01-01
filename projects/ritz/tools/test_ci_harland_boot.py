@@ -369,7 +369,7 @@ PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # channel-debug-print, which the kernel must not skip as page faults.
 BOOT_TESTS = (
     "boot-stack", "cmdline", "vmm", "random", "crypto", "fde-layout", "fde-xts", "aes-ni", "higher-half", "heap", "ipc", "channel-close",
-    "ipc-cap", "channel-debug-print",
+    "ipc-cap", "channel-wipe", "channel-debug-print",
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
     "mmap-driver-window", "mmap-demand",
     "elf-loader", "clock-realtime", "sysret", "cpu-state", "user-guard", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "cap-revoke", "shm-map", "shm-create", "block-key", "virtio-blk-read", "virtio-blk-burst",

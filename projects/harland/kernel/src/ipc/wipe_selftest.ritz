@@ -1,0 +1,151 @@
+# Harland IPC wipe self-test: on every path a queued message leaves a
+# channel by, its block goes back to the heap with none of its payload in it.
+#
+# Each case keeps the address of a queue entry, ends the entry one way and
+# reads the freed block. Only the BSP's drain unmaps a freed block and no
+# drain runs during the boot tests, so the block is still there to read, and
+# nothing allocates between the free and the read.
+
+import klog { klog, klog_dec }
+import serial { StrView }
+import ipc.channel {
+    ChannelEndpoint, ChannelPair, channel_close, channel_create, channel_from_object,
+    channel_recv, channel_send,
+}
+import ipc.message { MSG_MAX_PAYLOAD, Message, QueuedMessage }
+import ipc.syscall { ChannelHandles, sys_channel_create, sys_ipc_send }
+import cap.table {
+    CapTable, cap_close, cap_grant, cap_table_alloc, cap_table_free_pid, cap_table_lookup,
+}
+import cap.types { CapEntry, CapHandle, CAP_RIGHT_RECV, cap_handle_is_valid, cap_handle_pack }
+import mm.heap { kalloc, kfree }
+
+# Throwaway tables, as in ipc/cap_selftest.ritz: no spawned pid is this high.
+const WIPE_SENDER: u32 = 0xFFFFFF12
+const WIPE_RECEIVER: u32 = 0xFFFFFF13
+
+# Every payload byte of a test message.
+const SECRET: u8 = 0xA7
+# An odd length, so the wipe's last bytes are not a whole word.
+const SHORT_BYTES: u32 = 37
+
+# True when no case leaves a payload byte behind. Logs one line for each
+# case that does, or that could not be set up.
+pub fn channel_wipe_self_test() -> bool
+    let msg: *Message = kalloc(sizeof(Message) as u64) as *Message
+    if msg == null
+        return false
+    defer kfree(msg as *u8)
+    for i in 0..MSG_MAX_PAYLOAD as i64
+        msg.payload[i] = SECRET
+    var ok: bool = true
+    let lengths: [2]u32 = [SHORT_BYTES, MSG_MAX_PAYLOAD as u32]
+    for len in lengths
+        msg.header.payload_len = len
+        let received: bool = wiped("received", received_residue(msg), len)
+        let closed: bool = wiped("closed with two queued", closed_residue(msg), len)
+        let receiver: bool = wiped("receiver killed", receiver_killed_residue(msg), len)
+        let sender: bool = wiped("sender killed, then receiver", sender_killed_residue(msg), len)
+        ok = ok and received and closed and receiver and sender
+    ok
+
+# Whether `residue`, a case's payload bytes left, is none; logs it otherwise.
+fn wiped(what: StrView, residue: Option<i64>, len: u32) -> bool
+    let left: i64 = match residue
+        Some(n) => n
+        None =>
+            klog("  channel-wipe: no set-up for: ")
+            klog(what)
+            klog("\n")
+            return false
+    if left == 0
+        return true
+    klog("  channel-wipe: ")
+    klog(what)
+    klog(": ")
+    klog_dec(left)
+    klog(" of ")
+    klog_dec(len as i64)
+    klog(" payload bytes left in the freed block\n")
+    false
+
+# The SECRET bytes in the first `len` payload bytes of the block at `entry`.
+fn residue_in(entry: *QueuedMessage, len: u32) -> i64
+    var left: i64 = 0
+    for i in 0..len as i64
+        if volatile_load(@entry.msg.payload[i]) == SECRET
+            left += 1
+    left
+
+# A message received.
+fn received_residue(msg: *Message) -> Option<i64>
+    let pair: ChannelPair = channel_create()
+    if pair.endpoint_a == null
+        return None
+    defer channel_close(pair.endpoint_b)
+    defer channel_close(pair.endpoint_a)
+    if channel_send(pair.endpoint_a, msg, WIPE_SENDER) != 0
+        return None
+    let entry: *QueuedMessage = pair.endpoint_b.queue_head
+    let len: u32 = msg.header.payload_len
+    if residue_in(entry, len) != len as i64
+        return None
+    if channel_recv(pair.endpoint_b, msg, null) != len as i32
+        return None
+    Some(residue_in(entry, len))
+
+# Two messages queued on an endpoint as it closes.
+fn closed_residue(msg: *Message) -> Option<i64>
+    let pair: ChannelPair = channel_create()
+    if pair.endpoint_a == null
+        return None
+    defer channel_close(pair.endpoint_a)
+    let first_sent: i32 = channel_send(pair.endpoint_a, msg, WIPE_SENDER)
+    let second_sent: i32 = channel_send(pair.endpoint_a, msg, WIPE_SENDER)
+    let first: *QueuedMessage = pair.endpoint_b.queue_head
+    let second: *QueuedMessage = pair.endpoint_b.queue_tail
+    channel_close(pair.endpoint_b)
+    if first_sent != 0 or second_sent != 0
+        return None
+    let len: u32 = msg.header.payload_len
+    Some(residue_in(first, len) + residue_in(second, len))
+
+# A message from WIPE_SENDER queued for WIPE_RECEIVER, each the only holder
+# of its end. Both tables are the caller's to free, whatever this returns.
+fn queued_between_processes(msg: *Message) -> Option<*QueuedMessage>
+    let sender: *CapTable = cap_table_alloc(WIPE_SENDER)
+    let receiver: *CapTable = cap_table_alloc(WIPE_RECEIVER)
+    if sender == null or receiver == null
+        return None
+    let ends: ChannelHandles = sys_channel_create(WIPE_SENDER)
+    if not cap_handle_is_valid(ends.endpoint_b)
+        return None
+    let held: CapHandle = cap_grant(sender, ends.endpoint_b, receiver, CAP_RIGHT_RECV)
+    let entry: *CapEntry = cap_table_lookup(receiver, held)
+    if entry == null or not cap_close(sender, ends.endpoint_b)
+        return None
+    let endpoint: *ChannelEndpoint = channel_from_object(entry.object_id)
+    if sys_ipc_send(WIPE_SENDER, cap_handle_pack(ends.endpoint_a), msg) != 0
+        return None
+    Some(endpoint.queue_head)
+
+# A message whose receiver ends with it unread. A process's exit frees its
+# capability table, which is what closes its endpoints.
+fn receiver_killed_residue(msg: *Message) -> Option<i64>
+    defer cap_table_free_pid(WIPE_SENDER)
+    defer cap_table_free_pid(WIPE_RECEIVER)
+    let entry: *QueuedMessage = queued_between_processes(msg)?
+    cap_table_free_pid(WIPE_RECEIVER)
+    Some(residue_in(entry, msg.header.payload_len))
+
+# A message that outlives its sender, whole, and then its receiver.
+fn sender_killed_residue(msg: *Message) -> Option<i64>
+    defer cap_table_free_pid(WIPE_SENDER)
+    defer cap_table_free_pid(WIPE_RECEIVER)
+    let entry: *QueuedMessage = queued_between_processes(msg)?
+    let len: u32 = msg.header.payload_len
+    cap_table_free_pid(WIPE_SENDER)
+    if residue_in(entry, len) != len as i64
+        return None
+    cap_table_free_pid(WIPE_RECEIVER)
+    Some(residue_in(entry, len))

@@ -186,8 +186,10 @@ Programs do not issue syscalls by hand. They call ritzlib (section 6).
 - **Channels** come in pairs of endpoints. Each endpoint queues 16 messages
   of up to 4080 bytes (plus a 16-byte header), and there are 256 channels
   ([`K/ipc/channel.ritz`](../kernel/src/ipc/channel.ritz)). Send and receive
-  never block; an empty receive is `-EAGAIN`. Capability handles do not
-  travel in messages.
+  never block; an empty receive is `-EAGAIN`, and a send that claims more
+  than 4080 bytes is `-EINVAL`. Capability handles do not travel in
+  messages. The kernel zeroes its copy of a message before freeing it, so
+  a key or a passphrase can be sent this way.
 - **Bulk data** goes through shared memory: `ShmCreate`/`ShmMap`, with at
   most 16 objects ([`K/mm/shm.ritz`](../kernel/src/mm/shm.ritz)). Its
   latches are `ShmWait`/`ShmNotify`. Driver and service rings are SPSC rings

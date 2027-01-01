@@ -188,12 +188,12 @@ pub fn cpu_kick(cpu: i32)
 
 """
 
-# The modules a channel program links: the channel, what it allocates from,
-# and the wait set its sends wake.
+# The modules a channel program links: the channel, what it allocates from
+# and wipes with, and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
                    "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
                    "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.spin", "sync.count",
-                   "mm.vmm", "proc.job", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
+                   "mm.vmm", "proc.job", "ritzlib.cpu", "ritzlib.memory", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
