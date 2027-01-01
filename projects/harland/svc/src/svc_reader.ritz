@@ -1,0 +1,195 @@
+# svc_reader: what `svc logs` reads (docs/SUPERVISOR.md section 20.4): a
+# service's log on disk (src/svc_disk.ritz), then the segments that are only
+# in RAM (src/svc_segment.ritz). The collectors and svcstore write both
+# meanwhile, so a reading during which something moved is made again.
+# test/test_svc_reader.ritz runs it on the host.
+
+import ritzlib.byte_search { count_byte }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import svc_disk { DISK_ROOT, DiskLog, Pool, since_boot }
+import svc_abi.svc_logs { LogsAsk }
+import svc_record { last_lines }
+import svc_segment { LOG_ROOT, Segment, segments, segments_with_open }
+
+# How often a reader that follows a log looks for new lines, in ms.
+const FOLLOW_MS: i64 = 500
+# The first line of a log that has no place on disk.
+const LOST_NOTE: StrView = "-- no writable storage: this log is lost at reboot --\n"
+# How often a reading is made again before a moving log is taken as it is.
+const READ_TRIES: i64 = 5
+
+# A segment that was given, and what of it while it was open.
+struct Given
+    segment: Segment
+    text: String                # "" for a closed one, which was given whole
+
+# The log of one service.
+pub struct LogReader
+    ram_dir: String
+    disk: Option<DiskLog>       # None when this boot keeps none
+    given: Vec<Given>           # the segments in RAM that were
+
+pub fn log_reader(ram_dir: StrView, disk: Option<DiskLog>) -> LogReader
+    LogReader { ram_dir: string_from(ram_dir), disk: disk, given: vec_new<Given>() }
+
+impl LogReader
+    # The last lines `ask` wants. Err when the service's segments can't be
+    # listed: NoEnt for one that never ran in this boot nor left a log.
+    pub fn history(self: @&LogReader, ask: LogsAsk) -> Result<String, Errno>
+        var tries: i64 = 0
+        loop
+            let before: Vec<Segment> = self.listed()?
+            let size: i64 = self.disk_size()
+            var given: Vec<Given> = vec_new<Given>()
+            let ram: String = self.fresh_text(@before, @&given)
+            let text: String = self.with_disk(ram, ask)
+            tries += 1
+            if tries == READ_TRIES or self.is_still(@before, size)
+                self.given = given
+                return Ok(string_from(last_lines(text.as_view(), ask.lines)))
+
+    # The lines that have come since the last call to this or to history.
+    pub fn new_lines(self: @&LogReader) -> Result<String, Errno>
+        let now: Vec<Segment> = self.listed()?
+        var out: String = string_new()
+        var given: Vec<Given> = vec_new<Given>()
+        for i in 0..now.len()
+            let segment: Segment = now.get(i)
+            match place_of(@self.given, @segment)
+                Some(at) =>
+                    if self.given[at].segment.is_open()
+                        let text: String = self.segment_text(segment)
+                        let old: StrView = self.given[at].text.as_view()
+                        # The RAM bound may have put another text there.
+                        let is_same: bool = text.as_view().starts_with(old)
+                        out.push_str(text.as_view().skip(if is_same then old.len else 0))
+                        given.push(given_now(segment, text))
+                    else
+                        given.push(given_now(segment, string_new()))
+                None =>
+                    let text: String = self.segment_text(segment)
+                    out.push_string(@text)
+                    given.push(given_now(segment, text))
+        self.given = given
+        Ok(out)
+
+    # The segments in RAM: none of a service that has not run in this boot,
+    # when the disk has its log.
+    fn listed(self: @LogReader) -> Result<Vec<Segment>, Errno>
+        match segments_with_open(self.ram_dir.as_view())
+            Ok(found) => Ok(found)
+            Err(e) => if self.disk_size() > 0 then Ok(vec_new<Segment>()) else Err(e)
+
+    fn disk_size(self: @LogReader) -> i64
+        match @self.disk
+            Some(log) => log.current_size()
+            None => 0
+
+    # Whether nothing was written, moved or dropped since `before` and `size`
+    # were read. A segment that only came since, or an open one's new lines,
+    # do not matter: they were not given, so new_lines gives them.
+    fn is_still(self: @LogReader, before: @Vec<Segment>, size: i64) -> bool
+        if self.disk_size() != size
+            return false
+        match segments(self.ram_dir.as_view())
+            Ok(now) =>
+                for i in 0..before.len()
+                    let segment: Segment = before.get(i)
+                    if segment.is_open() or segment.is_stored()
+                        continue
+                    if not holds_fresh(@now, @segment)
+                        return false
+                true
+            Err(_) => before.len() == 0
+
+    # The text of those of `list` the disk does not have, `list` itself
+    # going to `given`.
+    fn fresh_text(self: @LogReader, list: @Vec<Segment>, given: @&Vec<Given>) -> String
+        var out: String = string_new()
+        for i in 0..list.len()
+            let segment: Segment = list.get(i)
+            var text: String = string_new()
+            if not segment.is_stored()
+                text = self.segment_text(segment)
+                out.push_string(@text)
+            given.push(given_now(segment, text))
+        out
+
+    # A segment's text; "" once it is gone. One that was closed or stored
+    # since it was listed is read where it is now.
+    fn segment_text(self: @LogReader, segment: Segment) -> String
+        var at: Segment = segment
+        loop
+            match read_file(at.path(self.ram_dir.as_view()).as_view())
+                Ok(text) => return text
+                Err(_) => pass
+            at = match at.next()
+                Some(later) => later
+                None => return string_new()
+
+    fn disk_file(self: @LogReader, age: i64) -> Option<String>
+        match @self.disk
+            Some(log) => log.read(age)
+            None => None
+
+    # `ram` after as much of the disk's log as `ask` needs, newest file
+    # first.
+    fn with_disk(self: @LogReader, ram: String, ask: LogsAsk) -> String
+        var text: String = ram
+        var age: i64 = 0
+        loop
+            if ask.boot
+                match since_boot(text.as_view())
+                    Some(part) => return string_from(part)
+                    None => pass
+            if count_byte(text.as_view(), '\n') >= ask.lines
+                return text
+            match self.disk_file(age)
+                Some(older) =>
+                    var joined: String = older
+                    joined.push_string(@text)
+                    text = joined
+                None => return text
+            age += 1
+
+fn given_now(segment: Segment, text: String) -> Given
+    Given { segment: segment, text: if segment.is_open() then text else string_new() }
+
+fn place_of(list: @Vec<Given>, wanted: @Segment) -> Option<i64>
+    for i in 0..list.len()
+        if list[i].segment.run == wanted.run and list[i].segment.seq == wanted.seq
+            return Some(i)
+    None
+
+fn holds_fresh(list: @Vec<Segment>, wanted: @Segment) -> bool
+    for i in 0..list.len()
+        let s: Segment = list.get(i)
+        if s.run == wanted.run and s.seq == wanted.seq
+            return not s.is_stored()
+    false
+
+# Write to `out` what `ask` wants of service `name`'s log on this machine,
+# then, when it follows, each line that comes, until `out` has no reader.
+pub fn write_log(name: StrView, ask: LogsAsk, out: @Fd) -> Result<(), Errno>
+    let ram: String = path_join(LOG_ROOT, name)
+    let pool: Pool = Pool.now()
+    let disk: Option<DiskLog> = match pool
+        Kept => Some(DiskLog { dir: path_join(DISK_ROOT, name), bytes: 0 })
+        Settling | Lost => None
+    var log: LogReader = log_reader(ram.as_view(), disk)
+    let history: String = log.history(ask)?
+    if pool == Pool.Lost
+        out.write_str(LOST_NOTE)?
+    out.write_str(history.as_view())?
+    while ask.follow
+        sleep_ms(FOLLOW_MS)
+        out.write_str(log.new_lines()?.as_view())?
+    Ok(())

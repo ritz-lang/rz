@@ -1331,6 +1331,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_login_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_user_services_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/ssh/tools/test_ssh_shell_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
@@ -2380,7 +2382,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 84, names
+    assert len(names) == 85, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4166,6 +4168,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland swapping netd live under traffic',
     'Boot indium and crash netd under rperf and ssh',
     'Boot harland to the console login and log in through authd',
+    "Boot harland and run an account's own services past its logout and a reboot",
     "Boot indium and log in to the host's sshd with ssh-keygen and ssh from rzsh",
     'Boot harland with no serial port (framebuffer console, panic screen)',
     'Boot the laptop stick, built at its default size, and read its kernel log back',

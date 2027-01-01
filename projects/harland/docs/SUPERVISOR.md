@@ -93,6 +93,8 @@ older:
    users job (created by init; authd holds CREATE on it)
        ├── job users/1  (a session)
        └── job users/2
+   services job (created by init; svcd holds CREATE on it)
+       └── job services/1  (one account's own services, §22)
 ```
 
 Five rules:
@@ -190,7 +192,9 @@ indium's `tools/test_prism_boot.sh` (its split stage, on a display: the
 session is locked and unlocked by the authd swapped in). Nothing but authd
 creates jobs under `users`, and no other authd is alive at activation (§7.1
 step 6), so an empty job there is never one that is about to be spawned
-into.
+into. That is why an account's services have their jobs under `services`
+instead: theirs may well be empty, and ending one wipes the home key held
+for it.
 
 authd serves three names (`authd/lib/callers.ritz`): `authd`, for logins
 (`login` on the console, the greeter on a display), `authd.seat`, for
@@ -237,18 +241,30 @@ authd for that by the session's job (`EndSession`).
   - **authd dies:** the sessions stay, since each holds its own job, and
     the next authd gets a fresh copy from svcd.
   - **init dies:** only that takes `users`, and every session with it.
+- **`services`**, under root, where an svcd runs beside the logins
+  (`mode=login`, `mode=prism-v2`): the jobs of accounts' own services (§22.1).
+  init makes and holds it with `users` (`indium/src/login_jobs.ritz`). It
+  lends the services' svcd CREATE, INSPECT and SPAWN on it, to make each
+  account's job and start services there, and the logins' svcd the same for
+  authd, which has the kernel hold an account's home key for its job
+  (`SERVICES_JOB_RIGHTS`).
 - **The seat's job**, on a display: prism-session runs in init's own job, and
   authd grants it each session's job there. init lends the svcd authd runs
   under a copy of that job, and svcd lends authd one narrowed to
   `SEAT_JOB_RIGHTS` (authd `lib/session_grants.ritz`). On the console there is no seat and
   no copy, which is how authd knows which of the two it serves.
 
+authd is lent up to three jobs, and which it has depends on the machine, so it
+tells them apart by their rights, not their order (`LoginJob.of_rights`):
+SPAWN is held on `services` alone, INSPECT on `users` but not the seat's.
+
 **The logins' svcd.** authd reads its accounts from the storage volume and is
 wanted only where people log in, so init starts it a svcd of its own, on
 `/etc/logins`, in those two modes once the volume is ready
 (`indium/src/init_logins.ritz`), until §17.4 makes the machine's svcds one.
 That svcd alone is lent what authd gives sessions: `users`, the seat's job,
-the sources of the account grants, GPU and AUDIO. When it exits, init ends
+the sources of the account grants, GPU and AUDIO, and for users' own services
+`services` and the `user` right on `svcd.admin`. When it exits, init ends
 its `system` job, and authd with it, and starts it again on the §5.3 backoff
 and budget: the sessions run on and the next authd adopts them, but nobody
 logs in or unlocks in between, and past the budget nobody does until a
@@ -298,6 +314,11 @@ rights = ["read", "derive"]
 [[cap]]
 kind = "connect"             # a name it may connect to, here to lend it (§6.1)
 service = "authd.account"
+
+[[cap]]
+kind = "connect"
+service = "svcd.admin"
+rights = ["sessions", "mint"]
 ```
 
 This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
@@ -305,8 +326,8 @@ namespace, a channel or a resolver lets the service narrow a copy for what it
 starts.
 
 A `connect` cap may name rights too: words the service it names defines,
-which its server reads in the grant word (§6.2). `svcd.admin` has one,
-`swap`. svcd's own names can't be in `serves`.
+which its server reads in the grant word (§6.2). §21.3 lists
+`svcd.admin`'s. svcd's own names can't be in `serves`.
 
 The rules:
 
@@ -322,8 +343,8 @@ The rules:
   POWER. These are the kernel's or svcd's own.
 - **`logins = true`** is for a service that starts login sessions. It is
   seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
-  INSPECT on netd), authd the session devices, `users` and the seat's job
-  too (§3.3), and gives each session what its account's bundle says
+  INSPECT on netd), authd the session devices, `users`, the seat's job and
+  what users' own services take too (§3.3), and gives each session what its account's bundle says
   ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
   services svcd names in its own code may set it, authd and sshd: a
   manifest of any other name that sets it is refused, whether svcd loads
@@ -343,7 +364,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2) and `authd.account` (a session's programs), and connects to the last to lend it to each session | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2) and `authd.account` (a session's programs), and connects to the last to lend it to each session; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
@@ -514,7 +535,7 @@ from its message. resolvd serves profiles and the admin right this way,
 
 svcd serves `svcd.admin`; a svcd given another directory serves
 `svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
-request and gets one verdict (`harland/svc/src/svc_admin.ritz`). svcd
+request and gets one verdict (`harland/svc_abi/src/svc_admin.ritz`). svcd
 refuses a client whose grant word has no right at all before it reads what
 the client sent, and one without its request's right (§21.2) once it has. A
 right reaches:
@@ -1060,13 +1081,14 @@ ask, and the signature what may run.
 Sections 15-25 are the design for milestone O (#7105): what makes svcd a
 complete service manager. They extend sections 3-6 and replace nothing in
 the swap (§7-9). Section 25 lists the decisions and which card builds what.
-None of it is built yet unless a section says so. Built (O1): the state table
+None of it is built yet unless a section says so. Built (O6): section 20,
+but for what §20.3 says is still direct. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
 Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
 service with `serves` and no control page is `ready` as soon as its program
 starts until O4 holds its names; until O4, nothing causes the events of
 `listening` or an idle stop; shutdown is O7's. Built (O2): the verbs of
-§21.2 but `logs`, `install`, `remove` and `instance`, for system services,
+§21.2 but `install`, `remove` and `instance`, for system services,
 with their rights (§21.3); a stop's `Drain`; and the record of §17.2. Not
 built from §17.2: a manifest is read once, when svcd starts, not at each
 start of its service. Built (O5): the one-shots, timers and missed runs of
@@ -1471,37 +1493,51 @@ service ─ stdout+stderr ─ pipe ─ svclog (one per service)
 Each service's stdout and stderr share one pipe, read by its own `svclog`
 process. svcd can't read them itself: a pipe holds 4 KiB, svcd waits seconds
 inside a live swap, and a service whose pipe is full stops at its next
-`print`. The collectors run in one job, `system/logs`, so they outlive an
-svcd crash as the services do. A collector ends when the last writer has
-gone, so a dying service's last lines are kept.
+`print`. The collectors run in one job of their own under `system`, so they outlive an
+svcd crash as the services do. Each run of a service has its own, which ends
+when the last writer has gone, so a dying service's last lines are kept.
 
 A record is one line: the time (UTC, to the ms; `+12.345` since boot while
-the wall clock is unknown), a space, and the text. A line past 4 KiB is
-split. svcd's own `[svcd]` lines are a log of their own, `svcd`.
+the wall clock is unknown), a space, and the text. A line past 4000 bytes is
+split, so a record fits one message. svcd's own `[svcd]` lines are a log of
+their own, `svcd`, whose collector init starts; a svcd of another services
+directory has that in its log's name (`svcd-etc-sshd`).
 
-The collector writes a segment and closes it after 16 KiB or 1 s, since a
-file's bytes are visible at its close. It keeps at most 128 KiB a service in
+The collector adds each line to an open segment (`RUN.SEQ.open`) as it comes,
+so `svc logs` has it at once, and closes the segment after 16 KiB or 1 s, for
+svcstore to move. An open one is its collector's and the readers' only. It keeps at most 128 KiB a service in
 RAM: past that it drops the oldest segment and writes `lost N lines` in its
-place. It never waits for the disk.
+place. Once more than 64 segments wait it joins the oldest, since a file takes a
+page however short it is. It never waits for the disk.
+
+A service's stdout is a pipe, so what it prints is held until it sleeps, exits
+or fills its buffer, and is lost if it is killed first: a service calls
+`stdout_line_buffered()` (`ritzlib.io`) as it starts. The order of lines holds
+within one service only; between two, compare their times. A session authd
+starts is no part of authd's log: it gets authd's stdin, the console, as all
+three of its streams.
 
 `services-log=console` makes every collector copy each line to the console
-as well, which the boot tests read. `/run/svcd.log` goes.
+as well, which the boot tests read.
 
 ### 20.3 On disk
 
 `svcstore` moves closed segments to `/var/log/svc/<name>/`, a state dataset
 (§9.1) under the machine key; until datasets exist it is a directory of the
-pool. It appends every second, syncs every 5 s and at once when a service
-crashes, and removes a segment only once it is synced. A power cut costs at
+pool. It appends every second, syncs every 5 s and as soon as it moves a crash
+record, and removes a segment only once it is synced. A power cut costs at
 most the last 5 s.
 
 `current` rotates to `1`, `2` and `3` at a quarter of the service's
 `log_kib`, 4096 by default (1 MiB a file). The oldest is removed. A line
-`-- boot <id> --` marks where each boot starts.
+`-- boot <n> --` marks where each boot starts; `/var/log/svc-boots` counts
+them.
 
 - **Early boot.** Until the pool is mounted there is no svcstore, and the
   segments stay in RAM under the same bound. When init says the storage has
-  settled (§23.2), svcd starts svcstore, which moves them in order.
+  settled (§23.2), svcd starts svcstore, which moves them in order. Until O7
+  init says nothing: svcd looks at `/sys/storage/state` each second while it
+  says a pool may still be mounted.
 - **No writable pool** (the laptop stick; `/sys/storage/state` is `none`,
   `read-only` or `unusable`). No svcstore starts. The newest 128 KiB of each
   service stay in RAM, `svc logs` works on them, and `svc status` and the
@@ -1509,22 +1545,23 @@ most the last 5 s.
 - **A full pool.** svcstore keeps the segments in RAM and tries again each
   minute; the RAM bound drops the oldest.
 
-svcstore does all of svcd's reads and writes of the pool: logs, `.state`
-files, timer records and overriding manifests. svcd sends it requests and
-never waits for one. svcd must be able to restart the storage service, so it
-can't be stuck in a call to it (§23). Until O6 builds svcstore, O2 and O5
-write through one module, `svc_store.ritz`, that O6 moves behind it.
+svcstore is to do all of svcd's reads and writes of the pool: logs, `.state`
+files, timer records and overriding manifests. svcd must be able to restart
+the storage service, so it can't be stuck in a call to it (§23). Built (O6):
+the logs and crash records. `.state` files and timer records are still
+written by svcd itself, through `svc_store.ritz`.
 
 ### 20.4 Reading it
 
 `svc logs NAME` prints the last 100 lines; `-n N` the last N; `-f` follows;
-`--boot` starts at this boot. svcd checks the right (§21), has svcstore read
-the files, adds the segments still in RAM, and sends the lines. `svc` prints
+`--boot` starts at this boot. svcd checks the right (§21) and starts a
+`svclog read`, which reads the files and the segments still in RAM; svcd passes
+its lines on, for at most four clients at once, and never opens the files. `svc` prints
 bytes that would control the terminal as `?`.
 
 At each crash svcd keeps a record: the time, the exit status or fault, how
 long the service had run, and the last 20 lines. `svc status` shows the
-newest; the last five are kept in the log's directory.
+newest, and `log_on_disk`; the last five are kept in the log's directory.
 
 ## 21. The admin protocol
 
@@ -1594,16 +1631,18 @@ lists the one it connects with first.
 |---|---|
 | the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
 | a session authd starts | `user` |
-| authd | `sessions`; and `user`, to seed into sessions |
-| sshd | the same two, and `mint`, in one capability |
+| authd | `sessions` and `mint`, in its manifest; and `user`, lent beside it to seed into sessions |
+| sshd | `mint`; `sessions` and `user` once it gives each login a job of its own (§22.2) |
 | prism-session | `mint` |
 | `updated` (§11) | `swap` |
 | `roomd` (ROOM_HOST.md §2.2) | `instances` on the template `room` |
 
 A session's `user` right reaches its own services and nothing of the
 system's, not even `view`. authd seeds it with INHERIT, so what the session
-starts has it and an exact-caps app does not. A display session takes 29
-of a spawn's 32 seeds (USERS.md), which leaves room for it.
+starts has it and an exact-caps app does not. With it a display
+session takes 31 of a spawn's 32 seeds (USERS.md). authd finds it among its
+own seeds by the grant word, `user` alone: the rights are the same as those
+of its own `svcd.admin`, which no session may have.
 
 **Elevation.** ELEVATION.md's `Service` kind is how a user acts on a system
 service. `sudo --service sshd -- svc stop sshd`:
@@ -1649,19 +1688,26 @@ The text console can't elevate yet.
 
 A user who built a program makes it a system service so:
 
-1. Sign it: `pkgsign` writes an index that names the manifest's and the
-   binary's SHA-256. The key is one this machine trusts. A developer adds
-   their own once, through the prompt (S-D6); svcd keeps it in
-   `/var/lib/svcd/keys/`, beside the image's in `/etc/keys`.
-2. `svc install ./web.toml --binary ./web` sends the manifest's text. svcd
-   parses it, checks the signature, copies the binary, and answers with the
-   capabilities it asks for. Nothing is installed: it is pending, for ten
-   minutes.
+1. Sign it: `pkgsign --manifest web.toml` writes an index that names the
+   manifest's and the binary's SHA-256. The key is one this machine trusts:
+   the image's in `/etc/keys`. (Not built: a developer adding their own
+   once, through the prompt, S-D6.)
+2. `svc install ./web.toml --binary ./web` sends the two paths. svcd reads
+   the files, and `./web.sig`, only where the caller's session reaches
+   them, parses the manifest, checks the signature, and answers with the
+   capabilities it asks for. Nothing is written: it is pending, in memory,
+   for ten minutes.
 3. `sudo --service web -- svc install --approve web`. The prompt shows the
    manifest's capabilities, from svcd, not from the asker.
 4. svcd writes `/var/etc/services/web.toml` and
    `/var/lib/svcd/installed/web/` (the binary, the index), disabled.
    `svc enable --now web` is the next command.
+
+Any session may propose; an account has one install pending, and svcd at
+most four. **What is approved is what was shown:** once svcd has described a
+pending install to an authority, its proposer can't replace it until it
+lapses, and svcd takes an approval only of one it has minted the `install`
+right for. A caller that holds `install` itself needs no second step.
 
 svcd checks the signature and the hashes again at every start, since the pool
 can be written by others that hold the whole tree. An install can't take the
@@ -1684,8 +1730,9 @@ logs. It differs in who owns it and what it may hold.
   dataset, beside its `.state` file. `enabled` defaults to false: a file
   that lands in the directory starts nothing. It is not signed; it holds
   nothing its author does not.
-- **Its job** is under the `users` job, never `system`. authd answers whose
-  it is (USERS.md, "Users").
+- **Its job** is under the `services` job (§3.3), never `system`, in one of
+  two jobs of its account: one for the services that start at a login, one for those
+  that start at boot.
 - **Its environment** is a login's: `HOME`, `USER`, `PATH`.
 
 `serves`, `start = "demand"`, `managed`, `modes`, `spawns`, `swap`,
@@ -1701,18 +1748,25 @@ that is because the process that made the session told it:
 
 1. authd starts a session's job and sends `session-started`: the job's id,
    the account's id, name and home, and its bundle.
-2. svcd makes the account's **services job**, `users/<account>`, if there is
-   none, grants authd SPAWN on it, and answers with the handle.
+2. svcd makes the account's **services job**, a child of `services`, if there is
+   none, and answers with its id.
 3. authd loads the home key for that job too (`HomeKeyLoad`), while it has
    the key in hand, and sends `session-held`. svcd never sees a key. Then
    svcd starts the user's enabled services.
-4. `session-ended` when the session is over.
+4. `session-ended` when the session is over. svcd ends the services job
+   before it answers if nothing runs in it, so the home is locked by the time
+   the next prompt is up.
 
-authd waits at most 1 s for svcd, and a login goes on without user services
-if it does not answer. After svcd restarts, authd sends its live sessions
-again. sshd sends the same for its logins, and so gives each login a job of
-its own, where today they share sshd's; it has no home key to load, so the
-home is already open or the login had no keys to read.
+authd waits a short while for svcd, and a login goes on without user services
+if it does not answer. When authd starts it also tells svcd of every account
+(`authd/lib/roll_call.ritz`), and of one again when its bundle changes; svcd
+starts the account's `boot` services then, and forgets each session of it
+whose job has ended, since one that did while no authd ran is never
+announced as over.
+
+Not built: authd does not announce its live sessions again after svcd
+restarts, and sshd announces none, so `svc --user` over ssh is refused. For
+that, sshd has to give each login a job of its own, where they share sshd's.
 
 A caller in no announced job is refused: a system service, or the console of
 a machine without accounts, whose user already administers the system set.
@@ -1725,7 +1779,7 @@ start, and names the first one that is too wide:
 
 | Kind | Allowed when |
 |---|---|
-| `namespace` | `path` is at or under a mount of the account's view (authd `session_mounts`), with no right that mount lacks |
+| `namespace` | `path` is at or under a mount of the account's view (authd `session_mounts`), with no right that mount lacks, and is no path the view hides (the account store) |
 | `channel`, `resolver` | the rights are ones a session has; never `serve` |
 | `hypervisor` | the account's bundle has it |
 | `gpu`, `audio` | the machine has one: every session is then given it |
@@ -1743,7 +1797,8 @@ svcd holds the whole tree and the user writes the files, so it opens a
 manifest or a binary under a home through `ritzlib.confined`, which follows
 no link. It starts the service from its own copy of the binary in
 `/run/svcd/bin`, removed once the program is loaded, so the file can't change
-between the check and the start. A log under a home is written the same way.
+between the check and the start. The service prints into a pipe; `svclog`, in
+the account's job and holding the log's directory alone, writes the log.
 
 `svc --user` verbs reach the caller's own account only. There is no way to
 name another's.
@@ -1760,8 +1815,10 @@ service stops after a logout, so a user without services loses nothing.
 `svc --user enable` prints what it means. (O-D2, #7121, is open; this is the
 recommendation.)
 
-The log of such a service is in the home, `~/.local/state/services/<name>/`,
-under the user's key, with the RAM stage as for any other (§20.2).
+The log of such a service is in the home, under the user's key:
+`~/.local/state/services/<name>.log`. Its owner reads it as a file: `svc logs`
+(§20.4) reads the system's services' alone. It starts over at a start of the
+service that finds it too long.
 
 ### 22.5 After a reboot
 
@@ -1774,8 +1831,8 @@ svcd included. So there are two kinds, and the manifest says which:
 | Starts | when the user first logs in after a boot | with the boot set, nobody logged in |
 | Runs from | the home | svcd's copy of the manifest and binary, made by `enable`, in `/var/lib/svcd/users/<account id>/<name>/`, under the machine key |
 | May hold | §22.3 | §22.3, less every path under the home |
-| Its job | the services job, which holds the home key | `users/<account>.boot`, which does not |
-| Its log | in the home | `/var/log/svc/` |
+| Its job | the services job, which holds the home key | the account's other job, which does not |
+| Its log | in the home | `/var/log/svc-users/<account id>/<name>.log` |
 | Changing it | edit and restart | `enable` again, which copies again |
 
 A `boot` service has no storage of its own but `/tmp`: svcd grants nothing

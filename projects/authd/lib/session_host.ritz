@@ -14,6 +14,12 @@
 # of them on a display fit a spawn (SPAWN_SEEDS_MAX). Nothing else of
 # authd's reaches it.
 #
+# Where svcd runs user services, a session also holds the capability to ask
+# for its account's own (lib/svcd_line.ritz). authd tells svcd of the session
+# before it starts, has the kernel hold the home key for the job those
+# services run in too, so that they keep the home when the session ends, and
+# tells svcd when it has ended. A session starts whether or not svcd answers.
+#
 # A session outlives the authd that started it (projects/harland/docs/
 # SUPERVISOR.md 3.3): a swap, or a crash, ends authd and no session. A
 # process's exit revokes every copy made from its table, so authd makes
@@ -42,7 +48,7 @@ import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_INHERIT, CAP_RIGHT_READ, CAP_R
 import ritzlib.cap { CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd }
+import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.fs { list_dir, mkdir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hash { contains_equal }
@@ -67,6 +73,10 @@ import lib.scratch { scratch_path }
 import lib.callers { Hello, hello_from }
 import lib.seat { MSG_SEAT, NewSession, SeatMessage }
 import lib.session_grants { seed_session_caps }
+import lib.session_notice { Notice }
+import lib.svcd_line {
+    SvcdError, USER_SERVICES_RIGHTS, UserServices, announce_session, tell_svcd,
+}
 import lib.system_host { SystemHost, system_host }
 import lib.view { HOME_MOUNT, Scratch, ViewError, owner_mount, revoke_all, session_view }
 
@@ -335,15 +345,25 @@ pub struct SessionHost
     devices: SessionDevices     # what each session's copies are narrowed from
     seat: Option<DisplaySeat>          # None: the text console
     account_name: Option<CapHandle>     # CONNECT on authd's name for sessions
+    user_services: Option<UserServices>   # None: svcd runs none
     sessions: Vec<Running>
     svcd: Option<Supervised>    # the page svcd Pings on; None: nobody asks
+
+# Give `cmd` the terminal `terminal` as its three standard streams, whatever
+# the caller's own are.
+pub fn on_terminal(cmd: @&Command, terminal: @Fd)
+    cmd.stdin_from(terminal)
+    cmd.stdout_to(terminal)
+    cmd.stderr_to(terminal)
 
 impl SessionHost
     # A host that starts sessions under `users` from `whole`, `channel`,
     # `resolver` and `devices`, for `seat` (None for the text console). What an
     # account's bundle grants comes from the caller's own seeds.
+    # `user_services` is what each session's are given from (user_services_seeds).
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               devices: SessionDevices, seat: Option<DisplaySeat>) -> SessionHost
+               devices: SessionDevices, seat: Option<DisplaySeat>,
+               user_services: Option<UserServices>) -> SessionHost
         SessionHost {
             clock: system_host(),
             users: users,
@@ -353,6 +373,7 @@ impl SessionHost
             devices: devices,
             seat: seat,
             account_name: None,
+            user_services: user_services,
             sessions: vec_new<Running>(),
             svcd: None,
         }
@@ -460,7 +481,36 @@ impl SessionHost
                     Srch => pass
                     _ => eprint("authd: ending job {running.id.value}: {e.message()}\n")
         let _ = running.job.handle().revoke()
+        self.say_ended(running.id.value)
         self.sessions.remove_at(i)
+
+    # Tell svcd that the session `job` is `account`'s, and have the home key
+    # held for the job its user services run in. `home` is the session's home
+    # mount. Whatever fails is logged: the session starts without.
+    fn share_home(self: @SessionHost, job: @Job, account: @Account, home: @CapHandle,
+                  keys: @UserKeys)
+        let services: Job = match self.user_services
+            Some(s) => s.jobs
+            None => return
+        match try_share_home(@services, job, account, home, keys)
+            Ok(_) => pass
+            Err(e) =>
+                let name: StrView = account.name.as_view()
+                eprint("authd: {name} has no user services: {e.describe().as_view()}\n")
+
+    # Whether svcd runs user services on this machine, and is told of the
+    # accounts.
+    pub fn has_user_services(self: @SessionHost) -> bool
+        self.user_services.is_some()
+
+    # Tell svcd that the session `job` is over.
+    fn say_ended(self: @SessionHost, job: u64)
+        if self.user_services.is_none()
+            return
+        let over: Notice = Notice.Ended(job)
+        match tell_svcd(@over)
+            Ok(_) => pass
+            Err(e) => eprint("authd: the end of job {job}: {e.describe().as_view()}\n")
 
     # Reopen `job` under `users` and watch it by `watch`; Ok for one
     # already watched, which keeps what it was watched by.
@@ -498,6 +548,8 @@ impl SessionHost
         let record: CapHandle = owner_mount(@self.whole, account.owner())?
         grants.seeds.push(record)
         view.push(record)
+        self.share_home(job, account, @view[HOME_MOUNT], keys)
+        self.beat()         # svcd had up to PATIENCE_MS for each notice
         let own: Job = job.narrow(SESSION_RIGHTS)?
         grants.seeds.push(own.handle())
         let channel: CapHandle = own_copy(@self.channel)?
@@ -511,6 +563,8 @@ impl SessionHost
             env.push(login_env[i].as_view())
         var args: [2]StrView = ["session", self.seat_kind().flag()]
         var cmd: Command = command(SESSION_PROGRAM, @args)
+        # authd's own stdout and stderr are its log, which svcd keeps.
+        on_terminal(@&cmd, @fd_stdin())
         cmd.in_job(job)
         cmd.exact_caps()
         cmd.environment(span_from_vec(@env))
@@ -534,6 +588,10 @@ impl SessionHost
         seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), @&grants.seeds)?
         seed_narrowed(@&cmd, self.devices.wifi, seat.wifi_rights(), @&grants.seeds)?
         seed_session_caps(@&cmd, account.bundle, @&grants.seeds)?
+        match self.user_services
+            Some(s) =>
+                seed_narrowed(@&cmd, Some(s.passed_on), USER_SERVICES_RIGHTS, @&grants.seeds)?
+            None => pass
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>
@@ -588,6 +646,25 @@ impl SessionHost
             phrase: account.phrase(),
         }
         seat.tell(SeatMessage.SessionStarted(started))
+
+# Tell svcd, which runs each account's services in a job under `services`,
+# that the session `job` is `account`'s, and have the home key held for the job
+# of the account's.
+fn try_share_home(
+    services: @Job, job: @Job, account: @Account, home: @CapHandle, keys: @UserKeys,
+) -> Result<(), SvcdError>
+    let session: u64 = match job.id()
+        Ok(id) => id
+        Err(e) => return Err(SvcdError.Unreached(e))
+    let theirs: Job = announce_session(services, session, account)?
+    let held: Result<(), Errno> = theirs.hold_home_key(home, keys.home().bytes())
+    let _ = theirs.handle().close()
+    match held
+        Ok(_) => pass
+        Err(e) => return Err(SvcdError.Unheld(e))
+    let told: Notice = Notice.Held(session)
+    let _ = tell_svcd(@told)?
+    Ok(())
 
 # Seed a copy of `source` narrowed to `rights` into `cmd`, putting authd's
 # copy in `seeds`. Nothing when `source` is None.
@@ -701,10 +778,14 @@ impl Host for SessionHost
         let spawned: Result<Child, Errno> = self.spawn_session(@job, account, keys, @&grants)
         let child: Child = match spawned
             Ok(c) => c
-            Err(e) => return Err(end_unstarted(@job, @grants, e))
+            Err(e) =>
+                self.say_ended(id.value)
+                return Err(end_unstarted(@job, @grants, e))
         match grants.close()
             Ok(_) => pass
-            Err(e) => return Err(end_unstarted(@job, @grants, e))
+            Err(e) =>
+                self.say_ended(id.value)
+                return Err(end_unstarted(@job, @grants, e))
         let pid: u32 = child.pid() as u32
         let watch: WatchedBy = WatchedBy.Child(child)
         self.sessions.push(Running { id: id, job: job, watch: watch })

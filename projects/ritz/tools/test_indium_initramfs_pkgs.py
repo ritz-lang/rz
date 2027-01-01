@@ -334,6 +334,8 @@ def test_indium_declares_init_and_setup_and_each_moved_program_ships_from_its_ow
         "/bin/svcd": ("harland/svc", "svcd"),
         "/test/svc_probe": ("harland/svc", "svc_probe"),
         "/test/order_probe": ("harland/svc", "order_probe"),
+        "/test/log_probe": ("harland/svc", "log_probe"),
+        "/bin/svcstore": ("harland/svc", "svcstore"),
         "/test/netd_check": ("harland/svc", "netd_check"),
         "/test/capture_check": ("harland/svc", "capture_check"),
     }

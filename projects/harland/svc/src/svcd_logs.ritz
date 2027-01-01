@@ -1,0 +1,435 @@
+# svcd_logs: svcd's side of the services' logs (docs/SUPERVISOR.md section
+# 20). It runs a collector (src/svclog.ritz) for each run of a service, a
+# reader for each `svc logs`, and svcstore, in a job of their own; it keeps
+# the last crash of each service. Every read and write of the disk is
+# another process's, so svcd never waits for storage.
+
+import ritzlib.cap {
+    CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_GRANT, CAP_RIGHT_LIST, CAP_RIGHT_READ,
+    CAP_RIGHT_WRITE, CapHandle,
+}
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, PollFd, fd_stderr, pipe, poll }
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Watch, recv }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR }
+import svc_collect { stamp_now, tail_path }
+import svc_crash { CrashRecord }
+import svc_disk { Pool }
+import svc_abi.svc_logs { LineRelay, LogsAsk, line_relay }
+import svc_mover { save_crash, set_log_limit }
+import svc_abi.svc_rehearse { Outcome }
+import svc_segment { LOG_ROOT }
+import svc_status { LastExit }
+import svcd_admin { answer, send_lines }
+import svcd_wake { earliest }
+import svclog_args { LinesTo, SVCLOG_PATH, collect_args, read_args }
+
+const SVCSTORE_PATH: StrView = "/bin/svcstore"
+const READER_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_GRANT
+const WRITER_RIGHTS: u32 = READER_RIGHTS | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE
+
+# How many `svc logs` svcd serves at once.
+const READERS_MAX: i64 = 4
+# How much of a log svcd holds for a client slower than its reader.
+const RELAY_BYTES: i64 = 65536
+const READ_BYTES: i64 = 4096
+# How soon svcd tries again to send to a client whose queue is full.
+const FULL_QUEUE_MS: i64 = 10
+# How often svcd looks for a pool that may still be mounted, and for one
+# that is gone, or starts again a svcstore that ended.
+const SETTLING_MS: i64 = 1000
+const NO_STORE_MS: i64 = 60000
+
+# A collector running: which service's, and which run's.
+struct Collecting
+    service: String
+    run: i64
+    child: Child
+
+# The last crash of a service.
+struct Crashed
+    service: String
+    run: i64
+    record: CrashRecord
+    complete: bool              # its last lines have come
+
+# A `svc logs` being served.
+struct Reading
+    client: CapHandle
+    service: String
+    child: Child
+    from: Fd                    # what the reader wrote
+    relay: LineRelay
+    ended: bool                 # the reader has written it all
+    blocked: bool               # the client's queue is full
+
+# Whether svcstore runs.
+enum Store
+    Elsewhere                   # another svcd's to run
+    LookAt(i64)                 # not now: look again at this time
+    Running(Child)
+
+# Where one run of a service writes.
+pub struct RunOutput
+    run: i64                    # when it began, in ms since boot: its number
+    to: Option<Fd>              # None: where svcd writes, for want of a collector
+
+impl RunOutput
+    # Have `cmd`, the run's program, write there.
+    pub fn give(self: @RunOutput, cmd: @&Command)
+        match self.to
+            Some(fd) =>
+                cmd.stdout_to(@fd)
+                cmd.stderr_to(@fd)
+            None => pass
+
+    # Drop svcd's end, once the program holds its own.
+    pub fn close(self: @&RunOutput)
+        match self.to
+            Some(fd) =>
+                var ours: Fd = fd
+                ours.close_quiet()
+                self.to = None
+            None => pass
+
+# A run, beginning now, whose lines someone else collects from `to`.
+pub fn run_into(to: Fd) -> RunOutput
+    RunOutput { run: stamp_now().boot_ms, to: Some(to) }
+
+pub struct Logs
+    job: Option<Job>            # for the processes this module starts
+    files: Option<CapHandle>    # the NAMESPACE they get a narrower copy of
+    lines_to: LinesTo           # the console is svcd's stderr
+    collecting: Vec<Collecting>
+    crashes: Vec<Crashed>
+    readings: Vec<Reading>
+    store: Store
+
+# The logs of the svcd of `services_dir`: the one of DEFAULT_SERVICES_DIR
+# runs svcstore, for every svcd of the machine. `system` is the job the logs'
+# is made under.
+pub fn logs_new(
+    system: @Job, files: Option<CapHandle>, services_dir: StrView, to: LinesTo,
+) -> Logs
+    let job: Option<Job> = match system.create_child()
+        Ok(j) => Some(j)
+        Err(e) =>
+            print("[svcd] no job for the logs: {e.name()}\n")
+            None
+    let stores: bool = services_dir.eq(DEFAULT_SERVICES_DIR)
+    Logs {
+        job: job, files: files, lines_to: to, collecting: vec_new<Collecting>(),
+        crashes: vec_new<Crashed>(), readings: vec_new<Reading>(),
+        store: if stores then Store.LookAt(0) else Store.Elsewhere,
+    }
+
+# The logs of an account's services: none, as each writes to a file of its
+# owner's.
+pub fn logs_none() -> Logs
+    Logs {
+        job: None, files: None, lines_to: LinesTo.LogAlone, collecting: vec_new<Collecting>(),
+        crashes: vec_new<Crashed>(), readings: vec_new<Reading>(), store: Store.Elsewhere,
+    }
+
+# The directory of `service`'s log in RAM.
+fn ram_dir(service: StrView) -> String
+    path_join(LOG_ROOT, service)
+
+impl Logs
+    # Start the collector of a new run of `service`, whose log may take
+    # `log_kib` KiB of the disk: where the run is to write, for the caller to
+    # close. A run whose collector does not start, said on svcd's own log,
+    # writes where svcd does.
+    pub fn begin_run(self: @&Logs, service: StrView, log_kib: i64) -> RunOutput
+        let run: i64 = stamp_now().boot_ms
+        match self.start_collector(service, run, log_kib)
+            Ok(to) => RunOutput { run: run, to: Some(to) }
+            Err(e) =>
+                print("[svcd] {service} has no log of its own: {e.name()}\n")
+                RunOutput { run: run, to: None }
+
+    fn start_collector(
+        self: @&Logs, service: StrView, run: i64, log_kib: i64,
+    ) -> Result<Fd, Errno>
+        set_log_limit(ram_dir(service).as_view(), log_kib)?
+        let args: Vec<String> = collect_args(service, run, self.lines_to)
+        var p: Pipe = pipe()?
+        let started: Result<Child, Errno> = self.start(
+            SVCLOG_PATH, @args, WRITER_RIGHTS, Some(p.read), Some(fd_stderr()),
+        )
+        p.read.close_quiet()
+        match started
+            Ok(child) =>
+                self.collecting.push(Collecting {
+                    service: string_from(service), run: run, child: child,
+                })
+                Ok(p.write)
+            Err(e) =>
+                p.write.close_quiet()
+                Err(e)
+
+    # Start `program` in the logs' job, holding the files with `rights` and
+    # nothing else.
+    fn start(
+        self: @Logs, program: StrView, args: @Vec<String>, rights: u32, from: Option<Fd>,
+        to: Option<Fd>,
+    ) -> Result<Child, Errno>
+        let job: Job = match self.job
+            Some(j) => j
+            None => return Err(Errno.Srch)
+        let files: CapHandle = match self.files
+            Some(h) => h
+            None => return Err(Errno.Perm)
+        var argv: Vec<StrView> = vec_new<StrView>()
+        for i in 0..args.len()
+            argv.push(args[i].as_view())
+        var cmd: Command = command(program, span_from_vec<StrView>(@argv))
+        cmd.in_job(@job)
+        cmd.exact_caps()
+        match from
+            Some(fd) => cmd.stdin_from(@fd)
+            None => pass
+        match to
+            Some(fd) => cmd.stdout_to(@fd)
+            None => pass
+        let narrowed: CapHandle = files.narrow(rights)?
+        defer narrowed.close()
+        cmd.seed_cap(@narrowed)?
+        cmd.spawn()
+
+    # Run `run` of `service` crashed, as `last` says: keep a record of it,
+    # with its last lines once its collector has them.
+    pub fn crashed(self: @&Logs, service: StrView, run: i64, last: LastExit)
+        let now = stamp_now()
+        let record = CrashRecord {
+            at: now.text(), last: last, ran_ms: now.boot_ms - run, log: string_new(),
+        }
+        let crash = Crashed {
+            service: string_from(service), run: run, record: record, complete: false,
+        }
+        for i in 0..self.crashes.len()
+            if self.crashes[i].service.as_view().eq(service)
+                self.crashes[i] = crash
+                return
+        self.crashes.push(crash)
+
+    # Add to `out`, a status body, whether `service`'s log is on disk and,
+    # as the body's last table, its last crash.
+    pub fn status_into(self: @Logs, out: @&String, service: StrView)
+        format_into(out, "log_on_disk = {Pool.now() == Pool.Kept}\n")
+        for i in 0..self.crashes.len()
+            if self.crashes[i].service.as_view().eq(service)
+                self.crashes[i].record.toml_into(out)
+
+    # Do what is due by `now_ms`: collect the collectors that ended, finish
+    # crash records, move the readers' lines on and see to svcstore.
+    pub fn round(self: @&Logs, now_ms: i64)
+        self.reap_collectors()
+        for i in 0..self.crashes.len()
+            let crash: @&Crashed = @&self.crashes[i]
+            if not crash.complete and not is_collecting(@self.collecting, crash)
+                finish(crash)
+        var i: i64 = 0
+        while i < self.readings.len()
+            if self.readings[i].is_over()
+                let over: Reading = self.readings.remove(i)
+                over.stop()
+            else
+                i += 1
+        self.look_at_store(now_ms)
+
+    # When round has something to do that nothing wakes svcd for.
+    pub fn due_ms(self: @Logs, now_ms: i64) -> Option<i64>
+        var due: Option<i64> = match self.store
+            LookAt(at_ms) => Some(at_ms)
+            Elsewhere | Running => None
+        for i in 0..self.readings.len()
+            if self.readings[i].blocked
+                due = earliest(due, Some(now_ms + FULL_QUEUE_MS))
+        due
+
+    # Have `watch` wake for a reader's lines and for a client that leaves.
+    pub fn watch(self: @Logs, watch: @&Watch)
+        for i in 0..self.readings.len()
+            let reading: @Reading = @self.readings[i]
+            let _ = watch.add_endpoint(@reading.client)
+            if reading.has_room()
+                let _ = watch.add_fd(@reading.from)
+
+    # Serve `client` what `ask` wants of the log named `service`.
+    pub fn serve(self: @&Logs, client: CapHandle, service: StrView, ask: LogsAsk)
+        if self.readings.len() == READERS_MAX
+            var full: String = string_new()
+            format_into(@&full, "svcd serves {READERS_MAX} logs already: ask again")
+            answer(@client, Outcome.Refused, full.as_view())
+            return
+        match self.start_reader(client, service, ask)
+            Ok(reading) => self.readings.push(reading)
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "no reader for the log of {service}: {e.name()}")
+                answer(@client, Outcome.Failed, why.as_view())
+
+    fn start_reader(
+        self: @Logs, client: CapHandle, service: StrView, ask: LogsAsk,
+    ) -> Result<Reading, Errno>
+        var p: Pipe = pipe()?
+        let args: Vec<String> = read_args(service, ask)
+        let started: Result<Child, Errno> = self.start(
+            SVCLOG_PATH, @args, READER_RIGHTS, None, Some(p.write),
+        )
+        p.write.close_quiet()
+        match started
+            Ok(child) =>
+                Ok(Reading {
+                    client: client, service: string_from(service), child: child, from: p.read,
+                    relay: line_relay(), ended: false, blocked: false,
+                })
+            Err(e) =>
+                p.read.close_quiet()
+                Err(e)
+
+    fn reap_collectors(self: @&Logs)
+        var i: i64 = 0
+        while i < self.collecting.len()
+            if has_ended(@&self.collecting[i].child)
+                let _ = self.collecting.remove(i)
+            else
+                i += 1
+
+    # Start svcstore once the pool is mounted, and again when it ended.
+    fn look_at_store(self: @&Logs, now_ms: i64)
+        match self.store
+            Elsewhere => pass
+            LookAt(at_ms) =>
+                if now_ms >= at_ms
+                    self.store = self.next_store(now_ms)
+            Running(started) =>
+                var child: Child = started
+                if has_ended(@&child)
+                    print("[svcd] svcstore ended: the logs stay in RAM for {NO_STORE_MS} ms\n")
+                    self.store = Store.LookAt(now_ms + NO_STORE_MS)
+
+    fn next_store(self: @Logs, now_ms: i64) -> Store
+        match Pool.now()
+            Kept => pass
+            Settling => return Store.LookAt(now_ms + SETTLING_MS)
+            Lost => return Store.LookAt(now_ms + NO_STORE_MS)
+        var args: Vec<String> = vec_new<String>()
+        args.push(string_from(SVCSTORE_PATH))
+        match self.start(SVCSTORE_PATH, @args, WRITER_RIGHTS, None, None)
+            Ok(child) => Store.Running(child)
+            Err(e) =>
+                print("[svcd] svcstore did not start: {e.name()}\n")
+                Store.LookAt(now_ms + NO_STORE_MS)
+
+# Whether the run that `crash` is of still has its collector.
+fn is_collecting(list: @Vec<Collecting>, crash: @Crashed) -> bool
+    for i in 0..list.len()
+        if list[i].run == crash.run and list[i].service.as_view().eq(crash.service.as_view())
+            return true
+    false
+
+# Put the run's last lines in `crash` and leave it for svcstore.
+fn finish(crash: @&Crashed)
+    crash.complete = true
+    let dir: String = ram_dir(crash.service.as_view())
+    match read_file(tail_path(dir.as_view(), crash.run).as_view())
+        Ok(tail) => crash.record.log = tail
+        Err(_) => pass              # it had no collector
+    var text: String = string_new()
+    crash.record.toml_into(@&text)
+    match save_crash(dir.as_view(), crash.run, text.as_view())
+        Ok(_) => pass
+        Err(e) => print("[svcd] {crash.service.as_view()}'s crash is not kept: {e.name()}\n")
+
+# Whether `child` has exited; one that can't be waited for has.
+fn has_ended(child: @&Child) -> bool
+    match child.try_wait()
+        Ok(code) => code.is_some()
+        Err(_) => true
+
+# Whether a read of `from` returns at once: with bytes, at its end, or with
+# an error.
+fn has_bytes(from: @Fd) -> bool
+    var waits: [1]PollFd = [from.poll_readable()]
+    poll(@waits, 0).unwrap_or(1) != 0
+
+impl Reading
+    fn has_room(self: @Reading) -> bool
+        not self.ended and self.relay.waiting() < RELAY_BYTES
+
+    # Move lines from the reader to the client: whether the client has them
+    # all and its answer, or has left.
+    fn is_over(self: @&Reading) -> bool
+        self.take_lines()
+        self.blocked = false
+        loop
+            let lines: StrView = match self.relay.next()
+                Some(l) => l
+                None => break
+            match send_lines(@self.client, lines)
+                Ok(_) => self.relay.sent(lines.len)
+                Err(e) =>
+                    match e
+                        Again =>
+                            self.blocked = true
+                            return false
+                        _ => return true
+        if self.ended
+            self.answer_end()
+            return true
+        self.has_left()
+
+    fn take_lines(self: @&Reading)
+        var chunk: [READ_BYTES]u8 = [0; READ_BYTES]
+        let room: [u8] = @chunk
+        while self.has_room() and has_bytes(@self.from)
+            match self.from.read(room)
+                Ok(n) =>
+                    if n == 0
+                        self.ended = true
+                    else
+                        self.relay.feed(strview_from_bytes(room.slice(0, n)))
+                Err(_) => self.ended = true
+
+    fn answer_end(self: @&Reading)
+        let service: StrView = self.service.as_view()
+        var detail: String = string_new()
+        match self.child.wait()
+            Ok(code) =>
+                if code == 0
+                    format_into(@&detail, "the log of {service}")
+                    answer(@self.client, Outcome.Passed, detail.as_view())
+                    return
+                format_into(@&detail, "{service} has no log that can be read")
+            Err(e) => format_into(@&detail, "the reader of {service}'s log was lost: {e.name()}")
+        answer(@self.client, Outcome.Failed, detail.as_view())
+
+    # Whether the client has closed its end.
+    fn has_left(self: @Reading) -> bool
+        var msg: Message = Message.new(0)
+        match recv(@self.client, @&msg)
+            Ok(_) => false
+            Err(e) =>
+                match e
+                    Again => false
+                    _ => true
+
+    # Let go of the client and end the reader.
+    fn stop(self: @Reading)
+        var child: Child = self.child
+        var from: Fd = self.from
+        if not has_ended(@&child)
+            child.stop()
+        from.close_quiet()
+        let _ = self.client.close()

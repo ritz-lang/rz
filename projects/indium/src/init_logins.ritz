@@ -3,15 +3,16 @@
 #
 # It is a svcd of its own, on LOGINS_DIR, started once the storage volume is
 # ready: authd reads its accounts there. It is lent what authd gives
-# sessions, and `users`, the job every session's job is made under. init
-# holds `users` itself, so neither authd's end nor this svcd's ends a
-# session: init starts the svcd again on svcd's own backoff and budget, and
+# sessions, `users`, the job every session's job is made under, and where
+# users have services of their own what sessions reach those by. init holds
+# `users` itself (src/login_jobs.ritz), so neither authd's end nor this
+# svcd's ends a session: init starts the svcd again on svcd's own backoff and budget, and
 # the next authd takes the sessions up from /run/authd.
 
-import ritzlib.cap { CapHandle }
+import ritzlib.cap { CAP_RIGHT_DERIVE }
 import ritzlib.command { Child, Command }
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Watch }
 import ritzlib.job { Job }
@@ -19,11 +20,16 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
+import boot_mode { ServicesLog }
 import init_caps { INIT_SERVICE_HANDLE, LOGINS_SERVICE_RIGHTS, login_sources }
 import init_lent { LentCap }
-import init_modes { SVCD_PATH, end_system, exit_code, lend_all, svcd_command }
+import init_modes { SVCD_PATH, end_system, exit_code, lend_all, spawn_logged, svcd_command }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
-import lib.session_grants { SEAT_JOB_SOURCE_RIGHTS, USERS_SOURCE_RIGHTS }
+import svc.svclog_args { CONSOLE_FLAG }
+import lib.session_grants { SEAT_JOB_SOURCE_RIGHTS, SERVICES_JOB_SOURCE_RIGHTS, USERS_SOURCE_RIGHTS }
+import lib.svcd_line { USER_SERVICES_RIGHTS }
+import login_jobs { LoginJobs }
+import svc_abi.svc_admin { ADMIN_USER }
 
 # Where the logins' svcd reads its manifests: authd's.
 const LOGINS_DIR: StrView = "/etc/logins"
@@ -49,7 +55,7 @@ enum SvcdState
 # The logins' svcd, which init keeps running.
 pub struct LoginsSvcd
     root: Job
-    users: Job
+    jobs: LoginJobs
     place: LoginPlace
     state: SvcdState
     restarts: Restarts
@@ -57,11 +63,11 @@ pub struct LoginsSvcd
 
 impl LoginsSvcd
     # Start the logins' svcd for people logging in at `place`, its sessions'
-    # jobs made under `users`. One that does not start is tried again as one
+    # jobs made under `jobs.users`. One that does not start is tried again as one
     # that exited is.
-    pub fn start(root: Job, users: Job, place: LoginPlace) -> LoginsSvcd
+    pub fn start(root: Job, jobs: LoginJobs, place: LoginPlace) -> LoginsSvcd
         var logins = LoginsSvcd {
-            root: root, users: users, place: place, state: SvcdState.StartsAt(0),
+            root: root, jobs: jobs, place: place, state: SvcdState.StartsAt(0),
             restarts: restarts_new(), clock: Instant.now(),
         }
         logins.tend()
@@ -112,7 +118,7 @@ impl LoginsSvcd
             watch.add_children()
             let _ = watch.wait(duration_ms(TEND_MS))?
 
-    # End the svcd and authd, for good. Sessions run on until `users` ends.
+    # End the svcd and authd, for good. Sessions run on until the login jobs end.
     pub fn stop(self: @&LoginsSvcd)
         match self.state
             Runs(run) =>
@@ -142,19 +148,36 @@ impl LoginsSvcd
                 Err(e)
 
     # Spawn the svcd in `system`, lent beside a svcd's own seeds the sources
-    # of what sessions are given, then `users`, then on a display init's
-    # job, the seat's: svcd tells its jobs apart by that order. init's
-    # copies close once it holds its own.
+    # of what sessions are given, `users`, on a display init's job, the
+    # seat's, and for users' own services the job they run under and the
+    # capability each session asks for them with: svcd tells its jobs apart
+    # by their rights. init's copies close once it holds its own.
     fn spawn_in(self: @LoginsSvcd, system: @Job) -> Result<Child, Errno>
-        let args: [2]StrView = [SVCD_PATH, LOGINS_DIR]
+        let args: [3]StrView = [SVCD_PATH, LOGINS_DIR, CONSOLE_FLAG]
         let names: LentCap = LentCap.narrowed(INIT_SERVICE_HANDLE, LOGINS_SERVICE_RIGHTS)?
         var cmd: Command = svcd_command(system, @args, @names)?
         let _sources: Vec<LentCap> = lend_all(@&cmd, login_sources())?
-        let users: LentCap = LentCap.of_job(@self.users, USERS_SOURCE_RIGHTS)?
+        let users: LentCap = LentCap.of_job(@self.jobs.users, USERS_SOURCE_RIGHTS)?
         users.seed_into(@&cmd)?
+        let _for_services: Vec<LentCap> = self.lend_user_services(@&cmd)?
         match self.place
-            Console => cmd.spawn()
+            Console => spawn_logged(@&cmd, LOGINS_DIR, ServicesLog.Console)
             Display =>
                 let seat: LentCap = LentCap.of_job(@self.root, SEAT_JOB_SOURCE_RIGHTS)?
                 seat.seed_into(@&cmd)?
-                cmd.spawn()
+                spawn_logged(@&cmd, LOGINS_DIR, ServicesLog.Console)
+
+    # Seed what sessions' users' own services take into `cmd`, if svcd runs
+    # them: init's copies, which must live until the child has started.
+    fn lend_user_services(self: @LoginsSvcd, cmd: @&Command) -> Result<Vec<LentCap>, Errno>
+        var held: Vec<LentCap> = vec_new<LentCap>()
+        let services: Job = match self.jobs.services
+            Some(s) => s
+            None => return Ok(held)
+        let job: LentCap = LentCap.of_job(@services, SERVICES_JOB_SOURCE_RIGHTS)?
+        let asks: LentCap = LentCap.asking(USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE, ADMIN_USER)?
+        job.seed_into(cmd)?
+        asks.seed_into(cmd)?
+        held.push(job)
+        held.push(asks)
+        Ok(held)

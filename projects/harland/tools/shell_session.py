@@ -397,14 +397,16 @@ HOME_SESSION = [
      _only("?? seen")),
 ]
 
-SVCD_LOG = "cat /run/svcd.log"
+SVCD_LOG = "svc logs svcd"
 
 
 def services_step(count: int) -> tuple:
     """The SESSION step for an image with `count` services: the svcd beside
-    mode=shell writes to its log, through svclog, and not over the shell."""
-    return (SVCD_LOG, "the services' svcd logs to /run/svcd.log",
-            lambda ls: f"[svcd] supervising {count} service(s)" in _listing(ls))
+    mode=shell writes to its log, which svc reads, and not over the shell.
+    Each line of it starts with its time."""
+    return (SVCD_LOG, "svc logs reads what the services' svcd wrote",
+            lambda ls: any(line.endswith(f" [svcd] supervising {count} service(s)")
+                           for line in _listing(ls)))
 
 
 # (command, description, check(lines) -> bool[, prompt[, wait]]). Each

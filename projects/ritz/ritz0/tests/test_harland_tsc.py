@@ -77,6 +77,14 @@ fn main() -> i32
     # an hour at 5 GHz doesn't overflow
     if tsc_cycles_for_us(5000000000, 3600000000) != 18000000000000
         return 10
+    # a year is exact at a frequency that is no whole number of MHz, and the
+    # longest wait a process can ask for saturates, as does its deadline
+    if tsc_cycles_for_us(2999999999, 31536000000000) != 94607999968464000
+        return 31
+    if tsc_cycles_for_us(2999999999, 0xFFFFFFFFFFFFFFFF) != 0xFFFFFFFFFFFFFFFF
+        return 32
+    if tsc_deadline(1000, 2999999999, 0xFFFFFFFFFFFFFFFF) != 0xFFFFFFFFFFFFFFFF
+        return 33
     # cycles -> ns
     if tsc_cycles_to_ns(3000000000, 3000000000) != 1000000000 or tsc_cycles_to_ns(3000000000, 3) != 1
         return 11
@@ -135,7 +143,9 @@ CLAIMS = {1: "PIT constants", 2: "PIT gate -> ~3 GHz", 3: "zero PIT ticks -> 0",
           22: "HPET period -> Hz", 23: "unusable HPET period -> 0", 24: "HPET window -> TSC Hz",
           25: "HPET zero ticks/period -> 0", 26: "~10 ms HPET ticks at 14.318 MHz",
           27: "HPET window with no period/us -> 0", 28: "32-bit HPET counter wrap",
-          29: "64-bit HPET counter delta", 30: "64-bit HPET counter backstep -> 0"}
+          29: "64-bit HPET counter delta", 30: "64-bit HPET counter backstep -> 0",
+          31: "a year's cycles, exact", 32: "u64 max us -> cycles saturates",
+          33: "u64 max us -> deadline saturates"}
 
 
 @pytest.mark.integration

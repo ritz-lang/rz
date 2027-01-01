@@ -1,0 +1,179 @@
+# log_probe: the services whose logs svcd's boot test reads
+# (tools/test_svcd_boot.sh). Its argument is what it does:
+#
+#     say WORD     write WORD to stdout and to stderr, and run on
+#     crash-once   say its last words and crash on its first run; run on
+#                  in the next
+#     tick         write a line twice a second
+#     check        read the others' logs with svc, and say of each check
+#                  whether it holds
+
+import ritzlib.byte_search { count_byte }
+import ritzlib.command { Child }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { path_exists, read_file, write_file }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.time { sleep_ms }
+import run_svc { SvcSaid, run_svc_said, spawn_svc }
+
+const CRASHED_MARK: StrView = "/tmp/log_probe.crashed"
+# Where svcstore keeps what the service log_alpha said.
+const ALPHA_ON_DISK: StrView = "/var/log/svc/log_alpha/current"
+const EXIT_CRASH: i32 = 7
+const EXIT_USAGE: i32 = 2
+const POLL_MS: i64 = 100
+const TICK_MS: i64 = 500
+const CHECK_TRIES: i64 = 200
+const READ_BYTES: i64 = 1024
+
+pub fn main(args: Span<StrView>) -> i32
+    stdout_line_buffered()
+    if args.len < 2
+        return EXIT_USAGE
+    match args[1]
+        "say" =>
+            if args.len < 3
+                return EXIT_USAGE
+            say(args[2])
+        "crash-once" => crash_once()
+        "tick" => tick()
+        "check" => check()
+        _ => EXIT_USAGE
+
+fn say(word: StrView) -> i32
+    print("[log_probe] {word} speaks\n")
+    eprint("[log_probe] {word} complains\n")
+    hold()
+
+fn hold() -> i32
+    loop
+        sleep_ms(POLL_MS)
+
+fn crash_once() -> i32
+    if path_exists(CRASHED_MARK)
+        return hold()
+    match write_file(CRASHED_MARK, "1\n")
+        Ok(_) => pass
+        Err(e) => print("[log_probe] could not write {CRASHED_MARK}: {e.name()}\n")
+    print("[log_probe] last words\n")
+    EXIT_CRASH
+
+fn tick() -> i32
+    var n: i64 = 0
+    loop
+        print("[log_ticker] tick {n}\n")
+        n += 1
+        sleep_ms(TICK_MS)
+
+fn check() -> i32
+    verdict("alpha", has_only("log_alpha", "alpha", "beta"))
+    verdict("beta", has_only("log_beta", "beta", "alpha"))
+    verdict("last-line", gives_one_line())
+    verdict("svcd", in_answer(["svc", "logs", "svcd", "-n", "1000"], "[svcd] started log_alpha"))
+    verdict("crash", in_answer(["svc", "status", "log_crasher"], "[log_probe] last words"))
+    verdict("crash-exit", in_answer(["svc", "status", "log_crasher"], "ended = \"exit 7\""))
+    verdict("follow", follows())
+    verdict("on-disk", alpha_is_on_disk())
+    let boots: i64 = boots_kept()
+    print("[log_probe] log_alpha has {boots} boot(s)\n")
+    print("[log_probe] checked\n")
+    hold()
+
+fn verdict(what: StrView, holds: bool)
+    let word: StrView = if holds then "holds" else "FAILS"
+    print("[log_probe] {what} {word}\n")
+
+# What svc said to `argv`, once `text` was in it; its last answer when that
+# never came.
+fn answer_with(argv: [StrView], text: StrView) -> String
+    var last: String = string_new()
+    for _ in 0..CHECK_TRIES
+        match run_svc_said(argv)
+            Ok(said) => last = said.text
+            Err(why) => print("[log_probe] {argv[1]}: {why}\n")
+        if last.as_view().contains(text)
+            break
+        sleep_ms(POLL_MS)
+    last
+
+fn in_answer(argv: [StrView], text: StrView) -> bool
+    let said: String = answer_with(argv, text)
+    said.as_view().contains(text)
+
+# The log of `service` has both of its lines, and none of `other`'s.
+fn has_only(service: StrView, word: StrView, other: StrView) -> bool
+    var spoke: String = string_new()
+    format_into(@&spoke, "{word} speaks")
+    var complained: String = string_new()
+    format_into(@&complained, "{word} complains")
+    let argv: []StrView = ["svc", "logs", service]
+    let log: String = answer_with(@argv, complained.as_view())
+    let text: StrView = log.as_view()
+    text.contains(spoke.as_view()) and text.contains(complained.as_view()) and
+        not text.contains(other)
+
+fn gives_one_line() -> bool
+    let argv: []StrView = ["svc", "logs", "-n", "1", "log_alpha"]
+    match run_svc_said(@argv)
+        Ok(said) => count_byte(said.text.as_view(), '\n') == 1 and said.code == 0
+        Err(_) => false
+
+# `svc logs -f` gives lines the service wrote after it began.
+fn follows() -> bool
+    var through: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return false
+    let argv: []StrView = ["svc", "logs", "-n", "0", "-f", "log_ticker"]
+    let started: Result<Child, StrView> = spawn_svc(@argv, @through.write)
+    through.write.close_quiet()
+    var child: Child = match started
+        Ok(c) => c
+        Err(_) => return false
+    let got: bool = has_lines(@through.read, 3)
+    child.stop()
+    through.read.close_quiet()
+    got
+
+# Whether `from` gives `n` lines before it ends.
+fn has_lines(from: @Fd, n: i64) -> bool
+    var chunk: [READ_BYTES]u8 = [0; READ_BYTES]
+    let room: [u8] = @chunk
+    var lines: i64 = 0
+    while lines < n
+        match from.read(room)
+            Ok(got) =>
+                if got == 0
+                    return false
+                lines += count_byte(strview_from_bytes(room.slice(0, got)), '\n')
+            Err(_) => return false
+    true
+
+fn alpha_is_on_disk() -> bool
+    for _ in 0..CHECK_TRIES
+        match read_file(ALPHA_ON_DISK)
+            Ok(text) =>
+                if text.as_view().contains("alpha complains")
+                    return true
+            Err(_) => pass
+        sleep_ms(POLL_MS)
+    false
+
+# How many boots log_alpha's log has lines from.
+fn boots_kept() -> i64
+    let argv: []StrView = ["svc", "logs", "log_alpha"]
+    match run_svc_said(@argv)
+        Ok(said) =>
+            var n: i64 = 0
+            var rest: StrView = said.text.as_view()
+            while rest.len > 0
+                let line: StrView = rest.take(rest.find_byte('\n'))
+                if line.contains("alpha speaks")
+                    n += 1
+                rest = rest.skip(line.len + 1)
+            n
+        Err(_) => 0

@@ -1,0 +1,191 @@
+# Reading a log (src/svc_reader.ritz): the disk's lines, then RAM's, each
+# once, as many as asked for.
+
+import ritzlib.fs { discard_file, discard_tree, mkdir_all, path_join, write_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import svc_disk { DiskLog }
+import svc_abi.svc_logs { LogsAsk }
+import svc_mover { Mover, release }
+import svc_reader { LogReader, log_reader }
+import svc_segment { Segment, SegmentState, write_segment }
+
+const ALL: LogsAsk = LogsAsk { lines: 1000, follow: false, boot: false }
+
+# One service's log under `base`, its disk's directory beside its RAM's.
+fn ram_of(base: StrView) -> String
+    path_join(base, "ram/alpha")
+
+fn disk_of(base: StrView) -> DiskLog
+    DiskLog { dir: path_join(base, "disk/alpha"), bytes: 40 }
+
+fn reader_of(base: StrView) -> LogReader
+    log_reader(ram_of(base).as_view(), Some(disk_of(base)))
+
+[[test_helper]]
+fn put(base: StrView, seq: i64, text: StrView)
+    let dir: String = ram_of(base)
+    assert mkdir_all(dir.as_view()).is_ok(), "the service's directory"
+    assert write_segment(dir.as_view(), 1, seq, text).is_ok(), "a segment"
+
+fn mover_of(base: StrView) -> Mover
+    Mover {
+        ram_root: path_join(base, "ram"), disk_root: path_join(base, "disk"),
+        boot: string_from("2"),
+    }
+
+[[test_helper]]
+fn move_to_disk(base: StrView)
+    assert mover_of(base).move_new().is_ok(), "the disk takes the segments"
+
+[[test_helper]]
+fn lines_of(reader: @&LogReader, ask: LogsAsk) -> String
+    match reader.history(ask)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the log reads"
+            string_new()
+
+[[test_helper]]
+fn new_of(reader: @&LogReader) -> String
+    match reader.new_lines()
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the log reads"
+            string_new()
+
+[[test]]
+fn test_svc_reader_a_segment_on_disk_and_in_ram_is_read_once() -> i32
+    let base: String = sandbox_path("svc_reader", "")
+    put(base.as_view(), 0, "a\n")
+    move_to_disk(base.as_view())
+    put(base.as_view(), 1, "b\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let text: String = lines_of(@&reader, ALL)
+    discard_tree(base.as_view())
+    assert text.eq("-- boot 2 --\na\nb\n"), "the disk's, then RAM's"
+    0
+
+[[test]]
+fn test_svc_reader_gives_the_last_lines_across_files() -> i32
+    let base: String = sandbox_path("svc_reader_last", "")
+    let log: DiskLog = disk_of(base.as_view())
+    for text in ["1111111\n", "2222222\n", "3333333\n"]
+        assert log.append(text).is_ok(), "the disk takes it"
+    put(base.as_view(), 0, "4\n5\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let three: String = lines_of(@&reader, LogsAsk { lines: 3, follow: false, boot: false })
+    let none: String = lines_of(@&reader, LogsAsk { lines: 0, follow: false, boot: false })
+    discard_tree(base.as_view())
+    assert three.eq("3333333\n4\n5\n"), "from the disk's newest file on"
+    assert none.is_empty(), "none asked for"
+    0
+
+[[test]]
+fn test_svc_reader_boot_leaves_out_what_came_before() -> i32
+    let base: String = sandbox_path("svc_reader_boot", "")
+    let log: DiskLog = disk_of(base.as_view())
+    assert log.append("old\n").is_ok(), "an earlier boot's line"
+    put(base.as_view(), 0, "a\n")
+    move_to_disk(base.as_view())
+    put(base.as_view(), 1, "b\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let boot: String = lines_of(@&reader, LogsAsk { lines: 1000, follow: false, boot: true })
+    let all: String = lines_of(@&reader, ALL)
+    discard_tree(base.as_view())
+    assert boot.eq("-- boot 2 --\na\nb\n"), "from this boot's mark"
+    assert all.eq("old\n-- boot 2 --\na\nb\n"), "without it, everything"
+    0
+
+[[test]]
+fn test_svc_reader_follows_each_new_line_once() -> i32
+    let base: String = sandbox_path("svc_reader_follow", "")
+    put(base.as_view(), 0, "a\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let first: String = lines_of(@&reader, ALL)
+    let quiet: String = new_of(@&reader)
+    put(base.as_view(), 1, "b\n")
+    move_to_disk(base.as_view())
+    put(base.as_view(), 2, "c\n")
+    let after: String = new_of(@&reader)
+    let mover: Mover = mover_of(base.as_view())
+    match mover.held()
+        Ok(held) => release(held)
+        Err(_) => pass
+    let released: String = new_of(@&reader)
+    discard_tree(base.as_view())
+    assert first.eq("a\n"), "what was there"
+    assert quiet.is_empty(), "nothing new"
+    assert after.eq("b\nc\n"), "wherever each is"
+    assert released.is_empty(), "letting RAM go is not news"
+    0
+
+[[test]]
+fn test_svc_reader_reads_a_log_kept_only_in_ram() -> i32
+    let base: String = sandbox_path("svc_reader_ram", "")
+    put(base.as_view(), 0, "a\n")
+    var reader: LogReader = log_reader(ram_of(base.as_view()).as_view(), None)
+    let text: String = lines_of(@&reader, ALL)
+    discard_tree(base.as_view())
+    assert text.eq("a\n"), "RAM's"
+    0
+
+[[test]]
+fn test_svc_reader_a_log_from_an_earlier_boot_reads_and_no_log_is_an_error() -> i32
+    let base: String = sandbox_path("svc_reader_none", "")
+    var reader: LogReader = reader_of(base.as_view())
+    let missing: bool = reader.history(ALL).is_err()
+    assert disk_of(base.as_view()).append("old\n").is_ok(), "an earlier boot's line"
+    let text: String = lines_of(@&reader, ALL)
+    discard_tree(base.as_view())
+    assert missing, "it never ran"
+    assert text.eq("old\n"), "it has not run in this boot"
+    0
+
+[[test_helper]]
+fn put_open(base: StrView, seq: i64, text: StrView)
+    let open = Segment { run: 1, seq: seq, state: SegmentState.Open }
+    assert write_file(open.path(ram_of(base).as_view()).as_view(), text).is_ok(), "an open segment"
+
+# Close segment `seq`, which then holds `text`.
+[[test_helper]]
+fn close(base: StrView, seq: i64, text: StrView)
+    put(base, seq, text)
+    let open = Segment { run: 1, seq: seq, state: SegmentState.Open }
+    discard_file(open.path(ram_of(base).as_view()).as_view())
+
+[[test]]
+fn test_svc_reader_gives_the_lines_of_an_open_segment() -> i32
+    let base: String = sandbox_path("svc_reader_open", "")
+    put(base.as_view(), 0, "a\n")
+    put_open(base.as_view(), 1, "b\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let text: String = lines_of(@&reader, ALL)
+    discard_tree(base.as_view())
+    assert text.eq("a\nb\n"), "after the closed ones"
+    0
+
+[[test]]
+fn test_svc_reader_follows_an_open_segment_to_its_close() -> i32
+    let base: String = sandbox_path("svc_reader_open_follow", "")
+    put(base.as_view(), 0, "a\n")
+    put_open(base.as_view(), 1, "b\n")
+    var reader: LogReader = reader_of(base.as_view())
+    let first: String = lines_of(@&reader, ALL)
+    put_open(base.as_view(), 1, "b\nc\n")
+    let grown: String = new_of(@&reader)
+    let quiet: String = new_of(@&reader)
+    close(base.as_view(), 1, "b\nc\nd\n")
+    let closed: String = new_of(@&reader)
+    move_to_disk(base.as_view())
+    let moved: String = new_of(@&reader)
+    discard_tree(base.as_view())
+    assert first.eq("a\nb\n"), "what was there"
+    assert grown.eq("c\n"), "only what it grew by"
+    assert quiet.is_empty(), "nothing new"
+    assert closed.eq("d\n"), "what came before the close"
+    assert moved.is_empty(), "the disk's copy is not news"
+    0

@@ -1,0 +1,103 @@
+# svc_logs: what `svc logs` asks (docs/SUPERVISOR.md section 20.4), how its
+# lines travel and how they are shown.
+#
+# Pure: test/test_svc_logs.ritz runs it on the host.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR, body_chunk }
+
+# How many lines `svc logs` gives unless asked, and at most.
+pub const LINES_DEFAULT: i64 = 100
+pub const LINES_LIMIT: i64 = 100000
+
+pub struct LogsAsk
+    lines: i64                  # the last this many, 0 to LINES_LIMIT
+    follow: bool                # and each one after, until the client leaves
+    boot: bool                  # none from before this boot
+
+# What `svc logs SERVICE` asks when no flag says otherwise.
+pub const LOGS_DEFAULT: LogsAsk = LogsAsk { lines: LINES_DEFAULT, follow: false, boot: false }
+
+# The name of svcd's own log when it reads manifests in DEFAULT_SERVICES_DIR.
+pub const OWN_LOG: StrView = "svcd"
+
+# The log the svcd of the manifests in `services_dir` writes its own lines
+# to: the directory is part of any other's name, as in its admin name.
+pub fn own_log(services_dir: StrView) -> String
+    if services_dir.eq(DEFAULT_SERVICES_DIR)
+        return string_from(OWN_LOG)
+    var name: String = string_from(OWN_LOG)
+    for b in services_dir
+        name.push(if b == '/' then OWN_LOG_JOINER else b)
+    name
+
+# Whether `name` is some svcd's own log, so no service may have it.
+pub fn is_own_log(name: StrView) -> bool
+    if not name.starts_with(OWN_LOG)
+        return false
+    let rest: StrView = name.skip(OWN_LOG.len)
+    rest.len == 0 or rest.get(0) == OWN_LOG_JOINER
+
+# Lines on their way from the reader of a log to the client that asked, in
+# messages of whole lines.
+pub struct LineRelay
+    held: String
+
+pub fn line_relay() -> LineRelay
+    LineRelay { held: string_new() }
+
+impl LineRelay
+    pub fn feed(self: @&LineRelay, text: StrView)
+        self.held.push_str(text)
+
+    # The next message's lines; None until a whole one is here.
+    pub fn next(self: @LineRelay) -> Option<StrView>
+        let text: StrView = self.held.as_view()
+        let end: i64 = text.rfind("\n")
+        if end == text.len
+            return None
+        Some(body_chunk(text.take(end + 1)))
+
+    # How many bytes are held.
+    pub fn waiting(self: @LineRelay) -> i64
+        self.held.len()
+
+    # The first `n` bytes held are sent.
+    pub fn sent(self: @&LineRelay, n: i64)
+        self.held.remove_range(0, n)
+
+const OWN_LOG_JOINER: u8 = '-'
+const SPACE_CP: u32 = 0x20
+const DELETE_CP: u32 = 0x7F
+const C1_FIRST: u32 = 0x80
+const C1_LAST: u32 = 0x9F
+const SURROGATE_FIRST: u32 = 0xD800
+const SURROGATE_LAST: u32 = 0xDFFF
+
+# `text` for a terminal: a control character but the newline and the tab, and
+# a byte that is not UTF-8, is a `?`, so no service can drive the terminal of
+# whoever reads its log.
+pub fn shown(text: StrView) -> String
+    var out: String = string_new()
+    let bytes: [u8] = text.as_bytes()
+    var at: i64 = 0
+    while at < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, at)
+        if is_shown(unit.cp)
+            out.push_str(text.slice(at, at + unit.len))
+        else
+            out.push('?')
+        at += unit.len
+    out
+
+# Whether code point `cp` is shown as it is; utf8_unit_at gives a byte that
+# is not UTF-8 as a surrogate.
+fn is_shown(cp: u32) -> bool
+    if cp == '\n' as u32 or cp == '\t' as u32
+        return true
+    if cp < SPACE_CP or cp == DELETE_CP or (C1_FIRST <= cp <= C1_LAST)
+        return false
+    not (SURROGATE_FIRST <= cp <= SURROGATE_LAST)

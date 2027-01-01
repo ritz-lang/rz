@@ -182,21 +182,21 @@ for role in first second third fourth; do
     [ -n "${!role}" ] || fail "$role never owned the disk"
 done
 if [ -n "$first" ] && [ -n "$second" ] && [ -n "$third" ] && [ -n "$fourth" ]; then
+    # The kernel's lines and the probes' reach the console by different ways:
+    # each keeps its own order only.
     in_order "$disk -> pid $first: a new owner, its reset checked" \
-        "[blk_probe] first: read '$line'" \
         "$disk: owner pid $first told to exit for pid $second" \
         "[quiesce] pid $first status 0" \
         "$disk -> pid $second: a new owner, its reset checked" \
-        "[blk_probe] second: read '$line'" \
         "$disk: owner pid $second frozen" \
         "$disk -> pid $third: handed over whole from frozen pid $second" \
-        "[blk_probe] third: adopted the disk in " \
-        "[blk_probe] third: read '$line'" \
         "$disk: owner pid $third frozen" \
-        "$disk -> pid $fourth: handed over whole from frozen pid $third" \
-        "[blk_probe] fourth: reset the disk in " \
-        "[blk_probe] fourth: read '$line'" \
-        "[blk_probe] done"
+        "$disk -> pid $fourth: handed over whole from frozen pid $third"
+    for role in first second third fourth; do
+        in_order "[blk_probe] $role: pid ${!role} owns the disk" "[blk_probe] $role: read '$line'"
+    done
+    in_order "[blk_probe] third: adopted the disk in " "[blk_probe] third: read '$line'"
+    in_order "[blk_probe] fourth: reset the disk in " "[blk_probe] fourth: read '$line'" "[blk_probe] done"
     grep -aqE "\[quiesce\] pid $second( |$)" "$LOG" && fail "second's exit quiesced (reset) the disk it handed on"
 fi
 has "[blk_probe] former owner's registers: EFAULT" || fail "second still reaches the disk's registers"

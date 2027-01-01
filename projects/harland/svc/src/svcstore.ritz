@@ -1,0 +1,53 @@
+# svcstore: move the services' logs and crash records from RAM to disk
+# (src/svc_mover.ritz, docs/SUPERVISOR.md section 20.3). svcd starts it once
+# the storage is mounted, and never waits for it.
+import ritzlib.errno { Errno }
+import ritzlib.fs { sync }
+import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.time { sleep_ms }
+import svc_disk { DISK_ROOT }
+import svc_mover { Held, Mover, boot_number, release }
+import svc_segment { LOG_ROOT }
+
+# How many boots this disk has kept logs of, and which this one is.
+const BOOT_COUNT_FILE: StrView = "/var/log/svc-boots"
+const THIS_BOOT_FILE: StrView = "/run/svcd/boot"
+
+const MOVE_MS: i64 = 1000
+const SYNC_MS: i64 = 5000
+# How long svcstore leaves a disk that refused it, a full one say, alone.
+const REFUSED_MS: i64 = 60000
+const EXIT_NO_DISK: i32 = 1
+
+pub fn main() -> i32
+    let boot: String = match boot_number(BOOT_COUNT_FILE, THIS_BOOT_FILE)
+        Ok(b) => b
+        Err(e) =>
+            print("[svcstore] no boot number at {BOOT_COUNT_FILE}: {e.name()}\n")
+            return EXIT_NO_DISK
+    let mover = Mover {
+        ram_root: string_from(LOG_ROOT), disk_root: string_from(DISK_ROOT), boot: boot,
+    }
+    var synced: Instant = Instant.now()
+    loop
+        match store(@mover, @&synced)
+            Ok(_) => sleep_ms(MOVE_MS)
+            Err(e) =>
+                print("[svcstore] the logs stay in RAM: {e.name()}\n")
+                sleep_ms(REFUSED_MS)
+
+# Move what is new, and sync when that is due or a service has crashed.
+fn store(mover: @Mover, synced: @&Instant) -> Result<(), Errno>
+    let crashed: bool = mover.move_new()?
+    if not crashed and synced.elapsed().as_millis() < SYNC_MS
+        return Ok(())
+    let held: Vec<Held> = mover.held()?
+    *synced = Instant.now()
+    if held.len() == 0 and not crashed
+        return Ok(())
+    sync()?
+    release(held)
+    Ok(())

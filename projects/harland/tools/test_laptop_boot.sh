@@ -20,7 +20,7 @@
 # QMP send-key; the boot passes only if:
 #   - rzsh's prompt appears, `ls /src/rz` lists the monorepo and `echo hi`
 #     prints hi;
-#   - the services' log says netd found no NIC and svcd let it stay stopped;
+#   - `svc logs` says netd found no NIC, and svcd let it stay stopped;
 #   - the log the kernel saved to \harland\kernel.log on the stick (the
 #     screen scrolls faster than it can be read back) has the banner, the
 #     "No COM1" probe and the framebuffer console line; 8 CPUs from the MADT,
@@ -214,7 +214,8 @@ cp "$IMAGE" "$WORK/fail.img" || setup_error "cannot copy $IMAGE"
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
     --timeout "$TIMEOUT" --poll 0.35 \
     --send '(?m)^'"$RZSH_PROMPT"'$' 'l s spc slash s r c slash r z ret' \
-    --send '(?sm)^'"$RZSH_PROMPT"' ls /src/rz\n.*\bprojects\b.*\n'"$RZSH_PROMPT" 'c a t spc slash r u n slash s v c d dot l o g ret' \
+    --send '(?sm)^'"$RZSH_PROMPT"' ls /src/rz\n.*\bprojects\b.*\n'"$RZSH_PROMPT" 's v c spc l o g s spc n e t d ret' \
+    --send '(?s)\[netd\] no NIC on this machine: nothing to drive.*\n'"$RZSH_PROMPT" 's v c spc l o g s spc s v c d ret' \
     --send '(?s)netd exited 0; not restarted.*\n'"$RZSH_PROMPT" 'e c h o spc h i ret' \
     --expect '\[netd\] no NIC on this machine: nothing to drive' \
     --expect '(?m)^'"$RZSH_PROMPT"' echo hi\nhi$' \
