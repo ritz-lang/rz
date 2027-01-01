@@ -150,17 +150,16 @@ bytes back. Each cap is 1/8 of RAM (256 MiB on a 2 GB guest), at least
 ### 5. CPUs: the AP read gate and off-BSP reads
 
 `SMP_USER.md` §2 lets an AP serve Stat, Lstat and Readlink by walking the
-live trees inside the publish gate (the store-keyed gate of #6713, which
-guards the AP readers against a commit freeing what they walk), and Read
+live trees beside the BSP's changes (epochs keep what they walk from being
+freed), and Read
 and Fstat on an fd by reading its held blob. Both relied on the persistent tree
 being resident. With the pool as the only copy:
 
 - A Stat, Lstat or Readlink whose path routes to `/var` or `/home`, and a
   Read or Fstat of a persistent fd, reach the pool on the BSP alone, which
   owns it, the block driver and the tree arena (a lookup may load and shed
-  nodes, which is a write). The runtime tree's walks stay on the AP under
-  the gate as before; the persistent store's gate goes with the store
-  (`fs/publish.ritz` `LiveGate` keys the runtime store alone).
+  nodes, which is a write). The runtime tree's walks stay on the AP
+  (`SMP_USER.md` §2, "Reading the runtime tree").
 - An AP answers from what the BSP kept for it: the copy a read-only fd on a
   small file holds, and the table of what paths name (`SMP_USER.md` §2,
   "Pool files" and "Pool paths"). Everything else is forwarded.

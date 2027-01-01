@@ -54,8 +54,8 @@ above it, back to the store's Allocator (`test/test_reclaim.ritz`). In the
 kernel that is kalloc/kfree: a block of 128 KiB or more (a file blob, a write
 buffer, a large directory) is pages of its own that kfree gives back to the
 PMM, and a smaller one merges with its free neighbours
-(`harland/kernel/src/mm/heap.ritz`). Frees run inside the kfs publish gate
-(`live_begin`), so an AP reader never walks a freed blob. Appends do not copy
+(`harland/kernel/src/mm/heap.ritz`). A freed block waits until no AP
+can still be reading it (`fs/epoch.ritz`), so a reader never walks a freed blob. Appends do not copy
 the file each time: an fd's writes go to a buffer that doubles as it grows
 and is committed once, at close or fsync (`harland/kernel/src/fs/wcommit.ritz`,
 `WriteBuffer.grown_cap`). `BLOB_MAX_SIZE` is 1 GiB (`blob_store.ritz:41`).
@@ -124,7 +124,7 @@ the caller onto the BSP with `sched_forward` (`proc/sched.ritz:326`)
 before the handler runs. The exceptions run on the caller's CPU
 (`syscall/callsite.ritz:15`): `read` and `fstat` of an open file, a `write`
 that fits the fd's buffer, and `stat`, `lstat` and `readlink`, which
-forward themselves when the publication gate (`fs/publish.ritz`) is closed.
+forward themselves when the BSP keeps changing what they walk.
 None of them enters the save gate. The bool needs no atomic because every
 call that does still runs on the BSP. `MAX_PROCS` is 128
 (`proc/table.ritz:85`). Mode bits are stored and returned by `stat`.
@@ -933,7 +933,7 @@ What the kernel is, in the code this design binds to:
   every syscall that `call_runs_local` (`syscall/callsite.ritz:15`) does
   not keep. It keeps `read` and `fstat` of an open file, a `write` that
   fits the fd's buffer, and `stat`, `lstat` and `readlink`, which forward
-  themselves when the publication gate (`fs/publish.ritz`) is closed.
+  themselves when the BSP keeps changing what they walk.
   Those copy from the fd's open-time blob and buffer, or walk a
   published tree, and none of them enters the save gate. An open, close,
   `fsync`, or a write that must allocate from an AP-homed process runs
