@@ -485,6 +485,7 @@ def boot_tree(tmp_path):
     tools = root / "projects" / "harland" / "tools"
     tools.mkdir(parents=True)
     shutil.copy(REPO / BOOT_SCRIPT, tools / "test_tier1_boot.sh")
+    shutil.copy(REPO / "projects/harland/tools/guest_fit.sh", tools / "guest_fit.sh")
     shutil.copy(REPO / OS_OUT, tools / "os_out.sh")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh",

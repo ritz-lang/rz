@@ -413,6 +413,7 @@ def tree(tmp_path):
     # socket-dir picker.
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/guest_fit.sh", tools / "guest_fit.sh")
     # Its Monitor sends the boot's block_set_io_throttle.
     shutil.copy(REPO / "projects/harland/tools/stall_dump.py", tools / "stall_dump.py")
     # Its verdict scans the serial log for kernel complaints.

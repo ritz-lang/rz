@@ -109,7 +109,8 @@
 #                       (default 15)
 #        QEMU_MEM=SIZE  guest RAM (default 2G; 512M puts every pmm page under
 #                       the low 1 GiB identity map; above 4G each boot must
-#                       also pass high_memory)
+#                       also pass high_memory). A guest past a memory limit
+#                       of its cgroup is a SETUP ERROR (guest_fit.sh)
 #        QEMU_SMP=SPEC  QEMU -smp (default 4). The kernel's per-CPU syscall
 #                       stack self-test must see every CPU, so
 #                       `QEMU_SMP=2` runs the acceptance boot at two CPUs.
@@ -132,7 +133,8 @@
 #
 # Exit: 0 = pass; 1 = a boot failed (panic, exception, failed suite, no
 #       verdict before the timeout, or a failed build); 2 = bad usage;
-#       3 = a required tool is missing: a SETUP ERROR, not a regression.
+#       3 = a required tool is missing, or the host has no room for the
+#       guest: a SETUP ERROR, not a regression.
 #       3 is rz's and ci_local.py's EXIT_SETUP: CI runs this
 #       in main.yml's build-all job, and ci_local must read a host without
 #       QEMU as "not verified here", never as a pass or a regression.
@@ -206,6 +208,8 @@ OVMF_VARS=""
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
+. "$SCRIPT_DIR/guest_fit.sh"
+NO_ROOM="$(guest_fit "$MEM")" || setup_error "a guest of $MEM does not fit here: $NO_ROOM"
 if [ "$MODE" != native ]; then
     command -v grub-mkstandalone >/dev/null || setup_error "grub-mkstandalone not found"
     [ -d /usr/lib/grub/x86_64-efi ] || setup_error "GRUB x86_64-efi modules not found (grub-efi-amd64-bin)"
@@ -728,15 +732,6 @@ if preemptions == 0 or contended > preemptions * 3:
     sys.exit(1)
 print(f"PASS ({name}): two busy children preempted each other: {order} ({runs} runs, {contended} contended of {ticks} ticks / {preemptions} preemptions)")
 PY
-}
-
-# mem_mib SIZE: QEMU's -m SIZE (e.g. 512M, 6G, 6144) in MiB.
-mem_mib() {
-    case "$1" in
-        *[gG]) echo $(( ${1%[gG]} * 1024 )) ;;
-        *[mM]) echo "${1%[mM]}" ;;
-        *) echo "$1" ;;
-    esac
 }
 
 # high_memory NAME: with more than 4 GiB of guest RAM, pmm must count more
