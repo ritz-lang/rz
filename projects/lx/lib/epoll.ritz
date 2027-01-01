@@ -1,6 +1,10 @@
 # epoll: the guest's epoll instances as lxk keeps them. An instance is a
-# set of watched descriptors; epoll_wait polls them the way poll does. An
-# edge-triggered watch also holds what it has told its caller, and the
+# list of watched descriptors; epoll_wait polls them the way poll does, so
+# an instance holds what was asked for and what it has reported. The list's
+# order is the order events are reported in: a watch that reported goes to
+# its end, so no ready file keeps another from its turn.
+#
+# An edge-triggered watch also holds what it has told its caller, and the
 # file's counts (lib.edges) as it told it: the caller hears of that again
 # only once a count has moved.
 
@@ -16,6 +20,7 @@ pub const LINUX_EPOLL_WAIT: u64 = 232
 pub const LINUX_EPOLL_CTL: u64 = 233
 pub const LINUX_EPOLL_PWAIT: u64 = 281
 pub const LINUX_EPOLL_CREATE1: u64 = 291
+pub const LINUX_EPOLL_PWAIT2: u64 = 441
 
 pub const EPOLL_CTL_ADD: u64 = 1
 pub const EPOLL_CTL_DEL: u64 = 2
@@ -25,34 +30,49 @@ pub const EPOLLIN: u32 = 0x1
 pub const EPOLLOUT: u32 = 0x4
 pub const EPOLLERR: u32 = 0x8
 pub const EPOLLHUP: u32 = 0x10
+pub const EPOLLRDHUP: u32 = 0x2000
+pub const EPOLLEXCLUSIVE: u32 = 0x10000000
+pub const EPOLLWAKEUP: u32 = 0x20000000
 pub const EPOLLONESHOT: u32 = 0x40000000
 pub const EPOLLET: u32 = 0x80000000
 pub const EPOLL_CLOEXEC: u64 = 0x80000
 # The bits a watch asks poll for; the rest are flags of the watch.
 const EPOLL_POLL_BITS: u32 = 0xFFFF
+# The events that news of input brings, and of room: a hangup or an error
+# comes with either.
+const INPUT_EVENTS: u32 = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR
+const ROOM_EVENTS: u32 = EPOLLOUT | EPOLLHUP | EPOLLERR
+# All that may be asked beside EPOLLEXCLUSIVE.
+const EXCLUSIVE_BITS: u32 = (
+    EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE
+)
 
 # A struct epoll_event as x86-64 Linux lays it out: packed, 12 bytes.
 pub const EPOLL_EVENT_BYTES: i64 = 12
 const EVENT_DATA: i64 = 4
 
-# Instances one guest holds open at once, and descriptors one watches. A
-# Go process has one instance, and watches every pipe and socket it opens.
-pub const EPOLL_CAP: i64 = 32
-pub const EPOLL_WATCH: i64 = 128
+# Instances one guest holds open at once, and watches they hold together.
+pub const EPOLL_CAP: i64 = 256
+pub const EPOLL_WATCHES: i64 = 4096
+# How many instances may watch one another in a chain: Linux's EP_MAX_NESTS.
+const MAX_NESTS: i64 = 4
 
 const EEXIST: i64 = -17
 const ENOENT: i64 = -2
 const ENOSPC: i64 = -28
 const EINVAL: i64 = -22
 const EMFILE: i64 = -24
+const ELOOP: i64 = -40
 
 # Why an epoll call is refused.
 pub enum EpollError
     Exists                  # EPOLL_CTL_ADD of a watched descriptor
     Missing                 # EPOLL_CTL_MOD or DEL of an unwatched one
-    WatchFull               # EPOLL_WATCH descriptors are watched
+    WatchFull               # EPOLL_WATCHES descriptors are watched
     Full                    # EPOLL_CAP instances are open
     BadOp                   # no such EPOLL_CTL_* op
+    BadExclusive            # EPOLLEXCLUSIVE where it may not be
+    Loop                    # an instance that would watch itself, or too long a chain
 
 impl EpollError
     # The negative Linux errno the guest sees.
@@ -62,7 +82,8 @@ impl EpollError
             Missing => ENOENT
             WatchFull => ENOSPC
             Full => EMFILE
-            BadOp => EINVAL
+            BadOp | BadExclusive => EINVAL
+            Loop => ELOOP
 
 # One watched descriptor: its file and number, what it asks for, and the
 # caller's data. A watch is its file and number together, as Linux keys
@@ -74,31 +95,65 @@ pub struct Watch
     fd: i64
     events: u32
     data: u64
-    told: u32               # of an edge-triggered watch: the bits reported,
+    told: u32               # of an edge-triggered watch: the events reported,
     seen: Edges             # and the file's counts as they were
+    disarmed: bool          # a one-shot watch that has reported, until a MOD
 
 impl Watch
-    # A watch that has reported nothing yet.
+    # A watch that has reported nothing.
     pub fn new(file: FileKey, fd: i64, events: u32, data: u64) -> Watch
-        Watch { file: file, fd: fd, events: events, data: data, told: 0, seen: Edges.none() }
+        Watch {
+            file: file, fd: fd, events: events, data: data, told: 0, seen: Edges.none(),
+            disarmed: false,
+        }
 
-    fn is_edge_triggered(self: @Watch) -> bool
-        (self.events & EPOLLET) != 0
-
-    # The bits this watch has reported that are no news while the file's
-    # counts are `now`. A hangup or an error comes with either count.
-    pub fn stale(self: @Watch, now: Edges) -> u32
-        var bits: u32 = self.told
-        if now.input != self.seen.input
-            bits = bits & ~(EPOLLIN | EPOLLHUP | EPOLLERR)
-        if now.output != self.seen.output
-            bits = bits & ~(EPOLLOUT | EPOLLHUP | EPOLLERR)
-        bits
-
-    # The poll events this watch asks for. A one-shot watch already
-    # reported asks for none.
+    # The poll events this watch asks for.
     pub fn poll_events(self: @Watch) -> u32
         self.events & EPOLL_POLL_BITS
+
+    # The events this watch has reported that are no news while the file's
+    # counts are `now`.
+    pub fn stale(self: @Watch, now: Edges) -> u32
+        let at: Edges = if self.takes_turns() then now.from_one() else now
+        var bits: u32 = self.told
+        if at.input != self.seen.input
+            bits = bits & ~INPUT_EVENTS
+        if at.output != self.seen.output
+            bits = bits & ~ROOM_EVENTS
+        bits
+
+    # Whether it reports each change of its file once, not for as long as the
+    # file is ready.
+    pub fn is_edge_triggered(self: @Watch) -> bool
+        (self.events & EPOLLET) != 0
+
+    # Whether one change of its file is for one of the instances that watch
+    # it so, not all.
+    pub fn takes_turns(self: @Watch) -> bool
+        let both: u32 = EPOLLET | EPOLLEXCLUSIVE
+        (self.events & both) == both
+
+    # A watch that takes turns starts on a file whose counts are `at` and
+    # whose events are `ready`: all that has happened is over, but for one
+    # turn at what is ready.
+    pub fn start_turns(self: @&Watch, at: Edges, ready: u32)
+        self.told = INPUT_EVENTS | ROOM_EVENTS
+        self.seen = at.from_one()
+        if (ready & INPUT_EVENTS) != 0
+            self.seen.input -= 1
+        if (ready & ROOM_EVENTS) != 0
+            self.seen.output -= 1
+
+    # What a watch that takes turns has seen once it reports `revents` of a
+    # file whose counts are `at`: one change more of each count behind them.
+    fn after_turn(self: @Watch, revents: u32, at: Edges) -> Edges
+        var seen: Edges = self.seen
+        let all: Edges = at.from_one()
+        if (revents & INPUT_EVENTS) != 0 and seen.input < all.input
+            seen.input += 1
+        if (revents & ROOM_EVENTS) != 0 and seen.output < all.output
+            seen.output += 1
+        seen
 
     # The epoll_event for `revents` into the first twelve bytes of `out`.
     # False when `out` is shorter.
@@ -109,48 +164,50 @@ impl Watch
         endian_write_u64_le(out, EVENT_DATA, self.data)
         true
 
+# A place in EpollTable.rows, or none. Zero is none, so zeroed memory is an
+# empty list.
+struct Link
+    place: i64              # the row's number and one; 0 for none
+
+impl Link
+    fn none() -> Link
+        Link { place: 0 }
+
+    fn to(row: i64) -> Link
+        Link { place: row + 1 }
+
+    fn row(self: Link) -> Option<i64>
+        if self.place == 0 then None else Some(self.place - 1)
+
+struct Row
+    owner: i64              # the instance whose list it is in; none when free
+    used: bool
+    next: Link
+    watch: Watch
+
 struct Instance
     refs: i32
-    used: [EPOLL_WATCH]bool
-    watches: [EPOLL_WATCH]Watch
-
-# What one poll entry of the epoll_wait under way asks about: its watch's
-# place, and its file's counts from before the poll, so that what comes
-# during it is told next time.
-pub struct Asked
-    place: i64
-    edges: Edges
+    first: Link
+    last: Link
 
 # Every epoll instance the guest holds, shared by every task: dup and fork
-# copy a descriptor, and the instance goes with its last one.
+# copy a descriptor, and the instance goes with its last one. Zeroed memory
+# is a table with none open.
 pub struct EpollTable
-    asked: [EPOLL_WATCH]Asked
-    open: [EPOLL_CAP]bool
     instances: [EPOLL_CAP]Instance
-
-fn no_watch() -> Watch
-    Watch.new(FileKey.Own(-1, -1), -1, 0, 0)
+    rows: [EPOLL_WATCHES]Row
+    top: i64                # rows from here on have never been used
+    spare: Link             # the free rows below it, in a list
 
 impl EpollTable
-    # A table with no instance open.
-    pub fn new() -> EpollTable
-        var table: EpollTable = EpollTable {}
-        for id in 0..EPOLL_CAP
-            table.open[id] = false
-        table
-
     fn is_open(self: @EpollTable, id: i64) -> bool
-        id >= 0 and id < EPOLL_CAP and self.open[id]
+        0 <= id < EPOLL_CAP and self.instances[id].refs > 0
 
     # A new, empty instance with one reference. Err(Full) when none is free.
     pub fn create(self: @&EpollTable) -> Result<i64, EpollError>
         for id in 0..EPOLL_CAP
-            if not self.open[id]
-                self.open[id] = true
-                self.instances[id].refs = 1
-                for w in 0..EPOLL_WATCH
-                    self.instances[id].used[w] = false
-                    self.instances[id].watches[w] = no_watch()
+            if self.instances[id].refs == 0
+                self.instances[id] = Instance { refs: 1, first: Link.none(), last: Link.none() }
                 return Ok(id)
         Err(EpollError.Full)
 
@@ -164,30 +221,149 @@ impl EpollTable
     pub fn release(self: @&EpollTable, id: i64) -> bool
         if not self.is_open(id)
             return false
+        if self.instances[id].refs == 1
+            loop
+                match self.first(id)
+                    Some(row) => self.drop_row(row)
+                    None => break
         self.instances[id].refs -= 1
-        if self.instances[id].refs > 0
-            return false
-        self.open[id] = false
-        true
+        self.instances[id].refs == 0
 
-    # The place in instance `id` of the watch on `file` at number `fd`.
-    fn slot_of(self: @EpollTable, id: i64, file: FileKey, fd: i64) -> Option<i64>
-        for w in 0..EPOLL_WATCH
-            let watch: @Watch = @self.instances[id].watches[w]
-            if self.instances[id].used[w] and watch.file.same(file) and watch.fd == fd
-                return Some(w)
-        None
+    # The first watch of instance `id`: its row, which `next` goes on from
+    # and `watch` reads.
+    pub fn first(self: @EpollTable, id: i64) -> Option<i64>
+        if not self.is_open(id)
+            return None
+        self.instances[id].first.row()
+
+    # The watch after `row` in its instance.
+    pub fn next(self: @EpollTable, row: i64) -> Option<i64>
+        self.rows[row].next.row()
+
+    # The watch at `row`, which first or next gave.
+    pub fn watch(self: @EpollTable, row: i64) -> Watch
+        self.rows[row].watch
+
+    # Put `row`, in no list, at the end of instance `id`'s.
+    fn append(self: @&EpollTable, id: i64, row: i64)
+        self.rows[row].next = Link.none()
+        match self.instances[id].last.row()
+            Some(last) => self.rows[last].next = Link.to(row)
+            None => self.instances[id].first = Link.to(row)
+        self.instances[id].last = Link.to(row)
+
+    # Take `row` out of its instance's list.
+    fn unlink(self: @&EpollTable, row: i64)
+        let id: i64 = self.rows[row].owner
+        var before: Link = Link.none()
+        var at: Option<i64> = self.first(id)
+        loop
+            let here: i64 = match at
+                Some(r) => r
+                None => unreachable("a used row is in its owner's list")
+            if here == row
+                break
+            before = Link.to(here)
+            at = self.next(here)
+        let after: Link = self.rows[row].next
+        match before.row()
+            Some(prior) => self.rows[prior].next = after
+            None => self.instances[id].first = after
+        if after.row().is_none()
+            self.instances[id].last = before
+
+    fn drop_row(self: @&EpollTable, row: i64)
+        self.unlink(row)
+        self.rows[row].used = false
+        self.rows[row].next = self.spare
+        self.spare = Link.to(row)
+
+    fn take_row(self: @&EpollTable) -> Option<i64>
+        match self.spare.row()
+            Some(row) =>
+                self.spare = self.rows[row].next
+                return Some(row)
+            None => pass
+        if self.top == EPOLL_WATCHES
+            return None
+        self.top += 1
+        Some(self.top - 1)
+
+    # The row of instance `id`'s watch on `file` at number `fd`.
+    fn row_of(self: @EpollTable, id: i64, file: FileKey, fd: i64) -> Option<i64>
+        var at: Option<i64> = self.first(id)
+        loop
+            let row: i64 = at?
+            if self.rows[row].watch.fd == fd and self.rows[row].watch.file.same(file)
+                return Some(row)
+            at = self.next(row)
 
     fn add(self: @&EpollTable, id: i64, watch: Watch) -> Result<(), EpollError>
-        match self.slot_of(id, watch.file, watch.fd)
-            Some(_) => return Err(EpollError.Exists)
+        let nested: Option<i64> = match watch.file
+            Epoll(inner) => Some(inner)
+            _ => None
+        if (watch.events & EPOLLEXCLUSIVE) != 0
+            if nested.is_some() or (watch.events & ~EXCLUSIVE_BITS) != 0
+                return Err(EpollError.BadExclusive)
+        match nested
+            Some(inner) => self.check_nesting(id, inner)?
             None => pass
-        for w in 0..EPOLL_WATCH
-            if not self.instances[id].used[w]
-                self.instances[id].used[w] = true
-                self.instances[id].watches[w] = watch
-                return Ok(())
-        Err(EpollError.WatchFull)
+        if self.row_of(id, watch.file, watch.fd).is_some()
+            return Err(EpollError.Exists)
+        let row: i64 = match self.take_row()
+            Some(r) => r
+            None => return Err(EpollError.WatchFull)
+        self.rows[row] = Row { owner: id, used: true, next: Link.none(), watch: watch }
+        self.append(id, row)
+        Ok(())
+
+    # Err(Loop) when instance `id` may not watch instance `inner`.
+    fn check_nesting(self: @EpollTable, id: i64, inner: i64) -> Result<(), EpollError>
+        if self.reaches(inner, id) or self.above(id) + 1 + self.below(inner) > MAX_NESTS
+            return Err(EpollError.Loop)
+        Ok(())
+
+    # Whether instance `from` is `to`, or watches it through any chain.
+    fn reaches(self: @EpollTable, from: i64, to: i64) -> bool
+        if from == to
+            return true
+        var at: Option<i64> = self.first(from)
+        loop
+            let row: i64 = match at
+                Some(r) => r
+                None => return false
+            match self.rows[row].watch.file
+                Epoll(inner) =>
+                    if self.reaches(inner, to)
+                        return true
+                _ => pass
+            at = self.next(row)
+
+    # The longest chain of instances that `id` watches.
+    fn below(self: @EpollTable, id: i64) -> i64
+        var most: i64 = 0
+        var at: Option<i64> = self.first(id)
+        loop
+            let row: i64 = match at
+                Some(r) => r
+                None => return most
+            match self.rows[row].watch.file
+                Epoll(inner) =>
+                    let chain: i64 = 1 + self.below(inner)
+                    if chain > most
+                        most = chain
+                _ => pass
+            at = self.next(row)
+
+    # The longest chain of instances that watch `id`.
+    fn above(self: @EpollTable, id: i64) -> i64
+        var most: i64 = 0
+        for row in 0..self.top
+            if self.rows[row].used and self.rows[row].watch.file.same(FileKey.Epoll(id))
+                let chain: i64 = 1 + self.above(self.rows[row].owner)
+                if chain > most
+                    most = chain
+        most
 
     # epoll_ctl's `op` on instance `id` for `watch.fd`.
     pub fn control(self: @&EpollTable, id: i64, op: u64, watch: Watch) -> Result<(), EpollError>
@@ -197,53 +373,58 @@ impl EpollTable
             return self.add(id, watch)
         if op != EPOLL_CTL_MOD and op != EPOLL_CTL_DEL
             return Err(EpollError.BadOp)
-        let w: i64 = match self.slot_of(id, watch.file, watch.fd)
-            Some(n) => n
+        if op == EPOLL_CTL_MOD and (watch.events & EPOLLEXCLUSIVE) != 0
+            return Err(EpollError.BadExclusive)
+        let row: i64 = match self.row_of(id, watch.file, watch.fd)
+            Some(r) => r
             None => return Err(EpollError.Missing)
-        if op == EPOLL_CTL_MOD
-            self.instances[id].watches[w] = watch
-        else
-            self.instances[id].used[w] = false
+        if op == EPOLL_CTL_DEL
+            self.drop_row(row)
+            return Ok(())
+        if (self.rows[row].watch.events & EPOLLEXCLUSIVE) != 0
+            return Err(EpollError.BadExclusive)
+        self.rows[row].watch = watch
         Ok(())
 
-    # Watch `n` of instance `id`, for n in 0..EPOLL_WATCH; None when that
-    # place is empty.
-    pub fn watch_at(self: @EpollTable, id: i64, n: i64) -> Option<Watch>
-        if not self.is_open(id) or n < 0 or n >= EPOLL_WATCH
-            return None
-        if not self.instances[id].used[n]
-            return None
-        Some(self.instances[id].watches[n])
-
-    # Watch `n` of instance `id` reported `revents`, polled when its file's
-    # counts were `at`: an edge-triggered one is not to repeat them, and a
-    # one-shot one asks for nothing until a MOD.
-    pub fn reported(self: @&EpollTable, id: i64, n: i64, revents: u32, at: Edges)
-        if not self.is_open(id) or n < 0 or n >= EPOLL_WATCH or not self.instances[id].used[n]
-            return
-        let watch: @&Watch = @&self.instances[id].watches[n]
-        if watch.is_edge_triggered()
+    # The watch at `row` reported `revents`, polled when its file's counts
+    # were `at`: it goes to the end of its list, an edge-triggered one is not
+    # to repeat them, and a one-shot one is quiet until a MOD. One that takes
+    # turns has used one change of its file, which is then no news to the
+    # others that take turns at it.
+    pub fn reported(self: @&EpollTable, row: i64, revents: u32, at: Edges)
+        let id: i64 = self.rows[row].owner
+        self.unlink(row)
+        self.append(id, row)
+        let watch: @&Watch = @&self.rows[row].watch
+        if (watch.events & EPOLLONESHOT) != 0
+            watch.disarmed = true
+        if watch.takes_turns()
+            self.use_turn(*watch, watch.after_turn(revents, at))
+        else if watch.is_edge_triggered()
             watch.told = watch.stale(at) | revents
             watch.seen = at
-        if (watch.events & EPOLLONESHOT) != 0
-            watch.events = EPOLLONESHOT
+
+    # `taker` and every watch that takes turns with it have seen `seen`.
+    fn use_turn(self: @&EpollTable, taker: Watch, seen: Edges)
+        for row in 0..self.top
+            if self.rows[row].used
+                let other: @&Watch = @&self.rows[row].watch
+                let alike: bool = other.takes_turns() and other.poll_events() == taker.poll_events()
+                if alike and other.file.same(taker.file)
+                    other.seen = other.seen.latest(seen)
 
     # Whether an edge-triggered watch has told of `file`, so that a wait
     # asks less of it until its counts move.
     pub fn has_told(self: @EpollTable, file: FileKey) -> bool
-        for id in 0..EPOLL_CAP
-            if self.open[id]
-                for w in 0..EPOLL_WATCH
-                    let watch: @Watch = @self.instances[id].watches[w]
-                    if self.instances[id].used[w] and watch.told != 0 and watch.file.same(file)
-                        return true
+        for row in 0..self.top
+            let watch: @Watch = @self.rows[row].watch
+            if self.rows[row].used and watch.told != 0 and watch.file.same(file)
+                return true
         false
 
     # The last descriptor of `file` was closed: no instance watches it any
     # more, whichever table or number held it.
     pub fn forget(self: @&EpollTable, file: FileKey)
-        for id in 0..EPOLL_CAP
-            if self.open[id]
-                for w in 0..EPOLL_WATCH
-                    if self.instances[id].used[w] and self.instances[id].watches[w].file.same(file)
-                        self.instances[id].used[w] = false
+        for row in 0..self.top
+            if self.rows[row].used and self.rows[row].watch.file.same(file)
+                self.drop_row(row)

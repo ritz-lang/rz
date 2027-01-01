@@ -473,3 +473,173 @@ fn test_datagram_pipe_counts_every_message_both_ways() -> i32
     let _second: Xfer = buf.read_into(@one)
     assert buf.edges.output == 2, "each gives its place back"
     0
+
+# pipe2's O_DIRECT: each write is a packet, and a read takes one.
+[[test]]
+fn test_a_packet_read_takes_one_write_and_drops_its_rest() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    buf.packets = true
+    assert moved(buf.write_from([1, 2, 3])) == 3, "first"
+    assert moved(buf.write_from([4, 5])) == 2, "second"
+    var two: [2]u8 = [0; 2]
+    assert moved(buf.read_into(@two)) == 2, "as far as the buffer"
+    var out: [16]u8 = [0; 16]
+    assert moved(buf.read_into(@out)) == 2, "the second packet, not the first's rest"
+    assert out[0] == 4, "its bytes"
+    assert buf.len == 0 and buf.revents(PIPE_READ) == 0, "and the pipe is empty"
+    0
+
+# As on Linux, a read runs from plain bytes into the packet behind them and
+# ends with it.
+[[test]]
+fn test_a_read_of_plain_bytes_ends_with_the_packet_behind_them() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    var page: [4096]u8 = [1; 4096]
+    var out: [5000]u8 = [0; 5000]
+    let whole: [u8] = @out
+    for asked in [PIPE_PAGE, 5000]
+        buf.packets = false
+        assert moved(buf.write_from(@page)) == PIPE_PAGE, "plain bytes, a full page"
+        buf.packets = true
+        assert moved(buf.write_from([5, 6])) == 2, "a packet"
+        buf.packets = false
+        assert moved(buf.write_from([7])) == 1, "plain bytes again"
+        if asked == PIPE_PAGE
+            assert moved(buf.read_into(whole[0..asked])) == PIPE_PAGE, "to the packet's edge"
+            assert moved(buf.read_into(whole)) == 2, "which leaves the packet, alone"
+            assert out[0] == 5, "its bytes"
+        else
+            assert moved(buf.read_into(whole)) == PIPE_PAGE + 2, "through the packet, no further"
+        assert moved(buf.read_into(whole)) == 1, "then the plain byte"
+        assert out[0] == 7, "after it"
+    0
+
+[[test]]
+fn test_a_piece_ends_where_a_message_starts() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    var page: [4096]u8 = [1; 4096]
+    assert buf.piece(9) == 9 and not buf.at_message(), "nothing marked"
+    assert moved(buf.write_from(@page)) == PIPE_PAGE, "plain bytes"
+    buf.packets = true
+    assert moved(buf.write_from([5])) == 1, "a packet"
+    assert buf.piece(5000) == PIPE_PAGE, "the plain bytes on their own"
+    assert buf.piece(9) == 9, "or fewer"
+    buf.skip(PIPE_PAGE)
+    assert buf.at_message() and buf.piece(5000) == 5000, "then the packet"
+    0
+
+# As on Linux, a packet is not one when it fits the page of plain bytes
+# before it.
+[[test]]
+fn test_a_packet_joins_the_plain_bytes_before_it() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    assert moved(buf.write_from([1, 2])) == 2, "plain bytes"
+    buf.packets = true
+    assert moved(buf.write_from([3])) == 1, "a packet behind them"
+    assert moved(buf.write_from([4])) == 1, "and another"
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.read_into(@out)) == 4, "one read has them all"
+    0
+
+[[test]]
+fn test_a_packet_goes_in_whole_or_waits() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    assert buf.resize(1).is_ok(), "one page"
+    buf.packets = true
+    var most: [4000]u8 = [7; 4000]
+    assert buf.takes(4000), "an empty pipe takes it"
+    assert moved(buf.write_from(@most)) == 4000, "a packet"
+    assert not buf.takes(97), "one more byte than there is room for"
+    var next: [97]u8 = [1; 97]
+    assert blocks(buf.write_from(@next)), "waits, where plain bytes would go in part"
+    buf.packets = false
+    assert buf.takes(97), "plain bytes go in part"
+    0
+
+[[test]]
+fn test_the_front_and_the_back_are_the_rings_own_bytes() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    var bytes: [5000]u8 = [3; 5000]
+    assert moved(buf.write_from(@bytes)) == 5000, "past a page"
+    assert buf.front(9999).len == PIPE_PAGE, "the front ends with its page"
+    assert buf.front(10).len == 10, "and at what is asked for"
+    buf.skip(PIPE_PAGE)
+    assert buf.front(9999).len == 5000 - PIPE_PAGE, "then the rest"
+    assert buf.taken == PIPE_PAGE as u64, "skipped bytes were read"
+    let back: [u8] = buf.back(100)
+    assert back.len == 100, "room in the page that is part full"
+    back[0] = 9
+    buf.commit(1)
+    assert buf.len == 5001 - PIPE_PAGE, "one byte more"
+    buf.skip(5000 - PIPE_PAGE)
+    assert buf.front(1)[0] == 9, "the one stored in place"
+    0
+
+[[test]]
+fn test_the_back_needs_a_page_and_room() -> i32
+    var bare: PipeBuf = PipeBuf.fresh()
+    assert bare.back(1).len == 0, "no page yet"
+    var full: PipeBuf = paged(PipeBuf.fresh())
+    assert full.resize(1).is_ok(), "one page"
+    var page: [4096]u8 = [1; 4096]
+    assert moved(full.write_from(@page)) == 4096, "filled"
+    assert full.back(1).len == 0, "no room"
+    0
+
+# A splice out of a packet leaves what it did not take, as on Linux.
+[[test]]
+fn test_a_skip_inside_a_packet_leaves_its_rest() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    buf.packets = true
+    assert moved(buf.write_from([1, 2, 3])) == 3, "a packet"
+    assert moved(buf.write_from([4])) == 1, "another"
+    assert buf.front(9).len == 3, "the front is one packet"
+    buf.skip(1)
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.read_into(@out)) == 2, "the first one's rest"
+    assert moved(buf.read_into(@out)) == 1, "then the second"
+    0
+
+[[test]]
+fn test_a_splice_into_a_packet_pipe_makes_no_packet() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    buf.packets = true
+    assert moved(buf.splice_from([1, 2])) == 2, "spliced"
+    assert moved(buf.splice_from([3])) == 1, "and more"
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.read_into(@out)) == 3, "one read has both"
+    0
+
+# While a splice writes the front out, nobody else reads it.
+[[test]]
+fn test_a_lent_pipe_makes_its_readers_wait() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    assert moved(buf.write_from([1])) == 1, "a byte"
+    buf.add_writer(-1)
+    buf.lent = true
+    var out: [8]u8 = [0; 8]
+    assert blocks(buf.read_into(@out)), "neither the byte nor the end"
+    assert buf.revents(PIPE_READ) == 0, "and poll agrees"
+    assert buf.front(8).len == 1, "the splice still sees it"
+    buf.lent = false
+    assert moved(buf.read_into(@out)) == 1, "read once it is back"
+    0
+
+# A splice fills and drains the ring in place, and a packet may be refused
+# at any room: each is news as a read or a write is.
+[[test]]
+fn test_a_splice_counts_as_a_read_and_a_write_do() -> i32
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    let _in: Xfer = buf.splice_from([1, 2])
+    assert buf.edges.input == 1, "spliced in"
+    let back: [u8] = buf.back(1)
+    back[0] = 3
+    buf.commit(1)
+    assert buf.edges.input == 2, "stored in place"
+    buf.skip(3)
+    assert buf.edges.output == 0, "no writer was refused"
+    buf.packets = true
+    let _packet: Xfer = buf.write_from([4])
+    buf.skip(1)
+    assert buf.edges.output == 1, "a packet's room"
+    0
