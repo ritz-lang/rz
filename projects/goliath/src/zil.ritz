@@ -86,7 +86,7 @@ pub struct IntentLog
     held: Vec<Laddr>        # blocks taken since the committed head, `at` among them
     pending: Vec<Pending>
     pending_bytes: i64      # the encoded bytes `pending` holds
-    stream_txg: u64         # the group of the newest record buffered
+    unclosed: u64           # the oldest group whose GroupClosed is not in the stream
     anchored: bool          # a committed head names this chain, and any mount can open its blocks
     failed: bool
 
@@ -136,7 +136,7 @@ impl IntentLog
             held: vec_new<Laddr>(),
             pending: vec_new<Pending>(),
             pending_bytes: 0,
-            stream_txg: 0,
+            unclosed: 0,
             anchored: false,
             failed: false,
         }
@@ -194,16 +194,21 @@ impl IntentLog
     pub fn give_up(self: @&IntentLog)
         self.failed = true
 
-    # Buffer a record of group `txg`. The first record of a later group
-    # follows the GroupClosed of the group before it, which is dropped with
-    # that group's records if the group commits before they are written.
-    fn push(self: @&IntentLog, txg: u64, bytes: SecretBytes) -> Result<(), LogError>
-        if self.stream_txg != 0 and txg > self.stream_txg
+    # Buffer a record of group `txg`, every group up to `committed` being
+    # committed. The GroupClosed of each group between them goes first, one
+    # that changed nothing too: replay waits for it. It is dropped with that
+    # group's records if the group commits before they are written.
+    fn push(
+        self: @&IntentLog, committed: u64, txg: u64, bytes: SecretBytes
+    ) -> Result<(), LogError>
+        if self.unclosed <= committed
+            self.unclosed = committed +% 1
+        while self.unclosed < txg
             let entry: LogEntry = LogEntry.GroupClosed
-            let closed: SecretBytes = encoded(self.stream_txg, @entry)?
+            let closed: SecretBytes = encoded(self.unclosed, @entry)?
             self.pending_bytes += closed.len()
-            self.pending.push(Pending { txg: self.stream_txg, bytes: closed })
-        self.stream_txg = txg
+            self.pending.push(Pending { txg: self.unclosed, bytes: closed })
+            self.unclosed = self.unclosed +% 1
         self.pending_bytes += bytes.len()
         self.pending.push(Pending { txg: txg, bytes: bytes })
         Ok(())
@@ -335,8 +340,11 @@ pub fn log_run<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     let txg: u64 = g.open_txg()
     var records: Vec<SecretBytes> = records_of(txg, op)?
     log_apply(g, h, op)?
+    let committed: u64 = match g.last_committed()
+        Some(c) => c.txg
+        None => txg -% 1
     for i in 0..records.len()
-        log.push(txg, records.replace(i, SecretBytes.empty()))?
+        log.push(committed, txg, records.replace(i, SecretBytes.empty()))?
     Ok(())
 
 # Make every operation run so far durable: write the buffer as one batch and
@@ -563,7 +571,7 @@ pub fn log_replay_to<
         held: walk.reach(@head),
         pending: vec_new<Pending>(),
         pending_bytes: 0,
-        stream_txg: 0,
+        unclosed: 0,
         anchored: not g.space().owes_keys(),
         failed: outlived,
     }
@@ -619,7 +627,7 @@ pub fn log_resume<
         held: blocks,
         pending: vec_new<Pending>(),
         pending_bytes: 0,
-        stream_txg: 0,
+        unclosed: 0,
         anchored: not g.space().owes_keys(),
         failed: false,
     }
@@ -676,7 +684,7 @@ pub fn log_start<D: NodeStore + RootSink + RecordStore, A: Space>(
         held: held,
         pending: vec_new<Pending>(),
         pending_bytes: 0,
-        stream_txg: 0,
+        unclosed: 0,
         anchored: false,
         failed: false,
     }

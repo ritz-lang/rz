@@ -1,0 +1,197 @@
+# A random history for the crash enumeration of g2_crash.ritz: writes,
+# appends, truncates, renames, unlinks of files a handle holds, syncs,
+# groups closed and written apart, and scrubs, chosen by a seed. The same
+# seed is the same history, so a crash state is named by its seed and cut.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import goliath.scrub { scrub_step }
+import goliath.txg { TxgError }
+import goliath.volume { VolumeError, FileHandle }
+import test.support.fuzz { fuzz_next }
+import test.support.full_pool { Vol, is_full }
+import test.support.sim_labels { SimLabels }
+import test.support.g2_script {
+    History, ScriptFile, acked_commit, acked_sync, append_file, group_step, remove_file,
+    rename_file, truncate_file, write_file
+}
+
+# Operations in the shortest history, and how many more the longest has.
+const STEPS_MIN: i64 = 30
+const STEPS_SPAN: i64 = 170
+
+# The names a history writes: few, so writes and renames often land on a file.
+const NAMES: i64 = 12
+const HANDLES_MAX: i64 = 3
+const SCRUB_BLOCKS_MAX: i64 = 600
+
+# The longest file of each size class: in the tree, a few blocks, a few
+# records.
+const LEN_LIMITS: [3]i64 = [3500, 40000, 400000]
+
+# A stream of choices.
+pub struct Dice
+    state: u64
+
+impl Dice
+    pub fn new(seed: i64) -> Dice
+        Dice { state: seed as u64 *% 0x9E3779B97F4A7C15 }
+
+    # A number from 0 up to `n`, `n` left out.
+    pub fn below(self: @&Dice, n: i64) -> i64
+        ((fuzz_next(@&self.state) >> 33) % n as u64) as i64
+
+    fn len(self: @&Dice) -> i64
+        1 + self.below(LEN_LIMITS[self.below(LEN_LIMITS.len)])
+
+# What a history does next.
+enum Step
+    Write
+    Append
+    Truncate
+    Remove
+    RemoveHeld              # unlink a file a handle holds
+    CloseHeld
+    Rename
+    Sync
+    Commit
+    CloseGroup              # the group closes, and is written by a later step
+    Scrub
+
+# The steps and, out of their sum, how often each is taken.
+struct Chance
+    step: Step
+    weight: i64
+
+const CHANCES: [11]Chance = [
+    Chance { step: Step.Write, weight: 28 },
+    Chance { step: Step.Append, weight: 10 },
+    Chance { step: Step.Truncate, weight: 7 },
+    Chance { step: Step.Remove, weight: 10 },
+    Chance { step: Step.RemoveHeld, weight: 4 },
+    Chance { step: Step.CloseHeld, weight: 4 },
+    Chance { step: Step.Rename, weight: 10 },
+    Chance { step: Step.Sync, weight: 12 },
+    Chance { step: Step.Commit, weight: 7 },
+    Chance { step: Step.CloseGroup, weight: 5 },
+    Chance { step: Step.Scrub, weight: 3 }
+]
+
+fn next_step(dice: @&Dice) -> Step
+    var total: i64 = 0
+    for c in CHANCES
+        total += c.weight
+    var left: i64 = dice.below(total)
+    for c in CHANCES
+        if left < c.weight
+            return c.step
+        left -= c.weight
+    unreachable("the weights sum to the total")
+
+fn random_path(dice: @&Dice) -> String
+    var p: String = string_new()
+    format_into(@&p, "/r{dice.below(NAMES)}")
+    p
+
+# A file of the newest state; None when there is none.
+fn random_file(dice: @&Dice, h: @History) -> Option<ScriptFile>
+    let files: Vec<ScriptFile> = h.newest()
+    if files.len() == 0
+        return None
+    let f: @ScriptFile = @files[dice.below(files.len())]
+    Some(ScriptFile { path: string_from(f.path.as_view()), len: f.len, seed: f.seed })
+
+# `r`, a refusal for space taken as the operation never made.
+fn unless_full(h: @&History, r: Result<(), VolumeError>) -> Result<(), VolumeError>
+    match r
+        Ok(_) => Ok(())
+        Err(why) =>
+            if not is_full(@why)
+                return Err(why)
+            h.refused()
+            Ok(())
+
+fn write_closed_group(v: @&Vol) -> Result<(), VolumeError>
+    match v.groups().quiesced_txg()
+        Some(_) => group_step(v.groups().sync())
+        None => Ok(())
+
+# Close the open group, or write the one that is closed already. A group a
+# file record is still open in stays as it is.
+fn step_group(v: @&Vol) -> Result<(), VolumeError>
+    if v.groups().quiesced_txg().is_some()
+        return write_closed_group(v)
+    match v.groups().quiesce()
+        Ok(_) => Ok(())
+        Err(why) =>
+            match why
+                TxgError.RecordsOpen => Ok(())
+                _ => Err(VolumeError.Io)
+
+fn close_one(v: @&Vol, held: @&Vec<FileHandle>) -> Result<(), VolumeError>
+    if held.len() == 0
+        return Ok(())
+    v.close_file(held.pop())
+
+fn on_random_file(
+    v: @&Vol, h: @&History, dice: @&Dice, held: @&Vec<FileHandle>, step: Step
+) -> Result<(), VolumeError>
+    let f: ScriptFile = match random_file(dice, h)
+        Some(found) => found
+        None => return Ok(())
+    let path: StrView = f.path.as_view()
+    match step
+        Step.Append => unless_full(h, append_file(v, h, @f, dice.len()))
+        Step.Truncate => unless_full(h, truncate_file(v, h, @f, dice.below(f.len + 1)))
+        Step.Remove => remove_file(v, h, path)
+        Step.RemoveHeld =>
+            if held.len() == HANDLES_MAX
+                return Ok(())
+            held.push(v.open_file(path)?)
+            remove_file(v, h, path)
+        Step.Rename =>
+            let to: String = random_path(dice)
+            if to.as_view().eq(path)
+                return Ok(())
+            unless_full(h, rename_file(v, h, path, to.as_view()))
+        _ => unreachable("the steps that take a file")
+
+fn take_step(
+    v: @&Vol,
+    h: @&History,
+    dice: @&Dice,
+    held: @&Vec<FileHandle>,
+) -> Result<(), VolumeError>
+    let step: Step = next_step(dice)
+    match step
+        Step.Write =>
+            let path: String = random_path(dice)
+            let seed: i64 = dice.below(251)
+            unless_full(h, write_file(v, h, path.as_view(), dice.len(), seed))
+        Step.Append | Step.Truncate | Step.Remove | Step.RemoveHeld | Step.Rename =>
+            on_random_file(v, h, dice, held, step)
+        Step.CloseHeld => close_one(v, held)
+        Step.Sync => acked_sync(v, h)
+        Step.Commit =>
+            write_closed_group(v)?
+            acked_commit(v, h)
+        Step.CloseGroup => step_group(v)
+        Step.Scrub =>
+            match scrub_step<SimLabels>(v.groups(), 1 + dice.below(SCRUB_BLOCKS_MAX))
+                Ok(_) => Ok(())
+                Err(_) => Err(VolumeError.Io)
+
+# Run the history of `seed` on `v`, noting each operation in `h`, to its end
+# or to the first operation the devices fail.
+pub fn run_random(v: @&Vol, h: @&History, seed: i64) -> Result<(), VolumeError>
+    var dice: Dice = Dice.new(seed)
+    var held: Vec<FileHandle> = vec_new<FileHandle>()
+    for _ in 0..STEPS_MIN + dice.below(STEPS_SPAN)
+        take_step(v, h, @&dice, @&held)?
+    while held.len() > 0
+        close_one(v, @&held)?
+    write_closed_group(v)?
+    acked_commit(v, h)

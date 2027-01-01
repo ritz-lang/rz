@@ -96,7 +96,8 @@ impl History
         states.push(files)
         History { states: states, acked: 0 }
 
-    fn newest(self: @History) -> Vec<ScriptFile>
+    # The files the last operation left.
+    pub fn newest(self: @History) -> Vec<ScriptFile>
         copied(@self.states[self.states.len() - 1])
 
     # The state an operation about to run leaves, should it complete.
@@ -122,7 +123,7 @@ impl History
         self.states.push(files)
 
     # The last operation was refused and changed nothing.
-    fn refused(self: @&History)
+    pub fn refused(self: @&History)
         self.states.pop()
 
     # Everything so far is durable.
@@ -131,9 +132,15 @@ impl History
 
 # --- The pool the script starts on -------------------------------------------
 
+# The workload run on a prepared pool.
+pub enum Script
+    EveryPath               # run_script's
+    Seeded(i64)             # g2_random's, of this seed
+
 # A pool about full, one copy of ROTTED's first record rotted, and what it
 # holds.
 pub struct Prepared
+    script: Script
     devs: Vec<SimLabels>
     files: Vec<ScriptFile>
     rotted: Laddr
@@ -215,7 +222,7 @@ pub fn prepared(devices: i64) -> Prepared
     let map: ChunkMap = v.groups().device().chunk_map()
     var devs: Vec<SimLabels> = v.into_groups().close().close()
     damage_copy(span_from_vec<SimLabels>(@devs), @map, ROTTED_COPY, rotted, ROT_OFFSET)
-    Prepared { devs: devs, files: files, rotted: rotted, rotted_ino: ino }
+    Prepared { script: Script.EveryPath, devs: devs, files: files, rotted: rotted, rotted_ino: ino }
 
 impl Prepared
     # The devices as they stand, once more, their faults cleared.
@@ -230,31 +237,55 @@ impl Prepared
 
 # --- The script --------------------------------------------------------------
 
-fn acked_sync(v: @&Vol, h: @&History) -> Result<(), VolumeError>
+pub fn acked_sync(v: @&Vol, h: @&History) -> Result<(), VolumeError>
     v.sync()?
     h.acknowledged()
     Ok(())
 
-fn acked_commit(v: @&Vol, h: @&History) -> Result<(), VolumeError>
+pub fn acked_commit(v: @&Vol, h: @&History) -> Result<(), VolumeError>
     v.commit()?
     h.acknowledged()
     Ok(())
 
-fn write_file(v: @&Vol, h: @&History, path: StrView, len: i64, seed: i64) -> Result<(), VolumeError>
+pub fn write_file(
+    v: @&Vol,
+    h: @&History,
+    path: StrView,
+    len: i64,
+    seed: i64,
+) -> Result<(), VolumeError>
     let data: Vec<u8> = pattern(len, seed)
     h.wrote(path, len, seed)
     v.write(path, data[0..len], None, false, NOW)
 
-fn remove_file(v: @&Vol, h: @&History, path: StrView) -> Result<(), VolumeError>
+pub fn remove_file(v: @&Vol, h: @&History, path: StrView) -> Result<(), VolumeError>
     h.removed(path)
     v.remove(path, NOW)
 
-fn rename_file(v: @&Vol, h: @&History, from: StrView, to: StrView) -> Result<(), VolumeError>
+pub fn rename_file(v: @&Vol, h: @&History, from: StrView, to: StrView) -> Result<(), VolumeError>
     h.renamed(from, to)
     v.move_to(from, to, NOW)
 
+# Write `f`'s pattern on for `more` bytes.
+pub fn append_file(v: @&Vol, h: @&History, f: @ScriptFile, more: i64) -> Result<(), VolumeError>
+    let data: Vec<u8> = pattern(f.len + more, f.seed)
+    let open: FileHandle = v.open_file(f.path.as_view())?
+    h.wrote(f.path.as_view(), f.len + more, f.seed)
+    let added: [u8] = data[f.len..f.len + more]
+    let done: Result<(), VolumeError> = v.write_at(@open, f.len as u64, added, NOW)
+    v.close_file(open)?
+    done
+
+# Cut `f` to its first `len` bytes.
+pub fn truncate_file(v: @&Vol, h: @&History, f: @ScriptFile, len: i64) -> Result<(), VolumeError>
+    let open: FileHandle = v.open_file(f.path.as_view())?
+    h.wrote(f.path.as_view(), len, f.seed)
+    let done: Result<(), VolumeError> = v.truncate(@open, len as u64, NOW)
+    v.close_file(open)?
+    done
+
 # Closing or writing a group by itself is no operation of the Volume.
-fn group_step<T>(r: Result<T, TxgError>) -> Result<(), VolumeError>
+pub fn group_step<T>(r: Result<T, TxgError>) -> Result<(), VolumeError>
     match r
         Ok(_) => Ok(())
         Err(_) => Err(VolumeError.Io)
@@ -385,6 +416,28 @@ fn same_listing(listed: @Vec<VolumeEntry>, files: @Vec<ScriptFile>) -> bool
             None => return false
     true
 
+# Say how the files `v` holds differ from each state of `h` from `from` on.
+fn say_differences(v: @&Vol, h: @History, from: i64, listed: @Vec<VolumeEntry>)
+    for s in from..h.states.len()
+        let files: @Vec<ScriptFile> = @h.states[s]
+        for i in 0..listed.len()
+            let path: String = name_path(@listed[i])
+            let size: i64 = listed[i].stat.size as i64
+            match file_at(files, path.as_view())
+                Some(f) =>
+                    if f.len != size
+                        eprintln("operation {s}: {path.as_view()} is {size} bytes, not {f.len}")
+                    else if not same_contents(v, @f, Reads.Whole)
+                        eprintln("operation {s}: {path.as_view()}, {size} bytes, reads otherwise")
+                None => eprintln("operation {s}: {path.as_view()}, {size} bytes, is not there")
+        for i in 0..files.len()
+            var found: bool = false
+            for k in 0..listed.len()
+                found = found or name_path(@listed[k]).as_view().eq(files[i].path.as_view())
+            if not found
+                let path: StrView = files[i].path.as_view()
+                eprintln("operation {s}: {path}, {files[i].len} bytes, is missing")
+
 # The operation of `h`, at or after `from`, whose files `v` holds.
 [[test_helper]]
 pub fn state_held(v: @&Vol, h: @History, from: i64, how: Reads) -> Option<i64>
@@ -401,4 +454,5 @@ pub fn state_held(v: @&Vol, h: @History, from: i64, how: Reads) -> Option<i64>
             whole = whole and same_contents(v, @h.states[s][i], how)
         if whole
             return Some(s)
+    say_differences(v, h, from, @listed)
     None

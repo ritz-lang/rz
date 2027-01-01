@@ -91,7 +91,7 @@ map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
 
-Six incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+Seven incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
 the pool is sealed under a machine key (section 12). Bit 1
 (`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
 (below). `format` sets bit 1 on every new pool; a reader that does not know
@@ -104,7 +104,10 @@ blocks for leaked ones. Bit 3 (`FEATURE_SNAPSHOTS`): the same of snapshots
 (`FEATURE_SYSTEM_DATASETS`): a system dataset lies beside the root tree, its
 nodes under the pool's keys or plain (section 6.1). Bit 5
 (`FEATURE_CLONES`): a dataset may share blocks with the snapshot it was made
-from (section 6.3), which a reader that does not know it would free. Each is
+from (section 6.3), which a reader that does not know it would free. Bit 6
+(`FEATURE_NODE_GROUPS`): each tree node names the group that wrote it
+(section 5). `format` sets it on every new pool; one made before the bit
+keeps nodes without it. Each is
 set before the first commit that needs it, and none is ever cleared.
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
@@ -191,12 +194,13 @@ marker is below the newest state's txg.
 A behind device that returns (present at mount) is resilvered before the
 mount writes anything: every block of the held states (section 8) whose
 Place records `written` above the device's marker is copied to it from a
-copy on an up-to-date device, and so are the bitmap pages, the chunk table
+copy that verified in the walk of its state, and so are the bitmap pages, the chunk table
 and the intent log blocks the newest state names, which carry no Place of
 their own. A block written at or before the marker was on the device when
 it last committed, and a block freed and reused since then carries the
-newer `written`, so nothing else differs. Reads during the resilver come
-from up-to-date devices only. Once the resilver is flushed the mount writes
+newer `written`, so nothing else differs. A block that verified only on the
+behind device stays as it is there: no copy is overwritten from one nothing
+checked. Once the resilver is flushed the mount writes
 the newest state again, to every present label, with the device's marker
 advanced to it: the same txg, lineage and root, so the same state, and a
 copy torn or left with the old markers only makes the next mount resilver
@@ -536,7 +540,14 @@ Header, integers little-endian:
 | 16 | 1 | codec: `Raw` 0 or `Lz4` 1 |
 | 17 | 1 | flags: bit 0 *encrypted* (section 12, F2) |
 | 18 | 2 | reserved, zero |
-| 20 | 12 | reserved, zero |
+| 20 | 4 | reserved, zero |
+| 24 | 8 | the group that wrote the node (`FEATURE_NODE_GROUPS`); zero in a pool without the bit |
+
+The parent's Ref does not cover a node's Places, so two nodes with the same
+items would hash alike wherever their children lie, and a stale copy that a
+lost flush left at the newer one's address would pass for it and lead the
+read to blocks used again since. The group in the header tells them apart.
+A tree names it in every node or in none, as its root does.
 
 Tree kinds: `Root` 1, `Chunk` 2, `Dataset` 3, `Refcount` 4, `Object` 5.
 
@@ -1256,7 +1267,9 @@ a Meta, System or Log chunk and records a Data chunk, and another chunk
 where none does; a node, log block or table placed in a Data chunk is
 flagged for migration back (`PoolSpace.migrating`) until it is freed. It
 walks the newest state and the held states before it, restores the frees
-still pending from the blocks each stopped reaching, and finds the newest
+still pending from the blocks each stopped reaching (less any the newer state
+holds: after a flush that lied, its log can have taken blocks the lost group
+freed), and finds the newest
 state's table or a bitmap, or a held state's tree, not verifying in any one
 copy. `pool_open` then refuses (`MountError.Damaged`);
 `pool_mount` instead mounts the newest held state whose tree verifies,
@@ -1463,7 +1476,8 @@ appends its record to a buffer. A sync writes the whole buffer as one
 batch, block by block along the chain, each block reserving the next, then
 flushes; the sync returns when that flush does. With no committed head
 naming the chain, a sync commits a group instead. The first record of a
-later group follows the GroupClosed of the group before it; both are
+later group follows the GroupClosed of every group before it that has not
+committed, one that changed nothing included; they are
 dropped from the buffer with the rest of a group that commits. A block
 whose write fails gives back the block it reserved, and the log takes no
 sync until a commit, which starts a new chain at a fresh block. A commit
@@ -1661,6 +1675,12 @@ what it has been shown not to do.
   serves makes it writable. The tests take every eighth write and
   flush, the faults in turn, one cut a test; `tools/test_crash_soak.sh`
   runs all 7157 cuts, in most of an hour of CPU.
+- **Random histories.** `test/test_crash_seeds.ritz` cuts a history drawn
+  from a seed (`test/support/g2_random.ritz`), on one device and on either
+  side of a mirror, at random writes and lying flushes, and holds each cut
+  to the same contract. The gate takes one seed and a few cuts;
+  `tools/crash_seeds.py --seeds FIRST:COUNT --cuts N` takes as many as it is
+  given and names each seed that fails.
 - **The intent log.** `test/test_zil.ritz` syncs operations and cuts the
   power: what a sync covered is replayed and what it did not is lost
   whole, a sync with no committed head commits, a second mount replays
@@ -1848,9 +1868,9 @@ copy (`Finding.KeyTableCopy`). A damaged copy is not repaired in place:
 the next mount that writes names a new table, and the damaged one is freed
 once no held state names it. Because the ciphertext is the same on every
 copy, the resilver of a lagging device (`pool_copies.ritz`) copies sealed
-blocks as raw bytes, needing no key. It leaves alone a key table whose
-copy did not verify in the copy it resilvers from, since the lagging
-device's copy may be the only good one.
+blocks as raw bytes, needing no key. It copies a
+record, a chunk table or a key table only from a copy it verified in, and leaves alone one
+that verified in none: the lagging device's copy may be the only good one.
 
 **The keyslots** (F5, `src/label.ritz`, `src/pool_keyslots.ritz`) let a
 passphrase or a recovery code stand in for the 32-byte key. They are FDE's

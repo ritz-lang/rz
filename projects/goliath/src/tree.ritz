@@ -208,6 +208,7 @@ pub struct Tree
     retired: Vec<Retired>
     keys: Option<Sealer>    # the node sealer of the tree's key; None for a plain tree
     loads: i64              # nodes read into the tree from its store since it was made
+    dated: bool             # its nodes name the group that wrote them (FEATURE_NODE_GROUPS)
 
 # All of `v`, as a byte view.
 fn all_bytes(v: @Vec<u8>) -> [u8]
@@ -237,6 +238,7 @@ pub fn tree_new(kind: TreeKind, hash: HashId, txg: u64) -> Tree
         retired: vec_new<Retired>(),
         keys: None,
         loads: 0,
+        dated: false,
     }
     t.root = t.add_node(empty_node(0, txg))
     t
@@ -263,6 +265,7 @@ pub fn tree_open<S: NodeStore>(
         retired: vec_new<Retired>(),
         keys: keys,
         loads: 0,
+        dated: false,
     }
     let lowest: Vec<u8> = vec_new<u8>()
     t.root = load_node(@&t, store, root, None, all_bytes(@lowest))?
@@ -296,12 +299,22 @@ pub fn tree_unread(kind: TreeKind, hash: HashId, txg: u64) -> Tree
         retired: vec_new<Retired>(),
         keys: None,
         loads: 0,
+        dated: false,
     }
 
 impl Tree
     # The root of the open group's tree.
     pub fn root(self: @Tree) -> NodeId
         self.root
+
+    # Name in every node the group that writes it: a new tree of a pool whose
+    # nodes do. A tree read from a store goes by its root.
+    pub fn date_nodes(self: @&Tree)
+        self.dated = true
+
+    # True when the nodes name the group that wrote them.
+    pub fn is_dated(self: @Tree) -> bool
+        self.dated
 
     # Seal every node written from here with `keys`, and open encrypted
     # nodes with it: a new tree of a pool under the machine key.
@@ -391,7 +404,8 @@ impl Tree
                 None => continue
             if not same_edge(@written, edge)
                 continue
-            let parts: NodeParts = match node_parts(self, NodeId { index: i })
+            let group: u64 = written.hint.written.raw
+            let parts: NodeParts = match node_parts(self, NodeId { index: i }, group)
                 Ok(p) => p
                 Err(_) => return None
             let body: [u8] = parts.body.view()
@@ -839,6 +853,8 @@ fn load_node<S: NodeStore>(
         Err(fault) => return Err(TreeError.Damaged(at, fault))
     let h: NodeHeader = view.header
     let empty: bool = h.count == 0
+    if level.is_none()
+        t.dated = h.written != 0
     match level
         Some(l) =>
             if h.level != l or empty
@@ -1145,7 +1161,7 @@ pub fn tree_write_node<S: NodeStore>(
     node: NodeId,
     txg: u64,
 ) -> Result<Edge, TreeError>
-    let parts: NodeParts = node_parts(t, node)?
+    let parts: NodeParts = node_parts(t, node, txg)?
     let block: NodeBlock = parts.sealed(t.sealer_mut())?
     write_block(t, store, node, txg, @block)
 
@@ -1159,13 +1175,13 @@ pub fn tree_write_node_under<S: NodeStore>(
     txg: u64,
     keys: @&Sealer,
 ) -> Result<Edge, TreeError>
-    let parts: NodeParts = node_parts(t, node)?
+    let parts: NodeParts = node_parts(t, node, txg)?
     let block: NodeBlock = parts.sealed(Some(keys))?
     write_block(t, store, node, txg, @block)
 
-# The header, items, copies and Places `node` is encoded from. Unwritten
-# when a child of it is.
-fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
+# The header, items, copies and Places `node` is encoded from, as group
+# `txg` writes it. Unwritten when a child of it is.
+fn node_parts(t: @Tree, node: NodeId, txg: u64) -> Result<NodeParts, TreeError>
     var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)    # a node's items fit: no grow leaves a copy
     let count: i64 = t.item_count(node)
     var places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
@@ -1205,6 +1221,7 @@ fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
         stored_body_len: body.len() as u32,
         codec: Codec.Raw,
         encrypted: false,
+        written: if t.dated then txg else 0,
     }
     Ok(NodeParts {
         header: header,
