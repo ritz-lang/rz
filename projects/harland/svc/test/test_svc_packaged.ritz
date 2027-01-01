@@ -1,0 +1,121 @@
+# Host tests for what a signed package has for a service (src/svc_packaged.ritz):
+# only the bytes signed, under the manifest the package installs, and only
+# from the package that was asked for.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import pkg_chain { TrustedRoots }
+import pkg_index { FileMode }
+import pkg_install { INDEX_NAME, Trust }
+import pkg_installed { installed_new }
+import svc_manifest { Manifest, parse_manifest }
+import svc_packaged { Packaged, PackagedError, packaged }
+import svc_rehearse { PackageRef }
+import svc_trust { Roots, roots_new }
+import test.support.packages { NOW, TestPackage, key_fixture, package_new }
+
+const RUNNING: StrView = "name = \"echo\"\nexec = \"/bin/echod\"\nargs = [\"--old\"]\n"
+const NEXT: StrView = "name = \"echo\"\nexec = \"/bin/echod2\"\n"
+const MANIFEST: StrView = "/etc/services/echo.toml"
+
+[[test_helper]]
+fn dev_roots() -> Roots
+    var roots: Roots = roots_new()
+    let root: String = key_fixture("root.pub")
+    assert roots.dev.add(root.as_view().as_bytes()).is_ok(), "the fixture's root"
+    roots
+
+[[test_helper]]
+fn ref_of(p: @TestPackage) -> PackageRef
+    let signed: String = p.held(INDEX_NAME)
+    PackageRef { dir: p.dir.clone(), index: sha256_digest(signed.as_view().as_bytes()) }
+
+# What `asked` has for the echo that runs, on a system that trusts `roots`.
+[[test_helper]]
+fn looked_at(asked: @PackageRef, roots: Roots) -> Result<Packaged, PackagedError>
+    let running: Manifest = match parse_manifest(RUNNING, ConfigLayer.Image)
+        Ok(m) => m
+        Err(_) => unreachable("the manifest parses")
+    let trust = Trust { roots: roots, installed: installed_new() }
+    packaged(@running, asked, @trust, NOW)
+
+[[test_helper]]
+fn refusal(asked: @PackageRef, roots: Roots) -> String
+    match looked_at(asked, roots)
+        Ok(_) =>
+            assert false, "refused"
+            string_new()
+        Err(why) => why.describe()
+
+[[test_helper]]
+fn has(p: @TestPackage) -> Packaged
+    let asked: PackageRef = ref_of(p)
+    match looked_at(@asked, dev_roots())
+        Ok(found) => found
+        Err(why) =>
+            eprint("{why.describe().as_view()}\n")
+            unreachable("the package has the service")
+
+[[test]]
+fn test_a_new_binary_runs_under_the_running_manifest() -> i32
+    var p: TestPackage = package_new("echo", 2)
+    p.add("/bin/echod", "new bytes", FileMode.Exec)
+    p.sign()
+    let found: Packaged = has(@p)
+    assert found.binary.unwrap().eq("new bytes")
+    assert found.manifest.args.len() == 1, "the running manifest"
+    0
+
+[[test]]
+fn test_a_new_manifest_says_which_program_runs() -> i32
+    var p: TestPackage = package_new("echo", 2)
+    p.add("/bin/echod", "not this", FileMode.Exec)
+    p.add("/bin/echod2", "this", FileMode.Exec)
+    p.add(MANIFEST, NEXT, FileMode.Data)
+    p.sign()
+    let found: Packaged = has(@p)
+    assert found.binary.unwrap().eq("this") and found.manifest.args.len() == 0
+    0
+
+[[test]]
+fn test_a_new_manifest_alone_keeps_the_program() -> i32
+    var p: TestPackage = package_new("echo", 2)
+    p.add(MANIFEST, "name = \"echo\"\nexec = \"/bin/echod\"\n", FileMode.Data)
+    p.sign()
+    let found: Packaged = has(@p)
+    assert found.binary.is_none() and found.manifest.args.len() == 0
+    0
+
+[[test]]
+fn test_what_is_not_as_signed_and_asked_for_is_refused() -> i32
+    var p: TestPackage = package_new("echo", 2)
+    p.add("/bin/echod", "new bytes", FileMode.Exec)
+    p.sign()
+    let asked: PackageRef = ref_of(@p)
+    let untrusted: String = refusal(@asked, roots_new())
+    assert untrusted.as_view().contains("untrusted-root"), "no key this system trusts"
+    p.give("/bin/echod", "other bytes")
+    assert refusal(@asked, dev_roots()).eq("/bin/echod is not the file signed")
+    p.add("/bin/echod3", "more", FileMode.Exec)
+    p.sign()
+    let other: StrView = "the package is not the one that was asked for"
+    assert refusal(@asked, dev_roots()).eq(other), "signed, but another index"
+    0
+
+[[test]]
+fn test_a_package_without_the_program_or_with_a_bad_manifest_is_refused() -> i32
+    var bare: TestPackage = package_new("echo", 2)
+    bare.add(MANIFEST, NEXT, FileMode.Data)
+    bare.sign()
+    let without: PackageRef = ref_of(@bare)
+    assert refusal(@without, dev_roots()).eq("it holds no /bin/echod2")
+    var bad: TestPackage = package_new("echo", 3)
+    bad.add(MANIFEST, "name = \"echo\"\n", FileMode.Data)
+    bad.sign()
+    let refused: PackageRef = ref_of(@bad)
+    assert refusal(@refused, dev_roots()).eq("its manifest is refused: no `exec`")
+    0

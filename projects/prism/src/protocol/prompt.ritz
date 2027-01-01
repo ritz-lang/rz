@@ -11,12 +11,15 @@
 # and its bytes. decode checks every length against the frame before it
 # reads, and the frame must end where its last field does. Text the prompt
 # shows carries no control bytes, so a reason cannot move the cursor or
-# draw a line of its own.
+# draw a line of its own. The facts alone are lines, each short enough to
+# be shown whole.
 
 import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.strview { SplitIter, StrView, strview_from_bytes }
+
+import svc.update_ask { FACT_COLS, FACT_LINES }
 
 pub import lib.elevate { ElevateKind, Lifetime }
 
@@ -26,6 +29,8 @@ pub const MSG_AUTH: u32 = 0x5041
 # The longest password, and the longest text field of a header, in bytes.
 pub const MAX_PASSWORD: i64 = 255
 pub const MAX_TEXT: i64 = 255
+# The longest facts of a header, their newlines included.
+pub const MAX_FACTS: i64 = FACT_LINES * (FACT_COLS + 1)
 
 const OP_HEADER: u8 = 1
 const OP_PASSWORD: u8 = 2
@@ -44,12 +49,15 @@ const CANCEL_LEN: i64 = 1
 const VERDICT_LEN: i64 = 2
 
 # The largest frame: a header with every text at its longest.
-pub const PROMPT_FRAME_MAX: i64 = HEADER_FIXED + HEADER_TEXTS * (TEXT_LEN_BYTES + MAX_TEXT)
+pub const PROMPT_FRAME_MAX: i64 = HEADER_FIXED + HEADER_TEXTS * (TEXT_LEN_BYTES + MAX_TEXT) +
+    TEXT_LEN_BYTES + MAX_FACTS
 
 # What the prompt shows. The kind, rights, lifetime, app and scope are what
 # prism-session will grant and to whom; the reason is the requester's own
-# words; the phrase is the user's, empty while none is set. The text views
-# the frame it was decoded from, or the sender's strings.
+# words; the phrase is the user's, empty while none is set. The facts are
+# the service's account of what the request would have it do, lines that
+# check_facts takes, empty when no service was asked. The text views the
+# frame it was decoded from, or the sender's strings.
 pub struct PromptHeader
     kind: ElevateKind
     rights: u32
@@ -58,6 +66,7 @@ pub struct PromptHeader
     scope: StrView
     reason: StrView
     phrase: StrView
+    facts: StrView
 
 # What the prompt shows for a locked session: the user's phrase, empty
 # while none is set. It views the frame it was decoded from, or the
@@ -87,6 +96,7 @@ pub enum PromptError
     UnknownOp           # the first byte is no prompt operation
     TooLong             # a password or text past its limit
     BadText             # a control byte in text the prompt shows
+    BadFacts            # facts with an empty line, or more than the prompt shows whole
     BadKind             # no ElevateKind has that byte
     BadLifetime         # no lease has that tag
     BadVerdict          # no Verdict has that byte
@@ -101,6 +111,7 @@ impl PromptError
             UnknownOp => "no prompt message has that operation"
             TooLong => "a field is past its limit"
             BadText => "a control byte in text the prompt shows"
+            BadFacts => "the facts are not lines the prompt shows whole"
             BadKind => "no elevation kind has that byte"
             BadLifetime => "no lease has that tag"
             BadVerdict => "no verdict has that byte"
@@ -200,6 +211,7 @@ pub fn encode_prompt(msg: PromptMessage, out: [u8]) -> Result<i64, PromptError>
             for text in [h.app, h.scope, h.reason, h.phrase]
                 shown_text(text)?
                 w.text(text, MAX_TEXT)?
+            w.text(checked_facts(h.facts)?, MAX_FACTS)?
         Password(p) =>
             if p.len > MAX_PASSWORD
                 return Err(PromptError.TooLong)
@@ -253,10 +265,31 @@ fn read_header(r: @&Reader) -> Result<PromptHeader, PromptError>
     let scope: StrView = shown_text(r.text(MAX_TEXT)?)?
     let reason: StrView = shown_text(r.text(MAX_TEXT)?)?
     let phrase: StrView = shown_text(r.text(MAX_TEXT)?)?
+    let facts: StrView = checked_facts(r.text(MAX_FACTS)?)?
     Ok(PromptHeader {
         kind: kind, rights: rights, lifetime: lifetime,
-        app: app, scope: scope, reason: reason, phrase: phrase,
+        app: app, scope: scope, reason: reason, phrase: phrase, facts: facts,
     })
+
+# A header's facts, if there are none or check_facts takes them.
+fn checked_facts(facts: StrView) -> Result<StrView, PromptError>
+    if not facts.is_empty()
+        check_facts(facts)?
+    Ok(facts)
+
+# Ok when `facts` is 1 to FACT_LINES lines, joined by newlines, each of 1 to
+# FACT_COLS bytes with no control byte: what the prompt shows whole.
+pub fn check_facts(facts: StrView) -> Result<(), PromptError>
+    var lines: SplitIter = facts.split('\n')
+    var count: i64 = 0
+    loop
+        match lines.next()
+            Some(line) =>
+                count += 1
+                if line.is_empty() or line.len > FACT_COLS or count > FACT_LINES
+                    return Err(PromptError.BadFacts)
+                shown_text(line)?
+            None => return if count == 0 then Err(PromptError.BadFacts) else Ok(())
 
 # `text`, if it has no control byte (below space, or DEL).
 fn shown_text(text: StrView) -> Result<StrView, PromptError>

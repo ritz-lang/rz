@@ -1,0 +1,128 @@
+# update_facts: what the trusted prompt shows of an update before the user
+# agrees to it (docs/SUPERVISOR.md section 11.2): each package, its release
+# and who signed it, what older software it would put back, each file of no
+# known age it replaces, each setting it changes, and each capability a
+# service of it gains.
+#
+# A fact is shown whole or not at all: a long one is broken over lines, and
+# a request that takes more than the prompt's lines is refused.
+
+import ritzlib.ascii { ascii_is_print }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import pkg_examine { Examined }
+import svc_manifest { Manifest }
+import update_ask { FACT_COLS, FACT_LINES }
+
+# Every line of a fact but its first starts with these.
+const INDENT: StrView = "  "
+# How much of a release key names it: 8 bytes, 16 hex digits.
+const KEY_ID_BYTES: i64 = 8
+
+# Why facts can't be shown.
+pub enum FactError
+    TooMany                     # past the prompt's lines
+    Unshowable                  # a byte the prompt does not draw
+
+impl FactError
+    pub fn describe(self: FactError) -> StrView
+        match self
+            TooMany => "it does more than the prompt can show: install fewer packages at once"
+            Unshowable => "its packages hold text the prompt can't show"
+
+# The facts of one request, in the order the prompt shows them.
+pub struct Facts
+    lines: Vec<String>
+
+pub fn facts_new() -> Facts
+    Facts { lines: vec_new<String>() }
+
+impl Facts
+    # Add `fact`, over as many lines as it takes.
+    pub fn add(self: @&Facts, fact: StrView)
+        var line: String = string_new()
+        var words: SplitIter = fact.split(' ')
+        loop
+            var rest: StrView = match words.next()
+                Some(word) => word
+                None => break
+            if line.len() > 0 and line.len() + 1 + rest.len <= FACT_COLS
+                format_into(@&line, " {rest}")
+                continue
+            if line.len() > 0
+                self.lines.push(line)
+                line = string_from(INDENT)
+            loop
+                let room: i64 = FACT_COLS - line.len()
+                line.push_str(rest.take(room))
+                if rest.len <= room
+                    break
+                rest = rest.skip(room)
+                self.lines.push(line)
+                line = string_from(INDENT)
+        self.lines.push(line)
+
+    # The lines as MSG_FACTS carries them.
+    pub fn text(self: @Facts) -> Result<String, FactError>
+        if self.lines.len() > FACT_LINES
+            return Err(FactError.TooMany)
+        var out: String = string_new()
+        for i in 0..self.lines.len()
+            for byte in self.lines[i].as_view()
+                if not ascii_is_print(byte)
+                    return Err(FactError.Unshowable)
+            if i > 0
+                out.push('\n')
+            out.push_str(self.lines[i].as_view())
+        Ok(out)
+
+    # What installing `package` does.
+    pub fn add_package(self: @&Facts, package: @Examined)
+        let name: StrView = package.index.name.as_view()
+        let version: StrView = package.index.version.as_view()
+        var what: String = string_new()
+        if package.intact
+            format_into(@&what, "{name} {version} is installed already")
+            self.add(what.as_view())
+            return
+        let sequence: i64 = package.index.sequence
+        format_into(@&what, "install {name} {version}, release {sequence}")
+        match package.installed
+            Some(there) => format_into(@&what, ", over release {there}")
+            None => pass
+        self.add(what.as_view())
+        let key: [u8] = @package.cert.release_key
+        let id: String = hex_encode(key[0..KEY_ID_BYTES])
+        let whose: StrView = if package.is_dev() then "development key" else "release key"
+        var signer: String = string_new()
+        format_into(@&signer, "signed by {whose} {id.as_view()}")
+        self.add(signer.as_view())
+        if package.is_older()
+            self.add("NOT NEWER than what is installed: old faults may return")
+        self.add_paths("replaces files of unknown age:", @package.unrecorded)
+        self.add_paths("changes settings:", @package.settings)
+
+    # Add `what` and every one of `paths`, when there are any.
+    fn add_paths(self: @&Facts, what: StrView, paths: @Vec<String>)
+        if paths.is_empty()
+            return
+        var fact: String = string_from(what)
+        for i in 0..paths.len()
+            format_into(@&fact, " {paths[i].as_view()}")
+        self.add(fact.as_view())
+
+    # What service `next` would hold that `running`, the manifest it runs
+    # under, does not give it: whether there is anything.
+    pub fn add_growth(self: @&Facts, running: Option<@Manifest>, next: @Manifest) -> bool
+        let none: Manifest = next.bare()
+        let before: @Manifest = running.unwrap_or(@none)
+        let more: Vec<String> = before.additions(next)
+        for i in 0..more.len()
+            var gain: String = string_new()
+            format_into(@&gain, "{next.name.as_view()} will also hold: {more[i].as_view()}")
+            self.add(gain.as_view())
+        more.len() > 0

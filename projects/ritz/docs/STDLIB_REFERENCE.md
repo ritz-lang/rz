@@ -193,6 +193,7 @@ itself.
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`) and git wildmatch
     - [shlex](#shlex) - POSIX shell word splitting and quoting
+    - [plain_text](#plain_text) - Text from outside, safe on a terminal or in a log
     - [utf8](#utf8) - Decoding and encoding UTF-8 one code point at a time
     - [suggest](#suggest) - Edit distance and closest-match suggestions
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
@@ -8247,6 +8248,31 @@ fn test_shlex_example() -> i32
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `e.describe()` | `fn(self: ShlexError) -> String` | The failure as one line |
+
+### plain_text
+
+**Module**: `ritzlib.plain_text`
+
+Text from outside that goes on a terminal or in a log. Plain text has no
+control character (U+0000 to U+001F, DEL, and the C1 controls U+0080 to
+U+009F; line ends and tabs are controls too) and no byte that is not UTF-8.
+
+| Function | Signature | Description |
+|---|---|---|
+| `is_plain_text` | `fn(text: StrView) -> bool` | Nothing in it but characters to show |
+| `plain_text` | `fn(text: StrView) -> String` | `text` with one `?` for each of the others |
+| `is_plain_char` | `fn(cp: u32) -> bool` | One code point of `utf8_unit_at`'s is a character to show |
+
+```ritz
+import ritzlib.plain_text { is_plain_text, plain_text }
+
+[[test]]
+fn test_plain_text_example() -> i32
+    assert is_plain_text("café")
+    assert not is_plain_text("a\e[2J")
+    assert plain_text("a\e[2J").eq("a?[2J")
+    0
+```
 
 ### utf8
 

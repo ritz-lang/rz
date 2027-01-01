@@ -1,0 +1,99 @@
+# pkg_examine: what installing a signed package would do to a system, found
+# out without changing it, for the user to be asked about first
+# (docs/SUPERVISOR.md section 11.2). src/pkg_install.ritz makes every check
+# here again when it installs.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_below }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import pkg_archive { DescribedIndex }
+import pkg_chain { FLAG_DEV, ReleaseCert }
+import pkg_index { PackageFile, PackageIndex }
+import pkg_install { InstallError, SystemTree, Trust, has_signed, is_intact }
+import pkg_installed { Installed }
+import svc_admin { is_manifest_path }
+
+# Where the system's programs read who may log in, what an app may ask for and
+# the rest of how they run.
+const SETTINGS_DIR: StrView = "/etc"
+
+# A package whose signature and index hold on a system, and what installing
+# it there would replace.
+pub struct Examined
+    index: PackageIndex
+    cert: ReleaseCert
+    digest: [32]u8                      # of its signed index
+    installed: Option<i64>              # the sequence of the release there now
+    intact: bool                        # that very release, every file as signed
+    unrecorded: Vec<String>             # files there now that no package is recorded for
+    settings: Vec<String>               # the other files it changes in SETTINGS_DIR, but
+                                        # for manifests, which are compared by what they grant
+
+impl Examined
+    # Whether the package would put back an older release, or the installed
+    # one over files that are not as it was signed.
+    pub fn is_older(self: @Examined) -> bool
+        match self.installed
+            Some(sequence) => not self.intact and self.index.sequence <= sequence
+            None => false
+
+    # Whether installing it takes pkg_install's Downgrade.Approved.
+    pub fn needs_approval(self: @Examined) -> bool
+        self.is_older() or self.unrecorded.len() > 0
+
+    # Whether a development key signed it.
+    pub fn is_dev(self: @Examined) -> bool
+        (self.cert.flags & FLAG_DEV) != 0
+
+# What `found`, an archive's index that holds against `trust`, would replace
+# on `sys`. Err when no approval would let it in.
+pub fn examine<S: SystemTree>(
+    sys: @&S, trust: @Trust, found: DescribedIndex,
+) -> Result<Examined, InstallError>
+    let index: PackageIndex = found.index
+    let intact: bool = is_intact<S>(sys, @index, @trust.installed)?
+    let unrecorded: Vec<String> = unrecorded_files<S>(sys, @index, @trust.installed)?
+    let settings: Vec<String> = changed_settings<S>(sys, @index, @unrecorded)?
+    let installed: Option<i64> = trust.installed.package(index.name.as_view())
+    Ok(Examined {
+        index: index, cert: found.cert, digest: found.digest, installed: installed,
+        intact: intact, unrecorded: unrecorded, settings: settings,
+    })
+
+# The files of `index` that are on `sys` and in no package's record.
+fn unrecorded_files<S: SystemTree>(
+    sys: @&S, index: @PackageIndex, record: @Installed,
+) -> Result<Vec<String>, InstallError>
+    let fresh: Vec<String> = match record.new_files(index)
+        Ok(paths) => paths
+        Err(e) => return Err(InstallError.NextRecord(e))
+    var found: Vec<String> = vec_new<String>()
+    for i in 0..fresh.len()
+        match sys.holds(fresh[i].as_view())
+            Ok(there) =>
+                if there
+                    found.push(fresh[i].clone())
+            Err(e) => return Err(InstallError.Lookup(fresh[i].clone(), e))
+    Ok(found)
+
+# The files of `index` in SETTINGS_DIR that `sys` does not have as they were
+# signed, but for the manifests and those in `unrecorded`.
+fn changed_settings<S: SystemTree>(
+    sys: @&S, index: @PackageIndex, unrecorded: @Vec<String>,
+) -> Result<Vec<String>, InstallError>
+    var listed: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..unrecorded.len()
+        listed.insert(unrecorded[i].as_view(), true)
+    var changed: Vec<String> = vec_new<String>()
+    for i in 0..index.files.len()
+        let file: @PackageFile = @index.files[i]
+        let path: StrView = file.path.as_view()
+        if path_below(SETTINGS_DIR, path).is_none() or is_manifest_path(path)
+            continue
+        if not listed.contains(path) and not has_signed<S>(sys, file)?
+            changed.push(file.path.clone())
+    Ok(changed)
