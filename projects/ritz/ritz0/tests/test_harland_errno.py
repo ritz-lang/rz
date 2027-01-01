@@ -157,7 +157,7 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
         ("uptr_validate_read(0 as *u8, 0)", "0"),
     ]
     _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport mm.uptr\n\n" + PMM_STUB, cases,
-           ["syscall.errno", "mm.uptr", "mm.vmm", "proc.switch_point", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
+           ["syscall.errno", "mm.uptr", "mm.user", "mm.vmm", "proc.switch_point", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
 
 
 @pytest.mark.integration
@@ -195,7 +195,7 @@ pub fn cpu_kick(cpu: i32)
 # The modules a channel program links: the channel, what it allocates from
 # and wipes with, and the wait set its sends wake.
 CHANNEL_MODULES = list(dict.fromkeys([
-    "ipc.channel", "ipc.quota", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
+    "syscall.errno", "mm.user", "ipc.channel", "ipc.quota", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
     "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
     "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.count",
     "mm.vmm", "proc.switch_point", "ritzlib.cpu", "ritzlib.memory", *proc_modules("proc.waitset"), *SERIAL]))

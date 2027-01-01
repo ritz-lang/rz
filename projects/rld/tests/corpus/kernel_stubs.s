@@ -19,9 +19,11 @@ simd_restore_current:
     ret
 
     .data
-    .globl __stack_chk_guard, rt_ticks
+    .globl __stack_chk_guard, rt_ticks, smap_on
     .p2align 3
 __stack_chk_guard:
     .quad 0
 rt_ticks:
     .quad 0
+smap_on:
+    .byte 0

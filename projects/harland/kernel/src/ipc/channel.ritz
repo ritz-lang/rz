@@ -21,9 +21,10 @@
 # by sending (proc/job.ritz).
 
 import io { disable_interrupts, enable_interrupts, interrupts_enabled }
+import mm.user { user_copy, user_store }
 import klog { klog, klog_dec }
 import ritzlib.option { Option }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
 import mm.pmm { PAGE_SIZE }
@@ -217,7 +218,7 @@ fn queued_copy(
         return null
     entry.account = account
     entry.msg.header = header
-    copy_payload(@entry.msg, msg, header.payload_len)
+    user_copy(payload_of(@&entry.msg, header.payload_len), payload_of(msg, header.payload_len))
     entry.sender_pid = sender_pid
     entry.next = null
     entry
@@ -233,9 +234,9 @@ fn queued_free(entry: *QueuedMessage)
     kfree(entry as *u8)
     g_jobs.uncharge_pages(account, queued_pages())
 
-fn copy_payload(to: *Message, from: *Message, len: u32)
-    let dst: Span<u8> = span_from_ptr<u8>(@to.payload[0], len as i64)
-    dst.copy_from(span_from_ptr<u8>(@from.payload[0], len as i64))
+# The first `len` payload bytes of `msg`, which may be in the caller's memory.
+fn payload_of(msg: *Message, len: u32) -> [u8]
+    span_from_ptr<u8>(@msg.payload[0], len as i64)
 
 # Queue a copy of `msg` on `endpoint`'s peer: 0, or Inval for no endpoint or
 # a payload longer than a message holds, BadF on a closed endpoint, Pipe once
@@ -246,10 +247,11 @@ pub fn channel_send(
 ) -> i32
     if endpoint == null
         return Errno.Inval as i32
-    # `msg` is the sender's memory, which another process can share: the length
-    # checked here is the one copied, stored and later wiped (queued_free).
-    var header: MsgHeader = msg.header
-    header.payload_len = volatile_load(@msg.header.payload_len)
+    # `msg` is the sender's memory, which another process can share: the header
+    # is copied once, and the length checked here is the one copied, stored and
+    # later wiped (queued_free).
+    var header: MsgHeader
+    user_copy(span_of_bytes(@&header), span_of_bytes(@&msg.header))
     if header.payload_len as u64 > MSG_MAX_PAYLOAD
         return Errno.Inval as i32
     let chan: *Channel = endpoint.channel
@@ -316,10 +318,10 @@ pub fn channel_recv(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: *u32)
     if entry == null
         return if peer_open then Errno.Again as i32 else Errno.Pipe as i32
     let len: u32 = entry.msg.header.payload_len
-    msg.header = entry.msg.header
-    copy_payload(msg, @entry.msg, len)
+    user_copy(span_of_bytes(@&msg.header), span_of_bytes(@&entry.msg.header))
+    user_copy(payload_of(msg, len), payload_of(@&entry.msg, len))
     if sender_pid != null
-        *sender_pid = entry.sender_pid
+        user_store(sender_pid, entry.sender_pid)
     queued_free(entry)
     len as i32
 

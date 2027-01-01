@@ -658,9 +658,8 @@ kstack_get_current:
 # SYSCALL MSRs (AGAST #4192)
 # ============================================================================
 # EFER.SCE, STAR (kernel CS 0x08 in 47:32, SYSRETQ's base 0x13 in 63:48),
-# LSTAR (syscall_entry) and SFMASK (IF, DF) are
-# per-CPU MSRs: every CPU sets its own in cpu_bringup, before it can enter
-# ring 3. Same values syscall/runtime/entry.ritz writes on the BSP.
+# LSTAR (syscall_entry) and SFMASK (IF, DF, TF, AC) are per-CPU MSRs: every
+# CPU sets its own in cpu_bringup, before it can enter ring 3.
 .set MSR_EFER, 0xC0000080
 .set MSR_STAR, 0xC0000081
 .set MSR_LSTAR, 0xC0000082
@@ -671,6 +670,7 @@ kstack_get_current:
 .set RFLAGS_IF, 0x200
 .set RFLAGS_DF, 0x400
 .set RFLAGS_TF, 0x100
+.set RFLAGS_AC, 0x40000
 .global syscall_msr_init
 .type syscall_msr_init, @function
 syscall_msr_init:
@@ -691,11 +691,12 @@ syscall_msr_init:
     shrq $32, %rdx
     movl $MSR_LSTAR, %ecx
     wrmsr
-    # SFMASK = RFLAGS.IF | DF | TF: SYSCALL enters the kernel with IF=0,
+    # SFMASK = RFLAGS.IF | DF | TF | AC: SYSCALL enters the kernel with IF=0,
     # DF=0 (the ABI's, and isr_stub_2's nested-NMI check) and TF=0 (a
     # debugger stepping the SYSCALL takes its #DB in the program, after it)
+    # and AC=0 (user pages stay closed to ring 0, mm/user.ritz)
     movl $MSR_SFMASK, %ecx
-    movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF), %eax
+    movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF | RFLAGS_AC), %eax
     xorl %edx, %edx
     wrmsr
     ret

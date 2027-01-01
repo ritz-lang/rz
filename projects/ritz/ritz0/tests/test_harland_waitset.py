@@ -1019,6 +1019,11 @@ def test_poll_looks_and_parks_on_its_callers_cpu():
     # Every fired bit is cleared after the watches are set and before the
     # look, so a fire left from an earlier wait cannot end this one.
     assert check.index("waitset_watch_ptys(") < check.index("waitset_rearm(") < check.index("poll_fill("), check
+    # The answers go out after the park, which a revoke of the caller's shm
+    # buffer may have outrun: asked with IF off, and before the store.
+    tell = _fn_body(code, "poll_tell")
+    steps = ["disable_interrupts(", "uptr_still_mapped(", "user_store(", "enable_interrupts("]
+    assert [tell.index(s) for s in steps] == sorted(tell.index(s) for s in steps), tell
     assert "sched_forward" not in park, park
     assert "tty_console_wait" not in code
 

@@ -44,6 +44,7 @@ KERNEL_SRC = HARLAND / "kernel" / "src"
 
 # tree path -> the real source compiled into the program.
 REAL = {
+    "mm/user.ritz": KERNEL_SRC / "mm" / "user.ritz",
     "syscall/runtime/queue.ritz": KERNEL_SRC / "syscall" / "runtime" / "queue.ritz",
     "drivers/virtio/window.ritz": KERNEL_SRC / "drivers" / "virtio" / "window.ritz",
     "mm/dma_runs.ritz": KERNEL_SRC / "mm" / "dma_runs.ritz",
@@ -341,6 +342,8 @@ def _run(tmp_path, src):
     objs = [str(_compile(tmp_path, tmp_path / "t.ritz", "t"))]
     objs += [str(_compile(tmp_path, tree / rel, rel[:-5].replace("/", "_"), ("--no-runtime",)))
              for rel in sources]
+    # Span.copy_from's memmove and Span.zero's memset.
+    objs.append(str(_compile(tmp_path, RITZ_ROOT / "ritzlib" / "str.ritz", "str", ("--no-runtime",))))
     exe = tmp_path / "t"
     link = fast_link.clang(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
                             "-nostdlib", "-no-pie"], capture_output=True, text=True)

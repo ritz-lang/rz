@@ -508,8 +508,9 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    stops, and returns how many. **A call holds no such page while it holds
    something another process needs:** getting one back waits for a pager.
    So a path is copied before it is looked up, and `read`, `write` and
-   `getdents64` of a pool file go through a kernel buffer when the caller's
-   is in a file mapping (`K/syscall/runtime/bounce.ritz`).
+   `getdents64` of a pool file go through a kernel buffer
+   (`K/syscall/runtime/bounce.ritz`), whatever memory the caller's is in:
+   the pool's code never touches a user page (`K/mm/user.ritz`).
 5. **A virtual machine cannot be given a file mapping.** `vm_map_user`
    copies host frames into nested tables that rule 3 does not reach
    (`K/vm/svm.ritz:707-709`); it refuses a range backed by an object. A

@@ -35,7 +35,7 @@ PTY = KERNEL_SRC / "tty" / "pty.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 # Each compiled as a module of its own, at its place in the tree.
 MODULES = ["syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz", "sync/spin.ritz", "io.ritz",
-           "arch/x86_64/cpu_map.ritz"]
+           "arch/x86_64/cpu_map.ritz", "mm/user.ritz"]
 
 # The kernel heap, as a bump pool: pty.ritz takes a pair's memory from it.
 HEAP_STUB = """\
@@ -447,7 +447,7 @@ def test_read_write_close_route_pty_fds_before_the_console():
     for name, call in (("sys_read_handler", "pty_read_wait("), ("sys_write_handler", "pty_write_wait(")):
         body = _fn(FILE, name)
         assert call in body, f"{name} never reaches a pty"
-        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
+        console = "tty_console_read(" if name == "sys_read_handler" else "console_write("
         assert body.index(call) < body.index(console), name
     assert "fs_pty_end(" in _fn(FILE, "sys_close_handler")
     assert "is_pty_fd(" in _fn(FILE, "tty_fd_ok")

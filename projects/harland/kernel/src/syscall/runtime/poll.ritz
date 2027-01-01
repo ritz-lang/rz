@@ -44,8 +44,9 @@
 
 import ritzlib.option
 import ritzlib.span { span_from_ptr }
+import mm.user { user_copy, user_store }
 import io { disable_interrupts, enable_interrupts }
-import mm.uptr { uptr_check_write }
+import mm.uptr { uptr_check_write, uptr_still_mapped }
 import syscall.errno { Errno }
 import fs.syscall { is_fs_fd, is_null_fd, is_op_fd, fs_op_is_done, fs_pipe_end, fs_pty_end }
 import fs.pipe { PipeEnd, PipeSide, pipe_readable, pipe_writable }
@@ -256,6 +257,18 @@ fn poll_done(slot: i32, count: i64) -> i64
         waitset_disarm(slot)
     count
 
+# Put the revents of `fds`, the kernel's copy, in the caller's own entries:
+# `count`, or Fault when a revoke unmapped them while the call was parked.
+fn poll_tell(users: [PollFd], fds: [PollFd], count: i64) -> i64
+    let bytes: [u8] = users.as_bytes()
+    disable_interrupts()
+    let there: bool = uptr_still_mapped(bytes.as_ptr() as u64, bytes.len as u64, true)
+    if there
+        for i in 0..fds.len
+            user_store(@users.get_ptr(i).revents, fds[i].revents)
+    enable_interrupts()
+    if there then count else Errno.Fault as i64
+
 # poll(fds, nfds, timeout_ms): the caller's page table is loaded.
 pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let nfds: u64 = rsi
@@ -265,7 +278,11 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Inval as i64
     if nfds > 0 and uptr_check_write(rdi as *u8, nfds * sizeof(PollFd) as u64) != 0
         return Errno.Fault as i64
-    let fds: [PollFd] = span_from_ptr<PollFd>(rdi as *PollFd, nfds as i64)
+    let users: [PollFd] = span_from_ptr<PollFd>(rdi as *PollFd, nfds as i64)
+    var copy: [POLL_FDS_MAX]PollFd
+    let whole: [PollFd] = @copy
+    let fds: [PollFd] = whole.to(nfds as i64)
+    user_copy(fds.as_bytes(), users.as_bytes())
     let watch: PollWatch = PollWatch {
         slot: proc_current_slot(),
         pipes: poll_has_pipe(fds),
@@ -273,7 +290,7 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     }
     var count: i64 = poll_check(fds, @watch)
     if count > 0 or timeout_ms == 0
-        return poll_done(watch.slot, count)
+        return poll_done(watch.slot, poll_tell(users, fds, count))
     var deadline: Option<u64> = None
     if timeout_ms > 0
         deadline = Some(deadline_after_us(timeout_ms as u64 * US_PER_MS))
@@ -281,9 +298,9 @@ pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         poll_park(watch.slot, deadline)
         count = poll_check(fds, @watch)
         if count > 0 or not waitq_can_park() or proc_reap_pending(proc_current())
-            return poll_done(watch.slot, count)
+            return poll_done(watch.slot, poll_tell(users, fds, count))
         match deadline
             Some(t) =>
                 if deadline_passed(t)
-                    return poll_done(watch.slot, count)
+                    return poll_done(watch.slot, poll_tell(users, fds, count))
             None => pass

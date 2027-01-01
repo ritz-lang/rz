@@ -80,6 +80,7 @@ FAKE_QEMU = textwrap.dedent("""\
                 "[busy A] 5/8\\n[busy B] 5/8\\n[busy A] 6/8\\n[busy B] 6/8\\n"
                 "[busy A] 7/8\\n[busy B] 7/8\\n[busy A] 8/8\\n[busy B] 8/8\\n"
                 "[sched] 350 ticks, 280 switches, 230 preemptions, 240 contended ticks\\n"
+                "[cpu-state] guards on: SMEP SMAP UMIP; 4 CPUs\\n"
                 "[smp] syscall stacks OK: 4 CPUs in ring-3 SYSCALL at once, distinct per-CPU stacks and frames\\n"
                 "[mbox] round trip OK: cpu 1 answered 64 pings\\n"
                 "[mbox] round trip OK: cpu 2 answered 64 pings\\n"
