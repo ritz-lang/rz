@@ -25,9 +25,14 @@
 # that run_binary does not invoke timeout(1) at all.
 #
 # Hermetic: shell-script "binaries" in a scratch dir under build/ (not /tmp),
-# a 1s budget, and `sleep 15.<tag><n>` as the hang, so a broken bound costs
-# 15s rather than hanging the suite, and pgrep finds exactly our sleeper and
+# a 1s budget, and `sleep 60.<tag><n>` as the hang, so a broken bound costs
+# 60s rather than hanging the suite, and pgrep finds exactly our sleeper and
 # nothing else on a shared host.
+#
+# "Within the budget" is not read off a clock: a busy host's disk can hold up
+# one small file write for seconds, and run_binary makes several outside the
+# bounded wait.  Each hang writes a marker file if it runs to its own end, so
+# no marker means the budget ended it, however slow the host (see ran_out).
 #
 # Exit codes: 0 all assertions held, 1 otherwise.
 
@@ -121,7 +126,7 @@ stress_run_binary() {
 }
 
 cleanup() {
-    pkill -KILL -fx "sleep 15\.${TAG}[0-9]+" 2>/dev/null
+    pkill -KILL -fx "sleep 60\.${TAG}[0-9]+" 2>/dev/null
     rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -158,11 +163,14 @@ make_binary() {
 alive() {
     local i
     for i in 1 2 3 4 5; do
-        pgrep -fx "sleep 15\.${TAG}$1" >/dev/null || { echo gone; return; }
+        pgrep -fx "sleep 60\.${TAG}$1" >/dev/null || { echo gone; return; }
         sleep 0.1
     done
     echo alive
 }
+
+# ran_out MARKER -- did the hang that writes MARKER last get to its own end?
+ran_out() { [[ -e "$1" ]] && echo yes || echo no; }
 
 # The timeout run_binary's fixed PATH resolves to, symlinks followed.
 HOST_TIMEOUT=$(readlink -f "$(PATH=/usr/local/bin:/usr/bin:/bin command -v timeout)")
@@ -205,28 +213,32 @@ RUN_SANDBOX="$SCRATCH/sandbox"
 
 # 1. A program that never exits is KILLed at the budget, on every timeout.
 #    It forks a child first: the whole session goes, not just the program.
-bin=$(make_binary hang "sleep 15.${TAG}1 &
-exec sleep 15.${TAG}2")
+bin=$(make_binary hang "sleep 60.${TAG}1 &
+sleep 60.${TAG}2
+: > '$SCRATCH/hang-ran-out'")
 RUN_TIMEOUT=1s
-t0=$SECONDS
 run_binary "$bin" "$out.stdout" "$out.exit"
 check "[$NAME] hang: run_binary returns 0 (it ran)" 0 $?
-check "[$NAME] hang: returns within the 1s budget, not the program's 15s" yes \
-    "$( (( SECONDS - t0 <= 4 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+check "[$NAME] hang: the 1s budget ends it, not the program's own 60s" no \
+    "$(ran_out "$SCRATCH/hang-ran-out")"
 check "[$NAME] hang: recorded as SIGKILL (137)" 137 "$(cat "$out.exit" 2>/dev/null)"
 check "[$NAME] hang: marked non-terminating" 1 "$(cat "$out.exit.nonterminating" 2>/dev/null)"
 check "[$NAME] hang: the program is killed" gone "$(alive 2)"
 check "[$NAME] hang: its forked child is killed" gone "$(alive 1)"
 
 # 2. A program that exits on its own keeps its status and output, and is
-#    not mistaken for a hang.  RUN_TIMEOUT unset: the RUN_BUDGET default.
+#    not mistaken for a hang.  RUN_TIMEOUT unset: the RUN_BUDGET default,
+#    here so long that waiting it out cannot be confused with a slow host.
 bin=$(make_binary exits 'echo out; echo err >&2; exit 3')
 RUN_TIMEOUT=""
+default_budget=$RUN_BUDGET
+RUN_BUDGET=60s
 t0=$SECONDS
 run_binary "$bin" "$out.stdout" "$out.exit"
 check "[$NAME] normal exit: run_binary returns 0" 0 $?
-check "[$NAME] normal exit: does not wait out the budget" yes \
-    "$( (( SECONDS - t0 <= 2 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+RUN_BUDGET=$default_budget
+check "[$NAME] normal exit: does not wait out the 60s budget" yes \
+    "$( (( SECONDS - t0 < 30 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
 check "[$NAME] normal exit: status 3 recorded" 3 "$(cat "$out.exit" 2>/dev/null)"
 check "[$NAME] normal exit: stdout and stderr captured" "out err" \
     "$(tr '\n' ' ' < "$out.stdout" | sed 's/ $//')"
@@ -311,16 +323,17 @@ check "[$NAME] stress: run_binary x20 under a cleanup trap: status and output ca
 #    the `&` job has exec'd setsid and setsid() has run; until then the job
 #    is still in the harness's session, so `pkill -s SID` matched nothing and
 #    `wait SID` waited for it to end on its own: unbounded for a hang.  A
-#    fake setsid first on PATH stalls 15s in a builtin `read -t` (no fork:
-#    the stalled process IS the would-be leader, pid SID) before it execs the
-#    real one.  Where a real stall needs a budget's worth of extreme load,
-#    this hits the window every time.
+#    fake setsid first on PATH stalls 60s in a builtin `read -t` (no fork:
+#    the stalled process IS the would-be leader, pid SID) before it writes its
+#    marker and execs the real one.  Where a real stall needs a budget's
+#    worth of extreme load, this hits the window every time.
 #    Once for run_binary and once for run_test_script, which share the bug.
 REAL_SETSID=$(command -v setsid)
 STALL="$SCRATCH/stall-${TAG}"
 mkdir -p "$STALL"
 mkfifo "$STALL/fifo"
-printf '#!/bin/bash\nread -rt 15 <> %q\nexec %q "$@"\n' "$STALL/fifo" "$REAL_SETSID" > "$STALL/setsid"
+printf '#!/bin/bash\nread -rt 60 <> %q\n: > %q\nexec %q "$@"\n' \
+    "$STALL/fifo" "$STALL/ran-out" "$REAL_SETSID" > "$STALL/setsid"
 chmod 755 "$STALL/setsid"
 # stalled -- is a stalled fake setsid still running?
 stalled() {
@@ -333,10 +346,9 @@ stalled() {
 }
 # In ( ) so PATH and the hash table revert after.
 bin=$(make_binary stalled 'exit 0')
-t0=$SECONDS
 ( PATH="$STALL:$PATH"; hash -r; RUN_TIMEOUT=1s run_binary "$bin" "$out.stdout" "$out.exit" )
-check "[$NAME] stalled before setsid: run_binary returns within the 1s budget, not the stall's 15s" yes \
-    "$( (( SECONDS - t0 <= 4 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+check "[$NAME] stalled before setsid: run_binary's 1s budget ends the job, not the stall's own 60s" no \
+    "$(ran_out "$STALL/ran-out")"
 check "[$NAME] stalled before setsid: run_binary records SIGKILL (137)" 137 "$(cat "$out.exit" 2>/dev/null)"
 check "[$NAME] stalled before setsid: run_binary's job is killed" gone "$(stalled)"
 pkill -KILL -f "stall-${TAG}/setsid" 2>/dev/null
@@ -344,10 +356,10 @@ ex="$SCRATCH/ex-stalled"
 mkdir -p "$ex"
 printf '[package]\nname = "stalled"\n' > "$ex/ritz.toml"
 printf 'exit 0\n' > "$ex/test.sh"
-t0=$SECONDS
+rm -f "$STALL/ran-out"
 ( PATH="$STALL:$PATH"; hash -r; TEST_SCRIPT_TIMEOUT=1 run_test_script "$ex" "$bin" ); r=$?
-check "[$NAME] stalled before setsid: run_test_script returns within the 1s budget, not the stall's 15s" yes \
-    "$( (( SECONDS - t0 <= 4 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+check "[$NAME] stalled before setsid: run_test_script's 1s budget ends the job, not the stall's own 60s" no \
+    "$(ran_out "$STALL/ran-out")"
 check "[$NAME] stalled before setsid: run_test_script reports SIGKILL (137)" 137 "$r"
 check "[$NAME] stalled before setsid: run_test_script's job is killed" gone "$(stalled)"
 pkill -KILL -f "stall-${TAG}/setsid" 2>/dev/null
@@ -359,14 +371,14 @@ pkill -KILL -f "stall-${TAG}/setsid" 2>/dev/null
 #    pass "matches" (returns 0) yet kills nothing, as a pass that killed the
 #    parent and missed the new child.  A single pass leaves the session
 #    alive; a sweep's next pass ends it.  In $( ) so the shadow stays there.
-{ setsid bash -c "sleep 15.${TAG}4 & exit 0" & s=$!; wait "$s"; } 2>/dev/null
-for _ in $(seq 50); do pgrep -fx "sleep 15\.${TAG}4" >/dev/null && break; sleep 0.02; done
+{ setsid bash -c "sleep 60.${TAG}4 & exit 0" & s=$!; wait "$s"; } 2>/dev/null
+for _ in $(seq 50); do pgrep -fx "sleep 60\.${TAG}4" >/dev/null && break; sleep 0.02; done
 check "[$NAME] kill_session: a pass that misses a late fork is followed by another" gone "$(
     missed=
     pkill() { [[ -n "$missed" ]] && { command pkill "$@"; return; }; missed=1; return 0; }
     kill_session "$s"
     alive 4)"
-pkill -KILL -fx "sleep 15\.${TAG}4" 2>/dev/null
+pkill -KILL -fx "sleep 60\.${TAG}4" 2>/dev/null
 
 if [[ "${ARGS[0]:-}" == "--as" ]]; then
     [[ $TESTS_FAILED -eq 0 ]]; exit

@@ -24,7 +24,9 @@
 #
 # Hermetic: a synthetic example in a temp dir, `sleep` as the forked child,
 # a 1s test.sh budget.  Each sleeper has a unique duration so pgrep can find
-# exactly it and nothing else on a shared host.
+# exactly it and nothing else on a shared host.  A test.sh that hangs
+# writes a marker if it runs to its own end, so "the budget ended it" is read
+# off that file, not off a clock: a busy host can lose seconds to its disk.
 #
 # Exit codes: 0 all assertions held, 1 otherwise.
 
@@ -138,12 +140,12 @@ for impl in "${IMPLS[@]}"; do
 
     # 3. test.sh times out with a forked child.
     d=$(make_example timed_out$IMPL "sleep ${TAG}${IMPL}3 &
-    sleep 15")
-    t0=$SECONDS
+    sleep 60
+    : > '$SCRATCH/ran-out0-$IMPL'")
     run_test_script "$d" "$BIN"
     rc=$?
-    check "[$NAME] timeout: returns within the 1s budget, not test.sh's 15s" yes \
-        "$( (( SECONDS - t0 <= 4 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+    check "[$NAME] timeout: the 1s budget ends it, not test.sh's own 60s" no \
+        "$([[ -e "$SCRATCH/ran-out0-$IMPL" ]] && echo yes || echo no)"
     check "[$NAME] timeout: reported as SIGKILL (137)" 137 "$rc"
     check "[$NAME] timeout: the forked child is killed" gone "$(alive ${IMPL}3)"
 
@@ -152,12 +154,12 @@ for impl in "${IMPLS[@]}"; do
     #    Only a session-wide kill reaches it.
     d=$(make_example own_pgrp$IMPL "set -m
     sleep ${TAG}${IMPL}4 &
-    sleep 15")
-    t0=$SECONDS
+    sleep 60
+    : > '$SCRATCH/ran-out1-$IMPL'")
     run_test_script "$d" "$BIN"
     rc=$?
-    check "[$NAME] own process group: returns within the 1s budget, not test.sh's 15s" yes \
-        "$( (( SECONDS - t0 <= 4 )) && echo yes || echo "no ($((SECONDS - t0))s)")"
+    check "[$NAME] own process group: the 1s budget ends it, not test.sh's own 60s" no \
+        "$([[ -e "$SCRATCH/ran-out1-$IMPL" ]] && echo yes || echo no)"
     check "[$NAME] own process group: timeout still reported as 137" 137 "$rc"
     check "[$NAME] own process group: the child is killed anyway" gone "$(alive ${IMPL}4)"
     PATH=$ORIG_PATH
