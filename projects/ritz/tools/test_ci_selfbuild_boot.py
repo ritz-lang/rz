@@ -148,7 +148,7 @@ def test_the_step_script_and_guest_keep_their_contract():
             "PACKAGE=projects/harland/system; BIN=netd", '--name "$BIN"',
             "netd-release)", "PROFILE=release",
             "$BIN$GUEST_PROFILE",
-            'GUEST_MEM="${GUEST_MEM:-2G}"', '-m "$GUEST_MEM"', "Free pages:", "-vga none",
+            'GUEST_MEM="${GUEST_MEM:-2G}"', '-m "$GUEST_MEM" "${PREALLOC[@]}"', "PREALLOC=(-mem-prealloc)", "Free pages:", "-vga none",
             "[exit] free pages low water", "PEAK_BUDGET_MIB",
             "tools/work_tree.sh", "work_tree_disk", "data.img", "drive=data",
             "[selfbuild] /src is read-only", '--goliath2 "$GOLIATH2"',

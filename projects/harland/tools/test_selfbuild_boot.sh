@@ -256,7 +256,13 @@ else
     echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
 fi
 started=$(date +%s)
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "$SMP" -m "$GUEST_MEM" \
+# Under KVM the guest's memory is allocated before it starts. Found on demand
+# instead, the host's search for a page stops the CPU that touched it, and the
+# guest counts that as its own stretch without a switch point: 59-143 ms on a
+# host short of free memory, 4-5 ms with it allocated. It is no steal time.
+PREALLOC=()
+[ "$ACCEL" = kvm ] && PREALLOC=(-mem-prealloc)
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "$SMP" -m "$GUEST_MEM" "${PREALLOC[@]}" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "file=$ESP_IMG,format=raw,if=none,id=esp" \

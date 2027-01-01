@@ -78,6 +78,8 @@ boot() {
     [ -f "$WORK/boot/selfbuild.log" ] && mv "$WORK/boot/selfbuild.log" "$KEEP/smp$1-$2.log"
     if [ "$rc" -ne 0 ]; then
         tail -n 60 "$out"
+        # The reasons come before the serial tail, which can fill those lines.
+        grep -aE "^(FAIL|SETUP ERROR)" "$out"
         echo "FAIL: the $1-CPU boot exited $rc"
         [ "$rc" -eq "$EXIT_SETUP" ] && exit "$EXIT_SETUP"
         exit 1
