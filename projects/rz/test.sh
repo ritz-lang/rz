@@ -1935,7 +1935,9 @@ summ() {
 import re, sys
 r = re.compile(r"^(?:  Σ |  🧪 |    [✓✗⏱] |PKG |📦 |⚠ |🎉 |✓ All |✗ Some tests failed|✗ Failed test: )")
 text = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
-out = [line for line in text.splitlines() if r.match(line)]
+# rz stamps the lines of a build of its own, rz0's build.py does not.
+lines = [re.sub(r"^\[\+\d+\.\d+s\] ", "", line) for line in text.splitlines()]
+out = [line for line in lines if r.match(line)]
 out = [re.sub(r"\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s)(?=\b)", "<T>", line) for line in out]
 sys.stdout.buffer.write(("\n".join(out) + ("\n" if out else "")).encode("utf-8", "surrogateescape"))
 PY
