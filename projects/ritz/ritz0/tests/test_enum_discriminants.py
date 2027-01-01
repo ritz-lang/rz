@@ -167,6 +167,61 @@ def test_as_integer(compiler, tmp_path):
     assert _run(compiler, tmp_path, AS_INT) == 42
 
 
+# An inline `if` operand: its type is the one its arms merge at, not one the
+# operand's own syntax names.
+IF_AS_INT = """\
+enum Errno: i64
+    Fault = -1
+    Inval = -2
+
+enum Plain
+    A
+    B
+    C
+
+fn pick(c: bool, e: Errno) -> i64
+    (if c then Errno.Inval else e) as i64
+
+fn narrow(c: bool, e: Errno) -> i32
+    (if c then Errno.Inval else e) as i32
+
+fn index(c: bool, p: Plain) -> i64
+    (if c then C else p) as i64
+
+fn nested(c: bool, d: bool, e: Errno) -> i64
+    (if c then (if d then Errno.Inval else e) else e) as i64
+
+fn same(c: bool, e: Errno) -> Errno
+    (if c then Errno.Inval else e) as Errno
+
+# The operand is an integer, whatever enum an `if` before it merged at.
+fn integer(c: bool, e: Errno, n: i64) -> i64
+    let before: Errno = if c then Errno.Inval else e
+    (if c then n else before as i64) as i64
+
+fn main() -> i32
+    if pick(true, Errno.Fault) != -2 or pick(false, Errno.Fault) != -1
+        return 1
+    if narrow(true, Errno.Fault) != -2 or narrow(false, Errno.Fault) != -1
+        return 2
+    if index(true, Plain.A) != 2 or index(false, Plain.B) != 1
+        return 3
+    if nested(true, true, Errno.Fault) != -2 or nested(true, false, Errno.Fault) != -1
+        return 4
+    if same(true, Errno.Fault) as i64 != -2 or same(false, Errno.Fault) as i64 != -1
+        return 5
+    if integer(true, Errno.Fault, 7) != 7 or integer(false, Errno.Fault, 7) != -1
+        return 6
+    42
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_if_operand_as_integer(compiler, tmp_path):
+    assert _run(compiler, tmp_path, IF_AS_INT) == 42
+
+
 # --- E.from ------------------------------------------------------------------
 
 FROM = """\
@@ -452,6 +507,27 @@ fn main() -> i32
     let s = Shape.Empty
     s as i32
 """, "cannot convert enum 'Shape' to an integer: variant 'Circle' carries data", "t.ritz:7"),
+    "cast_if_of_payload_enum": ("""\
+enum Shape
+    Circle(i64)
+    Empty
+
+fn pick(c: bool, s: Shape) -> i64
+    (if c then Shape.Empty else s) as i64
+
+fn main() -> i32
+    pick(true, Shape.Empty) as i32
+""", "cannot convert enum 'Shape' to an integer: variant 'Circle' carries data", "t.ritz:6:6"),
+    "cast_if_of_struct": ("""\
+struct Box
+    n: i64
+
+fn pick(c: bool, a: Box, b: Box) -> i64
+    (if c then a else b) as i64
+
+fn main() -> i32
+    pick(true, Box { n: 1 }, Box { n: 2 }) as i32
+""", "cannot cast struct `Box` to `i64`: a struct is not an integer", "t.ritz:5:6"),
     "from_without_repr": ("""\
 import ritzlib.option
 
