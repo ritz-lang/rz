@@ -67,6 +67,12 @@ fn out(x: u64)
 
 """
 
+# What a seed may leave out of its program, so one difference that a feature
+# always meets doesn't hide the others.
+FEATURES = ["nested", "generic", "generic-array", "tuple", "enum", "float", "const",
+            "negative-const", "trait", "method", "slice", "generic-fn", "array-ref",
+            "inline-if", "match"]
+
 INTS = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
 FLOATS = ["f32", "f64"]
 
@@ -148,6 +154,7 @@ class Program:
     traits: dict = field(default_factory=dict)    # trait method -> the types with an impl
     consts: list = field(default_factory=list)
     next: int = 0
+    has: set = field(default_factory=lambda: set(FEATURES))
 
     def name(self, prefix: str) -> str:
         self.next += 1
@@ -236,7 +243,7 @@ class Gen:
             made = self.call(t, depth)
             if made:
                 return made
-        if depth < 3 and self.chance(0.06):
+        if depth < 3 and "inline-if" in self.p.has and self.chance(0.06):
             return self.inline_if(t, depth)
         if is_int(t):
             return self.integer(t, depth)
@@ -261,6 +268,9 @@ class Gen:
             return f"{t.name}.{name}"
         return f"{t.name}.{name}(" + ", ".join(self.value(x, depth + 1) for x in payload) + ")"
 
+    def floats(self) -> list:
+        return FLOATS if "float" in self.p.has else []
+
     def inline_if(self, t, depth: int) -> str:
         return (f"(if {self.boolean(depth + 1)} then {self.value(t, depth + 1)} "
                 f"else {self.value(t, depth + 1)})")
@@ -284,7 +294,7 @@ class Gen:
         if kind < 10:
             op = self.pick(["+", "-", "*"]) if signed(t) else self.pick(["+", "*"])
             return f"(({a()} & 7) {op} ({a()} & 7))"
-        other = self.pick([x for x in INTS + FLOATS + ["bool"] if x != t])
+        other = self.pick([x for x in INTS + self.floats() + ["bool"] if x != t])
         return f"({self.value(other, depth + 1)} as {t})"
 
     def floating(self, t: str, depth: int) -> str:
@@ -302,7 +312,7 @@ class Gen:
             return self.literal("bool")
         kind = self.rng.randrange(8)
         if kind < 5:
-            t = self.pick(INTS + FLOATS)
+            t = self.pick(INTS + self.floats())
             op = self.pick(["==", "!=", "<", "<=", ">", ">="])
             return f"({self.value(t, depth + 1)} {op} {self.value(t, depth + 1)})"
         if kind < 6:
@@ -400,7 +410,7 @@ class Gen:
                 self.show(f"{path}.{i}", x)
         elif isinstance(t, Array):
             if self.chance(0.5):
-                at = self.p.name("i")
+                at = self.p.name("at")
                 self.emit(f"for {at} in 0..{t.n}")
                 self.depth += 1
                 self.show(f"{path}[{at}]", t.of)
@@ -455,7 +465,7 @@ class Gen:
                 self.emit("else")
                 self.block(self.rng.randrange(1, 3))
         elif kind < 68:
-            at = self.p.name("i")
+            at = self.p.name("at")
             lo = self.rng.randrange(0, 3)
             self.emit(f"for {at} in {lo}..{self.pick(['', '='])}{lo + self.rng.randrange(0, 5)}")
             self.vars.append(Var(at, "i64", False))
@@ -483,7 +493,7 @@ class Gen:
                 self.match(path, t, lambda: self.chance(0.4) and self.assign())
             else:
                 self.assign()
-        elif kind < 88:
+        elif kind < 88 and "match" in self.p.has:
             self.match_int()
         elif kind < 92:
             self.lend()
@@ -523,7 +533,7 @@ class Gen:
             return self.assign()
         path, t = self.pick(arrays)
         x = self.p.name("x")
-        sliced = self.chance(0.4) and not isinstance(t.of, Tuple)
+        sliced = "slice" in self.p.has and self.chance(0.4) and not isinstance(t.of, Tuple)
         if sliced:
             self.emit("if true")
             self.depth += 1
@@ -578,29 +588,35 @@ def is_scalar(t) -> bool:
     return isinstance(t, str)
 
 
-def scalar(rng) -> str:
-    return rng.choice(INTS * 3 + FLOATS * 2 + ["bool"] * 2)
+def scalar(p: Program, rng) -> str:
+    floats = FLOATS if "float" in p.has else []
+    return rng.choice(INTS * 3 + floats * 2 + ["bool"] * 2)
 
 
 def any_type(p: Program, rng, depth: int = 0):
     kind = rng.randrange(20)
     if kind < 9 or depth > 1:
-        return scalar(rng)
+        return scalar(p, rng)
     if kind < 12:
-        return Array(rng.randrange(1, 5), any_type(p, rng, depth + 1))
-    if kind < 13:
+        of = any_type(p, rng, depth + 1)
+        if isinstance(of, Array) and "nested" not in p.has:
+            of = of.of
+        return Array(rng.randrange(1, 5), of)
+    if kind < 13 and "tuple" in p.has:
         return Tuple((any_type(p, rng, 2), any_type(p, rng, 2)))
     if kind < 15 and p.generics:
         return instance(p, rng)
     if kind < 17 and p.enums:
         return rng.choice(p.enums)
-    return rng.choice(p.structs) if p.structs else scalar(rng)
+    return rng.choice(p.structs) if p.structs else scalar(p, rng)
 
 
 def instance(p: Program, rng) -> Struct:
     name, params, fields = rng.choice(p.generics)
-    args = {x: rng.choice([scalar(rng), scalar(rng), Array(2, scalar(rng))]
-                          + p.structs[:1]) for x in params}
+    some = [scalar(p, rng), scalar(p, rng)] + p.structs[:1]
+    if "generic-array" in p.has:
+        some.append(Array(2, scalar(p, rng)))
+    args = {x: rng.choice(some) for x in params}
 
     def at(t):
         if isinstance(t, Array):
@@ -620,11 +636,11 @@ def declare_types(p: Program):
             w(f"    {f}: {t}")
         w("")
         p.structs.append(Struct(name, fields))
-    for _ in range(rng.randrange(0, 3)):
+    for _ in range(rng.randrange(0, 3) if "generic" in p.has else 0):
         name, params = p.name("G"), ["T", "U"][:rng.randrange(1, 3)]
         fields = []
         for i in range(rng.randrange(1, 4)):
-            t = rng.choice(params + params + [scalar(rng)])
+            t = rng.choice(params + params + [scalar(p, rng)])
             fields.append((f"g{i}", Array(rng.randrange(1, 4), t) if rng.random() < 0.3 else t))
         for x in params:
             if not any(x == t or isinstance(t, Array) and t.of == x for _, t in fields):
@@ -634,7 +650,7 @@ def declare_types(p: Program):
             w(f"    {f}: {t}")
         w("")
         p.generics.append((name, params, fields))
-    for _ in range(rng.randrange(1, 3)):
+    for _ in range(rng.randrange(1, 3) if "enum" in p.has else 0):
         name = p.name("E")
         variants = tuple((p.name("V"), tuple(payload_type(p, rng)
                                               for _ in range(rng.randrange(0, 3))))
@@ -667,6 +683,8 @@ def declare_fns(p: Program):
     for _ in range(rng.randrange(1, 5)):
         params = [(rng.choice(["", "", "@", "@&"]), any_type(p, rng))
                   for _ in range(rng.randrange(1, 4))]
+        if "array-ref" not in p.has:
+            params = [("" if isinstance(t, Array) else r, t) for r, t in params]
         fn = Fn(p.name("fn"), params, any_type(p, rng))
         g = Gen(p, fn.ret)
         g.vars = [Var(p.name("p"), t, r == "@&", r) for r, t in params]
@@ -678,12 +696,12 @@ def declare_fns(p: Program):
             g.emit(f"    return {g.value(fn.ret, 1)}")
         finish(p, f"fn {fn.name}({head}) -> {fn.ret}", g, g.value(fn.ret, 1))
         p.fns.append(fn)
-    if rng.random() < 0.6:
+    if "generic-fn" in p.has:
         generic_fn(p)
     for s in p.structs:
-        if rng.random() < 0.7:
+        if "method" in p.has:
             methods(p, s)
-    if rng.random() < 0.6:
+    if "trait" in p.has:
         trait(p)
 
 
@@ -734,11 +752,14 @@ def trait(p: Program):
 def program(seed: int) -> str:
     """The program `seed` names."""
     p = Program(random.Random(seed))
+    p.has = {x for x in FEATURES if p.rng.random() < 0.5}
     declare_types(p)
-    for _ in range(p.rng.randrange(0, 3)):
+    for _ in range(p.rng.randrange(1, 3) if "const" in p.has else 0):
         t = p.rng.choice(INTS)
         name = p.name("K")
         value = Gen(p).literal(t, True).strip("()")
+        if "negative-const" not in p.has:
+            value = value.lstrip("-")
         p.lines += [f"const {name}: {t} = {value}", ""]
         p.consts.append(Var(name, t, False))
     declare_fns(p)
@@ -878,11 +899,12 @@ def simpler(line: str):
 def reduce(source: str, work: Path, opt: str, seconds: float = 120) -> str:
     """The smallest program found whose signature is `source`'s."""
     want, end = signature(verdicts(source, work, opt)), time.time() + seconds
-    lines = source.splitlines()
+    head = PRELUDE if source.startswith(PRELUDE) else ""
+    lines = source[len(head):].splitlines()
 
     def keeps(candidate: list) -> bool:
         return (time.time() < end
-                and signature(verdicts("\n".join(candidate) + "\n", work, opt)) == want)
+                and signature(verdicts(head + "\n".join(candidate) + "\n", work, opt)) == want)
 
     changed = True
     while changed and time.time() < end:
@@ -908,7 +930,7 @@ def reduce(source: str, work: Path, opt: str, seconds: float = 120) -> str:
                     if new != lines[i] and keeps(t):
                         lines, changed, again = t, True, True
                         break
-    return "\n".join(lines) + "\n"
+    return head + "\n".join(lines) + "\n"
 
 
 # --- Campaign ---------------------------------------------------------------
