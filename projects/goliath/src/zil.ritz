@@ -72,9 +72,10 @@ pub enum LogError
     Failed                  # a log write failed: nothing more is logged until a commit
 
 # A record in the buffer, encoded, and the group whose change it describes.
+# A write's holds its data, sealed or not on the device.
 struct Pending
     txg: u64
-    bytes: Vec<u8>
+    bytes: SecretBytes
 
 # The log of one pool's dataset: where its chain continues, the blocks it
 # holds and the records not yet written.
@@ -142,10 +143,14 @@ impl IntentLog
 
     # Zero the records buffered and forget them: the log writes nothing more.
     pub fn wipe(self: @&IntentLog)
-        for i in 0..self.pending.len()
-            let bytes: [u8] = self.pending[i].bytes[0..self.pending[i].bytes.len()]
-            bytes.secure_zero()
         *self = IntentLog.detached()
+
+    # Zero the records buffered where they lie, allocating and freeing
+    # nothing: for a machine that is ending. Nothing may write the log after.
+    pub fn wipe_in_place(self: @&IntentLog)
+        self.failed = true
+        for i in 0..self.pending.len()
+            self.pending[i].bytes.view().secure_zero()
 
     # Records buffered and not yet written to the log.
     pub fn pending_records(self: @IntentLog) -> i64
@@ -192,10 +197,10 @@ impl IntentLog
     # Buffer a record of group `txg`. The first record of a later group
     # follows the GroupClosed of the group before it, which is dropped with
     # that group's records if the group commits before they are written.
-    fn push(self: @&IntentLog, txg: u64, bytes: Vec<u8>) -> Result<(), LogError>
+    fn push(self: @&IntentLog, txg: u64, bytes: SecretBytes) -> Result<(), LogError>
         if self.stream_txg != 0 and txg > self.stream_txg
             let entry: LogEntry = LogEntry.GroupClosed
-            let closed: Vec<u8> = encoded(self.stream_txg, @entry)?
+            let closed: SecretBytes = encoded(self.stream_txg, @entry)?
             self.pending_bytes += closed.len()
             self.pending.push(Pending { txg: self.stream_txg, bytes: closed })
         self.stream_txg = txg
@@ -217,16 +222,16 @@ impl IntentLog
         while newest_first.len() > 0
             self.pending.push(newest_first.pop())
 
-fn encoded(txg: u64, entry: @LogEntry) -> Result<Vec<u8>, LogError>
-    var out: Vec<u8> = vec_zeroed<u8>(entry.size())
-    match entry.encode(txg, out[0..out.len()])
+fn encoded(txg: u64, entry: @LogEntry) -> Result<SecretBytes, LogError>
+    let out: SecretBytes = SecretBytes.zeroed(entry.size())
+    match entry.encode(txg, out.view())
         Ok(_) => Ok(out)
         Err(why) => Err(LogError.Format(why))
 
 # The records of `op` in group `txg`: one, or a write cut into pieces that
 # each fit a block. A write of no bytes changes nothing and has none.
-fn records_of(txg: u64, op: @LogOp) -> Result<Vec<Vec<u8>>, LogError>
-    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+fn records_of(txg: u64, op: @LogOp) -> Result<Vec<SecretBytes>, LogError>
+    var out: Vec<SecretBytes> = vec_new<SecretBytes>()
     match write_of(op)
         Some(w) =>
             var done: i64 = 0
@@ -328,10 +333,10 @@ pub fn log_run<D: NodeStore + RootSink + RecordStore, A: Space, H: NameHash>(
     op: @LogOp,
 ) -> Result<(), LogError>
     let txg: u64 = g.open_txg()
-    var records: Vec<Vec<u8>> = records_of(txg, op)?
+    var records: Vec<SecretBytes> = records_of(txg, op)?
     log_apply(g, h, op)?
     for i in 0..records.len()
-        log.push(txg, records[i].take())?
+        log.push(txg, records.replace(i, SecretBytes.empty()))?
     Ok(())
 
 # Make every operation run so far durable: write the buffer as one batch and
@@ -375,15 +380,16 @@ pub fn log_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
 ) -> Result<(), LogError>
     let batch: u64 = log.batch +% 1
-    var payload: Vec<u8> = vec_zeroed<u8>(LOG_RECORDS_MAX)
+    let buf: SecretBytes = SecretBytes.zeroed(LOG_RECORDS_MAX)
+    let payload: [u8] = buf.view()
     var i: i64 = 0
     while i < log.pending.len()
         var used: i64 = 0
         while i < log.pending.len() and used + log.pending[i].bytes.len() <= LOG_RECORDS_MAX
-            let rec: @Vec<u8> = @log.pending[i].bytes
-            let room: [u8] = payload[used..used + rec.len()]
-            room.copy_from(rec[0..rec.len()])
-            used += rec.len()
+            let rec: [u8] = log.pending[i].bytes.view()
+            let room: [u8] = payload[used..used + rec.len]
+            room.copy_from(rec)
+            used += rec.len
             i += 1
         let part: BatchPart = if i == log.pending.len() then BatchPart.Last else BatchPart.Inner
         write_block(log, g, batch, part, payload[0..used])?

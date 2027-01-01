@@ -18,7 +18,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.secret_bytes { SecretBytes }
 import ritzlib.span { span_from_strview }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_with_cap }
 import ritzlib.strview { StrView }
 import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
 import cryptosec.crypto_error { CryptoError }
@@ -44,10 +44,15 @@ pub struct Collected
     moved: i64
     dropped: i64
 
+# Room in a delivered path past its directory and the entry's name: a slash,
+# `drop.` and DROP_SEQ_MAX in decimal. A path that grew would leave the name
+# in freed memory.
+const SUFFIX_ROOM: i64 = 24
+
 # One staged entry, opened.
 struct Opened
-    name: Vec<u8>
-    bytes: Vec<u8>
+    name: SecretBytes
+    bytes: SecretBytes
 
 # Make `v` a drop box: a new drop key pair, its private half wrapped under
 # `key`, the dataset's loaded key (WrongKey otherwise). The public half,
@@ -200,9 +205,32 @@ pub fn drop_put<D: NodeStore + RootSink + RecordStore + CopySource, A: Space, R:
         edit.put(@part_at, sealed_view)
     via_volume<()>(v.share_change(edit))
 
+# Where part `p` of an entry of `size` bytes ends in them.
+fn part_end(p: i64, size: i64) -> i64
+    let whole: i64 = (p + 1) * DROP_PART_BYTES
+    if whole < size then whole else size
+
+# True when all `parts` parts of the staged entry `seq`, `size` bytes, are
+# there, each of the length it must have.
+fn parts_staged<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
+    v: @&Volume<D, A>,
+    seq: u64,
+    parts: i64,
+    size: i64,
+) -> Result<bool, ShareError>
+    for p in 0..parts
+        let key: [17]u8 = drop_entry_key(seq, (p + 1) as u64)
+        match via_volume<Option<SecretBytes>>(v.share_item(@key))?
+            Some(sealed) =>
+                if sealed.len() != part_end(p, size) - p * DROP_PART_BYTES + TAG_LEN
+                    return Ok(false)
+            None => return Ok(false)
+    Ok(true)
+
 # Open the staged entry `seq`, whose head is `head`, with the drop key; None
-# when it does not decode or does not open. The bytes grow a part at a
-# time as each opens, so a head's claimed size allocates nothing by itself.
+# when it does not decode or does not open. Memory is taken for the bytes
+# only once every part is found at its length, so a head's claimed size
+# allocates nothing by itself.
 fn open_entry<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     v: @&Volume<D, A>,
     drop: @X25519Secret,
@@ -229,33 +257,35 @@ fn open_entry<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     if open_sealed(drop, key_aad[0..key_aad.len()], head.slice(box_at, name_at), raw_view).is_err()
         return Ok(None)
     let cipher: ChaCha20Poly1305 = entry_cipher(raw_view)
-    var name: Vec<u8> = vec_zeroed<u8>(name_len)
+    let name: SecretBytes = SecretBytes.zeroed(name_len)
     let name_aad: Vec<u8> = seq_aad(DROP_NAME_AAD, seq, head.to(DROP_HEAD_FIXED))
     let name_ct: [u8] = head.slice(name_at, head.len - TAG_LEN)
     let name_ad: [u8] = name_aad[0..name_aad.len()]
-    if cipher.open(part_nonce(0), name_ad, name_ct, tag_of(head), name[0..name_len]).is_err()
+    if cipher.open(part_nonce(0), name_ad, name_ct, tag_of(head), name.view()).is_err()
         return Ok(None)
-    var bytes: Vec<u8> = vec_new<u8>()
-    var chunk: Vec<u8> = vec_zeroed<u8>(DROP_PART_BYTES)
+    let end: i64 = size as i64
+    if not parts_staged(v, seq, parts, end)?
+        return Ok(None)
+    let bytes: SecretBytes = SecretBytes.zeroed(end)
+    if bytes.len() != end
+        return Err(ShareError.TooLarge(end))
     let part_aad: Vec<u8> = seq_aad(DROP_PART_AAD, seq, head.to(0))
     let part_ad: [u8] = part_aad[0..part_aad.len()]
-    let end: i64 = size as i64
     for p in 0..parts
         let key: [17]u8 = drop_entry_key(seq, (p + 1) as u64)
         let sealed: SecretBytes = match via_volume<Option<SecretBytes>>(v.share_item(@key))?
             Some(found) => found
             None => return Ok(None)
         let lo: i64 = p * DROP_PART_BYTES
-        let hi: i64 = if lo + DROP_PART_BYTES < end then lo + DROP_PART_BYTES else end
+        let hi: i64 = part_end(p, end)
         if sealed.len() != hi - lo + TAG_LEN
             return Ok(None)
         let sealed_view: [u8] = sealed.view()
-        let plain: [u8] = chunk[0..hi - lo]
+        let plain: [u8] = bytes.view().slice(lo, hi)
         let nonce: [12]u8 = part_nonce((p + 1) as u32)
         let ct: [u8] = sealed_view.to(hi - lo)
         if cipher.open(nonce, part_ad, ct, tag_of(sealed_view), plain).is_err()
             return Ok(None)
-        bytes.push_span(plain)
     Ok(Some(Opened { name: name, bytes: bytes }))
 
 # Move every staged entry of the drop box `v` into the directory `dir` and
@@ -329,12 +359,13 @@ fn deliver<D: NodeStore + RootSink + RecordStore + CopySource, A: Space>(
     seq: u64,
     now: i64,
 ) -> Result<(), ShareError>
-    var path: String = string_new()
+    var path: String = string_with_cap(dir.len() + entry.name.len() + SUFFIX_ROOM)
+    defer path.secure_clear()
     path.push_str(dir)
     path.push('/')
-    let data: [u8] = entry.bytes[0..entry.bytes.len()]
-    if name_ok(entry.name[0..entry.name.len()])
-        path.push_str(entry.name.as_view())
+    let data: [u8] = entry.bytes.view()
+    if name_ok(entry.name.view())
+        path.push_str(entry.name.view().as_strview())
         match v.write(path.as_view(), data, None, true, now)
             Ok(_) => return Ok(())
             Err(why) =>
