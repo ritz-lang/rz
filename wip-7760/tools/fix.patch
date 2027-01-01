@@ -1,0 +1,409 @@
+diff --git a/projects/harland/docs/SMP_USER.md b/projects/harland/docs/SMP_USER.md
+index 316d91aa8..d65b5f507 100644
+--- a/projects/harland/docs/SMP_USER.md
++++ b/projects/harland/docs/SMP_USER.md
+@@ -130,7 +130,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
+ | NetPublishAsync (236) | posts a one-way, no-reply message to the BSP's mailbox (`sync/mbox.ritz MBOX_NET_PUBLISH`, AGAST #6076) and returns; touches no Net-seat row itself, below |
+ | VcpuRun | an SVM run stays on the caller's CPU, its home: host interrupts and NMIs exit the guest (INTR/NMI intercepts, V_INTR_MASKING) and are taken in a host interrupt window, and the guest's registers and SIMD state are kept per vCPU. A vector for the guest (VcpuInject, its VmTimer, a sibling's VmIpi) goes in only when the guest can take an interrupt (RFLAGS.IF set, no sti or mov ss shadow, `vm/inject.ritz`); until then it stays pending and the entry asks for the guest's interrupt window (SVM V_IRQ with the VINTR intercept, VMX interrupt-window exiting). An event an exit cut short and an exception go in at once. A VMX run moves to the BSP itself. A run that shares its CPU (second argument 1, ritzlib `vcpu_run_shared`) returns Again, after a yield, when another process or a mailbox message wants the CPU, at a host-interrupt exit or in a timer halt, as a runner leaves its CPU; under TCG it is refused (NoDev) on the BSP when APs are started. Per-CPU host save pages, `g_vm_lock` over the slot tables, and a running vCPU's slot and VM are not freed under it (`vm/svm.ritz`) |
+ | VmTimer | arms the timer of the caller's own vCPU, found by the caller's hypercall record |
+-| VcpuStart | moves its own vCPU's run word (a CAS) and names its runner CPU under `g_vm_lock`, then kicks that CPU. A hypercall the vCPU parked on runs as a hypercall does: forwarded unless `SYS_LOCAL` |
++| VcpuStart | moves its own vCPU's run word (a CAS) and names its runner CPU under `g_vm_lock`, then kicks that CPU. A hypercall the vCPU parked on runs as a hypercall does: forwarded unless `SYS_LOCAL`. A clock any CPU reads is no such call: the runner answers it in place (`vm/svm.ritz runner_clock`) |
+ | VcpuWait | reads its own VM's run words under `g_vm_lock`, then blocks on its own state word (`BLOCK_VCPU`); a runner's wake is the lock-free CAS of §4. Each call it serves is VcpuStart's. Mode 1 looks without blocking; its owner then blocks in ShmWait (`BLOCK_WAIT`), and a runner wakes either state word |
+ | DeviceFreeze | its own cap table, the devices' table (`drivers/device_table.ritz`): fields written only at boot, an atomic load of the device's owner word and an atomic store of its frozen word, and its log line under `klog_lock`. A live swap's blackout starts at this call (NETD_LIVE_SWAP.md section 3), so it must not wait for the BSP |
+ | FbEpoch, FbPresent | the display session's pointer path, which must not wait for the BSP: a build keeps the BSP in long calls it cannot leave (an exec, an exit's teardown, a pool open), and a forward waits them out. FbEpoch reads the console's owner count and map count under the console's own lock (`drivers/display/fbcon.ritz`). FbPresent checks the display owner under that lock, then posts the flip and waits for the device's answers under `g_gpu_lock`, which the BSP's tick only tries; frame memory is the BSP's, and only a mode change (`virtio_gpu_follow`) touches it |
+diff --git a/projects/harland/docs/SYSTEM.md b/projects/harland/docs/SYSTEM.md
+index 79101ef93..b6561ac59 100644
+--- a/projects/harland/docs/SYSTEM.md
++++ b/projects/harland/docs/SYSTEM.md
+@@ -234,7 +234,9 @@ serve, parks it; the owner's `VcpuWait` serves the call and reports the halt, an
+ `VmTimer`, `VmIpi` (inject into a sibling vCPU, kicking its CPU; like every injected
+ vector it waits for the guest's IF) and `VmIdle` (sleep until one comes; it returns at
+ once while one is pending, so an idle loop sets IF to take it) are served on the vCPU's
+-own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
++own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI). So is a
++`ClockGettime` of the wall or a monotonic clock: a guest kernel reads it with its locks
++held, and the owner may be busy with a sibling's call (`vm-runner-clock`).
+ `VcpuIrq` binds a device interrupt the owner holds to a vCPU: each one goes in the same
+ way (`lx run --net vf`, `tools/test_lx_vf_boot.sh`).
+ lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
+diff --git a/projects/harland/kernel/src/postinit.ritz b/projects/harland/kernel/src/postinit.ritz
+index 8576cec5b..799be5aa0 100644
+--- a/projects/harland/kernel/src/postinit.ritz
++++ b/projects/harland/kernel/src/postinit.ritz
+@@ -112,6 +112,7 @@ import arch.x86_64.cpu_map { num_cpus }
+ import vm.smp {
+     vm_smp_fits, vm_smp_boot_test, vm_smp_intr_boot_test, vm_ap_timer_boot_test,
+     vm_runner_boot_test, vm_runner_stop_boot_test, vm_runner_wake_boot_test, vm_masked_boot_test,
++    vm_runner_clock_boot_test,
+     vm_hlt_iret_boot_test, vm_rdtscp_boot_test,
+ }
+ import vm.probe { vm_contain_boot_test }
+@@ -3277,6 +3278,7 @@ fn vm_process_tests()
+         boot_test_result("vm-runner-stop", vm_runner_stop_boot_test())
+         boot_test_result("vm-runner-wake", vm_runner_wake_boot_test())
+         boot_test_result("vm-runner", vm_runner_boot_test())
++        boot_test_result("vm-runner-clock", vm_runner_clock_boot_test())
+ 
+ # Run `tests` as pid 1, on its own kernel stack: the boot stack is not
+ # mapped in a child's page table. Pid 1 is gone again afterwards, as run_init
+diff --git a/projects/harland/kernel/src/syscall/runtime/time.ritz b/projects/harland/kernel/src/syscall/runtime/time.ritz
+index 9affa50c5..f68749b35 100644
+--- a/projects/harland/kernel/src/syscall/runtime/time.ritz
++++ b/projects/harland/kernel/src/syscall/runtime/time.ritz
+@@ -62,27 +62,26 @@ pub fn timespec_sleep_us(ts: Timespec) -> Option<u64>
+         return None
+     Some(ts.tv_sec as u64 * 1000000 + (ts.tv_nsec as u64 + NS_PER_US - 1) / NS_PER_US)
+ 
+-# What the caller's clock `clock_id` reads now, in nanoseconds, but for the
+-# wall clock; None for a clock this kernel does not keep.
+-fn clock_now_ns(clock_id: u64) -> Option<u64>
+-    if clock_is_cpu_time(clock_id)
+-        return Some(proc_own_cpu_ns_now(proc_current_slot()))
++# What `clock_id` reads now on any CPU and for any caller, in nanoseconds:
++# the TSC, and for CLOCK_REALTIME the wall clock's atomic offset word
++# (drivers/rtc.ritz). None for a CPU-time clock, a clock this kernel does not
++# keep, and a wall clock not set yet.
++pub fn shared_clock_ns(clock_id: u64) -> Option<u64>
++    if clock_id == ClockId.Realtime as u64
++        return realtime_ns_now()
+     if clock_is_monotonic(clock_id)
+         return Some(time_ns())
+     None
+ 
++# What the caller's `clock_id` reads now, in nanoseconds.
++fn clock_now_ns(clock_id: u64) -> Option<u64>
++    if clock_is_cpu_time(clock_id)
++        return Some(proc_own_cpu_ns_now(proc_current_slot()))
++    shared_clock_ns(clock_id)
++
+ # clock_gettime(clock_id, *Timespec): the caller's page table is loaded.
+-# Runs on the calling CPU for every id: the TSC, and for CLOCK_REALTIME
+-# the wall clock's atomic offset word (drivers/rtc.ritz).
++# Runs on the calling CPU for every id.
+ pub fn sys_clock_gettime_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+-    if rdi == ClockId.Realtime as u64
+-        let wall_ns: u64 = match realtime_ns_now()
+-            Some(ns) => ns
+-            None => return Errno.Inval as i64
+-        if uptr_check_write(rsi as *u8, sizeof(Timespec) as u64) != 0
+-            return Errno.Fault as i64
+-        user_store(rsi as *Timespec, timespec_from_ns(wall_ns))
+-        return 0
+     let ns: u64 = match clock_now_ns(rdi)
+         Some(n) => n
+         None => return Errno.Inval as i64
+diff --git a/projects/harland/kernel/src/vm/guest.ritz b/projects/harland/kernel/src/vm/guest.ritz
+index 1415f197f..a2609e036 100644
+--- a/projects/harland/kernel/src/vm/guest.ritz
++++ b/projects/harland/kernel/src/vm/guest.ritz
+@@ -608,6 +608,35 @@ pub fn guest_write_rdtscp_page(page: [u8], gpa: u64) -> bool
+     put_gate(page, GUEST_IDT_AT + VECTOR_UD * 8, (gpa + (GUEST_IRQ_AT as u64)) as u32)
+     before and after and at == RDTSCP_HALT_AT + 1 and irq == GUEST_IRQ_AT + 6
+ 
++# The clock guest: read CLOCK_MONOTONIC into GUEST_CLOCK_TIME_AT, count that
++# at GUEST_CLOCK_COUNT_AT, then read CLOCK_THREAD_CPUTIME_ID the same way and
++# halt with its result in eax. The first is a clock any CPU reads; the
++# second is its owner's own time.
++pub const GUEST_SYS_CLOCK_READ: u32 = 0x502
++pub const GUEST_CLOCK_COUNT_AT: i64 = GUEST_TEXT_AT
++pub const GUEST_CLOCK_TIME_AT: i64 = GUEST_TEXT_AT + 8
++const GUEST_CLOCKS: [2]u32 = [1, 3]
++
++# Fill `page` with the clock guest. False when `page` is short or `gpa`
++# cannot hold it.
++pub fn guest_write_clock_page(page: [u8], gpa: u64, op: u8) -> bool
++    if page.len < PAGE or not fits(gpa)
++        return false
++    page.zero()
++    var at: i64 = 0
++    for clock in GUEST_CLOCKS
++        at = put_mov(page, at, REG_EAX, GUEST_SYS_CLOCK_READ)
++        at = put_mov(page, at, REG_EDI, clock)
++        at = put_mov(page, at, REG_ESI, (gpa + (GUEST_CLOCK_TIME_AT as u64)) as u32)
++        at = put_hyper(page, at, op)
++        put(page, at, OP_INC_MEM[0])
++        put(page, at + 1, OP_INC_MEM[1])
++        put_u32(page, at + 2, (gpa + (GUEST_CLOCK_COUNT_AT as u64)) as u32)
++        at += 6
++    at = put_hlt(page, at)
++    put_tables(page, gpa)
++    at <= GUEST_IRQ_AT
++
+ # The probe guest: load eax, ecx and edx, run one instruction sequence the
+ # host must contain, store eax at GUEST_PROBE_EAX_AT and halt with
+ # GUEST_PROBE_RAN in eax. A #UD or a #GP halts with a marker of its own
+diff --git a/projects/harland/kernel/src/vm/map.ritz b/projects/harland/kernel/src/vm/map.ritz
+index 6066c752b..0c90f0201 100644
+--- a/projects/harland/kernel/src/vm/map.ritz
++++ b/projects/harland/kernel/src/vm/map.ritz
+@@ -399,3 +399,12 @@ impl NptPages
+         if reached.levels < NPT_LEVELS
+             return 0
+         NptPages.word(reached.base, npt_slot(gpa, NPT_LEAF_SHIFT))
++
++    # The host physical address of guest byte `gpa`, in memory an SVM guest
++    # can write. None for a page with no leaf yet, a read-only one, or a
++    # device's registers.
++    pub fn writable_at(self: @NptPages, gpa: u64) -> Option<u64>
++        let leaf: u64 = self.leaf(gpa)
++        if (leaf & (NPT_PRESENT | LEAF_WRITE | NPT_UNCACHED)) != (NPT_PRESENT | LEAF_WRITE)
++            return None
++        Some((leaf & NPT_ADDR) | (gpa & (VM_PAGE - 1)))
+diff --git a/projects/harland/kernel/src/vm/smp.ritz b/projects/harland/kernel/src/vm/smp.ritz
+index 110ae7a3f..8fd4339ee 100644
+--- a/projects/harland/kernel/src/vm/smp.ritz
++++ b/projects/harland/kernel/src/vm/smp.ritz
+@@ -39,7 +39,7 @@ import arch.x86_64.apcall {
+ }
+ import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
+ import arch.x86_64.percpu { cpu_index }
+-import arch.x86_64.tsc { deadline_after_us, deadline_passed }
++import arch.x86_64.tsc { deadline_after_us, deadline_passed, time_ns }
+ import io { cpu_pause }
+ import klog { klog, klog_dec }
+ import proc.sched { sched_start, sched_stop }
+@@ -53,7 +53,7 @@ import vm.guest {
+     GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
+     GUEST_MASKED_SPINS, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
+     GUEST_BUSY_TOOK_AT, GUEST_BUSY_STOP_AT, GUEST_RDTSCP_ABSENT, GUEST_RDTSCP_RAN,
+-    GUEST_RDTSCP_FAULTED,
++    GUEST_RDTSCP_FAULTED, GUEST_CLOCK_COUNT_AT, GUEST_CLOCK_TIME_AT,
+ }
+ import vm.smp_guest {
+     GUEST_GPA, USER_BSP, USER_AP, ROUNDS, PING_ROUNDS, SmpError, GuestKind, SmpGuest, first_ap,
+@@ -645,10 +645,62 @@ pub fn vm_runner_wake_boot_test() -> bool
+             e.report()
+             false
+ 
+-# Wait until the ping count reaches `turns`, or KICK_WAIT_US go by.
+-fn count_reaches(guest: @SmpGuest, turns: u32) -> bool
++const NS_PER_S: u64 = 1000000000
++
++# The time the clock guest last stored, in nanoseconds.
++fn guest_time_ns(guest: @SmpGuest) -> u64
++    let stored: *u64 = guest.word(GUEST_CLOCK_TIME_AT) as *u64
++    *stored * NS_PER_S + *(stored + 1)
++
++# The clock guest, started, with an owner that serves it nothing until its
++# first read is counted: a monotonic read needs no owner. Its CPU-time read
++# then parks it for the owner, who serves it on the way to the halt.
++fn read_clocks(guest: @SmpGuest) -> Result<(), SmpError>
++    let before: u64 = time_ns()
++    match runner_start(guest.vcpu)
++        Ok(_) => pass
++        Err(e) => return Err(SmpError.Run("start", e as i64))
++    if not word_reaches(guest, GUEST_CLOCK_COUNT_AT, 1)
++        return Err(SmpError.ClockParked)
++    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
++    while not runner_has_news(guest.vm) and not deadline_passed(deadline)
++        cpu_pause()
++    if atomic_load(guest.word(GUEST_CLOCK_COUNT_AT)) != 1
++        return Err(SmpError.ClockAlone)
++    if not (before <= guest_time_ns(guest) <= time_ns())
++        return Err(SmpError.ClockOff)
++    match look_for_halt(guest.vm)
++        Ok(_) => pass
++        Err(e) => return Err(SmpError.Run("no halt after the clock reads", e as i64))
++    match vcpu_rax(guest.vcpu).unwrap_or(-1)
++        0 => Ok(())
++        code => Err(SmpError.Run("a CPU-time read", code))
++
++fn clock_test() -> Result<(), SmpError>
++    match first_ap()
++        Some(_) => pass
++        None => return Err(SmpError.NoAp)
++    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Clock)?
++    let done: Result<(), SmpError> = read_clocks(@guest)
++    guest.end()
++    done
++
++# A started vCPU reads the monotonic clock on its own CPU, whatever its
++# owner is doing, and its owner's CPU time only through the owner. Needs SVM
++# and a started AP.
++pub fn vm_runner_clock_boot_test() -> bool
++    match clock_test()
++        Ok(_) =>
++            klog("[vm-runner] a started vCPU read the clock without its owner\n")
++            true
++        Err(e) =>
++            e.report()
++            false
++
++# Wait until the guest's word at `at` reaches `count`, or KICK_WAIT_US go by.
++fn word_reaches(guest: @SmpGuest, at: i64, count: u32) -> bool
+     let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+-    while atomic_load(guest.word(GUEST_PING_COUNT_AT)) < turns
++    while atomic_load(guest.word(at)) < count
+         if deadline_passed(deadline)
+             return false
+         cpu_pause()
+@@ -658,7 +710,7 @@ fn count_reaches(guest: @SmpGuest, turns: u32) -> bool
+ # ends them, waits for their runners to leave, and takes their slots.
+ fn stop_pair(guest: @SmpGuest) -> Result<(), SmpError>
+     let vcpus: [2]i64 = start_pair(guest)?
+-    if not count_reaches(guest, STOP_TURNS)
++    if not word_reaches(guest, GUEST_PING_COUNT_AT, STOP_TURNS)
+         return Err(SmpError.NoBeat)
+     if not vm_free(guest.vm)
+         return Err(SmpError.NotFreed)
+diff --git a/projects/harland/kernel/src/vm/smp_guest.ritz b/projects/harland/kernel/src/vm/smp_guest.ritz
+index 7f1840735..79ac0f516 100644
+--- a/projects/harland/kernel/src/vm/smp_guest.ritz
++++ b/projects/harland/kernel/src/vm/smp_guest.ritz
+@@ -20,6 +20,7 @@ import vm.guest {
+     guest_write_timer_page, guest_write_spin_page, guest_hyper_op, guest_write_ping_page,
+     GUEST_PING_ROUNDS_MAX, guest_write_masked_page, guest_write_iret_page,
+     guest_write_busy_page, guest_write_rdtscp_page, guest_write_probe_page, GuestProbe,
++    guest_write_clock_page,
+ }
+ import vm.loop_guest { FaultLoop, guest_write_loop_page }
+ import vm.svm { vm_alloc, vm_free, vm_map_user, vcpu_alloc, vcpu_drop }
+@@ -67,6 +68,9 @@ pub enum SmpError
+     TimerLate               # the busy guest's timer never interrupted its loop
+     RdtscpFaulted           # the RDTSCP its CPUID reported raised #UD
+     Rdtscp(i64)             # the RDTSCP guest halted with this eax, no marker of its own
++    ClockParked             # a clock any CPU reads waited for the vCPU's owner
++    ClockOff                # the guest's reading is outside the owner's two around it
++    ClockAlone              # the owner's own CPU time was read without its owner
+ 
+ # Which guest a page holds.
+ pub enum GuestKind
+@@ -78,6 +82,7 @@ pub enum GuestKind
+     Iret
+     Busy
+     Rdtscp
++    Clock
+     Probe(GuestProbe)
+     Loop(FaultLoop)
+ 
+@@ -112,6 +117,7 @@ fn write_image(image: [u8], kind: GuestKind) -> bool
+         GuestKind.Busy =>
+             guest_write_busy_page(image, GUEST_GPA, guest_hyper_op(false), TIMER_CYCLES)
+         GuestKind.Rdtscp => guest_write_rdtscp_page(image, GUEST_GPA)
++        GuestKind.Clock => guest_write_clock_page(image, GUEST_GPA, guest_hyper_op(false))
+         GuestKind.Probe(probe) => guest_write_probe_page(image, GUEST_GPA, @probe)
+         GuestKind.Loop(which) => guest_write_loop_page(image, GUEST_GPA, which)
+ 
+@@ -257,4 +263,7 @@ impl SmpError
+                 klog("the RDTSCP guest halted with eax ")
+                 klog_dec(eax)
+                 klog(", none of its markers")
++            ClockParked => klog("a started vCPU's monotonic clock read waited for its owner")
++            ClockOff => klog("a started vCPU read a time outside its owner's two around it")
++            ClockAlone => klog("a started vCPU read its owner's CPU time without the owner")
+         klog("\n")
+diff --git a/projects/harland/kernel/src/vm/svm.ritz b/projects/harland/kernel/src/vm/svm.ritz
+index a2d4d768c..433a8ff97 100644
+--- a/projects/harland/kernel/src/vm/svm.ritz
++++ b/projects/harland/kernel/src/vm/svm.ritz
+@@ -57,6 +57,7 @@ import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
+ import syscall.dispatch { syscall_dispatch, syscall_is_local }
+ import syscall.errno { Errno }
+ import syscall.numbers { Syscall }
++import syscall.runtime.time { shared_clock_ns, timespec_from_ns }
+ import vm.backend { Backend }
+ import vm.error { VmError }
+ import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, vmx_ss_cpl }
+@@ -1439,9 +1440,31 @@ enum CallStep
+ 
+ const CPL_KERNEL: u8 = 0
+ 
++# The time a runner's `vi` asked for, stored in its own page: 0, its
++# ClockGettime's result. A guest kernel reads the clock with its locks held,
++# and its owner may be serving a sibling's call. None leaves the call to the
++# owner: another call, a clock that is the owner's own, or a buffer its own
++# tables have to back or refuse.
++fn runner_clock(vi: i64) -> Option<i64>
++    if g_vcpu[vi].gpr[GPR_RAX] != (Syscall.ClockGettime as u64)
++        return None
++    let vm: i64 = vm_index(g_vcpu[vi].vm)
++    if vm < 0
++        return None
++    let gpa: u64 = g_vcpu[vi].gpr[GPR_RSI]
++    let bytes: u64 = sizeof(Timespec) as u64
++    let _lent: u64 = user_buf(vm, gpa, bytes)?
++    if (gpa & (VM_PAGE - 1)) > VM_PAGE - bytes
++        return None
++    let at: u64 = pages_of(vm).writable_at(gpa)?
++    let ns: u64 = shared_clock_ns(g_vcpu[vi].gpr[GPR_RDI])?
++    *(phys_to_virt(at) as *Timespec) = timespec_from_ns(ns)
++    Some(0)
++
+ # The hypercall the guest made at privilege `cpl`, if the gate lets it run.
+-# The vCPU-local calls are served here, on the vCPU's CPU; a runner's vCPU
+-# parks for any other, since only its owner's context can run it.
++# The vCPU-local calls and a runner's clock reads are served here, on the
++# vCPU's CPU; a runner's vCPU parks for any other, since only its owner's
++# context can run it.
+ fn guest_call(vi: i64, cpl: u8) -> CallStep
+     let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
+     match vcpu_call_of(nr)
+@@ -1453,7 +1476,9 @@ fn guest_call(vi: i64, cpl: u8) -> CallStep
+     match hypercall_allowed(cpl, nr)
+         Ok(args) =>
+             if in_runner(vi)
+-                return CallStep.Park
++                return match runner_clock(vi)
++                    Some(result) => CallStep.Done(result)
++                    None => CallStep.Park
+             CallStep.Done(hypercall(vi, args))
+         Err(deny) =>
+             match deny
+diff --git a/projects/harland/test/test_vm_map.ritz b/projects/harland/test/test_vm_map.ritz
+index b27f1c0c8..2753cb075 100644
+--- a/projects/harland/test/test_vm_map.ritz
++++ b/projects/harland/test/test_vm_map.ritz
+@@ -8,6 +8,7 @@ import ritzlib.result { Result }
+ import syscall.numbers { Syscall }
+ import vm.guest {
+     guest_write_page, GUEST_SYS_WRITE, GUEST_SYS_CLOCK, GUEST_SYS_TIMER,
++    GUEST_SYS_CLOCK_READ,
+     GUEST_TEXT_AT, GUEST_WOKE_AT, GUEST_IRQ_AT, GUEST_PERM_AT, GUEST_IDT_AT,
+     GUEST_VECTOR, GUEST_TEXT_LEN, GUEST_WOKE_LEN,
+ }
+@@ -207,6 +208,7 @@ fn u32_at(page: [u8], at: i64) -> u32
+ fn test_guest_image_matches_the_syscall_numbers() -> i32
+     assert GUEST_SYS_WRITE == (Syscall.Write as u32), "Write"
+     assert GUEST_SYS_CLOCK == (Syscall.ClockSettime as u32), "ClockSettime"
++    assert GUEST_SYS_CLOCK_READ == (Syscall.ClockGettime as u32), "ClockGettime"
+     assert (GUEST_SYS_TIMER as u64) == (Syscall.VmTimer as u64), "VmTimer"
+     var page: [4096]u8 = [0; 4096]
+     assert guest_write_page(@page, GUEST_GPA), "the image fits one page"
+@@ -282,6 +284,24 @@ fn test_npt_read_only_leaf_has_no_write_bit() -> i32
+     assert (tables.leaf(GUEST_GPA) & LEAF_WRITE) == 0, "the guest cannot write a read-only page"
+     0
+ 
++[[test]]
++fn test_the_host_writes_a_guest_page_only_where_the_guest_could() -> i32
++    reset_tables()
++    let tables: NptPages = NptPages.new(@g_virt[0], @g_phys[0], 4)
++    assert tables.writable_at(GUEST_GPA).is_none(), "no leaf"
++    let host: u64 = 0xABC000
++    var next: i64 = 1
++    let leaves: [3]u64 = [NPT_LEAF, leaf_bits(NPT_LEAF, false), npt_device_leaf(NPT_LEAF)]
++    for k in 0..3
++        match tables.map_4k_bits(next, GUEST_GPA + k * VM_PAGE, host, leaves[k], NPT_TABLE)
++            Ok(n) => next = n
++            Err(_) =>
++                assert false, "three guest pages share four table pages"
++    assert tables.writable_at(GUEST_GPA + 0x18).unwrap_or(0) == host + 0x18, "that byte's host address"
++    assert tables.writable_at(GUEST_GPA + VM_PAGE).is_none(), "a page the guest cannot write"
++    assert tables.writable_at(GUEST_GPA + 2 * VM_PAGE).is_none(), "device registers are no memory"
++    0
++
+ [[test]]
+ fn test_leaf_bits_keeps_write_only_for_a_writable_page() -> i32
+     assert leaf_bits(NPT_LEAF, true) == 0x67, "a writable nested leaf"
+diff --git a/projects/harland/tools/suite_checks.py b/projects/harland/tools/suite_checks.py
+index 206da23f7..fed9e96ba 100644
+--- a/projects/harland/tools/suite_checks.py
++++ b/projects/harland/tools/suite_checks.py
+@@ -605,7 +605,7 @@ CHECKS |= {
+ # (postinit.ritz's vm_process_tests), then those it runs on SVM only.
+ _VM_TESTS_BOTH = ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-contain")
+ _VM_TESTS_SVM = ("vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr", "vm-ap-timer", "vm-runner-stop",
+-                 "vm-runner-wake", "vm-runner")
++                 "vm-runner-wake", "vm-runner", "vm-runner-clock")
+ _VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM
+ 
+ 
