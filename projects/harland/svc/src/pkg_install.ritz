@@ -146,13 +146,25 @@ impl PackageDir
 
     # The bytes of the regular file at `name` in the package, at most `max`:
     # Io(FBig) past that, Io(IsDir) or Io(Inval) for what is no such file.
-    fn read(self: @PackageDir, name: StrView, max: i64) -> Result<String, ConfineError>
+    pub fn read(self: @PackageDir, name: StrView, max: i64) -> Result<String, ConfineError>
         # O_NONBLOCK: opening a FIFO nobody writes to returns at once
         var file: Fd = self.root.open_file(name, O_RDONLY | O_NONBLOCK)?
         defer file.close_quiet()
         match read_capped(@file, max)
             Ok(bytes) => Ok(bytes)
             Err(e) => Err(ConfineError.Io(e))
+
+    # The bytes the package holds for `file` of its verified index: NoFile or
+    # HashMismatch for any but the ones signed.
+    pub fn signed_file(self: @PackageDir, file: @PackageFile) -> Result<String, InstallError>
+        var name: String = string_new()
+        format_into(@&name, "{FILES_DIR}{file.path.as_view()}")
+        let bytes: String = match self.read(name.as_view(), MAX_BINARY_BYTES)
+            Ok(b) => b
+            Err(e) => return Err(InstallError.NoFile(file.path.clone(), e))
+        if not is_signed(file, bytes.as_view().as_bytes())
+            return Err(InstallError.HashMismatch(file.path.clone()))
+        Ok(bytes)
 
 fn read_capped(file: @Fd, max: i64) -> Result<String, Errno>
     let st: Stat = file.stat()?
@@ -292,7 +304,7 @@ fn admit<S: SystemTree>(
 
 # Whether the running system has this very release: its sequence and each of
 # its files recorded, and every file there with the bytes signed.
-fn is_intact<S: SystemTree>(
+pub fn is_intact<S: SystemTree>(
     sys: @&S, index: @PackageIndex, record: @Installed,
 ) -> Result<bool, InstallError>
     match record.package(index.name.as_view())
@@ -306,19 +318,21 @@ fn is_intact<S: SystemTree>(
                 return Ok(false)
         Err(e) => return Err(InstallError.NextRecord(e))
     for i in 0..index.files.len()
-        let file: @PackageFile = @index.files[i]
-        match sys.read(file.path.as_view(), MAX_BINARY_BYTES)
-            Ok(bytes) =>
-                if not is_signed(file, bytes.as_view().as_bytes())
-                    return Ok(false)
-            Err(e) =>
-                match absent_or(e)
-                    Ok(_) => return Ok(false)
-                    Err(why) => return Err(InstallError.Lookup(file.path.clone(), why))
+        if not has_signed<S>(sys, @index.files[i])?
+            return Ok(false)
     Ok(true)
 
+# Whether the running system has `file` with the bytes signed.
+pub fn has_signed<S: SystemTree>(sys: @&S, file: @PackageFile) -> Result<bool, InstallError>
+    match sys.read(file.path.as_view(), MAX_BINARY_BYTES)
+        Ok(bytes) => Ok(is_signed(file, bytes.as_view().as_bytes()))
+        Err(e) =>
+            match absent_or(e)
+                Ok(_) => Ok(false)
+                Err(why) => Err(InstallError.Lookup(file.path.clone(), why))
+
 # Whether `data` is what the index was signed for as `file`.
-fn is_signed(file: @PackageFile, data: [u8]) -> bool
+pub fn is_signed(file: @PackageFile, data: [u8]) -> bool
     let digest: [32]u8 = sha256_digest(data)
     let got: [u8] = @digest
     let want: [u8] = @file.digest
@@ -381,14 +395,8 @@ fn copy_files_in<S: SystemTree>(
 fn copy_file_in<S: SystemTree>(
     sys: @&S, package: @PackageDir, file: @PackageFile,
 ) -> Result<(), InstallError>
-    var name: String = string_new()
-    format_into(@&name, "{FILES_DIR}{file.path.as_view()}")
-    let bytes: String = match package.read(name.as_view(), MAX_BINARY_BYTES)
-        Ok(b) => b
-        Err(e) => return Err(InstallError.NoFile(file.path.clone(), e))
+    let bytes: String = package.signed_file(file)?
     let data: [u8] = bytes.as_view().as_bytes()
-    if not is_signed(file, data)
-        return Err(InstallError.HashMismatch(file.path.clone()))
     match sys.write(file.path.as_view(), data, file.mode)
         Ok(_) => Ok(())
         Err(e) => Err(InstallError.Write(file.path.clone(), e))

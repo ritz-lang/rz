@@ -15,11 +15,14 @@
 # While the display is locked the secure layer is the lock's
 # (`broker.lock`): a prompt that is up is cancelled, and none starts.
 #
-# The one kind granted is Power. The kernel passes a NAMESPACE and a
-# RESOLVER on to every child, so a grant of either would not stop at the
-# command it was made for, and prism-session holds no source for the others.
+# The kinds granted are Power, and Service for a task of the updater's
+# (svc.update_ask). The kernel passes a NAMESPACE and a RESOLVER on to every
+# child, so a grant of either would not stop at the command it was made for,
+# and prism-session holds no source for the others.
+# `broker.updater` has the task described and approved.
 
-import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_GRANT, CAP_RIGHT_RECV, CAP_RIGHT_SEED }
+import ritzlib.cap { CAP_RIGHT_SEND }
 import ritzlib.cap { CapHandle, ChannelPair, channel_create }
 import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.errno { Errno }
@@ -27,6 +30,7 @@ import ritzlib.fd { Fd, O_APPEND, O_WRONLY }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { MSG_MAX_PAYLOAD, Message, Received, recv, send }
 import ritzlib.option { Option }
+import ritzlib.ptr { replace_value }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
@@ -40,8 +44,11 @@ import broker.registry { Registry }
 import broker.route { DisplayPeer }
 import broker.secret { ask_authd, from_prompt, tell_prompt, wipe }
 import broker.session { BrokerIo }
+import broker.updater { ApprovalLine, Description, UpdaterTask }
 import protocol.broker { BrokerMessage }
-import protocol.elevate { ElevateAnswer, ElevateRefusal, MSG_ELEVATE, Scope, put_elevate_answer }
+import protocol.elevate {
+    ElevateAnswer, ElevateRefusal, MSG_ELEVATE, Scope, put_elevate_answer,
+}
 import protocol.prompt { ElevateKind, MSG_AUTH, PromptHeader, PromptMessage, Verdict, read_prompt }
 
 # An app passes its endpoint down to the shell and the commands under it, so
@@ -77,6 +84,7 @@ pub struct SeatHandles
     display: DisplayPeer
     seat_line: CapHandle        # to authd, which checks passwords
     power: CapHandle            # the source of every Power grant
+    updater: CapHandle          # and of every one to ask the updater
 
 # Whose session it is.
 pub struct SessionOwner
@@ -99,6 +107,7 @@ pub struct SeatIo
     home: String                    # the account's, which holds the log
     prompts: ProcessIo              # starts the prompts and nothing else
     prompt: Option<PromptChild>
+    task: Option<UpdaterTask>       # the task described last, until it is approved or dropped
     held_off: bool                  # the secure layer is the lock's
     checks_owed: i64                # passwords sent to authd and not answered
     lines: Vec<ElevateLine>
@@ -140,7 +149,7 @@ impl SeatIo
         let _ = self.prompts.kill(prompt.pid)
         let _ = self.prompts.reap(prompt.pid)
 
-impl ElevateIo for SeatIo
+impl ElevateIo<ApprovalLine> for SeatIo
     fn start_prompt(self: @&SeatIo, header: @PromptHeader) -> Result<i32, Errno>
         if self.held_off
             return Err(Errno.Again)
@@ -171,21 +180,33 @@ impl ElevateIo for SeatIo
         self.checks_owed += 1
         Ok(())
 
-    fn can_grant(self: @&SeatIo, kind: ElevateKind) -> bool
-        kind == ElevateKind.Power
+    fn describe(self: @&SeatIo, task: StrView)
+        self.task = Some(UpdaterTask.new(task))
 
-    # The source is a copy of this grant's own, so revoking it takes this
-    # grant and no other.
+    fn description(self: @&SeatIo) -> Description
+        match @&self.task
+            Some(task) => task.description()
+            None => Description.Failed
+
+    fn drop_description(self: @&SeatIo)
+        self.task = None
+
+    fn approve(self: @&SeatIo) -> Result<ApprovalLine, Errno>
+        match replace_value<Option<UpdaterTask>>(@&self.task, None)
+            Some(task) => task.approve()
+            None => Err(Errno.Pipe)
+
+    fn can_grant(self: @&SeatIo, kind: ElevateKind) -> bool
+        kind == ElevateKind.Power or kind == ElevateKind.Service
+
     fn grant(self: @&SeatIo, pid: i32, kind: ElevateKind, scope: Scope,
              rights: u32) -> Result<LeaseCap, Errno>
-        if not self.can_grant(kind)
-            return Err(Errno.NoSys)
-        let source: CapHandle = self.handles.power.narrow(rights | CAP_RIGHT_GRANT)?
-        match source.grant(pid as u32, rights)
-            Ok(held) => Ok(LeaseCap { source: source.packed(), held: held.packed() })
-            Err(e) =>
-                let _ = source.revoke()
-                Err(e)
+        match kind
+            Power => lend(@self.handles.power, pid, rights)
+            # Asking the updater is connecting to it
+            Service =>
+                lend(@self.handles.updater, pid, CAP_RIGHT_CONNECT | (rights & CAP_RIGHT_SEED))
+            _ => Err(Errno.NoSys)
 
     fn revoke(self: @&SeatIo, cap: LeaseCap) -> Result<(), Errno>
         CapHandle.from_packed(cap.source).revoke()
@@ -211,7 +232,7 @@ impl ElevateIo for SeatIo
 
 # One session's elevation endpoints and the authority over them.
 pub struct SessionElevation
-    authority: Authority<SeatIo>
+    authority: Authority<ApprovalLine, SeatIo>
     uid: u32
 
 impl SessionElevation
@@ -226,6 +247,7 @@ impl SessionElevation
             home: owner.home,
             prompts: prompts,
             prompt: None,
+            task: None,
             held_off: false,
             checks_owed: 0,
             lines: vec_new<ElevateLine>(),
@@ -264,8 +286,9 @@ impl SessionElevation
                 return
 
     # Do everything waiting at `now_ms`: the prompt's words and exits, the
-    # leases that ended, the requesters that are gone, then new requests,
-    # judged by `registry`. `locked` says the secure layer is the lock's.
+    # leases that ended, the updater's description of a task, the requesters
+    # that are gone, then new requests, judged by `registry`. `locked` says
+    # the secure layer is the lock's.
     pub fn turn(self: @&SessionElevation, now_ms: i64, registry: @Registry, locked: bool)
         self.hold_off(now_ms, locked)
         self.hear_prompt(now_ms)
@@ -323,11 +346,8 @@ impl SessionElevation
 
     fn hold_off(self: @&SessionElevation, now_ms: i64, locked: bool)
         self.authority.io().held_off = locked
-        if not locked
-            return
-        match self.authority.prompt_pid()
-            Some(pid) => self.authority.prompt_gone(now_ms, pid)
-            None => pass
+        if locked
+            self.authority.interrupted(now_ms)
 
     # Act on what the prompt sent. Each message can end it and start the
     # next request's, so the prompt is looked up again for each.
@@ -383,6 +403,16 @@ impl SessionElevation
             }
             let payload: [u8] = @msg.payload
             self.authority.receive(now_ms, registry, requester, payload[0..len])
+
+# A copy of `from` with `rights` for process `pid`. Its source is a copy of
+# this grant's own, so revoking it takes this grant and no other.
+fn lend(from: @CapHandle, pid: i32, rights: u32) -> Result<LeaseCap, Errno>
+    let source: CapHandle = from.narrow(rights | CAP_RIGHT_GRANT)?
+    match source.grant(pid as u32, rights)
+        Ok(held) => Ok(LeaseCap { source: source.packed(), held: held.packed() })
+        Err(e) =>
+            let _ = source.revoke()
+            Err(e)
 
 fn checked(verdict: UnlockVerdict) -> PasswordVerdict
     match verdict

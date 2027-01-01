@@ -1,0 +1,385 @@
+# updated: the service that updates the system (docs/SUPERVISOR.md section
+# 11). It alone may stage a new system, have the next boot run from it, and
+# ask svcd for the swaps that go with it. It does nothing of its own accord,
+# and nothing the user has not agreed to on the trusted prompt.
+#
+# Its clients and their messages are src/update_ask.ritz's. An approver,
+# which is prism-session, has a request worked out and says when the user has
+# agreed to it. An asker is the command that was granted the update: its
+# request is done only if an approver has that same line approved, and that
+# uses the approval up. updated carries out one request at a time, and what
+# it does is src/update_apply.ritz's.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.config { ConfigLayer, LayeredConfig, config_names, config_read_layered }
+import ritzlib.dataset { dataset_confirm, dataset_rollback }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    discard_file, discard_tree, mkdir_all_mode, path_exists, path_join, read_file,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.ipc { Client, MSG_MAX_PAYLOAD, Message, Watch, recv, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within, service_serve }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, now, sleep_ms }
+import harland_system { HarlandSystem, harland_system_new }
+import svc_admin {
+    ADMIN_SERVICE, DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX, MSG_BODY, MSG_REQUEST, manifest_path,
+}
+import svc_manifest { Managed, Manifest, parse_manifest }
+import svc_rehearse { Outcome, Request, outcome_of }
+import update_apply { Described, apply, describe, recover }
+import update_approval { Approval, approval_new }
+import update_ask {
+    APPROVAL_SERVICE, Ask, MSG_APPROVE, MSG_ASK, MSG_FACTS, MSG_VERDICT, UPDATER_SERVICE,
+    UPDATE_APPLY, parse_ask,
+}
+import update_swap { Machine }
+
+# Where packages are unpacked.
+const STATE_DIR: StrView = "/var/lib/updated"
+const STAGING_DIR: StrView = "/var/lib/updated/staging"
+# There once an update or a rollback is confirmed: /run is empty at each boot.
+const RUN_DIR: StrView = "/run/updated"
+const SETTLED_PATH: StrView = "/run/updated/settled"
+# The swaps of an install that is under way.
+const NOTES_PATH: StrView = "/run/updated/swaps"
+const DIR_MODE: i32 = 448               # 0700
+
+# As many of each as one wait can watch between them.
+const APPROVERS_MAX: i64 = 4
+const ASKERS_MAX: i64 = 4
+# How long an asker has to say what it asks.
+const PATIENCE_MS: i64 = 5000
+const WAIT_MS: i64 = 1000
+const LOOK_MS: i64 = 1000
+const ADMIN_CONNECT_MS: i64 = 10000
+# Past the longest a manifest may give its service to be ready (600 s), which
+# svcd waits out before it answers a swap.
+const ADMIN_ANSWER_MS: i64 = 660000
+
+# The machine this runs on.
+struct HarlandMachine
+
+impl Machine for HarlandMachine
+    # A manifest that can't be read or does not parse is no service, to svcd
+    # either.
+    fn manifests(self: @&HarlandMachine) -> Result<Vec<Manifest>, Errno>
+        let names: Vec<String> = match config_names(DEFAULT_SERVICES_DIR)
+            Ok(all) => all
+            Err(e) => return Err(e.errno())
+        var found: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..names.len()
+            if not names[i].as_view().ends_with(MANIFEST_SUFFIX)
+                continue
+            let path: String = path_join(DEFAULT_SERVICES_DIR, names[i].as_view())
+            match supervised(path.as_view())
+                Some(manifest) => found.push(manifest)
+                None => pass
+        Ok(found)
+
+    fn is_overridden(self: @&HarlandMachine, service: StrView) -> bool
+        match config_read_layered(manifest_path(service).as_view())
+            Ok(read) => read.layer != ConfigLayer.Image
+            Err(_) => false
+
+    fn ask(self: @&HarlandMachine, request: Request) -> Result<String, String>
+        match ask_svcd(@request)
+            Ok(said) =>
+                match outcome_of(said.verdict.as_view())
+                    Some(outcome) =>
+                        match outcome
+                            Passed => Ok(said.body)
+                            Failed | Refused => Err(said.verdict)
+                    None => Err(said.verdict)
+            Err(e) =>
+                var why: String = string_from("svcd did not answer")
+                format_into(@&why, " ({e.name()})")
+                Err(why)
+
+    fn pause(self: @&HarlandMachine)
+        sleep_ms(LOOK_MS)
+
+    fn note(self: @&HarlandMachine, notes: StrView) -> Result<(), Errno>
+        if notes.is_empty()
+            discard_file(NOTES_PATH)
+            return Ok(())
+        mkdir_all_mode(RUN_DIR, DIR_MODE)?
+        write_file(NOTES_PATH, notes)?
+        Ok(())
+
+    fn noted(self: @&HarlandMachine) -> String
+        read_file(NOTES_PATH).unwrap_or(string_from(""))
+
+    fn is_settled(self: @&HarlandMachine) -> bool
+        path_exists(SETTLED_PATH)
+
+    # Settled first: were this process to end in between, a refused install
+    # is safe and a lost update is not.
+    fn confirm(self: @&HarlandMachine) -> Result<(), Errno>
+        settle()?
+        match dataset_confirm()
+            Ok(_) => Ok(())
+            Err(e) =>
+                discard_file(SETTLED_PATH)
+                Err(e)
+
+    fn roll_back(self: @&HarlandMachine) -> Result<(), Errno>
+        let was_settled: bool = self.is_settled()
+        settle()?
+        match dataset_rollback()
+            Ok(_) => Ok(())
+            Err(e) =>
+                if not was_settled
+                    discard_file(SETTLED_PATH)
+                Err(e)
+
+fn settle() -> Result<(), Errno>
+    mkdir_all_mode(RUN_DIR, DIR_MODE)?
+    write_file(SETTLED_PATH, "")?
+    Ok(())
+
+# The manifest at `path`, when it is of a service svcd runs.
+fn supervised(path: StrView) -> Option<Manifest>
+    let read: LayeredConfig = match config_read_layered(path)
+        Ok(found) => found
+        Err(_) => return None
+    match parse_manifest(read.text.as_view(), read.layer)
+        Ok(manifest) =>
+            match manifest.managed
+                Supervisor => Some(manifest)
+                Kernel => None
+        Err(_) => None
+
+# svcd's answer to a request.
+struct Answer
+    body: String                # what it sent ahead of its verdict
+    verdict: String
+
+fn ask_svcd(request: @Request) -> Result<Answer, Errno>
+    var msg: Message = Message.new(MSG_REQUEST)
+    if not msg.set_text(request.text().as_view())
+        return Err(Errno.Inval)
+    let svcd: CapHandle = service_connect_within(ADMIN_SERVICE, duration_ms(ADMIN_CONNECT_MS))?
+    let sent: Result<(), Errno> = send(@svcd, @msg)
+    # svcd answers a client it refuses and hangs up, maybe before the send
+    let heard: Result<Answer, Errno> = answer_on(@svcd)
+    let _ = svcd.close()
+    match heard
+        Ok(said) => Ok(said)
+        Err(e) =>
+            sent?
+            Err(e)
+
+# The body messages on `svcd`, and the verdict that ends them.
+fn answer_on(svcd: @CapHandle) -> Result<Answer, Errno>
+    var body: String = string_new()
+    var msg: Message = Message.new(0)
+    loop
+        let _ = recv_within(svcd, @&msg, duration_ms(ADMIN_ANSWER_MS))?
+        let text: StrView = msg.text().unwrap_or("")
+        if msg.msg_type() != MSG_BODY
+            return Ok(Answer { body: body, verdict: string_from(text.trim()) })
+        body.push_str(text)
+
+# prism-session's channel, and the request it had worked out.
+struct Approver
+    channel: CapHandle
+    approval: Approval
+
+# A client that was granted the update and has not said what it asks.
+struct Asker
+    channel: CapHandle
+    until_ms: i64
+
+struct Updater
+    machine: HarlandMachine
+    approvals: u32              # the ids of the two names
+    asks: u32
+    approvers: Vec<Approver>
+    askers: Vec<Asker>
+    started: Instant
+
+pub fn main() -> i32
+    stdout_line_buffered()
+    match mkdir_all_mode(STATE_DIR, DIR_MODE)
+        Ok(_) => pass
+        Err(e) => print("[updated] no {STATE_DIR} ({e.name()}): installs will be refused\n")
+    # What a run that was cut short unpacked
+    discard_tree(STAGING_DIR)
+    let approvals: u32 = match served(APPROVAL_SERVICE)
+        Some(id) => id
+        None => return 1
+    let asks: u32 = match served(UPDATER_SERVICE)
+        Some(id) => id
+        None => return 1
+    var updater = Updater {
+        machine: HarlandMachine {},
+        approvals: approvals, asks: asks,
+        approvers: vec_new<Approver>(), askers: vec_new<Asker>(), started: Instant.now(),
+    }
+    var sys: HarlandSystem = harland_system_new()
+    recover<HarlandSystem, HarlandMachine>(@&sys, @&updater.machine)
+    print("[updated] ready\n")
+    loop
+        match updater.turn()
+            Ok(_) => pass
+            Err(e) =>
+                print("[updated] cannot wait: {e.name()}\n")
+                return 1
+
+fn served(name: StrView) -> Option<u32>
+    match service_serve(name)
+        Ok(id) => Some(id)
+        Err(e) =>
+            print("[updated] cannot serve {name}: {e.name()}\n")
+            None
+
+impl Updater
+    fn now_ms(self: @Updater) -> i64
+        self.started.elapsed().as_millis()
+
+    # Wait for something to do, and do it.
+    fn turn(self: @&Updater) -> Result<(), Errno>
+        var watch: Watch = Watch.new()
+        for i in 0..self.approvers.len()
+            let _ = watch.add_endpoint(@self.approvers[i].channel)
+        for i in 0..self.askers.len()
+            let _ = watch.add_endpoint(@self.askers[i].channel)
+        let clients: Vec<Client> = watch.wait_clients(duration_ms(WAIT_MS))?
+        for i in 0..clients.len()
+            self.admit(clients.get(i))
+        self.hear_approvers()
+        self.hear_askers()
+        Ok(())
+
+    fn admit(self: @&Updater, client: Client)
+        if client.service == self.approvals
+            if self.approvers.len() >= APPROVERS_MAX
+                refuse(@client.channel, "too many requests wait for approval")
+                let _ = client.channel.close()
+                return
+            self.approvers.push(Approver { channel: client.channel, approval: approval_new() })
+            return
+        if (client.grant & UPDATE_APPLY) == 0
+            refuse(@client.channel, "the caller has no right to update the system")
+            let _ = client.channel.close()
+            return
+        if self.askers.len() >= ASKERS_MAX
+            refuse(@client.channel, "updated has too many callers: ask again")
+            let _ = client.channel.close()
+            return
+        self.askers.push(Asker { channel: client.channel, until_ms: self.now_ms() + PATIENCE_MS })
+
+    # Read what the approvers have said, and drop those that left: their
+    # approvals go with them.
+    fn hear_approvers(self: @&Updater)
+        var i: i64 = 0
+        while i < self.approvers.len()
+            var msg: Message = Message.new(0)
+            match recv(@self.approvers[i].channel, @&msg)
+                Ok(_) => self.hear(i, @msg)
+                Err(e) =>
+                    match e
+                        Again =>
+                            i += 1
+                        _ =>
+                            let gone: Approver = self.approvers.remove(i)
+                            let _ = gone.channel.close()
+
+    fn hear(self: @&Updater, i: i64, msg: @Message)
+        let approver: @&Approver = @&self.approvers[i]
+        if msg.msg_type() == MSG_APPROVE
+            approver.approval.agree()
+            return
+        approver.approval.forget()
+        match work_out(@&self.machine, msg)
+            Ok(described) =>
+                reply(@approver.channel, MSG_FACTS, described.facts.as_view())
+                approver.approval.ask_about(msg.text().unwrap_or(""), described)
+            Err(why) => refuse(@approver.channel, why.as_view())
+
+    # Answer each asker that has asked, or that never did.
+    fn hear_askers(self: @&Updater)
+        var i: i64 = 0
+        while i < self.askers.len()
+            var msg: Message = Message.new(0)
+            match recv(@self.askers[i].channel, @&msg)
+                Ok(_) =>
+                    let asker: Asker = self.askers.remove(i)
+                    self.serve(@asker.channel, @msg)
+                    let _ = asker.channel.close()
+                Err(e) =>
+                    let quiet: bool = match e
+                        Again => self.now_ms() < self.askers[i].until_ms
+                        _ => false
+                    if quiet
+                        i += 1
+                    else
+                        let gone: Asker = self.askers.remove(i)
+                        refuse(@gone.channel, "no request came")
+                        let _ = gone.channel.close()
+
+    # Do what `msg` asks, if it was approved, and answer on `channel`.
+    fn serve(self: @&Updater, channel: @CapHandle, msg: @Message)
+        let line: StrView = msg.text().unwrap_or("")
+        # An approval is sent before the grant this asker connected with
+        self.hear_approvers()
+        let agreed: Described = match self.take_approved(msg.msg_type(), line)
+            Some(described) => described
+            None =>
+                refuse(channel, "nobody approved this request on the trusted prompt")
+                return
+        print("[updated] doing `{line}`\n")
+        var sys: HarlandSystem = harland_system_new()
+        let done: Result<String, String> = apply<HarlandSystem, HarlandMachine>(
+            @&sys, @&self.machine, @agreed.plan, STAGING_DIR, unix_now(),
+        )
+        discard_tree(STAGING_DIR)
+        match done
+            Ok(said) => answer(channel, Outcome.Passed, said.as_view())
+            Err(why) => answer(channel, Outcome.Failed, why.as_view())
+
+    # What was approved for the request `line`, once.
+    fn take_approved(self: @&Updater, msg_type: u32, line: StrView) -> Option<Described>
+        if msg_type != MSG_ASK
+            return None
+        for i in 0..self.approvers.len()
+            let taken: Option<Described> = self.approvers[i].approval.take(line)
+            if taken.is_some()
+                return taken
+        None
+
+fn unix_now() -> u64
+    now().tv_sec as u64
+
+# What the request in `msg` would do.
+fn work_out(machine: @&HarlandMachine, msg: @Message) -> Result<Described, String>
+    if msg.msg_type() != MSG_ASK
+        return Err(string_from("not a request"))
+    let ask: Ask = match parse_ask(msg.text().unwrap_or(""))
+        Ok(parsed) => parsed
+        Err(e) => return Err(e.describe())
+    var sys: HarlandSystem = harland_system_new()
+    describe<HarlandSystem, HarlandMachine>(@&sys, machine, @ask, unix_now())
+
+fn refuse(channel: @CapHandle, why: StrView)
+    answer(channel, Outcome.Refused, why)
+
+fn answer(channel: @CapHandle, outcome: Outcome, detail: StrView)
+    let line: String = outcome.line(detail)
+    print("[updated] {line.as_view()}")
+    reply(channel, MSG_VERDICT, line.as_view())
+
+# A client that has left misses its answer, which is on the console too.
+fn reply(channel: @CapHandle, msg_type: u32, text: StrView)
+    var msg: Message = Message.new(msg_type)
+    if not msg.set_text(text)
+        let _ = msg.set_text(text.take(MSG_MAX_PAYLOAD))
+    let _ = send(channel, @msg)

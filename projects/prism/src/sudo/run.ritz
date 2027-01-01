@@ -3,7 +3,9 @@
 # (docs/ELEVATION.md §6).
 #
 # The terminal sees one waiting line and nothing else: the password goes to
-# prism-prompt, never through `sudo` or the pty. On a grant `sudo` seeds the
+# prism-prompt, never through `sudo` or the pty. An `update` run for the
+# updater is a request of its own: `sudo` sends the line `update` will ask,
+# so the prompt can say what it would do. On a grant `sudo` seeds the
 # capability into the command, waits for it, drops its own copy and exits
 # with the command's status; the authority revokes the grant when the lease
 # ends. On a refusal it says why and exits EXIT_REFUSED.
@@ -17,15 +19,17 @@ import ritzlib.ipc { Message }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.fs { path_basename }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 
 import protocol.elevate {
     ElevateAnswer, ElevateGrant, ElevateRefusal, ElevateRequest, ElevateWireError,
-    MAX_REASON, MSG_ELEVATE, put_elevate_request, read_elevate_answer,
+    MAX_REASON, MSG_ELEVATE, Scope, put_elevate_request, read_elevate_answer, shown_line,
 }
 import protocol.prompt { Lifetime }
 import sudo.args { SudoArgs }
+import svc.update_ask { AskError, UPDATER_SERVICE, ask_from_args }
 
 # What `sudo` prints while the prompt is up.
 pub const WAITING_LINE: StrView = "waiting for approval…\n"
@@ -36,8 +40,8 @@ pub const EXIT_USAGE: i32 = 2           # the request cannot be put on the wire
 pub const EXIT_CANNOT_RUN: i32 = 126    # granted, but the command would not start
 pub const EXIT_NOT_FOUND: i32 = 127     # no program has the command's name
 
-const UTF8_CONTINUATION_MASK: u8 = 0xC0
-const UTF8_CONTINUATION: u8 = 0x80
+# The updater's client, whose arguments are the task.
+const UPDATE_COMMAND: StrView = "update"
 
 # What `sudo` cannot do by itself. The Harland one is `sudo.system`; a host
 # test supplies a mock.
@@ -49,6 +53,8 @@ pub trait SudoIo
     fn receive(self: @&Self, msg: @&Message) -> Result<i64, Errno>
     # The program `name` runs, searched in PATH; None when there is none.
     fn find(self: @&Self, name: StrView) -> Option<String>
+    # The directory relative paths of the command start at.
+    fn cwd(self: @&Self) -> Result<String, Errno>
     # Start `path` with argv `args` and `cap` seeded, and wait for it: its
     # exit status.
     fn run(self: @&Self, path: StrView, args: Span<StrView>, cap: CapHandle) -> Result<i32, Errno>
@@ -61,34 +67,43 @@ pub trait SudoIo
 pub enum SudoError
     NoCommand                       # the arguments name no command
     NotFound(StrView)               # the command's name, which no program has
+    NoTask(AskError)                # `update` was given no request it can make
+    NoDirectory(Errno)              # nor can its paths be resolved
     Malformed(ElevateWireError)     # the request does not encode
     Unsent(Errno)                   # the endpoint took no request
     Unanswered(Errno)               # the endpoint gave no answer
     Garbled(ElevateWireError)       # what came back is no answer
     Refused(ElevateRefusal)
+    Declined(String)                # the service can't do it: why
     CannotRun(Errno)                # the command would not start
 
 impl SudoError
     # A line for `sudo` to print.
-    pub fn describe(self: SudoError) -> String
+    pub fn describe(self: @SudoError) -> String
         var out: String = string_new()
-        match self
+        match *self
             NoCommand => out.push_str("sudo: no command to run\n")
             NotFound(name) => format_into(@&out, "sudo: {name}: command not found\n")
+            NoTask(e) => format_into(@&out, "sudo: update: {e.describe().as_view()}\n")
+            NoDirectory(e) =>
+                format_into(@&out, "sudo: no current directory: {e.message()}\n")
             Malformed(e) => format_into(@&out, "sudo: cannot ask for that: {e.describe()}\n")
             Unsent(e) => format_into(@&out, "sudo: the session took no request: {e.message()}\n")
             Unanswered(e) => format_into(@&out, "sudo: the session gave no answer: {e.message()}\n")
             Garbled(e) =>
                 format_into(@&out, "sudo: the session's answer is garbled: {e.describe()}\n")
             Refused(why) => format_into(@&out, "sudo: refused: {why.name()}\n")
+            Declined(why) => format_into(@&out, "sudo: refused: {why.as_view()}\n")
             CannotRun(e) => format_into(@&out, "sudo: cannot run the command: {e.message()}\n")
         out
 
     # The status `sudo` exits with.
-    pub fn exit_status(self: SudoError) -> i32
-        match self
+    pub fn exit_status(self: @SudoError) -> i32
+        match *self
             NoCommand => EXIT_USAGE
             NotFound(_) => EXIT_NOT_FOUND
+            NoTask(_) => EXIT_USAGE
+            NoDirectory(_) => EXIT_USAGE
             Malformed(_) => EXIT_USAGE
             CannotRun(e) =>
                 match e
@@ -98,6 +113,7 @@ impl SudoError
             Unanswered(_) => EXIT_REFUSED
             Garbled(_) => EXIT_REFUSED
             Refused(_) => EXIT_REFUSED
+            Declined(_) => EXIT_REFUSED
 
 # Ask for what `args` names, run its command holding the grant, and give
 # the status `sudo` exits with: the command's, or a SudoError's.
@@ -117,9 +133,10 @@ fn sudo<I: SudoIo>(io: @&I, args: @SudoArgs) -> Result<i32, SudoError>
         Some(p) => p
         None => return Err(SudoError.NotFound(name))
     let reason: String = reason_of(args.command)
+    let task: String = task_of(io, args)?
     let request = ElevateRequest {
         kind: args.kind, scope: args.scope, rights: args.rights,
-        lifetime: args.lifetime, reason: reason.as_view(),
+        lifetime: args.lifetime, reason: reason.as_view(), task: task.as_view(),
     }
     let grant: ElevateGrant = ask(io, @request)?
     say_if_shortened(io, args.lifetime, grant.lifetime)
@@ -133,6 +150,21 @@ fn sudo<I: SudoIo>(io: @&I, args: @SudoArgs) -> Result<i32, SudoError>
     match ran
         Ok(status) => Ok(status)
         Err(e) => Err(SudoError.CannotRun(e))
+
+# What the command will ask the service it is granted: the updater's client's
+# request, spelled as it will send it; empty for any other.
+fn task_of<I: SudoIo>(io: @&I, args: @SudoArgs) -> Result<String, SudoError>
+    let service: StrView = match args.scope
+        Service(name) => name
+        _ => ""
+    if not service.eq(UPDATER_SERVICE) or not path_basename(args.command[0]).eq(UPDATE_COMMAND)
+        return Ok(string_new())
+    let dir: String = match io.cwd()
+        Ok(d) => d
+        Err(e) => return Err(SudoError.NoDirectory(e))
+    match ask_from_args(args.command.from(1), dir.as_view())
+        Ok(ask) => Ok(ask.text())
+        Err(e) => Err(SudoError.NoTask(e))
 
 # Send `request` and wait for the authority's answer: the grant.
 fn ask<I: SudoIo>(io: @&I, request: @ElevateRequest) -> Result<ElevateGrant, SudoError>
@@ -154,6 +186,7 @@ fn ask<I: SudoIo>(io: @&I, request: @ElevateRequest) -> Result<ElevateGrant, Sud
     match answer
         Granted(grant) => Ok(grant)
         Refused(why) => Err(SudoError.Refused(why))
+        Declined(why) => Err(SudoError.Declined(string_from(why)))
 
 # The authority caps a lease; say so when it gave less than was asked.
 fn say_if_shortened<I: SudoIo>(io: @&I, asked: Lifetime, granted: Lifetime)
@@ -181,15 +214,5 @@ pub fn reason_of(command: Span<StrView>) -> String
     for i in 0..command.len
         if i > 0
             line.push(' ')
-        let word: StrView = command[i]
-        for b in word
-            line.push(if b < 0x20 or b == 0x7F then '?' else b)
-    let text: StrView = line.as_view()
-    if text.len <= MAX_REASON
-        return line
-    var end: i64 = MAX_REASON
-    while end > 0 and (text.get(end) & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION
-        end -= 1
-    var cut: String = string_with_cap(end)
-    cut.push_str(text.take(end))
-    cut
+        line.push_str(command[i])
+    shown_line(line.as_view(), MAX_REASON)
