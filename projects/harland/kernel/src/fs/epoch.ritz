@@ -1,0 +1,65 @@
+# The Limbo: when memory a lock-free reader may still be reading can be freed.
+#
+# An AP walks the runtime tree while the BSP changes it (docs/SMP_USER.md §2,
+# "Reading the runtime tree"). Neither waits for the other: a block the tree
+# is done with goes to the Limbo once it is out of every reader's reach, and
+# is freed once every read that began before then is over (sync/epoch.ritz).
+# Readers write only their own CPU's mark. The BSP owns the rest.
+
+import ritzlib.memory { Allocator }
+import ritzlib.span { Span }
+import sync.epoch { Epochs, Retired }
+
+# Blocks the Limbo holds. A read lasts microseconds, so more than a few wait
+# only when a host stops a guest's CPU inside one.
+pub const LIMBO_BLOCKS: i64 = 1024
+
+struct RetiredBlock
+    bytes: Span<u8>
+    retired: Retired
+
+# The blocks that wait, oldest first, and `backing`, where they go back to.
+pub struct Limbo
+    epochs: Epochs
+    backing: Allocator
+    waiting: [LIMBO_BLOCKS]RetiredBlock
+    first: i64
+    count: i64
+
+impl Limbo
+    # Start empty, over `backing`.
+    pub fn start(self: @&Limbo, backing: Allocator)
+        self.epochs.start()
+        self.backing = backing
+        self.first = 0
+        self.count = 0
+
+    # Free `bytes`, a block of `backing`, once no read can still reach them, at
+    # once when none is under way. False, and the block still the caller's, when
+    # LIMBO_BLOCKS already wait on a read: try again.
+    pub fn retire(self: @&Limbo, bytes: Span<u8>) -> bool
+        if self.count == LIMBO_BLOCKS
+            self.reclaim()
+            if self.count == LIMBO_BLOCKS
+                return false
+        let place: i64 = (self.first + self.count) % LIMBO_BLOCKS
+        self.waiting[place] = RetiredBlock { bytes: bytes, retired: self.epochs.retire() }
+        self.count += 1
+        self.reclaim()
+        true
+
+    # Free every block no read can still reach.
+    pub fn reclaim(self: @&Limbo)
+        if self.count == 0
+            return
+        let oldest: u64 = self.epochs.oldest_read()
+        while self.count > 0 and self.waiting[self.first].retired.is_before(oldest)
+            let block: RetiredBlock = self.waiting[self.first]
+            self.first = (self.first + 1) % LIMBO_BLOCKS
+            self.count -= 1
+            let release: fn(*u8, *u8, i64) -> i32 = self.backing.free
+            release(self.backing.ctx, block.bytes.ptr, block.bytes.len)
+
+    # How many blocks wait on a read.
+    pub fn waits(self: @Limbo) -> i64
+        self.count

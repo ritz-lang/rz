@@ -17,7 +17,7 @@ import fs.vfs {
 }
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
 import proc.holders { Holders }
-import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_new, spin_set_irqsave, spin_unlock }
 import proc.fwd_kinds { FdClass, OpenBranch, fwd_open_branch_current }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
@@ -29,7 +29,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_aps_in, kfs_aps_out, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
+import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
 import fs.parked { ParkedHolds, ParkedPool }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
@@ -56,12 +56,12 @@ import fs.stat { PASSAGE_PERM, Stat, missing_errno, stat_of_entry, stat_of_pool_
 import fs.stat { stat_console, stat_null, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill, DirentFill }
 import fs.passage_tree { tree_passage_fill }
-import fs.route { route_is_image, route_is_sys, route_is_null }
+import fs.route { route_is_sys, route_is_null }
 import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
     Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
-    namespace_stat, namespace_name_of, namespace_identify
+    namespace_stat, namespace_name_of, namespace_identify, StoredFile
 }
 import ritzlib.result
 import ritzlib.option
@@ -195,6 +195,9 @@ struct FsProc
     fds: FdTable<FsFd, KernelHeap>
     parked: ParkedHolds     # holds its closes on an AP left for the BSP
     holders: Holders        # the processes that use this table; the last frees it
+    rows: SpinLock          # held to add a row on an AP, and by the BSP to read the
+                            # rows of a process that may be running: a leaf, taken
+                            # under fs_procs_lock or alone
 
 # Live processes at once: proc/table.ritz's MAX_PROCS.
 pub const FS_MAX_PROCS: i32 = 512
@@ -464,6 +467,8 @@ pub fn fs_process_start(pid: u64) -> i32
     p.mmap_next = 0
     p.parked = ParkedHolds.new()
     p.holders = Holders.new()
+    p.rows = spin_new()
+    spin_set_irqsave(@p.rows, fs_procs_lock.irqsave)
     match fs_take_slot(p)
         Some(slot) =>
             fs_set_current(slot)
@@ -924,55 +929,32 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     fd as i64
 
 # Whether an open with `flags` only reads what is there, so an AP may try it
-# (fs_image_file). A directory, and a link refused at the last name, are the
-# BSP's.
+# (fs/kfs.ritz kfs_image_file). A directory, and a link refused at the last
+# name, are the BSP's.
 pub fn fs_open_only_reads(flags: i32) -> bool
     not open_writes(flags) and (flags & (O_CREAT | O_DIRECTORY | O_NOFOLLOW)) == 0
 
-# A file of the shipped image: its bytes, which stay where they are for as
-# long as the kernel runs, and its entry.
-pub struct ImageFile
-    bytes: Span<u8>
-    meta: NsStat
-
-# The shipped image's file at `path` (absolute, its links followed), or None
-# for what only the BSP opens: any other path, a directory, a missing name.
-# An AP calls it inside the publication gate. It allocates nothing.
-pub fn fs_image_file(path: StrView) -> Option<ImageFile>
-    if not route_is_image(path) or kfs_is_durable(path)
-        return None
-    let ns: *Namespace = kfs_get()
-    if ns == null
-        return None
-    let meta: NsStat = match namespace_stat(ns, path)
-        Ok(st) => st
-        Err(_) => return None
-    if meta.is_dir or meta.is_link
-        return None
-    var blob_id: BlobId = namespace_resolve(ns, path)
-    if blob_id_is_zero(@blob_id)
-        return None
-    let store: *MemoryBlobStore = namespace_store(ns)
-    let bytes: Span<u8> = span_from_ptr<u8>(
-        memory_store_get(store, @blob_id), memory_store_get_size(store, @blob_id) as i64
-    )
-    Some(ImageFile { bytes: bytes, meta: meta })
-
-# open(2) of `file` with `flags` that fs_open_only_reads: an fd of the
-# current process, or None when its table must grow, which the BSP does. An
-# AP calls it inside the publication gate: the BSP walks every process's
-# table with the APs kept out (fs_identify_open), so it meets no row half
-# made. The fd holds no blob: nothing changes the image once a process runs,
-# so the image's own reference keeps the bytes, and a close has no hold to
-# give back.
-pub fn fs_open_image(file: ImageFile, flags: i32) -> Option<i32>
+# open(2) of `file` (kfs_image_file) with `flags` that fs_open_only_reads: an
+# fd of the current process, or None when its table must grow, which the BSP
+# does. Any CPU. The fd holds no blob: nothing changes the image once a
+# process runs, so the image's own reference keeps the bytes, and a close has
+# no hold to give back.
+pub fn fs_open_image(file: @StoredFile, flags: i32) -> Option<i32>
     let p: *FsProc = fs_current_proc()
-    if p == null or not p.fds.has_room()
+    if p == null
         return None
+    let g: SpinGuard = spin_lock(@p.rows)
+    let fd: Option<i32> = if p.fds.has_room() then add_image_row(p, file, flags) else None
+    spin_unlock(@p.rows, g)
+    fd
+
+# The row fs_open_image adds to `p`, which has room and whose `rows` its
+# caller holds.
+fn add_image_row(p: *FsProc, file: @StoredFile, flags: i32) -> Option<i32>
     let fd: i32 = match fs_new_file(p)
         Ok(n) => n
         Err(_) => return None
-    let f: *FsFile = fs_file(p, fd)
+    let f: *FsFile = fs_file_row(p, fd)
     f.ns = kfs_get()
     f.blob_id = blob_id_zero()
     f.data_ptr = file.bytes.ptr
@@ -985,7 +967,7 @@ pub fn fs_open_image(file: ImageFile, flags: i32) -> Option<i32>
     f.wbuf_cap = 0
     f.path = null
     f.path_len = 0
-    f.meta = file.meta
+    f.meta = file.stat
     f.create = WriteMode.Keep
     f.dir = false
     f.sys = false
@@ -2576,9 +2558,7 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
         return Err(Errno.Inval)
     let file: u64 = kfs_link(from, to)?
     if not kfs_is_durable(from)
-        kfs_aps_out()
         fs_identify_open(kfs_get(), from, file)
-        kfs_aps_in()
         open_files().link(from, file)
     if kfs_is_durable(to)
         kfs_save_later()
@@ -2587,16 +2567,20 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
 # Give every writable fd, in any process, open on `path` in `ns` before its
 # file had an identity the identity `file` a link just gave it, so its
 # commits reach the file's names rather than `path` alone (fs_commit_target).
-# The APs are out of the publication gate, so none opens a file under it, and
-# fs_procs_lock keeps the table of a process that exits on one from being freed.
+# Its process may run on an AP meanwhile: fs_procs_lock keeps the table from
+# being freed by an exit there, and `rows` keeps an open there from being met
+# half made.
 fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
     for slot in 0..FS_MAX_PROCS
         let g: SpinGuard = spin_lock(@fs_procs_lock)
-        if fs_procs[slot] != null
-            fs_identify_open_in(fs_procs[slot], ns, path, file)
+        let p: *FsProc = fs_procs[slot]
+        if p != null
+            let rows: SpinGuard = spin_lock(@p.rows)
+            fs_identify_open_in(p, ns, path, file)
+            spin_unlock(@p.rows, rows)
         spin_unlock(@fs_procs_lock, g)
 
-# fs_identify_open for `p`'s fds, under fs_procs_lock: it waits for no call
+# fs_identify_open for `p`'s fds, under both locks: it waits for no call
 # on a file, and one under way is a pool's, whose files are not in `ns`.
 fn fs_identify_open_in(p: *FsProc, ns: *Namespace, path: StrView, file: u64)
     # From 0: a spawn may hand a file to a child's stdio. A file several
