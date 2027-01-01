@@ -154,7 +154,7 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
 
    ```bash
    T=projects/harland/tools/pkgkeys.py
-   ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<key id>
+   ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<the production root's key id>
    SUMS=projects/indium/dist/indium-1.0.0-published/SHA256SUMS
    K=$(mktemp -d /dev/shm/indium-release.XXXXXX)     # RAM: the key is never on a disk
    python3 $T rotate-release --root root.pub --root-signer "$ROOT" \
@@ -169,17 +169,13 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
    If the release has a package channel (PACKAGES.md section 4), sign its
    packages before the `rm -r`: nothing can sign under this cert after it.
 
-   - `newest.cert` is the last cert issued under the root, for a release or
-     for the `main` channel; this release's cert is the newest from here on.
-     For the root's very first cert, use `issue-release --sequence 1` in
+   - `newest.cert` is the last cert issued under the production root; this
+     release's cert is the newest from here on. The `main` channel has a root
+     of its own (PACKAGES.md section 3.1) and isn't counted here. For the root's very first cert, use `issue-release --sequence 1` in
      place of `rotate-release --from newest.cert`.
    - `--days 3650`: the signature stops verifying when the cert expires, and
      a release stays downloadable for years. The long window is safe
      because the key is gone.
-   - If the release's packages are published as a channel, re-issue the
-     `main` channel's cert afterwards (PACKAGES.md section 3.1) and sign its
-     packages again under it: a machine that installed one of the release's
-     refuses certs older than this one.
 
 6. **Publish.** Upload the signature, add the AMI id and the root key's
    fingerprint to the body, and publish the draft:

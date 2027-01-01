@@ -138,6 +138,36 @@ def _refused(reason, fn, *args, **kw):
     assert err.value.reason == reason, f"{err.value.reason}: {err.value}"
 
 
+def test_a_repository_index_and_a_package_index_are_never_each_other(tmp_path):
+    """One layout, one key, two magics: neither envelope verifies as the
+    other, and changing the magic breaks the signature."""
+    chain = Chain(tmp_path)
+    repo = pk.sign_repo(chain.cert, chain.release_signer, chain.index, now=T0)
+    roots = [chain.root]
+    assert pk.verify_signed_repo(repo, roots, now=T0).index == chain.index
+    _refused("bad-magic", pk.verify_signed_repo, chain.signed, roots, now=T0)
+    _refused("bad-magic", pk.verify_signed_index, repo, roots, now=T0)
+    _refused("index-signature", pk.verify_signed_repo, pk.REPO_MAGIC + chain.signed[8:],
+             roots, now=T0)
+    _refused("index-signature", pk.verify_signed_index, pk.INDEX_MAGIC + repo[8:],
+             roots, now=T0)
+    _refused("cert-expired", pk.verify_signed_repo, repo, roots, now=T0 + 90 * DAY)
+    _refused("cert-sequence", pk.verify_signed_repo, repo, roots, now=T0, min_cert_sequence=2)
+
+
+def test_the_command_line_verifies_a_repository_index_only_when_told(tmp_path, capsys):
+    chain = Chain(tmp_path)
+    repo, root = tmp_path / "repo.signed", tmp_path / "root.pub"
+    repo.write_bytes(pk.sign_repo(chain.cert, chain.release_signer, chain.index, now=T0))
+    root.write_bytes(chain.root)
+    args = ["verify", "--root", str(root), "--signed", str(repo), "--now", str(T0)]
+    assert pk.main([*args, "--repo"]) == 0
+    assert pk.main(args) == 1
+    assert "bad-magic" in capsys.readouterr().err
+    assert pk.main(["show", str(repo)]) == 0
+    assert "signed repository index" in capsys.readouterr().out
+
+
 def test_honest_chain_verifies_and_yields_the_index(tmp_path):
     chain = Chain(tmp_path)
     got = chain.verify()

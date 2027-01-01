@@ -312,6 +312,7 @@ You do not run this binary by hand: `./rz` runs it.
 ./rz run <project> -- args
 ./rz clean <project>
 ./rz package <project> [--sign file:KEY --cert CERT] [-o DIR]
+./rz package <project> --describe
 ```
 
 `--help` reports:
@@ -341,6 +342,7 @@ Options:
     --image-root DIR            build: as the guest does, with DIR's tools
     --sign file:KEY --cert CERT package: sign it with that release key
     -o DIR                      package: write it into DIR
+    --describe                  package: print its unsigned index, build nothing
     --help, -h                  Show this help message
     --version, -V               Show version information
 
@@ -372,6 +374,10 @@ The same tree packs to the same bytes.
   installs. A signed build is a local one: its sequence's low 16 bits come
   from `local-builds`, a counter beside the key. Without `--sign` the
   index is `index.toml`, for a publisher to sign.
+- `--describe` builds nothing and prints the `index.toml` an unsigned
+  package of this tree carries, each `sha256` as 64 zeros: the name,
+  version, sequence, paths, modes and `unit` keys a builder's package must
+  have. The publisher (`indium/tools/indium_repo.py`) holds packages to it.
 
 ## Remaining limitation: build and test still reach Python
 

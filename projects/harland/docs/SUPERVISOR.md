@@ -818,15 +818,17 @@ than a single release key rotated by a package:
 - Today a local, insecure development root key exists for reference only:
   nothing is released on it, and a reinstall is acceptable when it
   changes. The signing tooling is `tools/pkgkeys.py`.
-- **The production root is a key in AWS KMS** (#7652). It is made there and
-  its private half never leaves, so it is never a file. It signs only root
-  records and release certs, about 100 bytes each; the release keys sign
+- **The production root is a key in AWS KMS** (#7652), and so is the
+  repository root, which certifies only the `main` channel's key (#7649,
+  PACKAGES.md section 3.1). Each is made there and its private half never
+  leaves, so it is never a file. It signs only root records and release
+  certs, about 100 bytes each; the release keys sign
   package indexes and `SHA256SUMS` locally, which may be larger than the
   4,096 bytes KMS signs.
 
 ### The chain's format
 
-Three fixed-layout records, little endian. Each opens with its own magic,
+Four fixed-layout records, little endian. Each opens with its own magic,
 a `u16` version (1), a `u16` flags word and a `u32`, and ends with an
 Ed25519 signature over every byte before it, so no signature over one kind
 can be replayed as another. Flag bit 0 is **DEV**: an insecure development
@@ -837,6 +839,7 @@ key. Any other flag bit, or a nonzero reserved word, is refused.
 | Root record `RZPKROOT` (`/etc/keys/root/`, the media) | 120 | created `u64`, root key [32] | itself |
 | Release cert `RZPKRCRT` | 168 | sequence `u64`, not_before `u64`, not_after `u64` (unix seconds), root key [32], release key [32] | the root |
 | Signed index `RZPKSIDX` | 184 + n + 64 | the release cert [168], the index [n], where the head's `u32` is n (at most 1 MiB) | the release key |
+| Signed repository index `RZPKREPO` ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) 4.2) | 184 + n + 64 | the same, around a repository index | the release key |
 
 `updated` checks a signed index in this order and refuses on the first
 failure, all before it parses a byte of the index: the envelope's length
@@ -885,7 +888,8 @@ python3 $T rotate-release --root .../root.pub --root-signer file:.../root.key \
     --from .../release.cert --key new.key --out new.cert
 ```
 
-The production root, with the normal `aws` login. The record is made once;
+The production root, with the normal `aws` login; the repository root is
+made the same way from its own key. The record is made once;
 `root.pub` is public and is what ships:
 
 ```bash
@@ -894,10 +898,10 @@ python3 $T gen-root --signer "$ROOT" --out root.pub
 python3 $T show root.pub               # "production", and the key's fingerprint
 ```
 
-Issuing under it is PACKAGES.md section 3.1 (the `main` channel's 30-day
-key) and RELEASE.md step 5 (a release's one-off key). Both draw on one
-sequence, since the ratchet is per root: `--from` is always the newest cert
-issued under the root, whichever of the two it was for.
+Issuing under the production root is RELEASE.md step 5 (a release's one-off
+key), and under the repository root PACKAGES.md section 3.1 (the `main`
+channel's 30-day key). The ratchet is per root, so each has its own sequence:
+`--from` is always the newest cert issued under the same root.
 
 A package installs into a clone, by Goliath's snapshots and clones
 (G3, #5622).

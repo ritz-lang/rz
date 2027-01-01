@@ -148,6 +148,9 @@ LOCAL_MODULES = {
     "splash_screen",  # projects/harland/tools/, the boot splash's screendump check
     "indium_build",  # projects/indium/tools/, the image planner and stager
     "indium_version",  # projects/indium/tools/, the image's one version
+    "indium_repo",  # projects/indium/tools/, the package repository's publisher
+    "repo_store",  # projects/indium/tools/, where the publisher keeps a channel
+    "rzpkg",  # projects/indium/tools/, the .rzpkg archive
     "package_pool",  # projects/indium/tools/, the image build's package pool
     "elf_strip",  # projects/indium/tools/, a /bin program without its symbol tables
     "mkec2disk",  # projects/indium/tools/, the EC2 and release disk packer
