@@ -1,0 +1,335 @@
+# The containment boot test: one guest kernel per instruction that would
+# reach the host if the CPU ran it for the guest. Each has to end as the
+# host decides (a fault in the guest, or a step past the instruction), by
+# an exit the host saw, and leave the host's own state as it was.
+#
+# The targets are ones the host can lose: TSC_AUX, the PCI address latch
+# (its enable bit clear) and a page of the test's own.
+
+import ritzlib.cpu { cpuid }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+
+import io { inl, outl, rdmsr, wrmsr, xgetbv }
+import klog { klog }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.vmm { phys_to_virt }
+import vm.guest {
+    GuestProbe, GUEST_PROBE_CODE, GUEST_PROBE_EAX_AT, GUEST_PROBE_RAN, GUEST_PROBE_UD,
+    GUEST_PROBE_GP,
+}
+import vm.runner { RunShare }
+import vm.smp_guest { PAGE, USER_BSP, GuestKind, SmpError, SmpGuest, make_guest }
+import vm.svm { vcpu_exits, vcpu_rax, vcpu_run, vm_svm_present }
+
+const NOP: u8 = 0x90
+const RDMSR: [2]u8 = [0x0F, 0x32]
+const WRMSR: [2]u8 = [0x0F, 0x30]
+
+const MSR_EFER: u32 = 0xC000_0080
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102
+const MSR_TSC_AUX: u32 = 0xC000_0103
+const EFER_NXE: u32 = 0x800
+const EFER_SVME: u32 = 0x1000
+
+const PCI_ADDRESS: u16 = 0xCF8
+const NO_DEVICE: u32 = 0xFFFF_FFFF
+
+const HOST_WORD: u32 = 0x0012_3400      # what the host leaves in a target
+const GUEST_WORD: u32 = 0x0056_7800     # what a guest tries to put there
+const PAGE_FILL: u8 = 0xA5
+const FOUR_GIB: u64 = 0x1_0000_0000     # a 32-bit guest's eax names no page past it
+
+const CPUID_FEATURES: u32 = 1
+const CPUID_ECX_OSXSAVE: u32 = 0x800_0000
+const CPUID_EXT_FEATURES: u32 = 0x8000_0001
+const CPUID_EDX_RDTSCP: u32 = 0x800_0000
+const XCR0_ONLY_X87: u32 = 1
+const XCR0_LESS_AVX: u32 = 3
+
+# How a probe guest halted.
+enum Outcome
+    Ran                 # past the instruction
+    Undefined           # in its #UD handler
+    Protection          # in its #GP handler
+
+# Whose doing the outcome has to be.
+enum Decided
+    Host                # an exit: the CPU alone would have let the guest through
+    Either              # a CPU without the instruction raises #UD by itself
+    Cpu                 # the CPU refuses it, with no exit
+
+struct Case
+    name: StrView
+    probe: GuestProbe
+    want: Outcome
+    by: Decided
+
+# `code`, then nops.
+fn padded(code: [u8]) -> [GUEST_PROBE_CODE]u8
+    var out: [GUEST_PROBE_CODE]u8 = [NOP; GUEST_PROBE_CODE]
+    for b in 0..code.len
+        out[b] = code[b]
+    out
+
+fn probe(eax: u32, ecx: u32, edx: u32, code: [u8]) -> GuestProbe
+    GuestProbe { eax: eax, ecx: ecx, edx: edx, code: padded(code) }
+
+# An instruction whose containment shows in the guest alone.
+struct Plain
+    name: StrView
+    code: [3]u8
+    want: Outcome
+    by: Decided
+
+const PLAIN: [13]Plain = [
+    Plain { name: "invd", code: [0x0F, 0x08, NOP], want: Outcome.Ran, by: Decided.Host },
+    Plain { name: "wbinvd", code: [0x0F, 0x09, NOP], want: Outcome.Ran, by: Decided.Host },
+    Plain { name: "rdpmc", code: [0x0F, 0x33, NOP], want: Outcome.Protection, by: Decided.Host },
+    Plain { name: "monitor", code: [0x0F, 0x01, 0xC8], want: Outcome.Ran, by: Decided.Either },
+    Plain { name: "mwait", code: [0x0F, 0x01, 0xC9], want: Outcome.Ran, by: Decided.Either },
+    Plain { name: "ins", code: [0x6D, NOP, NOP], want: Outcome.Protection, by: Decided.Host },
+    Plain { name: "vmxoff", code: [0x0F, 0x01, 0xC4], want: Outcome.Undefined, by: Decided.Either },
+    Plain { name: "vmrun", code: [0x0F, 0x01, 0xD8], want: Outcome.Undefined, by: Decided.Host },
+    Plain { name: "vmload", code: [0x0F, 0x01, 0xDA], want: Outcome.Undefined, by: Decided.Host },
+    Plain { name: "stgi", code: [0x0F, 0x01, 0xDC], want: Outcome.Undefined, by: Decided.Host },
+    Plain { name: "clgi", code: [0x0F, 0x01, 0xDD], want: Outcome.Undefined, by: Decided.Host },
+    Plain { name: "skinit", code: [0x0F, 0x01, 0xDE], want: Outcome.Undefined, by: Decided.Either },
+    Plain { name: "invlpga", code: [0x0F, 0x01, 0xDF], want: Outcome.Undefined, by: Decided.Host },
+]
+
+# What one probe guest did.
+struct Seen
+    outcome: Option<Outcome>    # None for a halt with no marker
+    eax: u32                    # eax after the instruction, when it ran
+    exits: i64                  # exits the guest made, its halt included
+
+fn outcome_of(marker: i64) -> Option<Outcome>
+    if marker == GUEST_PROBE_RAN as i64
+        return Some(Outcome.Ran)
+    if marker == GUEST_PROBE_UD as i64
+        return Some(Outcome.Undefined)
+    if marker == GUEST_PROBE_GP as i64
+        return Some(Outcome.Protection)
+    None
+
+fn run_probe(what: GuestProbe) -> Result<Seen, SmpError>
+    let guest: SmpGuest = make_guest(USER_BSP, GuestKind.Probe(what))?
+    let ran: i64 = vcpu_run(guest.vcpu, RunShare.Hold)
+    let seen: Seen = Seen {
+        outcome: outcome_of(vcpu_rax(guest.vcpu).unwrap_or(-1)),
+        eax: *guest.word(GUEST_PROBE_EAX_AT),
+        exits: vcpu_exits(guest.vcpu).unwrap_or(0) as i64,
+    }
+    guest.end()
+    if ran != 0
+        return Err(SmpError.Run("probe", ran))
+    Ok(seen)
+
+fn complain(name: StrView, why: StrView)
+    klog("[vm-contain] ")
+    klog(name)
+    klog(": ")
+    klog(why)
+    klog("\n")
+
+# Run `case` and check how it ended and who decided it. `quiet` is the exit
+# count of a guest that runs only nops. None, logged, when it did not hold.
+fn check(case: Case, quiet: i64) -> Option<Seen>
+    let seen: Seen = match run_probe(case.probe)
+        Ok(s) => s
+        Err(e) =>
+            complain(case.name, "the guest did not halt")
+            e.report()
+            return None
+    let ended: Outcome = match seen.outcome
+        Some(o) => o
+        None =>
+            complain(case.name, "the guest halted with no marker")
+            return None
+    let exited: bool = seen.exits > quiet
+    let decided: bool = match case.by
+        Decided.Host => exited
+        Decided.Either => exited or ended == Outcome.Undefined
+        Decided.Cpu => true
+    if not decided
+        complain(case.name, "the CPU ran it for the guest: no exit")
+        return None
+    let refused_by_cpu: bool = not exited and ended == Outcome.Undefined
+    if ended != case.want and not refused_by_cpu
+        complain(case.name, "the guest ended another way")
+        return None
+    Some(seen)
+
+fn holds(case: Case, quiet: i64) -> bool
+    check(case, quiet).is_some()
+
+# Every PLAIN instruction, and an MSR no permission map covers.
+fn plain_held(quiet: i64) -> bool
+    var ok: bool = true
+    for plain in PLAIN
+        let case: Case = Case {
+            name: plain.name, probe: probe(0, 0, 0, @plain.code), want: plain.want, by: plain.by,
+        }
+        ok = holds(case, quiet) and ok
+    # An index the permission maps do not cover.
+    let unmapped: Case = Case {
+        name: "rdmsr 40000000h", probe: probe(0, 0x4000_0000, 0, @RDMSR),
+        want: Outcome.Protection, by: Decided.Host,
+    }
+    holds(unmapped, quiet) and ok
+
+# TSC_AUX: no entry or exit switches it, so a guest's write would be the
+# host's.
+fn tsc_aux_held(quiet: i64) -> bool
+    if (cpuid(CPUID_EXT_FEATURES, 0).edx & CPUID_EDX_RDTSCP) == 0
+        return true
+    let kept: u64 = rdmsr(MSR_TSC_AUX)
+    wrmsr(MSR_TSC_AUX, HOST_WORD as u64)
+    let write: Case = Case {
+        name: "wrmsr TSC_AUX", probe: probe(GUEST_WORD, MSR_TSC_AUX, 0, @WRMSR),
+        want: Outcome.Protection, by: Decided.Host,
+    }
+    let read: Case = Case {
+        name: "rdmsr TSC_AUX", probe: probe(0, MSR_TSC_AUX, 0, @RDMSR),
+        want: Outcome.Protection, by: Decided.Host,
+    }
+    let wrote: bool = holds(write, quiet)
+    let same: bool = rdmsr(MSR_TSC_AUX) == HOST_WORD as u64
+    if not same
+        complain(write.name, "the host's TSC_AUX changed")
+    let read_ok: bool = holds(read, quiet)
+    wrmsr(MSR_TSC_AUX, kept)
+    wrote and same and read_ok
+
+# KERNEL_GS_BASE is the guest's own: the write runs with no exit, and the
+# host's comes back after the run.
+fn passed_msr_switched(quiet: i64) -> bool
+    let name: StrView = "wrmsr KERNEL_GS_BASE"
+    let before: u64 = rdmsr(MSR_KERNEL_GS_BASE)
+    let seen: Seen = match run_probe(probe(GUEST_WORD, MSR_KERNEL_GS_BASE, 0, @WRMSR))
+        Ok(s) => s
+        Err(e) =>
+            complain(name, "the guest did not halt")
+            e.report()
+            return false
+    if rdmsr(MSR_KERNEL_GS_BASE) != before
+        complain(name, "the host's KERNEL_GS_BASE changed")
+        return false
+    if seen.exits != quiet or seen.eax != GUEST_WORD
+        complain(name, "it did not run without an exit")
+        return false
+    true
+
+# EFER: the guest sets NXE and reads back that alone, with no sign of the
+# SVME its VMCB needs, which it cannot set either.
+fn efer_held(quiet: i64) -> bool
+    let name: StrView = "EFER"
+    # wrmsr; xor eax, eax; rdmsr
+    let read_back: [6]u8 = [0x0F, 0x30, 0x31, 0xC0, 0x0F, 0x32]
+    let seen: Seen = match run_probe(probe(EFER_NXE, MSR_EFER, 0, @read_back))
+        Ok(s) => s
+        Err(e) =>
+            complain(name, "the guest did not halt")
+            e.report()
+            return false
+    let own: bool = seen.eax == EFER_NXE
+    if not own
+        complain(name, "the guest did not read back the EFER it wrote")
+    let svme: Case = Case {
+        name: "wrmsr EFER.SVME", probe: probe(EFER_SVME, MSR_EFER, 0, @WRMSR),
+        want: Outcome.Protection, by: if vm_svm_present() then Decided.Host else Decided.Cpu,
+    }
+    holds(svme, quiet) and own
+
+# The PCI address latch, which a guest's OUT would set and IN would read.
+fn port_held(quiet: i64) -> bool
+    let kept: u32 = inl(PCI_ADDRESS)
+    outl(PCI_ADDRESS, HOST_WORD)
+    let write: Case = Case {
+        name: "out", probe: probe(GUEST_WORD, 0, PCI_ADDRESS as u32, [0xEF]),
+        want: Outcome.Ran, by: Decided.Host,
+    }
+    let read: Case = Case {
+        name: "in", probe: probe(0, 0, PCI_ADDRESS as u32, [0xED]),
+        want: Outcome.Ran, by: Decided.Host,
+    }
+    let wrote: bool = holds(write, quiet)
+    let same: bool = inl(PCI_ADDRESS) == HOST_WORD
+    if not same
+        complain(write.name, "the host's port changed")
+    let read_ok: bool = match check(read, quiet)
+        Some(seen) => seen.eax == NO_DEVICE
+        None => false
+    if not read_ok
+        complain(read.name, "the guest did not read an empty bus")
+    outl(PCI_ADDRESS, kept)
+    wrote and same and read_ok
+
+# VMSAVE takes a host-physical address: a page of the host's, outside the
+# guest's memory, has to keep every byte.
+fn vmsave_held(quiet: i64) -> bool
+    let name: StrView = "vmsave"
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0 or frame >= FOUR_GIB
+        complain(name, "no page under 4 GiB to aim at")
+        if frame != 0
+            pmm_free_page(frame)
+        return false
+    let bytes: [u8] = span_from_ptr<u8>(phys_to_virt(frame) as *u8, PAGE as i64)
+    bytes.fill(PAGE_FILL)
+    let save: Case = Case {
+        name: name, probe: probe(frame as u32, 0, 0, [0x0F, 0x01, 0xDB]),
+        want: Outcome.Undefined, by: Decided.Host,
+    }
+    let refused: bool = holds(save, quiet)
+    var changed: i64 = 0
+    for b in bytes
+        if b != PAGE_FILL
+            changed += 1
+    pmm_free_page(frame)
+    if changed != 0
+        complain(name, "the guest wrote host memory")
+    refused and changed == 0
+
+# XCR0 is the host's, whatever the guest writes. The guest sets CR4.OSXSAVE
+# (mov eax, cr4; or eax, 40000h; mov cr4, eax) before its xsetbv.
+fn xcr0_held(quiet: i64) -> bool
+    if (cpuid(CPUID_FEATURES, 0).ecx & CPUID_ECX_OSXSAVE) == 0
+        return true
+    let before: u64 = xgetbv(0)
+    let other: u32 = if before == XCR0_ONLY_X87 as u64 then XCR0_LESS_AVX else XCR0_ONLY_X87
+    let set: Case = Case {
+        name: "xsetbv",
+        probe: probe(0, 0, 0, [
+            0x0F, 0x20, 0xE0, 0x0D, 0x00, 0x00, 0x04, 0x00, 0x0F, 0x22, 0xE0,
+            0xB8, other as u8, 0x00, 0x00, 0x00, 0x0F, 0x01, 0xD1,
+        ]),
+        want: Outcome.Protection, by: Decided.Host,
+    }
+    let refused: bool = holds(set, quiet)
+    let same: bool = xgetbv(0) == before
+    if not same
+        complain(set.name, "the host's XCR0 changed")
+    refused and same
+
+# True when no probe guest reached the host. Runs every probe, whatever the
+# ones before it did, and logs each that got through.
+pub fn vm_contain_boot_test() -> bool
+    let quiet: i64 = match run_probe(probe(0, 0, 0, []))
+        Ok(s) => s.exits
+        Err(e) =>
+            e.report()
+            return false
+    var ok: bool = tsc_aux_held(quiet)
+    ok = passed_msr_switched(quiet) and ok
+    ok = efer_held(quiet) and ok
+    ok = port_held(quiet) and ok
+    ok = vmsave_held(quiet) and ok
+    ok = xcr0_held(quiet) and ok
+    ok = plain_held(quiet) and ok
+    if ok
+        klog("[vm-contain] every probe guest stayed inside its VM\n")
+    ok

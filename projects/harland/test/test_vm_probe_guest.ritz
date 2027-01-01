@@ -1,0 +1,65 @@
+# The guests the vm-contain boot test runs, decoded from their bytes: the
+# registers, the probed code, and a marker for each way one can end.
+
+import vm.guest {
+    GuestProbe, guest_write_probe_page, GUEST_IDT_AT, GUEST_IRQ_AT, GUEST_PERM_AT, GUEST_PROBE_CODE,
+    GUEST_PROBE_EAX_AT, GUEST_PROBE_GP, GUEST_PROBE_RAN, GUEST_PROBE_UD,
+}
+
+const GUEST_GPA: u64 = 0x100000
+const NOP: u8 = 0x90
+const CODE_AT: i64 = 15        # after three five-byte moves
+
+fn u32_at(page: [u8], at: i64) -> u32
+    let low: u32 = (page[at] as u32) | ((page[at + 1] as u32) << 8)
+    low | ((page[at + 2] as u32) << 16) | ((page[at + 3] as u32) << 24)
+
+# The page offset the IDT gate for `vector` enters.
+fn handler_at(page: [u8], vector: i64) -> i64
+    let at: i64 = GUEST_IDT_AT + vector * 8
+    let low: u32 = (page[at] as u32) | ((page[at + 1] as u32) << 8)
+    let all: u32 = low | ((page[at + 6] as u32) << 16) | ((page[at + 7] as u32) << 24)
+    all as i64 - GUEST_GPA as i64
+
+fn sample() -> GuestProbe
+    var code: [GUEST_PROBE_CODE]u8 = [NOP; GUEST_PROBE_CODE]
+    code[0] = 0xEF
+    GuestProbe { eax: 0x11, ecx: 0x22, edx: 0xCF8, code: code }
+
+[[test]]
+fn test_probe_guest_loads_its_registers_then_runs_the_code() -> i32
+    var page: [4096]u8 = [0; 4096]
+    let probe: GuestProbe = sample()
+    assert guest_write_probe_page(@page, GUEST_GPA, @probe), "image"
+    assert page[0] == 0xB8 and u32_at(@page, 1) == 0x11, "mov eax"
+    assert page[5] == 0xB9 and u32_at(@page, 6) == 0x22, "mov ecx"
+    assert page[10] == 0xBA and u32_at(@page, 11) == 0xCF8, "mov edx"
+    assert page[CODE_AT] == 0xEF and page[CODE_AT + 1] == NOP, "the code, as given"
+    let after: i64 = CODE_AT + GUEST_PROBE_CODE
+    let word: u32 = GUEST_GPA as u32 + GUEST_PROBE_EAX_AT as u32
+    assert page[after] == 0xA3 and u32_at(@page, after + 1) == word, "eax is kept"
+    assert page[after + 5] == 0xB8 and u32_at(@page, after + 6) == GUEST_PROBE_RAN, "the ran marker"
+    assert page[after + 10] == 0xF4, "halt"
+    0
+
+[[test]]
+fn test_probe_guest_halts_with_a_marker_for_each_fault() -> i32
+    var page: [4096]u8 = [0; 4096]
+    let probe: GuestProbe = sample()
+    assert guest_write_probe_page(@page, GUEST_GPA, @probe), "image"
+    assert handler_at(@page, 6) == GUEST_IRQ_AT, "the #UD gate"
+    assert u32_at(@page, GUEST_IRQ_AT + 1) == GUEST_PROBE_UD, "its marker"
+    assert page[GUEST_IRQ_AT + 5] == 0xF4, "then halt"
+    assert handler_at(@page, 13) == GUEST_PERM_AT, "the #GP gate"
+    assert u32_at(@page, GUEST_PERM_AT + 1) == GUEST_PROBE_GP, "its marker"
+    assert page[GUEST_PERM_AT + 5] == 0xF4, "then halt"
+    0
+
+[[test]]
+fn test_probe_guest_refuses_a_page_it_does_not_fit() -> i32
+    var short: [4095]u8 = [0; 4095]
+    var page: [4096]u8 = [0; 4096]
+    let probe: GuestProbe = sample()
+    assert not guest_write_probe_page(@short, GUEST_GPA, @probe), "short page"
+    assert not guest_write_probe_page(@page, GUEST_GPA + 8, @probe), "unaligned gpa"
+    0

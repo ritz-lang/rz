@@ -145,6 +145,25 @@ The rest of the design does not depend on that order.
 `LARB_PROPOSAL_VIRTUALIZATION.md` (nested Harland, live patching) builds on
 the same core. lx needs none of its device emulation.
 
+**A guest kernel stays inside its VM.** Nested paging covers memory; the
+instructions that reach the host another way each exit, and
+`kernel/src/vm/contain.ritz` names them and gives the answer, the same on
+both backends:
+
+| The guest runs | It gets |
+|---|---|
+| `rdmsr`, `wrmsr` of an MSR every entry and exit switches (FS, GS, the syscall MSRs) | its own, with no exit |
+| `rdmsr`, `wrmsr` of EFER | its own, without SVM's `SVME`; on SVM each access exits |
+| `rdmsr`, `wrmsr` of PAT | its own on SVM; `#GP` on VMX |
+| any other MSR, `rdpmc`, `ins`, `outs`, CR8 on VMX | `#GP` |
+| `in`, `out` | an empty bus: all ones, and nothing |
+| `xsetbv` | `#GP`, unless it is the XCR0 the host runs |
+| `invd`, `wbinvd`, `monitor`, `mwait` | nothing happens |
+| `vmrun`, `vmload`, `vmsave`, `stgi`, `clgi`, `skinit`, `invlpga`, the VMX instructions | `#UD` |
+
+Boot test `vm-contain` runs a guest for each on the machine's backend. CR8
+has no 32-bit encoding on Intel, so only the host tests cover it.
+
 ## 4. lxk (the lx kernel)
 
 lxk is freestanding Ritz and follows `.claude/rules/ritz-freestanding.md`.

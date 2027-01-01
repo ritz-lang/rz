@@ -273,7 +273,7 @@ STRACE = ["10", "pipe-exit 0", "10", "traced-pipe-exit 0", "three-exit 3", "trac
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
-VMX_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in ("vm", "vm-grant", "vm-exit", "vm-rdtscp")] + [
+VMX_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-contain")] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 
 
@@ -524,7 +524,7 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (_svm, VM_LOG, "")),
-        ("vm-runner is not vm-runner-stop", (_svm, _without(VM_LOG, 10), "PASS vm-runner")),
+        ("vm-runner is not vm-runner-stop", (_svm, _without(VM_LOG, 11), "PASS vm-runner")),
         ("the owner died", (_svm, VM_LOG[:-1], "owner survived")),
         ("a self-test failed", (_svm, [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
         ("svm still runs its own vm tests", (_svm, VMX_LOG, "PASS vm-masked")),
@@ -533,6 +533,7 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("threads on svm under kvm", (_threads_svm_kvm, THREADS_LOG, "")),
         ("vmx runs the vm tests both backends have", (_vmx, VMX_LOG, "")),
         ("vmx still runs vm-rdtscp", (_vmx, _without(VMX_LOG, 3), "PASS vm-rdtscp")),
+        ("vmx still contains a guest kernel", (_vmx, _without(VMX_LOG, 4), "PASS vm-contain")),
         ("the owner died on vmx", (_vmx, VMX_LOG[:-1], "owner survived")),
         ("threads on svm", (_threads_svm, THREADS_LOG, "")),
         ("threads on vmx", (_threads_vmx, THREADS_VMX_LOG, "")),

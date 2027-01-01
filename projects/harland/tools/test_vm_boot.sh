@@ -9,7 +9,9 @@
 # it, vm-grant sees a process without HYPERVISOR refused, and vm-exit sees
 # a process's exit free the VMs it held. Then vm-rdtscp runs a guest that
 # executes RDTSCP when its CPUID reports it: on a host CPU with RDTSCP it
-# must run it, not take #UD, as Go's runtime.cputicks does on a spin.
+# must run it, not take #UD, as Go's runtime.cputicks does on a spin. Then
+# vm-contain runs a guest per instruction that would reach the host (MSRs,
+# ports, VMSAVE, XSETBV and the rest) and sees the host unchanged after each.
 #
 # LX_BACKEND picks the backend (accel.sh): vmx (the default) and svm-kvm need
 # KVM and that host CPU, nested when this host is itself a VM, and print SKIP
@@ -113,7 +115,8 @@ while [ "$i" -lt "$TIMEOUT" ]; do
         && grep -aqF "[vm] owner survived" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-grant" "$LOG" \
         && grep -aqF "[boot-test] PASS vm-exit" "$LOG" \
-        && grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG"; then
+        && grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG" \
+        && grep -aqF "[boot-test] PASS vm-contain" "$LOG"; then
         kill "$qpid" 2>/dev/null || true
         wait "$qpid" 2>/dev/null || true
         qpid=
@@ -161,6 +164,10 @@ fi
 if ! grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG"; then
     fail "the guest could not run the RDTSCP its CPUID reports: $(grep -aF -m1 '[vm-smp]' "$LOG")"
 fi
+if ! grep -aqF "[boot-test] PASS vm-contain" "$LOG"; then
+    fail "a guest kernel reached the host:
+$(grep -aF '[vm-contain]' "$LOG")"
+fi
 # -cpu host gives the guest the host's RDTSCP, so a CPUID that hides it is a
 # regression too, not a pass.
 if [ "$ACCEL" = kvm ] && grep -qw rdtscp /proc/cpuinfo \
@@ -174,6 +181,6 @@ if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: the $LX_BACKEND guest printed, woke, the owner survived, VM caps, grant and exit held, and RDTSCP ran"
+    echo "PASS: the $LX_BACKEND guest printed, woke, the owner survived, VM caps, grant and exit held, RDTSCP ran, and a guest kernel stayed inside its VM"
 fi
 exit "$rc"
