@@ -242,6 +242,7 @@ def test_the_session_names_its_shell_before_the_shell_runs():
 # `smptest idle` and `smptest slice` on two vCPUs, `smptest work` on one, then
 # all of smptest on four, on the SVM gate: lx prints the exits, its net tier
 # and its drive at the end of the idle run and the four-vCPU one.
+AVX_HELD = ["smpinit: lx exited 0", "smpinit: lx exited 0", "smpinit: the guest beside it exited 0"]
 SMP_IDLE = ["smp: idle 100", "smp: done", "lx: vm exits 3000 net 1g drive at-once", "smpinit: lx exited 0"]
 SMP_SLICE = ["smp: slice 100", "smp: done", "smpinit: lx exited 0"]
 SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
@@ -462,6 +463,13 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                   "65 of 66")),
         ("debug cut off", (checks["lx/debug"], ["gt: setregs ok"], "gdbtest did not finish")),
         ("a gdbtest without the /proc checks", (checks["lx/debug"], ["gt: done 46/46"], "at least 66")),
+        ("avx", (checks["lx/avx"], ["avx: done 23/23", *AVX_HELD], "")),
+        ("avx on a CPU without it", (checks["lx/avx"],
+                                     ["avx: no AVX, and CPUID says so ok", "avx: done 1/1", *AVX_HELD], "")),
+        ("a failed avx check", (checks["lx/avx"], ["avx: page fault FAIL 16", "avx: done 22/23", *AVX_HELD],
+                                "22 of 23")),
+        ("a short avx list", (checks["lx/avx"], ["avx: done 1/1", *AVX_HELD], "at least 23")),
+        ("no two guests at once", (checks["lx/avx"], ["avx: done 23/23", *AVX_HELD[:2]], "beside it")),
         ("gdb", (checks["lx-alpine/gdb"], GDB, "")),
         ("gdb's status lost", (checks["lx-alpine/gdb"], _without(GDB, 15, "[Inferior 1 (process 21) exited with code 03]"),
                                "'gdb-exit 0'")),

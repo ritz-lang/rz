@@ -135,6 +135,7 @@ lx_image() {
         --file "$g/smptest:/bin/smptest"
         --file "$g/ptracetest:/bin/ptracetest"
         --file "$g/gdbtest:/bin/gdbtest"
+        --file "$g/avxtest:/bin/avxtest"
         --file "$1/island.tar.gz:/island.tar.gz"
         --dir "$1/hosted:/hosted"
     )

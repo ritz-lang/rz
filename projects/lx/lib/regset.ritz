@@ -7,17 +7,24 @@ import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u64
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.layout { FX_MXCSR_OFF, FX_QWORDS, USER_FLAG_BITS }
+import lib.layout {
+    FX_FCW_RESET, FX_MXCSR_OFF, FX_QWORDS, SIMD_HELD, SIMD_QWORDS, SIMD_UPPER, USER_FLAG_BITS,
+    XCR0_AVX, XCR0_X87_SSE,
+}
 import lib.sigframe { TaskRegs, USER_TOP }
 
 # The fxsave image and the XSAVE image of it: the legacy area, then the
 # 64-byte XSAVE header, with XCR0 in the legacy area's software-reserved
-# bytes (Linux's user_xstateregs). lxk's tasks have x87 and SSE state only.
+# bytes (Linux's user_xstateregs), and on a CPU with AVX the upper halves of
+# the YMM registers.
 pub const FPREGS_BYTES: i64 = 512  # struct user_fpregs_struct: the fxsave image
-pub const XSTATE_BYTES: i64 = 576
+pub const XSTATE_SSE_BYTES: i64 = 576
+pub const XSTATE_BYTES: i64 = 832
 const XSTATE_XCR0_AT: i64 = 464
 const XSTATE_BV_AT: i64 = 512
-const XCR0_X87_SSE: u64 = 3
+const XSTATE_XCOMP_AT: i64 = 520
+const XCR0_X87: u64 = 1
+const XCR0_SSE: u64 = 2
 # fxsave keeps MXCSR_MASK, the MXCSR bits the CPU takes, above MXCSR; 0
 # there means the mask every SSE CPU has.
 const MXCSR_MASK_DEFAULT: u64 = 0xFFBF
@@ -49,12 +56,17 @@ pub enum Regset: u64
     Xstate = 0x202          # NT_X86_XSTATE: the XSAVE image
 
 impl Regset
-    # Its size in bytes, which a GETREGSET or SETREGSET moves at most.
-    pub fn size(self: @Regset) -> i64
+    # Its size in bytes with the states of `xcr0` kept, which a GETREGSET or
+    # SETREGSET moves at most.
+    pub fn size(self: @Regset, xcr0: u64) -> i64
         match *self
             General => USER_REGS_BYTES
             Fx => FPREGS_BYTES
-            Xstate => XSTATE_BYTES
+            Xstate => xstate_bytes(xcr0)
+
+# The bytes of an XSAVE image of the states of `xcr0`, x87 and SSE among them.
+pub fn xstate_bytes(xcr0: u64) -> i64
+    if (xcr0 & XCR0_AVX) != 0 then XSTATE_BYTES else XSTATE_SSE_BYTES
 
 # Why a register read or write is refused, each as Linux answers it.
 pub enum RegsError
@@ -109,15 +121,22 @@ pub fn write_fx(out: [u8], regs: @TaskRegs) -> i64
         out[i] = bytes[i]
     n
 
-# NT_X86_XSTATE's image of the same state, as much as fits in `out`: the
-# fxsave image with XCR0 in its software bytes, and a header whose
-# XSTATE_BV says x87 and SSE. The bytes written.
-pub fn write_xstate(out: [u8], regs: @TaskRegs) -> i64
+# NT_X86_XSTATE's image of `regs`' states of `xcr0`, as much as fits in
+# `out`: the fxsave image with XCR0 in its software bytes, a header whose
+# XSTATE_BV names the states it holds, and the upper halves with AVX. The
+# bytes written.
+pub fn write_xstate(out: [u8], regs: @TaskRegs, xcr0: u64) -> i64
     var bytes: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
     let _fx: i64 = write_fx(@bytes, regs)
-    endian_write_u64_le(@bytes, XSTATE_XCR0_AT, XCR0_X87_SSE)
-    endian_write_u64_le(@bytes, XSTATE_BV_AT, XCR0_X87_SSE)
-    let n: i64 = if out.len < XSTATE_BYTES then out.len else XSTATE_BYTES
+    endian_write_u64_le(@bytes, XSTATE_XCR0_AT, xcr0)
+    var held: u64 = XCR0_X87_SSE
+    if (xcr0 & XCR0_AVX) != 0
+        held = held | (regs.simd[SIMD_HELD] & XCR0_AVX)
+        for i in SIMD_UPPER..SIMD_QWORDS
+            endian_write_u64_le(@bytes, i * 8, regs.simd[i])
+    endian_write_u64_le(@bytes, XSTATE_BV_AT, held)
+    let whole: i64 = xstate_bytes(xcr0)
+    let n: i64 = if out.len < whole then out.len else whole
     for i in 0..n
         out[i] = bytes[i]
     n
@@ -137,17 +156,49 @@ pub fn set_fx(regs: @&TaskRegs, image: [u8]) -> Result<(), RegsError>
     for i in 0..FX_QWORDS
         regs.simd[i] = endian_read_u64_le(image, i * 8)
     regs.simd[mxcsr_word] = (kept_mask << 32) | mxcsr
+    regs.simd[SIMD_HELD] = regs.simd[SIMD_HELD] | XCR0_X87_SSE
     Ok(())
 
-# SETREGSET of NT_X86_XSTATE: the whole image, XSTATE_BYTES, as
-# write_xstate lays it out. PartXstate (EFAULT) for any other length, as
-# Linux answers, and BadState for a header naming state lxk does not keep.
-pub fn set_xstate(regs: @&TaskRegs, image: [u8]) -> Result<(), RegsError>
-    if image.len != XSTATE_BYTES
+# The fxsave image in 8-byte words: x87 to its st7, with MXCSR among them,
+# then the XMM registers.
+const X87_WORDS_END: i64 = 20
+const FX_REGS_END: i64 = 52
+const MXCSR_WORD: i64 = 3
+
+# `regs`' image holds the states of `held` alone, its XSTATE_BV: the others
+# are as the CPU resets them, whatever the image has in their place, which is
+# the x87 control word and every other register 0. MXCSR is no state's.
+pub fn keep_held(regs: @&TaskRegs, held: u64)
+    if (held & XCR0_X87) == 0
+        for i in 0..X87_WORDS_END
+            if i != MXCSR_WORD
+                regs.simd[i] = 0
+        regs.simd[0] = FX_FCW_RESET
+    if (held & XCR0_SSE) == 0
+        for i in X87_WORDS_END..FX_REGS_END
+            regs.simd[i] = 0
+    if (held & XCR0_AVX) == 0
+        for i in SIMD_UPPER..SIMD_QWORDS
+            regs.simd[i] = 0
+    regs.simd[SIMD_HELD] = held
+
+# `image`, an XSAVE image of the states of `xcr0` as write_xstate lays it
+# out, as `regs`' state. PartXstate (EFAULT) for any other length, as Linux
+# answers SETREGSET, and BadState for a header naming state lxk does not
+# keep or the compacted form, which would fault lxk's xrstor. Nothing
+# changes then. A state its XSTATE_BV leaves out is reset.
+pub fn set_xstate(regs: @&TaskRegs, image: [u8], xcr0: u64) -> Result<(), RegsError>
+    if image.len != xstate_bytes(xcr0)
         return Err(RegsError.PartXstate)
-    if (endian_read_u64_le(image, XSTATE_BV_AT) & ~XCR0_X87_SSE) != 0
+    let held: u64 = endian_read_u64_le(image, XSTATE_BV_AT)
+    if (held & ~xcr0) != 0 or endian_read_u64_le(image, XSTATE_XCOMP_AT) != 0
         return Err(RegsError.BadState)
-    set_fx(regs, image[0..FPREGS_BYTES])
+    set_fx(regs, image[0..FPREGS_BYTES])?
+    if (xcr0 & XCR0_AVX) != 0
+        for i in SIMD_UPPER..SIMD_QWORDS
+            regs.simd[i] = endian_read_u64_le(image, i * 8)
+        keep_held(regs, held)
+    Ok(())
 
 # The first `out.len` bytes of struct user_regs_struct, at most all 216 of
 # them, into `out`. The bytes written.

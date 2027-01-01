@@ -10,7 +10,7 @@
 # runs its call again once the host says the wait is over.
 
 import ritzlib.endian { endian_write_u16_le, endian_write_u64_le }
-import ritzlib.cpu { cpu_relax, read_tsc, read_tsc_fenced }
+import ritzlib.cpu { CpuidRegs, cpu_relax, cpuid, read_tsc, read_tsc_fenced, read_xcr0 }
 import ritzlib.fmt.fill { Fill, fill_into }
 import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.harland.stat { Stat }
@@ -64,6 +64,9 @@ import lib.taskindex { PidBound, TaskIndex }
 import lib.waits { Awaits, WaitKey }
 import lib.chunkmap { chunk_words }
 import lib.clocks { CpuClock, CpuTime, WallClock, clock_ticks, cpu_clock }
+import lib.sigfp {
+    read_sigfp, write_sigfp, FRAME_FPSTATE, FRAME_UC_FLAGS, SIGFP_ALIGN, SIGFP_BYTES, UC_FP_XSTATE,
+}
 import lib.sigframe {
     AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
     FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES, USER_TOP,
@@ -199,6 +202,7 @@ import lib.layout {
     TIOCNOTTY, TIOCOUTQ, TIOCSCTTY, TIOCSPTLCK, TIOCSWINSZ,
     U32_MAX, IMAGE_HI, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
+    PC_XSAVE, SIMD_HELD, SIMD_QWORDS, SIMD_UPPER, XCR0_AVX, XCR0_KEPT, XCR0_X87_SSE,
     PC_PT_CHANGES, PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top,
     MSR_GS_BASE, MSR_KERNEL_GS_BASE,
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
@@ -339,8 +343,8 @@ import lib.ptrace {
 }
 import lib.regset {
     Regset, RegsError, RegsView,
-    peek_user, read_user_words, regset_bytes, set_fx, set_xstate, write_fx, write_user_regs,
-    write_xstate, FPREGS_BYTES, TRAP_FLAG, USER_REGS_BYTES, XSTATE_BYTES,
+    keep_held, peek_user, read_user_words, regset_bytes, set_fx, set_xstate, write_fx,
+    write_user_regs, write_xstate, FPREGS_BYTES, TRAP_FLAG, USER_REGS_BYTES, XSTATE_BYTES,
 }
 import lib.tracestop {
     Forced, SigOrigin, TraceEvent, TraceStop,
@@ -369,8 +373,9 @@ const SLICE_CYCLES: i64 = 10000000
 # IPI_VECTOR, so of the two Harland injects it first.
 const TLB_VECTOR: i64 = 0xF1
 
-# What a handler interrupted: rt_sigreturn takes the x87/SSE state from
-# here and the rest from the frame, where the handler may have changed it.
+# What a handler interrupted: rt_sigreturn takes the rest from the frame,
+# where the handler may have changed it, and on a CPU without AVX the x87/SSE
+# state from here.
 struct SignalReturn
     regs: TaskRegs
 
@@ -7093,6 +7098,34 @@ fn yield_opening(slot: i64)
                 drop_opening(slot)
         None => pass
 
+# `regs`' x87, SSE and AVX state on the user stack below `below`, for a
+# handler's frame: where it is, or None on a CPU without AVX, whose frames
+# have no fpstate. EFAULT when it does not go there.
+fn put_sigfp(below: u64, regs: @TaskRegs) -> Result<Option<u64>, i64>
+    match g_avx
+        Offered => pass
+        Unasked | Absent => return Ok(None)
+    if below < (SIGFP_BYTES as u64) + SIGFP_ALIGN
+        return Err(EFAULT)
+    let at: u64 = (below - (SIGFP_BYTES as u64)) & ~(SIGFP_ALIGN - 1)
+    var state: [SIGFP_BYTES]u8 = [0; SIGFP_BYTES]
+    write_sigfp(@state, regs, kept_states())
+    if copy_to_user_at(at, @state, 0, SIGFP_BYTES) < 0
+        return Err(EFAULT)
+    Ok(Some(at))
+
+# The state at fpstate `at` of a handler's frame, as `regs`': reset when the
+# handler left none. False for one that cannot be read or the CPU refuses.
+fn take_sigfp(at: u64, regs: @&TaskRegs) -> bool
+    match g_avx
+        Offered => pass
+        Unasked | Absent => return true
+    if at == 0
+        regs.simd = fresh_regs().simd
+        return true
+    var state: [SIGFP_BYTES]u8 = [0; SIGFP_BYTES]
+    copy_from_user(at, @state, SIGFP_BYTES) >= 0 and read_sigfp(regs, @state, kept_states()).is_ok()
+
 # A signal enters its handler at a syscall boundary, in the recipient's
 # address space. Preserve the AMD64 red zone and align as for a call.
 # A signal a fault raised names it in the siginfo: its code and address.
@@ -7125,6 +7158,10 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     var below: u64 = if saved.rsp > RED_ZONE then saved.rsp - RED_ZONE else 0
     if (action.flags & SA_ONSTACK) != 0
         below = alt.handler_top(saved.rsp).unwrap_or(below)
+    let fpstate: Option<u64> = match put_sigfp(below, @saved)
+        Ok(at) => at
+        Err(_) => return false
+    below = fpstate.unwrap_or(below)
     if below < (FRAME_BYTES as u64) + 16
         return false
     let sp: u64 = ((below - (FRAME_BYTES as u64)) & (U64_MAX ^ 15)) - 8
@@ -7133,6 +7170,11 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     put_u64_bytes(out[0..8], action.restorer)
     alt.write(out[FRAME_STACK..FRAME_MCONTEXT], saved.rsp)
     write_mcontext(out, @saved)
+    match fpstate
+        Some(at) =>
+            put_u64_bytes(out[FRAME_UC_FLAGS..FRAME_UC_FLAGS + 8], UC_FP_XSTATE)
+            put_u64_bytes(out[FRAME_FPSTATE..FRAME_FPSTATE + 8], at)
+        None => pass
     let restored: u64 = g_tasks[slot].poll_mask.unwrap_or(g_tasks[slot].mask)
     put_u64_bytes(out[FRAME_MASK..FRAME_SIGINFO], restored)
     let info: [u8] = out[FRAME_SIGINFO..FRAME_SIGINFO + SIGINFO_BYTES]
@@ -7179,11 +7221,14 @@ fn return_from_handler(slot: i64)
     g_tasks[slot].nesting -= 1
     let depth: i64 = g_tasks[slot].nesting
     let resume: SignalReturn = g_tasks[slot].returns[depth]
-    let regs: TaskRegs = match read_mcontext(@frame, @resume.regs)
+    var regs: TaskRegs = match read_mcontext(@frame, @resume.regs)
         Some(r) => r
         None =>
             user_segv()
             return
+    if not take_sigfp(u64_at(@frame, FRAME_FPSTATE), @&regs)
+        user_segv()
+        return
     g_tasks[slot].regs = regs
     g_tasks[slot].mask = u64_at(@frame, FRAME_MASK) & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
     g_tasks[slot].retry = false
@@ -7686,17 +7731,70 @@ const CR4_TSD: u64 = 0x4
 # Make RDTSC in ring 3 fault on this vCPU, or not, as the task about to
 # run asked with PR_SET_TSC. CR4 is written only when it changes.
 fn set_tsc_faults(faults: bool)
-    var cr4: u64 = 0
-    var p: *u64 = @cr4
-    asm x86_64:
-        movq %cr4, %rax
-        movq {p}, %rdx
-        movq %rax, (%rdx)
+    let cr4: u64 = read_cr4()
     let want: u64 = if faults then cr4 | CR4_TSD else cr4 & ~CR4_TSD
     if want != cr4
-        asm x86_64:
-            movq {want}, %rax
-            movq %rax, %cr4
+        write_cr4(want)
+
+fn read_cr4() -> u64
+    var cr4: u64 = 0
+    asm x86_64 (out cr4: rax):
+        movq %cr4, %rax
+    cr4
+
+fn write_cr4(value: u64)
+    asm x86_64 (in value: rax):
+        movq %rax, %cr4
+
+# CR4.OSXSAVE makes XGETBV and the XSAVE instructions legal, and is what
+# CPUID.1:ECX[27] tells a program.
+const CR4_OSXSAVE: u64 = 0x4_0000
+const CPUID_FEATURES: u32 = 1
+const CPUID_ECX_XSAVE_AVX: u32 = 0x1400_0000    # bits 26 and 28
+const CPUID_XSTATE: u32 = 0xD
+const XSTATE_YMM: u32 = 2                       # the sub-leaf of the upper halves
+
+# Whether the guest's programs have AVX.
+enum AvxOffer
+    Unasked
+    Absent
+    Offered
+
+var g_avx: AvxOffer
+
+# The states lxk keeps for a task, as XCR0 and XSTATE_BV name them.
+fn kept_states() -> u64
+    match g_avx
+        Offered => XCR0_KEPT
+        Unasked | Absent => XCR0_X87_SSE
+
+# Whether this CPU has AVX and XCR0, which is the host's for every guest, has
+# the states lxk keeps and no more: a program could use any other, and lxk
+# would mix tasks' up. XCR0 can be read, and its sizes asked for, only with
+# CR4.OSXSAVE set.
+fn ask_avx() -> AvxOffer
+    if (cpuid(CPUID_FEATURES, 0).ecx & CPUID_ECX_XSAVE_AVX) != CPUID_ECX_XSAVE_AVX
+        return AvxOffer.Absent
+    let cr4: u64 = read_cr4()
+    write_cr4(cr4 | CR4_OSXSAVE)
+    let xcr0: u64 = read_xcr0().unwrap_or(0)
+    let upper: CpuidRegs = cpuid(CPUID_XSTATE, XSTATE_YMM)
+    write_cr4(cr4)
+    if xcr0 == XCR0_KEPT and upper.ebx as i64 == SIMD_UPPER * 8 then AvxOffer.Offered else AvxOffer.Absent
+
+# Turn XSAVE on for this vCPU, whose page is `page`, where programs have AVX.
+# Otherwise they see no XSAVE, and the stubs save with fxsave64.
+fn arm_xsave(page: u64)
+    if load_u64(page + PC_XSAVE) != 0
+        return
+    match g_avx
+        Unasked => g_avx = ask_avx()
+        Absent | Offered => pass
+    match g_avx
+        Offered =>
+            write_cr4(read_cr4() | CR4_OSXSAVE)
+            store_u64(page + PC_XSAVE, XCR0_KEPT)
+        Unasked | Absent => pass
 
 # Load page table `value`, which flushes this vCPU's TLB.
 fn write_cr3(value: u64)
@@ -8656,6 +8754,7 @@ fn fresh_regs() -> TaskRegs
     var regs: TaskRegs = TaskRegs {}
     regs.simd[0] = FX_FCW_RESET
     regs.simd[(FX_MXCSR_OFF / 8) as i64] = FX_MXCSR_RESET
+    regs.simd[SIMD_HELD] = XCR0_X87_SSE
     regs
 
 # Point this vCPU's FS base at `base`. The host traps the MSR write, so an
@@ -8670,11 +8769,30 @@ fn load_fs_base(base: u64)
     wrmsr(MSR_FS_BASE, base)
     g_cpus[g_cpu].fs_live = Some(base)
 
-# Stage `regs`' x87/SSE image where the entry stubs restore it from.
+# Stage `regs`' x87, SSE and AVX image where the entry stubs restore it from.
 fn put_simd(regs: @TaskRegs)
     let fx: u64 = cpu_page() + PC_FX
     for i in 0..FX_QWORDS
         store_u64(fx + (i as u64) * 8, regs.simd[i])
+    store_u64(fx + (SIMD_HELD as u64) * 8, regs.simd[SIMD_HELD])
+    # xrstor64 resets the upper halves itself when the header leaves them out.
+    if (regs.simd[SIMD_HELD] & XCR0_AVX) != 0
+        for i in SIMD_UPPER..SIMD_QWORDS
+            store_u64(fx + (i as u64) * 8, regs.simd[i])
+
+# The image the entry stub saved, as `regs`', whose upper halves are 0.
+fn take_simd(regs: @&TaskRegs)
+    let fx: u64 = cpu_page() + PC_FX
+    for i in 0..FX_QWORDS
+        regs.simd[i] = load_u64(fx + (i as u64) * 8)
+    match g_avx
+        Offered => pass
+        Unasked | Absent => return
+    let held: u64 = load_u64(fx + (SIMD_HELD as u64) * 8)
+    if (held & XCR0_AVX) != 0
+        for i in SIMD_UPPER..SIMD_QWORDS
+            regs.simd[i] = load_u64(fx + (i as u64) * 8)
+    keep_held(regs, held)
 
 # lxk was entered: nothing is decided yet about how the entry ends, and what
 # an earlier entry's walks found no link at may be one now.
@@ -8720,9 +8838,7 @@ fn capture()
     regs.r13 = load_u64(user_slot(24))
     regs.r14 = load_u64(user_slot(32))
     regs.r15 = load_u64(user_slot(40))
-    let fx: u64 = cpu_page() + PC_FX
-    for i in 0..FX_QWORDS
-        regs.simd[i] = load_u64(fx + (i as u64) * 8)
+    take_simd(@&regs)
     g_tasks[g_cur].regs = regs
     end_fault_rerun()
 
@@ -11540,7 +11656,7 @@ fn tracee_regs(slot: i64, data: u64, len: u64) -> i64
 # The iovec at `data` of a regset call on `set`, and the bytes it moves.
 fn regset_iov(set: Regset, data: u64) -> Result<IoVec, i64>
     let io: IoVec = iov_entry(data, 0)?
-    match regset_bytes(io.len, set.size())
+    match regset_bytes(io.len, set.size(kept_states()))
         Ok(n) => Ok(IoVec { base: io.base, len: n as u64 })
         Err(e) => Err(regs_errno(e))
 
@@ -11559,7 +11675,7 @@ fn tracee_regset(slot: i64, kind: u64, data: u64) -> i64
     let n: i64 = match set
         Regset.General => write_user_regs(out, @g_tasks[slot].regs, regs_view(slot))
         Regset.Fx => write_fx(out, @g_tasks[slot].regs)
-        Regset.Xstate => write_xstate(out, @g_tasks[slot].regs)
+        Regset.Xstate => write_xstate(out, @g_tasks[slot].regs, kept_states())
     if n > 0 and copy_to_user_at(io.base, all, 0, n) < 0
         return EFAULT
     match checked_add(data, IOV_LEN_AT)
@@ -11583,7 +11699,7 @@ fn set_tracee_regset(slot: i64, kind: u64, data: u64) -> i64
             let n: i64 = io.len as i64
             if copy_from_user(io.base, all, n) != 0
                 return EFAULT
-            match set_xstate(@&g_tasks[slot].regs, all[0..n])
+            match set_xstate(@&g_tasks[slot].regs, all[0..n], kept_states())
                 Ok(_) => 0
                 Err(e) => regs_errno(e)
 
@@ -15242,6 +15358,7 @@ fn arm_cpu()
     wrmsr(MSR_STAR, STAR)
     wrmsr(MSR_LSTAR, syscall_entry as u64)
     wrmsr(MSR_SFMASK, SFMASK)
+    arm_xsave(page)
 
 pub fn lxk_on_resume() -> i64
     lock_kernel()
@@ -23843,8 +23960,7 @@ pub fn enter_user(rip: u64, user_stack: u64)
         pushq $0x202
         pushq $0x33
         pushq %rax
-        movq %gs:0x78, %rax
-        fxrstor64 0x200(%rax)
+        call restore_simd
         swapgs
         iretq
     while true
@@ -23861,6 +23977,35 @@ pub fn lxk_entry()
         movabsq $0x3FFFF0, %rsp
         call lxk_main
         jmp lxk_entry
+
+# The user's x87, SSE and AVX state into this vCPU's page (PC_FX), by what
+# PC_XSAVE says. Changes rax and rdx, which every stub has saved.
+[[naked]]
+pub fn save_simd()
+    asm x86_64:
+        movl %gs:0x590, %eax
+        testl %eax, %eax
+        jz 1f
+        xorl %edx, %edx
+        xsave64 %gs:0x200
+        ret
+        1:
+        fxsave64 %gs:0x200
+        ret
+
+# The state at PC_FX back into the registers. Changes rax and rdx.
+[[naked]]
+pub fn restore_simd()
+    asm x86_64:
+        movl %gs:0x590, %eax
+        testl %eax, %eax
+        jz 1f
+        xorl %edx, %edx
+        xrstor64 %gs:0x200
+        ret
+        1:
+        fxrstor64 %gs:0x200
+        ret
 
 # Save the user registers in this vCPU's page (layout.PC_SAVE, with the
 # return rip and flags at SAVE_RIP and SAVE_RFLAGS), call the handler on
@@ -23888,9 +24033,8 @@ pub fn syscall_entry()
         movq %r13, %gs:0xD8
         movq %r14, %gs:0xE0
         movq %r15, %gs:0xE8
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
         movq %gs:0xF8, %rsp
+        call save_simd
         call lxk_on_syscall
         jmp enter_scheduled
 
@@ -23921,15 +24065,13 @@ pub fn pf_entry()
         movq %rax, %gs:0x68
         movq 80(%rsp), %rax
         movq %rax, %gs:0x70
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         call pf_handle
         testq %rax, %rax
         jz 2f
         jmp fault_to_user
         2:
-        movq %gs:0x78, %rax
-        fxrstor64 0x200(%rax)
+        call restore_simd
         popq %r11
         popq %r10
         popq %r9
@@ -23967,8 +24109,7 @@ pub fn gp_entry()
         pushq %r11
         movq 80(%rsp), %rax
         movq %rax, %gs:0x70
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq 88(%rsp), %rdi
         call gp_handle
         testq %rax, %rax
@@ -23997,8 +24138,7 @@ pub fn ud_entry()
         pushq %r11
         movq 80(%rsp), %rax
         movq %rax, %gs:0x70
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq 88(%rsp), %rdi
         call ud_handle
         testq %rax, %rax
@@ -24029,8 +24169,7 @@ pub fn db_entry()
         pushq %r11
         movq 80(%rsp), %rax
         movq %rax, %gs:0x70
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq 88(%rsp), %rdi
         movq $1, %rsi
         call trap_handle
@@ -24059,8 +24198,7 @@ pub fn bp_entry()
         pushq %r11
         movq 80(%rsp), %rax
         movq %rax, %gs:0x70
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq 88(%rsp), %rdi
         movq $3, %rsi
         call trap_handle
@@ -24178,8 +24316,7 @@ pub fn timer_entry()
         movq %r13, %gs:0xD8
         movq %r14, %gs:0xE0
         movq %r15, %gs:0xE8
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq %gs:0xF8, %rsp
         call lxk_on_tick
         jmp enter_scheduled
@@ -24217,8 +24354,7 @@ pub fn ipi_entry()
         movq %r13, %gs:0xD8
         movq %r14, %gs:0xE0
         movq %r15, %gs:0xE8
-        movq %gs:0x78, %rax
-        fxsave64 0x200(%rax)
+        call save_simd
         movq %gs:0xF8, %rsp
         call lxk_on_ipi
         jmp enter_scheduled
@@ -24258,8 +24394,8 @@ pub fn tlb_entry()
 [[naked]]
 pub fn enter_scheduled()
     asm x86_64:
-        movq %gs:0x78, %r11
-        fxrstor64 0x200(%r11)
+        movq %gs:0xF8, %rsp
+        call restore_simd
         movq %gs:0xC0, %rbx
         movq %gs:0xC8, %rbp
         movq %gs:0xD0, %r12

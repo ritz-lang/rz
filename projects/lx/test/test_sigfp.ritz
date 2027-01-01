@@ -1,0 +1,62 @@
+# Tests for lib.sigfp: the x87, SSE and AVX state in a signal frame.
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import lib.layout { SIMD_HELD, SIMD_UPPER, XCR0_KEPT, XCR0_X87_SSE }
+import lib.sigfp {
+    read_sigfp, sigfp_bytes, write_sigfp, FRAME_FPSTATE, FRAME_UC_FLAGS, SIGFP_BYTES,
+}
+import lib.sigframe { TaskRegs }
+
+[[test_helper]]
+fn avx_regs() -> TaskRegs
+    var regs: TaskRegs = TaskRegs {}
+    regs.simd[0] = 0x037F
+    regs.simd[3] = (0xFFFF << 32) | 0x1F80
+    regs.simd[20] = 0x2A                        # xmm0's low half
+    regs.simd[SIMD_HELD] = XCR0_KEPT
+    regs.simd[SIMD_UPPER] = 0x77                # ymm0's upper half
+    regs
+
+# struct _fpx_sw_bytes and the second magic number (Linux
+# arch/x86/include/uapi/asm/sigcontext.h).
+[[test]]
+fn test_write_sigfp_says_what_linux_says() -> i32
+    let regs: TaskRegs = avx_regs()
+    var raw: [SIGFP_BYTES]u8 = [0; SIGFP_BYTES]
+    write_sigfp(@raw, @regs, XCR0_KEPT)
+    assert sigfp_bytes(XCR0_KEPT) == 836 and sigfp_bytes(XCR0_X87_SSE) == 580, "with the magic"
+    assert endian_read_u32_le(@raw, 464) == 0x46505853, "FP_XSTATE_MAGIC1"
+    assert endian_read_u32_le(@raw, 468) == 836, "extended_size"
+    assert endian_read_u64_le(@raw, 472) == 7, "xfeatures"
+    assert endian_read_u32_le(@raw, 480) == 832, "xstate_size"
+    assert endian_read_u32_le(@raw, 832) == 0x46505845, "FP_XSTATE_MAGIC2"
+    assert endian_read_u64_le(@raw, 160) == 0x2A, "xmm0"
+    assert endian_read_u64_le(@raw, 576) == 0x77, "ymm0's upper half"
+    assert FRAME_UC_FLAGS == 8 and FRAME_FPSTATE == 232, "after the restorer"
+    0
+
+[[test]]
+fn test_read_sigfp_takes_what_the_handler_left() -> i32
+    var regs: TaskRegs = avx_regs()
+    var raw: [SIGFP_BYTES]u8 = [0; SIGFP_BYTES]
+    write_sigfp(@raw, @regs, XCR0_KEPT)
+    endian_write_u64_le(@raw, 160, 0x2B)
+    endian_write_u64_le(@raw, 576, 0x78)
+    assert read_sigfp(@&regs, @raw, XCR0_KEPT).is_ok(), "a good image"
+    assert regs.simd[20] == 0x2B and regs.simd[SIMD_UPPER] == 0x78, "both halves of ymm0"
+    endian_write_u32_le(@raw, 24, 0x80001F80)
+    assert read_sigfp(@&regs, @raw, XCR0_KEPT).is_err(), "an MXCSR the CPU refuses"
+    0
+
+[[test]]
+fn test_read_sigfp_without_the_magic_is_an_fxsave_image() -> i32
+    var regs: TaskRegs = avx_regs()
+    var raw: [SIGFP_BYTES]u8 = [0; SIGFP_BYTES]
+    write_sigfp(@raw, @regs, XCR0_KEPT)
+    endian_write_u32_le(@raw, 832, 0)
+    endian_write_u64_le(@raw, 512, 0xFF)        # no header to read there
+    assert read_sigfp(@&regs, @raw, XCR0_KEPT).is_ok(), "the legacy area"
+    assert regs.simd[20] == 0x2A, "xmm0"
+    assert regs.simd[SIMD_UPPER] == 0, "ymm0's upper half is reset"
+    0
