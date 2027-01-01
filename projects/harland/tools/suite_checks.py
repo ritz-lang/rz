@@ -605,7 +605,7 @@ CHECKS |= {
 # (postinit.ritz's vm_process_tests), then those it runs on SVM only.
 _VM_TESTS_BOTH = ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-contain")
 _VM_TESTS_SVM = ("vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr", "vm-ap-timer", "vm-runner-stop",
-                 "vm-runner-wake", "vm-runner")
+                 "vm-runner-wake", "vm-runner", "vm-runner-clock")
 _VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM
 
 
