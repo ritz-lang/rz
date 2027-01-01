@@ -71,6 +71,7 @@ pub enum TaskRunError
 enum TaskState
     Idle            # the slot holds no task
     Due             # to be polled
+    Expired         # to be polled: the deadline its Parking still names has passed
     Running         # being polled now
     Parked          # waiting for what its Parking names, or for a wake
 
@@ -247,7 +248,7 @@ fn wake_task(id: TaskId)
             task.parking = no_parking()
             task.passed_over = false
             task.state = TaskState.Due
-        Idle | Due | Running => pass
+        Idle | Due | Expired | Running => pass
 
 # Wait right here for `parking`, the thread asleep in poll(2). Whatever ends
 # the wait, a signal included, the source checks again.
@@ -284,7 +285,7 @@ fn park(parking: Parking)
         return
     match rt.tasks[slot].state
         # Due: woken since a park this poll made and then went on from.
-        Running | Due =>
+        Running | Due | Expired =>
             rt.tasks[slot].parking = parking
             rt.tasks[slot].state = TaskState.Parked
         Parked =>
@@ -303,7 +304,7 @@ fn settle()
             match task.state
                 Parked =>
                     task.state = TaskState.Running
-                Idle | Due | Running => pass
+                Idle | Due | Expired | Running => pass
         None => pass
 
 # Some(true) once `fd` is ready for `events`, Some(false) once `deadline` has
@@ -561,23 +562,31 @@ impl TaskWaiter
 # stack, waiting in place, goes on when that wait returns instead.
 fn is_due(task: @Spawned) -> bool
     match task.state
-        Due => not task.polling
+        Due | Expired => not task.polling
         Idle | Running | Parked => false
 
 fn is_woken(task: @Spawned) -> bool
     match task.state
-        Due => true
+        Due | Expired => true
         Idle | Running | Parked => false
 
 fn is_idle(task: @Spawned) -> bool
     match task.state
         Idle => true
-        Due | Running | Parked => false
+        Due | Expired | Running | Parked => false
 
 fn is_parked(task: @Spawned) -> bool
     match task.state
         Parked => true
-        Idle | Due | Running => false
+        Idle | Due | Expired | Running => false
+
+# The deadline that made a task the scheduler may poll now due.
+fn expired_at(task: @Spawned) -> Option<Instant>
+    if task.polling
+        return None
+    match task.state
+        Expired => task.parking.deadline
+        Idle | Due | Running | Parked => None
 
 # The earlier of two deadlines, None standing for never.
 fn sooner(a: Option<Instant>, b: Option<Instant>) -> Option<Instant>
@@ -716,13 +725,9 @@ impl Runtime
 
     fn run_until(self: @&Runtime, until: Option<TaskId>) -> Result<(), TaskRunError>
         while self.unfinished > 0
-            var polled: bool = false
-            for i in 0..SPAWN_MAX_TASKS
-                if self.has_ended(until)
-                    return Ok(())
-                if is_due(@self.tasks[i])
-                    self.poll_task(i)
-                    polled = true
+            let polled: bool = self.poll_due(until)
+            if self.has_ended(until)
+                return Ok(())
             if not polled
                 self.wait()?
         Ok(())
@@ -754,7 +759,7 @@ impl Runtime
                 None => pass
             return
         match self.tasks[slot].state
-            Parked | Due => pass
+            Parked | Due | Expired => pass
             Running =>
                 # A wait made in place leaves no parking behind. The source
                 # that answered Pending after it is asked again.
@@ -763,10 +768,36 @@ impl Runtime
                 self.tasks[slot].state = TaskState.Due
             Idle => unreachable("a task that was polled holds its slot")
 
-    # Poll every task that is due, once each. True when any was.
-    fn poll_due(self: @&Runtime) -> bool
-        var polled: bool = false
+    # The slot of the task whose passed deadline is the earliest, the lowest of
+    # equals; NO_TASK when no deadline made a task due.
+    fn first_expired(self: @Runtime) -> i32
+        var slot: i32 = NO_TASK
+        var earliest: Option<Instant> = None
         for i in 0..SPAWN_MAX_TASKS
+            let at: Instant = match expired_at(@self.tasks[i])
+                Some(t) => t
+                None => continue
+            let is_sooner: bool = match earliest
+                Some(t) => at.duration_since(t).is_none()
+                None => true
+            if is_sooner
+                slot = i
+                earliest = Some(at)
+        slot
+
+    # Poll every task that is due, once each, until the task `until` has
+    # finished: first those whose deadline passed, in deadline order, since
+    # one late turn can find several passed. True when any was polled.
+    fn poll_due(self: @&Runtime, until: Option<TaskId>) -> bool
+        var polled: bool = false
+        var slot: i32 = self.first_expired()
+        while slot != NO_TASK and not self.has_ended(until)
+            self.poll_task(slot)
+            polled = true
+            slot = self.first_expired()
+        for i in 0..SPAWN_MAX_TASKS
+            if self.has_ended(until)
+                return polled
             if is_due(@self.tasks[i])
                 self.poll_task(i)
                 polled = true
@@ -779,7 +810,7 @@ impl Runtime
     fn stand_by(self: @&Runtime, slot: i32)
         self.tasks[slot].stood = true
         while not is_woken(@self.tasks[slot])
-            if not self.poll_due()
+            if not self.poll_due(None)
                 match self.wait()
                     Ok(_) => pass
                     Err(e) => cannot_wait(e)
@@ -800,9 +831,12 @@ impl Runtime
         for i in 0..SPAWN_MAX_TASKS
             if is_parked(@self.tasks[i]) and not is_turn(@self.tasks[i].parking)
                 let parking: Parking = self.tasks[i].parking
-                if watched.reported(i) or is_outside(@parking) or passed(parking.deadline)
+                if watched.reported(i) or is_outside(@parking)
                     self.tasks[i].parking = no_parking()
                     self.tasks[i].state = TaskState.Due
+                    others_due = true
+                else if passed(parking.deadline)
+                    self.tasks[i].state = TaskState.Expired
                     others_due = true
         if watched.turns
             self.give_turns(others_due)
