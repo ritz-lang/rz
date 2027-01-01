@@ -1,0 +1,341 @@
+# goliathd.server: the exchanges and the pool they reach
+#
+# One Exchange a client process: its ring end, its handles, its grant page
+# and the authority page the kernel keeps for it. A round takes a bounded
+# batch from each exchange in turn, starting one further along each round,
+# so no client can hold up another: a long queue waits for the next round,
+# and an exchange whose completion ring is full is skipped until its client
+# drains it. Every request is decoded from the copy take() made, checked
+# against the authority read once for the batch, applied, and answered.
+#
+# A request that only reads runs in a gather pass (STORAGE_SERVICE.md
+# 5.3): when it needs a read the disk has queued it waits, holding its
+# ring slot and its copy of the request, and the round goes on. A round
+# first runs again every waiting request a read has landed for since it
+# last ran; one that has waited TRIES_MAX times runs to its end, waiting
+# for the disk in place, so a pool that changes under it cannot keep it
+# waiting for ever.
+#
+# The loop around a round (goliathd_main) waits on the exchanges, the disk's
+# interrupt and the pool's commit deadline in one wait. Before it sleeps it
+# calls park(): every exchange then says the service is parked, and a
+# request published in between is found by the look park() takes, not
+# slept on.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import storage_abi.exchange { AuthPage, StoreReq, StoreDone }
+import storage_abi.ring { StoreRegion, StoreServer, Take, RingBroken }
+import goliathd.authority { Authority, authority_read }
+import goliathd.grants { Grants }
+import goliathd.handles { Handles, Held }
+import goliathd.pool { Pool, Reply, Caller }
+import goliathd.request { Taken, decode }
+import storage_abi.request { StoreKind }
+
+# Requests one exchange may have answered in one round.
+pub const BATCH_MAX: i64 = 16
+
+# Times a waiting request runs in a gather pass before it runs in place.
+pub const TRIES_MAX: i64 = 8
+
+# The longest sleep with no commit due: the loop looks round once a second.
+pub const IDLE_WAIT_MS: u64 = 1000
+
+const NS_PER_MS: i64 = 1_000_000
+
+# How long the loop's wait sleeps: not at all while it is `busy` (a request
+# came in as it parked, a retry is due or a read landed), when it waits
+# only to read its inbox; else until the commit `deadline` (ns since boot,
+# against `now`), or IDLE_WAIT_MS with none.
+pub fn wait_ms(busy: bool, deadline: Option<i64>, now: i64) -> u64
+    if busy
+        return 0
+    match deadline
+        Some(due) =>
+            let left: i64 = due - now
+            if left <= 0 then 0 else (left + NS_PER_MS - 1) as u64 / NS_PER_MS as u64
+        None => IDLE_WAIT_MS
+
+# A request waiting for a read: its exchange, its ring slot and the copy
+# decode() made, which is all a retry reads.
+struct Waiter
+    id: u64
+    seq: u64
+    t: Taken
+    tries: i64
+    seen: u64                     # the disk's landed() when it last ran
+
+pub struct Exchange
+    id: u64                       # the kernel's name for it: what a notify and a detach name
+    client: u32                   # its process's pid, the ATTACH record's grant word
+    end: StoreServer
+    handles: Handles
+    grants: Grants
+    auth: *AuthPage               # kernel-written, read-only to the service
+    broken: bool                  # its indexes went impossible: it is served no more
+
+# What a round did.
+pub struct Round
+    answered: i64
+    notify: Vec<u64>              # exchanges whose client sleeps on answers it now has
+    broken: Vec<u64>              # exchanges found broken this round
+
+pub struct Server<D>
+    pool: Pool<D>
+    exchanges: Vec<Exchange>
+    next: i64                     # the exchange the next round starts at
+    waiting: Vec<Waiter>
+
+impl<D: LabelDevice + Gathering> Server<D>
+    pub fn new(pool: Pool<D>) -> Server<D>
+        Server { pool: pool, exchanges: vec_new<Exchange>(), next: 0, waiting: vec_new<Waiter>() }
+
+    pub fn pool(self: @&Server<D>) -> @&Pool<D>
+        @&self.pool
+
+    # Exchanges attached and not broken.
+    pub fn clients(self: @Server<D>) -> i64
+        var n: i64 = 0
+        for i in 0..self.exchanges.len()
+            if not self.exchanges[i].broken
+                n += 1
+        n
+
+    # The ids of the exchanges attached and not broken: what the loop
+    # waits on.
+    pub fn ids(self: @Server<D>) -> Vec<u64>
+        var out: Vec<u64> = vec_new<u64>()
+        for i in 0..self.exchanges.len()
+            if not self.exchanges[i].broken
+                out.push(self.exchanges[i].id)
+        out
+
+    # Serve a new client's exchange, process `client`'s: the region the
+    # kernel made, its authority page and its grant page, all mapped into
+    # the service.
+    #
+    # standard-exempt: raw-ptr-param: the kernel-written authority page
+    pub fn attach(
+        self: @&Server<D>, id: u64, client: u32, region: StoreRegion, auth: *AuthPage,
+        grants: Grants,
+    )
+        self.exchanges.push(Exchange {
+            id: id, client: client, end: StoreServer.new(region), handles: Handles.new(),
+            grants: grants, auth: auth, broken: false,
+        })
+
+    # The client of exchange `id` is gone: close what it left open and
+    # forget it. False when no exchange has that id.
+    pub fn detach(self: @&Server<D>, id: u64) -> bool
+        for i in 0..self.exchanges.len()
+            if self.exchanges[i].id == id
+                self.forget_waiting(id)
+                let left: Vec<Held> = self.exchanges[i].handles.drain()
+                self.pool.release(left)
+                self.exchanges.remove_at(i)
+                if self.next >= self.exchanges.len()
+                    self.next = 0
+                return true
+        false
+
+    # Requests waiting for a read.
+    pub fn waiting(self: @Server<D>) -> i64
+        self.waiting.len()
+
+    # Whether a waiting request has had a read land since it last ran: the
+    # loop must not sleep.
+    pub fn retry_due(self: @&Server<D>) -> bool
+        let landed: u64 = self.pool.disk().landed()
+        for i in 0..self.waiting.len()
+            if self.waiting[i].seen != landed
+                return true
+        false
+
+    # The waiting requests of a departed exchange go with it.
+    fn forget_waiting(self: @&Server<D>, id: u64)
+        var i: i64 = 0
+        while i < self.waiting.len()
+            if self.waiting[i].id == id
+                self.waiting.remove_at(i)
+            else
+                i += 1
+
+    # The index of exchange `id` while it is served, or None.
+    fn exchange_at(self: @Server<D>, id: u64) -> Option<i64>
+        for i in 0..self.exchanges.len()
+            if self.exchanges[i].id == id and not self.exchanges[i].broken
+                return Some(i)
+        None
+
+    # One pass: the waiting requests a read has landed for, then a batch
+    # from every exchange.
+    pub fn round(self: @&Server<D>) -> Round
+        let n: i64 = self.exchanges.len()
+        var answers: Vec<i64> = vec_zeroed<i64>(n)
+        var was_broken: Vec<bool> = vec_new<bool>()
+        for i in 0..n
+            was_broken.push(self.exchanges[i].broken)
+        self.retry(@&answers)
+        for k in 0..n
+            let i: i64 = (self.next + k) % n
+            if not self.exchanges[i].broken
+                answers[i] = answers[i] + self.serve(i)
+        var r: Round = Round { answered: 0, notify: vec_new<u64>(), broken: vec_new<u64>() }
+        for i in 0..n
+            r.answered += answers[i]
+            let id: u64 = self.exchanges[i].id
+            if self.exchanges[i].broken
+                if not was_broken[i]
+                    r.broken.push(id)
+                    self.forget_waiting(id)
+            else if answers[i] > 0 and self.exchanges[i].end.client_parked()
+                r.notify.push(id)
+        if n > 0
+            self.next = (self.next + 1) % n
+        r
+
+    # Run again each waiting request a read has landed for since it last
+    # ran, counting its answer in `answers` by exchange. Its exchange's
+    # authority is read afresh: a right revoked while it waited is gone.
+    fn retry(self: @&Server<D>, answers: @&Vec<i64>)
+        self.pool.disk().land()
+        let landed: u64 = self.pool.disk().landed()
+        var k: i64 = 0
+        while k < self.waiting.len()
+            if self.waiting[k].seen == landed
+                k += 1
+                continue
+            let w: Waiter = self.waiting.remove(k)
+            let at: i64 = match self.exchange_at(w.id)
+                Some(i) => i
+                None => continue
+            let auth: Authority = authority_of(self.exchanges[at].auth)
+            match self.attempt(at, @w.t, @auth, w.tries < TRIES_MAX)
+                Some(done) =>
+                    if self.answer(at, w.seq, done)
+                        answers[at] = answers[at] + 1
+                None =>
+                    self.waiting.insert(k, Waiter {
+                        id: w.id, seq: w.seq, t: w.t, tries: w.tries + 1, seen: landed,
+                    })
+                    k += 1
+
+    # Up to BATCH_MAX requests of exchange `i`, each answered or waiting:
+    # how many were answered.
+    fn serve(self: @&Server<D>, i: i64) -> i64
+        let auth: Authority = authority_of(self.exchanges[i].auth)
+        var taken: i64 = 0
+        var answered: i64 = 0
+        while taken < BATCH_MAX
+            let took: Result<Take, RingBroken> = self.exchanges[i].end.take()
+            match took
+                Ok(t) =>
+                    match t
+                        Request(seq, req) =>
+                            taken += 1
+                            match self.first_attempt(i, seq, req, @auth)
+                                Some(done) =>
+                                    if not self.answer(i, seq, done)
+                                        return answered
+                                    answered += 1
+                                None => pass
+                        Empty | Stalled => return answered
+                Err(_) =>
+                    self.exchanges[i].broken = true
+                    return answered
+        answered
+
+    # Request `req`, slot `seq`, of exchange `i`, decoded once and run in a
+    # gather pass: its answer, or None when it waits.
+    fn first_attempt(self: @&Server<D>, i: i64, seq: u64, req: StoreReq, auth: @Authority) -> Option<StoreDone>
+        let t: Taken = match decode(req, self.exchanges[i].end.arena())
+            Ok(decoded) => decoded
+            Err(why) => return Some(done_of(req.tag, Err(why.errno())))
+        match self.attempt(i, @t, auth, true)
+            Some(done) => Some(done)
+            None =>
+                let landed: u64 = self.pool.disk().landed()
+                self.waiting.push(Waiter { id: self.exchanges[i].id, seq: seq, t: t, tries: 1, seen: landed })
+                None
+
+    # Run `t` for exchange `i`: its answer, or None when it waits.
+    fn attempt(self: @&Server<D>, i: i64, t: @Taken, auth: @Authority, gather: bool) -> Option<StoreDone>
+        if t.kind == StoreKind.Share
+            return Some(done_of(t.tag, self.share(i, t, auth)))
+        let ex: @&Exchange = @&self.exchanges[i]
+        var caller: Caller = Caller {
+            handles: @&ex.handles, grants: @&ex.grants, auth: auth, arena: ex.end.arena(),
+        }
+        match self.pool.attempt(t, @&caller, gather)
+            Answered(outcome) => Some(done_of(t.tag, outcome))
+            Waiting => None
+
+    # STORE_SHARE on exchange `i`: the open that handle `t.handle` names on
+    # the exchange of process `t.arg`, installed under the same id. BadF
+    # when no exchange is that process's or it holds no such handle. The
+    # newest exchange of the pid is the one: an older one waits for its
+    # PEER_CLOSE.
+    fn share(self: @&Server<D>, i: i64, t: @Taken, auth: @Authority) -> Result<Reply, Errno>
+        let held: Held = match self.client_at(t.arg)
+            Some(from) =>
+                match self.exchanges[from].handles.get(t.handle)
+                    Some(h) => h
+                    None => return Err(Errno.BadF)
+            None => return Err(Errno.BadF)
+        let ex: @&Exchange = @&self.exchanges[i]
+        var caller: Caller = Caller {
+            handles: @&ex.handles, grants: @&ex.grants, auth: auth, arena: ex.end.arena(),
+        }
+        self.pool.share(held, t.handle, @&caller)
+
+    # The index of the newest served exchange of process `pid`, or None.
+    fn client_at(self: @Server<D>, pid: u64) -> Option<i64>
+        var i: i64 = self.exchanges.len()
+        while i > 0
+            i -= 1
+            if not self.exchanges[i].broken and self.exchanges[i].client as u64 == pid
+                return Some(i)
+        None
+
+    # Post `done` for slot `seq` of exchange `i`: false, and the exchange
+    # broken, when its completion ring cannot take it.
+    fn answer(self: @&Server<D>, i: i64, seq: u64, done: StoreDone) -> bool
+        match self.exchanges[i].end.answer(seq, done)
+            Ok(_) => true
+            Err(_) =>
+                self.exchanges[i].broken = true
+                false
+
+    # Say on every exchange that the service is parked, then look once
+    # more: true when a request arrived, and the caller must not sleep.
+    pub fn park(self: @&Server<D>) -> bool
+        for i in 0..self.exchanges.len()
+            self.exchanges[i].end.park(true)
+        for i in 0..self.exchanges.len()
+            if not self.exchanges[i].broken and self.exchanges[i].end.has_requests()
+                return true
+        false
+
+    # The service is awake again: clients need not notify.
+    pub fn unpark(self: @&Server<D>)
+        for i in 0..self.exchanges.len()
+            self.exchanges[i].end.park(false)
+
+# The authority the kernel has written for an exchange, read once; none
+# while the kernel is rewriting it.
+#
+# standard-exempt: raw-ptr-param: the kernel-written authority page
+fn authority_of(page: *AuthPage) -> Authority
+    match authority_read(page)
+        Some(a) => a
+        None => Authority.none()
+
+fn done_of(tag: u32, outcome: Result<Reply, Errno>) -> StoreDone
+    match outcome
+        Ok(reply) => StoreDone { tag: tag, status: 0, value: reply.value, aux: reply.aux, _pad: 0 }
+        Err(e) => StoreDone { tag: tag, status: 0 - e.code(), value: 0, aux: 0, _pad: 0 }

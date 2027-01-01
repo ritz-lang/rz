@@ -1312,6 +1312,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_blockdrv_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_goliathd_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_exchange_handover_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-swap" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_swap_live_boot.sh",
@@ -2367,7 +2369,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 79, names
+    assert len(names) == 80, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4127,6 +4129,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland handing the NIC between two processes without a reset',
     'Boot harland giving a disk to one service after another',
     'Boot harland with a disk driven from user space',
+    'Boot harland with a pool served by goliathd',
     "Boot harland handing a service's app exchanges over with the NIC",
     'Boot harland swapping netd live under traffic',
     'Boot indium and crash netd under rperf and ssh',

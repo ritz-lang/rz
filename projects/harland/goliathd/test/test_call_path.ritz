@@ -1,0 +1,126 @@
+# The proxy's path end to end on a host: storage_abi's client call, as the
+# kernel makes it, against the service over a RAM disk. The waiter runs a
+# round where the kernel would park the caller.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange {
+    AuthPage, AuthCap, GrantEntry, StatRecord, STORE_REGION_SIZE, STORE_AUTH_CAPS,
+    STORE_AUTH_ROOT_MAX, STORE_HANDLES_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
+}
+import storage_abi.request { StoreKind, ReqArgs, NO_ARGS }
+import storage_abi.ring { StoreClient, store_region }
+import storage_abi.client { Call, Answered, CallError, Waiter, store_call }
+import goliathd.grants { Grants, GrantPage }
+import goliathd.server { Server }
+import test.support.ram_disk { RamDisk }
+import test.support.served { served_pool }
+import test.support.session { auth_cap, ALL_RIGHTS }
+
+struct Service
+    server: Server<RamDisk>
+    rounds: i64
+
+impl Waiter for Service
+    fn notify(self: @&Service) -> Result<(), CallError>
+        Ok(())
+
+    fn wait(self: @&Service, client: @StoreClient) -> Result<(), CallError>
+        self.rounds += 1
+        self.server.round()
+        Ok(())
+
+struct Process
+    region: Vec<u8>
+    auth: AuthPage
+    grants: GrantPage
+    client: StoreClient
+    tag: u32
+
+fn process() -> Process
+    let region: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    let client: StoreClient = StoreClient.new(store_region(region.as_ptr() as u64))
+    var p: Process = Process {
+        region: region, client: client, tag: 0,
+        auth: AuthPage {
+            seq: 0, grant: 0, count: 1,
+            caps: [AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }; STORE_AUTH_CAPS],
+        },
+        grants: [GrantEntry { handle: 0, rights: 0, object: 0 }; STORE_HANDLES_MAX],
+    }
+    p.auth.caps[0] = auth_cap("/", ALL_RIGHTS)
+    p
+
+impl Process
+    fn call(self: @&Process, svc: @&Service, c: Call) -> Answered
+        self.tag += 1
+        match store_call<Service>(@&self.client, svc, self.tag, @c)
+            Ok(a) => a
+            Err(_) => Answered { status: -9999, value: 0, aux: 0, data: c.args.path }
+
+    fn data(self: @Process, a: @Answered) -> Span<u8>
+        let arena: Span<u8> = self.client.arena()
+        arena[a.data.off as i64..a.data.off as i64 + a.data.len as i64]
+
+fn on(kind: StoreKind, handle: u64, offset: u64, data: i64, put: Span<u8>) -> Call
+    var a: ReqArgs = NO_ARGS
+    a.handle = handle as u32
+    a.offset = offset
+    Call { kind: kind, args: a, path: "", path2: "", data: data, put: put }
+
+fn at(kind: StoreKind, args: ReqArgs, path: StrView, data: i64) -> Call
+    let none: [0]u8 = []
+    Call { kind: kind, args: args, path: path, path2: "", data: data, put: @none }
+
+[[test]]
+fn test_call_path_open_write_close_then_read_file() -> i32
+    var svc: Service = Service { server: Server.new(served_pool()), rounds: 0 }
+    var p: Process = process()
+    svc.server.attach(1, 1, store_region(p.region.as_ptr() as u64), @p.auth, Grants.at(@&p.grants))
+    var open: ReqArgs = NO_ARGS
+    open.flags = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+    open.arg = 0x1A4
+    let opened: Answered = p.call(@&svc, at(StoreKind.Open, open, "/store/hello", 0))
+    assert opened.status == 0, "opened"
+    let text: StrView = "through the proxy"
+    let wrote: Answered = p.call(@&svc, on(StoreKind.Write, opened.value, 0, text.len, text.as_bytes()))
+    assert wrote.status == 0 and wrote.value == text.len as u64
+    let none: [0]u8 = []
+    assert p.call(@&svc, on(StoreKind.Close, opened.value, 0, 0, @none)).status == 0
+    let whole: Answered = p.call(@&svc, at(StoreKind.ReadFile, NO_ARGS, "/store/hello", 256))
+    assert whole.status == 0 and whole.aux == text.len as u64
+    let got: Span<u8> = p.data(@whole)
+    assert strview_from_bytes(got[0..whole.value as i64]).eq(text)
+    let st: Answered = p.call(@&svc, at(StoreKind.Stat, NO_ARGS, "/store/hello", 40))
+    let rec: StatRecord = *(p.data(@st).ptr as *StatRecord)
+    assert rec.size == text.len as u64
+    assert svc.rounds == 5, "one round a call"
+    0
+
+[[test]]
+fn test_call_path_answers_errors_as_negative_errnos() -> i32
+    var svc: Service = Service { server: Server.new(served_pool()), rounds: 0 }
+    var p: Process = process()
+    svc.server.attach(1, 1, store_region(p.region.as_ptr() as u64), @p.auth, Grants.at(@&p.grants))
+    assert p.call(@&svc, at(StoreKind.Open, NO_ARGS, "/store/missing", 0)).status == 0 - Errno.NoEnt.code()
+    assert p.call(@&svc, at(StoreKind.Open, NO_ARGS, "/store/../etc", 0)).status == 0 - Errno.Inval.code()
+    0
+
+[[test]]
+fn test_call_path_two_processes_have_their_own_handles() -> i32
+    var svc: Service = Service { server: Server.new(served_pool()), rounds: 0 }
+    var a: Process = process()
+    var b: Process = process()
+    svc.server.attach(1, 1, store_region(a.region.as_ptr() as u64), @a.auth, Grants.at(@&a.grants))
+    svc.server.attach(2, 2, store_region(b.region.as_ptr() as u64), @b.auth, Grants.at(@&b.grants))
+    var open: ReqArgs = NO_ARGS
+    open.flags = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+    open.arg = 0x1A4
+    let h: u64 = a.call(@&svc, at(StoreKind.Open, open, "/store/mine", 0)).value
+    let none: [0]u8 = []
+    assert b.call(@&svc, on(StoreKind.Read, h, 0, 16, @none)).status == 0 - Errno.BadF.code(), "a's handle means nothing on b's exchange"
+    assert a.call(@&svc, on(StoreKind.Read, h, 0, 16, @none)).status == 0
+    0

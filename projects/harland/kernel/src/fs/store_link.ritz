@@ -1,0 +1,224 @@
+# A process's exchange with the storage service (docs/STORAGE_SERVICE.md
+# section 5.2), the kernel's end of it
+#
+# Made at the process's first call on a served path (fs/served.ritz): one
+# object of STORE_EXCHANGE_SIZE bytes in one physical run, so the kernel
+# writes it through the physmap and maps it nowhere. The service gets the
+# only handle, by an ATTACH record on its inbox whose grant word is the
+# caller's pid, and the kernel writes the caller's authority onto the
+# object's authority page before that record is posted.
+#
+# A call parks the caller (fs/link_rows.ritz LinkWait) until the
+# service's ShmNotify on the exchange, which finds no other holder and
+# wakes it (proc/waitset.ritz shm_notify). The service's exit wakes it
+# too, and every call on that exchange from then on is Io.
+#
+# Which exchange a call takes is fs/link_rows.ritz's: the rows are per
+# process slot, and the BSP makes one (link_make). The kernel holds the
+# object (mm/shm.ritz kernel_held), so a service's exit, which retires every
+# object it holds, cannot free pages a parked caller is about to touch; the
+# caller's exit lets it go.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import serial { StrView }
+import syscall.errno { Errno }
+import io { disable_interrupts, enable_interrupts, interrupts_enabled }
+import mm.pmm { PAGE_SIZE }
+import mm.vmm { phys_to_virt }
+import mm.shm {
+    SHM_STORE_LINKS, shm_create_contiguous, shm_kernel_release, shm_page, shm_storage_count,
+}
+import cap.types {
+    CapHandle, CAP_TYPE_NAMESPACE, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    cap_handle_is_valid, cap_handle_pack,
+}
+import cap.table { CapTable, CAP_TABLE_SIZE, cap_table_get, cap_kernel_grant, cap_kernel_take_back }
+import cap.namespace { ns_root_path }
+import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_slot, proc_note_bsp_rows_of }
+import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
+import driver_abi.wait { EVENT_ATTACH, EVENT_PEER_CLOSE }
+import storage_abi.exchange { AuthPage, STORE_AUTH_CAPS, STORE_AUTH_OFF, STORE_EXCHANGE_SIZE }
+import storage_abi.ring { StoreClient, store_region }
+import fs.served { Served, served_table }
+import fs.store_auth { NsGrant, auth_publish }
+import fs.store_proxy { ProxyEnd }
+import fs.link_rows {
+    LinkRow, LinkWait, StoreLinkError, link_route, link_row_add, link_row_at,
+    link_row_confirm, link_row_end, link_row_gone, link_rows_service_exited, link_wait_room,
+}
+
+extern fn cpu_index() -> i32
+
+const LINK_PAGES: u64 = STORE_EXCHANGE_SIZE / PAGE_SIZE
+
+pub type LinkEnd = ProxyEnd<LinkWait>
+
+# Each slot's end of its exchange; good while fs/link_rows.ritz holds a
+# live row for the slot.
+var g_ends: [MAX_PROCS]LinkEnd
+
+# The calling process's exchange with the service `served` names, made
+# now if it has none, or if the one it has was with a service that left.
+# Its row is the process's own until it exits.
+pub fn store_link_of(served: @Served, mount: StrView) -> Result<@&LinkEnd, StoreLinkError>
+    link_in(proc_current_slot(), served.pid, mount)
+
+# BSP: the child in slot `slot`, which a spawn is making and which has not
+# run, gets on its exchange with service `service` at `mount` (made now if
+# it has none) its parent `giver`'s handle `handle` under the same id
+# (STORE_SHARE). The parent waits for the service.
+pub fn store_link_share(
+    slot: i32, service: u32, mount: StrView, handle: u32, giver: u32,
+) -> Result<(), Errno>
+    match link_in(slot, service, mount)
+        Ok(_) => pass
+        Err(why) => return Err(why.errno())
+    g_ends[slot].share(handle, giver)
+
+fn link_in(slot: i32, service: u32, mount: StrView) -> Result<@&LinkEnd, StoreLinkError>
+    if slot < 0
+        return Err(StoreLinkError.NoService)
+    let caller: u32 = proc_at(slot).pid as u32
+    match link_route(slot, caller, service, cpu_index() == PROC_BSP_CPU)?
+        Current => return Ok(@&g_ends[slot])
+        Make => pass
+    # An exchange with a service that has since left: a new one replaces it.
+    store_link_process_end(slot)
+    loop
+        match link_make(slot, service, mount)
+            Ok(_) => return Ok(@&g_ends[slot])
+            Err(why) =>
+                if why != StoreLinkError.Crowded
+                    return Err(why)
+        link_wait_room(service)?
+
+# The calling process's exchange with service `service`, which an fd's
+# handle came from: None when it has none, or its service has left. Never
+# makes one: a handle is good only on the exchange that gave it.
+pub fn store_link_current(service: u32) -> Option<@&LinkEnd>
+    let slot: i32 = proc_current_slot()
+    let row: LinkRow = link_row_at(slot)?
+    if row.service != service or link_row_gone(slot)
+        return None
+    Some(@&g_ends[slot])
+
+# BSP, called with IF=1 (a syscall): make slot `slot`'s exchange with
+# service `service`. The object and the row are made with IF=0, so an IRQ
+# handler never sees half of either. The grant into the service's table and
+# its undo run between them with IF as the caller had it: on another CPU
+# each is a request the BSP waits for, and a wait runs with IF=1
+# (SMP_USER.md section 2, "No deadlock").
+fn link_make(slot: i32, service: u32, mount: StrView) -> Result<(), StoreLinkError>
+    let pid: u32 = proc_at(slot).pid as u32
+    # A file call leaves its caller nothing else of the BSP's, so an exit on
+    # an AP would not come here to close the exchange.
+    proc_note_bsp_rows_of(slot)
+    let object: u64 = link_reserve(service)?
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let h: CapHandle = cap_kernel_grant(service, CAP_TYPE_SHM, rights, object)
+    if not cap_handle_is_valid(h)
+        shm_kernel_release(object, pid as u64, 0)
+        return Err(StoreLinkError.NoMem)
+    match link_publish(slot, service, mount, object, h)
+        Ok(_) => Ok(())
+        Err(why) =>
+            let _ = cap_kernel_take_back(service, h)
+            shm_kernel_release(object, pid as u64, 0)
+            Err(why)
+
+# A new exchange object, made with IF=0, if there is room for one and the
+# service can take its ATTACH record: Crowded when it has no room for that
+# yet.
+fn link_reserve(service: u32) -> Result<u64, StoreLinkError>
+    let was: bool = irq_save()
+    defer irq_restore(was)
+    if shm_storage_count() >= SHM_STORE_LINKS
+        return Err(StoreLinkError.Full)
+    if cap_table_get(service) == null
+        return Err(StoreLinkError.NoService)
+    if waitset_inbox_len(service as u64) >= INBOX_CAP
+        return Err(StoreLinkError.Crowded)
+    match shm_create_contiguous(LINK_PAGES)
+        Some(id) => Ok(id)
+        None => Err(StoreLinkError.NoMem)
+
+# With IF=0: the caller's authority onto exchange `object`, written after
+# the grant so a revoke the grant's wait served is in it; then the
+# service's ATTACH record for handle `h`, and slot `slot`'s row. Crowded,
+# with no row, when the service's inbox takes no record: one came in while
+# the grant was made, or the service has gone, which the next try finds.
+fn link_publish(
+    slot: i32, service: u32, mount: StrView, object: u64, h: CapHandle,
+) -> Result<(), StoreLinkError>
+    let was: bool = irq_save()
+    defer irq_restore(was)
+    let pid: u32 = proc_at(slot).pid as u32
+    let base: u64 = phys_to_virt(shm_page(object, 0))
+    write_authority(base, pid, mount)
+    if not waitset_inbox_post_grant(service as u64, cap_handle_pack(h), EVENT_ATTACH, pid)
+        return Err(StoreLinkError.Crowded)
+    let wait = LinkWait { slot: slot, object: object, pid: pid as u64, service: service as u64 }
+    g_ends[slot] = ProxyEnd.new(StoreClient.new(store_region(base)), wait)
+    link_row_add(slot, service, pid, object)
+    link_row_confirm(slot, served_table().mount_of(service).is_some())
+    Ok(())
+
+# IF saved, then cleared: whether it was set.
+fn irq_save() -> bool
+    let was: bool = interrupts_enabled()
+    disable_interrupts()
+    was
+
+# IF set again if irq_save found it set.
+fn irq_restore(was: bool)
+    if was
+        enable_interrupts()
+
+# The caller's NAMESPACE capabilities that meet `mount`, onto the
+# authority page of the exchange at `base`.
+fn write_authority(base: u64, pid: u32, mount: StrView)
+    var grants: [STORE_AUTH_CAPS]NsGrant
+    var n: i64 = 0
+    let table: *CapTable = cap_table_get(pid)
+    if table != null
+        for i in 0..CAP_TABLE_SIZE as i64
+            let e = table.entries[i]
+            if e.cap_type == CAP_TYPE_NAMESPACE and n < STORE_AUTH_CAPS as i64
+                match ns_root_path(e.object_id)
+                    Some(root) =>
+                        grants[n] = NsGrant { rights: e.rights, root: root }
+                        n += 1
+                    None => pass
+    let all: [NsGrant] = @grants
+    let page: @&AuthPage = @&*((base + STORE_AUTH_OFF) as *AuthPage)
+    auth_publish(page, 0, mount, all[0..n])
+
+# Process `pid`'s capabilities changed (NsNarrow, CapRevoke, CapClose):
+# each exchange it has is given its authority again, so the next request
+# is judged by what it holds now. Its own CPU calls this for its own pid,
+# so its row is not being made under it.
+pub fn store_link_authority_changed(pid: u32)
+    for slot in 0..MAX_PROCS
+        match link_row_at(slot)
+            Some(row) =>
+                if row.pid == pid
+                    reauthorize(@row)
+            None => pass
+
+fn reauthorize(row: @LinkRow)
+    match served_table().mount_of(row.service)
+        Some(mount) => write_authority(phys_to_virt(shm_page(row.object, 0)), row.pid, mount)
+        None => pass
+
+# The process in `slot` exits: its exchange closes, the service gets
+# PEER_CLOSE and lets its handles go, and the pages go once it unmaps.
+pub fn store_link_process_end(slot: i32)
+    match link_row_end(slot)
+        Some(row) => shm_kernel_release(row.object, row.pid as u64, EVENT_PEER_CLOSE)
+        None => pass
+
+# Service `pid` exited: every exchange it served is over, and a caller
+# parked on one wakes to Io.
+pub fn store_link_service_exited(pid: u32)
+    link_rows_service_exited(pid)

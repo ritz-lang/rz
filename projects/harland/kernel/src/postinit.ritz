@@ -143,7 +143,10 @@ import mm.dma { dma_quarantined_pages }
 import mm.dma_runs { dma_runs_held }
 import cap.types { CAP_TYPE_SHM, CAP_RIGHT_WRITE }
 import cap.table { CapTable, cap_table_get, cap_revoke }
-import mm.shm { shm_create, shm_destroy, shm_exists, shm_page, shm_map_count, shm_detach_timeout_count }
+import mm.shm {
+    shm_create, shm_create_contiguous, shm_destroy, shm_exists, shm_kernel_release, shm_page,
+    shm_map_count, shm_detach_timeout_count,
+}
 import proc.waitset { Notify, shm_notify, shm_latch_bits, shm_latch_held }
 import driver_abi.wait { EVENT_DATA, EVENT_SPACE, EVENT_LINK, EVENT_PEER_CLOSE }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO }
@@ -2288,6 +2291,11 @@ fn drv_dma_free_self_test() -> bool
 #     mapping. Half the timeout later it is still alive and mapped; the
 #     timeout unmaps it, its load faults (status 142), and the object is
 #     reclaimed.
+#   * A storage exchange (mode 12 again): the kernel lets go of an object
+#     it made with shm_create_contiguous, as a client's exit does, and the
+#     hung peer, its service, keeps loading from it. It is never unmapped
+#     by force: alive and mapped well past the timeout, it is reclaimed
+#     only when the peer is told to exit.
 #   * Replacement: the service (mode 11) exits under a surviving driver
 #     (mode 13). net_frame_replace makes a new object for the replacement
 #     service (mode 14), mapped in it before it runs and not in the driver,
@@ -2423,6 +2431,41 @@ fn retire_hung() -> bool
     klog("\n")
     exiter == 0 and status == DRIVER_FAULT_STATUS and mapped and timed_out and reclaimed
 
+fn retire_storage_exchange() -> bool
+    let obj: u64 = shm_create_contiguous(1).unwrap_or(0)
+    if obj == 0
+        klog("  no storage exchange\n")
+        return false
+    var status: i64 = -1
+    var kept: bool = false
+    let parks: u64 = drv_irq_wait_park_count()
+    let spawned: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_HUNG, 0)
+    if spawned > 0
+        let pid: u64 = spawned as u64
+        if retire_grant(pid, obj) == RETIRE_H and await_park(pid, parks, DRV_TEST_PARK_US)
+            let timeouts: u64 = shm_detach_timeout_count()
+            shm_kernel_release(obj, 0, EVENT_PEER_CLOSE)
+            let limit: u64 = deadline_after_us(RETIRE_HUNG_WAIT_US)
+            var code: i64 = 0
+            while proc_child_status(pid, @code) == PROC_CHILD_LIVE and not deadline_passed(limit)
+                sched_yield()
+            let alive: bool = proc_child_status(pid, @code) == PROC_CHILD_LIVE
+            let mapped: bool = shm_exists(obj) and shm_map_count(obj) == 1
+            kept = alive and mapped and shm_detach_timeout_count() == timeouts
+        process_mark_exit(pid)
+        status = process_wait(spawned as i32)
+    let reclaimed: bool = not shm_exists(obj)
+    if not reclaimed
+        shm_kernel_release(obj, 0, 0)
+    klog("  storage exchange: service ")
+    klog_dec(status)
+    if not kept
+        klog(", it was unmapped by force")
+    if not reclaimed
+        klog(", its exit did not reclaim it")
+    klog("\n")
+    status == PROC_REAP_STATUS as i64 and kept and reclaimed
+
 fn retire_replace() -> bool
     let old: u64 = shm_create(1).unwrap_or(0)
     if old == 0
@@ -2481,10 +2524,11 @@ fn shm_retire_self_test() -> bool
     let producer_first: bool = retire_pair(true)
     let consumer_first: bool = retire_pair(false)
     let hung: bool = retire_hung()
+    let storage: bool = retire_storage_exchange()
     let replaced: bool = retire_replace()
     sched_stop()
     irq_object_unregister(RETIRE_TEST_IRQ)
-    producer_first and consumer_first and hung and replaced
+    producer_first and consumer_first and hung and storage and replaced
 
 # frame-ring (RING1_DRIVER.md section 6 take_rx, the TX full-ring
 # rule and endpoint_fail, section 8): pid 1 is the kernel seat on a frame

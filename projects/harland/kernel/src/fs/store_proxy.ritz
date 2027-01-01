@@ -1,0 +1,331 @@
+# The kernel's proxy: file calls on a served path as storage requests
+# (docs/STORAGE_SERVICE.md sections 5.1 and 5.5)
+#
+# One call is one request on the caller's exchange, or several for a read
+# or write longer than the arena, each at its own offset: the offset is
+# the kernel's, kept in the fd, and every request carries one. The caller
+# parks in its Waiter until the answer comes (fs/store_link.ritz parks
+# the process; a host test runs a scripted service).
+#
+# The service is a process, so nothing it writes is trusted: an answer's
+# count is checked against what was asked before a byte is copied, a stat
+# or a space record is copied out of the arena whole, and a ring the
+# service broke ends the exchange (`gone`) with Io for this and every
+# later call.
+#
+# Pure over the Waiter: test/test_store_proxy.ritz runs every call against
+# a scripted service on a host region.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_of_bytes }
+import serial { StrView }
+import syscall.errno { Errno }
+import storage_abi.exchange {
+    StatRecord, SpaceRecord, STORE_ARENA_SIZE, STORE_PATH_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
+    STORE_OPEN_EXCL, STORE_OPEN_TRUNC, STORE_WRITE_APPEND,
+}
+import storage_abi.request { StoreKind, ReqArgs, NO_ARGS }
+import storage_abi.ring { StoreClient }
+import storage_abi.client { Waiter, Call, Answered, CallError, store_call }
+
+# The most bytes one Read or Write request moves: the arena less room for
+# nothing else, since neither carries a path.
+pub const PROXY_PIECE_MAX: i64 = STORE_ARENA_SIZE as i64
+
+# How a served file is opened: the O_ flags the proxy passes on.
+pub struct OpenAs
+    write: bool
+    create: bool
+    excl: bool
+    trunc: bool
+    mode: u32
+
+# A page of directory entries: how many, and the cookie of the next page
+# (STORE_END_OF_DIR at the end).
+pub struct EntriesRead
+    count: u64
+    next: u64
+    bytes: i64
+
+# What an append wrote: its bytes, and the file offset after the last.
+pub struct Written
+    bytes: i64
+    end: u64
+
+# One process's end of its exchange: the ring, how it waits, the next tag,
+# and whether the exchange is over.
+pub struct ProxyEnd<W>
+    client: StoreClient
+    waiter: W
+    tag: u32
+    gone: bool
+
+impl<W: Waiter> ProxyEnd<W>
+    pub fn new(client: StoreClient, waiter: W) -> ProxyEnd<W>
+        ProxyEnd { client: client, waiter: waiter, tag: 0, gone: false }
+
+    pub fn waiter(self: @&ProxyEnd<W>) -> @&W
+        @&self.waiter
+
+    # The stat of `path`.
+    pub fn stat(self: @&ProxyEnd<W>, path: StrView) -> Result<StatRecord, Errno>
+        let a: Answered = self.ask(StoreKind.Stat, NO_ARGS, path, "", sizeof(StatRecord) as i64, span_empty<u8>())?
+        Ok(record_of<StatRecord>(self.client.arena(), a))
+
+    # A handle on the file at `path`.
+    pub fn open(self: @&ProxyEnd<W>, path: StrView, how: @OpenAs) -> Result<u32, Errno>
+        var args: ReqArgs = NO_ARGS
+        args.flags = open_flags(how)
+        args.arg = how.mode as u64
+        let a: Answered = self.ask(StoreKind.Open, args, path, "", 0, span_empty<u8>())?
+        handle_of(a)
+
+    # A handle on the directory at `path`.
+    pub fn open_dir(self: @&ProxyEnd<W>, path: StrView) -> Result<u32, Errno>
+        let a: Answered = self.ask(StoreKind.OpenDir, NO_ARGS, path, "", 0, span_empty<u8>())?
+        handle_of(a)
+
+    pub fn close(self: @&ProxyEnd<W>, handle: u32) -> Result<(), Errno>
+        self.ask(StoreKind.Close, handle_args(handle), "", "", 0, span_empty<u8>())?
+        Ok(())
+
+    # Read from `offset` into `out`: the bytes read, fewer only at the end
+    # of the file.
+    pub fn read(self: @&ProxyEnd<W>, handle: u32, offset: u64, out: Span<u8>) -> Result<i64, Errno>
+        var done: i64 = 0
+        while done < out.len
+            let want: i64 = piece(out.len - done)
+            var args: ReqArgs = handle_args(handle)
+            args.offset = offset + done as u64
+            let a: Answered = self.ask(StoreKind.Read, args, "", "", want, span_empty<u8>())?
+            if a.value > want as u64
+                return Err(self.broke())
+            let n: i64 = a.value as i64
+            let arena: Span<u8> = self.client.arena()
+            let from: i64 = a.data.off as i64
+            out[done..done + n].copy_from(arena[from..from + n])
+            done += n
+            if n < want
+                break
+        Ok(done)
+
+    # Write `bytes` at `offset`: all of them, or an error.
+    pub fn write(self: @&ProxyEnd<W>, handle: u32, offset: u64, bytes: Span<u8>) -> Result<i64, Errno>
+        var done: i64 = 0
+        while done < bytes.len
+            let n: i64 = piece(bytes.len - done)
+            var args: ReqArgs = handle_args(handle)
+            args.offset = offset + done as u64
+            let a: Answered = self.ask(StoreKind.Write, args, "", "", n, bytes[done..done + n])?
+            if a.value != n as u64
+                return Err(self.broke())
+            done += n
+        Ok(done)
+
+    # Write `bytes` at the file's end as the service finds it, piece by
+    # piece, so another writer's append never lands on the same offset:
+    # all of them, or an error.
+    pub fn append(self: @&ProxyEnd<W>, handle: u32, bytes: Span<u8>) -> Result<Written, Errno>
+        var done: i64 = 0
+        var end: u64 = 0
+        while done < bytes.len
+            let n: i64 = piece(bytes.len - done)
+            var args: ReqArgs = handle_args(handle)
+            args.flags = STORE_WRITE_APPEND
+            let a: Answered = self.ask(StoreKind.Write, args, "", "", n, bytes[done..done + n])?
+            if a.value != n as u64 or a.aux < n as u64
+                return Err(self.broke())
+            end = a.aux
+            done += n
+        Ok(Written { bytes: done, end: end })
+
+    # The open `handle` names on process `giver`'s exchange, installed under
+    # the same id on this one, a spawn's child's (STORE_SHARE). Io when the
+    # service answers with another id.
+    pub fn share(self: @&ProxyEnd<W>, handle: u32, giver: u32) -> Result<(), Errno>
+        var args: ReqArgs = handle_args(handle)
+        args.arg = giver as u64
+        let a: Answered = self.ask(StoreKind.Share, args, "", "", 0, span_empty<u8>())?
+        if a.value != handle as u64
+            return Err(self.broke())
+        Ok(())
+
+    pub fn truncate(self: @&ProxyEnd<W>, handle: u32, size: u64) -> Result<(), Errno>
+        var args: ReqArgs = handle_args(handle)
+        args.offset = size
+        self.ask(StoreKind.Truncate, args, "", "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn stat_handle(self: @&ProxyEnd<W>, handle: u32) -> Result<StatRecord, Errno>
+        let a: Answered = self.ask(
+            StoreKind.StatHandle, handle_args(handle), "", "", sizeof(StatRecord) as i64, span_empty<u8>(),
+        )?
+        Ok(record_of<StatRecord>(self.client.arena(), a))
+
+    # One page of the directory `handle` from `cookie` (0 for the first)
+    # into `out`, in the exchange's EntryHead format.
+    pub fn entries(self: @&ProxyEnd<W>, handle: u32, cookie: u64, out: Span<u8>) -> Result<EntriesRead, Errno>
+        var args: ReqArgs = handle_args(handle)
+        args.offset = cookie
+        let want: i64 = piece(out.len)
+        let a: Answered = self.ask(StoreKind.Entries, args, "", "", want, span_empty<u8>())?
+        let arena: Span<u8> = self.client.arena()
+        let from: i64 = a.data.off as i64
+        out[0..want].copy_from(arena[from..from + want])
+        Ok(EntriesRead { count: a.value, next: a.aux, bytes: want })
+
+    pub fn fsync(self: @&ProxyEnd<W>, handle: u32) -> Result<(), Errno>
+        self.ask(StoreKind.Fsync, handle_args(handle), "", "", 0, span_empty<u8>())?
+        Ok(())
+
+    # Every change to the service's pool made durable.
+    pub fn sync(self: @&ProxyEnd<W>) -> Result<(), Errno>
+        self.ask(StoreKind.Sync, NO_ARGS, "", "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn mkdir(self: @&ProxyEnd<W>, path: StrView, mode: u32) -> Result<(), Errno>
+        self.ask(StoreKind.Mkdir, arg_args(mode as u64), path, "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn remove(self: @&ProxyEnd<W>, path: StrView) -> Result<(), Errno>
+        self.ask(StoreKind.Remove, NO_ARGS, path, "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn remove_dir(self: @&ProxyEnd<W>, path: StrView) -> Result<(), Errno>
+        self.ask(StoreKind.RemoveDir, NO_ARGS, path, "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn rename(self: @&ProxyEnd<W>, from: StrView, to: StrView) -> Result<(), Errno>
+        self.ask(StoreKind.Rename, NO_ARGS, from, to, 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn link(self: @&ProxyEnd<W>, from: StrView, to: StrView) -> Result<(), Errno>
+        self.ask(StoreKind.Link, NO_ARGS, from, to, 0, span_empty<u8>())?
+        Ok(())
+
+    # A link at `path` to `target`, stamped `mtime_ns`.
+    pub fn symlink(self: @&ProxyEnd<W>, path: StrView, target: StrView, mtime_ns: i64) -> Result<(), Errno>
+        self.ask(StoreKind.Symlink, arg_args(mtime_ns as u64), path, target, 0, span_empty<u8>())?
+        Ok(())
+
+    # The target of the link at `path` into `out`: the bytes copied, and
+    # the target's whole length.
+    pub fn read_link(self: @&ProxyEnd<W>, path: StrView, out: Span<u8>) -> Result<(i64, u64), Errno>
+        let want: i64 = piece(out.len)
+        let a: Answered = self.ask(StoreKind.ReadLink, NO_ARGS, path, "", want, span_empty<u8>())?
+        if a.value > want as u64
+            return Err(self.broke())
+        let n: i64 = a.value as i64
+        let arena: Span<u8> = self.client.arena()
+        let from: i64 = a.data.off as i64
+        out[0..n].copy_from(arena[from..from + n])
+        Ok((n, a.aux))
+
+    pub fn chmod(self: @&ProxyEnd<W>, path: StrView, mode: u32) -> Result<(), Errno>
+        self.ask(StoreKind.Chmod, arg_args(mode as u64), path, "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn chmod_handle(self: @&ProxyEnd<W>, handle: u32, mode: u32) -> Result<(), Errno>
+        var args: ReqArgs = handle_args(handle)
+        args.arg = mode as u64
+        self.ask(StoreKind.ChmodHandle, args, "", "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn set_modified(self: @&ProxyEnd<W>, path: StrView, mtime_ns: i64) -> Result<(), Errno>
+        self.ask(StoreKind.SetModified, arg_args(mtime_ns as u64), path, "", 0, span_empty<u8>())?
+        Ok(())
+
+    pub fn space(self: @&ProxyEnd<W>) -> Result<SpaceRecord, Errno>
+        let a: Answered = self.ask(StoreKind.Space, NO_ARGS, "", "", sizeof(SpaceRecord) as i64, span_empty<u8>())?
+        Ok(record_of<SpaceRecord>(self.client.arena(), a))
+
+    # The front of the file at `path` into `out`, in one request: the
+    # bytes read and the file's size. A size above the bytes read means
+    # the rest is to be read by handle.
+    pub fn read_file(self: @&ProxyEnd<W>, path: StrView, out: Span<u8>) -> Result<(i64, u64), Errno>
+        let room: i64 = STORE_ARENA_SIZE as i64 - STORE_PATH_MAX as i64
+        let want: i64 = if out.len < room then out.len else room
+        let a: Answered = self.ask(StoreKind.ReadFile, NO_ARGS, path, "", want, span_empty<u8>())?
+        # More than asked, a short read of a longer file, or more bytes than
+        # the file holds: the service is not to be believed.
+        if a.value > want as u64 or a.value > a.aux or (a.value < want as u64 and a.value != a.aux)
+            return Err(self.broke())
+        let n: i64 = a.value as i64
+        let arena: Span<u8> = self.client.arena()
+        let from: i64 = a.data.off as i64
+        out[0..n].copy_from(arena[from..from + n])
+        Ok((n, a.aux))
+
+    # One request and its answer: Ok when the service did it, its errno
+    # when it refused, Io when the exchange is over.
+    fn ask(
+        self: @&ProxyEnd<W>, kind: StoreKind, args: ReqArgs, path: StrView, path2: StrView,
+        data: i64, put: Span<u8>,
+    ) -> Result<Answered, Errno>
+        if self.gone
+            return Err(Errno.Io)
+        self.tag = self.tag +% 1
+        let call: Call = Call { kind: kind, args: args, path: path, path2: path2, data: data, put: put }
+        let answered: Result<Answered, CallError> = store_call<W>(@&self.client, @&self.waiter, self.tag, @call)
+        match answered
+            Ok(a) =>
+                if a.status == 0
+                    return Ok(a)
+                if a.status > 0
+                    return Err(self.broke())
+                match Errno.from(a.status as i64)
+                    Some(e) => Err(e)
+                    None => Err(Errno.Io)
+            Err(why) =>
+                match why
+                    TooBig => Err(Errno.NameTooLong)
+                    Busy => Err(self.broke())
+                    Broken(_) => Err(self.broke())
+                    Stray(_) => Err(self.broke())
+                    Gone => Err(self.broke())
+
+    # The exchange is over: the service broke it or left.
+    fn broke(self: @&ProxyEnd<W>) -> Errno
+        self.gone = true
+        Errno.Io
+
+
+# The record of type T the service wrote at the front of the answer's data
+# range, which the client placed, so it lies inside the arena.
+fn record_of<T>(arena: Span<u8>, a: Answered) -> T
+    var rec: T
+    let bytes: Span<u8> = span_of_bytes<T>(@&rec)
+    let from: i64 = a.data.off as i64
+    bytes.copy_from(arena[from..from + bytes.len])
+    rec
+
+fn piece(n: i64) -> i64
+    if n < PROXY_PIECE_MAX then n else PROXY_PIECE_MAX
+
+fn handle_args(handle: u32) -> ReqArgs
+    var args: ReqArgs = NO_ARGS
+    args.handle = handle
+    args
+
+fn arg_args(arg: u64) -> ReqArgs
+    var args: ReqArgs = NO_ARGS
+    args.arg = arg
+    args
+
+fn open_flags(how: @OpenAs) -> u16
+    var flags: u16 = 0
+    if how.write
+        flags = flags | STORE_OPEN_WRITE
+    if how.create
+        flags = flags | STORE_OPEN_CREATE
+    if how.excl
+        flags = flags | STORE_OPEN_EXCL
+    if how.trunc
+        flags = flags | STORE_OPEN_TRUNC
+    flags
+
+# A handle id from an answer: never 0, which no handle is.
+fn handle_of(a: Answered) -> Result<u32, Errno>
+    if a.value == 0 or a.value > 0xFFFF_FFFF
+        return Err(Errno.Io)
+    Ok(a.value as u32)

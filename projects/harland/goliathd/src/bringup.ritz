@@ -1,0 +1,59 @@
+# goliathd.bringup: the pool on the service's disk, mounted and opened
+#
+# A disk whose labels none verify is blank. It is formatted only when the
+# caller says so (a boot test's fresh disk), and never otherwise: a pool
+# that does not mount for any other reason is reported, not formatted over.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import goliath.combined_writes { CombinedWrites }
+import goliath.pool { FormatOptions, PoolError, pool_format }
+import goliath.pool_mount { Mounted, MountError, pool_label, pool_mount }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import goliath.volume { VolumeError, volume_open_logged }
+import goliathd.pool { Pool, Clocks }
+
+# Whether a blank disk is formatted.
+pub enum Format
+    Never
+    IfBlank([16]u8)             # with this pool id
+
+# Which step failed, and why.
+pub enum PoolUpError
+    Format(PoolError)
+    Mount(MountError)
+    Open(VolumeError)
+
+# The pool on `dev`, opened read-write and served at `mount`, on `clocks`.
+pub fn pool_up<D: LabelDevice + Gathering>(
+    dev: D, mount: StrView, clocks: Clocks, format: Format,
+) -> Result<Pool<D>, PoolUpError>
+    var devs: Vec<CombinedWrites<D>> = vec_new<CombinedWrites<D>>()
+    devs.push(CombinedWrites.new(dev))
+    match format
+        IfBlank(id) =>
+            if is_blank(@devs)
+                let opts = FormatOptions { pool_id: id, time_ns: (clocks.wall)() as u64 }
+                match pool_format<CombinedWrites<D>>(span_from_vec<CombinedWrites<D>>(@devs), @opts)
+                    Ok(_) => pass
+                    Err(why) => return Err(PoolUpError.Format(why))
+        Never => pass
+    var mounted: Mounted<CombinedWrites<D>> = match pool_mount<CombinedWrites<D>>(devs)
+        Ok(m) => m
+        Err(why) => return Err(PoolUpError.Mount(why))
+    let pool_id: [16]u8 = mounted.groups.device().pool_id()
+    match volume_open_logged(mounted.groups, (clocks.wall)(), pool_id)
+        Ok(v) => Ok(Pool.new(v, mount, clocks))
+        Err(why) => Err(PoolUpError.Open(why))
+
+# Whether no label on `devs` verifies: nothing was ever formatted there.
+fn is_blank<D: LabelDevice>(devs: @Vec<CombinedWrites<D>>) -> bool
+    match pool_label<CombinedWrites<D>>(span_from_vec<CombinedWrites<D>>(devs))
+        Ok(_) => false
+        Err(why) =>
+            match why
+                NoLabel => true
+                _ => false

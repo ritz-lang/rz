@@ -1,0 +1,121 @@
+# storage_abi.client: one call on a storage exchange, from the client's side
+#
+# A client with one request outstanding at a time: the kernel's proxy,
+# which makes one call per parked syscall, and later ritzlib. A call lays
+# its paths and data out at the front of the arena, publishes the request,
+# notifies the service only when it says it is parked, and waits for the
+# answer with the request's tag. How it waits is the Waiter's: the kernel
+# parks the calling process, a test runs the service.
+#
+# The arena is the service's from the publish until the answer arrives, so
+# the answer's data range is read only after it has; the client gives the
+# range back with its next call.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import storage_abi.exchange { StoreDone }
+import storage_abi.request { StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_RANGE, store_req }
+import storage_abi.ring { StoreClient, RingBroken }
+
+# How a client waits for its answer.
+pub trait Waiter
+    # Wake the service: it said it is parked, and a request waits.
+    fn notify(self: @&Self) -> Result<(), CallError>
+
+    # Sleep until the service may have answered. The client has said it is
+    # parked and found no answer; a wake that finds none is fine. A waiter
+    # that sleeps looks at `client.answered()` once more after it says it
+    # sleeps, so a wake sent in between is not lost.
+    fn wait(self: @&Self, client: @StoreClient) -> Result<(), CallError>
+
+# Why a call got no answer.
+pub enum CallError
+    Broken(RingBroken)            # the exchange's indexes are impossible
+    Busy                          # a request is already outstanding
+    TooBig                        # its paths and data do not fit in the arena
+    Stray(u32)                    # an answer for a tag this client did not send
+    Gone                          # the service is gone, or the wait was cut off
+
+# One request: its kind, its fields, its paths, and a data range of
+# `data` bytes whose front `put` fills.
+pub struct Call
+    kind: StoreKind
+    args: ReqArgs
+    path: StrView
+    path2: StrView
+    data: i64
+    put: Span<u8>
+
+# The service's answer: its status (0 or a negative errno), value and aux,
+# and where in the arena the request's data range was.
+pub struct Answered
+    status: i32
+    value: u64
+    aux: u64
+    data: ArenaRange
+
+# Run `call` on `client` under `tag` and wait for its answer.
+pub fn store_call<W: Waiter>(
+    client: @&StoreClient, waiter: @&W, tag: u32, call: @Call,
+) -> Result<Answered, CallError>
+    var placer: ArenaPlacer = ArenaPlacer.new(client.arena())
+    var args: ReqArgs = call.args
+    args.path = place_text(@&placer, call.path)?
+    args.path2 = place_text(@&placer, call.path2)?
+    args.data = NO_RANGE
+    if call.data > 0
+        args.data = match placer.reserve(call.data)
+            Some(at) => at
+            None => return Err(CallError.TooBig)
+        if call.put.len > call.data
+            return Err(CallError.TooBig)
+        let arena: Span<u8> = client.arena()
+        arena[args.data.off as i64..args.data.off as i64 + call.put.len].copy_from(call.put)
+    match client.submit(store_req(call.kind, tag, @args))
+        Ok(sent) =>
+            match sent
+                Sent => pass
+                Full => return Err(CallError.Busy)
+        Err(why) => return Err(CallError.Broken(why))
+    if client.service_parked()
+        waiter.notify()?
+    let done: StoreDone = answer_for(client, waiter)?
+    if done.tag != tag
+        return Err(CallError.Stray(done.tag))
+    Ok(Answered { status: done.status, value: done.value, aux: done.aux, data: args.data })
+
+fn place_text(placer: @&ArenaPlacer, text: StrView) -> Result<ArenaRange, CallError>
+    if text.len == 0
+        return Ok(NO_RANGE)
+    match placer.place(text.as_bytes())
+        Some(at) => Ok(at)
+        None => Err(CallError.TooBig)
+
+fn reaped(client: @&StoreClient) -> Result<Option<StoreDone>, CallError>
+    match client.reap()
+        Ok(d) => Ok(d)
+        Err(why) => Err(CallError.Broken(why))
+
+# The next answer, waiting for it if there is none: say parked, look once
+# more, then sleep; awake again whatever the wait did.
+fn answer_for<W: Waiter>(client: @&StoreClient, waiter: @&W) -> Result<StoreDone, CallError>
+    loop
+        match reaped(client)?
+            Some(d) => return Ok(d)
+            None => pass
+        client.park(true)
+        match reaped(client)
+            Ok(d) =>
+                match d
+                    Some(found) =>
+                        client.park(false)
+                        return Ok(found)
+                    None => pass
+            Err(why) =>
+                client.park(false)
+                return Err(why)
+        let waited: Result<(), CallError> = waiter.wait(client)
+        client.park(false)
+        waited?

@@ -1,0 +1,92 @@
+# The authority a client has is the kernel's page, read steady, checked at
+# component boundaries, failing closed.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import storage_abi.exchange {
+    AuthPage, AuthCap, STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX, STORE_RIGHT_READ, STORE_RIGHT_WRITE,
+    STORE_RIGHT_CREATE,
+}
+import goliathd.authority { Authority, authority_read, root_holds }
+
+var g_page: AuthPage
+
+fn cap(root: StrView, rights: u32) -> AuthCap
+    var c: AuthCap = AuthCap { rights: rights, root_len: root.len as u32, root: [0; STORE_AUTH_ROOT_MAX] }
+    let bytes: Span<u8> = @c.root
+    bytes[0..root.len].copy_from(root.as_bytes())
+    c
+
+# g_page holding `caps` and grant word 9, steady.
+fn page_of(caps: [AuthCap])
+    g_page.seq = 2
+    g_page.grant = 9
+    g_page.count = caps.len as u32
+    for i in 0..caps.len
+        g_page.caps[i] = caps[i]
+
+[[test_helper]]
+fn read() -> Authority
+    match authority_read(@g_page)
+        Some(a) => a
+        None =>
+            assert false, "a steady page reads"
+            Authority.none()
+
+[[test]]
+fn test_root_holds_at_component_boundaries() -> i32
+    assert root_holds("/", "/anything/at/all")
+    assert root_holds("/pool", "/pool")
+    assert root_holds("/pool", "/pool/a")
+    assert not root_holds("/pool", "/poolside"), "a prefix that is not a component"
+    assert not root_holds("/pool/a", "/pool")
+    assert not root_holds("", "/pool"), "an empty root holds nothing"
+    0
+
+[[test]]
+fn test_authority_allows_within_its_root_and_rights() -> i32
+    page_of([cap("/pool/home", STORE_RIGHT_READ | STORE_RIGHT_WRITE)])
+    let a: Authority = read()
+    assert a.grant() == 9
+    assert a.allows("/pool/home/x", STORE_RIGHT_READ)
+    assert a.allows("/pool/home/x", STORE_RIGHT_READ | STORE_RIGHT_WRITE)
+    assert not a.allows("/pool/home/x", STORE_RIGHT_CREATE), "a right it lacks"
+    assert not a.allows("/pool/other", STORE_RIGHT_READ), "outside its root"
+    0
+
+[[test]]
+fn test_authority_needs_one_cap_with_every_right() -> i32
+    page_of([cap("/pool", STORE_RIGHT_READ), cap("/pool", STORE_RIGHT_WRITE)])
+    let a: Authority = read()
+    assert a.allows("/pool/f", STORE_RIGHT_READ)
+    assert a.allows("/pool/f", STORE_RIGHT_WRITE)
+    assert not a.allows("/pool/f", STORE_RIGHT_READ | STORE_RIGHT_WRITE), "rights do not combine across caps"
+    assert a.holds(STORE_RIGHT_WRITE)
+    assert not a.holds(STORE_RIGHT_CREATE)
+    0
+
+[[test]]
+fn test_authority_none_grants_nothing() -> i32
+    let a: Authority = Authority.none()
+    assert not a.allows("/", STORE_RIGHT_READ)
+    assert not a.holds(STORE_RIGHT_READ)
+    0
+
+[[test]]
+fn test_authority_refuses_a_page_that_says_too_much() -> i32
+    page_of([cap("/", STORE_RIGHT_READ)])
+    g_page.count = (STORE_AUTH_CAPS + 1) as u32
+    let a: Authority = read()
+    assert not a.allows("/x", STORE_RIGHT_READ), "a count past the page"
+    page_of([cap("/", STORE_RIGHT_READ)])
+    g_page.caps[0].root_len = (STORE_AUTH_ROOT_MAX + 1) as u32
+    assert not read().allows("/x", STORE_RIGHT_READ), "a root longer than its bytes"
+    0
+
+[[test]]
+fn test_authority_read_refuses_a_page_mid_rewrite() -> i32
+    page_of([cap("/", STORE_RIGHT_READ)])
+    g_page.seq = 3
+    assert authority_read(@g_page).is_none(), "an odd counter never reads"
+    0

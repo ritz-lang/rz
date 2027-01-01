@@ -14,6 +14,10 @@
 #               from a login's session, which also builds a package there
 #               with the image's toolchain and reports the seconds it took.
 #               A session does not see /sys/storage/io: no device lines.
+#   service     the pool on a plain virtio-blk disk served by goliathd, a
+#               process, through the kernel's proxy: test_goliathd_boot.sh's
+#               machine, with diskperf and storeprobe run by its checker.
+#               The device lines are goliathd's /sys/storage/goliathd/io.
 #   linux       the Linux diskperf on this host, in the directory the disk
 #               images are in: the same workloads on a file system that is
 #               not ours, for scale. It is the host's kernel, not a guest's.
@@ -58,7 +62,7 @@ HARLAND_TOOLS="$PROJECTS/harland/tools"
 TIMEOUT="${BOOT_TIMEOUT:-120}"
 BENCH="${BENCH:---size 256M --files 500 --sync-ops 64}"
 DISK_SIZE="${DISK_SIZE:-2G}"
-ALL_LAYERS=(pool fde pool-nvme fde-nvme home linux)
+ALL_LAYERS=(pool fde pool-nvme fde-nvme home service linux)
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -68,7 +72,7 @@ LAYERS=("$@")
 [ "${#LAYERS[@]}" -gt 0 ] || LAYERS=("${ALL_LAYERS[@]}")
 for layer in "${LAYERS[@]}"; do
     case "$layer" in
-        pool|fde|pool-nvme|fde-nvme|home|linux) ;;
+        pool|fde|pool-nvme|fde-nvme|home|service|linux) ;;
         *) echo "usage: disk_layers.sh [${ALL_LAYERS[*]}]" >&2; exit 2 ;;
     esac
 done
@@ -245,6 +249,22 @@ home() {
     fi
 }
 
+# One boot of test_goliathd_boot.sh: the pool served by goliathd, with
+# BENCH as diskperf's arguments and DISK_SIZE as the service disk.
+service() {
+    local mib
+    mib="$(python3 -c 'import sys; n = sys.argv[1]; u = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1 << 20}; print(int(float(n[:-1]) * u[n[-1].upper()]) if n[-1].isalpha() else int(n) >> 20)' "$DISK_SIZE")" \
+        || fail "DISK_SIZE $DISK_SIZE is not a size"
+    BENCH="$BENCH" DISK_MIB="$mib" SKIP_BUILD=1 KEEP_WORK="$LOGS" WORK_DIR="$WORK" \
+        BOOT_TIMEOUT="$((TIMEOUT + ${BENCH_TIMEOUT:-1800}))" \
+        bash "$HARLAND_TOOLS/test_goliathd_boot.sh" | grep -v '^PASS: '
+    case "${PIPESTATUS[0]}" in
+        0) ;;
+        "$EXIT_SETUP") setup_error "the goliathd boot could not start" ;;
+        *) fail "the service layer did not finish" ;;
+    esac
+}
+
 # The Linux diskperf beside the images.
 host() {
     local tool="$RPERF_DIR/build/debug/diskperf"
@@ -270,6 +290,7 @@ for layer in "${LAYERS[@]}"; do
         pool-nvme) guest pool-nvme shell nvme ;;
         fde-nvme) guest fde-nvme fde nvme ;;
         home) home ;;
+        service) service ;;
         linux) host ;;
     esac
 done

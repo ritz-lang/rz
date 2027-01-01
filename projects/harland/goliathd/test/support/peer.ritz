@@ -1,0 +1,93 @@
+# A client process of the service over real exchange rings, for the host
+# tests: its region, authority and grant pages, and the client end.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import storage_abi.exchange {
+    StoreDone, AuthPage, AuthCap, GrantEntry, STORE_REGION_SIZE, STORE_AUTH_CAPS,
+    STORE_AUTH_ROOT_MAX, STORE_HANDLES_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
+}
+import storage_abi.request { StoreKind, ArenaPlacer, ReqArgs, NO_ARGS, store_req }
+import storage_abi.ring { StoreClient, StoreRegion, Submit, store_region }
+import goliathd.grants { Grants, GrantPage }
+import goliathd.server { Server }
+import test.support.session { auth_cap, ALL_RIGHTS }
+
+# One client process: its exchange region, authority and grant pages, and
+# the client end of the rings.
+pub struct Peer
+    region: Vec<u8>
+    auth: AuthPage
+    grants: GrantPage
+    end: StoreClient
+
+pub fn peer(caps: [AuthCap]) -> Peer
+    let region: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    let end: StoreClient = StoreClient.new(store_region(region.as_ptr() as u64))
+    var p: Peer = Peer {
+        region: region, end: end,
+        auth: AuthPage {
+            seq: 0, grant: 0, count: caps.len as u32,
+            caps: [AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }; STORE_AUTH_CAPS],
+        },
+        grants: [GrantEntry { handle: 0, rights: 0, object: 0 }; STORE_HANDLES_MAX],
+    }
+    for i in 0..caps.len
+        p.auth.caps[i] = caps[i]
+    p
+
+pub fn trusted() -> Peer
+    let caps: [1]AuthCap = [auth_cap("/", ALL_RIGHTS)]
+    peer(@caps)
+
+# `p`'s exchange, attached as `id`; its client's pid is `id` too.
+pub fn attached<D: LabelDevice + Gathering>(server: @&Server<D>, p: @&Peer, id: u64)
+    let region: StoreRegion = store_region(p.region.as_ptr() as u64)
+    server.attach(id, id as u32, region, @p.auth, Grants.at(@&p.grants))
+
+impl Peer
+    # Submit `kind` with `args`, its path placed at the arena's front and a
+    # data range of `data` bytes holding `put`.
+    pub fn send(self: @&Peer, kind: StoreKind, tag: u32, args: ReqArgs, path: StrView, data: i64, put: [u8]) -> Submit
+        var placer: ArenaPlacer = ArenaPlacer.new(self.end.arena())
+        var a: ReqArgs = args
+        if path.len > 0
+            a.path = placer.place(path.as_bytes()).unwrap()
+        if data > 0
+            a.data = placer.reserve(data).unwrap()
+            let arena: Span<u8> = self.end.arena()
+            arena[a.data.off as i64..a.data.off as i64 + put.len].copy_from(put)
+        self.end.submit(store_req(kind, tag, @a)).unwrap()
+
+    pub fn sent(self: @&Peer, kind: StoreKind, tag: u32, args: ReqArgs, path: StrView)
+        let none: [0]u8 = []
+        self.send(kind, tag, args, path, 0, @none)
+
+    # The next answer, or None.
+    pub fn answer(self: @&Peer) -> Option<StoreDone>
+        self.end.reap().unwrap()
+
+[[test_helper]]
+pub fn next_answer(p: @&Peer) -> StoreDone
+    match p.answer()
+        Some(d) => d
+        None =>
+            assert false, "an answer arrived"
+            StoreDone { tag: 0, status: 0, value: 0, aux: 0, _pad: 0 }
+
+pub fn create_rw() -> ReqArgs
+    var a: ReqArgs = NO_ARGS
+    a.flags = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+    a.arg = 0x1A4
+    a
+
+pub fn on(handle: u64, offset: u64) -> ReqArgs
+    var a: ReqArgs = NO_ARGS
+    a.handle = handle as u32
+    a.offset = offset
+    a
+
