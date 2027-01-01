@@ -45,6 +45,7 @@ LOCAL_MODULES = {
     "boot_pool",  # tools/boot_pool.py, the N-wide boot pool
     "qemu_log",  # tools/qemu_log.py, the gate's QEMU guests
     "boot_costs",  # tools/boot_costs.py, the pool's longest-first costs
+    "boot_census",  # tools/boot_census.py, the boot steps' flake census
     "shard_plan",  # tools/shard_plan.py, the gate's job shards
     "shard_gate",  # tools/shard_gate.py, the sharded gate
     "case_table",  # tools/case_table.py, a matrix's rows in one test
