@@ -19,6 +19,11 @@ this the guest's DHCP server and ARP peer, and its TCP peer:
               Each direction's time and rate are logged.
   other any other destination is ignored, so an off-link peer times out
 
+An echo or HTTP segment the guest does not acknowledge is sent again, and
+each resend is logged as `[tcp-wire] resend port P seq S len N`: those ports
+meet no fault from the proxy, so a resend says the guest lost a frame or was
+slow to answer one.
+
     tcp_wire.py --listen PORT --qemu PORT --body-out FILE [--log FILE]
                 [--bulk-bytes N]
 
@@ -73,6 +78,12 @@ BULK_WINDOW_CAP = 65535
 BULK_RTO_S = 0.2
 BULK_RTO_MAX_S = 2.0
 BULK_DUP_ACKS = 3
+
+# The echo and HTTP services' retransmission timer, doubled on each resend of
+# one segment. Well past the guest's delayed ACK, so a slow host does not
+# look like a lost frame.
+STREAM_RTO_S = 1.0
+STREAM_RTO_MAX_S = 8.0
 
 # The passive-open boot test: the guest listens on SERVE_PORT and this
 # fixture is the client. `--mode flood` probes for the listener, sends
@@ -209,6 +220,11 @@ class Conn:
         self.fin_sent = False
         self.echoed = 0
         self.bulk: Bulk | None = None
+        # Echo and HTTP segments the guest has not acknowledged, oldest
+        # first: (seq, flags, payload).
+        self.unacked: list[tuple[int, int, bytes]] = []
+        self.rto = STREAM_RTO_S
+        self.retx_at = 0.0
 
 
 class FloodClient:
@@ -273,10 +289,11 @@ class Fixture:
             try:
                 frame, _src = self.sock.recvfrom(65535)
             except socket.timeout:
-                self.bulk_tick()
-                continue
-            self.handle(frame)
+                pass
+            else:
+                self.handle(frame)
             self.bulk_tick()
+            self.stream_tick(time.monotonic())
 
     # ------------------------------------------------------- flood driver
 
@@ -575,6 +592,8 @@ class Fixture:
         if conn.bulk is not None:
             self.on_bulk(key, conn, seq, ack, flags, struct.unpack("!H", body[14:16])[0], payload)
             return
+        if flags & TCP_ACK:
+            self.stream_acked(conn, ack)
 
         if flags & TCP_FIN:
             conn.client_nxt = (seq + len(payload) + 1) & SEQ_MASK
@@ -598,11 +617,7 @@ class Fixture:
                 conn.client_nxt = (seq + len(payload)) & SEQ_MASK
                 if conn.service == ECHO_PORT:
                     conn.echoed += len(payload)
-                    self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
-                                          dport, sport, conn.server_nxt,
-                                          conn.client_nxt, TCP_ACK | TCP_PSH,
-                                          payload=payload))
-                    conn.server_nxt = (conn.server_nxt + len(payload)) & SEQ_MASK
+                    self.stream_send(key, conn, TCP_ACK | TCP_PSH, payload)
                 elif conn.service == HTTP_PORT and not conn.http_sent:
                     conn.http_sent = True
                     response = (b"HTTP/1.1 200 OK\r\n"
@@ -610,18 +625,11 @@ class Fixture:
                                 b"Connection: close\r\n"
                                 + b"Content-Length: " + str(len(BODY)).encode()
                                 + b"\r\n\r\n" + BODY)
-                    self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
-                                          dport, sport, conn.server_nxt,
-                                          conn.client_nxt, TCP_ACK | TCP_PSH,
-                                          payload=response))
-                    conn.server_nxt = (conn.server_nxt + len(response)) & SEQ_MASK
+                    self.stream_send(key, conn, TCP_ACK | TCP_PSH, response)
+                    # The connection stays until the guest's own FIN is
+                    # acknowledged.
                     conn.fin_sent = True
-                    self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
-                                          dport, sport, conn.server_nxt,
-                                          conn.client_nxt, TCP_FIN | TCP_ACK))
-                    # The FIN takes a sequence number; the connection stays
-                    # until the guest's own FIN is acknowledged.
-                    conn.server_nxt = (conn.server_nxt + 1) & SEQ_MASK
+                    self.stream_send(key, conn, TCP_FIN | TCP_ACK)
                     self.emit(f"[tcp-wire] http served {len(BODY)} bytes")
             else:
                 # Old or out-of-order data: acknowledge what we have.
@@ -643,6 +651,48 @@ class Fixture:
                 self.emit("[tcp-wire] rst mid-stream")
                 self.conns.pop(key, None)
 
+
+    # ---------------------------------------------------------- echo and HTTP
+
+    def stream_segment(self, key, conn: Conn, seq: int, flags: int, payload: bytes):
+        sport, dport = key
+        self.send(tcp_segment(conn.guest_mac, SERVER_MAC, self.guest_ip,
+                              dport, sport, seq, conn.client_nxt, flags,
+                              payload=payload))
+
+    def stream_send(self, key, conn: Conn, flags: int, payload: bytes = b""):
+        """Send the stream's next segment and keep it until it is acknowledged."""
+        if not conn.unacked:
+            conn.rto = STREAM_RTO_S
+            conn.retx_at = time.monotonic() + conn.rto
+        conn.unacked.append((conn.server_nxt, flags, payload))
+        self.stream_segment(key, conn, conn.server_nxt, flags, payload)
+        taken = len(payload) + (1 if flags & TCP_FIN else 0)
+        conn.server_nxt = (conn.server_nxt + taken) & SEQ_MASK
+
+    def stream_acked(self, conn: Conn, ack: int):
+        """Forget the segments `ack` covers; the timer starts over on progress."""
+        held = len(conn.unacked)
+        while conn.unacked:
+            seq, flags, payload = conn.unacked[0]
+            end = seq + len(payload) + (1 if flags & TCP_FIN else 0)
+            if seq_diff(ack, end) < 0:
+                break
+            conn.unacked.pop(0)
+        if len(conn.unacked) < held:
+            conn.rto = STREAM_RTO_S
+            conn.retx_at = time.monotonic() + conn.rto
+
+    def stream_tick(self, now: float):
+        """Resend each stream's oldest segment whose acknowledgement is overdue."""
+        for key, conn in self.conns.items():
+            if not conn.unacked or now < conn.retx_at:
+                continue
+            seq, flags, payload = conn.unacked[0]
+            conn.rto = min(conn.rto * 2, STREAM_RTO_MAX_S)
+            conn.retx_at = now + conn.rto
+            self.emit(f"[tcp-wire] resend port {conn.service} seq {seq} len {len(payload)}")
+            self.stream_segment(key, conn, seq, flags, payload)
 
     # ------------------------------------------------------------------ bulk
 
