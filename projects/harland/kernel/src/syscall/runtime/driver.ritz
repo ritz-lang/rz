@@ -175,6 +175,8 @@ import klog { KlogLine, klog, klog_dec, klog_line }
 import drivers.msix { msix_mask_entries, msix_unmask_entries, msi_off, msi_on }
 import drivers.virtio.common { vio_status_reset }
 import drivers.device_grant { DeviceBus, DeviceGrant, DeviceIrq, DeviceReset }
+import drivers.disk_mmio { DiskMmio, disk_mmio }
+import drivers.disk_regs { DiskReset, ahci_hba_mask, ahci_hba_reset, nvme_disable }
 import drivers.pci { PCI_CMD_BUS_MASTER, pci_disable_bus_master, pci_bus_master_on }
 import ritzlib.harland.device { DeviceClass }
 import drivers.device_table { DeviceRow, DeviceTable, DEVICE_MAX }
@@ -1036,13 +1038,14 @@ pub fn drv_device_unmask(object_id: u64)
 enum ResetEnd
     Done                    # the reset completed
     Status(u8)              # virtio: device_status never read 0; the last value read
-    Stuck(StrView)          # e1000e or igb: which wait ran out (e1000e_reset_name, IgbReset.name)
+    Stuck(StrView)          # any other kind: which wait ran out
 
 # Reset the device by its kind and read the reset back: a virtio device's
 # device_status must read 0 (VIRTIO_RESET_TIMEOUT_US); an e1000e's part
 # reset must complete (e1000e_reset: the 82574L's CTRL.RST, or the I218's
 # PCH LPT sequence, after GIO_MASTER_EN read clear), and so must an igb's
-# CTRL.RST, or one of its VFs' own.
+# CTRL.RST, or one of its VFs' own. An NVMe controller's CSTS.RDY and an
+# AHCI HBA's GHC.HR must read clear (drivers/disk_regs.ritz).
 fn device_reset(reset: DeviceReset) -> ResetEnd
     match reset
         DeviceReset.Virtio(status_va) =>
@@ -1069,11 +1072,23 @@ fn device_reset(reset: DeviceReset) -> ResetEnd
             match ena_ended
                 EnaReset.Done => ResetEnd.Done
                 _ => ResetEnd.Stuck(ena_ended.name())
+        DeviceReset.Nvme(regs) =>
+            var nvme: DiskMmio = disk_mmio(regs)
+            disk_reset_end(nvme_disable<DiskMmio>(@&nvme))
+        DeviceReset.Ahci(regs) =>
+            var hba: DiskMmio = disk_mmio(regs)
+            disk_reset_end(ahci_hba_reset<DiskMmio>(@&hba))
+
+fn disk_reset_end(end: DiskReset) -> ResetEnd
+    match end
+        Done => ResetEnd.Done
+        Gone | StillReady | StillResetting => ResetEnd.Stuck(end.name())
 
 # Quiet the device's own causes, before its interrupt is masked: an
 # e1000e's IMC all ones (E1000E.md "Kernel side"), an igb's EIMC and IMC
-# (a VF's own EIMC), so its MSI goes off with nothing latched to raise. A
-# virtio device has no such register, and an ENA's are its queues' own,
+# (a VF's own EIMC), an AHCI HBA's GHC.IE, so its MSI goes off with nothing
+# latched to raise. A virtio device has no such register, an NVMe
+# controller's may not be used with MSI-X, and an ENA's are its queues' own,
 # gone with the reset.
 fn device_quiet(reset: DeviceReset)
     match reset
@@ -1084,6 +1099,10 @@ fn device_quiet(reset: DeviceReset)
             var vf = VfMmio { base: regs }
             igb_vf_mask(@&vf)
         DeviceReset.Ena(_) => pass
+        DeviceReset.Nvme(_) => pass
+        DeviceReset.Ahci(regs) =>
+            var hba: DiskMmio = disk_mmio(regs)
+            ahci_hba_mask<DiskMmio>(@&hba)
 
 # Mask the device's interrupt while it has no owner: its MSI-X entries, or
 # (no per-vector masking) its MSI enable off in config space.

@@ -1,0 +1,161 @@
+# nvme_queue: an NVMe controller's one I/O queue pair (NVM Express 1.4).
+# nvme_bringup starts one or takes it over, and disk drives it.
+#
+# A slot's command is called by the slot's number, so a completion names its
+# slot. The device interrupts for every completion: with MSI-X the mask is
+# in the table, which is the kernel's.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import blockdrv.arena { Arena, SLOT_BYTES, offset_by }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, Wake }
+import blockdrv.disk {
+    BlkOp, DeviceFault, DiskQueue, Finished, Request, RequestError, SECTOR_BYTES,
+}
+import blockdrv.frozen { NvmeRecord, QueueRecord, RingRecord }
+import blockdrv.nvme_regs {
+    CSTS_CFS, Command, Finish, QueuePair, REG_CSTS, REG_GONE, command, ring_cq, ring_sq,
+}
+import nic.nic { DmaRun }
+
+pub const PAGE_BYTES: i64 = 4096
+const ADDRESS_BYTES: u64 = 8
+# A slot's PRP list: every page of its data past the first.
+pub const PRP_LIST_BYTES: u64 = 512
+
+const POLL_SPINS: i64 = 20_000
+
+fn opcode(op: BlkOp) -> u16
+    match op
+        Flush => 0
+        Write => 1
+        Read => 2
+
+# Status codes (section 4.6.1): the type in bits 10 to 8, the code below.
+const INVALID_OPCODE: u16 = 0x001
+const TYPE_BITS: u16 = 0x700
+const TYPE_MEDIA: u16 = 0x200
+
+# Fill in slot `slot`'s PRP list at `list`: it never changes, as the slot's
+# pages do not.
+pub fn write_prp_list(list: DmaRun, data: DmaRun)
+    for page in 1..SLOT_BYTES / PAGE_BYTES
+        let entry: *u64 = offset_by(list, (page - 1) as u64 * ADDRESS_BYTES).virt as *u64
+        *entry = data.iova + (page * PAGE_BYTES) as u64
+
+# Whether the list at `list` is the one of a slot whose data is at `data`.
+pub fn is_prp_list(list: DmaRun, data: DmaRun) -> bool
+    volatile_load(list.virt as *u64) == data.iova + PAGE_BYTES as u64
+
+pub struct NvmeQueue<R: DeviceRegs + DeviceGrants>
+    hw: R
+    arena: Arena
+    control: DmaRun                  # the run the queues and the lists are in
+    lists: DmaRun                    # the slots' PRP lists, PRP_LIST_BYTES each
+    admin: QueuePair
+    io: QueuePair
+    nsid: u32
+    block_bytes: i64
+    unrung: i64                      # commands the device has not been told of
+    taken: i64                       # completions it has not been told are taken
+    quiet: bool                      # a park timed out: see whether it failed
+
+impl<R: DeviceRegs + DeviceGrants> NvmeQueue<R>
+    # The most requests the queue has entries for: one entry stays empty, so
+    # a full queue does not look like an empty one.
+    pub fn depth(self: @NvmeQueue<R>) -> i64
+        let places: i64 = self.io.entries as i64 - 1
+        if places > self.arena.slots() then self.arena.slots() else places
+
+    fn return_entries(self: @&NvmeQueue<R>)
+        if self.taken > 0
+            self.taken = 0
+            ring_cq<R>(@&self.hw, @self.io)
+
+    # Whether the controller stopped or is no longer there.
+    fn failed(self: @&NvmeQueue<R>) -> bool
+        let status: u32 = self.hw.rd(REG_CSTS)
+        status == REG_GONE or (status & CSTS_CFS) != 0
+
+    fn transfer(self: @NvmeQueue<R>, slot: i64, r: Request) -> Command
+        var c: Command = command(opcode(r.op), slot as u16, self.nsid)
+        let data: DmaRun = self.arena.data(slot)
+        c.prp1 = data.iova
+        if r.bytes > 2 * PAGE_BYTES
+            c.prp2 = offset_by(self.lists, slot as u64 * PRP_LIST_BYTES).iova
+        else if r.bytes > PAGE_BYTES
+            c.prp2 = data.iova + PAGE_BYTES as u64
+        let block: u64 = r.sector / (self.block_bytes / SECTOR_BYTES) as u64
+        c.dw10 = block as u32
+        c.dw11 = (block >> 32) as u32
+        c.dw12 = (r.bytes / self.block_bytes - 1) as u32
+        c
+
+fn standing(q: @QueuePair) -> RingRecord
+    RingRecord { sq_tail: q.sq_tail, cq_head: q.cq_head, phase: q.phase }
+
+impl<R: DeviceRegs + DeviceGrants> DiskQueue for NvmeQueue<R>
+    fn submit(self: @&NvmeQueue<R>, slot: i64, r: Request)
+        let c: Command = match r.op
+            Read | Write => self.transfer(slot, r)
+            Flush => command(opcode(r.op), slot as u16, self.nsid)
+        self.io.push(c)
+        self.unrung += 1
+
+    fn kick(self: @&NvmeQueue<R>)
+        if self.unrung == 0
+            return
+        self.unrung = 0
+        ring_sq<R>(@&self.hw, @self.io)
+
+    # A Finished's detail is the completion's status. Entries go back to the
+    # device when none is left to take, or it could run out of them.
+    fn poll(self: @&NvmeQueue<R>) -> Result<Option<Finished>, DeviceFault>
+        let done: Finish = match self.io.next()
+            Some(f) => f
+            None =>
+                self.return_entries()
+                if self.quiet and self.failed()
+                    return Err(DeviceFault.Stopped)
+                self.quiet = false
+                return Ok(None)
+        self.taken += 1
+        if self.taken + self.depth() >= self.io.entries as i64
+            self.return_entries()
+        if done.cid as i64 >= self.depth()
+            return Err(DeviceFault.UnknownRequest(done.cid as u32))
+        Ok(Some(Finished {
+            slot: done.cid as i64, id: done.cid as u32, detail: done.status as u32,
+        }))
+
+    fn outcome(self: @NvmeQueue<R>, done: Finished, r: Request) -> Result<(), RequestError>
+        let status: u16 = done.detail as u16
+        if status == 0
+            return Ok(())
+        if status == INVALID_OPCODE
+            return Err(RequestError.Unsupported)
+        if (status & TYPE_BITS) == TYPE_MEDIA
+            return Err(RequestError.Io)
+        Err(RequestError.Status(done.detail))
+
+    fn arm(self: @&NvmeQueue<R>) -> bool
+        self.return_entries()
+        self.io.ready()
+
+    fn disarm(self: @&NvmeQueue<R>)
+        pass
+
+    fn sleep(self: @&NvmeQueue<R>, ms: u64) -> Result<Wake, Errno>
+        let why: Wake = self.hw.park(ms)?
+        self.quiet = why == Wake.Timeout
+        Ok(why)
+
+    fn spins(self: @NvmeQueue<R>) -> i64
+        POLL_SPINS
+
+    fn record(self: @NvmeQueue<R>) -> QueueRecord
+        QueueRecord.Nvme(NvmeRecord {
+            control: self.control, entries: self.io.entries, nsid: self.nsid,
+            admin: standing(@self.admin), io: standing(@self.io),
+        })

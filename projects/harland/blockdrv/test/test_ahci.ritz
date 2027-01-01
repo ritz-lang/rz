@@ -1,0 +1,466 @@
+# The AHCI driver against an HBA that is plain memory
+# (support/fake_ahci.ritz): bring-up, queued commands and those that go
+# alone, a failed command among others, waiting, and a port handed from one
+# driver to the next.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import blockdrv.ahci_bringup { ahci_adopt, ahci_running, ahci_take_over, ahci_up }
+import blockdrv.ahci_queue { AhciQueue }
+import blockdrv.ahci_regs { GHC_AE, GHC_HR, HBA_CAP, HBA_GHC, PORT_CI, PORT_CMD, PORT_IE, PORT_IS }
+import blockdrv.arena { SLOT_BYTES }
+import blockdrv.blk_hw { Wake }
+import blockdrv.blk_snapshot { blk_frozen_of, blk_frozen_write }
+import blockdrv.disk { BlkOp, Completion, SECTOR_BYTES, Slot, SubmitError }
+import blockdrv.frozen { AhciRecord, BlkFrozen, QueueRecord }
+import blockdrv.takeover { Taken }
+import test.support.fake_ahci { AHCI_BYTES, AhciDriver, AhciHw, FakeAhci, fake_ahci }
+
+const RUNS: i64 = 2
+
+[[test_helper]]
+fn up(dev: @&FakeAhci) -> AhciDriver
+    var d = ahci_up<AhciHw>(dev.plug(), RUNS).unwrap()
+    d.activate()
+    d
+
+fn up_failure(dev: @&FakeAhci) -> StrView
+    match ahci_up<AhciHw>(dev.plug(), RUNS)
+        Ok(_) => "up"
+        Err(why) => why.name()
+
+fn submitted(r: Result<(), SubmitError>) -> StrView
+    match r
+        Ok(_) => "submitted"
+        Err(why) => why.name()
+
+# A slot with a read of `bytes` at `sector` in flight.
+[[test_helper]]
+fn reading(d: @&AhciDriver, sector: u64, bytes: i64) -> Slot
+    let s: Slot = d.take().unwrap()
+    assert d.submit_read(s, sector, bytes).is_ok(), "the read is submitted"
+    s
+
+# The request in flight, done by the drive and reaped.
+[[test_helper]]
+fn finished(dev: @&FakeAhci, d: @&AhciDriver) -> Completion
+    d.kick()
+    dev.finish_all()
+    d.wait().unwrap()
+
+# How a park on `d` ends.
+[[test_helper]]
+fn parked(d: @&AhciDriver) -> Wake
+    match d.park(1000)
+        Ok(why) => return why
+        Err(_) =>
+            assert false, "the wait is allowed"
+    Wake.Timeout
+
+# ============================================================================
+# Bringing up
+# ============================================================================
+
+[[test]]
+fn test_up_resets_the_hba_and_starts_the_port() -> i32
+    var dev = fake_ahci()
+    let d = up(@&dev)
+    assert dev.resets == 1, "one reset"
+    assert (dev.of_port(PORT_CMD) & 1) != 0, "the port takes commands"
+    assert d.sectors() == (AHCI_BYTES / SECTOR_BYTES) as u64, "the size"
+    assert d.depth() == 32, "every command slot"
+    assert d.request_max() == SLOT_BYTES, "a whole slot"
+    assert dev.memory.runs.len == RUNS, "the arena and nothing else"
+    assert not dev.interrupts(), "polled until it is armed"
+    0
+
+[[test]]
+fn test_running_is_from_bring_up_to_reset() -> i32
+    var dev = fake_ahci()
+    dev.port = 4
+    var hw = dev.plug()
+    assert not ahci_running<AhciHw>(@&hw), "never started"
+    up(@&dev)
+    assert ahci_running<AhciHw>(@&hw), "the disk's port runs"
+    hw.wr(HBA_GHC, GHC_AE | GHC_HR)
+    assert not ahci_running<AhciHw>(@&hw), "reset"
+    0
+
+[[test]]
+fn test_up_takes_the_first_port_with_a_disk() -> i32
+    var dev = fake_ahci()
+    dev.port = 4
+    dev.packet_ports = 2
+    var d = up(@&dev)
+    assert (dev.of_port(PORT_CMD) & 1) != 0, "the disk's port runs"
+    for other in [0, 1, 5]
+        dev.port = other
+        assert (dev.of_port(PORT_CMD) & 0x11) == 0, "the others are stopped"
+    dev.port = 4
+    reading(@&d, 0, SECTOR_BYTES)
+    assert finished(@&dev, @&d).result.is_ok(), "and answers"
+    0
+
+[[test]]
+fn test_depth_is_what_the_drive_and_the_hba_share() -> i32
+    var short = fake_ahci()
+    short.queue_depth = 8
+    assert up(@&short).depth() == 8, "the drive queues eight"
+    var few = fake_ahci()
+    few.set(HBA_CAP, 0xC000_0305)
+    assert up(@&few).depth() == 4, "the HBA has four slots"
+    0
+
+[[test]]
+fn test_up_refuses_an_hba_it_cannot_drive() -> i32
+    let none: StrView = "the controller has no disk to drive"
+    var stuck = fake_ahci()
+    stuck.stuck = true
+    assert up_failure(@&stuck).eq("the device did not reset"), "HR never clears"
+    var bare = fake_ahci()
+    bare.unplugged = true
+    assert up_failure(@&bare).eq(none), "no link comes up"
+    var old = fake_ahci()
+    old.lba48 = false
+    assert up_failure(@&old).eq(none), "a drive of 28-bit addresses"
+    var odd = fake_ahci()
+    odd.block_bytes = 2048
+    assert up_failure(@&odd).eq(none), "2 KiB blocks"
+    var narrow = fake_ahci()
+    narrow.set(HBA_CAP, 0x4000_1F05)
+    assert up_failure(@&narrow).eq("the features were refused"), "memory past 4 GiB"
+    var short = fake_ahci()
+    short.window = 0x17C
+    assert up_failure(@&short).eq(none), "the port is past the window"
+    var poor = fake_ahci()
+    poor.memory.refuse = true
+    assert up_failure(@&poor).eq("a DMA run was refused"), "no memory"
+    0
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+# Write `bytes` at `sector`, see the disk hold them and nothing else, and
+# read them back.
+[[test_helper]]
+fn assert_round_trip(dev: @&FakeAhci, d: @&AhciDriver, sector: i64, bytes: i64)
+    let w: Slot = d.take().unwrap()
+    let out: [u8] = d.data(w).unwrap()
+    for i in 0..bytes
+        out[i] = (i / 251 + i) as u8 | 1
+    assert d.submit_write(w, sector as u64, bytes).is_ok(), "the write is submitted"
+    assert finished(dev, d).result.is_ok(), "the write is done"
+    let at: i64 = sector * SECTOR_BYTES
+    assert dev.disk[at - 1] == 0 and dev.disk[at + bytes] == 0, "nothing beside it"
+    for i in 0..bytes
+        assert dev.disk[at + i] == ((i / 251 + i) as u8 | 1), "each byte is on the disk"
+    d.data(w).unwrap().fill(0)
+    assert d.submit_read(w, sector as u64, bytes).is_ok(), "the read is submitted"
+    assert finished(dev, d).result.is_ok(), "the read is done"
+    let back: [u8] = d.data(w).unwrap()
+    for i in 0..bytes
+        assert back[i] == ((i / 251 + i) as u8 | 1), "each byte is read back"
+    d.release(w)
+
+[[test]]
+fn test_a_request_of_every_length_goes_there_and_back() -> i32
+    for ncq in [true, false]
+        for bytes in [512, 4096, 131072, SLOT_BYTES]
+            var dev = fake_ahci()
+            dev.ncq = ncq
+            var d = up(@&dev)
+            let _held: Slot = d.take().unwrap()
+            assert_round_trip(@&dev, @&d, 24, bytes)
+    0
+
+[[test]]
+fn test_a_disk_of_4k_blocks_is_asked_for_whole_ones() -> i32
+    var dev = fake_ahci()
+    dev.block_bytes = 4096
+    var d = up(@&dev)
+    assert d.sectors() == (AHCI_BYTES / SECTOR_BYTES) as u64, "still 512-byte sectors"
+    assert_round_trip(@&dev, @&d, 24, 3 * 4096)
+    let s: Slot = d.take().unwrap()
+    let blocks: StrView = "not whole blocks of the disk"
+    assert submitted(d.submit_read(s, 1, 4096)).eq(blocks), "starts inside a block"
+    0
+
+[[test]]
+fn test_queued_commands_finish_in_any_order() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    for i in 0..32
+        dev.put(i * SECTOR_BYTES, i as u8 + 1)
+        reading(@&d, i as u64, SECTOR_BYTES)
+    assert d.take().is_none(), "every slot is out"
+    assert dev.waiting() == 0, "told of nothing before a kick"
+    d.kick()
+    assert dev.waiting() == 32, "all at once"
+    dev.finish(31)
+    dev.finish(4)
+    var seen: i64 = 0
+    for _ in 0..2
+        let done: Completion = d.wait().unwrap()
+        let sector: u64 = done.request.sector
+        assert sector == 31 or sector == 4, "one that finished"
+        assert d.data(done.slot).unwrap()[0] == sector as u8 + 1, "with its data"
+        seen += sector as i64
+        d.release(done.slot)
+    assert seen == 35, "each once"
+    assert d.reap().unwrap().is_none(), "the rest are the drive's"
+    0
+
+# Slots come back and go out again while others are still the drive's.
+[[test]]
+fn test_a_queue_is_kept_full() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    for i in 0..32
+        reading(@&d, i as u64, SECTOR_BYTES)
+    d.kick()
+    for i in 0..200
+        dev.finish(i * 7 % 32)
+        let done: Completion = d.wait().unwrap()
+        assert done.result.is_ok(), "done"
+        assert d.reap().unwrap().is_none(), "one at a time"
+        d.release(done.slot)
+        reading(@&d, i as u64, SECTOR_BYTES)
+        d.kick()
+        assert dev.waiting() == 32, "full again"
+    0
+
+[[test]]
+fn test_a_drive_without_ncq_is_given_one_command_at_a_time() -> i32
+    var dev = fake_ahci()
+    dev.ncq = false
+    var d = up(@&dev)
+    for i in 0..5
+        reading(@&d, i as u64, SECTOR_BYTES)
+    d.kick()
+    for i in 0..5
+        assert dev.waiting() == 1, "one at a time"
+        dev.finish(0)
+        d.release(d.wait().unwrap().slot)
+        assert d.reap().unwrap().is_none(), "the next goes out"
+    assert d.in_flight() == 0, "all five done"
+    0
+
+# A flush cannot share the port with queued commands, and is not held back
+# by those that come after it.
+[[test]]
+fn test_a_flush_goes_alone() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    let s: Slot = d.take().unwrap()
+    assert d.submit_flush(s).is_ok(), "the flush is submitted"
+    reading(@&d, 1, SECTOR_BYTES)
+    d.kick()
+    assert dev.waiting() == 1, "both wait for the read"
+    dev.finish(0)
+    assert d.wait().unwrap().request.op == BlkOp.Read, "the read"
+    assert d.reap().unwrap().is_none(), "the flush goes out"
+    assert dev.waiting() == 1, "alone"
+    dev.finish(0)
+    assert dev.flushes == 1, "the drive flushed"
+    assert d.wait().unwrap().request.op == BlkOp.Flush, "the flush"
+    assert d.reap().unwrap().is_none(), "then the read after it"
+    dev.finish(0)
+    assert d.wait().unwrap().request.sector == 1, "the last"
+    assert dev.crowded == 0, "nothing that goes alone had company"
+    0
+
+[[test]]
+fn test_one_bad_block_fails_one_request() -> i32
+    for ncq in [true, false]
+        var dev = fake_ahci()
+        dev.ncq = ncq
+        dev.bad_block = 3
+        var d = up(@&dev)
+        for i in 0..8
+            dev.put(i * SECTOR_BYTES, i as u8 + 1)
+            reading(@&d, i as u64, SECTOR_BYTES)
+        for _ in 0..8
+            let done: Completion = d.wait().unwrap()
+            let sector: u64 = done.request.sector
+            assert done.result.is_err() == (sector == 3), "only the bad one failed"
+            if sector != 3
+                assert d.data(done.slot).unwrap()[0] == sector as u8 + 1, "the others are read"
+            d.release(done.slot)
+        assert dev.link_resets > 0, "the port was reset"
+        assert dev.crowded == 0, "each was done again alone"
+        reading(@&d, 9, SECTOR_BYTES)
+        assert finished(@&dev, @&d).result.is_ok(), "and the disk still answers"
+    0
+
+[[test]]
+fn test_a_drive_that_is_gone_stops_the_driver() -> i32
+    var dev = fake_ahci()
+    dev.bad_block = 0
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    dev.unplugged = true
+    dev.finish(0)
+    assert d.wait().is_err(), "the wait ends"
+    let s: Slot = d.take().unwrap()
+    assert submitted(d.submit_read(s, 0, SECTOR_BYTES)).eq("the device broke its queue"), "stopped"
+    0
+
+# ============================================================================
+# Waiting
+# ============================================================================
+
+[[test]]
+fn test_a_parked_driver_is_woken_by_a_completion() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    for _ in 0..3
+        reading(@&d, 0, SECTOR_BYTES)
+        d.kick()
+        assert parked(@&d) == Wake.Interrupt, "the port interrupts"
+        assert dev.of_port(PORT_IE) == 0, "and is asked for no more"
+        assert parked(@&d) == Wake.Finished, "no sleep with one to take"
+        d.release(d.wait().unwrap().slot)
+    assert dev.parks == 3, "slept once each"
+    0
+
+# A command reaped by polling left its mark in the port, which must not
+# wake the next park.
+[[test]]
+fn test_arming_forgets_what_was_already_reaped() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.release(finished(@&dev, @&d).slot)
+    reading(@&d, 1, SECTOR_BYTES)
+    d.kick()
+    assert not d.arm(), "nothing new is finished"
+    assert not dev.interrupts(), "and nothing old interrupts"
+    dev.finish(0)
+    assert dev.interrupts(), "the next one does"
+    0
+
+[[test]]
+fn test_a_failed_command_wakes_a_parked_driver() -> i32
+    var dev = fake_ahci()
+    dev.bad_block = 0
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    assert parked(@&d) == Wake.Interrupt, "the port interrupts"
+    assert d.wait().unwrap().result.is_err(), "the read failed"
+    0
+
+# The link drops with nothing on the port. An idle driver that arms it must
+# not be told for ever that something finished.
+[[test]]
+fn test_a_link_that_drops_while_idle_is_brought_back() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.flap()
+    assert d.arm(), "there is something to look at"
+    assert d.reap().unwrap().is_none(), "no request finished"
+    assert not d.arm(), "and nothing more to look at"
+    d.disarm()
+    reading(@&d, 0, SECTOR_BYTES)
+    assert finished(@&dev, @&d).result.is_ok(), "the disk answers"
+    0
+
+# ============================================================================
+# From one driver to the next
+# ============================================================================
+
+# A driver that has done one write and a read.
+[[test_helper]]
+fn used(dev: @&FakeAhci) -> AhciDriver
+    var d = up(dev)
+    let w: Slot = d.take().unwrap()
+    assert d.submit_write(w, 9, SECTOR_BYTES).is_ok(), "a write"
+    d.release(finished(dev, @&d).slot)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.release(finished(dev, @&d).slot)
+    d
+
+fn refusal(dev: @&FakeAhci, f: @BlkFrozen) -> StrView
+    match ahci_adopt<AhciHw>(dev.plug(), f)
+        Ok(_) => "adopted"
+        Err(why) => why.name()
+
+# `f` as its successor reads it.
+[[test_helper]]
+fn carried(f: @BlkFrozen) -> BlkFrozen
+    var room: [512]u8 = [0; 512]
+    let buf: [u8] = @room
+    var w: SnapWriter = snap_writer(buf, 0).unwrap()
+    assert blk_frozen_write(@&w, f).is_ok(), "the record fits"
+    let len: i64 = w.finish().unwrap()
+    blk_frozen_of(buf[0..len]).unwrap()
+
+[[test]]
+fn test_adopt_carries_on_without_a_reset() -> i32
+    var dev = fake_ahci()
+    dev.port = 2
+    var d = used(@&dev)
+    let left: BlkFrozen = carried(@d.freeze().unwrap())
+    # The kernel masks the HBA between two owners.
+    dev.set(HBA_GHC, GHC_AE)
+    var heir = ahci_adopt<AhciHw>(dev.plug(), @left).unwrap()
+    assert dev.resets == 1 and dev.link_resets == 0, "no second reset"
+    assert dev.memory.runs.len == RUNS, "the same memory"
+    assert heir.writes() == 1, "the count of writes"
+    assert heir.depth() == 32, "the same depth"
+    heir.activate()
+    assert_round_trip(@&dev, @&heir, 32, SLOT_BYTES)
+    reading(@&heir, 0, SECTOR_BYTES)
+    heir.kick()
+    assert parked(@&heir) == Wake.Interrupt, "it interrupts its new owner"
+    0
+
+[[test]]
+fn test_adopt_refuses_a_port_the_record_does_not_describe() -> i32
+    var dev = fake_ahci()
+    var d = used(@&dev)
+    let good: BlkFrozen = d.freeze().unwrap()
+    let none: StrView = "the record describes no queue"
+    var f: BlkFrozen = good
+    for port in [6, 32, 255]
+        f.queue = QueueRecord.Ahci(AhciRecord { port: port as u8 })
+        assert refusal(@&dev, @f).eq(none), "a port the HBA has not"
+    f.queue = QueueRecord.Ahci(AhciRecord { port: 1 })
+    assert refusal(@&dev, @f).eq("the device was reset"), "a port that does not run"
+    f = good
+    f.arena.runs[0].virt += 8
+    assert refusal(@&dev, @f).eq(none), "an arena off a page"
+    f = good
+    f.arena.runs[0].iova += 4096
+    assert refusal(@&dev, @f).eq("the device runs another queue"), "another arena"
+    dev.set(dev.at(PORT_CI), 1)
+    assert refusal(@&dev, @good).eq("the rings are not where the record says"), "a command"
+    dev.set(dev.at(PORT_CI), 0)
+    dev.flap()
+    assert refusal(@&dev, @good).eq("the rings are not where the record says"), "it stopped"
+    dev.set(dev.at(PORT_IS), 0)
+    dev.halted = false
+    assert refusal(@&dev, @good).eq("adopted"), "the record itself is good"
+    0
+
+[[test]]
+fn test_take_over_resets_the_disk_when_the_record_is_refused() -> i32
+    var dev = fake_ahci()
+    var d = used(@&dev)
+    var f: BlkFrozen = d.freeze().unwrap()
+    f.arena.runs[0].iova += 4096
+    var taken: Taken<AhciQueue<AhciHw>> = ahci_take_over<AhciHw>(dev.plug(), @f, RUNS).unwrap()
+    match taken.how
+        Adopted =>
+            assert false, "a bad record is not adopted"
+        Reset(why) =>
+            assert why.name().eq("the device runs another queue"), "and says why"
+    assert dev.resets == 2, "one reset more"
+    taken.disk.activate()
+    assert_round_trip(@&dev, @&taken.disk, 8, 4096)
+    0

@@ -1,11 +1,14 @@
 # arena: the only memory a disk can reach (docs/STORAGE_SERVICE.md section
 # 5.10). It is DMA runs of 4 MiB, each laid out alike:
 #
-#   0       the request queue's rings (used in the first run only)
-#   12 KiB  a header and a status byte for each slot of the run
+#   0       the controller's queue memory, RING_BYTES (the first run only)
+#   12 KiB  a header and a status byte for each slot of the run (virtio)
 #   16 KiB  RUN_SLOTS slots of SLOT_BYTES, the data of one request each
 
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
+import blockdrv.blk_hw { DeviceGrants }
 import driver_abi.dma { DMA_ALLOC_MAX }
 import nic.nic { DmaRun }
 
@@ -20,23 +23,45 @@ pub const SLOT_BYTES: i64 = 136 * 1024
 pub const RUN_SLOTS: i64 = 30
 pub const SLOTS_MAX: i64 = RUN_SLOTS * ARENA_RUNS_MAX
 
-const HEADERS_AT: u64 = 12 * 1024
+pub const RING_BYTES: u64 = 12 * 1024
+const HEADERS_AT: u64 = RING_BYTES
 const HEADER_STRIDE: u64 = 32
 const STATUS_AT: u64 = 16            # past the 16-byte request header
 const DATA_AT: u64 = 16 * 1024
 
 const PAGE_MASK: u64 = 4095
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 # `count` runs, 1 to ARENA_RUNS_MAX.
 pub struct Arena
     runs: [ARENA_RUNS_MAX]DmaRun
     count: i64
 
-fn offset_by(run: DmaRun, bytes: u64) -> DmaRun
+# `run` from `bytes` past its start.
+pub fn offset_by(run: DmaRun, bytes: u64) -> DmaRun
     DmaRun { virt: run.virt + bytes, iova: run.iova + bytes }
 
-fn page_aligned(a: u64) -> bool
-    a != 0 and (a & PAGE_MASK) == 0
+fn holds_pages(at: u64, bytes: u64) -> bool
+    at != 0 and (at & PAGE_MASK) == 0 and at <= U64_MAX - bytes
+
+# Whether a run of `bytes` can be at `run`: on a page of both its owner's
+# memory and the device's, and ending before either does.
+pub fn plausible_run(run: DmaRun, bytes: u64) -> bool
+    holds_pages(run.virt, bytes) and holds_pages(run.iova, bytes)
+
+# An arena of `runs` runs of the device's memory: 1 to ARENA_RUNS_MAX, the
+# nearest of them to what is asked for.
+pub fn arena_alloc<H: DeviceGrants>(hw: @&H, runs: i64) -> Result<Arena, Errno>
+    var count: i64 = runs
+    if count < 1
+        count = 1
+    if count > ARENA_RUNS_MAX
+        count = ARENA_RUNS_MAX
+    let none = DmaRun { virt: 0, iova: 0 }
+    var arena = Arena { runs: [none; ARENA_RUNS_MAX], count: count }
+    for i in 0..count
+        arena.runs[i] = hw.dma_run(ARENA_RUN_BYTES)?
+    Ok(arena)
 
 impl Arena
     pub fn slots(self: @Arena) -> i64
@@ -48,11 +73,20 @@ impl Arena
         if self.count < 1 or self.count > ARENA_RUNS_MAX
             return false
         for i in 0..self.count
-            if not page_aligned(self.runs[i].virt) or not page_aligned(self.runs[i].iova)
+            if not plausible_run(self.runs[i], ARENA_RUN_BYTES)
                 return false
         true
 
-    # The request queue's ring memory.
+    # The device address just past the highest byte of the arena.
+    pub fn device_end(self: @Arena) -> u64
+        var end: u64 = 0
+        for i in 0..self.count
+            let past: u64 = self.runs[i].iova + ARENA_RUN_BYTES
+            if past > end
+                end = past
+        end
+
+    # The controller's queue memory, RING_BYTES of it.
     pub fn ring(self: @Arena) -> DmaRun
         self.runs[0]
 

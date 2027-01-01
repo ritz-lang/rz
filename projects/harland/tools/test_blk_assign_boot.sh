@@ -1,6 +1,6 @@
 #!/bin/bash
-# Boot Harland in mode=services with a second virtio disk behind the IOMMU
-# that `service-disk=` leaves for a service. svcd starts /test/blk_probe four
+# Boot Harland in mode=services with a second disk behind the IOMMU
+# that `service-disk=` leaves for a service. svcd starts /test/blk_probe five
 # times from the manifests in projects/harland/svc/test/fixtures/services_blk
 # (the roles are in system/src/blk_probe.ritz). The checks:
 #
@@ -9,18 +9,25 @@
 #   - first took it, read the line this script wrote on it and was killed
 #     for second, which got it only after the kernel's reset read back
 #     ("[quiesce] pid <first> status 0", then "a new owner, its reset
-#     checked"), found device_status 0 and read the same line;
+#     checked"), found it stopped and read the same line;
 #   - third took it frozen and whole, with no reset, adopted second's queue
 #     and read the line through it, and second's mappings of its registers
 #     were gone;
+#   - fourth took it frozen from third, with a record it had to refuse, reset
+#     it itself and read the line;
 #   - refused, whose capability covers NICs only, was refused it by class,
 #     by address, and with a handle that is no DEVICE capability;
 #   - no panic, exception or kernel complaint;
-#   - on a second boot, whose disk's DMA does not go through the IOMMU, the
-#     kernel gives it to nobody.
+#   - on a second boot, whose virtio disk's DMA does not go through the
+#     IOMMU, the kernel gives it to nobody. (An NVMe controller's and an
+#     HBA's always does.)
+#
+# It prints what the swap with no reset, and the one that fell back to a
+# reset, kept the disk from serving.
 #
 #   bash projects/harland/tools/test_blk_assign_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   DISK=nvme ...             an NVMe disk, or ahci a SATA one (service_disk.sh)
 #   KEEP_WORK=DIR ...         keep the serial log there
 #   COMPILER=ritz1 ...        which OS image (default ritz1_bootstrap)
 #
@@ -34,8 +41,7 @@ HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
 MANIFESTS="$PROJECTS_DIR/harland/svc/test/fixtures/services_blk"
 
-# Where QEMU puts the disk: blk_second.toml and blk_refused.toml name it.
-DISK_ADDRESS="00:09.0"
+. "$SCRIPT_DIR/service_disk.sh"
 # blk_probe.ritz PROBE_SECTOR
 PROBE_SECTOR=3
 
@@ -96,9 +102,11 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# start_qemu SERIAL DISK_OPTION: boot, the service's disk with DISK_OPTION.
+# start_qemu SERIAL VIRTIO_OPTION: boot, the service's disk with
+# VIRTIO_OPTION when it is a virtio one.
 start_qemu() {
     : >"$1"
+    service_disk_args service "$2"
     qemu-system-x86_64 -audio none \
         -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
         -smp 4 -m 2G \
@@ -108,7 +116,7 @@ start_qemu() {
         -drive "format=raw,file=fat:rw:$WORK/esp" \
         -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
         -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
-        -device "virtio-blk-pci,drive=service,addr=09.0,disable-legacy=on,$2" \
+        "${SERVICE_DISK_ARGS[@]}" \
         -drive "file=$WORK/service.img,format=raw,if=none,id=service" \
         -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
         -netdev user,id=net0 \
@@ -122,10 +130,10 @@ stop_qemu() {
 }
 
 SERIAL="$WORK/serial.log"
-echo "=== Boot: mode=services, svcd starting four of blk_probe, timeout ${TIMEOUT}s"
+echo "=== Boot: mode=services, svcd starting five of blk_probe on a disk of kind $DISK, timeout ${TIMEOUT}s"
 start_qemu "$SERIAL" iommu_platform=on
 
-# mode=services never powers off: wait for third's verdict and refused's
+# mode=services never powers off: wait for fourth's verdict and refused's
 # exit, for a failure, for QEMU to exit early, or for the boot cap.
 waited=0
 while kill -0 "$QEMU_PID" 2>/dev/null; do
@@ -165,15 +173,15 @@ bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || ok=0
 has "[blk_probe] FAIL" && fail "$(grep -aF "[blk_probe] FAIL" "$LOG" | head -n 1)"
 
 disk="[device] block 0000:$DISK_ADDRESS"
-in_order "[blk] service-disk 0000:$DISK_ADDRESS: left for a service" "$disk: ready for a service"
+in_order "[blk] service-disk 0000:$DISK_ADDRESS: left for a service ($DISK_KIND)" "$disk: ready for a service"
 driven=$(grep -acE "\[virtio-blk\] Device [0-9]+ initialized" "$LOG")
 [ "$driven" -eq 1 ] || fail "the kernel drives $driven virtio disks, not the initramfs alone"
 
-first=$(owner first); second=$(owner second); third=$(owner third)
-for role in first second third; do
+first=$(owner first); second=$(owner second); third=$(owner third); fourth=$(owner fourth)
+for role in first second third fourth; do
     [ -n "${!role}" ] || fail "$role never owned the disk"
 done
-if [ -n "$first" ] && [ -n "$second" ] && [ -n "$third" ]; then
+if [ -n "$first" ] && [ -n "$second" ] && [ -n "$third" ] && [ -n "$fourth" ]; then
     in_order "$disk -> pid $first: a new owner, its reset checked" \
         "[blk_probe] first: read '$line'" \
         "$disk: owner pid $first told to exit for pid $second" \
@@ -182,7 +190,12 @@ if [ -n "$first" ] && [ -n "$second" ] && [ -n "$third" ]; then
         "[blk_probe] second: read '$line'" \
         "$disk: owner pid $second frozen" \
         "$disk -> pid $third: handed over whole from frozen pid $second" \
+        "[blk_probe] third: adopted the disk in " \
         "[blk_probe] third: read '$line'" \
+        "$disk: owner pid $third frozen" \
+        "$disk -> pid $fourth: handed over whole from frozen pid $third" \
+        "[blk_probe] fourth: reset the disk in " \
+        "[blk_probe] fourth: read '$line'" \
         "[blk_probe] done"
     grep -aqE "\[quiesce\] pid $second( |$)" "$LOG" && fail "second's exit quiesced (reset) the disk it handed on"
 fi
@@ -196,20 +209,22 @@ done
 has "[svcd] blk_refused exited 0" || fail "refused did not exit 0"
 [ "$(sha256sum <"$WORK/service.img")" = "$before" ] || fail "the disk's bytes changed"
 
-echo "=== Boot: the disk's DMA does not go through the IOMMU"
-UNISOLATED="$WORK/unisolated.log"
-start_qemu "$UNISOLATED" iommu_platform=off
-refusal="$disk: its DMA does not go through the IOMMU; no service can take it on this boot"
-waited=0
-while kill -0 "$QEMU_PID" 2>/dev/null && [ "$waited" -lt "$TIMEOUT" ]; do
-    grep -aqF -- "$refusal" "$UNISOLATED" && break
-    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!|\[blk_probe\] (FAIL|first)|service-disk.*ready" "$UNISOLATED" && break
-    sleep 1
-    waited=$((waited + 1))
-done
-stop_qemu
-grep -aqF -- "$refusal" "$UNISOLATED" || fail "missing: $refusal"
-grep -aqF "ready for a service" "$UNISOLATED" && fail "a disk past the IOMMU was made ready for a service"
+if [ "$DISK" = virtio ]; then
+    echo "=== Boot: the disk's DMA does not go through the IOMMU"
+    UNISOLATED="$WORK/unisolated.log"
+    start_qemu "$UNISOLATED" iommu_platform=off
+    refusal="$disk: its DMA does not go through the IOMMU; no service can take it on this boot"
+    waited=0
+    while kill -0 "$QEMU_PID" 2>/dev/null && [ "$waited" -lt "$TIMEOUT" ]; do
+        grep -aqF -- "$refusal" "$UNISOLATED" && break
+        grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!|\[blk_probe\] (FAIL|first)|service-disk.*ready" "$UNISOLATED" && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    stop_qemu
+    grep -aqF -- "$refusal" "$UNISOLATED" || fail "missing: $refusal"
+    grep -aqF "ready for a service" "$UNISOLATED" && fail "a disk past the IOMMU was made ready for a service"
+fi
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, blk_probe, device, quiesce, blk) ---"
@@ -223,7 +238,9 @@ fi
 echo "PASS: first (pid $first) read the disk the kernel left alone, and was killed while reading"
 echo "PASS: second (pid $second) got it after the kernel's reset read back, and read the same line"
 echo "PASS: third (pid $third) took it frozen, with no reset, and read the line through its queue"
+echo "PASS: fourth (pid $fourth) refused third's record, reset the disk and read the line"
+grep -aE "\[blk_probe\] (second|third|fourth): (froze|adopted|reset) " "$LOG"
 echo "PASS: second, still running, could reach the disk's registers no more"
-echo "PASS: a disk whose DMA goes past the IOMMU is given to nobody"
+[ "$DISK" = virtio ] && echo "PASS: a disk whose DMA goes past the IOMMU is given to nobody"
 echo "PASS: a capability on NICs, and a handle that is none, were refused it"
 exit 0

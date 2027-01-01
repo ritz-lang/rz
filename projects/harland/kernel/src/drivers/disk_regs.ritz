@@ -1,0 +1,110 @@
+# drivers/disk_regs.ritz - the registers of an NVMe controller or an AHCI HBA
+# the kernel uses while a service drives it: those of the reset when its
+# owner dies (syscall/runtime/driver.ritz quiesce_device), and where the ones
+# that aim its DMA are, which only an isolated disk's owner may map
+# (DrvMmioMap).
+#
+# Each reset stops the device's DMA and makes it forget its queues, and is
+# read back before the device goes to another owner. The registers are a
+# DiskRegs (drivers/disk_mmio.ritz has the real ones), so
+# test/test_disk_regs.ritz runs both against a fake.
+
+import ritzlib.strview { StrView }
+import drivers.virtio.window { PhysRange, phys_range }
+
+# An NVMe controller's registers (NVM Express 1.4 section 3.1).
+const NVME_CAP: u64 = 0x00
+const NVME_CC: u64 = 0x14
+const NVME_CSTS: u64 = 0x1C
+const NVME_CC_EN: u32 = 1
+const NVME_CSTS_RDY: u32 = 1
+const NVME_CAP_TO_SHIFT: u32 = 24            # CAP.TO: bits 31 to 24
+const NVME_CAP_TO_UNIT_US: u64 = 500_000
+const NVME_AQA: u64 = 0x24                   # the admin queues' sizes, then ASQ
+const NVME_ADMIN_QUEUES_LEN: u64 = 0x14      # and ACQ, where they are
+
+# An AHCI HBA's (AHCI 1.3.1 section 3.1).
+const AHCI_GHC: u64 = 0x04
+const AHCI_GHC_HR: u32 = 1                   # reads 0 once the reset is done
+const AHCI_GHC_IE: u32 = 2
+const AHCI_GHC_AE: u32 = 0x8000_0000
+const AHCI_RESET_US: u64 = 1_000_000         # section 10.4.3
+const AHCI_PORTS: u64 = 0x100                # each port's PxCLB and PxFB first
+const AHCI_PORTS_LEN: u64 = 32 * 0x80
+
+# What a read of a device that is not there gives.
+const GONE: u32 = 0xFFFF_FFFF
+
+# Where the controller whose BAR0 is at `bar` is told its admin queues: the
+# I/O queues' addresses go through those.
+pub fn nvme_queue_regs(bar: u64) -> PhysRange
+    phys_range(bar + NVME_AQA, NVME_ADMIN_QUEUES_LEN)
+
+# Where the HBA whose ABAR is at `bar` is told each port's command list and
+# received FISes.
+pub fn ahci_queue_regs(bar: u64) -> PhysRange
+    phys_range(bar + AHCI_PORTS, AHCI_PORTS_LEN)
+
+# A disk controller's registers, and a clock.
+pub trait DiskRegs
+    fn rd(self: @&Self, at: u64) -> u32
+    fn wr(self: @&Self, at: u64, v: u32)
+    # Start a wait of `us`, and whether it is over.
+    fn wait_from_now(self: @&Self, us: u64)
+    fn waited(self: @&Self) -> bool
+
+# How a disk controller's reset ended.
+pub enum DiskReset
+    Done
+    Gone                             # its registers read all ones
+    StillReady                       # NVMe: CSTS.RDY never read clear
+    StillResetting                   # AHCI: GHC.HR never read clear
+
+impl DiskReset
+    # The text of the kernel's log line for how the reset ended.
+    pub fn name(self: DiskReset) -> StrView
+        match self
+            Done => "reset"
+            Gone => "the controller is gone"
+            StillReady => "CSTS.RDY never cleared"
+            StillResetting => "GHC.HR never cleared"
+
+# Wait up to `us` until `bit` of the register at `at` reads 0.
+fn await_clear<R: DiskRegs>(regs: @&R, at: u64, bit: u32, us: u64, stuck: DiskReset) -> DiskReset
+    regs.wait_from_now(us)
+    loop
+        let v: u32 = regs.rd(at)
+        if v == GONE
+            return DiskReset.Gone
+        if (v & bit) == 0
+            return DiskReset.Done
+        if regs.waited()
+            return stuck
+
+# Clear an NVMe controller's CC.EN and wait for CSTS.RDY to read 0, as long
+# as its CAP.TO allows (section 7.6.2): it has then stopped every command
+# and forgotten its queues.
+pub fn nvme_disable<R: DiskRegs>(regs: @&R) -> DiskReset
+    let units: u32 = regs.rd(NVME_CAP) >> NVME_CAP_TO_SHIFT
+    let us: u64 = (if units == 0 then 1 else units) as u64 * NVME_CAP_TO_UNIT_US
+    let config: u32 = regs.rd(NVME_CC)
+    regs.wr(NVME_CC, config - (config & NVME_CC_EN))
+    await_clear<R>(regs, NVME_CSTS, NVME_CSTS_RDY, us, DiskReset.StillReady)
+
+# Nothing the HBA's ports report raises its interrupt.
+pub fn ahci_hba_mask<R: DiskRegs>(regs: @&R)
+    let control: u32 = regs.rd(AHCI_GHC)
+    regs.wr(AHCI_GHC, control - (control & AHCI_GHC_IE))
+
+# Set an AHCI HBA's GHC.HR and wait for it to read 0: every port has then
+# stopped and forgotten its command list. The HBA is left in AHCI mode with
+# its interrupts off.
+pub fn ahci_hba_reset<R: DiskRegs>(regs: @&R) -> DiskReset
+    regs.wr(AHCI_GHC, AHCI_GHC_AE)
+    regs.wr(AHCI_GHC, AHCI_GHC_AE | AHCI_GHC_HR)
+    let stuck: DiskReset = DiskReset.StillResetting
+    let end: DiskReset = await_clear<R>(regs, AHCI_GHC, AHCI_GHC_HR, AHCI_RESET_US, stuck)
+    match end
+        Done => regs.wr(AHCI_GHC, AHCI_GHC_AE)
+        Gone | StillReady | StillResetting => pass
+    end

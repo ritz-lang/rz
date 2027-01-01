@@ -77,7 +77,7 @@ def test_netds_windows_keep_the_msix_table_and_quiesce_resets_the_ena():
     """The register window stops below the MSI-X table; the grant records
     how to reset the ENA and stop its bus mastering when netd dies."""
     probe = _fn_body(_code(ENA_RING1), "ena_ring1_probe")
-    _in_order(probe, "ena_regs_window_len(", "if regs_len < ENA_REGS_LEN as u64", "ena_window(bar0, regs_len")
+    _in_order(probe, "window_below_msix(", "if regs_len < ENA_REGS_LEN as u64", "ena_window(bar0, regs_len")
     assert "bus: DeviceBus.Pci(dev)" in probe and "reset: DeviceReset.Ena(regs)" in probe
     reset = _fn_body(_code(DRIVER), "device_reset")
     assert re.search(r"DeviceReset\.Ena\(regs\) =>\n\s+let ena_ended: EnaReset = ena_reset\(regs\)\n"

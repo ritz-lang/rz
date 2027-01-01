@@ -1,0 +1,253 @@
+# ahci_bringup: a SATA disk made ready to drive: the HBA reset and the first
+# port with a disk started, or that port adopted as its last driver left it
+# (docs/STORAGE_SERVICE.md section 9.2). Its command memory is the arena's.
+
+import ritzlib.cpu { cpu_relax }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import blockdrv.ahci_queue { AhciPort, AhciQueue, ahci_queue }
+import blockdrv.ahci_regs {
+    AtaCommand, CMD_RUNNING, Direction, GHC_AE, GHC_HR, GHC_IE, HBA_CAP, HBA_GHC, HBA_PI, IS_FATAL,
+    PORTS_MAX, PORT_BYTES, PORT_CI, PORT_CLB, PORT_CMD, PORT_FB, PORT_IE, PORT_IS, PORT_SACT,
+    PORT_SIG, PORT_TFD, TFD_BUSY, await_bits, identify_at, link_is_up, open_port, port_at,
+    received_at, start_port, stop_port, write_command,
+}
+import blockdrv.arena { Arena, SLOT_BYTES, arena_alloc }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, rd64 }
+import blockdrv.disk { Disk, DiskLimits, Media, SECTOR_BYTES, WriteCache, disk_over }
+import blockdrv.frozen { AhciRecord, BlkFrozen }
+import blockdrv.takeover { AdoptError, Taken, Takeover, UpError }
+import nic.nic { DmaRun }
+
+const RESET_MS: i64 = 1000                   # section 10.4.3
+const LINK_MS: i64 = 1000
+const IDENTIFY_MS: i64 = 5000
+
+const CAP_SLOTS_SHIFT: u32 = 8
+const CAP_SLOTS: u32 = 0x1F                  # the command slots, less one
+const CAP_NCQ: u32 = 0x4000_0000
+const CAP_64BIT: u32 = 0x8000_0000
+
+const SIG_DISK: u32 = 0x0000_0101
+
+# IDENTIFY DEVICE (ATA8-ACS section 7.16), by word.
+const ATA_IDENTIFY: u8 = 0xEC
+const IDENTIFY_BYTES: i64 = 512
+const WORD_QUEUE_DEPTH: i64 = 75             # less one
+const WORD_SATA: i64 = 76
+const WORD_COMMANDS: i64 = 83
+const WORD_ENABLED: i64 = 85
+const WORD_BLOCKS: i64 = 100                 # four words
+const WORD_BLOCK_KIND: i64 = 106
+const WORD_BLOCK_WORDS: i64 = 117            # two words
+const QUEUE_DEPTH_BITS: u16 = 0x1F
+const SATA_NCQ: u16 = 0x100
+const COMMANDS_LBA48: u16 = 0x400
+const ENABLED_WRITE_CACHE: u16 = 0x20
+# Words 83 and 106 say something when their top two bits read 01.
+const VALID_BITS: u16 = 0xC000
+const VALID: u16 = 0x4000
+const BLOCK_IS_LONG: u16 = 0x1000            # words 117 and 118 hold its length
+const BLOCK_BYTES_MAX: i64 = 4096
+const BLOCKS_MAX: u64 = 1 << 48
+
+fn enable<R: DeviceRegs>(hw: @&R, bits: u32)
+    hw.wr(HBA_GHC, hw.rd(HBA_GHC) | GHC_AE | bits)
+
+# Reset the HBA: every port stops, and forgets its command memory.
+fn reset<R: DeviceRegs>(hw: @&R) -> Result<(), UpError>
+    enable<R>(hw, 0)
+    enable<R>(hw, GHC_HR)
+    if not await_bits<R>(hw, HBA_GHC, GHC_HR, 0, RESET_MS)
+        return Err(UpError.Reset)
+    enable<R>(hw, 0)
+    Ok(())
+
+# Whether the HBA can address the whole arena.
+fn reaches(cap: u32, arena: @Arena) -> bool
+    (cap & CAP_64BIT) != 0 or arena.device_end() <= 1 << 32
+
+# What IDENTIFY DEVICE says of the drive on the running, idle port at `at`:
+# IDENTIFY_BYTES the drive may still write.
+fn identify<R: DeviceRegs>(hw: @&R, at: u64, arena: @Arena) -> Option<[u8]>
+    let page: DmaRun = identify_at(arena)
+    let c = AtaCommand { code: ATA_IDENTIFY, features: 0, count: 0, lba: 0, device: 0 }
+    write_command(arena, 0, c, Direction.FromDrive, page, IDENTIFY_BYTES)
+    fence()
+    hw.wr(at + PORT_CI, 1)
+    if not await_bits<R>(hw, at + PORT_CI, 1, 0, IDENTIFY_MS)
+        return None
+    if (hw.rd(at + PORT_IS) & IS_FATAL) != 0
+        return None
+    fence()
+    Some(span_from_ptr<u8>(page.virt as *u8, IDENTIFY_BYTES))
+
+fn word(page: [u8], index: i64) -> u16
+    endian_read_u16_le(page, index * 2)
+
+# The drive's block in bytes, None for one this driver cannot carry.
+fn block_bytes(page: [u8]) -> Option<i64>
+    let kind: u16 = word(page, WORD_BLOCK_KIND)
+    if (kind & VALID_BITS) != VALID or (kind & BLOCK_IS_LONG) == 0
+        return Some(SECTOR_BYTES)
+    let bytes: i64 = endian_read_u32_le(page, WORD_BLOCK_WORDS * 2) as i64 * 2
+    if bytes == SECTOR_BYTES or bytes == BLOCK_BYTES_MAX then Some(bytes) else None
+
+# A disk on a port, as the drive and the HBA describe it.
+struct Found
+    port: AhciPort
+    limits: DiskLimits
+
+# The drive on port `port`, None for one this driver cannot drive.
+fn found(page: [u8], cap: u32, port: i64) -> Option<Found>
+    let commands: u16 = word(page, WORD_COMMANDS)
+    if (commands & VALID_BITS) != VALID or (commands & COMMANDS_LBA48) == 0
+        return None
+    let block: i64 = match block_bytes(page)
+        Some(n) => n
+        None => return None
+    let blocks: u64 = endian_read_u64_le(page, WORD_BLOCKS * 2)
+    if blocks == 0 or blocks > BLOCKS_MAX
+        return None
+    let slots: i64 = (cap >> CAP_SLOTS_SHIFT & CAP_SLOTS) as i64 + 1
+    let ncq: bool = (cap & CAP_NCQ) != 0 and (word(page, WORD_SATA) & SATA_NCQ) != 0
+    let places: i64 = (word(page, WORD_QUEUE_DEPTH) & QUEUE_DEPTH_BITS) as i64 + 1
+    let depth: i64 = if ncq and places < slots then places else slots
+    let cached: bool = (word(page, WORD_ENABLED) & ENABLED_WRITE_CACHE) != 0
+    Some(Found {
+        port: AhciPort { port: port as u8, ncq: ncq, depth: depth, block_bytes: block },
+        limits: DiskLimits {
+            sectors: blocks * (block / SECTOR_BYTES) as u64, request_max: SLOT_BYTES,
+            block_bytes: block, cache: if cached then WriteCache.Back else WriteCache.Through,
+            media: Media.Writable,
+        },
+    })
+
+# Whether the HBA has port `port`, within the registers it was given.
+fn has_port<R: DeviceRegs>(hw: @R, ports: u32, port: i64) -> bool
+    (ports >> port as u32 & 1) != 0 and port_at(port) + PORT_BYTES <= hw.window()
+
+# Start port `port`, whose link is up, and ask what is on it. A port that
+# is not for this driver is stopped again.
+fn try_port<R: DeviceRegs>(hw: @&R, cap: u32, port: i64, arena: @Arena) -> Option<Found>
+    let at: u64 = port_at(port)
+    if start_port<R>(hw, at) and hw.rd(at + PORT_SIG) == SIG_DISK
+        match identify<R>(hw, at, arena)
+            Some(page) =>
+                match found(page, cap, port)
+                    Some(f) => return Some(f)
+                    None => pass
+            None => pass
+    stop_port<R>(hw, at)
+    None
+
+# Stop the ports of `mask`: nothing on them writes to the arena.
+fn close_ports<R: DeviceRegs>(hw: @&R, mask: u32)
+    for port in 0..PORTS_MAX
+        if (mask & 1 << port as u32) != 0
+            stop_port<R>(hw, port_at(port))
+
+# The first port whose link comes up with a disk behind it. The links come
+# up at the same time, each in its own.
+fn find_disk<R: DeviceRegs>(hw: @&R, cap: u32, arena: @Arena) -> Result<Found, UpError>
+    let ports: u32 = hw.rd(HBA_PI)
+    var untried: u32 = 0
+    for port in 0..PORTS_MAX
+        if has_port<R>(hw, ports, port)
+            open_port<R>(hw, port_at(port), arena)
+            untried = untried | 1 << port as u32
+    let until: i64 = hw.now_ms() + LINK_MS
+    loop
+        for port in 0..PORTS_MAX
+            let mask: u32 = 1 << port as u32
+            if (untried & mask) == 0 or not link_is_up<R>(hw, port_at(port))
+                continue
+            untried = untried - mask
+            match try_port<R>(hw, cap, port, arena)
+                Some(f) =>
+                    close_ports<R>(hw, untried)
+                    return Ok(f)
+                None => pass
+        if untried == 0 or hw.now_ms() >= until
+            return Err(UpError.NoDisk)
+        cpu_relax()
+
+# The driver over the running, idle port `f` names.
+fn over<R: DeviceRegs + DeviceGrants>(
+    hw: R, arena: Arena, f: Found, writes: u64,
+) -> Disk<AhciQueue<R>>
+    disk_over<AhciQueue<R>>(ahci_queue<R>(hw, arena, f.port), arena, f.port.depth, f.limits, writes)
+
+# Whether a port takes commands: false for an HBA that was reset.
+pub fn ahci_running<R: DeviceRegs>(hw: @&R) -> bool
+    let ports: u32 = hw.rd(HBA_PI)
+    for port in 0..PORTS_MAX
+        if has_port<R>(hw, ports, port) and (hw.rd(port_at(port) + PORT_CMD) & CMD_RUNNING) != 0
+            return true
+    false
+
+# Reset the HBA on `hw` and bring up its first disk over an arena of `runs`
+# runs (1 to ARENA_RUNS_MAX; more is taken as the most). It refuses writes
+# until activate().
+pub fn ahci_up<R: DeviceRegs + DeviceGrants>(
+    hw: R, runs: i64,
+) -> Result<Disk<AhciQueue<R>>, UpError>
+    var h: R = hw
+    reset<R>(@&h)?
+    let arena: Arena = match arena_alloc<R>(@&h, runs)
+        Ok(a) => a
+        Err(e) => return Err(UpError.Arena(e))
+    let cap: u32 = h.rd(HBA_CAP)
+    if not reaches(cap, @arena)
+        return Err(UpError.Features)
+    let f: Found = find_disk<R>(@&h, cap, @arena)?
+    enable<R>(@&h, GHC_IE)
+    Ok(over<R>(h, arena, f, 0))
+
+# Carry on driving the disk on `hw` from where `f` says its last driver left
+# it, over the same command memory and arena: no reset. It refuses writes
+# until activate(). On Err ahci_up() can still take the disk.
+pub fn ahci_adopt<R: DeviceRegs + DeviceGrants>(
+    hw: R, f: @BlkFrozen,
+) -> Result<Disk<AhciQueue<R>>, AdoptError>
+    var h: R = hw
+    let r: AhciRecord = match f.queue
+        Ahci(record) => record
+        Virtio | Nvme => return Err(AdoptError.Record)
+    let port: i64 = r.port as i64
+    let ports: u32 = h.rd(HBA_PI)
+    if not f.arena.plausible() or port >= PORTS_MAX or not has_port<R>(@h, ports, port)
+        return Err(AdoptError.Record)
+    let at: u64 = port_at(port)
+    if (h.rd(HBA_GHC) & GHC_AE) == 0 or (h.rd(at + PORT_CMD) & CMD_RUNNING) != CMD_RUNNING or
+        not link_is_up<R>(@&h, at)
+        return Err(AdoptError.Reset)
+    if rd64<R>(@&h, at + PORT_CLB) != f.arena.ring().iova or
+        rd64<R>(@&h, at + PORT_FB) != received_at(@f.arena).iova
+        return Err(AdoptError.Moved)
+    if (h.rd(at + PORT_CI) | h.rd(at + PORT_SACT)) != 0 or
+        (h.rd(at + PORT_TFD) & TFD_BUSY) != 0 or (h.rd(at + PORT_IS) & IS_FATAL) != 0
+        return Err(AdoptError.NotIdle)
+    h.wr(at + PORT_IE, 0)
+    let page: [u8] = match identify<R>(@&h, at, @f.arena)
+        Some(p) => p
+        None => return Err(AdoptError.Limits(UpError.Command))
+    let disk: Found = match found(page, h.rd(HBA_CAP), port)
+        Some(d) => d
+        None => return Err(AdoptError.Limits(UpError.NoDisk))
+    enable<R>(@&h, GHC_IE)
+    Ok(over<R>(h, f.arena, disk, f.writes))
+
+# The disk on `hw` as `f` describes it, or, when that is refused, the HBA
+# reset and its disk brought up over a new arena of `runs` runs. The refused
+# record's arena stays allocated until the process exits.
+pub fn ahci_take_over<R: DeviceRegs + DeviceGrants>(
+    hw: R, f: @BlkFrozen, runs: i64,
+) -> Result<Taken<AhciQueue<R>>, UpError>
+    match ahci_adopt<R>(hw, f)
+        Ok(d) => Ok(Taken<AhciQueue<R>> { disk: d, how: Takeover.Adopted })
+        Err(why) =>
+            let d: Disk<AhciQueue<R>> = ahci_up<R>(hw, runs)?
+            Ok(Taken<AhciQueue<R>> { disk: d, how: Takeover.Reset(why) })

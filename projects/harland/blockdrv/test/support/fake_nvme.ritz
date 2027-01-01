@@ -1,0 +1,325 @@
+# An NVMe controller that is plain memory: its registers, a small disk, and
+# a device side that does the I/O commands when, and in the order, a test
+# says. Admin commands finish at their doorbell.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, Wake }
+import blockdrv.disk { Disk }
+import blockdrv.nvme_queue { NvmeQueue }
+import blockdrv.nvme_regs {
+    COMMAND_BYTES, CC_EN, CSTS_CFS, CSTS_RDY, Command, ENTRY_BYTES, REG_ACQ, REG_AQA, REG_ASQ,
+    REG_CAP, REG_CC, REG_CSTS, REG_GONE,
+}
+import nic.nic { DmaRun }
+import test.support.fake_memory { FakeMemory, cpu, fake_memory }
+
+# A driver of a FakeNvme.
+pub type NvmeDriver = Disk<NvmeQueue<NvmeHw>>
+
+pub const NVME_BYTES: i64 = 1024 * 1024
+pub const NVME_VECTOR: u16 = 1
+const PAGE: i64 = 4096
+
+# The registers up to the doorbells of queue pair 1, at CAP.DSTRD 0.
+pub const NVME_WINDOW: u64 = 0x1010
+const BELL_ADMIN_SQ: u64 = 0x1000
+const BELL_ADMIN_CQ: u64 = 0x1004
+const BELL_IO_SQ: u64 = 0x1008
+const BELL_IO_CQ: u64 = 0x100C
+
+const OP_FLUSH: u16 = 0
+const OP_WRITE: u16 = 1
+const OP_READ: u16 = 2
+const OP_CREATE_SQ: u16 = 1
+const OP_CREATE_CQ: u16 = 5
+const OP_IDENTIFY: u16 = 6
+const OP_SET_FEATURES: u16 = 9
+
+const STATUS_BAD_OPCODE: u16 = 1
+const STATUS_BAD_VECTOR: u16 = 0x108
+
+# One queue pair as the device has it.
+struct Rings
+    sq: u64
+    cq: u64
+    entries: u16
+    sq_head: u16
+    sq_tail: u16
+    cq_head: u16
+    cq_tail: u16
+    phase: u16
+
+fn rings(sq: u64, cq: u64, entries: u16) -> Rings
+    Rings {
+        sq: sq, cq: cq, entries: entries, sq_head: 0, sq_tail: 0, cq_head: 0, cq_tail: 0,
+        phase: 1,
+    }
+
+# What the test makes of the controller. The defaults are a healthy one.
+pub struct FakeNvme
+    mqes: u64                        # CAP.MQES: the most entries, less one
+    css: u64                         # CAP.CSS: 1 is the NVM command set
+    window: u64
+    stuck: bool                      # CSTS.RDY never clears
+    fails_start: bool                # CSTS.CFS as it is enabled
+    refuse_vector: bool
+    refuse_park: bool
+    deaf: bool                       # admin commands never finish
+    # The commands a park lets finish. Without it a parked driver waits for
+    # ever, as on a dead disk.
+    serve_on_park: bool
+    answer: u16                      # the I/O commands' status
+    mdts: u8
+    cached: bool
+    namespaces: u32
+    present: u32                     # the one namespace that is not empty
+    block_shift: u8
+    claimed_blocks: Option<u64>      # the size it says it has, None for the truth
+    metadata: u16                    # bytes beside each block
+    locked: bool
+    cc: u32
+    csts: u32
+    aqa: u32
+    asq: u64
+    acq: u64
+    admin: Rings
+    io: Rings
+    pending: Vec<Command>            # taken and not finished, oldest first
+    disk: Vec<u8>
+    memory: FakeMemory
+    now: i64
+    doorbells: i64                   # the I/O submission queue's
+    overruns: i64                    # completions posted over ones not given back
+    commands: i64                    # admin commands done
+    flushes: i64
+    parks: i64
+    resets: i64
+
+pub fn fake_nvme() -> FakeNvme
+    FakeNvme {
+        mqes: 2047, css: 1, window: NVME_WINDOW, stuck: false, fails_start: false,
+        refuse_vector: false, refuse_park: false, deaf: false, serve_on_park: true, answer: 0,
+        mdts: 7, cached: true, namespaces: 256, present: 1, block_shift: 9,
+        claimed_blocks: None, metadata: 0, locked: false, cc: 0, csts: 0, aqa: 0, asq: 0, acq: 0, admin: rings(0, 0, 0),
+        io: rings(0, 0, 0), pending: vec_new<Command>(), disk: vec_zeroed<u8>(NVME_BYTES),
+        memory: fake_memory(), now: 0, doorbells: 0, overruns: 0, commands: 0, flushes: 0,
+        parks: 0, resets: 0,
+    }
+
+fn next(index: u16, entries: u16) -> u16
+    (index + 1) % entries
+
+fn command_at(q: @Rings) -> Command
+    let raw: [u8] = cpu(q.sq + q.sq_head as u64 * COMMAND_BYTES, COMMAND_BYTES as i64)
+    *(raw.ptr as *Command)
+
+# A completion of `cid` on `q`: false when it lands on one not given back.
+fn post(q: @&Rings, cid: u16, status: u16) -> bool
+    let raw: [u8] = cpu(q.cq + q.cq_tail as u64 * ENTRY_BYTES, ENTRY_BYTES as i64)
+    endian_write_u16_le(raw, 8, q.sq_head)
+    endian_write_u16_le(raw, 12, cid)
+    endian_write_u16_le(raw, 14, status << 1 | q.phase)
+    q.cq_tail = next(q.cq_tail, q.entries)
+    if q.cq_tail == 0
+        q.phase = q.phase ^ 1
+    q.cq_tail != q.cq_head
+
+impl FakeNvme
+    # The driver's end of this controller, which must outlive it.
+    pub fn plug(self: @&FakeNvme) -> NvmeHw
+        NvmeHw { dev: self as *FakeNvme }
+
+    # Set byte `at` of the disk.
+    pub fn put(self: @&FakeNvme, at: i64, byte: u8)
+        self.disk[at] = byte
+
+    # The I/O commands told of and not finished.
+    pub fn waiting(self: @FakeNvme) -> i64
+        self.pending.len
+
+    # Whether every completion was given back.
+    pub fn drained(self: @FakeNvme) -> bool
+        self.io.cq_head == self.io.cq_tail
+
+    # Do the `n`th oldest waiting command and say so.
+    pub fn finish(self: @&FakeNvme, n: i64)
+        let c: Command = self.pending.remove(n)
+        self.report(c.cid, self.serve(@c))
+
+    pub fn finish_all(self: @&FakeNvme)
+        while self.waiting() > 0
+            self.finish(0)
+
+    # A completion for `cid`, whether or not it is anyone's.
+    pub fn report(self: @&FakeNvme, cid: u16, status: u16)
+        if not post(@&self.io, cid, status)
+            self.overruns += 1
+
+    fn serve(self: @&FakeNvme, c: @Command) -> u16
+        match c.opcode
+            OP_FLUSH =>
+                self.flushes += 1
+            OP_READ | OP_WRITE => self.transfer(c)
+            _ => return STATUS_BAD_OPCODE
+        self.answer
+
+    fn transfer(self: @&FakeNvme, c: @Command)
+        var at: i64 = (c.dw11 as i64 << 32 | c.dw10 as i64) << self.block_shift
+        let bytes: i64 = (c.dw12 as i64 + 1) << self.block_shift
+        for page in 0..(bytes + PAGE - 1) / PAGE
+            let left: i64 = bytes - page * PAGE
+            let len: i64 = if left > PAGE then PAGE else left
+            let there: [u8] = self.disk[at..at + len]
+            let here: [u8] = cpu(page_of(c, page, bytes), len)
+            if c.opcode == OP_READ
+                here.copy_from(there)
+            else
+                there.copy_from(here)
+            at += len
+
+    fn take_io(self: @&FakeNvme, tail: u16)
+        self.doorbells += 1
+        self.io.sq_tail = tail
+        while self.io.sq_head != self.io.sq_tail
+            self.pending.push(command_at(@self.io))
+            self.io.sq_head = next(self.io.sq_head, self.io.entries)
+
+    fn take_admin(self: @&FakeNvme, tail: u16)
+        if self.deaf
+            return
+        self.admin.sq_tail = tail
+        while self.admin.sq_head != self.admin.sq_tail
+            let c: Command = command_at(@self.admin)
+            self.admin.sq_head = next(self.admin.sq_head, self.admin.entries)
+            self.commands += 1
+            post(@&self.admin, c.cid, self.administer(@c))
+
+    fn administer(self: @&FakeNvme, c: @Command) -> u16
+        let entries: u16 = (c.dw10 >> 16) as u16 + 1
+        match c.opcode
+            OP_IDENTIFY =>
+                if c.dw10 == 1
+                    self.describe_controller(c.prp1)
+                else
+                    self.describe_namespace(c.prp1, c.nsid)
+            OP_SET_FEATURES => pass
+            OP_CREATE_CQ =>
+                if self.refuse_vector or (c.dw11 >> 16) as u16 != NVME_VECTOR
+                    return STATUS_BAD_VECTOR
+                self.io = rings(0, c.prp1, entries)
+            OP_CREATE_SQ => self.io.sq = c.prp1
+            _ => return STATUS_BAD_OPCODE
+        0
+
+    fn describe_controller(self: @FakeNvme, at: u64)
+        let page: [u8] = cpu(at, PAGE)
+        page.fill(0)
+        page[77] = self.mdts
+        endian_write_u32_le(page, 516, self.namespaces)
+        page[525] = self.cached as u8
+
+    # Format 1 of two is in use, so a driver that reads format 0 is caught.
+    fn describe_namespace(self: @FakeNvme, at: u64, nsid: u32)
+        let page: [u8] = cpu(at, PAGE)
+        page.fill(0)
+        if nsid != self.present
+            return
+        let blocks: u64 = match self.claimed_blocks
+            Some(n) => n
+            None => NVME_BYTES as u64 >> self.block_shift
+        endian_write_u64_le(page, 0, blocks)
+        page[26] = 1
+        page[99] = self.locked as u8
+        page[130] = 13
+        endian_write_u16_le(page, 132, self.metadata)
+        page[134] = self.block_shift
+
+    fn configure(self: @&FakeNvme, cc: u32)
+        self.cc = cc
+        if (cc & CC_EN) == 0
+            self.resets += 1
+            self.pending.clear()
+            if not self.stuck
+                self.csts = 0
+            return
+        if self.fails_start
+            self.csts = CSTS_CFS
+            return
+        self.admin = rings(self.asq, self.acq, (self.aqa & 0xFFF) as u16 + 1)
+        self.csts = CSTS_RDY
+
+    fn read(self: @FakeNvme, at: u64) -> u32
+        match at
+            REG_CAP => (self.mqes | 1 << 24) as u32
+            4 => (self.css << 5) as u32
+            REG_CC => self.cc
+            REG_CSTS => self.csts
+            REG_AQA => self.aqa
+            REG_ASQ => self.asq as u32
+            REG_ACQ => self.acq as u32
+            0x2C => (self.asq >> 32) as u32
+            0x34 => (self.acq >> 32) as u32
+            _ => REG_GONE
+
+    fn write(self: @&FakeNvme, at: u64, v: u32)
+        match at
+            REG_CC => self.configure(v)
+            REG_AQA => self.aqa = v
+            REG_ASQ => self.asq = v as u64
+            REG_ACQ => self.acq = v as u64
+            0x2C => self.asq = self.asq & 0xFFFF_FFFF | v as u64 << 32
+            0x34 => self.acq = self.acq & 0xFFFF_FFFF | v as u64 << 32
+            BELL_ADMIN_SQ => self.take_admin(v as u16)
+            BELL_ADMIN_CQ => self.admin.cq_head = v as u16
+            BELL_IO_SQ => self.take_io(v as u16)
+            BELL_IO_CQ => self.io.cq_head = v as u16
+            _ => pass
+
+# Where page `page` of the command's `bytes` is (NVM Express 1.4 section
+# 4.3): the second page is named by prp2, or prp2 lists it and the rest.
+fn page_of(c: @Command, page: i64, bytes: i64) -> u64
+    if page == 0
+        return c.prp1
+    if bytes <= 2 * PAGE
+        return c.prp2
+    let list: [u8] = cpu(c.prp2 + (page - 1) as u64 * 8, 8)
+    *(list.ptr as *u64)
+
+# The FakeNvme a driver drives.
+pub struct NvmeHw
+    dev: *FakeNvme
+
+impl DeviceRegs for NvmeHw
+    fn window(self: @NvmeHw) -> u64
+        self.dev.window
+
+    fn rd(self: @&NvmeHw, at: u64) -> u32
+        self.dev.read(at)
+
+    fn wr(self: @&NvmeHw, at: u64, v: u32)
+        self.dev.write(at, v)
+
+    fn queue_vector(self: @NvmeHw) -> u16
+        NVME_VECTOR
+
+    # A millisecond a look, so a wait that never ends does.
+    fn now_ms(self: @&NvmeHw) -> i64
+        self.dev.now += 1
+        self.dev.now
+
+impl DeviceGrants for NvmeHw
+    fn dma_run(self: @&NvmeHw, bytes: u64) -> Result<DmaRun, Errno>
+        self.dev.memory.give(bytes)
+
+    fn park(self: @&NvmeHw, ms: u64) -> Result<Wake, Errno>
+        self.dev.parks += 1
+        if self.dev.refuse_park
+            return Err(Errno.Perm)
+        if self.dev.serve_on_park and self.dev.waiting() > 0
+            self.dev.finish_all()
+            return Ok(Wake.Interrupt)
+        Ok(Wake.Timeout)

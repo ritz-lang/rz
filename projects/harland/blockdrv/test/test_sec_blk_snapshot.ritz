@@ -1,0 +1,73 @@
+# A handover record with any byte of it changed: read as a disk whose runs
+# can be somewhere, or refused. It never stops the successor.
+
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import blockdrv.arena { ARENA_RUNS_MAX, ARENA_RUN_BYTES, Arena }
+import blockdrv.blk_snapshot { blk_frozen_of, blk_frozen_write }
+import blockdrv.frozen {
+    AhciRecord, BlkFrozen, NvmeRecord, QueueRecord, RingRecord, VirtioRecord,
+}
+import nic.nic { DmaRun }
+
+const LAST_PAGE: u64 = 0xFFFF_FFFF_FFFF_F000
+
+fn arena_of_two() -> Arena
+    let run = DmaRun { virt: 0x5000_0000, iova: 0x1000_0000 }
+    Arena { runs: [run; ARENA_RUNS_MAX], count: 2 }
+
+fn record_of(queue: QueueRecord) -> BlkFrozen
+    BlkFrozen { arena: arena_of_two(), writes: 7, queue: queue }
+
+fn records() -> [3]BlkFrozen
+    let ring = RingRecord { sq_tail: 1, cq_head: 1, phase: 1 }
+    let control = DmaRun { virt: 0x6000_0000, iova: 0x2000_0000 }
+    [
+        record_of(QueueRecord.Virtio(VirtioRecord { features: 1, entries: 256, next_index: 9 })),
+        record_of(QueueRecord.Nvme(NvmeRecord {
+            control: control, entries: 128, nsid: 1, admin: ring, io: ring,
+        })),
+        record_of(QueueRecord.Ahci(AhciRecord { port: 3 })),
+    ]
+
+[[test_helper]]
+fn written(buf: [u8], f: @BlkFrozen) -> [u8]
+    var w: SnapWriter = snap_writer(buf, 1).unwrap()
+    assert blk_frozen_write(@&w, f).is_ok(), "the record is written"
+    buf[0..w.finish().unwrap()]
+
+[[test_helper]]
+fn assert_sound(snap: [u8])
+    match blk_frozen_of(snap)
+        Ok(f) =>
+            assert 1 <= f.arena.count <= ARENA_RUNS_MAX, "a count of runs"
+            assert f.arena.device_end() >= ARENA_RUN_BYTES, "and they end somewhere"
+        Err(_) => pass
+
+[[test]]
+fn test_blk_frozen_of_survives_any_byte_changed() -> i32
+    let all: [3]BlkFrozen = records()
+    for f in all
+        var buf: [512]u8 = [0; 512]
+        let snap: [u8] = written(@buf, @f)
+        for at in 0..snap.len
+            let was: u8 = snap[at]
+            for byte in 0..256
+                snap[at] = byte as u8
+                assert_sound(snap)
+            snap[at] = was
+            assert_sound(snap[0..at])
+    0
+
+# A run whose last byte is past the last address.
+[[test]]
+fn test_blk_frozen_of_refuses_a_run_past_the_last_address() -> i32
+    for side in 0..2
+        var f: BlkFrozen = records()[2]
+        if side == 0
+            f.arena.runs[1].virt = LAST_PAGE
+        else
+            f.arena.runs[1].iova = LAST_PAGE
+        var buf: [512]u8 = [0; 512]
+        assert blk_frozen_of(written(@buf, @f)).is_err(), "refused"
+    0

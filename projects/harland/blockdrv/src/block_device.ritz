@@ -1,14 +1,13 @@
 # block_device: whole transfers, for a caller that waits for each. A call
 # moves its sectors in requests as long as the disk takes, as many at once
-# as it has room for, and returns when all of them are done. blk_pci makes a
+# as it has room for, and returns when all of them are done. drive makes a
 # Goliath BlockDevice of it.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import blockdrv.blk_hw { BlkHw }
-import blockdrv.virtio_blk {
-    Completion, RequestError, SECTOR_BYTES, SubmitError, VirtioBlk, WaitError,
+import blockdrv.disk {
+    Completion, Disk, DiskQueue, RequestError, SECTOR_BYTES, SubmitError, WaitError,
 }
 
 # Why a transfer or a flush failed.
@@ -27,20 +26,20 @@ impl TransferError
             Request(why) => why.name()
 
 # Read `buf`, whole sectors of it, from sector `first`.
-pub fn blk_read<H: BlkHw>(
-    d: @&VirtioBlk<H>, first: u64, buf: [u8],
+pub fn blk_read<Q: DiskQueue>(
+    d: @&Disk<Q>, first: u64, buf: [u8],
 ) -> Result<(), TransferError>
-    transfer<H>(d, Direction.Read, first, buf)
+    transfer<Q>(d, Direction.Read, first, buf)
 
 # Write `buf`, whole sectors of it, at sector `first`. Durable after
 # blk_flush().
-pub fn blk_write<H: BlkHw>(
-    d: @&VirtioBlk<H>, first: u64, buf: [u8],
+pub fn blk_write<Q: DiskQueue>(
+    d: @&Disk<Q>, first: u64, buf: [u8],
 ) -> Result<(), TransferError>
-    transfer<H>(d, Direction.Write, first, buf)
+    transfer<Q>(d, Direction.Write, first, buf)
 
 # Make every completed write durable.
-pub fn blk_flush<H: BlkHw>(d: @&VirtioBlk<H>) -> Result<(), TransferError>
+pub fn blk_flush<Q: DiskQueue>(d: @&Disk<Q>) -> Result<(), TransferError>
     if not d.caches_writes()
         return Ok(())
     if d.in_flight() != 0
@@ -53,7 +52,7 @@ pub fn blk_flush<H: BlkHw>(d: @&VirtioBlk<H>) -> Result<(), TransferError>
         Err(why) =>
             d.release(slot)
             return Err(TransferError.Submit(why))
-    let done: Completion = waited<H>(d)?
+    let done: Completion = waited<Q>(d)?
     d.release(done.slot)
     refused(done.result)
 
@@ -66,7 +65,7 @@ fn refused(r: Result<(), RequestError>) -> Result<(), TransferError>
         Ok(_) => Ok(())
         Err(why) => Err(TransferError.Request(why))
 
-fn waited<H: BlkHw>(d: @&VirtioBlk<H>) -> Result<Completion, TransferError>
+fn waited<Q: DiskQueue>(d: @&Disk<Q>) -> Result<Completion, TransferError>
     match d.wait()
         Ok(done) => Ok(done)
         Err(why) => Err(TransferError.Wait(why))
@@ -74,8 +73,8 @@ fn waited<H: BlkHw>(d: @&VirtioBlk<H>) -> Result<Completion, TransferError>
 # Requests are submitted while there are slots, and each completion makes
 # room for the next. After a failure no more are submitted, and those in
 # flight are waited for: their slots are the device's until then.
-fn transfer<H: BlkHw>(
-    d: @&VirtioBlk<H>, way: Direction, first: u64, buf: [u8],
+fn transfer<Q: DiskQueue>(
+    d: @&Disk<Q>, way: Direction, first: u64, buf: [u8],
 ) -> Result<(), TransferError>
     if d.in_flight() != 0
         return Err(TransferError.Busy)
@@ -83,7 +82,7 @@ fn transfer<H: BlkHw>(
     var end: Result<(), TransferError> = Ok(())
     loop
         while sent < buf.len and end.is_ok()
-            match send_part<H>(d, way, first, buf, sent)
+            match send_part<Q>(d, way, first, buf, sent)
                 Ok(part) =>
                     match part
                         Some(n) =>
@@ -92,13 +91,13 @@ fn transfer<H: BlkHw>(
                 Err(why) => end = Err(TransferError.Submit(why))
         if d.in_flight() == 0
             break
-        let done: Completion = waited<H>(d)?
+        let done: Completion = waited<Q>(d)?
         let landed: Result<(), TransferError> = refused(done.result)
         if landed.is_err()
             end = landed
         else
             match way
-                Read => copy_out<H>(d, @done, first, buf)
+                Read => copy_out<Q>(d, @done, first, buf)
                 Write => pass
         d.release(done.slot)
     if end.is_ok() and sent < buf.len
@@ -107,8 +106,8 @@ fn transfer<H: BlkHw>(
 
 # Submit the request that starts `sent` bytes into `buf`: its length, or
 # None with no slot free.
-fn send_part<H: BlkHw>(
-    d: @&VirtioBlk<H>, way: Direction, first: u64, buf: [u8], sent: i64,
+fn send_part<Q: DiskQueue>(
+    d: @&Disk<Q>, way: Direction, first: u64, buf: [u8], sent: i64,
 ) -> Result<Option<i64>, SubmitError>
     var n: i64 = buf.len - sent
     if n > d.request_max()
@@ -131,7 +130,7 @@ fn send_part<H: BlkHw>(
             d.release(slot)
             Err(why)
 
-fn copy_out<H: BlkHw>(d: @VirtioBlk<H>, done: @Completion, first: u64, buf: [u8])
+fn copy_out<Q: DiskQueue>(d: @Disk<Q>, done: @Completion, first: u64, buf: [u8])
     let at: i64 = (done.request.sector - first) as i64 * SECTOR_BYTES
     let n: i64 = done.request.bytes
     match d.data(done.slot)

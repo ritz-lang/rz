@@ -2,19 +2,15 @@
 # DriverBoot record names: the register windows (DrvMmioMap), DMA runs
 # (DrvDmaAlloc) and the interrupt (DrvNotifyWait).
 
-import ritzlib.driver { drv_notify_wait }
 import ritzlib.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr, span_of_bytes }
+import ritzlib.span { span_from_ptr }
 import ritzlib.strview { StrView }
-import blockdrv.blk_hw { BlkHw, QueueSetup, Wake }
-import blockdrv.block_device { TransferError, blk_flush, blk_read, blk_write }
-import blockdrv.virtio_blk { SECTOR_BYTES, VirtioBlk }
+import blockdrv.blk_grants { granted_park, granted_run }
+import blockdrv.blk_hw { BlkHw, DeviceGrants, QueueSetup, Wake }
 import driver_abi.boot { BLOCK_KIND_VIRTIO, DriverBoot, DriverWindow }
-import driver_abi.wait { WaitEvent, WaitRequest }
-import goliath.block_store { BlockDevice }
-import nic.grants { MapError, dma_run, map_window }
+import nic.grants { MapError, map_window }
 import nic.nic { DmaRun }
 import nic.virtio { BootWindows, COMMON_LEN, NOTIFY_LEN, boot_windows }
 import virtio_abi.features { virtio_features_hi, virtio_features_join, virtio_features_lo }
@@ -184,63 +180,9 @@ impl BlkHw for PciDisk
     fn ring_doorbell(self: @&PciDisk)
         volatile_store(self.doorbell, REQUEST_QUEUE)
 
+impl DeviceGrants for PciDisk
     fn dma_run(self: @&PciDisk, bytes: u64) -> Result<DmaRun, Errno>
-        match dma_run(self.irq, bytes)
-            Ok(run) => Ok(run)
-            Err(why) =>
-                match why
-                    Dma(e) => Err(e)
-                    Mmio(e) => Err(e)
-                    Window => Err(Errno.Inval)
+        granted_run(self.irq, bytes)
 
     fn park(self: @&PciDisk, ms: u64) -> Result<Wake, Errno>
-        var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
-        var req = WaitRequest {
-            sources: null, source_count: 0, out_cap: 1, out: @event, deadline: ms,
-            out_count: 0, flags: 0,
-        }
-        let no_notes: [1]WaitEvent = [event]
-        let notes: [WaitEvent] = @no_notes
-        drv_notify_wait<WaitEvent>(self.irq, span_of_bytes<WaitRequest>(@&req), notes[0..0])?
-        Ok(if req.out_count == 0 then Wake.Timeout else Wake.Interrupt)
-
-# ============================================================================
-# The disk under a pool
-# ============================================================================
-
-const DONE: i32 = 0
-const FAILED: i32 = -1
-
-# `d` as the BlockDevice a Goliath pool runs on. It holds the address of
-# `d`, which must outlive it and stay where it is.
-pub fn pci_block_device(d: @&VirtioBlk<PciDisk>) -> BlockDevice
-    let sectors: u64 = d.sectors()
-    BlockDevice {
-        dev: d as *u8, sectors: sectors, read: device_read, write: device_write,
-        flush: device_flush,
-    }
-
-fn status_of(r: Result<(), TransferError>) -> i32
-    match r
-        Ok(_) => DONE
-        Err(_) => FAILED
-
-# The three below get `dev` as pci_block_device() set it, and a `buf` that
-# Goliath promises holds `count` sectors.
-
-# standard-exempt: raw-ptr-param: goliath's BlockDevice.read
-fn device_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
-    let d: *VirtioBlk<PciDisk> = dev as *VirtioBlk<PciDisk>
-    let sectors: [u8] = span_from_ptr<u8>(buf, count as i64 * SECTOR_BYTES)
-    status_of(blk_read<PciDisk>(@&*d, lba, sectors))
-
-# standard-exempt: raw-ptr-param: goliath's BlockDevice.write
-fn device_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
-    let d: *VirtioBlk<PciDisk> = dev as *VirtioBlk<PciDisk>
-    let sectors: [u8] = span_from_ptr<u8>(buf, count as i64 * SECTOR_BYTES)
-    status_of(blk_write<PciDisk>(@&*d, lba, sectors))
-
-# standard-exempt: raw-ptr-param: goliath's BlockDevice.flush
-fn device_flush(dev: *u8) -> i32
-    let d: *VirtioBlk<PciDisk> = dev as *VirtioBlk<PciDisk>
-    status_of(blk_flush<PciDisk>(@&*d))
+        granted_park(self.irq, ms)

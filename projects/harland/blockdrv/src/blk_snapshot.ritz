@@ -1,65 +1,106 @@
-# blk_snapshot: a frozen disk queue as a record of the handover snapshot
+# blk_snapshot: a frozen disk as a record of the handover snapshot
 # (docs/STORAGE_SERVICE.md section 6.3), beside the records of the service
-# that owns the disk. One TAG_VIRTIO_BLK record:
+# that owns the disk. One record, its tag the kind of queue:
 #
-#   1  the negotiated features
-#   2  the queue's entries
-#   3  both rings' next index
-#   4  the writes submitted so far
-#   5  the arena's runs: (virt, iova) u64 pairs, little-endian
+#   TAG_VIRTIO_BLK   1 features, 2 entries, 3 next_index
+#   TAG_NVME         1 control_virt, 2 control_iova, 3 entries, 4 nsid,
+#                    5 to 7 the admin rings' sq_tail, cq_head and phase,
+#                    8 to 10 the I/O rings'
+#   TAG_AHCI         1 port
+#
+# and after those, in each, the writes submitted so far and the arena's
+# runs: (virt, iova) u64 pairs, little-endian.
 #
 # All are required. A value past its field's width or a run list no arena
-# has is refused here; whether the device agrees is blk_adopt()'s check.
+# has is refused here; whether the device agrees is the adopter's check.
 
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
-import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.snapshot {
     FieldKind, FieldSlot, FieldSpec, SnapError, SnapWriter, snap_fields, snap_reader,
 }
 import ritzlib.strview { StrView }
 import blockdrv.arena { ARENA_RUNS_MAX, Arena }
-import blockdrv.virtio_blk { BlkFrozen }
+import blockdrv.frozen {
+    AhciRecord, BlkFrozen, NvmeRecord, QueueRecord, RingRecord, VirtioRecord,
+}
 import nic.nic { DmaRun }
 
 pub const TAG_VIRTIO_BLK: u16 = 0x81
-
-const FEATURES: i64 = 0
-const ENTRIES: i64 = 1
-const NEXT_INDEX: i64 = 2
-const WRITES: i64 = 3
-const RUNS: i64 = 4
-const FIELD_COUNT: i64 = 5
+pub const TAG_NVME: u16 = 0x82
+pub const TAG_AHCI: u16 = 0x83
 
 const RUN_BYTES: i64 = 16
 const RUNS_BYTES_MAX: i64 = RUN_BYTES * ARENA_RUNS_MAX
+
+const U8_MAX: u64 = 0xFF
 const U16_MAX: u64 = 0xFFFF
+const U32_MAX: u64 = 0xFFFF_FFFF
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# A number of the record and the most it may be.
+struct NumField
+    name: StrView
+    most: u64
+
+const WRITES: NumField = NumField { name: "writes", most: U64_MAX }
+
+const VIRTIO_FIELDS: [4]NumField = [
+    NumField { name: "features", most: U64_MAX }, NumField { name: "entries", most: U16_MAX },
+    NumField { name: "next_index", most: U16_MAX }, WRITES,
+]
+const NVME_FIELDS: [11]NumField = [
+    NumField { name: "control_virt", most: U64_MAX },
+    NumField { name: "control_iova", most: U64_MAX },
+    NumField { name: "entries", most: U16_MAX }, NumField { name: "nsid", most: U32_MAX },
+    NumField { name: "admin_sq_tail", most: U16_MAX },
+    NumField { name: "admin_cq_head", most: U16_MAX },
+    NumField { name: "admin_phase", most: U16_MAX },
+    NumField { name: "io_sq_tail", most: U16_MAX }, NumField { name: "io_cq_head", most: U16_MAX },
+    NumField { name: "io_phase", most: U16_MAX }, WRITES,
+]
+const AHCI_FIELDS: [2]NumField = [NumField { name: "port", most: U8_MAX }, WRITES]
+
+const NUMS_MAX: i64 = 11
+const FIELDS_MAX: i64 = NUMS_MAX + 1
 
 # Why a snapshot gave no frozen queue.
 pub enum FrozenRefusal
     Snap(SnapError)
-    Absent                           # it holds no TAG_VIRTIO_BLK record
+    Absent                           # it holds no record of a disk
     Value(StrView)                   # the field whose value is out of range
 
-fn num(i: i64, name: StrView) -> FieldSpec
-    FieldSpec { tag: tag_of(i), name: name, required: true, kind: FieldKind.Num }
-
+# A field's tag is its place, from 1.
 fn tag_of(field: i64) -> u16
     (field + 1) as u16
 
 # Write `f` as the next record of `w`.
 pub fn blk_frozen_write(w: @&SnapWriter, f: @BlkFrozen) -> Result<(), SnapError>
-    w.begin(TAG_VIRTIO_BLK)?
-    w.put_num(tag_of(FEATURES), f.features)?
-    w.put_num(tag_of(ENTRIES), f.entries as u64)?
-    w.put_num(tag_of(NEXT_INDEX), f.next_index as u64)?
-    w.put_num(tag_of(WRITES), f.writes)?
+    match f.queue
+        Virtio(r) =>
+            let nums: [4]u64 = [r.features, r.entries as u64, r.next_index as u64, f.writes]
+            write_record(w, TAG_VIRTIO_BLK, @nums, @f.arena)
+        Nvme(r) =>
+            let nums: [11]u64 = [
+                r.control.virt, r.control.iova, r.entries as u64, r.nsid as u64,
+                r.admin.sq_tail as u64, r.admin.cq_head as u64, r.admin.phase as u64,
+                r.io.sq_tail as u64, r.io.cq_head as u64, r.io.phase as u64, f.writes,
+            ]
+            write_record(w, TAG_NVME, @nums, @f.arena)
+        Ahci(r) =>
+            let nums: [2]u64 = [r.port as u64, f.writes]
+            write_record(w, TAG_AHCI, @nums, @f.arena)
+
+fn write_record(w: @&SnapWriter, tag: u16, nums: [u64], arena: @Arena) -> Result<(), SnapError>
+    w.begin(tag)?
+    for i in 0..nums.len
+        w.put_num(tag_of(i), nums[i])?
     var raw: [RUNS_BYTES_MAX]u8 = [0; RUNS_BYTES_MAX]
     let runs: [u8] = @raw
-    for i in 0..f.arena.count
-        endian_write_u64_le(runs, i * RUN_BYTES, f.arena.runs[i].virt)
-        endian_write_u64_le(runs, i * RUN_BYTES + 8, f.arena.runs[i].iova)
-    w.put_bytes(tag_of(RUNS), runs[0..f.arena.count * RUN_BYTES])?
+    for i in 0..arena.count
+        endian_write_u64_le(runs, i * RUN_BYTES, arena.runs[i].virt)
+        endian_write_u64_le(runs, i * RUN_BYTES + 8, arena.runs[i].iova)
+    w.put_bytes(tag_of(nums.len), runs[0..arena.count * RUN_BYTES])?
     w.end()
 
 # The first frozen disk queue in the snapshot `snap`.
@@ -71,34 +112,72 @@ pub fn blk_frozen_of(snap: [u8]) -> Result<BlkFrozen, FrozenRefusal>
         let next = match reader.next()
             Ok(found) => found
             Err(e) => return Err(FrozenRefusal.Snap(e))
-        match next
-            Some(rec) =>
-                if rec.type_tag == TAG_VIRTIO_BLK
-                    return frozen_from(rec.body)
+        let rec = match next
+            Some(r) => r
             None => return Err(FrozenRefusal.Absent)
+        match rec.type_tag
+            TAG_VIRTIO_BLK => return virtio_from(rec.body)
+            TAG_NVME => return nvme_from(rec.body)
+            TAG_AHCI => return ahci_from(rec.body)
+            _ => pass
 
-fn frozen_from(body: [u8]) -> Result<BlkFrozen, FrozenRefusal>
-    let spec: [FIELD_COUNT]FieldSpec = [
-        num(FEATURES, "features"), num(ENTRIES, "entries"), num(NEXT_INDEX, "next_index"),
-        num(WRITES, "writes"),
-        FieldSpec { tag: tag_of(RUNS), name: "runs", required: true, kind: FieldKind.Bytes },
-    ]
+fn virtio_from(body: [u8]) -> Result<BlkFrozen, FrozenRefusal>
+    let got: Fields = fields_of(body, @VIRTIO_FIELDS)?
+    let queue = QueueRecord.Virtio(VirtioRecord {
+        features: got.nums[0], entries: got.nums[1] as u16, next_index: got.nums[2] as u16,
+    })
+    Ok(BlkFrozen { arena: got.arena, writes: got.nums[3], queue: queue })
+
+fn nvme_from(body: [u8]) -> Result<BlkFrozen, FrozenRefusal>
+    let got: Fields = fields_of(body, @NVME_FIELDS)?
+    let queue = QueueRecord.Nvme(NvmeRecord {
+        control: DmaRun { virt: got.nums[0], iova: got.nums[1] },
+        entries: got.nums[2] as u16, nsid: got.nums[3] as u32,
+        admin: ring_from(@got, 4), io: ring_from(@got, 7),
+    })
+    Ok(BlkFrozen { arena: got.arena, writes: got.nums[10], queue: queue })
+
+fn ring_from(got: @Fields, first: i64) -> RingRecord
+    RingRecord {
+        sq_tail: got.nums[first] as u16, cq_head: got.nums[first + 1] as u16,
+        phase: got.nums[first + 2] as u16,
+    }
+
+fn ahci_from(body: [u8]) -> Result<BlkFrozen, FrozenRefusal>
+    let got: Fields = fields_of(body, @AHCI_FIELDS)?
+    let queue = QueueRecord.Ahci(AhciRecord { port: got.nums[0] as u8 })
+    Ok(BlkFrozen { arena: got.arena, writes: got.nums[1], queue: queue })
+
+# A record's numbers, each within its field's width, and its arena.
+struct Fields
+    nums: [NUMS_MAX]u64
+    arena: Arena
+
+fn fields_of(body: [u8], fields: [NumField]) -> Result<Fields, FrozenRefusal>
+    let runs_spec = FieldSpec {
+        tag: tag_of(fields.len), name: "runs", required: true, kind: FieldKind.Bytes,
+    }
+    var specs: [FIELDS_MAX]FieldSpec = [runs_spec; FIELDS_MAX]
+    for i in 0..fields.len
+        specs[i] = FieldSpec {
+            tag: tag_of(i), name: fields[i].name, required: true, kind: FieldKind.Num,
+        }
     let absent = FieldSlot { present: false, num: 0, at: 0, len: 0 }
-    var got: [FIELD_COUNT]FieldSlot = [absent; FIELD_COUNT]
-    match snap_fields(body, @spec, @got)
+    var got: [FIELDS_MAX]FieldSlot = [absent; FIELDS_MAX]
+    let all_specs: [FieldSpec] = @specs
+    let all_got: [FieldSlot] = @got
+    let count: i64 = fields.len + 1
+    match snap_fields(body, all_specs[0..count], all_got[0..count])
         Ok(_) => pass
         Err(e) => return Err(FrozenRefusal.Snap(e))
-    if got[ENTRIES].num > U16_MAX
-        return Err(FrozenRefusal.Value("entries"))
-    if got[NEXT_INDEX].num > U16_MAX
-        return Err(FrozenRefusal.Value("next_index"))
-    let arena: Arena = match got[RUNS].bytes(body)
-        Some(raw) => arena_from(raw)?
-        None => return Err(FrozenRefusal.Value("runs"))
-    Ok(BlkFrozen {
-        features: got[FEATURES].num, arena: arena, entries: got[ENTRIES].num as u16,
-        next_index: got[NEXT_INDEX].num as u16, writes: got[WRITES].num,
-    })
+    var nums: [NUMS_MAX]u64 = [0; NUMS_MAX]
+    for i in 0..fields.len
+        if got[i].num > fields[i].most
+            return Err(FrozenRefusal.Value(fields[i].name))
+        nums[i] = got[i].num
+    match got[fields.len].bytes(body)
+        Some(raw) => Ok(Fields { nums: nums, arena: arena_from(raw)? })
+        None => Err(FrozenRefusal.Value("runs"))
 
 fn arena_from(raw: [u8]) -> Result<Arena, FrozenRefusal>
     if raw.len == 0 or raw.len > RUNS_BYTES_MAX or raw.len % RUN_BYTES != 0

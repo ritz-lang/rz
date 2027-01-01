@@ -1,0 +1,188 @@
+# drive: the disk of a DriverBoot record, whatever its controller: what a
+# program that takes any disk opens, and the BlockDevice a Goliath pool runs
+# on. Code that only does requests takes a Disk<Q> and is told nothing else.
+
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import blockdrv.ahci_bringup { ahci_running, ahci_take_over, ahci_up }
+import blockdrv.ahci_queue { AhciQueue }
+import blockdrv.blk_bringup { blk_running, blk_take_over, blk_up }
+import blockdrv.blk_grants { PciRegs, RegsError }
+import blockdrv.blk_pci { PciDisk, PciDiskError }
+import blockdrv.block_device { TransferError, blk_flush, blk_read, blk_write }
+import blockdrv.disk { BlkFreezeRefusal, Disk, SECTOR_BYTES }
+import blockdrv.frozen { BlkFrozen }
+import blockdrv.nvme_bringup { nvme_running, nvme_take_over, nvme_up }
+import blockdrv.nvme_queue { NvmeQueue }
+import blockdrv.takeover { Takeover, UpError }
+import blockdrv.virtio_blk { VirtioQueue }
+import driver_abi.boot { BLOCK_KIND_AHCI, BLOCK_KIND_NVME, BLOCK_KIND_VIRTIO, DriverBoot }
+import goliath.block_store { BlockDevice }
+
+pub type VirtioPci = VirtioQueue<PciDisk>
+pub type NvmePci = NvmeQueue<PciRegs>
+pub type AhciPci = AhciQueue<PciRegs>
+
+pub enum Drive
+    Virtio(Disk<VirtioPci>)
+    Nvme(Disk<NvmePci>)
+    Ahci(Disk<AhciPci>)
+
+# Why a DriverBoot record gave no disk.
+pub enum DriveError
+    Kind(u16)                        # DriverBoot.kind is no disk this driver knows
+    Virtio(PciDiskError)
+    Registers(RegsError)
+    Up(UpError)
+
+impl DriveError
+    pub fn name(self: DriveError) -> StrView
+        match self
+            Kind(_) => "the device is no disk this driver knows"
+            Virtio(why) => why.name()
+            Registers(why) => why.name()
+            Up(why) => why.name()
+
+# A disk's registers, mapped: nothing about the disk is changed.
+enum Mapped
+    Virtio(PciDisk)
+    Nvme(PciRegs)
+    Ahci(PciRegs)
+
+fn mapped(boot: @DriverBoot) -> Result<Mapped, DriveError>
+    match boot.kind
+        BLOCK_KIND_VIRTIO =>
+            match PciDisk.map(boot)
+                Ok(hw) => Ok(Mapped.Virtio(hw))
+                Err(why) => Err(DriveError.Virtio(why))
+        BLOCK_KIND_NVME => Ok(Mapped.Nvme(registers(boot)?))
+        BLOCK_KIND_AHCI => Ok(Mapped.Ahci(registers(boot)?))
+        _ => Err(DriveError.Kind(boot.kind))
+
+fn registers(boot: @DriverBoot) -> Result<PciRegs, DriveError>
+    match PciRegs.map(boot)
+        Ok(hw) => Ok(hw)
+        Err(why) => Err(DriveError.Registers(why))
+
+# Whether the disk `boot` describes still runs as its last owner left it:
+# false for one the kernel reset.
+pub fn drive_running(boot: @DriverBoot) -> Result<bool, DriveError>
+    match mapped(boot)?
+        Virtio(hw) => Ok(blk_running<PciDisk>(@hw))
+        Nvme(regs) =>
+            var hw: PciRegs = regs
+            Ok(nvme_running<PciRegs>(@&hw))
+        Ahci(regs) =>
+            var hw: PciRegs = regs
+            Ok(ahci_running<PciRegs>(@&hw))
+
+# Reset the disk `boot` describes and bring it up over an arena of `runs`
+# runs. It refuses writes until activate().
+pub fn drive_up(boot: @DriverBoot, runs: i64) -> Result<Drive, DriveError>
+    match mapped(boot)?
+        Virtio(hw) =>
+            match blk_up<PciDisk>(hw, runs)
+                Ok(d) => Ok(Drive.Virtio(d))
+                Err(why) => Err(DriveError.Up(why))
+        Nvme(hw) =>
+            match nvme_up<PciRegs>(hw, runs)
+                Ok(d) => Ok(Drive.Nvme(d))
+                Err(why) => Err(DriveError.Up(why))
+        Ahci(hw) =>
+            match ahci_up<PciRegs>(hw, runs)
+                Ok(d) => Ok(Drive.Ahci(d))
+                Err(why) => Err(DriveError.Up(why))
+
+pub struct TakenDrive
+    drive: Drive
+    how: Takeover
+
+# The disk `boot` describes, adopted from `left` without a reset, or reset
+# and brought up over a new arena of `runs` runs when the record is refused.
+# It refuses writes until activate().
+pub fn drive_take_over(
+    boot: @DriverBoot, left: @BlkFrozen, runs: i64,
+) -> Result<TakenDrive, DriveError>
+    match mapped(boot)?
+        Virtio(hw) =>
+            match blk_take_over<PciDisk>(hw, left, runs)
+                Ok(t) => Ok(TakenDrive { drive: Drive.Virtio(t.disk), how: t.how })
+                Err(why) => Err(DriveError.Up(why))
+        Nvme(hw) =>
+            match nvme_take_over<PciRegs>(hw, left, runs)
+                Ok(t) => Ok(TakenDrive { drive: Drive.Nvme(t.disk), how: t.how })
+                Err(why) => Err(DriveError.Up(why))
+        Ahci(hw) =>
+            match ahci_take_over<PciRegs>(hw, left, runs)
+                Ok(t) => Ok(TakenDrive { drive: Drive.Ahci(t.disk), how: t.how })
+                Err(why) => Err(DriveError.Up(why))
+
+const DONE: i32 = 0
+const FAILED: i32 = -1
+
+impl Drive
+    # Stop, and say where the disk's queue stands (Disk.freeze).
+    pub fn freeze(self: @&Drive) -> Result<BlkFrozen, BlkFreezeRefusal>
+        match @&*self
+            Virtio(d) => d.freeze()
+            Nvme(d) => d.freeze()
+            Ahci(d) => d.freeze()
+
+    # The first byte of the disk's registers, as mapped.
+    pub fn registers(self: @Drive) -> [u8]
+        match @*self
+            Virtio(d) => d.queue.hw.registers()
+            Nvme(d) => d.queue.hw.registers()
+            Ahci(d) => d.queue.hw.registers()
+
+    pub fn sectors(self: @Drive) -> u64
+        match @*self
+            Virtio(d) => d.sectors()
+            Nvme(d) => d.sectors()
+            Ahci(d) => d.sectors()
+
+    # The drive as the BlockDevice a Goliath pool runs on. It holds the
+    # drive's address, so the drive must outlive it and stay where it is.
+    pub fn block_device(self: @&Drive) -> BlockDevice
+        BlockDevice {
+            dev: self as *u8, sectors: self.sectors(), read: device_read, write: device_write,
+            flush: device_flush,
+        }
+
+fn status_of(r: Result<(), TransferError>) -> i32
+    match r
+        Ok(_) => DONE
+        Err(_) => FAILED
+
+# The three below get `dev` as block_device() set it, and a `buf` that
+# Goliath promises holds `count` sectors.
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.read
+fn device_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let drive: *Drive = dev as *Drive
+    let sectors: [u8] = span_from_ptr<u8>(buf, count as i64 * SECTOR_BYTES)
+    let r: Result<(), TransferError> = match @&*drive
+        Virtio(d) => blk_read<VirtioPci>(d, lba, sectors)
+        Nvme(d) => blk_read<NvmePci>(d, lba, sectors)
+        Ahci(d) => blk_read<AhciPci>(d, lba, sectors)
+    status_of(r)
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.write
+fn device_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let drive: *Drive = dev as *Drive
+    let sectors: [u8] = span_from_ptr<u8>(buf, count as i64 * SECTOR_BYTES)
+    let r: Result<(), TransferError> = match @&*drive
+        Virtio(d) => blk_write<VirtioPci>(d, lba, sectors)
+        Nvme(d) => blk_write<NvmePci>(d, lba, sectors)
+        Ahci(d) => blk_write<AhciPci>(d, lba, sectors)
+    status_of(r)
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.flush
+fn device_flush(dev: *u8) -> i32
+    let drive: *Drive = dev as *Drive
+    let r: Result<(), TransferError> = match @&*drive
+        Virtio(d) => blk_flush<VirtioPci>(d)
+        Nvme(d) => blk_flush<NvmePci>(d)
+        Ahci(d) => blk_flush<AhciPci>(d)
+    status_of(r)

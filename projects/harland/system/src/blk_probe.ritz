@@ -1,17 +1,23 @@
 # /test/blk_probe: a disk the kernel leaves for a service, taken by one
 # service after another (docs/STORAGE_SERVICE.md section 9;
-# tools/test_blk_assign_boot.sh). svcd starts it in four roles:
+# tools/test_blk_assign_boot.sh). svcd starts it in five roles:
 #
 #   first    takes the disk, reads PROBE_SECTOR and keeps reading, so it is
 #            killed with the device live.
 #   second   waits for first's read, asks for the same disk, which kills
-#            first, and gets it with device_status 0: the kernel reset it.
-#            It reads the sector, freezes the disk and waits for third, then
-#            finds that it can no longer reach the disk's registers.
-#   third    takes the frozen disk whole, DRIVER_OK still set, adopts its
-#            queue from the record second left and reads the sector.
+#            first, and gets it stopped: the kernel reset it. It reads the
+#            sector, freezes the disk and waits for third, then finds that it
+#            can no longer reach the disk's registers.
+#   third    takes the frozen disk whole, still running, adopts its queue
+#            from the record second left and reads the sector. Then it
+#            freezes the disk in its turn.
+#   fourth   takes it with a record of other memory, so it has to reset the
+#            disk, and reads the sector.
 #   refused  holds the capability on NICs only, and is refused the disk by
 #            class, by address, and with a handle that is no DEVICE.
+#
+# second, third and fourth print how long they kept the disk from serving:
+# a swap's blackout without the files the roles wait for each other with.
 #
 # Each prints "[blk_probe] FAIL: <why>" and exits 1 on a failed check.
 
@@ -20,27 +26,32 @@ import ritzlib.driver { device_assign, device_freeze, drv_mmio_map }
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file, write_file }
 import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.time { sleep_ms }
 import blockdrv.blk_hw { Wake }
-import blockdrv.blk_pci { PciDisk, PciDiskError }
 import blockdrv.blk_snapshot { blk_frozen_of, blk_frozen_write }
-import blockdrv.blk_bringup { AdoptError, UpError, blk_adopt, blk_up }
-import blockdrv.virtio_blk { BlkFrozen, Completion, SECTOR_BYTES, VirtioBlk }
-import driver_abi.boot { BLOCK_KIND_VIRTIO, DriverBoot, driver_boot_at }
+import blockdrv.disk { Completion, Disk, DiskQueue, SECTOR_BYTES }
+import blockdrv.drive {
+    AhciPci, Drive, DriveError, NvmePci, TakenDrive, VirtioPci, drive_running, drive_take_over,
+    drive_up,
+}
+import blockdrv.frozen { BlkFrozen }
+import blockdrv.takeover { Takeover }
+import driver_abi.boot { DriverBoot, driver_boot_at }
 import nic.grants { dma_run }
-import nic.virtio { status_driver_ok }
-import system.probe { TakeError, assign_retrying, await_path }
+import system.probe { assign_retrying, await_path }
 
 const READ_PATH: StrView = "/tmp/blk_probe.read"
 const FROZEN_PATH: StrView = "/tmp/blk_probe.frozen"
 const TAKEN_PATH: StrView = "/tmp/blk_probe.taken"
+const FROZEN_AGAIN_PATH: StrView = "/tmp/blk_probe.again"
 const STALE_PATH: StrView = "/tmp/blk_probe.stale"
 
 # Where the test script writes its line.
@@ -55,6 +66,10 @@ const PARK_MS: u64 = 1000
 
 const SNAPSHOT_BYTES: i64 = 512
 
+# How far fourth moves the record's arena: one page.
+const ARENA_MOVED_BY: u64 = 4096
+const NANOS_PER_US: i64 = 1000
+
 const IDLE_MS: i64 = 1000
 
 const EXIT_FAIL: i32 = 1
@@ -64,33 +79,31 @@ enum ProbeError
     NoCap(StrView)                   # the seed that is missing
     Call(StrView, Errno)             # the call that was refused
     AssignTimeout                    # the previous owner never left
-    Kind(u16)                        # DriverBoot.kind is no virtio disk
-    Map(PciDiskError)
-    Up(UpError)
+    Open(DriveError)
     Read(StrView)                    # why a read failed
     Frozen                           # the queue would not freeze, or its record not write
     Record                           # second's record holds no frozen queue
-    Adopt(AdoptError)
-    NotReset(u8)                     # device_status a new owner found
-    WasReset(u8)                     # device_status a frozen owner's successor found
+    Adopted                          # a record of other memory was taken
+    NotAdopted(StrView)              # why a good record was not
+    NotReset                         # a new owner found the disk running
+    WasReset                         # a frozen owner's successor found it stopped
     Wait(StrView)                    # the path that never appeared
     Allowed(StrView)                 # a request that should have been refused
 
 fn report(e: ProbeError)
     match e
-        Usage => print("[blk_probe] FAIL: usage: blk_probe first|second|third|refused\n")
+        Usage => print("[blk_probe] FAIL: usage: blk_probe first|second|third|fourth|refused\n")
         NoCap(what) => print("[blk_probe] FAIL: no {what} capability\n")
         Call(what, errno) => print("[blk_probe] FAIL: {what}: {errno.name()}\n")
         AssignTimeout => print("[blk_probe] FAIL: the previous owner never left\n")
-        Kind(kind) => print("[blk_probe] FAIL: a device of kind {kind}, not a virtio disk\n")
-        Map(why) => print("[blk_probe] FAIL: {why.name()}\n")
-        Up(why) => print("[blk_probe] FAIL: {why.name()}\n")
+        Open(why) => print("[blk_probe] FAIL: {why.name()}\n")
         Read(why) => print("[blk_probe] FAIL: a read: {why}\n")
         Frozen => print("[blk_probe] FAIL: the queue was not frozen\n")
         Record => print("[blk_probe] FAIL: the record holds no frozen queue\n")
-        Adopt(why) => print("[blk_probe] FAIL: not adopted: {why.name()}\n")
-        NotReset(s) => print("[blk_probe] FAIL: device_status {s}: the disk was not reset\n")
-        WasReset(s) => print("[blk_probe] FAIL: device_status {s}: the frozen disk was reset\n")
+        Adopted => print("[blk_probe] FAIL: a record of other memory was adopted\n")
+        NotAdopted(why) => print("[blk_probe] FAIL: not adopted: {why}\n")
+        NotReset => print("[blk_probe] FAIL: the disk was not reset\n")
+        WasReset => print("[blk_probe] FAIL: the frozen disk was reset\n")
         Wait(path) => print("[blk_probe] FAIL: {path} never appeared\n")
         Allowed(what) => print("[blk_probe] FAIL: {what} was allowed\n")
 
@@ -108,44 +121,41 @@ fn await_file(path: StrView) -> Result<(), ProbeError>
     if await_path(path) then Ok(()) else Err(ProbeError.Wait(path))
 
 # The disk is this process's, once its owner has left: its boot record.
-fn take_disk(role: StrView, device: @CapHandle) -> Result<DriverBoot, ProbeError>
-    let at: u64 = match assign_retrying(device, DeviceScope.Class(DeviceClass.Block))
-        Ok(va) => va
+fn assigned(device: @CapHandle) -> Result<DriverBoot, ProbeError>
+    match assign_retrying(device, DeviceScope.Class(DeviceClass.Block))
+        Ok(va) => Ok(*driver_boot_at(va))
         Err(why) =>
             match why
-                Refused(e) => return Err(ProbeError.Call("device_assign", e))
-                Timeout => return Err(ProbeError.AssignTimeout)
-    let boot: DriverBoot = *driver_boot_at(at)
-    if boot.kind != BLOCK_KIND_VIRTIO
-        return Err(ProbeError.Kind(boot.kind))
+                Refused(e) => Err(ProbeError.Call("device_assign", e))
+                Timeout => Err(ProbeError.AssignTimeout)
+
+fn say_owner(role: StrView)
     let pid: i32 = process_id()
     print("[blk_probe] {role}: pid {pid} owns the disk\n")
-    Ok(boot)
 
-fn mapped(boot: @DriverBoot) -> Result<PciDisk, ProbeError>
-    match PciDisk.map(boot)
-        Ok(hw) => Ok(hw)
-        Err(why) => Err(ProbeError.Map(why))
+fn brought_up(boot: @DriverBoot) -> Result<Drive, ProbeError>
+    match drive_up(boot, ARENA_RUNS)
+        Ok(drive) => Ok(drive)
+        Err(why) => Err(ProbeError.Open(why))
 
-fn brought_up(boot: @DriverBoot) -> Result<VirtioBlk<PciDisk>, ProbeError>
-    match blk_up<PciDisk>(mapped(boot)?, ARENA_RUNS)
-        Ok(disk) => Ok(disk)
-        Err(why) => Err(ProbeError.Up(why))
+# Whether this owner found the disk running: one that was reset is not.
+fn running(boot: @DriverBoot) -> Result<bool, ProbeError>
+    match drive_running(boot)
+        Ok(on) => Ok(on)
+        Err(why) => Err(ProbeError.Open(why))
 
-# device_status as this owner found it: 0 for a disk that was reset.
-fn status_found(boot: @DriverBoot) -> Result<u8, ProbeError>
-    let hw: PciDisk = mapped(boot)?
-    Ok(hw.status())
+fn micros_since(start: Instant) -> i64
+    (Instant.now().nanos - start.nanos) / NANOS_PER_US
 
 # PROBE_SECTOR, read by a request this process sleeps for.
-fn read_sector(disk: @&VirtioBlk<PciDisk>) -> Result<[SECTOR_BYTES]u8, ProbeError>
+fn sector_of<Q: DiskQueue>(disk: @&Disk<Q>) -> Result<[SECTOR_BYTES]u8, ProbeError>
     let slot = match disk.take()
         Some(s) => s
         None => return Err(ProbeError.Read("no slot is free"))
     match disk.submit_read(slot, PROBE_SECTOR, SECTOR_BYTES)
         Ok(_) => disk.kick()
         Err(why) => return Err(ProbeError.Read(why.name()))
-    let done: Completion = woken(disk)?
+    let done: Completion = woken<Q>(disk)?
     match done.result
         Ok(_) => pass
         Err(why) => return Err(ProbeError.Read(why.name()))
@@ -159,7 +169,7 @@ fn read_sector(disk: @&VirtioBlk<PciDisk>) -> Result<[SECTOR_BYTES]u8, ProbeErro
 
 # The request in flight, once the disk's interrupt or an earlier finish
 # says it is done. A sleep that times out does not count.
-fn woken(disk: @&VirtioBlk<PciDisk>) -> Result<Completion, ProbeError>
+fn woken<Q: DiskQueue>(disk: @&Disk<Q>) -> Result<Completion, ProbeError>
     for _ in 0..READ_PARKS
         let why: Wake = match disk.park(PARK_MS)
             Ok(w) => w
@@ -175,49 +185,65 @@ fn woken(disk: @&VirtioBlk<PciDisk>) -> Result<Completion, ProbeError>
             None => pass
     Err(ProbeError.Read("it raised no interrupt"))
 
-# Read the script's line off the disk and print it.
-fn read_line(role: StrView, disk: @&VirtioBlk<PciDisk>) -> Result<(), ProbeError>
-    let sector: [SECTOR_BYTES]u8 = read_sector(disk)?
-    let text: StrView = strview_from_bytes(@sector)
+fn read_sector(drive: @&Drive) -> Result<[SECTOR_BYTES]u8, ProbeError>
+    match @&*drive
+        Virtio(d) => sector_of<VirtioPci>(d)
+        Nvme(d) => sector_of<NvmePci>(d)
+        Ahci(d) => sector_of<AhciPci>(d)
+
+# Print the script's line, read off the disk.
+fn say_line(role: StrView, sector: @[SECTOR_BYTES]u8)
+    let text: StrView = strview_from_bytes(sector)
     print("[blk_probe] {role}: read '{text.take(text.find_byte('\n'))}'\n")
-    Ok(())
 
 fn first() -> Result<(), ProbeError>
     let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
-    let boot: DriverBoot = take_disk("first", @device)?
-    var disk: VirtioBlk<PciDisk> = brought_up(@boot)?
-    read_line("first", @&disk)?
+    let boot: DriverBoot = assigned(@device)?
+    say_owner("first")
+    var drive: Drive = brought_up(@boot)?
+    let sector: [SECTOR_BYTES]u8 = read_sector(@&drive)?
+    say_line("first", @sector)
     post(READ_PATH)?
     loop
-        read_sector(@&disk)?
+        read_sector(@&drive)?
 
 fn second() -> Result<(), ProbeError>
     let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
     await_file(READ_PATH)?
-    let boot: DriverBoot = take_disk("second", @device)?
-    let status: u8 = status_found(@boot)?
-    if status != 0
-        return Err(ProbeError.NotReset(status))
-    var disk: VirtioBlk<PciDisk> = brought_up(@boot)?
-    read_line("second", @&disk)?
-    let frozen: BlkFrozen = match disk.freeze()
+    let boot: DriverBoot = assigned(@device)?
+    say_owner("second")
+    if running(@boot)?
+        return Err(ProbeError.NotReset)
+    var drive: Drive = brought_up(@boot)?
+    let sector: [SECTOR_BYTES]u8 = read_sector(@&drive)?
+    say_line("second", @sector)
+    give_up("second", @device, @&drive, FROZEN_PATH)?
+    await_file(TAKEN_PATH)?
+    expect_let_go(@boot, @drive)
+
+# Freeze the disk and leave its record at `path`.
+fn give_up(
+    role: StrView, device: @CapHandle, drive: @&Drive, path: StrView,
+) -> Result<(), ProbeError>
+    let start: Instant = Instant.now()
+    let frozen: BlkFrozen = match drive.freeze()
         Ok(f) => f
         Err(_) => return Err(ProbeError.Frozen)
-    match device_freeze(@device, DeviceScope.Class(DeviceClass.Block))
+    match device_freeze(device, DeviceScope.Class(DeviceClass.Block))
         Ok(_) => pass
         Err(e) => return Err(ProbeError.Call("device_freeze", e))
-    leave_record(@frozen)?
-    await_file(TAKEN_PATH)?
-    expect_let_go(@boot, @disk.hw)
+    let spent: i64 = micros_since(start)
+    print("[blk_probe] {role}: froze the disk in {spent} us\n")
+    leave_record(path, @frozen)
 
-# Write `f` where third looks for it.
-fn leave_record(f: @BlkFrozen) -> Result<(), ProbeError>
+# Write `f` where its next owner looks for it.
+fn leave_record(path: StrView, f: @BlkFrozen) -> Result<(), ProbeError>
     var room: [SNAPSHOT_BYTES]u8 = [0; SNAPSHOT_BYTES]
     let buf: [u8] = @room
     let len: i64 = match snapshot_of(buf, f)
         Ok(n) => n
         Err(_) => return Err(ProbeError.Frozen)
-    match write_file(FROZEN_PATH, strview_from_bytes(buf[0..len]))
+    match write_file(path, strview_from_bytes(buf[0..len]))
         Ok(_) => Ok(())
         Err(e) => Err(ProbeError.Call("write", e))
 
@@ -226,19 +252,19 @@ fn snapshot_of(buf: [u8], f: @BlkFrozen) -> Result<i64, SnapError>
     blk_frozen_write(@&w, f)?
     w.finish()
 
-fn read_record() -> Result<BlkFrozen, ProbeError>
-    let text: String = match read_file(FROZEN_PATH)
+fn read_record(path: StrView) -> Result<BlkFrozen, ProbeError>
+    let text: String = match read_file(path)
         Ok(t) => t
         Err(e) => return Err(ProbeError.Call("read", e))
     match blk_frozen_of(span_from_strview(text.as_view()))
         Ok(f) => Ok(f)
         Err(_) => Err(ProbeError.Record)
 
-# The disk went to third, though this process still holds its handles: the
+# The disk went to another, though this process still holds its handles: the
 # registers it had mapped are gone, and neither they nor a DMA run come back.
-fn expect_let_go(boot: @DriverBoot, disk: @PciDisk) -> Result<(), ProbeError>
+fn expect_let_go(boot: @DriverBoot, drive: @Drive) -> Result<(), ProbeError>
     # The kernel copies the byte, and finds no page there: EFAULT.
-    let registers: StrView = strview_from_bytes(disk.registers())
+    let registers: StrView = strview_from_bytes(drive.registers())
     match write_file(STALE_PATH, registers)
         Ok(_) => return Err(ProbeError.Allowed("a former owner's register mapping"))
         Err(e) => print("[blk_probe] former owner's registers: {e.name()}\n")
@@ -250,20 +276,74 @@ fn expect_let_go(boot: @DriverBoot, disk: @PciDisk) -> Result<(), ProbeError>
         Err(_) => print("[blk_probe] former owner's drv_dma_alloc: refused\n")
     Ok(())
 
+# A disk taken from its frozen owner, and how long that took: until the
+# kernel gave it, until its driver ran, and until it had read a sector.
+struct TakenDisk
+    boot: DriverBoot
+    drive: Drive
+    how: Takeover
+    sector: [SECTOR_BYTES]u8
+    given_us: i64
+    driven_us: i64
+    read_us: i64
+
+fn take_frozen(device: @CapHandle, left: @BlkFrozen) -> Result<TakenDisk, ProbeError>
+    let start: Instant = Instant.now()
+    let boot: DriverBoot = assigned(device)?
+    let given: i64 = micros_since(start)
+    if not running(@boot)?
+        return Err(ProbeError.WasReset)
+    let taken: TakenDrive = match drive_take_over(@boot, left, ARENA_RUNS)
+        Ok(t) => t
+        Err(why) => return Err(ProbeError.Open(why))
+    let driven: i64 = micros_since(start)
+    var drive: Drive = taken.drive
+    let sector: [SECTOR_BYTES]u8 = read_sector(@&drive)?
+    Ok(TakenDisk {
+        boot: boot, drive: drive, how: taken.how, sector: sector, given_us: given,
+        driven_us: driven - given, read_us: micros_since(start) - driven,
+    })
+
+fn say_taken(role: StrView, what: StrView, t: @TakenDisk)
+    say_owner(role)
+    let all: i64 = t.given_us + t.driven_us + t.read_us
+    var line: String = string_new()
+    format_into(@&line, "[blk_probe] {role}: {what} the disk in {all} us: given {t.given_us}, ")
+    format_into(@&line, "driven {t.driven_us}, read {t.read_us}\n")
+    let text: StrView = line.as_view()
+    print("{text}")
+    say_line(role, @t.sector)
+
 fn third() -> Result<(), ProbeError>
     let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
     await_file(FROZEN_PATH)?
-    let boot: DriverBoot = take_disk("third", @device)?
-    let status: u8 = status_found(@boot)?
-    if not status_driver_ok(status)
-        return Err(ProbeError.WasReset(status))
-    let left: BlkFrozen = read_record()?
-    var disk: VirtioBlk<PciDisk> = match blk_adopt<PciDisk>(mapped(@boot)?, @left)
-        Ok(d) => d
-        Err(why) => return Err(ProbeError.Adopt(why))
-    read_line("third", @&disk)?
+    let left: BlkFrozen = read_record(FROZEN_PATH)?
+    var t: TakenDisk = take_frozen(@device, @left)?
+    match t.how
+        Adopted => say_taken("third", "adopted", @t)
+        Reset(why) => return Err(ProbeError.NotAdopted(why.name()))
     post(TAKEN_PATH)?
+    give_up("third", @device, @&t.drive, FROZEN_AGAIN_PATH)?
+    idle()
+
+# The record of a driver whose arena is not where it was: what a swap falls
+# back to when the two sides do not agree.
+fn fourth() -> Result<(), ProbeError>
+    let device: CapHandle = seed(CAP_TYPE_DEVICE, "device")?
+    await_file(FROZEN_AGAIN_PATH)?
+    var left: BlkFrozen = read_record(FROZEN_AGAIN_PATH)?
+    left.arena.runs[0].iova += ARENA_MOVED_BY
+    let t: TakenDisk = take_frozen(@device, @left)?
+    match t.how
+        Adopted => return Err(ProbeError.Adopted)
+        Reset(why) =>
+            say_taken("fourth", "reset", @t)
+            print("[blk_probe] fourth: the record was refused: {why.name()}\n")
     print("[blk_probe] done\n")
+    idle()
+
+# Keep what this process holds; it never returns.
+fn idle() -> Result<(), ProbeError>
     loop
         sleep_ms(IDLE_MS)
 
@@ -293,6 +373,7 @@ fn run(args: Span<StrView>) -> Result<(), ProbeError>
         "first" => first()
         "second" => second()
         "third" => third()
+        "fourth" => fourth()
         "refused" => if args.len < 3 then Err(ProbeError.Usage) else refused(args[2])
         _ => Err(ProbeError.Usage)
 

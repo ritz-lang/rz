@@ -1,0 +1,523 @@
+# The NVMe driver against a controller that is plain memory
+# (support/fake_nvme.ritz): bring-up, requests, what a completion is trusted
+# for, waiting, and a controller handed from one driver to the next.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import blockdrv.arena { RUN_SLOTS, SLOT_BYTES }
+import blockdrv.blk_hw { Wake }
+import blockdrv.blk_snapshot { blk_frozen_of, blk_frozen_write }
+import blockdrv.disk { Completion, SECTOR_BYTES, Slot, SubmitError }
+import blockdrv.frozen { AhciRecord, BlkFrozen, NvmeRecord, QueueRecord }
+import blockdrv.nvme_bringup { nvme_adopt, nvme_running, nvme_take_over, nvme_up }
+import blockdrv.nvme_queue { NvmeQueue }
+import blockdrv.nvme_regs { CC_RUNNING, CSTS_CFS, CSTS_RDY, REG_CC }
+import blockdrv.takeover { Taken }
+import test.support.fake_nvme { FakeNvme, NVME_BYTES, NvmeDriver, NvmeHw, fake_nvme }
+
+const RUNS: i64 = 2
+const PAGE: i64 = 4096
+
+[[test_helper]]
+fn up(dev: @&FakeNvme) -> NvmeDriver
+    var d = nvme_up<NvmeHw>(dev.plug(), RUNS).unwrap()
+    d.activate()
+    d
+
+fn up_failure(dev: @&FakeNvme) -> StrView
+    match nvme_up<NvmeHw>(dev.plug(), RUNS)
+        Ok(_) => "up"
+        Err(why) => why.name()
+
+fn submitted(r: Result<(), SubmitError>) -> StrView
+    match r
+        Ok(_) => "submitted"
+        Err(why) => why.name()
+
+fn result_name(c: Completion) -> StrView
+    match c.result
+        Ok(_) => "done"
+        Err(why) => why.name()
+
+# A slot with a read of `bytes` at `sector` in flight.
+[[test_helper]]
+fn reading(d: @&NvmeDriver, sector: u64, bytes: i64) -> Slot
+    let s: Slot = d.take().unwrap()
+    assert d.submit_read(s, sector, bytes).is_ok(), "the read is submitted"
+    s
+
+# The request in flight, done by the device and reaped.
+[[test_helper]]
+fn finished(dev: @&FakeNvme, d: @&NvmeDriver) -> Completion
+    d.kick()
+    dev.finish_all()
+    d.wait().unwrap()
+
+# How a park on `d` ends.
+[[test_helper]]
+fn parked(d: @&NvmeDriver) -> Wake
+    match d.park(1000)
+        Ok(why) => return why
+        Err(_) =>
+            assert false, "the wait is allowed"
+    Wake.Timeout
+
+# ============================================================================
+# Bringing up
+# ============================================================================
+
+[[test]]
+fn test_up_resets_the_controller_and_starts_it() -> i32
+    var dev = fake_nvme()
+    let d = up(@&dev)
+    assert dev.resets == 1, "one reset"
+    assert dev.cc == CC_RUNNING, "enabled"
+    assert d.sectors() == (NVME_BYTES / SECTOR_BYTES) as u64, "the size"
+    assert d.depth() == RUNS * RUN_SLOTS, "a request a slot"
+    assert d.request_max() == SLOT_BYTES, "MDTS is past a slot"
+    assert dev.memory.runs.len == RUNS + 1, "the arena and the queues"
+    0
+
+[[test]]
+fn test_running_is_from_bring_up_to_reset() -> i32
+    var dev = fake_nvme()
+    var hw = dev.plug()
+    assert not nvme_running<NvmeHw>(@&hw), "never started"
+    up(@&dev)
+    assert nvme_running<NvmeHw>(@&hw), "brought up"
+    hw.wr(REG_CC, 0)
+    assert not nvme_running<NvmeHw>(@&hw), "reset"
+    0
+
+[[test]]
+fn test_depth_is_one_less_than_the_queue() -> i32
+    var dev = fake_nvme()
+    dev.mqes = 7
+    assert up(@&dev).depth() == 7, "eight entries"
+    0
+
+[[test]]
+fn test_up_refuses_a_controller_it_cannot_drive() -> i32
+    var stuck = fake_nvme()
+    stuck.stuck = true
+    stuck.csts = CSTS_RDY
+    assert up_failure(@&stuck).eq("the device did not reset"), "RDY never clears"
+    var failing = fake_nvme()
+    failing.fails_start = true
+    assert up_failure(@&failing).eq("the device failed as it started"), "CFS"
+    var deaf = fake_nvme()
+    deaf.deaf = true
+    assert up_failure(@&deaf).eq("the device did not do a bring-up command"), "no answer"
+    var other = fake_nvme()
+    other.css = 0x40
+    assert up_failure(@&other).eq("the features were refused"), "no NVM command set"
+    var short = fake_nvme()
+    short.window -= 4
+    assert up_failure(@&short).eq("no request queue"), "a doorbell is past the window"
+    var one = fake_nvme()
+    one.mqes = 0
+    assert up_failure(@&one).eq("no request queue"), "a queue that is always full"
+    var vector = fake_nvme()
+    vector.refuse_vector = true
+    assert up_failure(@&vector).eq("the interrupt vector was refused"), "the vector"
+    var poor = fake_nvme()
+    poor.memory.refuse = true
+    assert up_failure(@&poor).eq("a DMA run was refused"), "no memory"
+    0
+
+[[test]]
+fn test_up_takes_the_first_namespace_it_can_drive() -> i32
+    var later = fake_nvme()
+    later.present = 3
+    var d = up(@&later)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    assert later.pending[0].nsid == 3, "requests name it"
+    var far = fake_nvme()
+    far.present = 9
+    assert up_failure(@&far).eq("the controller has no disk to drive"), "past those tried"
+    var few = fake_nvme()
+    few.namespaces = 1
+    few.present = 2
+    assert up_failure(@&few).eq("the controller has no disk to drive"), "past the last"
+    var sealed = fake_nvme()
+    sealed.metadata = 8
+    assert up_failure(@&sealed).eq("the controller has no disk to drive"), "metadata"
+    var large = fake_nvme()
+    large.block_shift = 13
+    assert up_failure(@&large).eq("the controller has no disk to drive"), "8 KiB blocks"
+    0
+
+[[test]]
+fn test_request_max_follows_mdts() -> i32
+    let mdts: []u8 = [0, 1, 5, 6, 255]
+    let most: []i64 = [SLOT_BYTES, 2 * PAGE, 32 * PAGE, SLOT_BYTES, SLOT_BYTES]
+    for i in 0..5
+        var dev = fake_nvme()
+        dev.mdts = mdts[i]
+        assert up(@&dev).request_max() == most[i], "the device's limit or a slot"
+    0
+
+# ============================================================================
+# Requests
+# ============================================================================
+
+# Write `bytes` at `sector`, see the disk hold them and nothing else, and
+# read them back.
+[[test_helper]]
+fn assert_round_trip(dev: @&FakeNvme, d: @&NvmeDriver, sector: i64, bytes: i64)
+    let w: Slot = d.take().unwrap()
+    let out: [u8] = d.data(w).unwrap()
+    for i in 0..bytes
+        out[i] = (i / 251 + i) as u8 | 1
+    assert d.submit_write(w, sector as u64, bytes).is_ok(), "the write is submitted"
+    assert finished(dev, d).result.is_ok(), "the write is done"
+    let at: i64 = sector * SECTOR_BYTES
+    assert dev.disk[at - 1] == 0 and dev.disk[at + bytes] == 0, "nothing beside it"
+    for i in 0..bytes
+        assert dev.disk[at + i] == ((i / 251 + i) as u8 | 1), "each byte is on the disk"
+    d.data(w).unwrap().fill(0)
+    assert d.submit_read(w, sector as u64, bytes).is_ok(), "the read is submitted"
+    assert finished(dev, d).result.is_ok(), "the read is done"
+    let back: [u8] = d.data(w).unwrap()
+    for i in 0..bytes
+        assert back[i] == ((i / 251 + i) as u8 | 1), "each byte is read back"
+    d.release(w)
+
+# One page, two, and a list of the rest: the three ways a command names
+# its data.
+[[test]]
+fn test_a_request_of_every_length_goes_there_and_back() -> i32
+    let lengths: []i64 = [512, PAGE, PAGE + 512, 2 * PAGE, 2 * PAGE + 512, SLOT_BYTES]
+    for bytes in lengths
+        var dev = fake_nvme()
+        var d = up(@&dev)
+        # Not slot 0, so a list or a page of another slot is seen.
+        let _held: Slot = d.take().unwrap()
+        assert_round_trip(@&dev, @&d, 24, bytes)
+    0
+
+[[test]]
+fn test_a_disk_of_4k_blocks_is_asked_for_whole_ones() -> i32
+    var dev = fake_nvme()
+    dev.block_shift = 12
+    var d = up(@&dev)
+    assert d.sectors() == (NVME_BYTES / SECTOR_BYTES) as u64, "still 512-byte sectors"
+    assert_round_trip(@&dev, @&d, 24, 3 * PAGE)
+    let s: Slot = d.take().unwrap()
+    let blocks: StrView = "not whole blocks of the disk"
+    assert submitted(d.submit_read(s, 1, PAGE)).eq(blocks), "starts inside a block"
+    assert submitted(d.submit_read(s, 8, SECTOR_BYTES)).eq(blocks), "ends inside one"
+    0
+
+[[test]]
+fn test_completions_name_their_requests_in_any_order() -> i32
+    var dev = fake_nvme()
+    var d = up(@&dev)
+    for i in 0..3
+        dev.put(i * SECTOR_BYTES, i as u8 + 1)
+        reading(@&d, i as u64, SECTOR_BYTES)
+    assert dev.waiting() == 0, "told of nothing before a kick"
+    d.kick()
+    assert dev.waiting() == 3 and dev.doorbells == 1, "one doorbell for three"
+    for n in [2, 0, 0]
+        dev.finish(n)
+    for sector in [2, 0, 1]
+        let done: Completion = d.wait().unwrap()
+        assert done.request.sector == sector as u64, "in the order they finished"
+        assert d.data(done.slot).unwrap()[0] == sector as u8 + 1, "with their data"
+        d.release(done.slot)
+    0
+
+[[test]]
+fn test_the_queues_wrap_at_full_depth() -> i32
+    var dev = fake_nvme()
+    dev.mqes = 7
+    var d = up(@&dev)
+    for round in 0..20
+        for i in 0..7
+            reading(@&d, i as u64, SECTOR_BYTES)
+        d.kick()
+        dev.finish_all()
+        for i in 0..7
+            let done: Completion = d.wait().unwrap()
+            assert done.request.sector == i as u64, "each once"
+            d.release(done.slot)
+    assert dev.overruns == 0, "no completion over one still held"
+    0
+
+[[test]]
+fn test_completions_are_given_back_once_drained() -> i32
+    var dev = fake_nvme()
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    let _done: Completion = finished(@&dev, @&d)
+    assert not dev.drained(), "not one doorbell a completion"
+    assert d.reap().unwrap().is_none(), "nothing more"
+    assert dev.drained(), "given back"
+    0
+
+[[test]]
+fn test_a_status_is_told_apart() -> i32
+    let cases: []u16 = [0, 1, 0x281, 0x80]
+    let names: []StrView = [
+        "done", "the device does not support the request", "the device reported an I/O error",
+        "the device wrote an unknown status",
+    ]
+    for i in 0..4
+        var dev = fake_nvme()
+        dev.answer = cases[i]
+        var d = up(@&dev)
+        reading(@&d, 0, SECTOR_BYTES)
+        assert result_name(finished(@&dev, @&d)).eq(names[i]), "the status"
+    0
+
+[[test]]
+fn test_a_completion_of_nothing_stops_the_driver() -> i32
+    for cid in [5, 60, 0xFFFF]
+        var dev = fake_nvme()
+        var d = up(@&dev)
+        reading(@&d, 0, SECTOR_BYTES)
+        d.kick()
+        dev.report(cid as u16, 0)
+        assert d.reap().is_err(), "the completion is refused"
+        let s: Slot = d.take().unwrap()
+        let after: StrView = submitted(d.submit_read(s, 0, SECTOR_BYTES))
+        assert after.eq("the device broke its queue"), "stopped"
+    0
+
+[[test]]
+fn test_flush_reaches_a_disk_with_a_cache() -> i32
+    var dev = fake_nvme()
+    var d = up(@&dev)
+    let s: Slot = d.take().unwrap()
+    assert d.submit_flush(s).is_ok(), "the flush is submitted"
+    assert finished(@&dev, @&d).result.is_ok(), "the flush is done"
+    assert dev.flushes == 1, "the device flushed"
+    var plain = fake_nvme()
+    plain.cached = false
+    assert not up(@&plain).caches_writes(), "no cache to flush"
+    0
+
+[[test]]
+fn test_a_write_protected_namespace_takes_no_writes() -> i32
+    var dev = fake_nvme()
+    dev.locked = true
+    var d = up(@&dev)
+    let s: Slot = d.take().unwrap()
+    assert submitted(d.submit_write(s, 0, SECTOR_BYTES)).eq("the disk is read-only"), "refused"
+    0
+
+# ============================================================================
+# Waiting
+# ============================================================================
+
+[[test]]
+fn test_a_parked_driver_is_woken_by_a_completion() -> i32
+    var dev = fake_nvme()
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    assert parked(@&d) == Wake.Interrupt, "the device interrupts"
+    assert parked(@&d) == Wake.Finished, "no sleep with one to take"
+    assert dev.parks == 1, "slept once"
+    0
+
+[[test]]
+fn test_a_controller_that_fails_stops_the_driver() -> i32
+    var dev = fake_nvme()
+    dev.serve_on_park = false
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    dev.csts = CSTS_RDY | CSTS_CFS
+    assert d.wait().is_err(), "the wait ends"
+    assert dev.parks == 1, "at the first park that times out"
+    0
+
+[[test]]
+fn test_a_slow_controller_is_waited_for() -> i32
+    var dev = fake_nvme()
+    dev.serve_on_park = false
+    var d = up(@&dev)
+    reading(@&d, 0, SECTOR_BYTES)
+    d.kick()
+    assert parked(@&d) == Wake.Timeout, "nothing yet"
+    assert d.reap().unwrap().is_none(), "it has not failed"
+    dev.finish_all()
+    assert d.wait().unwrap().result.is_ok(), "done in the end"
+    0
+
+# ============================================================================
+# From one driver to the next
+# ============================================================================
+
+# A driver that has done `reads` reads and one write.
+[[test_helper]]
+fn used(dev: @&FakeNvme, reads: i64) -> NvmeDriver
+    var d = up(dev)
+    let w: Slot = d.take().unwrap()
+    assert d.submit_write(w, 9, SECTOR_BYTES).is_ok(), "a write"
+    d.release(finished(dev, @&d).slot)
+    for _ in 0..reads
+        reading(@&d, 0, SECTOR_BYTES)
+        d.release(finished(dev, @&d).slot)
+    d
+
+fn nvme_of(f: @BlkFrozen) -> NvmeRecord
+    match f.queue
+        Nvme(r) => r
+        Virtio | Ahci => unreachable("an NVMe disk was frozen")
+
+# `f`, its queues as `r` has them.
+fn bearing(f: @BlkFrozen, r: NvmeRecord) -> BlkFrozen
+    BlkFrozen { arena: f.arena, writes: f.writes, queue: QueueRecord.Nvme(r) }
+
+fn refusal(dev: @&FakeNvme, f: @BlkFrozen) -> StrView
+    match nvme_adopt<NvmeHw>(dev.plug(), f)
+        Ok(_) => "adopted"
+        Err(why) => why.name()
+
+# Why `f` is refused once its queues are as `r` has them.
+fn refused_with(dev: @&FakeNvme, f: @BlkFrozen, r: NvmeRecord) -> StrView
+    let other: BlkFrozen = bearing(f, r)
+    match nvme_adopt<NvmeHw>(dev.plug(), @other)
+        Ok(_) => "adopted"
+        Err(why) => why.name()
+
+# `f` as its successor reads it.
+[[test_helper]]
+fn carried(f: @BlkFrozen) -> BlkFrozen
+    var room: [512]u8 = [0; 512]
+    let buf: [u8] = @room
+    var w: SnapWriter = snap_writer(buf, 0).unwrap()
+    assert blk_frozen_write(@&w, f).is_ok(), "the record fits"
+    let len: i64 = w.finish().unwrap()
+    blk_frozen_of(buf[0..len]).unwrap()
+
+# More reads than the admin and the I/O queues have entries, so every index
+# has wrapped and the tags have turned.
+[[test]]
+fn test_adopt_carries_on_without_a_reset() -> i32
+    for reads in [0, 5, 6, 7, 200]
+        var dev = fake_nvme()
+        dev.mqes = 7
+        var d = used(@&dev, reads)
+        let left: BlkFrozen = carried(@d.freeze().unwrap())
+        let runs: i64 = dev.memory.runs.len
+        var heir = nvme_adopt<NvmeHw>(dev.plug(), @left).unwrap()
+        assert dev.resets == 1, "no second reset"
+        assert dev.memory.runs.len == runs, "the same memory"
+        assert heir.writes() == 1, "the count of writes"
+        heir.activate()
+        assert_round_trip(@&dev, @&heir, 32, SLOT_BYTES)
+        for _ in 0..20
+            reading(@&heir, 0, SECTOR_BYTES)
+            heir.release(finished(@&dev, @&heir).slot)
+    0
+
+# Each adoption asks the controller what it is, on the admin queue.
+[[test]]
+fn test_a_disk_is_handed_on_many_times() -> i32
+    var dev = fake_nvme()
+    var before = used(@&dev, 1)
+    var left: BlkFrozen = before.freeze().unwrap()
+    for _ in 0..40
+        var d = nvme_adopt<NvmeHw>(dev.plug(), @left).unwrap()
+        reading(@&d, 0, SECTOR_BYTES)
+        d.release(finished(@&dev, @&d).slot)
+        left = d.freeze().unwrap()
+    assert dev.resets == 1, "never reset"
+    0
+
+[[test]]
+fn test_adopt_refuses_a_record_that_is_no_queue_of_its_own() -> i32
+    var dev = fake_nvme()
+    var before = used(@&dev, 3)
+    let good: BlkFrozen = before.freeze().unwrap()
+    let none: StrView = "the record describes no queue"
+    var r = nvme_of(@good)
+    r.entries = 2
+    assert refused_with(@&dev, @good, r).eq(none), "another size"
+    r = nvme_of(@good)
+    r.io.sq_tail = 128
+    assert refused_with(@&dev, @good, r).eq(none), "a tail past the queue"
+    r = nvme_of(@good)
+    r.io.cq_head = 128
+    assert refused_with(@&dev, @good, r).eq(none), "a head past the queue"
+    r = nvme_of(@good)
+    r.admin.phase = 2
+    assert refused_with(@&dev, @good, r).eq(none), "a tag of two bits"
+    r = nvme_of(@good)
+    r.control.virt += 8
+    assert refused_with(@&dev, @good, r).eq(none), "queues off a page"
+    r = nvme_of(@good)
+    r.nsid = 0
+    assert refused_with(@&dev, @good, r).eq(none), "no namespace"
+    let port = QueueRecord.Ahci(AhciRecord { port: 0 })
+    let other = BlkFrozen { arena: good.arena, writes: 0, queue: port }
+    assert refusal(@&dev, @other).eq(none), "another controller's"
+    assert refusal(@&dev, @good).eq("adopted"), "the record itself is good"
+    0
+
+[[test]]
+fn test_adopt_refuses_a_controller_the_record_does_not_describe() -> i32
+    var dev = fake_nvme()
+    var d = used(@&dev, 3)
+    let good: BlkFrozen = d.freeze().unwrap()
+    let moved: StrView = "the device runs another queue"
+    let busy: StrView = "the rings are not where the record says"
+    var r = nvme_of(@good)
+    r.control.iova += 4096
+    assert refused_with(@&dev, @good, r).eq(moved), "queues elsewhere"
+    var f: BlkFrozen = good
+    f.arena.runs[1].iova += 4096
+    assert refusal(@&dev, @f).eq(moved), "data elsewhere"
+    r = nvme_of(@good)
+    r.io.sq_tail += 1
+    assert refused_with(@&dev, @good, r).eq(busy), "a command it never read"
+    # Last of those that leave the record good: it asks the controller, which
+    # moves the admin queue on.
+    r = nvme_of(@good)
+    r.nsid = 2
+    assert refused_with(@&dev, @good, r).eq(moved), "another namespace"
+    dev.csts = CSTS_RDY | CSTS_CFS
+    assert refusal(@&dev, @good).eq("the device was reset"), "it failed"
+    dev.csts = 0
+    assert refusal(@&dev, @good).eq("the device was reset"), "it stopped"
+    0
+
+[[test]]
+fn test_adopt_refuses_a_record_older_than_the_queue() -> i32
+    var dev = fake_nvme()
+    var d = used(@&dev, 3)
+    let good: BlkFrozen = d.freeze().unwrap()
+    d.thaw()
+    reading(@&d, 0, SECTOR_BYTES)
+    let _done: Completion = finished(@&dev, @&d)
+    assert refusal(@&dev, @good).eq("the rings are not where the record says"), "a completion since"
+    0
+
+[[test]]
+fn test_take_over_resets_the_disk_when_the_record_is_refused() -> i32
+    var dev = fake_nvme()
+    var before = used(@&dev, 3)
+    let good: BlkFrozen = before.freeze().unwrap()
+    let kept: Taken<NvmeQueue<NvmeHw>> = nvme_take_over<NvmeHw>(dev.plug(), @good, RUNS).unwrap()
+    match kept.how
+        Adopted => pass
+        Reset =>
+            assert false, "a good record is adopted"
+    var r = nvme_of(@good)
+    r.io.sq_tail += 1
+    let bad: BlkFrozen = bearing(@good, r)
+    var taken: Taken<NvmeQueue<NvmeHw>> = nvme_take_over<NvmeHw>(dev.plug(), @bad, RUNS).unwrap()
+    match taken.how
+        Adopted =>
+            assert false, "a bad record is not"
+        Reset(why) =>
+            assert why.name().eq("the rings are not where the record says"), "and says why"
+    assert dev.resets == 2, "one reset more"
+    taken.disk.activate()
+    assert_round_trip(@&dev, @&taken.disk, 8, PAGE)
+    0

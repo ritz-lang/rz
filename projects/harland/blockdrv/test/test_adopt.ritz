@@ -1,19 +1,21 @@
 # A disk handed from one driver to the next: frozen, written as a record,
 # read back and adopted with no reset, or reset when the record is refused.
 
-import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.snapshot { SnapWriter, snap_writer }
 import blockdrv.blk_snapshot { TAG_VIRTIO_BLK, blk_frozen_of, blk_frozen_write }
-import blockdrv.blk_bringup { AdoptError, Taken, blk_adopt, blk_take_over, blk_up }
-import blockdrv.virtio_blk { BlkFrozen, SECTOR_BYTES, Slot, VirtioBlk }
-import test.support.fake_disk { FakeDisk, FakeHw, fake_disk }
+import blockdrv.blk_bringup { blk_adopt, blk_running, blk_take_over, blk_up }
+import blockdrv.disk { SECTOR_BYTES, Slot }
+import blockdrv.frozen { BlkFrozen, QueueRecord, VirtioRecord }
+import blockdrv.takeover { Taken }
+import blockdrv.virtio_blk { VirtioQueue }
+import test.support.fake_disk { FakeDisk, FakeDriver, FakeHw, fake_disk }
 
 const RUNS: i64 = 2
 
 # A driver that has done `reads` reads and one write.
 [[test_helper]]
-fn used(disk: @&FakeDisk, reads: i64) -> VirtioBlk<FakeHw>
+fn used(disk: @&FakeDisk, reads: i64) -> FakeDriver
     var d = blk_up<FakeHw>(disk.plug(), RUNS).unwrap()
     d.activate()
     let w: Slot = d.take().unwrap()
@@ -26,7 +28,7 @@ fn used(disk: @&FakeDisk, reads: i64) -> VirtioBlk<FakeHw>
 
 # The first byte of `sector`, read through `d`.
 [[test_helper]]
-fn read_byte(disk: @&FakeDisk, d: @&VirtioBlk<FakeHw>, sector: u64) -> u8
+fn read_byte(disk: @&FakeDisk, d: @&FakeDriver, sector: u64) -> u8
     let s: Slot = d.take().unwrap()
     assert d.submit_read(s, sector, SECTOR_BYTES).is_ok(), "the read is submitted"
     disk.finish_all()
@@ -37,12 +39,21 @@ fn read_byte(disk: @&FakeDisk, d: @&VirtioBlk<FakeHw>, sector: u64) -> u8
     got
 
 [[test_helper]]
-fn frozen(d: @&VirtioBlk<FakeHw>) -> BlkFrozen
+fn frozen(d: @&FakeDriver) -> BlkFrozen
     match d.freeze()
         Ok(f) => f
         Err(_) =>
             assert false, "an idle queue freezes"
             d.freeze().unwrap()
+
+fn queue_of(f: @BlkFrozen) -> VirtioRecord
+    match f.queue
+        Virtio(r) => r
+        Nvme | Ahci => unreachable("a virtio disk was frozen")
+
+# `f`, its queue as `r` has it.
+fn bearing(f: @BlkFrozen, r: VirtioRecord) -> BlkFrozen
+    BlkFrozen { arena: f.arena, writes: f.writes, queue: QueueRecord.Virtio(r) }
 
 fn refusal(disk: @&FakeDisk, f: @BlkFrozen) -> StrView
     match blk_adopt<FakeHw>(disk.plug(), f)
@@ -62,7 +73,7 @@ fn test_an_adopted_queue_carries_on_with_no_reset() -> i32
             assert why.name().eq(""), "adopted"
             blk_adopt<FakeHw>(disk.plug(), @f).unwrap()
     assert disk.resets == 1, "only the first driver's"
-    assert disk.runs.len == RUNS, "the same arena"
+    assert disk.memory.runs.len == RUNS, "the same arena"
     assert disk.doorbells == bells, "adopting asks the device for nothing"
     assert b.depth() == 60, "every slot is free"
     for _ in 0..300
@@ -75,7 +86,9 @@ fn test_a_successor_writes_nothing_until_it_is_activated() -> i32
     var disk = fake_disk()
     var a = used(@&disk, 0)
     let f = frozen(@&a)
-    var b = blk_adopt<FakeHw>(disk.plug(), @f).unwrap()
+    let hw: FakeHw = disk.plug()
+    assert blk_running<FakeHw>(@hw), "its last driver left it running"
+    var b = blk_adopt<FakeHw>(hw, @f).unwrap()
     let s: Slot = b.take().unwrap()
     assert b.submit_write(s, 0, SECTOR_BYTES).is_err(), "refused"
     assert b.writes() == f.writes, "the count is the record's"
@@ -141,17 +154,21 @@ fn test_a_record_the_device_does_not_bear_out_is_refused() -> i32
     var disk = fake_disk()
     var a = used(@&disk, 3)
     let good = frozen(@&a)
-    var f = good
-    f.entries = 128
+    let queue = queue_of(@good)
+    var r = queue
+    r.entries = 128
+    var f = bearing(@good, r)
     assert refusal(@&disk, @f).eq("the device runs another queue"), "another size"
     f = good
     f.arena.runs[0].iova += 4096
     assert refusal(@&disk, @f).eq("the device runs another queue"), "another address"
-    f = good
-    f.next_index += 1
+    r = queue
+    r.next_index += 1
+    f = bearing(@good, r)
     assert refusal(@&disk, @f).eq("the rings are not where the record says"), "another index"
-    f = good
-    f.features = good.features - 0x200
+    r = queue
+    r.features = queue.features - 0x200
+    f = bearing(@good, r)
     let other: StrView = "the record names features the device does not offer"
     assert refusal(@&disk, @f).eq(other), "other features"
     disk.unsteady = true
@@ -175,13 +192,14 @@ fn test_a_record_of_no_queue_is_refused_unread() -> i32
     var a = used(@&disk, 0)
     let good = frozen(@&a)
     let none: StrView = "the record describes no queue"
-    var f = good
-    f.entries = 2
-    assert refusal(@&disk, @f).eq(none), "no room for a request"
-    f.entries = 257
-    assert refusal(@&disk, @f).eq(none), "past the largest queue"
-    f = good
-    f.features = 0
+    for entries in [2, 257]
+        var r = queue_of(@good)
+        r.entries = entries as u16
+        let sized = bearing(@good, r)
+        assert refusal(@&disk, @sized).eq(none), "no room, or past the largest queue"
+    var plain = queue_of(@good)
+    plain.features = 0
+    var f = bearing(@good, plain)
     assert refusal(@&disk, @f).eq(none), "no virtio 1 queue"
     for count in [0, 4, -1]
         f = good
@@ -193,10 +211,13 @@ fn test_a_record_of_no_queue_is_refused_unread() -> i32
     f = good
     f.arena.runs[0].virt += 8
     assert refusal(@&disk, @f).eq(none), "a run off its page"
+    f = good
+    f.arena.runs[1].iova = 0xFFFF_FFFF_FFFF_F000
+    assert refusal(@&disk, @f).eq(none), "a run past the last address"
     0
 
 [[test_helper]]
-fn take_over(disk: @&FakeDisk, f: @BlkFrozen) -> Taken<FakeHw>
+fn take_over(disk: @&FakeDisk, f: @BlkFrozen) -> Taken<VirtioQueue<FakeHw>>
     match blk_take_over<FakeHw>(disk.plug(), f, RUNS)
         Ok(t) => t
         Err(_) =>
@@ -214,8 +235,9 @@ fn test_take_over_adopts_or_resets() -> i32
         Reset(_) =>
             assert false, "a good record is adopted"
     assert disk.resets == 1, "no reset"
-    var bad = good
-    bad.entries = 128
+    var r = queue_of(@good)
+    r.entries = 128
+    let bad = bearing(@good, r)
     var second = take_over(@&disk, @bad)
     match second.how
         Adopted =>
@@ -255,9 +277,10 @@ fn test_a_record_reads_back_whole() -> i32
     let f = frozen(@&a)
     var buf: [512]u8 = [0; 512]
     let back: BlkFrozen = blk_frozen_of(written(@buf, @f)).unwrap()
-    assert back.features == f.features, "features"
-    assert back.entries == f.entries, "entries"
-    assert back.next_index == 6, "six requests"
+    let queue = queue_of(@back)
+    assert queue.features == queue_of(@f).features, "features"
+    assert queue.entries == queue_of(@f).entries, "entries"
+    assert queue.next_index == 6, "six requests"
     assert back.writes == 1, "writes"
     assert back.arena.count == RUNS, "runs"
     for i in 0..RUNS

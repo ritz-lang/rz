@@ -1,0 +1,361 @@
+# nvme_bringup: an NVMe disk made ready to drive: the controller reset and
+# started with one I/O queue pair, or adopted as its last driver left it
+# (docs/STORAGE_SERVICE.md section 9.2).
+#
+# The queues and the PRP lists are a DMA run of their own beside the arena:
+#
+#   0       the admin submission queue
+#   4 KiB   the admin completion queue
+#   8 KiB   what Identify fills in
+#   12 KiB  the I/O completion queue
+#   16 KiB  the I/O submission queue
+#   24 KiB  a PRP list for each slot of the largest arena
+
+import ritzlib.cpu { cpu_relax }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import blockdrv.arena { Arena, SLOTS_MAX, SLOT_BYTES, arena_alloc, offset_by, plausible_run }
+import blockdrv.blk_hw { DeviceGrants, DeviceRegs, rd64, wr64 }
+import blockdrv.disk { Disk, DiskLimits, Media, WriteCache, disk_over }
+import blockdrv.frozen { BlkFrozen, NvmeRecord, RingRecord }
+import blockdrv.nvme_queue { NvmeQueue, PAGE_BYTES, PRP_LIST_BYTES, is_prp_list, write_prp_list }
+import blockdrv.nvme_regs {
+    CC_EN, CC_RUNNING, CSTS_CFS, CSTS_RDY, Capabilities, Command, QueuePair, REG_ACQ, REG_AQA,
+    REG_ASQ, REG_CAP, REG_CC, REG_CSTS, REG_GONE, command, ring_cq, ring_sq,
+}
+import blockdrv.takeover { AdoptError, Taken, Takeover, UpError }
+import nic.nic { DmaRun }
+
+const ADMIN_SQ_AT: u64 = 0
+const ADMIN_CQ_AT: u64 = 4096
+const IDENTIFY_AT: u64 = 8192
+const IO_CQ_AT: u64 = 12288
+const IO_SQ_AT: u64 = 16384
+const LISTS_AT: u64 = 24576
+const CONTROL_BYTES: u64 = LISTS_AT + SLOTS_MAX as u64 * PRP_LIST_BYTES
+
+const ADMIN_ENTRIES: u16 = 16
+# Past what the largest arena can have in flight.
+const IO_ENTRIES_MAX: i64 = 128
+# One request, and the entry that stays empty.
+const IO_ENTRIES_MIN: i64 = 2
+const ADMIN_QID: u64 = 0
+const IO_QID: u64 = 1
+
+# How long a bring-up command may take.
+const ADMIN_MS: i64 = 10_000
+
+# Admin commands (section 5).
+const ADMIN_CREATE_SQ: u16 = 0x01
+const ADMIN_CREATE_CQ: u16 = 0x05
+const ADMIN_IDENTIFY: u16 = 0x06
+const ADMIN_SET_FEATURES: u16 = 0x09
+const FEATURE_QUEUES: u32 = 0x07
+const QUEUE_CONTIGUOUS: u32 = 1
+const QUEUE_INTERRUPTS: u32 = 2
+const STATUS_INVALID_VECTOR: u16 = 0x108
+
+# Identify (section 5.15): what it is asked for, and where the answer has
+# what this driver reads.
+const CNS_NAMESPACE: u32 = 0
+const CNS_CONTROLLER: u32 = 1
+const IDENTIFY_BYTES: i64 = 4096
+const CONTROLLER_MDTS: i64 = 77
+const CONTROLLER_NN: i64 = 516
+const CONTROLLER_VWC: i64 = 525
+const VWC_PRESENT: u8 = 1
+const NAMESPACE_SIZE: i64 = 0
+const NAMESPACE_FLBAS: i64 = 26
+const NAMESPACE_ATTRIBUTES: i64 = 99
+const NAMESPACE_FORMATS: i64 = 128
+const WRITE_PROTECTED: u8 = 1
+const FORMAT_BYTES: i64 = 4
+const FORMAT_LBADS: i64 = 2          # a format's log2 of its block, after its metadata size
+
+const SECTOR_SHIFT: u8 = 9
+const PAGE_SHIFT: u8 = 12
+# A longer disk's sectors do not fit a u64 with room to add.
+const BLOCKS_MAX: u64 = 1 << 56
+
+# Namespaces looked at for a disk.
+const NAMESPACES_TRIED: u32 = 8
+
+fn pair(sq: DmaRun, cq: DmaRun, entries: u16, qid: u64, cap: Capabilities) -> QueuePair
+    QueuePair {
+        sq: sq, cq: cq, entries: entries, sq_bell: cap.sq_bell(qid), cq_bell: cap.cq_bell(qid),
+        sq_tail: 0, cq_head: 0, phase: 1,
+    }
+
+fn standing_at(q: QueuePair, r: RingRecord) -> QueuePair
+    var left: QueuePair = q
+    left.sq_tail = r.sq_tail
+    left.cq_head = r.cq_head
+    left.phase = r.phase
+    left
+
+fn admin_pair(control: DmaRun, cap: Capabilities) -> QueuePair
+    let sq: DmaRun = offset_by(control, ADMIN_SQ_AT)
+    pair(sq, offset_by(control, ADMIN_CQ_AT), ADMIN_ENTRIES, ADMIN_QID, cap)
+
+fn io_pair(control: DmaRun, entries: u16, cap: Capabilities) -> QueuePair
+    let sq: DmaRun = offset_by(control, IO_SQ_AT)
+    pair(sq, offset_by(control, IO_CQ_AT), entries, IO_QID, cap)
+
+# Wait until CSTS.RDY is `ready`, as long as the controller asks for.
+fn await_ready<R: DeviceRegs>(hw: @&R, ready: bool, ms: i64) -> bool
+    let until: i64 = hw.now_ms() + ms
+    loop
+        let status: u32 = hw.rd(REG_CSTS)
+        if status == REG_GONE
+            return false
+        if ((status & CSTS_RDY) != 0) == ready
+            return true
+        if (status & CSTS_CFS) != 0 and ready
+            return false
+        if hw.now_ms() >= until
+            return false
+        cpu_relax()
+
+# Stop the controller: it forgets its queues.
+fn reset<R: DeviceRegs>(hw: @&R, cap: Capabilities) -> Result<(), UpError>
+    let config: u32 = hw.rd(REG_CC)
+    if config == REG_GONE
+        return Err(UpError.Reset)
+    hw.wr(REG_CC, config - (config & CC_EN))
+    if await_ready<R>(hw, false, cap.ready_ms()) then Ok(()) else Err(UpError.Reset)
+
+fn queue_sizes() -> u32
+    let last: u32 = ADMIN_ENTRIES as u32 - 1
+    last << 16 | last
+
+fn start<R: DeviceRegs>(hw: @&R, admin: @QueuePair, cap: Capabilities) -> Result<(), UpError>
+    hw.wr(REG_AQA, queue_sizes())
+    wr64<R>(hw, REG_ASQ, admin.sq.iova)
+    wr64<R>(hw, REG_ACQ, admin.cq.iova)
+    hw.wr(REG_CC, CC_RUNNING)
+    if await_ready<R>(hw, true, cap.ready_ms()) then Ok(()) else Err(UpError.NeedsReset)
+
+# Do one admin command and wait for it: its status.
+fn admin<R: DeviceRegs>(hw: @&R, q: @&QueuePair, c: Command) -> Result<u16, UpError>
+    q.push(c)
+    ring_sq<R>(hw, q)
+    let until: i64 = hw.now_ms() + ADMIN_MS
+    loop
+        match q.next()
+            Some(done) =>
+                ring_cq<R>(hw, q)
+                return if done.cid == c.cid then Ok(done.status) else Err(UpError.Command)
+            None => pass
+        if hw.now_ms() >= until
+            return Err(UpError.Command)
+        cpu_relax()
+
+fn done_or(status: u16, why: UpError) -> Result<(), UpError>
+    if status == 0 then Ok(()) else Err(why)
+
+# What Identify says of `what`, IDENTIFY_BYTES the device may still write.
+fn identify<R: DeviceRegs>(
+    hw: @&R, q: @&QueuePair, control: DmaRun, what: u32, nsid: u32,
+) -> Result<[u8], UpError>
+    let page: DmaRun = offset_by(control, IDENTIFY_AT)
+    var c: Command = command(ADMIN_IDENTIFY, 0, nsid)
+    c.prp1 = page.iova
+    c.dw10 = what
+    done_or(admin<R>(hw, q, c)?, UpError.Command)?
+    Ok(span_from_ptr<u8>(page.virt as *u8, IDENTIFY_BYTES))
+
+# What the controller says of itself.
+struct ControllerFacts
+    request_max: i64
+    namespaces: u32
+    cache: WriteCache
+
+# The longest request for a controller's MDTS: a slot, or less when its
+# transfers are shorter.
+fn longest_request(mdts: u8) -> i64
+    if mdts == 0 or mdts >= 63 - PAGE_SHIFT
+        return SLOT_BYTES
+    let bytes: i64 = PAGE_BYTES << mdts
+    if bytes > SLOT_BYTES then SLOT_BYTES else bytes
+
+fn controller_facts<R: DeviceRegs>(
+    hw: @&R, q: @&QueuePair, control: DmaRun,
+) -> Result<ControllerFacts, UpError>
+    let page: [u8] = identify<R>(hw, q, control, CNS_CONTROLLER, 0)?
+    let cached: bool = (page[CONTROLLER_VWC] & VWC_PRESENT) != 0
+    Ok(ControllerFacts {
+        request_max: longest_request(page[CONTROLLER_MDTS]),
+        namespaces: endian_read_u32_le(page, CONTROLLER_NN),
+        cache: if cached then WriteCache.Back else WriteCache.Through,
+    })
+
+# A namespace's size and block from its Identify page, or None for one that
+# is absent, or whose blocks this driver cannot carry.
+fn namespace_limits(page: [u8], facts: ControllerFacts) -> Option<DiskLimits>
+    let blocks: u64 = endian_read_u64_le(page, NAMESPACE_SIZE)
+    if blocks == 0 or blocks > BLOCKS_MAX
+        return None
+    let flbas: u8 = page[NAMESPACE_FLBAS]
+    let format: i64 = (flbas & 0xF | flbas >> 1 & 0x30) as i64
+    let at: i64 = NAMESPACE_FORMATS + format * FORMAT_BYTES
+    let shift: u8 = page[at + FORMAT_LBADS]
+    if endian_read_u16_le(page, at) != 0 or shift < SECTOR_SHIFT or shift > PAGE_SHIFT
+        return None
+    let locked: bool = (page[NAMESPACE_ATTRIBUTES] & WRITE_PROTECTED) != 0
+    Some(DiskLimits {
+        sectors: blocks << (shift - SECTOR_SHIFT), request_max: facts.request_max,
+        block_bytes: 1 << shift, cache: facts.cache,
+        media: if locked then Media.ReadOnly else Media.Writable,
+    })
+
+struct Namespace
+    nsid: u32
+    limits: DiskLimits
+
+# The first namespace this driver can drive.
+fn find_namespace<R: DeviceRegs>(
+    hw: @&R, q: @&QueuePair, control: DmaRun,
+) -> Result<Namespace, UpError>
+    let facts: ControllerFacts = controller_facts<R>(hw, q, control)?
+    let there: u32 = facts.namespaces
+    for i in 0..(if there < NAMESPACES_TRIED then there else NAMESPACES_TRIED)
+        let nsid: u32 = i + 1
+        let page: [u8] = identify<R>(hw, q, control, CNS_NAMESPACE, nsid)?
+        match namespace_limits(page, facts)
+            Some(limits) => return Ok(Namespace { nsid: nsid, limits: limits })
+            None => pass
+    Err(UpError.NoDisk)
+
+# Create the I/O queues: the completion queue, on the device's interrupt,
+# then the submission queue that reports to it.
+fn create_io<R: DeviceRegs>(hw: @&R, q: @&QueuePair, io: @QueuePair) -> Result<(), UpError>
+    # One queue of each kind; the counts are one less than what is asked.
+    var ask: Command = command(ADMIN_SET_FEATURES, 0, 0)
+    ask.dw10 = FEATURE_QUEUES
+    done_or(admin<R>(hw, q, ask)?, UpError.Queue)?
+    let size: u32 = (io.entries as u32 - 1) << 16 | IO_QID as u32
+    var cq: Command = command(ADMIN_CREATE_CQ, 0, 0)
+    cq.prp1 = io.cq.iova
+    cq.dw10 = size
+    cq.dw11 = hw.queue_vector() as u32 << 16 | QUEUE_INTERRUPTS | QUEUE_CONTIGUOUS
+    let status: u16 = admin<R>(hw, q, cq)?
+    if status == STATUS_INVALID_VECTOR
+        return Err(UpError.Vector)
+    done_or(status, UpError.Queue)?
+    var sq: Command = command(ADMIN_CREATE_SQ, 0, 0)
+    sq.prp1 = io.sq.iova
+    sq.dw10 = size
+    sq.dw11 = IO_QID as u32 << 16 | QUEUE_CONTIGUOUS
+    done_or(admin<R>(hw, q, sq)?, UpError.Queue)
+
+# The controller's capabilities, for one this driver can drive through the
+# registers it was given.
+fn capabilities<R: DeviceRegs>(hw: @&R) -> Result<Capabilities, UpError>
+    let cap = Capabilities { bits: rd64<R>(hw, REG_CAP) }
+    if not cap.drivable()
+        return Err(UpError.Features)
+    if cap.entries_max() < IO_ENTRIES_MIN or cap.cq_bell(IO_QID) + 4 > hw.window()
+        return Err(UpError.Queue)
+    Ok(cap)
+
+fn io_entries(cap: Capabilities) -> u16
+    let most: i64 = cap.entries_max()
+    (if most > IO_ENTRIES_MAX then IO_ENTRIES_MAX else most) as u16
+
+# Whether the controller runs: false for one that was reset.
+pub fn nvme_running<R: DeviceRegs>(hw: @&R) -> bool
+    (hw.rd(REG_CSTS) & CSTS_RDY) != 0
+
+# Reset the disk on `hw` and bring it up over an arena of `runs` runs (1 to
+# ARENA_RUNS_MAX; more is taken as the most). It refuses writes until
+# activate().
+pub fn nvme_up<R: DeviceRegs + DeviceGrants>(
+    hw: R, runs: i64,
+) -> Result<Disk<NvmeQueue<R>>, UpError>
+    var h: R = hw
+    let cap: Capabilities = capabilities<R>(@&h)?
+    reset<R>(@&h, cap)?
+    let control: DmaRun = match h.dma_run(CONTROL_BYTES)
+        Ok(run) => run
+        Err(e) => return Err(UpError.Arena(e))
+    let arena: Arena = match arena_alloc<R>(@&h, runs)
+        Ok(a) => a
+        Err(e) => return Err(UpError.Arena(e))
+    for slot in 0..arena.slots()
+        write_prp_list(prp_list(control, slot), arena.data(slot))
+    var q: QueuePair = admin_pair(control, cap)
+    start<R>(@&h, @q, cap)?
+    let ns: Namespace = find_namespace<R>(@&h, @&q, control)?
+    let io: QueuePair = io_pair(control, io_entries(cap), cap)
+    create_io<R>(@&h, @&q, @io)?
+    Ok(over<R>(h, arena, control, q, io, ns, 0))
+
+fn prp_list(control: DmaRun, slot: i64) -> DmaRun
+    offset_by(control, LISTS_AT + slot as u64 * PRP_LIST_BYTES)
+
+# The driver over queues that are idle and running.
+fn over<R: DeviceRegs + DeviceGrants>(
+    hw: R, arena: Arena, control: DmaRun, q: QueuePair, io: QueuePair, ns: Namespace, writes: u64,
+) -> Disk<NvmeQueue<R>>
+    let queue = NvmeQueue<R> {
+        hw: hw, arena: arena, control: control, lists: prp_list(control, 0), admin: q, io: io,
+        nsid: ns.nsid, block_bytes: ns.limits.block_bytes, unrung: 0, taken: 0, quiet: false,
+    }
+    let depth: i64 = queue.depth()
+    disk_over<NvmeQueue<R>>(queue, arena, depth, ns.limits, writes)
+
+fn plausible(ring: RingRecord, entries: u16) -> bool
+    ring.sq_tail < entries and ring.cq_head < entries and ring.phase <= 1
+
+fn plausible_record(f: @BlkFrozen, r: @NvmeRecord, cap: Capabilities) -> bool
+    f.arena.plausible() and plausible_run(r.control, CONTROL_BYTES) and r.nsid != 0 and
+        r.entries == io_entries(cap) and plausible(r.admin, ADMIN_ENTRIES) and
+        plausible(r.io, r.entries)
+
+# Carry on driving the disk on `hw` from where `f` says its last driver left
+# it, over the same queues and arena: no reset. It refuses writes until
+# activate(). On Err nvme_up() can still take the disk.
+pub fn nvme_adopt<R: DeviceRegs + DeviceGrants>(
+    hw: R, f: @BlkFrozen,
+) -> Result<Disk<NvmeQueue<R>>, AdoptError>
+    var h: R = hw
+    let r: NvmeRecord = match f.queue
+        Nvme(record) => record
+        Virtio | Ahci => return Err(AdoptError.Record)
+    let cap: Capabilities = match capabilities<R>(@&h)
+        Ok(found) => found
+        Err(_) => return Err(AdoptError.Features)
+    if not plausible_record(f, @r, cap)
+        return Err(AdoptError.Record)
+    if h.rd(REG_CC) != CC_RUNNING or (h.rd(REG_CSTS) & (CSTS_RDY | CSTS_CFS)) != CSTS_RDY
+        return Err(AdoptError.Reset)
+    var q: QueuePair = standing_at(admin_pair(r.control, cap), r.admin)
+    let io: QueuePair = standing_at(io_pair(r.control, r.entries, cap), r.io)
+    if h.rd(REG_AQA) != queue_sizes() or rd64<R>(@&h, REG_ASQ) != q.sq.iova or
+        rd64<R>(@&h, REG_ACQ) != q.cq.iova
+        return Err(AdoptError.Moved)
+    for slot in 0..f.arena.slots()
+        if not is_prp_list(prp_list(r.control, slot), f.arena.data(slot))
+            return Err(AdoptError.Moved)
+    if not q.idle() or not io.idle()
+        return Err(AdoptError.NotIdle)
+    let ns: Namespace = match find_namespace<R>(@&h, @&q, r.control)
+        Ok(found) => found
+        Err(why) => return Err(AdoptError.Limits(why))
+    if ns.nsid != r.nsid
+        return Err(AdoptError.Moved)
+    Ok(over<R>(h, f.arena, r.control, q, io, ns, f.writes))
+
+# The disk on `hw` as `f` describes it, or, when that is refused, reset and
+# brought up over a new arena of `runs` runs. The refused record's memory
+# stays allocated until the process exits.
+pub fn nvme_take_over<R: DeviceRegs + DeviceGrants>(
+    hw: R, f: @BlkFrozen, runs: i64,
+) -> Result<Taken<NvmeQueue<R>>, UpError>
+    match nvme_adopt<R>(hw, f)
+        Ok(d) => Ok(Taken<NvmeQueue<R>> { disk: d, how: Takeover.Adopted })
+        Err(why) =>
+            let d: Disk<NvmeQueue<R>> = nvme_up<R>(hw, runs)?
+            Ok(Taken<NvmeQueue<R>> { disk: d, how: Takeover.Reset(why) })
