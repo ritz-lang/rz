@@ -79,6 +79,7 @@ import ritzlib.strview
 
 import ast
 import ast_helpers
+import ast_type_syntax { mangled_ref_prefix }
 import impl_names { impl_has_drop, impl_has_made_drop }
 import monomorph { MangledArray, mangled_array_spelling }   # an `arrN_T` generic argument
 import emitter_core
@@ -2277,6 +2278,15 @@ fn own_local_is_mut_self(s: @&EmitterState, loc: *LocalVar) -> bool
         return false
     f.params.param_type == TypeKind.MutRef
 
+# How an element of the Vec or Span `held` (a mangled name, no_name() for any
+# other base) reaches what it refers to: an element that is a `*T`, `@T` or
+# `@&T` is a pointer held in the buffer.
+fn own_elem_reach(held: StrView) -> OwnReach
+    let elem: StrView = held.skip(held.find_byte('$') + 1)
+    if elem.starts_with("ptr_")
+        return OwnReach.Raw
+    if mangled_ref_prefix(elem) > 0 then OwnReach.Ref else OwnReach.Owned
+
 # How the place base `e` is reached: a borrow is a reference, a `*T` is raw,
 # anything else is owned.
 fn own_place_reach(s: @&EmitterState, e: *Expr) -> OwnReach
@@ -2298,6 +2308,10 @@ fn own_place_reach(s: @&EmitterState, e: *Expr) -> OwnReach
                 if f.field_mut_ref or f.field_shared_ref or f.unowned
                     return OwnReach.Ref
             None => pass
+    if e.kind == ExprKind.Index
+        let r: OwnReach = own_elem_reach(indexed_container_name(s, e.left))
+        if r != OwnReach.Owned
+            return r
     let t: RefTy = match ref_ty_of(s, e)
         Some(found) => found
         None => return OwnReach.Owned
@@ -2317,19 +2331,32 @@ fn own_place_base(place: *Expr) -> *Expr
 # first base that is a reference or pointer says how.  A root binding is
 # owned unless it is a borrow.  A step the types can't name is owned, so the
 # binding's drop flag decides, as it did before.
+#
+# An element of a Vec is reached as its Vec is, but a Vec no reference or
+# pointer is on the way to gives Ref too: its elements are always live, and it
+# can't be indexed once it has moved, so there is no flag to consult.  A
+# Span's buffer is a `*T`, so an element of one is Raw.
 pub fn own_store_reach(s: @&EmitterState, target: *Expr) -> OwnReach
     var place: *Expr = target
+    var at_root: OwnReach = OwnReach.Owned
     while place != null
         if place.kind == ExprKind.Ident
-            return own_place_reach(s, place)
+            let r: OwnReach = own_place_reach(s, place)
+            return if r == OwnReach.Owned then at_root else r
         let base: *Expr = own_place_base(place)
         if base == null
-            return OwnReach.Owned
+            return at_root
+        if place.kind == ExprKind.Index
+            let held: StrView = indexed_container_name(s, base)
+            if is_span_name(held)
+                return OwnReach.Raw
+            if not unnamed(held) and own_type_is_move_only(s, held)
+                at_root = OwnReach.Ref
         let r: OwnReach = own_place_reach(s, base)
         if r != OwnReach.Owned
             return r
         place = base
-    OwnReach.Owned
+    at_root
 
 # Drop the old field `f`'s value at `ptr` for a store through a reference:
 # its own Drop, then its move-only parts.  Nothing when it isn't move-only.
@@ -2379,6 +2406,10 @@ fn own_local_field_store(s: @&EmitterState, b: *OwnBinding, stmt: *Stmt)
 # of an owned Drop array holds a value: such an array must be initialised
 # (§3.3).
 pub fn own_drop_old_elem(s: @&EmitterState, arr: *Expr, elem_ptr: i32, name: StrView)
+    own_drop_old_row(s, arr, elem_ptr, 1, name)
+
+# own_drop_old_elem for the `n` elements from `ptr` on: a row of `arr`.
+fn own_drop_old_row(s: @&EmitterState, arr: *Expr, ptr: i32, n: i32, name: StrView)
     if arr == null or name.ptr == null or name.len <= 0
         return
     if not own_type_is_move_only(s, name)
@@ -2386,7 +2417,7 @@ pub fn own_drop_old_elem(s: @&EmitterState, arr: *Expr, elem_ptr: i32, name: Str
     match own_array_reach(s, arr)
         OwnReach.Ref =>
             # Through a reference it always drops (LARB R58).
-            own_emit_glue(s, elem_ptr, name)
+            own_emit_run_glue(s, ptr, n, name)
             return
         OwnReach.Raw =>
             return
@@ -2397,17 +2428,30 @@ pub fn own_drop_old_elem(s: @&EmitterState, arr: *Expr, elem_ptr: i32, name: Str
         return
     let saved: i32 = s.last_expr_here()
     let next: i32 = own_if_open(s, cond)
-    own_emit_glue(s, elem_ptr, name)
+    own_emit_run_glue(s, ptr, n, name)
     own_if_close(s, next)
     if saved != 0
         s.set_last_expr(saved)
 
-# `v[i][j] = x`, `v` a container of arrays: drop the old element at `elem_ptr`,
-# of type `name`, before `x` is stored.  The container owns what its buffer
-# holds, unless `v` is reached through a `*T`.
-pub fn own_drop_old_container_elem(s: @&EmitterState, v: *Expr, elem_ptr: i32, name: StrView)
-    if own_type_is_move_only(s, name) and own_array_reach(s, v) != OwnReach.Raw
-        own_emit_glue(s, elem_ptr, name)
+# Before a store to `place`, an element, a row or a plane of an array or a Vec,
+# or a `*r` of a whole array: drop the `n` old values of type `name` it holds,
+# from `ptr` on.
+pub fn own_drop_replaced(s: @&EmitterState, place: *Expr, ptr: i32, n: i32, name: StrView)
+    if own_store_reach(s, place) == OwnReach.Ref
+        if own_type_is_move_only(s, name)
+            own_emit_run_glue(s, ptr, n, name)
+        return
+    var arr: *Expr = place
+    while arr.kind == ExprKind.Index
+        arr = arr.left
+    own_drop_old_row(s, arr, ptr, n, name)
+
+# Drop the `n` values of type `name` from `ptr` on, in index order.
+fn own_emit_run_glue(s: @&EmitterState, ptr: i32, n: i32, name: StrView)
+    if n == 1
+        own_emit_glue(s, ptr, name)
+    else
+        own_emit_array_glue(s, ptr, n, name)
 
 # How the array `arr` is reached: through itself when it is a reference or
 # pointer to one (`xs` of `xs: @&[N]T`, `h.r` of `r: *[N]T`), else as the
