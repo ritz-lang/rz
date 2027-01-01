@@ -26,7 +26,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
+import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat, kfs_has_storage, MKDIR_MODE }
 import fs.parked { ParkedHolds, ParkedPool }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
@@ -54,6 +54,13 @@ import fs.stat { stat_pipe, stat_pty }
 import fs.dirent { dirent_fill, DirentFill }
 import fs.passage_tree { tree_passage_fill }
 import fs.route { route_is_sys, route_is_null }
+import fs.served_fs {
+    ServedFile, ServedFill, ServedPath, served_chmod, served_close, served_entries, served_fchmod,
+    served_fstat, served_fsync, served_link, served_mkdir, served_open, served_path, served_read,
+    served_rename, served_rmdir, served_size, served_symlink, served_truncate, served_unlink,
+    served_write, served_set_modified, served_stat, served_sync, served_append, served_give
+}
+import fs.served_form { ServedSyncs, sync_answer }
 import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
@@ -68,7 +75,8 @@ import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree, kalloc_for, kfree_for }
 import mm.heap_use { HeapUse }
-import cap.namespace { cap_ns_allows, cap_ns_view }
+import sync.count { HolderCount }
+import cap.namespace { NsView, cap_ns_allows, cap_ns_view }
 import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE }
 
 # Syscall numbers are `enum Syscall` in syscall/numbers.ritz; main.ritz
@@ -143,6 +151,9 @@ struct FsFile
     dir_file: u64           # A runtime-tree directory fd's: the directory's identity
                             # (namespace_identify), which fchmod finds it by after
                             # a move; 0 for none
+    served: Option<ServedFile>  # A file or directory a service serves
+                                # (fs/served_fs.ritz): its handle there; the
+                                # blob and pool fields go unused
 
 # A rename's change to one writable fd's path (sys_rename), held between
 # reserving it and committing or undoing it.
@@ -159,10 +170,10 @@ struct OpEnd
 # An open file a spawn handed to a child's stdio ("Shared open files"), on
 # the kernel heap: every fd-table entry that holds it, in any process, sees
 # one position, one set of flags and one write buffer, as dup gives within
-# one process. `holders` and `closed` are the BSP's.
+# one process. `closed` is the BSP's.
 struct SharedFile
     file: FsFile
-    holders: u32            # the fd-table entries (dups count once) that hold it
+    holders: HolderCount    # the fd-table entries (dups count once) that hold it
     closed: bool            # a close(2) has let one of them go
 
 # What one open fd is: the field its FdKind names.
@@ -253,6 +264,7 @@ fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
         Some(d) =>
             d.file.op = None
             d.file.live = None
+            d.file.served = None
             d.shared = None
             d.file.dir_file = 0
         None => unreachable("alloc opened the fd")
@@ -310,7 +322,7 @@ fn fs_shared_of(p: *FsProc, fd: i32) -> Option<*SharedFile>
 # here reads it until its own next forwarded call.
 fn fs_file_is_shared(p: *FsProc, fd: i32) -> bool
     match fs_shared_of(p, fd)
-        Some(s) => atomic_load(@s.holders) > 1
+        Some(s) => s.holders.holders() > 1
         None => false
 
 # Free p's fd on a file whose state the caller has dealt with. fds 0-2 are
@@ -711,6 +723,12 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
                 Err(e) => e as i64
         Outside => return Errno.Perm as i64
 
+    match served_path(path)
+        Some(sp) =>
+            fwd_open_branch_current(OpenBranch.Pool)
+            return fs_open_served(p, @sp, flags, mode)
+        None => pass
+
     if route_is_null(path)
         fwd_open_branch_current(OpenBranch.Null)
         return match fs_open_null(p, flags)
@@ -912,6 +930,65 @@ fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     (*f).sync_mark = kfs_sync_mark()
     (*f).pool = opened
     fd as i64
+
+# open(2) of a path a service serves (fs/served_fs.ritz): an fd on the
+# service's handle, at the file's end for O_APPEND. Nothing is kept of the
+# path: every later call names the handle. Uses no kernel heap, so an AP may
+# make it when the fd table has a free fd (fs_open_is_local). The fd or an
+# Errno as i64, sys_open's return.
+fn fs_open_served(p: *FsProc, sp: @ServedPath, flags: i32, mode: u32) -> i64
+    let file: ServedFile = match served_open(sp, flags, mode)
+        Ok(o) => o
+        Err(e) => return e as i64
+    var position: u64 = 0
+    if (flags & O_APPEND) != 0
+        match served_size(@file)
+            Ok(n) => position = n
+            Err(e) =>
+                let _ = served_close(@file)
+                return e as i64
+    let fd: i32 = match fs_new_file(p)
+        Ok(n) => n
+        Err(e) =>
+            let _ = served_close(@file)
+            return e as i64
+    let f: *FsFile = fs_file(p, fd)
+    f.ns = 0 as *Namespace
+    f.blob_id = blob_id_zero()
+    f.data_ptr = 0 as *u8
+    f.size = 0
+    f.position = position
+    f.flags = flags
+    f.wbuf = 0 as *u8
+    f.wbuf_pos = 0
+    f.wbuf_size = 0
+    f.wbuf_cap = 0
+    f.path = 0 as *u8
+    f.path_len = 0
+    f.meta = NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 0, file: 0, links: 1 }
+    f.create = WriteMode.Keep
+    f.dir = (flags & O_DIRECTORY) != 0
+    f.sys = false
+    f.entries = DirSource.Held
+    f.sync_mark = kfs_sync_mark()
+    f.pool = PoolFd.NotPool
+    f.served = Some(file)
+    fd as i64
+
+# An open on a CPU other than the BSP, of `path` (absolute, its parents'
+# links followed): the fd or an Errno when a service serves the path and
+# the open can run here, None when the BSP must make it. Here takes a
+# right the capability gives outright and an fd the table holds without
+# growing: the kernel heap is the BSP's.
+pub fn fs_open_served_here(path: StrView, flags: i32, mode: u32) -> Option<i64>
+    let p: *FsProc = fs_current_proc()
+    if p == 0 as *FsProc or not p.fds.has_free()
+        return None
+    let sp: ServedPath = served_path(path)?
+    if cap_ns_view(p.pid as u32, path, open_rights(flags)) != NsView.Reached
+        return None
+    fwd_open_branch_current(OpenBranch.Pool)
+    Some(fs_open_served(p, @sp, flags, mode))
 
 # open(2) of the null device: an fd that reads nothing and drops what is
 # written to it, whatever O_CREAT, O_TRUNC or O_APPEND ask. Err(NotDir) for
@@ -1124,6 +1201,12 @@ pub fn sys_fstat(fd: i32) -> Option<Stat>
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
     if f != 0 as *FsFile
+        match f.served
+            Some(file) =>
+                return match served_fstat(@file)
+                    Ok(st) => Some(st)
+                    Err(_) => None
+            None => pass
         match f.live
             Some(open) =>
                 let live: LiveStamp = open.file.stamp()
@@ -1198,6 +1281,8 @@ pub fn sys_close_parked(fd: i32) -> i64
     let f: *FsFile = fs_file(p, fd)
     if f == 0 as *FsFile
         return Errno.BadF as i64
+    if f.served.is_some()
+        return fs_close_file(p, fd, CloseBy.Close) as i64
     match f.pool
         File(o) =>
             if p.fds.refs(fd) == 1
@@ -1262,10 +1347,12 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     let s: *SharedFile = match fs_shared_of(p, fd)
         Some(found) => found
         None => return fs_close_own(p, fd, by)
+    match s.file.served
+        Some(file) => return fs_close_shared_served(p, fd, s, file, by)
+        None => pass
     if by == CloseBy.Close
         s.closed = true
-    if s.holders > 1
-        atomic_fetch_sub(@s.holders, 1)
+    if not s.holders.down()
         return match fs_free_fd(p, fd)
             Ok(_) => 0
             Err(e) => e as i32
@@ -1274,9 +1361,45 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     let _ = kfree_for(s as *u8, sizeof(SharedFile) as u64, HeapUse.Tables)
     result
 
+# Free fd, one holder's on a served file a spawn shared. Each holder's
+# exchange has the handle under one id (served_give), so a process lets its
+# own go at its close of its last fd on the file; an exit sends nothing, as
+# its exchange's end lets every handle on it go. The shared record goes
+# with the last holder. 0 or the close's Errno.
+fn fs_close_shared_served(p: *FsProc, fd: i32, s: *SharedFile, file: ServedFile, by: CloseBy) -> i32
+    var closed: Result<(), Errno> = Ok(())
+    if by == CloseBy.Close and not fs_holds_shared(p, s, fd)
+        closed = served_close(@file)
+    let last: bool = s.holders.down()
+    let freed: Result<(), Errno> = fs_free_fd(p, fd)
+    if last
+        let _ = kfree_for(s as *u8, sizeof(SharedFile) as u64, HeapUse.Tables)
+    match freed
+        Ok(_) => pass
+        Err(e) => return e as i32
+    match closed
+        Ok(_) => 0
+        Err(e) => e as i32
+
+# Whether an fd of q's but `except` holds the shared file `s`.
+fn fs_holds_shared(q: *FsProc, s: *SharedFile, except: i32) -> bool
+    for fd in 0..q.fds.cap()
+        if fd != except and fs_fd_holds(q, fd, s)
+            return true
+    false
+
+# Whether q's fd holds the shared file `s`.
+fn fs_fd_holds(q: *FsProc, fd: i32, s: *SharedFile) -> bool
+    match fs_shared_of(q, fd)
+        Some(t) => t == s
+        None => false
+
 # Close fd, the last fd on its open file, and release the file's state.
 fn fs_close_own(p: *FsProc, fd: i32, by: CloseBy) -> i32
     let f: *FsFile = fs_file(p, fd)
+    match f.served
+        Some(file) => return fs_close_served(p, fd, f, file, by)
+        None => pass
     match (*f).pool
         File(o) => return fs_close_pool(p, fd, f, o, by)
         Dir(_) => return fs_close_pool_dir(p, fd, f)
@@ -1362,6 +1485,21 @@ fn fs_close_pool(p: *FsProc, fd: i32, f: *FsFile, o: PoolOpen, by: CloseBy) -> i
         Ok(_) => result
         Err(e) => e as i32
 
+# The last close of a served file's fd: the service lets the handle go.
+# An exit asks nothing of the service: its exchange's end lets every handle
+# on it go, and an exiting process waits on no service. The fd goes
+# whatever the service answers; 0 or the close's Errno.
+fn fs_close_served(p: *FsProc, fd: i32, f: *FsFile, file: ServedFile, by: CloseBy) -> i32
+    let closed: Result<(), Errno> = if by == CloseBy.Close then served_close(@file) else Ok(())
+    f.served = None
+    f.position = 0
+    match p.fds.free(fd)
+        Ok(_) => pass
+        Err(e) => return e as i32
+    match closed
+        Ok(_) => 0
+        Err(e) => e as i32
+
 # The last close of a pool directory fd: nothing in the pool to give back.
 fn fs_close_pool_dir(p: *FsProc, fd: i32, f: *FsFile) -> i32
     if (*f).path != 0 as *u8
@@ -1399,6 +1537,14 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
     if (flags & O_WRONLY) != 0 and (flags & O_RDWR) == 0
         return Errno.BadF as i64  # Write-only, can't read
 
+    match f.served
+        Some(file) =>
+            return match served_read(@file, f.position, span_from_ptr<u8>(buf, count as i64))
+                Ok(n) =>
+                    f.position = f.position + n as u64
+                    n
+                Err(e) => e as i64
+        None => pass
     match f.live
         Some(open) =>
             let n: u64 = open.file.read_at(f.position, span_from_ptr<u8>(buf, count as i64))
@@ -1567,6 +1713,22 @@ fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
     f.wbuf_cap = cap
     Ok(())
 
+# A write to a served file at the fd's position, or for an O_APPEND fd at
+# the file's end as the service finds it, which another appender cannot
+# also be given: the bytes written, or -errno.
+fn fs_write_served(f: *FsFile, file: @ServedFile, data: Span<u8>) -> i64
+    if (f.flags & O_APPEND) != 0
+        return match served_append(file, data)
+            Ok(w) =>
+                f.position = w.end
+                w.bytes
+            Err(e) => e as i64
+    match served_write(file, f.position, data)
+        Ok(n) =>
+            f.position = f.position + n as u64
+            n
+        Err(e) => e as i64
+
 pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
     let f: *FsFile = fs_file(fs_current_proc(), fd)
     if f == 0 as *FsFile
@@ -1578,6 +1740,9 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
         return Errno.BadF as i64  # Read-only
     if count == 0
         return 0  # a zero-byte write changes nothing, not even the position
+    match f.served
+        Some(file) => return fs_write_served(f, @file, span_from_ptr<u8>(buf, count as i64))
+        None => pass
     match f.live
         Some(open) => return fs_write_live(f, open, span_from_ptr<u8>(buf, count as i64))
         None => pass
@@ -1902,6 +2067,12 @@ pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
         return Err(Errno.BadF)
     if not (*f).dir
         return Err(Errno.NotDir)
+    match f.served
+        Some(file) =>
+            let listed: ServedFill = served_entries(@file, f.position, out)?
+            f.position = listed.next
+            return Ok(listed.bytes)
+        None => pass
     match (*f).pool
         Dir(l) =>
             var list: PoolList = l
@@ -1949,6 +2120,9 @@ pub fn fs_dir_put_back(fd: i32, place: DirPlace)
 # The size SEEK_END counts from: a pool file's or a live file's own, else
 # the bytes the fd reads, its unflushed writes included.
 fn seek_end(f: *FsFile) -> Result<u64, Errno>
+    match f.served
+        Some(file) => return served_size(@file)
+        None => pass
     match f.live
         Some(open) => return Ok(open.file.stamp().size)
         None => pass
@@ -1981,7 +2155,30 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> Result<i64, Errno>
 # sys_mkdir - Create a directory
 # ============================================================================
 
+# The result of a call on a served path as a syscall's i64.
+fn served_rc(r: Result<(), Errno>) -> i64
+    match r
+        Ok(_) => 0
+        Err(e) => e as i64
+
+# The served paths of a two-path call: both, or None for neither. Xdev
+# when only one is served: a rename or a link does not cross into or out
+# of a service.
+fn served_pair(from: StrView, to: StrView) -> Result<Option<(ServedPath, ServedPath)>, Errno>
+    match served_path(from)
+        Some(a) =>
+            match served_path(to)
+                Some(b) => Ok(Some((a, b)))
+                None => Err(Errno.Xdev)
+        None =>
+            if served_path(to).is_some()
+                return Err(Errno.Xdev)
+            Ok(None)
+
 pub fn sys_mkdir(path: StrView) -> i64
+    match served_path(path)
+        Some(sp) => return served_rc(served_mkdir(@sp, MKDIR_MODE))
+        None => pass
     # /sys is read-only: nothing may be created under it.
     if route_is_sys(path)
         return Errno.Perm as i64
@@ -1995,6 +2192,9 @@ pub fn sys_mkdir(path: StrView) -> i64
 # mkdir with permission bits `mode` (07777): what mkdirat(2) creates a
 # directory with. 0 or an Errno; /sys is read-only.
 fn sys_mkdir_mode(path: StrView, mode: u32) -> i64
+    match served_path(path)
+        Some(sp) => return served_rc(served_mkdir(@sp, mode & MODE_BITS))
+        None => pass
     if route_is_sys(path)
         return Errno.Perm as i64
     if kfs_get() == 0 as *Namespace
@@ -2064,6 +2264,9 @@ pub fn sys_symlink_at(base: StrView, path: StrView, target: StrView) -> Result<(
     let resolved: StrView = at_last_name(base, path, at, out)?
     if route_is_sys(resolved) or not current_allows(resolved, CAP_RIGHT_CREATE)
         return Err(Errno.Perm)
+    match served_path(resolved)
+        Some(sp) => return served_symlink(@sp, target, kfs_clock() as i64)
+        None => pass
     let r: Result<(), Errno> = kfs_symlink(resolved, target)
     if r.is_ok() and kfs_is_durable(resolved)
         kfs_save_later()
@@ -2085,6 +2288,9 @@ fn fs_removed(path: StrView, r: Result<(), Errno>) -> Result<(), Errno>
 
 # Remove the file at `path`: IsDir for a directory, NoEnt if it is missing.
 pub fn sys_unlink(path: StrView) -> Result<(), Errno>
+    match served_path(path)
+        Some(sp) => return served_unlink(@sp)
+        None => pass
     if route_is_sys(path)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
@@ -2096,6 +2302,9 @@ pub fn sys_unlink(path: StrView) -> Result<(), Errno>
 # Remove the empty directory at `path`: NotDir for a file, NotEmpty if it
 # holds anything.
 pub fn sys_rmdir(path: StrView) -> Result<(), Errno>
+    match served_path(path)
+        Some(sp) => return served_rmdir(@sp)
+        None => pass
     if route_is_sys(path)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
@@ -2189,6 +2398,11 @@ fn finish_moves(p: *FsProc, apply: bool, len: i64)
 # fd open on the moved file follows it; one open on the file it replaced
 # keeps reading that file's bytes.
 pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
+    match served_pair(from, to)?
+        Some(pair) =>
+            let (a, b) = pair
+            return served_rename(@a, @b)
+        None => pass
     if route_is_sys(from) or route_is_sys(to)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
@@ -2227,6 +2441,12 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64
     let flags: i32 = (*f).flags
     if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
         return Errno.Inval as i64
+    match f.served
+        Some(file) =>
+            return match served_truncate(@file, length as u64)
+                Ok(_) => 0
+                Err(e) => e as i64
+        None => pass
     match (*f).pool
         File(o) =>
             var open: PoolOpen = o
@@ -2370,6 +2590,9 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
         if fs_is_pipe(p, fd) or fs_is_pty(p, fd) or (fd >= 0 and fd <= 2)
             return Err(Errno.Inval)
         return Err(Errno.BadF)
+    match f.served
+        Some(file) => return served_fsync(@file)
+        None => pass
     match (*f).pool
         File(o) =>
             if (*f).path == 0 as *u8
@@ -2408,6 +2631,11 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
 # read.
 
 pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
+    match served_pair(from, to)?
+        Some(pair) =>
+            let (a, b) = pair
+            return served_link(@a, @b)
+        None => pass
     if route_is_sys(from) or route_is_sys(to)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
@@ -2446,6 +2674,9 @@ fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
 const MODE_BITS: u32 = 4095      # 07777
 
 pub fn sys_chmod(path: StrView, mode: u32) -> Result<(), Errno>
+    match served_path(path)
+        Some(sp) => return served_chmod(@sp, mode & MODE_BITS)
+        None => pass
     if route_is_sys(path)
         return Err(Errno.Perm)
     kfs_chmod(path, mode & MODE_BITS)?
@@ -2470,6 +2701,9 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
     let f: *FsFile = fs_file(p, fd)
     if f == 0 as *FsFile
         return Err(Errno.BadF)
+    match f.served
+        Some(file) => return served_fchmod(@file, mode & MODE_BITS)
+        None => pass
     match f.live
         Some(open) => return fs_fchmod_live(p, f, open, mode)
         None => pass
@@ -2527,9 +2761,25 @@ pub enum SetModified
 
 # Rewrite the file at `path` with `when` as its modified time: Ok, or an
 # Errno. A namespace has no access time, so utimensat's times[0] is ignored.
+# set_modified on a service's path: Omit is a stat, so a missing path
+# still fails.
+fn served_set_modified_when(sp: @ServedPath, when: SetModified) -> Result<(), Errno>
+    match when
+        SetModified.Now => served_set_modified(sp, kfs_clock() as i64)
+        SetModified.At(ns) =>
+            if ns < 0
+                return Err(Errno.Inval)
+            served_set_modified(sp, ns)
+        SetModified.Omit =>
+            served_stat(sp)?
+            Ok(())
+
 pub fn sys_set_modified(path: StrView, when: SetModified) -> Result<(), Errno>
     if route_is_sys(path)
         return Err(Errno.Perm)
+    match served_path(path)
+        Some(sp) => return served_set_modified_when(@sp, when)
+        None => pass
     var changed: bool = true
     let r: Result<(), Errno> = match when
         SetModified.Now => kfs_set_modified(path, kfs_clock())
@@ -2559,8 +2809,12 @@ pub fn sys_set_modified(path: StrView, when: SetModified) -> Result<(), Errno>
 # Save-on-close is debounced (kfs_save_later), so a program that needs
 # its /var writes on disk before it returns to some other work calls Sync.
 # Unconditional: whatever the debounce deferred is written now. 0 or an Errno.
-pub fn fs_sync() -> i32
-    kfs_save()
+# sync(2) by process `caller`: the kernel's disk saved and every served
+# mount synced, each asked whatever the others answered (sync_answer).
+pub fn fs_sync(caller: u32) -> i32
+    let disk: Option<i32> = if kfs_has_storage() then Some(kfs_save()) else None
+    let served: ServedSyncs = served_sync(caller)
+    sync_answer(disk, @served)
 
 # ============================================================================
 # Check if fd is a filesystem fd
@@ -2584,6 +2838,8 @@ pub fn fs_read_is_local(fd: i32) -> bool
     let f: *FsFile = fs_file_row(p, fd)
     if f == null or f.op.is_some() or fs_file_is_shared(p, fd)
         return false
+    if f.served.is_some()
+        return true
     match f.pool
         NotPool => true
         File(o) => o.is_local()
@@ -2615,6 +2871,8 @@ fn file_class(f: @FsFile) -> FdClass
     match f.op
         Some(_) => return FdClass.PoolOp
         None => pass
+    if f.served.is_some()
+        return if f.dir then FdClass.PoolDir else FdClass.PoolFile
     match f.pool
         NotPool => if f.sys then FdClass.Sys else FdClass.RuntimeFile
         File(_) => FdClass.PoolFile
@@ -2630,6 +2888,8 @@ pub fn fs_close_is_local(fd: i32) -> bool
     let f: *FsFile = fs_file_row(p, fd)
     if f == null or f.op.is_some() or fs_shared_of(p, fd).is_some()
         return false
+    if f.served.is_some()
+        return true
     match f.pool
         NotPool => pass
         File(o) => return o.parts(f.path).is_some() and p.parked.has_room()
@@ -2656,6 +2916,8 @@ pub fn fs_write_is_local(fd: i32, count: u64) -> bool
     let f: *FsFile = fs_file_row(p, fd)
     if f == null or fs_file_is_shared(p, fd)
         return false
+    if f.served.is_some()
+        return true
     match f.pool
         NotPool => pass
         File(_) => return false
@@ -2978,21 +3240,25 @@ fn fs_stdio_source_ok(p: *FsProc, fd: i32) -> bool
 # p's file fd's open file as a SharedFile with one more holder: the one it
 # already is, or its own FsFile moved to the heap with two, p's and the one
 # the caller is about to give it to. Err(NoMem), and p's fd as it was, when
-# the heap has no room. The BSP's.
+# the heap has no room; Err(BadF) when the shared record's last holder has
+# gone (HolderCount). The BSP's.
 fn fs_share_file(p: *FsProc, fd: i32) -> Result<*SharedFile, Errno>
     let d: @&FsFd = match p.fds.data(fd)
         Some(found) => found
         None => return Err(Errno.BadF)
     match d.shared
         Some(s) =>
-            atomic_fetch_add(@s.holders, 1)
+            if not s.holders.up_from_held()
+                return Err(Errno.BadF)
             return Ok(s)
         None => pass
     let s: *SharedFile = kalloc_for(sizeof(SharedFile) as u64, HeapUse.Tables) as *SharedFile
     if s == null
         return Err(Errno.NoMem)
     s.file = d.file
-    s.holders = 2
+    s.holders = HolderCount.none()
+    s.holders.up()
+    s.holders.up()
     s.closed = false
     d.shared = Some(s)
     Ok(s)
@@ -3007,11 +3273,29 @@ fn fs_bind_shared(c: *FsProc, n: i32, s: *SharedFile) -> Result<(), Errno>
             Ok(())
         None => unreachable("set_kind found the fd open")
 
+# Before child c, in proc slot `child_slot`, holds p's file fd `src`: a
+# served file's handle goes onto the child's exchange (served_give), once
+# however many of the child's fds the file becomes. Nothing for any other
+# file. It never waits: a served file has no pool call, and a pool file is
+# handed over with its call still under way (fs_share_file).
+fn fs_give_served(p: *FsProc, src: i32, c: *FsProc, child_slot: i32) -> Result<(), Errno>
+    let f: *FsFile = fs_file_row(p, src)
+    let file: ServedFile = match f.served
+        Some(found) => found
+        None => return Ok(())
+    match fs_shared_of(p, src)
+        Some(s) =>
+            if fs_holds_shared(c, s, -1)
+                return Ok(())
+        None => pass
+    served_give(@file, child_slot, p.pid as u32)
+
 # Hand child fd `n` from parent fd `src`: a pipe or pty end is shared (one
-# more fd on it), an open file is shared (one more holder of it), the null
-# device is the null device there too, and a console stdio fd leaves the
-# child's console fd.
-fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
+# more fd on it), an open file is shared (one more holder of it; a served
+# file's handle goes onto the child's exchange), the null device is the
+# null device there too, and a console stdio fd leaves the child's console
+# fd.
+fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32, child_slot: i32) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     match fs_pipe_of(p, src)
         Some(end) =>
@@ -3026,16 +3310,19 @@ fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
     if fs_is_null(p, src)
         return c.fds.set_kind(n, FdKind.Null)
     if fs_kind_is(p, src, FdKind.File)
+        fs_give_served(p, src, c, child_slot)?
         return fs_bind_shared(c, n, fs_share_file(p, src)?)
     Ok(())
 
-# Give process `child_pid` (just started by fs_process_start, nothing run
-# yet) its fds 0-2 from the current process under `map`: a pipe end or an
-# open file is shared, a console fd leaves the child's console fd. Err(Srch)
-# without a current process or a child table; Err(BadF), and nothing given,
-# if any source is not open or is a file call under way; Err(NoMem) with the
-# heap full, the fds given so far the child's (its exit releases them).
-pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errno>
+# Give process `child_pid`, in proc slot `child_slot` (just started by
+# fs_process_start, nothing run yet), its fds 0-2 from the current process
+# under `map`: a pipe end or an open file is shared, a console fd leaves the
+# child's console fd. A served file waits for its service (served_give).
+# Err(Srch) without a current process or a child table; Err(BadF), and
+# nothing given, if any source is not open or is a file call under way;
+# Err(NoMem) with the heap full, or the service's Errno, the fds given so
+# far the child's (its exit releases them).
+pub fn fs_process_give_stdio(child_pid: u64, child_slot: i32, map: SpawnStdio) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     var c: *FsProc = 0 as *FsProc
     match fs_proc_of(child_pid)
@@ -3050,7 +3337,7 @@ pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errn
         n = n + 1
     n = 0
     while n < 3
-        fs_give_stdio_one(c, n, spawn_stdio_source(map, n))?
+        fs_give_stdio_one(c, n, spawn_stdio_source(map, n), child_slot)?
         n = n + 1
     Ok(())
 

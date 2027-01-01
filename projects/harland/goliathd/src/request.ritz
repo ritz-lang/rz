@@ -1,0 +1,156 @@
+# goliathd.request: a request from a client the service does not trust
+#
+# The service's half of storage_abi's codec. decode() works on a private
+# copy of the request slot and reads each path out of the arena once, into
+# the Taken it returns: what the client writes afterwards is not seen. It
+# checks everything before anything acts on the request: a kind it knows,
+# zero in every field that kind does not use, every range inside the arena,
+# and every path resolved (absolute, no empty, `.` or `..` component, no
+# NUL), so the authority check that follows can compare paths as text. A
+# data range is only checked here; its bytes are read or written once, by
+# the operation, when it applies.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange { StoreReq, STORE_PATH_MAX }
+import storage_abi.request { StoreKind, Shape, ArenaRange, NO_RANGE, shape_of }
+
+const PATH_BYTES: i64 = STORE_PATH_MAX as i64
+
+# Why a request is refused before it runs. Each is answered with its errno.
+pub enum Refusal
+    UnknownKind(u16)              # the kind number the client sent
+    Reserved                      # _pad or _rsv is not zero
+    Unused                        # a field this kind does not use is set
+    Flags(u16)                    # bits that are no STORE_OPEN_* flag
+    PathRange                     # a path runs past the arena
+    DataRange                     # the data range runs past the arena
+    PathTooLong                   # longer than STORE_PATH_MAX
+    BadPath                       # empty, relative, unresolved, or holds a NUL
+
+impl Refusal
+    # The errno the completion carries.
+    pub fn errno(self: Refusal) -> Errno
+        match self
+            UnknownKind(_) => Errno.NoSys
+            Flags(_) => Errno.Inval
+            Reserved | Unused | BadPath => Errno.Inval
+            PathRange | DataRange => Errno.Fault
+            PathTooLong => Errno.NameTooLong
+
+# A path copied out of the arena: the service's own bytes.
+pub struct PathBuf
+    bytes: [STORE_PATH_MAX]u8
+    len: i64
+
+# A request the service has checked and owns: its fields, its paths copied
+# out of the arena, and the arena range of its data (checked, not read).
+pub struct Taken
+    kind: StoreKind
+    tag: u32
+    flags: u16
+    handle: u32
+    offset: u64
+    arg: u64
+    first: PathBuf
+    second: PathBuf
+    data: ArenaRange
+
+impl Taken
+    # The request's path ("" for a kind without one).
+    pub fn path(self: @Taken) -> StrView
+        view_of(@self.first)
+
+    # Its second path: a rename's or link's new name, a symlink's target.
+    pub fn path2(self: @Taken) -> StrView
+        view_of(@self.second)
+
+fn view_of(p: @PathBuf) -> StrView
+    let all: Span<u8> = @p.bytes
+    strview_from_bytes(all[0..p.len])
+
+# `req`, the client's slot as copied once, checked against `arena`; its
+# paths copied out of the arena. The Taken owns everything it says.
+pub fn decode(req: StoreReq, arena: Span<u8>) -> Result<Taken, Refusal>
+    let kind: StoreKind = match StoreKind.from(req.kind)
+        Some(k) => k
+        None => return Err(Refusal.UnknownKind(req.kind))
+    if req._pad != 0 or req._rsv != 0
+        return Err(Refusal.Reserved)
+    let shape: Shape = shape_of(kind)
+    check_unused(@req, @shape)?
+    if (req.flags & (0xFFFF - shape.flags)) != 0
+        return Err(Refusal.Flags(req.flags & (0xFFFF - shape.flags)))
+    var t: Taken = Taken {
+        kind: kind, tag: req.tag, flags: req.flags, handle: req.handle, offset: req.offset,
+        arg: req.arg, first: PathBuf { bytes: [0; STORE_PATH_MAX], len: 0 },
+        second: PathBuf { bytes: [0; STORE_PATH_MAX], len: 0 }, data: NO_RANGE,
+    }
+    if shape.path
+        copy_path(arena, req.path_off, req.path_len, @&t.first)?
+        check_resolved(view_of(@t.first))?
+    if shape.path2
+        copy_path(arena, req.path2_off, req.path2_len, @&t.second)?
+        match kind
+            Symlink => check_target(view_of(@t.second))?
+            _ => check_resolved(view_of(@t.second))?
+    if shape.data
+        if not inside(arena, req.data_off, req.data_len)
+            return Err(Refusal.DataRange)
+        t.data = ArenaRange { off: req.data_off, len: req.data_len }
+    Ok(t)
+
+fn check_unused(req: @StoreReq, shape: @Shape) -> Result<(), Refusal>
+    let path_set: bool = req.path_off != 0 or req.path_len != 0
+    let path2_set: bool = req.path2_off != 0 or req.path2_len != 0
+    let data_set: bool = req.data_off != 0 or req.data_len != 0
+    if (path_set and not shape.path) or (path2_set and not shape.path2)
+        return Err(Refusal.Unused)
+    if (data_set and not shape.data) or (req.handle != 0 and not shape.handle)
+        return Err(Refusal.Unused)
+    if req.offset != 0 and not shape.offset
+        return Err(Refusal.Unused)
+    if req.arg != 0 and not shape.arg
+        return Err(Refusal.Unused)
+    Ok(())
+
+# True when `len` bytes from `off` lie inside `arena`.
+fn inside(arena: Span<u8>, off: u32, len: u32) -> bool
+    let start: i64 = off as i64
+    start <= arena.len and len as i64 <= arena.len - start
+
+fn copy_path(arena: Span<u8>, off: u32, len: u32, into: @&PathBuf) -> Result<(), Refusal>
+    if len as i64 > PATH_BYTES
+        return Err(Refusal.PathTooLong)
+    if not inside(arena, off, len)
+        return Err(Refusal.PathRange)
+    let n: i64 = len as i64
+    let all: Span<u8> = @into.bytes
+    all[0..n].copy_from(arena[off as i64..off as i64 + n])
+    into.len = n
+    Ok(())
+
+# A path as the kernel resolves it: "/" or "/a/b", each component neither
+# empty, `.` nor `..`, and no NUL anywhere.
+fn check_resolved(path: StrView) -> Result<(), Refusal>
+    if path.len == 0 or path.get(0) != '/'
+        return Err(Refusal.BadPath)
+    if path.len == 1
+        return Ok(())
+    var rest: StrView = path.skip(1)
+    loop
+        let cut: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(cut)
+        if part.len == 0 or part.eq(".") or part.eq("..") or part.find_byte(0) < part.len
+            return Err(Refusal.BadPath)
+        if cut >= rest.len
+            return Ok(())
+        rest = rest.skip(cut + 1)
+
+# A symlink's target: any text but the empty one, without a NUL.
+fn check_target(target: StrView) -> Result<(), Refusal>
+    if target.len == 0 or target.find_byte(0) < target.len
+        return Err(Refusal.BadPath)
+    Ok(())

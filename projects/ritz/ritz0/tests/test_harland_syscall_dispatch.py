@@ -100,7 +100,7 @@ DISPATCHED = {
     "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod", "Unlinkat", "Symlinkat", "Fcntl", "WriteNow", "ReadNow", "FileStart",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "PcmOpen", "PcmWrite", "PcmStatus", "PcmClose", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow", "WifiServe", "WifiAttach", "RadioCheck",
-    "ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow",
+    "ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow", "ServiceMount",
     "BlockKeyInstall", "BlockKeyWipe", "BlockHeaderRead", "BlockHeaderWrite", "BlockSetupFinish", "SetupAnswers", "ProfStart", "ProfStop", "ProfDrain",
     "Reboot", "BootProgress", "TraceRead", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "JobSetLimits", "JobOpen", "ProcessAncestry", "HomeKeyLoad",
     "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",

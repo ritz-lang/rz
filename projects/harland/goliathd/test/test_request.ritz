@@ -1,0 +1,303 @@
+# The service's half of the codec: a request slot and the arena it names,
+# read once, checked, and copied into the service's memory. Every way a
+# client can lie about a request is refused here, before anything acts on it.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import storage_abi.exchange {
+    StoreReq, STORE_ARENA_SIZE, STORE_PATH_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE, STORE_WRITE_APPEND,
+}
+import storage_abi.request {
+    StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_ARGS, NO_RANGE, store_req,
+}
+import goliathd.request { Taken, Refusal, decode }
+
+const ARENA_BYTES: i64 = 8192
+
+# An arena and the request that names `path` in it.
+struct Client
+    arena: Vec<u8>
+
+fn client() -> Client
+    Client { arena: vec_zeroed<u8>(ARENA_BYTES) }
+
+impl Client
+    fn bytes(self: @Client) -> Span<u8>
+        span_from_vec<u8>(@self.arena)
+
+    # `text` placed at `at` in the arena: a range the test chose.
+    fn put(self: @&Client, at: i64, text: StrView) -> ArenaRange
+        let all: Span<u8> = self.bytes()
+        all[at..at + text.len].copy_from(text.as_bytes())
+        ArenaRange { off: at as u32, len: text.len as u32 }
+
+fn path_req(kind: StoreKind, path: ArenaRange) -> StoreReq
+    var args: ReqArgs = NO_ARGS
+    args.path = path
+    store_req(kind, 1, @args)
+
+[[test_helper]]
+fn taken(r: Result<Taken, Refusal>) -> Taken
+    match r
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the request decodes"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn refused(r: Result<Taken, Refusal>) -> Refusal
+    match r
+        Ok(_) =>
+            assert false, "the request is refused"
+            unreachable("the assert stops the test")
+        Err(why) => why
+
+[[test]]
+fn test_decode_copies_a_stat_request() -> i32
+    var c: Client = client()
+    let at: ArenaRange = c.put(0, "/pool/a.txt")
+    var args: ReqArgs = NO_ARGS
+    args.path = at
+    args.data = ArenaRange { off: 64, len: 40 }
+    let t: Taken = taken(decode(store_req(StoreKind.Stat, 77, @args), c.bytes()))
+    assert t.kind as u16 == StoreKind.Stat as u16
+    assert t.tag == 77
+    assert t.path().eq("/pool/a.txt")
+    assert t.data.off == 64 and t.data.len == 40
+    0
+
+[[test]]
+fn test_decode_reads_the_path_once() -> i32
+    var c: Client = client()
+    let at: ArenaRange = c.put(0, "/pool/a")
+    let t: Taken = taken(decode(path_req(StoreKind.Remove, at), c.bytes()))
+    c.put(0, "/etc/x")
+    assert t.path().eq("/pool/a"), "a change after the read is not seen"
+    0
+
+[[test]]
+fn test_decode_takes_every_kind_in_its_shape() -> i32
+    var c: Client = client()
+    let p: ArenaRange = c.put(0, "/p/a")
+    let q: ArenaRange = c.put(16, "/p/b")
+    let data: ArenaRange = ArenaRange { off: 64, len: 512 }
+    var with_path: ReqArgs = NO_ARGS
+    with_path.path = p
+    var two_paths: ReqArgs = with_path
+    two_paths.path2 = q
+    var path_data: ReqArgs = with_path
+    path_data.data = data
+    var on_handle: ReqArgs = NO_ARGS
+    on_handle.handle = 0x101
+    var stat_handle: ReqArgs = on_handle
+    stat_handle.data = data
+    var handle_data: ReqArgs = stat_handle
+    handle_data.offset = 4096
+    var open: ReqArgs = with_path
+    open.flags = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+    open.arg = 420
+    var only_data: ReqArgs = NO_ARGS
+    only_data.data = data
+    let cases: [23]StoreReq = [
+        store_req(StoreKind.Stat, 1, @path_data),
+        store_req(StoreKind.Open, 2, @open),
+        store_req(StoreKind.OpenDir, 3, @with_path),
+        store_req(StoreKind.Close, 4, @on_handle),
+        store_req(StoreKind.Read, 5, @handle_data),
+        store_req(StoreKind.Write, 6, @handle_data),
+        store_req(StoreKind.Truncate, 7, @on_handle),
+        store_req(StoreKind.StatHandle, 8, @stat_handle),
+        store_req(StoreKind.Entries, 9, @handle_data),
+        store_req(StoreKind.Fsync, 10, @on_handle),
+        store_req(StoreKind.Mkdir, 11, @with_path),
+        store_req(StoreKind.Remove, 12, @with_path),
+        store_req(StoreKind.RemoveDir, 13, @with_path),
+        store_req(StoreKind.Rename, 14, @two_paths),
+        store_req(StoreKind.Link, 15, @two_paths),
+        store_req(StoreKind.Symlink, 16, @two_paths),
+        store_req(StoreKind.ReadLink, 17, @path_data),
+        store_req(StoreKind.Chmod, 18, @with_path),
+        store_req(StoreKind.ChmodHandle, 19, @on_handle),
+        store_req(StoreKind.SetModified, 20, @with_path),
+        store_req(StoreKind.Space, 21, @only_data),
+        store_req(StoreKind.ReadFile, 22, @path_data),
+        store_req(StoreKind.Sync, 23, @NO_ARGS),
+    ]
+    for i in 0..23
+        let t: Taken = taken(decode(cases[i], c.bytes()))
+        assert t.tag == (i + 1) as u32, "each kind decodes"
+    0
+
+[[test]]
+fn test_decode_refuses_an_unknown_kind() -> i32
+    var c: Client = client()
+    var r: StoreReq = path_req(StoreKind.Stat, c.put(0, "/a"))
+    r.kind = 0
+    match refused(decode(r, c.bytes()))
+        UnknownKind(k) => assert k == 0
+        _ => assert false, "an unknown kind"
+    r.kind = 25
+    match refused(decode(r, c.bytes()))
+        UnknownKind(k) => assert k == 25
+        _ => assert false, "one past the last kind"
+    0
+
+[[test]]
+fn test_decode_refuses_reserved_bits() -> i32
+    var c: Client = client()
+    var r: StoreReq = path_req(StoreKind.Remove, c.put(0, "/a"))
+    r._pad = 1
+    match refused(decode(r, c.bytes()))
+        Reserved => pass
+        _ => assert false, "_pad must be zero"
+    r._pad = 0
+    r._rsv = 0x8000_0000_0000_0000
+    match refused(decode(r, c.bytes()))
+        Reserved => pass
+        _ => assert false, "_rsv must be zero"
+    0
+
+[[test]]
+fn test_decode_refuses_a_field_the_kind_does_not_use() -> i32
+    var c: Client = client()
+    var r: StoreReq = path_req(StoreKind.Remove, c.put(0, "/a"))
+    r.handle = 5
+    match refused(decode(r, c.bytes()))
+        Unused => pass
+        _ => assert false, "Remove takes no handle"
+    r.handle = 0
+    r.data_len = 8
+    match refused(decode(r, c.bytes()))
+        Unused => pass
+        _ => assert false, "Remove takes no data"
+    r.data_len = 0
+    r.offset = 1
+    match refused(decode(r, c.bytes()))
+        Unused => pass
+        _ => assert false, "Remove takes no offset"
+    0
+
+[[test]]
+fn test_decode_refuses_unknown_open_flags() -> i32
+    var c: Client = client()
+    var r: StoreReq = path_req(StoreKind.Open, c.put(0, "/a"))
+    r.flags = 16
+    match refused(decode(r, c.bytes()))
+        Flags(f) => assert f == 16
+        _ => assert false, "16 is no flag"
+    0
+
+# A write takes the append flag and nothing else; no other kind but Open
+# takes a flag at all.
+[[test]]
+fn test_decode_takes_only_the_append_flag_on_a_write() -> i32
+    var c: Client = client()
+    var args: ReqArgs = NO_ARGS
+    args.handle = 0x101
+    args.data = ArenaRange { off: 0, len: 8 }
+    args.flags = STORE_WRITE_APPEND
+    match decode(store_req(StoreKind.Write, 1, @args), c.bytes())
+        Ok(t) => assert t.flags == STORE_WRITE_APPEND, "an append write decodes"
+        Err(_) => assert false, "append is a write's flag"
+    args.flags = 2
+    match refused(decode(store_req(StoreKind.Write, 1, @args), c.bytes()))
+        Flags(f) => assert f == 2
+        _ => assert false, "2 is no write flag"
+    args.flags = STORE_WRITE_APPEND
+    match refused(decode(store_req(StoreKind.Read, 1, @args), c.bytes()))
+        Flags(f) => assert f == STORE_WRITE_APPEND, "a read takes no flag"
+        _ => assert false, "a read takes no flag"
+    0
+
+[[test]]
+fn test_decode_refuses_ranges_past_the_arena() -> i32
+    var c: Client = client()
+    var r: StoreReq = path_req(StoreKind.Remove, ArenaRange { off: (ARENA_BYTES - 2) as u32, len: 3 })
+    match refused(decode(r, c.bytes()))
+        PathRange => pass
+        _ => assert false, "a path one byte past the end"
+    r.path_off = 0xFFFF_FFFF
+    r.path_len = 2
+    match refused(decode(r, c.bytes()))
+        PathRange => pass
+        _ => assert false, "an offset that would wrap a u32 sum"
+    var args: ReqArgs = NO_ARGS
+    args.handle = 0x101
+    args.data = ArenaRange { off: 4096, len: (ARENA_BYTES - 4095) as u32 }
+    match refused(decode(store_req(StoreKind.Read, 1, @args), c.bytes()))
+        DataRange => pass
+        _ => assert false, "a read one byte past the arena"
+    args.data = ArenaRange { off: 0, len: 0xFFFF_FFFF }
+    match refused(decode(store_req(StoreKind.Write, 1, @args), c.bytes()))
+        DataRange => pass
+        _ => assert false, "a write longer than the arena"
+    0
+
+[[test]]
+fn test_decode_refuses_a_path_too_long() -> i32
+    var c: Client = client()
+    let r: StoreReq = path_req(StoreKind.Stat, ArenaRange { off: 0, len: (STORE_PATH_MAX + 1) as u32 })
+    let bytes: Span<u8> = c.bytes()
+    bytes[0] = '/'
+    for i in 1..STORE_PATH_MAX as i64 + 1
+        bytes[i] = 'a'
+    match refused(decode(r, c.bytes()))
+        PathTooLong => pass
+        _ => assert false, "one byte past STORE_PATH_MAX"
+    0
+
+[[test]]
+fn test_decode_refuses_paths_that_are_not_resolved() -> i32
+    let bad: [8]StrView = ["", "a/b", "/a/../b", "/a/./b", "/a//b", "/a/", "/..", "/a/b/."]
+    for i in 0..8
+        var c: Client = client()
+        let at: ArenaRange = c.put(0, bad[i])
+        match decode(path_req(StoreKind.Remove, at), c.bytes())
+            Ok(_) => assert false, "an unresolved path is refused"
+            Err(why) =>
+                match why
+                    BadPath => pass
+                    _ => assert false, "BadPath"
+    0
+
+[[test]]
+fn test_decode_refuses_a_nul_in_a_path() -> i32
+    var c: Client = client()
+    let at: ArenaRange = c.put(0, "/a/bc")
+    let bytes: Span<u8> = c.bytes()
+    bytes[3] = 0
+    match refused(decode(path_req(StoreKind.Remove, at), c.bytes()))
+        BadPath => pass
+        _ => assert false, "a NUL inside a path"
+    0
+
+[[test]]
+fn test_decode_takes_the_root_and_a_relative_symlink_target() -> i32
+    var c: Client = client()
+    let root: ArenaRange = c.put(0, "/")
+    assert taken(decode(path_req(StoreKind.OpenDir, root), c.bytes())).path().eq("/")
+    var args: ReqArgs = NO_ARGS
+    args.path = c.put(8, "/p/link")
+    args.path2 = c.put(32, "../x/y")
+    let t: Taken = taken(decode(store_req(StoreKind.Symlink, 1, @args), c.bytes()))
+    assert t.path2().eq("../x/y"), "a link's target is text, not a resolved path"
+    args.path2 = NO_RANGE
+    match refused(decode(store_req(StoreKind.Symlink, 1, @args), c.bytes()))
+        BadPath => pass
+        _ => assert false, "an empty target"
+    0
+
+[[test]]
+fn test_refusal_errno_names_the_failure() -> i32
+    assert Refusal.UnknownKind(99).errno().code() == Errno.NoSys.code()
+    assert Refusal.PathTooLong.errno().code() == Errno.NameTooLong.code()
+    assert Refusal.PathRange.errno().code() == Errno.Fault.code()
+    assert Refusal.DataRange.errno().code() == Errno.Fault.code()
+    assert Refusal.BadPath.errno().code() == Errno.Inval.code()
+    assert Refusal.Reserved.errno().code() == Errno.Inval.code()
+    assert Refusal.Unused.errno().code() == Errno.Inval.code()
+    assert Refusal.Flags(3).errno().code() == Errno.Inval.code()
+    0

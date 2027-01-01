@@ -172,9 +172,11 @@ AREAS = {
     "wifi": ["sys_wifi_serve_handler", "sys_wifi_attach_handler", "sys_radio_check_handler",
              "wifi_serve_for", "wifi_attach_for", "radio_check_for"],
     # ServiceServe, ServiceHandover, ServiceConnect (0x305-0x307) and
-    # ServiceNarrow (0x408): the service registry (ipc/service.ritz).
+    # ServiceNarrow (0x408): the service registry (ipc/service.ritz);
+    # ServiceMount (0x409): a served name's path prefix (fs/served.ritz).
     "service": ["sys_service_serve_handler", "sys_service_handover_handler",
-                "sys_service_connect_handler", "sys_service_narrow_handler"],
+                "sys_service_connect_handler", "sys_service_narrow_handler",
+                "sys_service_mount_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -427,8 +429,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
-    # job).
-    assert len(regs) == 179, regs
+    # job); 180 with ServiceMount (0x409, a served name's path prefix).
+    assert len(regs) == 180, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
@@ -454,12 +456,19 @@ def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     (#2761): what clobbered them was the 4 KiB syscall stack overrunning
     .data, fixed in syscall_entry.s. The flags have a name since #4472
     because the O_CREAT path needs a second capability check; r10 is the
-    O_CREAT mode since #4832."""
+    O_CREAT mode since #4832. The path is validated and opened in
+    open_body: on the BSP the handler calls it directly, and on an AP an
+    open of a served mount goes to its service while any other open is
+    forwarded to the BSP, so the capability checks still come first."""
     code = _code(_area("process"))
     body = _body(code, "sys_open_handler")
     assert "cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)" in body, body
-    assert "user_path_in(rdi, rsi, Follow.Parents)" in body, body
-    assert "return sys_open(path_arg.view(), path_arg.room(), flags, r10 as u32)" in body, body
+    assert "return open_body(rdi, rsi, flags, r10 as u32)" in body, body
+    assert "open_served_off_bsp(rdi, rsi, flags, r10 as u32)" in body, body
+    assert "None => open_forward(rdi, rsi, flags, r10 as u32)" in body, body
+    opened = _body(code, "open_body")
+    assert "user_path_in(rdi, rsi, Follow.Parents)" in opened, opened
+    assert "sys_open(path_arg.view(), path_arg.room(), flags, mode)" in opened, opened
     assert "saved_child_pid" not in body and "saved_has_parent" not in body, body
     assert "WORKAROUND" not in _area("process").read_text()
 

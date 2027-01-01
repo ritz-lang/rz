@@ -1,0 +1,291 @@
+# File calls on a path a service serves (fs/served.ritz), made as requests
+# on the caller's exchange with it (docs/STORAGE_SERVICE.md section 5.5)
+#
+# fs/syscall.ritz and the path handlers call these once a path or an fd is
+# found to be served. Each sends the whole path: the service checks it
+# against the authority page and takes off its own mount. An fd keeps the
+# service's handle and the kernel keeps the offset (FsFile.position), so
+# every read and write carries one.
+#
+# Each call runs on the caller's CPU (syscall/callsite.ritz). The one step
+# an AP may not do is make the exchange, which grants into the service's
+# table: then the caller moves to the BSP for that alone and comes back
+# (store_link_of's Forward).
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
+import serial { StrView }
+import syscall.errno { Errno }
+import storage_abi.exchange { StatRecord, SpaceRecord, STORE_ARENA_SIZE, STORE_END_OF_DIR, STORE_PATH_MAX }
+import mm.heap { kalloc }
+import fs.kfs { ExecImage, EXEC_MAX }
+import fs.vfs { O_DIRECTORY, O_RDONLY }
+import fs.stat { Stat }
+import fs.served { Served, ServedMount, served_table }
+import fs.served_form {
+    open_as, stat_of_record, space_of_record, served_dirents, ServedSyncs, sync_mounts,
+}
+import fs.space { KfsSpace }
+import fs.store_proxy { ProxyEnd, OpenAs, EntriesRead, Written, PROXY_PIECE_MAX }
+import fs.link_rows { LinkWait, StoreLinkError }
+import fs.store_link { store_link_of, store_link_share, store_link_current }
+
+# proc/sched imports fs/syscall, which imports this module: the scheduler
+# is named here, as fs/pool_glue.ritz names it.
+extern fn sched_forward()
+extern fn sched_return_home()
+
+# Pages of a directory asked for at most in one getdents64 call, when the
+# service gives empty pages: the call then returns no records and the fd
+# resumes where the last page left it.
+const EMPTY_PAGES_MAX: i64 = 8
+
+# A path a service serves.
+pub struct ServedPath
+    served: Served
+    path: StrView           # the whole path, as the caller resolved it
+
+# An fd's file or directory in a service: the service that gave the handle,
+# so a call after it left is Io, not a call on another's handle. A spawn
+# shares it (served_give): each holder's exchange then has the handle under
+# this one id, and each process's calls take its own exchange.
+pub struct ServedFile
+    service: u32
+    handle: u32
+
+# What one getdents64 of a served directory wrote, and where the next
+# resumes.
+pub struct ServedFill
+    bytes: i64
+    next: u64
+
+# The service that serves `path` (absolute and resolved), or None when the
+# kernel does.
+pub fn served_path(path: StrView) -> Option<ServedPath>
+    match served_table().at(path)
+        Some(s) => Some(ServedPath { served: s, path: path })
+        None => None
+
+# The caller's exchange with `sp`'s service, made now if it has none. On an
+# AP the making moves the caller to the BSP and back.
+fn path_end(sp: @ServedPath) -> Result<@&ProxyEnd<LinkWait>, Errno>
+    let mount: StrView = sp.path.take(sp.served.mount_len)
+    match store_link_of(@sp.served, mount)
+        Ok(_) => pass
+        Err(why) =>
+            if why != StoreLinkError.Forward
+                return Err(why.errno())
+            sched_forward()
+            let made: Result<@&ProxyEnd<LinkWait>, StoreLinkError> = store_link_of(@sp.served, mount)
+            sched_return_home()
+            match made
+                Ok(_) => pass
+                Err(e) => return Err(e.errno())
+    match store_link_current(sp.served.pid)
+        Some(end) => Ok(end)
+        None => Err(Errno.Io)
+
+# The exchange an fd's handle belongs to: Io once its service has left.
+fn file_end(f: @ServedFile) -> Result<@&ProxyEnd<LinkWait>, Errno>
+    match store_link_current(f.service)
+        Some(end) => Ok(end)
+        None => Err(Errno.Io)
+
+fn stat_from(r: Result<StatRecord, Errno>) -> Result<Stat, Errno>
+    let rec: StatRecord = r?
+    Ok(stat_of_record(@rec))
+
+# open(2) of `sp` with `flags`: a directory's handle under O_DIRECTORY,
+# else a file's.
+pub fn served_open(sp: @ServedPath, flags: i32, mode: u32) -> Result<ServedFile, Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    let handle: u32 = if (flags & O_DIRECTORY) != 0
+        end.open_dir(sp.path)?
+    else
+        let how: OpenAs = open_as(flags, mode)
+        end.open(sp.path, @how)?
+    Ok(ServedFile { service: sp.served.pid, handle: handle })
+
+# A spawn gives the child in slot `child_slot` the file `f` its parent,
+# process `giver`, holds (STORE_SHARE): the child's exchange, made now if
+# it has none, gets `f`'s handle under the same id. The parent waits for
+# the service. The BSP's.
+pub fn served_give(f: @ServedFile, child_slot: i32, giver: u32) -> Result<(), Errno>
+    let mount: StrView = match served_table().mount_of(f.service)
+        Some(m) => m
+        None => return Err(Errno.Io)
+    store_link_share(child_slot, f.service, mount, f.handle, giver)
+
+pub fn served_close(f: @ServedFile) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.close(f.handle)
+
+pub fn served_read(f: @ServedFile, at: u64, out: [u8]) -> Result<i64, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.read(f.handle, at, out)
+
+pub fn served_write(f: @ServedFile, at: u64, data: [u8]) -> Result<i64, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.write(f.handle, at, data)
+
+# O_APPEND's write: at the file's end as the service finds it.
+pub fn served_append(f: @ServedFile, data: [u8]) -> Result<Written, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.append(f.handle, data)
+
+pub fn served_fstat(f: @ServedFile) -> Result<Stat, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    stat_from(end.stat_handle(f.handle))
+
+# The file's size now: where O_APPEND and SEEK_END start.
+pub fn served_size(f: @ServedFile) -> Result<u64, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    let rec: StatRecord = end.stat_handle(f.handle)?
+    Ok(rec.size)
+
+pub fn served_truncate(f: @ServedFile, size: u64) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.truncate(f.handle, size)
+
+pub fn served_fsync(f: @ServedFile) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.fsync(f.handle)
+
+pub fn served_fchmod(f: @ServedFile, mode: u32) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    end.chmod_handle(f.handle, mode)
+
+# getdents64 of a served directory from `from` (0 for its first entry):
+# a page no longer than `out`, whose records then fit in it.
+pub fn served_entries(f: @ServedFile, from: u64, out: [u8]) -> Result<ServedFill, Errno>
+    let end: @&ProxyEnd<LinkWait> = file_end(f)?
+    let room: i64 = if out.len < PROXY_PIECE_MAX then out.len else PROXY_PIECE_MAX
+    var page: Vec<u8> = vec_zeroed<u8>(room)
+    if page.len() < room
+        return Err(Errno.NoMem)
+    var at: u64 = from
+    for _ in 0..EMPTY_PAGES_MAX
+        if at == STORE_END_OF_DIR
+            break
+        let got: EntriesRead = end.entries(f.handle, at, span_from_vec<u8>(@page))?
+        let p: [u8] = span_from_vec<u8>(@page)
+        let bytes: i64 = served_dirents(p[0..got.bytes], got.count, got.next, out)?
+        at = got.next
+        if bytes > 0
+            return Ok(ServedFill { bytes: bytes, next: at })
+    Ok(ServedFill { bytes: 0, next: at })
+
+pub fn served_stat(sp: @ServedPath) -> Result<Stat, Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    stat_from(end.stat(sp.path))
+
+# statfs's space of the pool a served path is on.
+pub fn served_space(sp: @ServedPath) -> Result<KfsSpace, Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    let rec: SpaceRecord = end.space()?
+    Ok(space_of_record(@rec))
+
+# sync(2)'s half on served mounts: each service but the caller's own is
+# asked to make its pool durable, on the caller's exchange with it.
+pub fn served_sync(caller: u32) -> ServedSyncs
+    sync_mounts(served_table(), caller, served_sync_one)
+
+fn served_sync_one(m: @ServedMount) -> Result<(), Errno>
+    let sp = ServedPath { served: Served { pid: m.pid, mount_len: m.prefix.len }, path: m.prefix }
+    let end: @&ProxyEnd<LinkWait> = path_end(@sp)?
+    end.sync()
+
+pub fn served_mkdir(sp: @ServedPath, mode: u32) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.mkdir(sp.path, mode)
+
+pub fn served_unlink(sp: @ServedPath) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.remove(sp.path)
+
+pub fn served_rmdir(sp: @ServedPath) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.remove_dir(sp.path)
+
+# A rename or a link stays within one service: Xdev across two, as across
+# two pools.
+pub fn served_rename(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
+    if from.served.pid != to.served.pid
+        return Err(Errno.Xdev)
+    let end: @&ProxyEnd<LinkWait> = path_end(from)?
+    end.rename(from.path, to.path)
+
+pub fn served_link(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
+    if from.served.pid != to.served.pid
+        return Err(Errno.Xdev)
+    let end: @&ProxyEnd<LinkWait> = path_end(from)?
+    end.link(from.path, to.path)
+
+pub fn served_symlink(sp: @ServedPath, target: StrView, mtime_ns: i64) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.symlink(sp.path, target, mtime_ns)
+
+# readlink(2): the target's bytes copied into `out`, at most its length.
+# The link's target, as a view of `out`: NameTooLong when it does not fit,
+# as kfs_readlink's.
+pub fn served_readlink(sp: @ServedPath, out: [u8]) -> Result<StrView, Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    let (n, whole) = end.read_link(sp.path, out)?
+    if whole > n as u64
+        return Err(Errno.NameTooLong)
+    Ok(StrView { ptr: out.ptr, len: n })
+
+pub fn served_chmod(sp: @ServedPath, mode: u32) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.chmod(sp.path, mode)
+
+pub fn served_set_modified(sp: @ServedPath, mtime_ns: i64) -> Result<(), Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    end.set_modified(sp.path, mtime_ns)
+
+# The bytes ReadFile gives in one request: the arena less the path's room.
+const EXEC_FIRST: u64 = STORE_ARENA_SIZE - STORE_PATH_MAX
+
+# The program at `sp` read whole into the kernel heap, for spawn: one
+# ReadFile, then the rest by handle when the file is longer than one
+# answer. TooBig past EXEC_MAX; Io when the file ends before the size the
+# service gave, as a file cut while it is read.
+pub fn served_exec_image(sp: @ServedPath) -> Result<ExecImage, Errno>
+    let end: @&ProxyEnd<LinkWait> = path_end(sp)?
+    var first: ExecImage = heap_image(EXEC_FIRST)?
+    let (n, size) = end.read_file(sp.path, span_from_ptr<u8>(first.ptr, EXEC_FIRST as i64))?
+    if size == n as u64
+        first.len = size
+        return Ok(first)
+    if size > EXEC_MAX
+        return Err(Errno.TooBig)
+    let image: ExecImage = heap_image(size)?
+    let whole: Span<u8> = span_from_ptr<u8>(image.ptr, size as i64)
+    whole[0..n].copy_from(span_from_ptr<u8>(first.ptr, n))
+    let how: OpenAs = open_as(O_RDONLY, 0)
+    let handle: u32 = end.open(sp.path, @how)?
+    let rest: Result<(), Errno> = read_rest(end, handle, whole, n)
+    let closed: Result<(), Errno> = end.close(handle)
+    rest?
+    closed?
+    Ok(image)
+
+# `bytes` of kernel heap, owned by the image that holds them.
+fn heap_image(bytes: u64) -> Result<ExecImage, Errno>
+    let buf: *u8 = kalloc(if bytes == 0 then 1 else bytes)
+    if buf == null
+        return Err(Errno.NoMem)
+    Ok(ExecImage { ptr: buf, len: bytes, owned: true, blob: None })
+
+# `whole` from byte `from` on, read by `handle`: Io at an end before it is
+# full.
+fn read_rest(end: @&ProxyEnd<LinkWait>, handle: u32, whole: Span<u8>, from: i64) -> Result<(), Errno>
+    var at: i64 = from
+    while at < whole.len
+        let got: i64 = end.read(handle, at as u64, whole[at..whole.len])?
+        if got == 0
+            return Err(Errno.Io)
+        at += got
+    Ok(())

@@ -1,0 +1,315 @@
+# The shapes a file call on a served path passes through (fs/served_form.ritz):
+# open flags as the exchange's, a service's stat record as the kernel's
+# Stat, and a page of a service's entries as getdents64 records, checked.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import serial { StrView }
+import syscall.errno { Errno }
+import ritzlib.harland.abi { FileKind }
+import ritzlib.harland.stat { Stat }
+import ritzlib.harland.dataset { DATASET_POOL }
+import storage_abi.exchange { StatRecord, SpaceRecord, EntryHead, STORE_END_OF_DIR }
+import storage_abi.request { StoreFileKind }
+import fs.vfs { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND }
+import fs.dirent { DT_DIR, DT_REG, DT_LNK, dirent_reclen }
+import fs.store_proxy { OpenAs }
+import fs.space { KfsSpace, KFS_SPACE_MAGIC }
+import fs.served { ServedTable, ServedMount }
+import fs.served_form {
+    open_as, stat_of_record, space_of_record, served_dirents, ServedSyncs, sync_mounts, sync_answer,
+}
+
+# fs.stat reaches sync/spin.ritz, which names the kernel's CPU.
+pub fn cpu_index() -> i32
+    0
+
+const PAGE_BYTES: i64 = 512
+const OUT_BYTES: i64 = 512
+
+[[test]]
+fn test_served_form_open_flags_pass_what_the_exchange_takes() -> i32
+    let ro: OpenAs = open_as(O_RDONLY, 0x1A4)
+    assert not ro.write and not ro.create and not ro.excl and not ro.trunc
+    assert ro.mode == 0x1A4, "the mode passes"
+    let fresh: OpenAs = open_as(O_WRONLY | O_CREAT | O_TRUNC, 0x1A4)
+    assert fresh.write and fresh.create and fresh.trunc and not fresh.excl
+    assert open_as(O_RDWR | O_CREAT | O_EXCL, 0).excl, "exclusive create"
+    assert open_as(O_APPEND | O_WRONLY, 0).write, "an append writes"
+    assert not open_as(O_RDONLY | O_TRUNC, 0).trunc, "a read-only fd truncates nothing"
+    0
+
+fn record(kind: StoreFileKind, size: u64) -> StatRecord
+    StatRecord {
+        ino: 77, size: size, mtime_ns: 3_000_000_005, mode: 0x1ED, links: 2, kind: kind as u8,
+        _pad: [0; 7],
+    }
+
+[[test]]
+fn test_served_form_stat_record_is_a_pool_stat() -> i32
+    let file: Stat = stat_of_record(@record(StoreFileKind.File, 4096))
+    assert file.kind == FileKind.File
+    assert file.size == 4096
+    assert file.ino == 77
+    assert file.links == 2
+    assert file.perm == 0x1ED
+    assert file.dataset == DATASET_POOL
+    assert file.modified.tv_sec == 3
+    assert file.modified.tv_nsec == 5
+    assert stat_of_record(@record(StoreFileKind.Dir, 0)).kind == FileKind.Dir
+    assert stat_of_record(@record(StoreFileKind.Symlink, 9)).kind == FileKind.Symlink
+    0
+
+[[test]]
+fn test_served_form_a_time_before_the_epoch_is_the_epoch() -> i32
+    var rec: StatRecord = record(StoreFileKind.File, 1)
+    rec.mtime_ns = -5
+    let st: Stat = stat_of_record(@rec)
+    assert st.modified.tv_sec == 0
+    assert st.modified.tv_nsec == 0
+    0
+
+# Put one entry at `at` in `page`: its head, its name, zeros to 8.
+fn put_entry(page: [u8], at: i64, kind: StoreFileKind, ino: u64, name: StrView) -> i64
+    var head: EntryHead = EntryHead { stat: record(kind, 0), name_len: name.len as u32, _pad: 0 }
+    head.stat.ino = ino
+    let bytes: Span<u8> = span_of_bytes<EntryHead>(@&head)
+    page[at..at + bytes.len].copy_from(bytes)
+    let name_at: i64 = at + bytes.len
+    for i in 0..name.len
+        page[name_at + i] = name.get(i)
+    name_at + (name.len + 7) / 8 * 8
+
+fn u64_at(out: [u8], at: i64) -> u64
+    var v: u64 = 0
+    for i in 0..8
+        v = v | ((out[at + i] as u64) << (8 * i as u64))
+    v
+
+[[test]]
+fn test_served_form_entries_become_dirents() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let p: [u8] = span_from_vec<u8>(@page)
+    var at: i64 = put_entry(p, 0, StoreFileKind.File, 5, "a.txt")
+    at = put_entry(p, at, StoreFileKind.Dir, 6, "sub")
+    put_entry(p, at, StoreFileKind.Symlink, 7, "ln")
+    let o: [u8] = span_from_vec<u8>(@out)
+    match served_dirents(p, 3, 900, o)
+        Ok(n) =>
+            assert n == dirent_reclen(5) + dirent_reclen(3) + dirent_reclen(2)
+            assert u64_at(o, 0) == 5, "the first's ino"
+            assert u64_at(o, 8) == 900, "where the next call resumes"
+            assert o[18] == DT_REG
+            assert o[19] == 'a' as u8
+            let second: i64 = dirent_reclen(5)
+            assert u64_at(o, second) == 6
+            assert o[second + 18] == DT_DIR
+            assert o[second + dirent_reclen(3) + 18] == DT_LNK
+        Err(_) => assert false, "three whole entries"
+    0
+
+[[test]]
+fn test_served_form_no_entries_is_no_records() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    match served_dirents(span_from_vec<u8>(@page), 0, STORE_END_OF_DIR, span_from_vec<u8>(@out))
+        Ok(n) => assert n == 0
+        Err(_) => assert false, "an empty page"
+    0
+
+[[test_helper]]
+fn refused(page: [u8], count: u64, out: [u8])
+    match served_dirents(page, count, 1, out)
+        Ok(_) => assert false, "a page the service broke"
+        Err(e) => assert e == Errno.Io
+
+# A head whose name is `name_len` bytes, at the front of `page`.
+fn put_head(page: [u8], name_len: u32)
+    var head: EntryHead = EntryHead { stat: record(StoreFileKind.File, 0), name_len: name_len, _pad: 0 }
+    let bytes: Span<u8> = span_of_bytes<EntryHead>(@&head)
+    page[0..bytes.len].copy_from(bytes)
+
+# Two entries in the buffer, and a page that ends after the first: a count
+# of two reaches past the page.
+[[test]]
+fn test_served_form_refuses_more_entries_than_the_page_holds() -> i32
+    var whole: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let all: [u8] = span_from_vec<u8>(@whole)
+    let first_end: i64 = put_entry(all, 0, StoreFileKind.File, 5, "a")
+    put_entry(all, first_end, StoreFileKind.File, 6, "b")
+    refused(all[0..first_end], 2, span_from_vec<u8>(@out))
+    0
+
+[[test]]
+fn test_served_form_refuses_an_empty_name() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let p: [u8] = span_from_vec<u8>(@page)
+    put_head(p, 0)
+    refused(p, 1, span_from_vec<u8>(@out))
+    0
+
+[[test]]
+fn test_served_form_refuses_a_name_past_name_max() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let p: [u8] = span_from_vec<u8>(@page)
+    let long: i64 = 300
+    put_head(p, long as u32)
+    let name_at: i64 = sizeof(EntryHead) as i64
+    for i in 0..long
+        p[name_at + i] = 'x' as u8
+    refused(p, 1, span_from_vec<u8>(@out))
+    0
+
+# The page is a view into a larger buffer whose bytes past it would pass
+# as a name: only the page's own length refuses them.
+[[test]]
+fn test_served_form_refuses_a_name_past_the_page() -> i32
+    let small: i64 = 100
+    var whole: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let all: [u8] = span_from_vec<u8>(@whole)
+    for i in 0..PAGE_BYTES
+        all[i] = 'x' as u8
+    put_head(all, small as u32)
+    refused(all[0..small], 1, span_from_vec<u8>(@out))
+    0
+
+[[test]]
+fn test_served_form_refuses_a_name_with_a_slash_or_a_nul() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(OUT_BYTES)
+    let p: [u8] = span_from_vec<u8>(@page)
+    let o: [u8] = span_from_vec<u8>(@out)
+    put_entry(p, 0, StoreFileKind.File, 5, "a/b")
+    refused(p, 1, o)
+    put_entry(p, 0, StoreFileKind.File, 5, "a")
+    p[sizeof(EntryHead) as i64] = 0
+    refused(p, 1, o)
+    0
+
+[[test]]
+fn test_served_form_refuses_records_past_the_callers_room() -> i32
+    var page: Vec<u8> = vec_zeroed<u8>(PAGE_BYTES)
+    var out: Vec<u8> = vec_zeroed<u8>(16)
+    let p: [u8] = span_from_vec<u8>(@page)
+    put_entry(p, 0, StoreFileKind.File, 5, "a")
+    match served_dirents(p, 1, 1, span_from_vec<u8>(@out))
+        Ok(_) => assert false, "16 bytes hold no record"
+        Err(e) => assert e == Errno.Inval
+    0
+
+[[test]]
+fn test_served_form_space_record_is_a_pool_space_in_pages() -> i32
+    let rec: SpaceRecord = SpaceRecord { total: 40960, free: 20480, writable: 8192 }
+    let space: KfsSpace = space_of_record(@rec)
+    assert space.fs_type == KFS_SPACE_MAGIC
+    assert space.block_size == 4096
+    assert space.blocks == 10
+    assert space.free == 5
+    assert space.available == 2
+    assert space.files == 2, "a page a file, as the pool counts"
+    assert space.files_free == 2
+    0
+
+[[test]]
+fn test_served_form_space_record_past_its_whole_is_capped() -> i32
+    let rec: SpaceRecord = SpaceRecord { total: 8192, free: 40960, writable: 0xFFFF_FFFF_FFFF_F000 }
+    let space: KfsSpace = space_of_record(@rec)
+    assert space.free == 2, "free no more than the whole"
+    assert space.available == 2, "available no more than free"
+    assert space.files >= 0, "a count past i64 is not negative"
+    0
+
+const POOL_A: u32 = 40
+const POOL_B: u32 = 41
+
+# Mounts the fake service was asked to sync.
+var g_synced: i64 = 0
+
+const POOL_C: u32 = 42
+
+# A service that fails a sync of /srv/a with Io and of /srv/c with NoSpc,
+# and syncs any other mount.
+fn sync_failing_a(m: @ServedMount) -> Result<(), Errno>
+    g_synced += 1
+    if m.prefix.eq("/srv/a")
+        return Err(Errno.Io)
+    if m.prefix.eq("/srv/c")
+        return Err(Errno.NoSpc)
+    Ok(())
+
+[[test_helper]]
+fn two_mounts() -> ServedTable
+    var t: ServedTable = ServedTable.new()
+    match t.add(POOL_A, "/srv/a")
+        Ok(_) => pass
+        Err(_) => assert false, "/srv/a is free"
+    match t.add(POOL_B, "/srv/b")
+        Ok(_) => pass
+        Err(_) => assert false, "/srv/b is free"
+    t
+
+[[test]]
+fn test_sync_mounts_asks_every_mount_after_one_fails() -> i32
+    let t: ServedTable = two_mounts()
+    g_synced = 0
+    let syncs: ServedSyncs = sync_mounts(@t, 0, sync_failing_a)
+    assert g_synced == 2, "the second mount is synced after the first fails"
+    assert syncs.mounts == 2
+    match syncs.failed
+        Some(e) => assert e == Errno.Io, "the first mount's failure"
+        None => assert false, "a mount failed"
+    0
+
+[[test]]
+fn test_sync_mounts_keeps_the_first_failure() -> i32
+    var t: ServedTable = two_mounts()
+    match t.add(POOL_C, "/srv/c")
+        Ok(_) => pass
+        Err(_) => assert false, "/srv/c is free"
+    let syncs: ServedSyncs = sync_mounts(@t, 0, sync_failing_a)
+    match syncs.failed
+        Some(e) => assert e == Errno.Io, "/srv/a's, not /srv/c's"
+        None => assert false, "two mounts failed"
+    0
+
+[[test]]
+fn test_sync_mounts_never_asks_the_callers_own_mount() -> i32
+    let t: ServedTable = two_mounts()
+    g_synced = 0
+    let syncs: ServedSyncs = sync_mounts(@t, POOL_A, sync_failing_a)
+    assert g_synced == 1, "a service waiting on itself would wait forever"
+    assert syncs.mounts == 2, "its mount is still storage"
+    assert syncs.failed.is_none()
+    0
+
+[[test]]
+fn test_sync_answer_is_nodev_with_nothing_to_sync() -> i32
+    let none: ServedSyncs = ServedSyncs.new()
+    assert sync_answer(None, @none) == Errno.NoDev as i32, "no disk and no served mount"
+    assert sync_answer(Some(0), @none) == 0, "the kernel's disk alone"
+    0
+
+[[test]]
+fn test_sync_answer_takes_a_served_mount_as_storage() -> i32
+    let t: ServedTable = two_mounts()
+    g_synced = 0
+    let syncs: ServedSyncs = sync_mounts(@t, POOL_A, sync_failing_a)
+    assert sync_answer(None, @syncs) == 0
+    0
+
+[[test]]
+fn test_sync_answer_gives_the_first_failure() -> i32
+    let t: ServedTable = two_mounts()
+    let syncs: ServedSyncs = sync_mounts(@t, 0, sync_failing_a)
+    assert sync_answer(None, @syncs) == Errno.Io as i32, "the failing service's"
+    assert sync_answer(Some(0), @syncs) == Errno.Io as i32, "a saved disk does not hide it"
+    let read_only: i32 = Errno.RoFs as i32
+    assert sync_answer(Some(read_only), @syncs) == read_only, "the kernel's disk first"
+    0

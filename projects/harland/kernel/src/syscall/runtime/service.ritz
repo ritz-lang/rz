@@ -1,6 +1,7 @@
 # Harland Syscall Runtime - Service names
 #
-# ServiceServe, ServiceHandover, ServiceConnect and ServiceNarrow: the
+# ServiceServe, ServiceHandover, ServiceConnect, ServiceNarrow and
+# ServiceMount: the
 # caller's registers become checked values here, and ipc/service.ritz acts
 # for the calling process.
 # Each sys_*_handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
@@ -14,8 +15,9 @@ import syscall.errno { Errno }
 import cap.types { CapHandle, cap_handle_pack, cap_handle_unpack }
 import ipc.service {
     ServiceError, ServiceName, SERVICE_NAME_MAX, service_connect, service_handover,
-    service_narrow, service_serve,
+    service_is_server, service_narrow, service_serve,
 }
+import fs.served { ServedRefusal, SERVED_PREFIX_MAX, served_table }
 import syscall.runtime.process { current_pid }
 
 # Set in ServiceServe's answer when the caller waits as the standby.
@@ -83,3 +85,38 @@ pub fn sys_service_narrow_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     match service_narrow(current_pid(), cap_handle_unpack(rdi), @name, rights, grant)
         Ok(handle) => cap_handle_pack(handle) as i64
         Err(e) => e.errno() as i64
+
+# service_mount(name, len, prefix, len) -> 0 or -errno: the caller, the live
+# server of `name`, serves every path at or below `prefix` from now on
+# (fs/served.ritz), until it exits. The prefix is copied before it is
+# checked. Perm when the caller does not serve `name`.
+pub fn sys_service_mount_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    if r10 == 0
+        return Errno.Inval as i64
+    if r10 > SERVED_PREFIX_MAX as u64
+        return Errno.NameTooLong as i64
+    if uptr_check_read(rdx as *u8, r10) != 0
+        return Errno.Fault as i64
+    var copy: [SERVED_PREFIX_MAX]u8 = [0; SERVED_PREFIX_MAX]
+    let from: StrView = StrView { ptr: rdx as *u8, len: r10 as i64 }
+    for i in 0..from.len
+        copy[i] = from.get(i)
+    let pid: u32 = current_pid()
+    if not service_is_server(pid, @name)
+        return Errno.Perm as i64
+    match served_table().add(pid, StrView { ptr: @copy[0], len: r10 as i64 })
+        Ok(_) => 0
+        Err(why) => served_errno(why) as i64
+
+fn served_errno(why: ServedRefusal) -> Errno
+    match why
+        NotAbsolute => Errno.Inval
+        NotNormal => Errno.Inval
+        TooLong => Errno.NameTooLong
+        Reserved => Errno.Perm
+        Taken => Errno.Exist
+        Mounted => Errno.Busy
+        Full => Errno.NoSpc
