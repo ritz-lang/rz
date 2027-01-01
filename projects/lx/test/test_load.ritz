@@ -5,13 +5,16 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String }
 
-import libvm.load { Image, ImageError, plan_image }
+import libvm.boot { BootMemory }
+import libvm.load { Image, ImageError, Segment, plan_image }
 import libvm.machine {
     EXIT_BYTES, EXIT_GPA, GDTR_GPA, GDTR_LIMIT, GDT_GPA, GDT_LEN, KERNEL_GPA, KERNEL_LIMIT,
     KSTACK_END, KSTACK_GPA, MAIL_GPA, MAIL_LEN, PAGE, PC_PARK, PC_TSS, PERCPU_BYTES, PERCPU_GPA, PT_GPA,
     PC_IDLE, PT_PAGES, RING_COUNT, RING_GPA, RING_STRIDE, STUB_GPA, STUB_LEN, TSS_BYTES,
     TSS_SEL, VCPU_MAX, VCPU_STUB_GPA, WINDOW_GPA,
 }
+import libvm.memory { GUEST_BYTES_MAX }
+import libvm.window { Window }
 
 import lib.launch { launch_error }
 import lib.layout {
@@ -24,8 +27,9 @@ import lib.layout {
     PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF, PC_USER_SAVE, kstack_top, PC_CPU, PC_CUR,
 }
 import lib.linuxcmd { LinuxError }
+import lib.memplan { GuestPlan, guest_plan }
 import lib.stack { write_linux_stack }
-import lib.vmrun { RunError, check_program }
+import lib.vmrun { RunError, check_program, map_guest }
 
 fn word_at(buf: [u8], at: i64) -> u64
     var v: u64 = 0
@@ -365,6 +369,41 @@ fn test_a_program_that_cannot_load_is_named_with_a_fix() -> i32
         Err(e) =>
             let script = RunError.Program(e)
             assert not script.fix().contains("0x400000"), "its address is not the trouble"
+    0
+
+# All that lxk maps from the pool whatever program it runs: the stack, and
+# user pages at their own guest-physical address, up to LOW_END.
+[[test_helper]]
+fn map_user_memory(boot: @&BootMemory)
+    assert boot.tables.map_span(STACK_LO, STACK_HI - STACK_LO, true).is_ok(), "the stack"
+    assert boot.tables.map_span(USER_LO, LOW_END - USER_LO, true).is_ok(), "the first run of memory"
+
+[[test]]
+fn test_the_boot_tables_hold_the_largest_guest_and_a_128_mib_interpreter() -> i32
+    let plan: GuestPlan = match guest_plan(GUEST_BYTES_MAX)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the largest guest has a plan"
+            return 1
+    let window: Window = match Window.mapped(KSTACK_END - WINDOW_GPA)
+        Ok(w) => w
+        Err(_) =>
+            assert false, "the fixed layout maps"
+            return 1
+    var boot: BootMemory = match BootMemory.in_window(window)
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the fixed layout maps"
+            return 1
+    var lxk = Image { entry: KERNEL_GPA, loads: 1 }
+    lxk.segs[0] = Segment {
+        offset: 0, vaddr: KERNEL_GPA, filesz: 0, memsz: KERNEL_LIMIT - KERNEL_GPA, flags: 5,
+    }
+    assert boot.load_kernel(@lxk, "").is_ok(), "an lxk that fills its region"
+    assert map_guest(@&boot, @plan, true).is_ok(), "and a virtual function's span"
+    map_user_memory(@&boot)
+    let interp: u64 = 0x8000000
+    assert boot.tables.map_span(IMAGE_HI - interp, interp, true).is_ok(), "its loads"
     0
 
 [[test]]
