@@ -152,7 +152,7 @@ and then checked by the session, which owns the policy:
 
 ```
 ElevateRequest
-    kind: ElevateKind      # Namespace, Power, Clock, ResolverWrite, Service, Process
+    kind: ElevateKind      # Namespace, Power, Clock, ResolverWrite, Service, Process, Password
     scope: Scope           # a path subtree, a service name, a pid; Whole is never accepted for Namespace
     rights: u32            # the rights asked for: a subset of the policy row's
     lifetime: Lifetime     # Once (until the holder exits) or For(seconds), capped by policy
@@ -162,7 +162,7 @@ ElevateRequest
 The answer is `Granted { handle, expires }` or `Refused(ElevateRefusal)`.
 `ElevateRefusal` is a named enum: `NotAllowed`, `Cancelled`,
 `WrongPassword`, `Busy`, `TooSoon`, `ScopeUnsupported`, `NoPassword` (§4.4),
-`NoAgent` or `KeyNotAllowed` (over ssh), or `Unavailable` (the prompt could
+`NoAgent`, `KeyNotAllowed` or `PasswordKnown` (over ssh), or `Unavailable` (the prompt could
 not start, the password could not be checked, or the kernel refused the
 grant: the authority fails closed). A request that does not parse is refused
 `NotAllowed`, and the log says what was wrong with it. A wrong password
@@ -273,7 +273,8 @@ the password from the console itself:
 2. authd takes the account from the job the kernel says `sudo` runs in. It
    refuses at once what it cannot grant (any kind but Service, `ScopeUnsupported`),
    and an account whose password was drawn at random and forgotten
-   (`NoPassword`, as `setup=ec2` makes one).
+   (`NoPassword`, as `setup=ec2` makes one, until it is given a password over
+   ssh: §6.1).
 3. authd holds the console (`SYS_TTY_HOLD`). Until it lets go, its reads alone
    return what is typed, raw and unechoed; every other reader waits, `sudo`,
    the shell and anything left in the background among them. What was typed
@@ -335,7 +336,8 @@ waiting for approval…
    inherited: the scope and rights from its flags, `Once` by default, and
    the command line as the reason. One flag names the kind and its scope:
    `--ns PATH` (read and list; `--rw` adds write, create and delete),
-   `--power`, `--clock`, `--resolver`, `--service NAME` or `--kill PID`;
+   `--power`, `--clock`, `--resolver`, `--service NAME`, `--kill PID` or
+   `--password`;
    `--for SECONDS` asks for a lease. It looks the command up first, so a
    typo prompts nobody.
 2. The terminal's pty sees only that status line. The keyboard is prismd's
@@ -391,19 +393,45 @@ waiting for approval…
   key, and each `elevate-key` of the instance's user data). sshd reads it
   afresh for each request, and checks the signature with the whole key, which
   must hash to a listed fingerprint. Only `ssh-ed25519` keys count.
-- **What may be asked for.** The `Service` kind, and nothing else.
+- **What may be asked for.** The `Service` kind, and `Password`, below.
 - **For how long.** As in §7.2: until `sudo` exits, or `--for` up to 15
   minutes. A request the agent was asked about and that failed holds the
   session's next one off for 5 s (`TooSoon`). Approving takes at most a
   minute.
 - **Refusals.** `no-agent`: the client forwards none (`ssh -A`).
-  `key-not-allowed`: the agent has no key of the list.
+  `key-not-allowed`: the agent has no key of the list. `password-known`: the
+  account has a password already, and nobody was asked.
 - **The log.** sshd writes each grant, end and refusal to the console with
-  the user, the pid, the service, and the key's fingerprint or the reason.
+  the user, the pid, the service (or `first-password`), and the key's
+  fingerprint or the reason.
+
+**An account's first password.** An account only an ssh key opens, as
+`setup=ec2` makes one, has a password nobody knows, and so no way in at the
+console. Its user gives it one over ssh:
+
+```
+$ ssh -A -t box
+$ sudo --password -- first-password
+```
+
+- **It sets a first password, and nothing more.** authd refuses it for an
+  account whose user has a password: changing that takes the old one, or the
+  recovery code. sshd refuses too, before it asks for a signature.
+- **For the login's own account alone.** authd takes a first password on
+  `authd.password`, a name only sshd may connect to. What `sudo` is granted is
+  a channel to sshd, and sshd passes one request on from it: a first password
+  for the account the login is of. authd is never sent any other.
+- **What is signed** names no service, and says "set this account's first
+  password", so a signature for a service is none for this.
+- **What is typed** goes from `first-password` through sshd to authd. It is
+  in no argument and no log, and each of them wipes it. The account gets new
+  keys and a recovery code, shown once. Its home stays a plain directory,
+  where sshd reads `authorized_keys` with nobody logged in.
 
 **What a signature is worth depends on the agent.** One holding a plain key
 signs without asking anybody, so with it any program in the login can elevate
-whenever it likes, and `sudo` is a record rather than a check. It is an
+whenever it likes, and `sudo` is a record rather than a check: such a program can
+also be first to give the account a password. It is an
 approval only if the agent asks: add the key with `ssh-add -c`, which prompts
 on your own screen at each use. That prompt names the key and not the
 request, so say yes only to a `sudo` you just typed. A security key that
@@ -422,6 +450,7 @@ those yet.
 | ResolverWrite | — | WRITE | change resolvd's configuration |
 | Service | a service name | EXECUTE | start, stop, restart (once services exist) |
 | Process | a pid outside the asker's app | KILL (`JOB_RIGHT_KILL`) | end another app's process |
+| Password | — | WRITE | the asker's own account's first password; over ssh alone (§6.1), and never an app's to ask for |
 
 Never grantable, whatever the policy says: DISPLAY, INPUT, BLOCK, IRQ,
 MMIO, SHM and SPAWN. Those are the compositor's, the kernel's or the

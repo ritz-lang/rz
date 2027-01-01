@@ -198,9 +198,18 @@ log in as `indium`:
 ssh indium@<instance address>
 ```
 
+The serial console asks for a password, which `indium` does not have until you
+give it one. Do it once, while ssh works, so that you have a way back in when
+it does not:
+
+```bash
+ssh -A -t indium@<instance address> sudo --password -- first-password
+```
+
 The data volume is not encrypted by Indium, since nobody is at an EC2
-console to type a passphrase. Turn on EBS encryption in the launch's block
-device mapping. The EC2 section of
+console to type a passphrase. Our AMI maps it with EBS encryption on, so leave
+that mapping as it is. If you map a data volume of your own, turn EBS
+encryption on for it. The EC2 section of
 [`FIRST_BOOT.md`](https://github.com/ritz-lang/rz/blob/main/projects/indium/docs/FIRST_BOOT.md#ec2)
 has the details.
 

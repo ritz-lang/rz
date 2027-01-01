@@ -196,11 +196,12 @@ into. That is why an account's services have their jobs under `services`
 instead: theirs may well be empty, and ending one wipes the home key held
 for it.
 
-authd serves four names (`authd/lib/callers.ritz`): `authd`, for logins
+authd serves five names (`authd/lib/callers.ritz`): `authd`, for logins
 (`login` on the console, the greeter on a display), `authd.seat`, for
 the display's seat, prism-session, `authd.account`, for the programs of
-a session, and `authd.elevate`, for `sudo` in a session on the text console
-(§21.4). A client's name decides what it may
+a session, `authd.elevate`, for `sudo` in a session on the text console
+(§21.4), and `authd.password`, for sshd to give an account only a key opens
+its first password (ELEVATION.md §6.1). A client's name decides what it may
 ask: a request of another kind is refused, so a login client can't
 unlock, end or list a session, and the greeter holds CONNECT on `authd`
 alone. A session's program may ask only to change its own account's
@@ -365,13 +366,13 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET (write, boot): it stages a clone of the system and confirms it; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); `spawns = true`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each) |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, §21.4) and `authd.password` (ELEVATION.md §6.1); `spawns = true`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each) |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may
@@ -1694,7 +1695,7 @@ has it (ELEVATION.md §4.4). What lets it is INPUT with ASSIGN, which init
 lends the logins' svcd on the text console alone; without it authd offers its
 sessions no elevation. A build that is swapped out refuses the prompt it has up
 and revokes its grants, and the next one serves the name. An account whose password nobody knows is refused
-`no-password`: it elevates over ssh.
+`no-password`: it elevates over ssh, and is given a password there.
 
 ### 21.5 Installing a system service
 
