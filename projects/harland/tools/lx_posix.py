@@ -214,6 +214,30 @@ def results(cases, log):
     return observed
 
 
+# t0 stops a case after this many seconds, by SIGALRM.
+CASE_LIMIT = 300
+STOPPED = 128 + 14
+# The address space, in KiB, of a case that takes memory for as long as it
+# runs: a fast CPU fills the guest's before it ends.
+# pthread_atfork 3-3 registers handlers for a second. Past the limit it gets
+# ENOMEM, which POSIX allows; it checks that it never gets EINTR.
+MEMORY_KB = {"conformance/interfaces/pthread_atfork/pthread_atfork_3-3.run-test": 200 * 1024}
+
+
+def boot_cap(batch, want):
+    """The seconds a boot of `batch` may take: a boot's usual ten minutes, and
+    the whole limit of each case that runs until t0 stops it."""
+    return 600 + CASE_LIMIT * sum(want[name] == STOPPED for name in batch)
+
+
+def case_command(name, args):
+    """The shell command that runs `name` from its own directory."""
+    command = shlex.join(["/suite/t0", str(CASE_LIMIT), "./" + Path(name).name, *args])
+    if name in MEMORY_KB:
+        return f"(ulimit -v {MEMORY_KB[name]}; exec {command})"
+    return command
+
+
 def judged(cases, run, batches, batch, only):
     """The cases a run's verdict covers: the whole inventory, unless it ran
     one batch or only the cases named with --only."""
@@ -242,7 +266,7 @@ def stage(root, dest, cases):
         args = shlex.split(argfile.read_text()) if argfile.exists() else []
         commands.append(f"cd /suite/{Path(name).parent} || exit 1")
         commands.append(f"echo 'starting {i} {name}'")
-        commands.append(shlex.join(["/suite/t0", "300", "./" + test.name, *args]))
+        commands.append(case_command(name, args))
         commands.append(f"printf '\\nposix {i} %s\\n' \"$?\"")
         commands.append("kill -KILL -1 2>/dev/null")
     commands.append("echo suite-complete")
@@ -321,6 +345,7 @@ def main():
             # suite runs as the island's root, as upstream expects.
             (tree / "l9-root").touch()
             env = dict(os.environ, KEEP_WORK=str(work), ALPINE_ROOT=str(tree))
+            env.setdefault("BOOT_TIMEOUT", str(boot_cap(batch, want)))
             if index != jobs[0][0]:
                 env["SKIP_BUILD"] = "1"
             boot = subprocess.run(["bash", tools / "test_lx_l9_boot.sh"], env=env)

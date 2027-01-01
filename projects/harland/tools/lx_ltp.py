@@ -24,8 +24,9 @@ TABLE = TOOLS / "lx_ltp.tsv"
 SKIP = "skip"
 # A program's exit status when it skips.
 TCONF = 32
-# Seconds one program may take in a guest. LTP stops a stuck one itself, after 30.
-LIMIT = 90
+# Seconds one program may take in a guest: past LTP's own limit, 180 for the
+# slowest of them, so that a stuck one says where.
+LIMIT = 200
 ACCOUNTS = {
     "passwd": "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/:/bin/sh\n"
               "bin:x:2:2:bin:/bin:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n",
