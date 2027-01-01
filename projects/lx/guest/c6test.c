@@ -3191,6 +3191,45 @@ static void test_guest_path_cap(void) {
     remove_deep_tree(n);
 }
 
+#define NAME_MAX 255
+#define O_RDWR_CREAT 0102
+static char long_name[64 + NAME_MAX + 2];
+
+/* `dir` and a name of `n` bytes, in long_name. */
+static const char *name_in(const char *dir, u64 n) {
+    u64 at = len(dir);
+    for (u64 i = 0; i < at; i++) {
+        long_name[i] = dir[i];
+    }
+    long_name[at++] = '/';
+    for (u64 i = 0; i < n; i++) {
+        long_name[at++] = 'n';
+    }
+    long_name[at] = 0;
+    return long_name;
+}
+
+/* The longest name a directory of `dir`'s file system holds is made; each
+   call on one a byte longer is ENAMETOOLONG. */
+static void test_name_max(const char *dir, const char *what) {
+    i64 fits = sys3(SYS_open, name_in(dir, NAME_MAX), O_RDWR_CREAT, 0600);
+    sys1(SYS_close, fits);
+    i64 gone = sys1(SYS_unlink, long_name);
+    i64 wrong = fits < 0 ? fits : gone;
+    name_in(dir, NAME_MAX + 1);
+    i64 got[] = {
+        sys2(SYS_stat, long_name, buf), sys3(SYS_open, long_name, 0, 0),
+        sys3(SYS_open, long_name, O_RDWR_CREAT, 0600), sys1(SYS_chdir, long_name),
+        sys1(SYS_unlink, long_name), sys3(SYS_execve, long_name, 0, 0),
+    };
+    for (u64 i = 0; i < sizeof(got) / sizeof(got[0]); i++) {
+        if (wrong == 0 && got[i] != -ENAMETOOLONG) {
+            wrong = got[i] ? got[i] : -1;
+        }
+    }
+    check(what, wrong == 0, wrong);
+}
+
 #define RACE_TOP "/tmp/c6-race"
 #define RACE_NAME 60
 #define RACE_DEPTH 4
@@ -11196,6 +11235,8 @@ int main(void) {
     test_relinked_path();
     test_slash_paths();
     test_guest_path_cap();
+    test_name_max("/tmp", "a 256-byte name is ENAMETOOLONG in /tmp");
+    test_name_max("/home", "a 256-byte name is ENAMETOOLONG in the pool");
     test_concurrent_long_walks();
     test_copy_range();
     test_data_and_holes("/tmp/c6-holes", "SEEK_DATA and SEEK_HOLE in the RAM tree");

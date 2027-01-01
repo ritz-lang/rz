@@ -685,6 +685,7 @@ pub enum ErrorCode: i32
     NotFound = 1
     NotADirectory = 8
     NotAFile = 9
+    PathTooLong = 12
 """
 
 # fs/links.ritz's Follow, the one name fs/syscall.ritz and the kfs stub take
