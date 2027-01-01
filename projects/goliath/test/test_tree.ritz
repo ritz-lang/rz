@@ -13,7 +13,7 @@ import ritzlib.result { Result }
 import ritzlib.testlib { buf_eq }
 import goliath.format { NODE_SIZE }
 import goliath.ref { Ref, Place, Edge, Laddr, Txg, Codec, PLACE_SIZE, FLAG_ENCRYPTED }
-import goliath.node { NodeHeader }
+import goliath.node { NodeHeader, decode_node_header }
 import goliath.tree_block { BlockFault, node_seal }
 import goliath.pool_key { MachineKey, KeyTable, KeyPurpose, PoolKeys, Sealer }
 import goliath.tree {
@@ -337,6 +337,58 @@ fn test_tree_written_nodes_are_retired_with_their_addresses() -> i32
     assert freed.get(0).born.raw == 1, "and the group that made it"
     0
 
+# The group the root's node on the device names as the one that wrote it.
+[[test_helper]]
+fn root_group(t: @&Tree, disk: @&TreeDisk) -> u64
+    let root: Edge = match t.edge_of(t.root())
+        Some(e) => e
+        None =>
+            assert false, "a written root"
+            unreachable("the assert stops the test")
+    var block: Vec<u8> = vec_zeroed<u8>(NODE_SIZE)
+    assert disk.read_node(0, root.hint.at, view(@block)).is_ok(), "the root reads"
+    match decode_node_header(view(@block))
+        Ok(h) => h.written
+        Err(_) =>
+            assert false, "the root decodes"
+            0
+
+# `t` read again from the root it wrote, for group `txg`.
+[[test_helper]]
+fn reopened(t: @&Tree, disk: @&TreeDisk, txg: u64) -> Tree
+    match t.edge_of(t.root())
+        Some(root) =>
+            match tree_open(disk, TreeKind.Dataset, HashId.Blake3, root, txg, None)
+                Ok(again) => return again
+                Err(_) => pass
+        None => pass
+    assert false, "the tree opens again"
+    unreachable("the assert stops the test")
+
+# A tree keeps to what its root does, so a pool made before nodes named
+# their group never gains one an older reader refuses.
+[[test]]
+fn test_tree_nodes_name_their_group_only_in_a_tree_that_does() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    var dated: Tree = fresh()
+    dated.date_nodes()
+    put(@&dated, @&disk, 1, 10)
+    let next: u64 = write_all(@&dated, @&disk, 1, NODE_AREA)
+    assert root_group(@&dated, @&disk) == 1, "the group that wrote it"
+    var again: Tree = reopened(@&dated, @&disk, 2)
+    put(@&again, @&disk, 2, 10)
+    let after: u64 = write_all(@&again, @&disk, 2, next)
+    assert root_group(@&again, @&disk) == 2, "the next group"
+    var old: Tree = fresh()
+    put(@&old, @&disk, 1, 10)
+    let past: u64 = write_all(@&old, @&disk, 1, after)
+    assert root_group(@&old, @&disk) == 0, "no group"
+    var old_again: Tree = reopened(@&old, @&disk, 2)
+    put(@&old_again, @&disk, 2, 10)
+    write_all(@&old_again, @&disk, 2, past)
+    assert root_group(@&old_again, @&disk) == 0, "nor from the next"
+    0
+
 [[test]]
 fn test_tree_write_refuses_a_parent_before_its_child() -> i32
     var t: Tree = fresh()
@@ -374,6 +426,7 @@ fn open_sealed(disk: @&TreeDisk, level: u8, count: i64, body: @Vec<u8>) -> Resul
         stored_body_len: body.len() as u32,
         codec: Codec.Raw,
         encrypted: false,
+        written: 0,
     }
     let out: [u8] = view(@block)
     let no_copies: [u8] = out[0..0]

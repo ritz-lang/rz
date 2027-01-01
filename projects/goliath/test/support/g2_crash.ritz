@@ -34,8 +34,9 @@ import test.support.sim_labels { SimLabels }
 import test.support.sim_pool { opened, checks_clean, findings }
 import test.support.full_pool { Vol, logged_volume, succeeds, reaped_out }
 import test.support.g2_script {
-    Prepared, History, Reads, ROTTED_COPY, prepared, run_script, state_held, name_path
+    Prepared, History, Reads, Script, ROTTED_COPY, prepared, run_script, state_held, name_path
 }
+import test.support.g2_random { Dice, run_random }
 
 # What the faulting device does at the cut.
 enum Fault
@@ -149,6 +150,11 @@ fn holds_the_contract(devs: Vec<SimLabels>, p: @Prepared, h: @History, at_fault:
     emptied(@&v)
     checks_clean(v.groups().device().all())
 
+fn run_on(v: @&Vol, h: @&History, script: Script) -> Result<(), VolumeError>
+    match script
+        Script.EveryPath => run_script(v, h)
+        Script.Seeded(seed) => run_random(v, h, seed)
+
 # The writes the device at `side` lands over the whole script, from its
 # start, and at each of its flushes.
 struct Trace
@@ -161,7 +167,7 @@ fn traced(p: @Prepared, side: i64) -> Trace
     var h: History = p.history()
     let before: i64 = v.groups().device().device(side).sim.write_count()
     let quiet: i64 = v.groups().device().device(side).sim.flush_count()
-    succeeds(run_script(@&v, @&h), "the script with no fault")
+    succeeds(run_on(@&v, @&h, p.script), "the script with no fault")
     assert h.acked == h.states.len() - 1, "its last commit covers it all"
     let points: Vec<i64> = v.groups().device().device(side).sim.flush_points()
     var flushes: Vec<i64> = vec_new<i64>()
@@ -181,7 +187,7 @@ fn cut_after(p: @Prepared, side: i64, k: i64, fault: Fault)
     var h: History = p.history()
     v.groups().device().device(side).sim.set_write_calls(k)
     v.groups().device().device(side).sim.set_torn(fault == Fault.Tears)
-    let ran: Result<(), VolumeError> = run_script(@&v, @&h)
+    let ran: Result<(), VolumeError> = run_on(@&v, @&h, p.script)
     var devs: Vec<SimLabels> = v.into_groups().close().close()
     for d in 0..devs.len()
         match fault
@@ -259,7 +265,7 @@ fn lied_then_cut(p: @Prepared, side: i64, lie: i64, k: i64)
     var h: History = p.history()
     v.groups().device().device(side).sim.set_write_calls(k)
     v.groups().device().device(side).sim.lose_flush(lie)
-    let ran: Result<(), VolumeError> = run_script(@&v, @&h)
+    let ran: Result<(), VolumeError> = run_on(@&v, @&h, p.script)
     var devs: Vec<SimLabels> = v.into_groups().close().close()
     for d in 0..devs.len()
         devs[d].sim.power_loss()
@@ -371,3 +377,40 @@ pub fn crash_paths(devices: i64, side: i64, share: Share, extent: Extent)
     let faults: [Fault] = if devices == 1 then shared else mirrored
     write_cuts(@p, side, write_steps, faults, share, extent)
     lie_cuts(@p, side, @trace.flushes, lie_steps, write_steps, share, extent)
+
+# --- Random histories --------------------------------------------------------
+
+# One in LIE_ODDS cuts of a random history follows a flush that lied.
+const LIE_ODDS: i64 = 4
+
+# Cuts of a random history its choices can't be confused with.
+const CUT_STREAM: i64 = 1000003
+
+# `cuts` cuts, chosen by `seed`, of the history of `seed` on `devices`
+# devices, the one at `side` at fault.
+[[test_helper]]
+pub fn random_cuts(devices: i64, side: i64, seed: i64, cuts: i64)
+    var p: Prepared = prepared(devices)
+    p.script = Script.Seeded(seed)
+    let trace: Trace = traced(@p, side)
+    eprintln("seed {seed}: {trace.writes} writes, {trace.flushes.len()} flushes")
+    let faults: [Fault] = [
+        Fault.LosesUnflushed, Fault.KeepsEverything, Fault.KeepsSome, Fault.Tears, Fault.Vanishes
+    ]
+    let kinds: i64 = if devices == 1 then faults.len - 1 else faults.len
+    var dice: Dice = Dice.new(seed * CUT_STREAM)
+    for _ in 0..cuts
+        let lie: i64 = dice.below(trace.flushes.len())
+        let past: i64 = lie + 1 + dice.below(LIE_REACH)
+        if dice.below(LIE_ODDS) == 0 and past < trace.flushes.len()
+            lied_then_cut(@p, side, lie + 1, trace.flushes.get(past))
+        else
+            cut_after(@p, side, dice.below(trace.writes + 1), faults[dice.below(kinds)])
+
+# The history of `seed` with flush `lie` of the device at `side` lying, cut
+# after its write `k`: a case of random_cuts on its own.
+[[test_helper]]
+pub fn random_lie(devices: i64, side: i64, seed: i64, lie: i64, k: i64)
+    var p: Prepared = prepared(devices)
+    p.script = Script.Seeded(seed)
+    lied_then_cut(@p, side, lie, k)

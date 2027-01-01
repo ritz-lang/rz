@@ -20,10 +20,13 @@ import goliath.uberblock { Uberblock }
 import goliath.uberblock_ring { ring_import }
 import goliath.pool_mount { pool_rollback }
 import goliath.file_data { file_create, file_write }
+import goliath.file_records { extent_of }
 import test.support.sim_device { SimImage }
 import test.support.sim_labels { SimLabels }
 import test.support.file_volume { owner, at, bytes_of }
-import test.support.sim_pool { formatted_set, opened, findings, checks_clean, small_records }
+import test.support.sim_pool {
+    formatted_set, opened, findings, checks_clean, damage_copy, small_records
+}
 
 const STALE: i64 = 0
 
@@ -169,6 +172,94 @@ fn test_pool_copies_resilver_brings_the_stale_side_up_to_every_held_state() -> i
         Finding.Copies(_, _) => pass
         _ =>
             assert false, "the labels' copies of the newest state"
+    0
+
+const OTHER: i64 = 1
+const INO: u64 = 2
+const ROT_OFFSET: i64 = 9
+
+# A Mirror(2) pool whose only file's first record is bad in copy `bad`, and
+# where that record is.
+struct OneBadCopy
+    devs: Vec<SimLabels>
+    record: Laddr
+
+[[test_helper]]
+fn one_bad_copy(bad: i64) -> OneBadCopy
+    var g = opened(formatted_set(2))
+    let data: Vec<u8> = bytes_of(5000, 1)
+    assert file_create(@&g, INO, @owner(), at(1)).is_ok(), "create"
+    assert file_write(@&g, INO, 0, data[0..5000], at(2), small_records()).is_ok(), "write"
+    assert g.commit().is_ok(), "commit"
+    let record: Laddr = match extent_of(@&g, INO, 0)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "the record is stored"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "the extent reads"
+            Laddr { block: 0 }
+    let map: ChunkMap = g.device().chunk_map()
+    var devs: Vec<SimLabels> = g.close().close()
+    damage_copy(span_from_vec<SimLabels>(@devs), @map, bad, record, ROT_OFFSET)
+    OneBadCopy { devs: devs, record: record }
+
+# Resilver side STALE of `set`, as one whose labels say nothing of what it
+# holds, from the newest state.
+[[test_helper]]
+fn resilvered(set: [SimLabels])
+    let uber: Uberblock = newest(set)
+    let table: ChunkTable = table_in(set, @uber)
+    let map: ChunkMap = map_of(@table)
+    var reach: Vec<StateRuns> = vec_new<StateRuns>()
+    match runs_of<SimLabels>(set, @map, @uber, None)
+        Ok(found) =>
+            assert found.from == STALE, "the returning side's tree is whole"
+            reach.push(found)
+        Err(_) =>
+            assert false, "the state verifies"
+    let pages: Vec<PageCopy> = vec_new<PageCopy>()
+    let states: [StateRuns] = span_from_vec<StateRuns>(@reach)
+    let taken: [PageCopy] = span_from_vec<PageCopy>(@pages)
+    assert resilver<SimLabels>(set, @map, STALE, 0, states, taken).is_ok(), "resilver"
+
+[[test]]
+fn test_pool_copies_resilver_mends_a_record_only_the_other_side_holds() -> i32
+    var pool: OneBadCopy = one_bad_copy(STALE)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@pool.devs)
+    assert findings(set).len() == 1, "one bad copy"
+    resilvered(set)
+    checks_clean(set)
+    0
+
+[[test]]
+fn test_pool_copies_resilver_mends_a_chunk_table_only_the_other_side_holds() -> i32
+    var devs: Vec<SimLabels> = opened(formatted_set(2)).close().close()
+    let set: [SimLabels] = span_from_vec<SimLabels>(@devs)
+    let uber: Uberblock = newest(set)
+    let table: ChunkTable = table_in(set, @uber)
+    let map: ChunkMap = map_of(@table)
+    damage_copy(set, @map, STALE, Laddr { block: uber.bootstrap[0].block }, ROT_OFFSET)
+    assert findings(set).len() > 0, "the copy is bad"
+    resilvered(set)
+    checks_clean(set)
+    0
+
+[[test]]
+fn test_pool_copies_resilver_keeps_a_good_record_the_other_side_lost() -> i32
+    var pool: OneBadCopy = one_bad_copy(OTHER)
+    let set: [SimLabels] = span_from_vec<SimLabels>(@pool.devs)
+    resilvered(set)
+    let after: Vec<Finding> = findings(set)
+    assert after.len() == 1, "the good copy is still good"
+    match after[0]
+        Finding.Record(copy, block) =>
+            assert copy == OTHER, "the other side's"
+            assert block.block == pool.record.block, "the record that was bad"
+        _ =>
+            assert false, "the bad copy"
     0
 
 # A rollback writes its state to every label, the stale side's too, so the
