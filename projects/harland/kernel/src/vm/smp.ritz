@@ -39,7 +39,7 @@ import arch.x86_64.apcall {
 }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.percpu { cpu_index }
-import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed, time_ns }
 import io { cpu_pause }
 import klog { klog, klog_dec }
 import proc.sched { sched_start, sched_stop }
@@ -53,7 +53,7 @@ import vm.guest {
     GUEST_PING_ENTRY, GUEST_PING_VECTOR, GUEST_PING_COUNT_AT, GUEST_MASKED_TOOK, GUEST_MASKED_ECX_AT,
     GUEST_MASKED_SPINS, GUEST_IRET_RET_AT, GUEST_IRET_AFTER, GUEST_IRET_PAST_HLT,
     GUEST_BUSY_TOOK_AT, GUEST_BUSY_STOP_AT, GUEST_RDTSCP_ABSENT, GUEST_RDTSCP_RAN,
-    GUEST_RDTSCP_FAULTED,
+    GUEST_RDTSCP_FAULTED, GUEST_CLOCK_COUNT_AT, GUEST_CLOCK_TIME_AT,
 }
 import vm.smp_guest {
     GUEST_GPA, USER_BSP, USER_AP, ROUNDS, PING_ROUNDS, SmpError, GuestKind, SmpGuest, first_ap,
@@ -645,10 +645,62 @@ pub fn vm_runner_wake_boot_test() -> bool
             e.report()
             false
 
-# Wait until the ping count reaches `turns`, or KICK_WAIT_US go by.
-fn count_reaches(guest: @SmpGuest, turns: u32) -> bool
+const NS_PER_S: u64 = 1000000000
+
+# The time the clock guest last stored, in nanoseconds.
+fn guest_time_ns(guest: @SmpGuest) -> u64
+    let stored: *u64 = guest.word(GUEST_CLOCK_TIME_AT) as *u64
+    *stored * NS_PER_S + *(stored + 1)
+
+# The clock guest, started, with an owner that serves it nothing until its
+# first read is counted: a monotonic read needs no owner. Its CPU-time read
+# then parks it for the owner, who serves it on the way to the halt.
+fn read_clocks(guest: @SmpGuest) -> Result<(), SmpError>
+    let before: u64 = time_ns()
+    match runner_start(guest.vcpu)
+        Ok(_) => pass
+        Err(e) => return Err(SmpError.Run("start", e as i64))
+    if not word_reaches(guest, GUEST_CLOCK_COUNT_AT, 1)
+        return Err(SmpError.ClockParked)
     let deadline: u64 = deadline_after_us(KICK_WAIT_US)
-    while atomic_load(guest.word(GUEST_PING_COUNT_AT)) < turns
+    while not runner_has_news(guest.vm) and not deadline_passed(deadline)
+        cpu_pause()
+    if atomic_load(guest.word(GUEST_CLOCK_COUNT_AT)) != 1
+        return Err(SmpError.ClockAlone)
+    if not (before <= guest_time_ns(guest) <= time_ns())
+        return Err(SmpError.ClockOff)
+    match look_for_halt(guest.vm)
+        Ok(_) => pass
+        Err(e) => return Err(SmpError.Run("no halt after the clock reads", e as i64))
+    match vcpu_rax(guest.vcpu).unwrap_or(-1)
+        0 => Ok(())
+        code => Err(SmpError.Run("a CPU-time read", code))
+
+fn clock_test() -> Result<(), SmpError>
+    match first_ap()
+        Some(_) => pass
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Clock)?
+    let done: Result<(), SmpError> = read_clocks(@guest)
+    guest.end()
+    done
+
+# A started vCPU reads the monotonic clock on its own CPU, whatever its
+# owner is doing, and its owner's CPU time only through the owner. Needs SVM
+# and a started AP.
+pub fn vm_runner_clock_boot_test() -> bool
+    match clock_test()
+        Ok(_) =>
+            klog("[vm-runner] a started vCPU read the clock without its owner\n")
+            true
+        Err(e) =>
+            e.report()
+            false
+
+# Wait until the guest's word at `at` reaches `count`, or KICK_WAIT_US go by.
+fn word_reaches(guest: @SmpGuest, at: i64, count: u32) -> bool
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    while atomic_load(guest.word(at)) < count
         if deadline_passed(deadline)
             return false
         cpu_pause()
@@ -658,7 +710,7 @@ fn count_reaches(guest: @SmpGuest, turns: u32) -> bool
 # ends them, waits for their runners to leave, and takes their slots.
 fn stop_pair(guest: @SmpGuest) -> Result<(), SmpError>
     let vcpus: [2]i64 = start_pair(guest)?
-    if not count_reaches(guest, STOP_TURNS)
+    if not word_reaches(guest, GUEST_PING_COUNT_AT, STOP_TURNS)
         return Err(SmpError.NoBeat)
     if not vm_free(guest.vm)
         return Err(SmpError.NotFreed)

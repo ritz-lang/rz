@@ -57,6 +57,7 @@ import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
 import syscall.dispatch { syscall_dispatch, syscall_is_local }
 import syscall.errno { Errno }
 import syscall.numbers { Syscall }
+import syscall.runtime.time { shared_clock_ns, timespec_from_ns }
 import vm.backend { Backend }
 import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, vmx_ss_cpl }
@@ -1439,9 +1440,31 @@ enum CallStep
 
 const CPL_KERNEL: u8 = 0
 
+# The time a runner's `vi` asked for, stored in its own page: 0, its
+# ClockGettime's result. A guest kernel reads the clock with its locks held,
+# and its owner may be serving a sibling's call. None leaves the call to the
+# owner: another call, a clock that is the owner's own, or a buffer its own
+# tables have to back or refuse.
+fn runner_clock(vi: i64) -> Option<i64>
+    if g_vcpu[vi].gpr[GPR_RAX] != (Syscall.ClockGettime as u64)
+        return None
+    let vm: i64 = vm_index(g_vcpu[vi].vm)
+    if vm < 0
+        return None
+    let gpa: u64 = g_vcpu[vi].gpr[GPR_RSI]
+    let bytes: u64 = sizeof(Timespec) as u64
+    let _lent: u64 = user_buf(vm, gpa, bytes)?
+    if (gpa & (VM_PAGE - 1)) > VM_PAGE - bytes
+        return None
+    let at: u64 = pages_of(vm).writable_at(gpa)?
+    let ns: u64 = shared_clock_ns(g_vcpu[vi].gpr[GPR_RDI])?
+    *(phys_to_virt(at) as *Timespec) = timespec_from_ns(ns)
+    Some(0)
+
 # The hypercall the guest made at privilege `cpl`, if the gate lets it run.
-# The vCPU-local calls are served here, on the vCPU's CPU; a runner's vCPU
-# parks for any other, since only its owner's context can run it.
+# The vCPU-local calls and a runner's clock reads are served here, on the
+# vCPU's CPU; a runner's vCPU parks for any other, since only its owner's
+# context can run it.
 fn guest_call(vi: i64, cpl: u8) -> CallStep
     let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
     match vcpu_call_of(nr)
@@ -1453,7 +1476,9 @@ fn guest_call(vi: i64, cpl: u8) -> CallStep
     match hypercall_allowed(cpl, nr)
         Ok(args) =>
             if in_runner(vi)
-                return CallStep.Park
+                return match runner_clock(vi)
+                    Some(result) => CallStep.Done(result)
+                    None => CallStep.Park
             CallStep.Done(hypercall(vi, args))
         Err(deny) =>
             match deny

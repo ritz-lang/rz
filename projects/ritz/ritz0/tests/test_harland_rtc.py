@@ -178,12 +178,13 @@ def test_fadt_exposes_the_century_register():
 def test_clock_gettime_answers_realtime_from_the_rtc():
     time_rt = _code(TIME_RT)
     handler = _body(time_rt, "sys_clock_gettime_handler")
-    assert "ClockId.Realtime" in handler and "realtime_ns_now()" in handler, handler
-    assert "Errno.Inval" in handler, "an unset wall clock is still Errno.Inval"
-    # every other clock is clock_now_ns's: the monotonic ones the TSC's
-    assert "clock_now_ns(rdi)" in handler, handler
-    others = _body(time_rt, "clock_now_ns")
-    assert "clock_is_monotonic" in others and "time_ns()" in others, others
+    assert re.search(r"match clock_now_ns\(rdi\)\n.*\n\s+None => return Errno\.Inval", handler), \
+        f"an unset wall clock is still Errno.Inval: {handler}"
+    assert "shared_clock_ns(clock_id)" in _body(time_rt, "clock_now_ns")
+    # the clocks any CPU reads: the wall clock is the RTC's, the monotonic ones the TSC's
+    shared = _body(time_rt, "shared_clock_ns")
+    assert re.search(r"ClockId\.Realtime as u64\n\s+return realtime_ns_now\(\)\n", shared), shared
+    assert re.search(r"clock_is_monotonic\(clock_id\)\n\s+return Some\(time_ns\(\)\)\n", shared), shared
 
 
 @pytest.mark.unit
