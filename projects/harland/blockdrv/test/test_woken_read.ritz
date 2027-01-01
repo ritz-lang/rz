@@ -1,0 +1,104 @@
+# woken_read on an HBA that is plain memory: it passes when the disk's
+# interrupt ends the sleep, however fast the disk is, and fails when none
+# comes.
+
+import ritzlib.result { Result }
+import blockdrv.ahci_bringup { ahci_up }
+import blockdrv.woken_read { woken_read }
+import test.support.fake_ahci { AhciDriver, AhciHw, FakeAhci, fake_ahci }
+
+const BYTES: i64 = 4096
+
+[[test_helper]]
+fn up(dev: @&FakeAhci) -> AhciDriver
+    ahci_up<AhciHw>(dev.plug(), 1).unwrap()
+
+fn verdict(d: @&AhciDriver) -> StrView
+    match woken_read(d, 8, BYTES)
+        Ok(_) => "woken"
+        Err(why) => why.name()
+
+[[test]]
+fn test_a_disk_slower_than_the_sleep_wakes_it() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    assert verdict(@&d).eq("woken"), "it finished during the sleep"
+    assert d.in_flight() == 0 and not dev.interrupts(), "idle and quiet again"
+    0
+
+[[test]]
+fn test_a_disk_faster_than_the_sleep_wakes_it() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.instant = true
+    dev.serve_on_park = false
+    for _ in 0..2 * d.depth()
+        assert verdict(@&d).eq("woken"), "it finished before the sleep, and gave its slot back"
+    0
+
+[[test]]
+fn test_a_masked_interrupt_is_missed() -> i32
+    let missed: StrView = "the disk finished a read and no interrupt came"
+    for instant in [false, true]
+        var dev = fake_ahci()
+        var d = up(@&dev)
+        dev.masked = true
+        dev.instant = instant
+        assert verdict(@&d).eq(missed), "the read finished, and nothing said so"
+        assert d.in_flight() == 0, "it was taken"
+    0
+
+[[test]]
+fn test_an_interrupt_from_before_the_read_does_not_count() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.masked = true
+    dev.late_interrupts = 1
+    assert verdict(@&d).eq("the disk finished a read and no interrupt came"), "it was an old one"
+    dev.late_interrupts = 1000
+    assert verdict(@&d).eq("an idle disk keeps interrupting"), "they never end"
+    0
+
+[[test]]
+fn test_a_disk_that_never_finishes_is_not_a_missed_interrupt() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.serve_on_park = false
+    assert verdict(@&d).eq("the device broke its queue or stopped"), "the read never finished"
+    0
+
+[[test]]
+fn test_a_read_that_cannot_be_waited_for_says_why() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.bad_block = 8
+    assert verdict(@&d).eq("the device reported an I/O error"), "the disk refused it"
+    match woken_read(@&d, 8, 100)
+        Ok(_) =>
+            assert false, "100 bytes are no sectors"
+        Err(why) =>
+            assert why.name().eq("a bad request length"), "the driver refused it"
+    dev.refuse_park = true
+    assert verdict(@&d).eq("the interrupt wait was refused"), "the kernel refused it"
+    0
+
+[[test]]
+fn test_it_wants_an_idle_disk_with_a_free_slot() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    let first = d.take().unwrap()
+    for _ in 1..d.depth()
+        assert d.take().is_some(), "every other slot"
+    assert verdict(@&d).eq("an idle disk has no free slot"), "they are all out"
+    assert d.submit_read(first, 0, BYTES).is_ok(), "one in flight"
+    assert verdict(@&d).eq("the disk is not idle"), "its interrupt could be another's"
+    0
+
+[[test]]
+fn test_a_disk_that_stopped_while_idle_is_not_slept_for() -> i32
+    var dev = fake_ahci()
+    var d = up(@&dev)
+    dev.flap()
+    assert verdict(@&d).eq("the disk is not idle"), "its port wants a restart first"
+    assert d.in_flight() == 0, "nothing was asked of it"
+    0

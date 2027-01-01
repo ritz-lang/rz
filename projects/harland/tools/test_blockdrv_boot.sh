@@ -10,7 +10,7 @@
 #   - a megabyte went through the BlockDevice a Goliath pool runs on;
 #   - one sector the disk cannot read failed, and none of the reads in flight
 #     with it;
-#   - the disk's interrupt ended a sleep;
+#   - the disk's interrupt ended each of 16 sleeps;
 #   - the disk image on the host holds what the last pass wrote;
 #   - no panic, exception or kernel complaint.
 #
@@ -139,7 +139,7 @@ has "[blkprobe] FAIL" && fail "$(grep -aF "[blkprobe] FAIL" "$LOG" | head -n 1)"
 has "[blkprobe] $((DISK_MIB * 2048)) sectors, depth $DISK_DEPTH" || fail "the disk's size or depth is not as expected"
 has "[blkprobe] block device: 1 MiB written, flushed and read back" || fail "no transfer through the BlockDevice"
 has "[blkprobe] sector $BAD_SECTOR failed, and none of the reads beside it" || fail "no bad sector told from its neighbours"
-grep -aqE "\[blkprobe\] parked reads: [1-9][0-9]* sleeps ended by the disk" "$LOG" || fail "the disk ended no sleep"
+has "[blkprobe] parked reads: 16 sleeps ended by the disk" || fail "the disk did not end every sleep"
 for depth in 1 8; do
     for pass in "sequential write: 512 of 131072" "sequential read: 512 of 131072" \
                 "random write: 16384 of 4096" "random read: 16384 of 4096"; do
