@@ -495,7 +495,7 @@ class LinuxLogin(login.Session):
                       "pulls, unpacks and runs Alpine from the login")
         self.run_line(f"ls {STORE}",
                       lambda ls: sorted(name.rstrip("/") for name in " ".join(ls).split())
-                      == ["blobs", "containers", "repositories"],
+                      == ["blobs", "containers", "layers", "repositories"],
                       "the store is in the login's home")
         self.run_line(f"lx run --rm {IMAGE} -- ls /home /var/lib",
                       lambda ls: not any(account in line or "lx" == line.strip() for line in ls)
