@@ -1560,6 +1560,13 @@ fn emit_for_element_header(s: @&EmitterState, e: *Expr) -> Option<ForHeader>
     let reg: i32 = emit_lvalue_ptr(s, e)?
     Some(ForHeader { reg: reg, st: st })
 
+# A call returning a `*T`, `@T` or `@&T` to a header: the header it points at,
+# the call run once.
+fn emit_for_call_ref_header(s: @&EmitterState, call: *Expr) -> Option<ForHeader>
+    let pointed: *StructDef = call_result_ptr_struct(s, call)?
+    let st: *StructDef = for_header_struct(s, pointed.name)?
+    Some(ForHeader { reg: s.reg_as_ptr(emit_expr(s, call)), st: st })
+
 # a pointer to the header `iter` names, and its struct, or None.
 # The loop walks that header in place, reading `len` and `data` on every pass,
 # because it sees what the body writes.  That's also what makes a
@@ -1599,6 +1606,8 @@ fn emit_for_header(s: @&EmitterState, iter: *Expr, mr: *MemberPtrResult) -> Opti
             return emit_for_element_header(s, iter)
         ExprKind.Call | ExprKind.Method =>
             name = for_call_struct_name(s, iter)
+            if unnamed(name)
+                return emit_for_call_ref_header(s, iter)
         ExprKind.Try =>
             name = try_payload_name(s, iter)
         ExprKind.StringLit =>
@@ -1642,21 +1651,34 @@ fn emit_for_literal(s: @&EmitterState, e: *Expr, src: *ForIterSrc) -> i32
     src.arr_size = n
     slot
 
-# `*x`, with `x` a call, a field or a global of type `*[N]T` (as
+# `*x`, or `x` itself, with `x` a call, a field or a global of type `*[N]T` (as
 # base_ptr_array has them): the array it points at, evaluated once, its
 # element and binding into `src`.  0, emitting nothing, for anything else.
 fn emit_for_deref_array(s: @&EmitterState, x: *Expr, src: *ForIterSrc) -> i32
     let pa: *Param = match base_ptr_array(s, x)
         Some(found) => found
         None => return 0
-    if pa.param_pointee_array_shape != null
+    if not for_pointed_array(s, pa, src)
         return 0
+    s.reg_as_ptr(emit_expr(s, x))
+
+# The element, count and binding of the `[N]T` that `pa`, a `*[N]T`, `@[N]T` or
+# `@&[N]T`, points at, into `src`.  False, leaving `src`, for a plane.
+fn for_pointed_array(s: @&EmitterState, pa: *Param, src: *ForIterSrc) -> bool
+    if pa.param_pointee_array_shape != null
+        return false
     src.elem_type = pa.param_pointee_array_elem_type
     src.arr_size = pa.param_pointee_array_size
     src.elem_name = pa.param_type_name
     src.bind = s.elem_recorded_pointee(src.elem_type, pa.param_pointee_array_elem_pointee, src.elem_name)
-    let val: i32 = emit_expr(s, x)
-    s.reg_as_ptr(val)
+    true
+
+# True when the field `h.r` is a `*[N]T` or a reference to one, which `src` then
+# describes.  Emits nothing.
+fn for_field_points_at_array(s: @&EmitterState, member: *Expr, src: *ForIterSrc) -> bool
+    match base_ptr_array(s, member)
+        Some(pa) => for_pointed_array(s, pa, src)
+        None => false
 
 # `x?` of a one-dimensional `[N]T`: the payload, walked in the carrier's
 # spill, which nothing else sees, its element and binding into `src` and its
@@ -1746,6 +1768,9 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                     src.data_reg = mr.reg
                     src.elem_name = fld.array_elem_type_name
                     src.bind = s.elem_recorded_pointee(src.elem_type, fld.array_elem_pointee, src.elem_name)
+                else if mr.success and not via_addr and for_field_points_at_array(s, iter, src)
+                    src.iter_kind = ForIterKind.ArrayReg
+                    src.data_reg = s.emit_load_ptr(mr.reg)
             _ =>
                 if iter.kind == ExprKind.Unary and iter.op == OpKind.Deref and iter.operand != null
                     # `*p` is the array `p` points at, not a copy of it.
@@ -1794,7 +1819,11 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                                     src.arr_size = cra.param_array_size
                                     src.elem_name = cra.param_type_name
                                     src.bind = s.elem_recorded_pointee(src.elem_type, cra.param_array_elem_pointee, src.elem_name)
-                                None => pass
+                                None =>
+                                    # an `-> @[N]T` or `-> *[N]T` one, where it points.
+                                    src.data_reg = emit_for_deref_array(s, iter, src)
+                                    if src.data_reg != 0
+                                        src.iter_kind = ForIterKind.ArrayReg
 
     if nd_shape != null
         # Rows of a `[N][M]T`, or the elements of a row.  LARB

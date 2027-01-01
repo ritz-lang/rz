@@ -130,6 +130,8 @@ TABLE = [
     _refused("option_as_payload", "    let n: @i32 = ^@h.o\n    0\n"),
     _refused("local_option", "    let q: Option<i32> = Some(3)\n    let o: @Option<u8> = ^@q\n    0\n"),
     _refused("local_from_a_variant", "    let q = Shape.Line(3)\n    let c: @Color = ^@q\n    0\n"),
+    _refused("local_from_a_bare_unit_variant", "    let q = Dot\n    let c: @Color = ^@q\n    0\n"),
+    _refused("local_from_a_bare_variant", "    let q = Line(3)\n    let c: @Color = ^@q\n    0\n"),
     _param_refused("param_option", "q: Option<i32>", "    let o: @Option<u8> = ^@q\n"),
     _param_refused("param_lent_option", "q:& Option<i32>", "    let o: @Option<u8> = ^@q\n"),
     # Every slot.
@@ -157,6 +159,28 @@ TABLE = [
           "fn last(g: @[2][3]i32) -> i32\n    let r = @g[1]\n    r[2]\n\n"),
     _runs("vec_pointers_fit", "    var v = vec_new<*Box>()\n    v.push(@h.b)\n"
           "    let p: @*Box = @v[0]\n    (*p).n as i32\n", 5),
+    _runs("local_from_a_bare_unit_variant_fits",
+          "    let q = Green\n    let c: @Color = @q\n    is_green(c)\n", 1),
+    # In a slot, a bare name is the slot's enum's first: another enum's `Leaf`
+    # says nothing of it.
+    Row("bare_variant_in_a_generic_enums_slot", ALL, Run("""\
+enum Tree<T>
+    Leaf
+    Node(T)
+
+enum Plant
+    Leaf
+    Root
+
+struct S
+    t: Tree<i32>
+
+pub fn main() -> i32
+    let s = S { t: Leaf }
+    match s.t
+        Leaf => 6
+        Node(n) => n
+""", 6)),
     _runs("local_from_a_variant_fits", "    let q = Color.Green\n    let c: @Color = @q\n    is_green(c)\n", 1),
     _runs("a_cast_is_the_way_out", "    let b: *u8 = @h.nums[0] as *u8\n    *b as i32\n", 6),
 ]
