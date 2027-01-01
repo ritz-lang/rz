@@ -688,6 +688,7 @@ pub enum ErrorCode: i32
     NotFound = 1
     NotADirectory = 8
     NotAFile = 9
+    PathTooLong = 12
 """
 
 # fs/served_fs.ritz and fs/served_form.ritz with nothing served: served_path
