@@ -5978,7 +5978,7 @@ fn main() -> i32
 | `Url.parse` | `fn(s: StrView) -> Result<Url, UrlError>` | Parse an absolute URI or a relative reference. Each error names and carries the malformed component |
 | `u.join(ref)` | `fn(ref: StrView) -> Result<Url, UrlError>` | Resolve `ref` against `u` (RFC 3986 §5.2) |
 | `u.normalise()` | `fn() -> Url` | §6.2.2 normal form: lower scheme/host, default port dropped, percent-encoding uppercased |
-| `u.to_string()` | `fn() -> String` | The URL as text; an IPv6 host is bracketed |
+| `u.to_string()` | `fn() -> String` | The URL as text; an IPv6 host is bracketed. A path that would read as a host or a scheme gets a `/.` or `./` in front |
 | `u.clone()` | `fn() -> Url` | An independent copy |
 | `u.scheme()` / `u.userinfo()` / `u.query()` / `u.fragment()` | `fn() -> Option<StrView>` | The component, borrowed from `u`; `None` when absent |
 | `u.host_name()` | `fn() -> Option<StrView>` | The reg-name host; `None` for an IP host or no authority |

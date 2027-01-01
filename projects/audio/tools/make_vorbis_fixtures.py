@@ -444,6 +444,13 @@ def book_edit(index, **fields):
     return edit
 
 
+def changed_books(edits):
+    def edit(d):
+        for index, fields in edits.items():
+            d["books"][index].update(fields)
+    return edit
+
+
 def floor_edit(index, **fields):
     def edit(d):
         d["floors"][index].update(fields)
@@ -502,6 +509,11 @@ def bad_cases():
         # Within the limit, but 5 bits each would run far past the packet.
         bad_setup("codebook_entries_past_end",
                   book_edit(1, entries=100000, header_only=True)),
+        # Two complete ordered books of 2^17 entries, in a few bytes each:
+        # with the other four they pass the 2^18 a setup header may have.
+        bad_setup("codebooks_too_many_entries_together", changed_books({
+            0: dict(mode="ordered", entries=1 << 17, runs=[1 << 17], start=17),
+            1: dict(mode="ordered", entries=1 << 17, runs=[1 << 17], start=17)})),
         bad_setup("codebook_overspecified", book_edit(1, lengths=[1, 1, 1, 3, 3, 4, 5, 5])),
         bad_setup("codebook_underspecified", book_edit(1, lengths=[2, 2, 3, 3, 3, 4, 5, 6])),
         # An ordered run that claims more entries than are left.
@@ -549,6 +561,7 @@ BAD = {
     "setup_type": "BadPacketType", "setup_framing": "BadFraming", "setup_truncated": "Truncated",
     "codebook_sync": "BadCodebookSync", "codebook_dimensions": "BadCodebookDimensions",
     "codebook_too_many_entries": "TooManyEntries", "codebook_entries_past_end": "TooManyEntries",
+    "codebooks_too_many_entries_together": "TooManyEntries",
     "codebook_overspecified": "OverspecifiedCodebook",
     "codebook_underspecified": "UnderspecifiedCodebook",
     "codebook_run_overflow": "BadCodebookLengths", "codebook_length_33": "BadCodebookLengths",
