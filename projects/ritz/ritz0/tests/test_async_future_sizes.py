@@ -1,14 +1,15 @@
 """`RITZ_FUTURE_SIZES`: the size of each async fn's future, on stderr.
 
-A future holds every awaited child's future and every local kept across an
-await by value, so the future of a program's outermost async fn is as large
-as everything under it, and the first sign is a refused stack frame in
+A future holds by value every local kept across an await and, in one place,
+whichever future it is awaiting, so the future of a program's outermost async
+fn is as large as the deepest chain of awaits under it, and the first sign is a refused stack frame in
 whoever holds it.  With the variable set, ritz0 prints one line per async fn
 of the file it emits, largest first:
 
     future-size: <bytes> <fn> (<field> <bytes>, ..)
 
-naming the three largest fields.  Unset, it prints nothing.
+naming the three largest fields, each awaited future (`__future_K`) at its
+own size.  Unset, it prints nothing.
 """
 
 from __future__ import annotations
@@ -60,8 +61,8 @@ def test_each_future_is_listed_largest_first(tmp_path):
     lines = _sizes(tmp_path, dict(os.environ, RITZ_FUTURE_SIZES="1"))
     assert [name for _, name, _ in lines] == ["twice", "leaf"]
     twice, leaf = (int(size) for size, _, _ in lines)
-    # `leaf` keeps its 256-byte buffer; `twice` holds a `leaf` per await.
-    assert leaf >= 256 and twice >= 2 * leaf
+    # `leaf` keeps its 256-byte buffer; `twice` holds one `leaf` at a time.
+    assert leaf >= 256 and leaf < twice < 2 * leaf
     assert lines[1][2].startswith("buf 256")
     assert lines[0][2].startswith(f"__future_1 {leaf}, __future_0 {leaf}")
 

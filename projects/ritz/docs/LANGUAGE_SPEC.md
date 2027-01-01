@@ -8810,6 +8810,12 @@ written into the future, of the fn's declared type (none for a unit fn).  The
 result is kept whole whatever its type: an `i64` above 2^31, a pointer, a
 struct, or a `-1` that is a genuine answer and not Pending.
 
+A future that an `await` builds lives in the awaiting future, by value.  An
+async fn is inside one `await` at a time, so all it builds share one place, as
+large as the largest: a future weighs its own locals and its largest callee,
+however many `await`s its body has.  `RITZ_FUTURE_SIZES=1` (ritz0) and
+`RITZ1_FUTURE_SIZES=1` (ritz1) list each future's size as it is compiled.
+
 A borrowed param stays a borrow in the future (AGAST #5023): an `@T` or `@&T`
 param is held as that reference, and a `name:& T` param as the caller's place,
 so a write through it after an `await` reaches the caller.  The caller's value
@@ -9607,7 +9613,7 @@ A move-only result leaves the future there, so such a future is awaited once;
 a second `await` of it is a use of a moved value.
 
 **A future dropped before it finishes** drops what it holds, once: the
-locals live at its suspension point, in reverse declaration order, then its
+future it is awaiting, then the locals live at its suspension point, in reverse declaration order, then its
 by-value parameters.  One never polled holds only its parameters.
 
 ```ritz

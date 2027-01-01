@@ -373,7 +373,7 @@ fn own_emit_own_drop(s: @&EmitterState, ptr: i32, name: StrView)
 fn own_field_gep(s: @&EmitterState, ptr: i32, st: *StructDef, idx: i32) -> i32
     let r: i32 = s.next_reg()
     s.gep_struct_open(r, st.name)
-    format_into(s, ", ptr %.{ptr}, i32 0, i32 {idx}\n")
+    format_into(s, ", ptr %.{ptr}, i32 0, i32 {field_element(st, idx)}\n")
     r
 
 # `br i1 %cond` to a new block, which is opened; returns the label own_if_close
@@ -498,9 +498,60 @@ fn own_enum_has_parts(s: @&EmitterState, ei: i32) -> bool
             None => pass
     false
 
-# The body of the glue fn of `name`, the value at `ptr`: its own drop, then
-# its move-only struct fields in declaration order, or an enum's payload.
+# The overlaid struct `f` holds: a future's place for what it awaits.
+fn own_awaited(s: @&EmitterState, f: *StructField) -> Option<*StructDef>
+    if f.field_type != TypeKind.Struct
+        return None
+    let st: *StructDef = s.find_struct(f.field_type_name)?
+    if st.overlaid then Some(st) else None
+
+fn own_awaits(s: @&EmitterState, st: *StructDef) -> bool
+    var f: *StructField = st.fields
+    while f != null
+        if own_awaited(s, f).is_some()
+            return true
+        f = f.next
+    false
+
+# Drop the one child held at `ptr`, a place of the overlaid struct `place`:
+# the one the future's state, in register `state`, says is held, if any.
+fn own_emit_held_glue(s: @&EmitterState, ptr: i32, place: *StructDef, state: i32)
+    var child: *StructField = place.fields
+    while child != null
+        if own_field_move_only(s, child)
+            let held: i32 = s.next_reg()
+            format_into(s, "  %.{held} = icmp eq i32 %.{state}, {child.held_in}\n")
+            let next: i32 = own_if_open(s, held)
+            own_emit_field_glue(s, ptr, child)
+            own_if_close(s, next)
+        child = child.next
+
+# Drop the future that the future at `ptr`, of type `st`, is suspended
+# awaiting: the one field of its overlaid place that its `__state` says is held.
+fn own_emit_awaited_glue(s: @&EmitterState, ptr: i32, st: *StructDef)
+    let state_idx: i32 = match find_field_index(st, "__state")
+        Some(found) => found
+        None => return
+    var idx: i32 = 0
+    var f: *StructField = st.fields
+    while f != null
+        match own_awaited(s, f)
+            Some(place) =>
+                let state_ptr: i32 = own_field_gep(s, ptr, st, state_idx)
+                let state: i32 = s.next_reg()
+                format_into(s, "  %.{state} = load i32, ptr %.{state_ptr}\n")
+                own_emit_held_glue(s, own_field_gep(s, ptr, st, idx), place, state)
+            None => pass
+        idx += 1
+        f = f.next
+
+# The body of the glue fn of `name`, the value at `ptr`: the future it awaits,
+# if it is a suspended one, then its own drop, then its move-only struct
+# fields in declaration order, or an enum's payload.
 fn own_emit_glue_body(s: @&EmitterState, ptr: i32, name: StrView)
+    match s.find_struct(name)
+        Some(future) => own_emit_awaited_glue(s, ptr, future)
+        None => pass
     own_emit_own_drop(s, ptr, name)
     if is_tagged_enum_type(name)
         own_emit_tagged_glue(s, ptr, name)
@@ -515,7 +566,7 @@ fn own_emit_glue_body(s: @&EmitterState, ptr: i32, name: StrView)
     var idx: i32 = 0
     var f: *StructField = st.fields
     while f != null
-        if own_field_move_only(s, f)
+        if own_field_move_only(s, f) and own_awaited(s, f).is_none()
             own_emit_field_glue(s, own_field_gep(s, ptr, st, idx), f)
         idx += 1
         f = f.next
@@ -1300,12 +1351,13 @@ pub fn own_release_operands(s: @&EmitterState, e: *Expr)
         i -= 1
 
 # true when a value of struct type `name` can have fields moved
-# out: it has no drop of its own and a move-only field.
+# out: it has no drop of its own and a move-only field.  A future that awaits
+# goes whole: which child it holds is its state's to say.
 fn own_partly_movable(s: @&EmitterState, name: StrView) -> bool
     if own_has_drop_impl(s, name)
         return false
     match s.find_struct(name)
-        Some(st) => own_fields_move_only(s, st.fields)
+        Some(st) => own_fields_move_only(s, st.fields) and not own_awaits(s, st)
         None => false
 
 # path `i` of the binding.

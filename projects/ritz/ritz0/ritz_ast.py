@@ -1084,6 +1084,10 @@ class StructDef(Item):
     # The declaration's token-text hash: the type's identity in a method
     # symbol (`T_m__<key>`), which a declaration-only header reproduces.
     decl_key: int = 0
+    # Every field starts at the struct's first byte, so it is as large as the
+    # largest and holds one of them at a time.  Only the compiler makes one
+    # (async_transform_v2: the futures an async fn awaits).
+    overlaid: bool = False
 
     def __post_init__(self):
         if self.type_params is None:

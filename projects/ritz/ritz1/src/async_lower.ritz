@@ -17,13 +17,13 @@
 #                                           fn f$poll(self$: *f$Future) -> bool
 #                                               while true
 #                                                   if self$.__state == 0
-#                                                       self$.__future_0 = g(self$.x)
+#                                                       self$.__awaited.__future_0 = g(self$.x)
 #                                                       self$.__state = 1
 #                                                       continue
 #                                                   if self$.__state == 1
-#                                                       if !g$poll(@self$.__future_0)
+#                                                       if !g$poll(@self$.__awaited.__future_0)
 #                                                           return false  # Pending
-#                                                       self$.a = self$.__future_0.__result
+#                                                       self$.a = <that future>.__result
 #                                                       self$.__result = self$.a + 1
 #                                                       return true       # Ready
 #
@@ -40,7 +40,12 @@
 #     the next poll, wherever it is (a loop, an arm).  The awaited future
 #     lives in the future, so it is polled again, not rebuilt.  The fields:
 #     __poll, __state, __result, params, locals by name, then each await's
-#     result / future.
+#     result, and `__awaited`.
+#   * The futures a body awaits are never alive together: one is built,
+#     polled to its end and read before the next is built.  They share
+#     `__awaited`, of the overlaid struct `f$Awaited { __future_0, .. }`.
+#     Which one it holds is told by `__state`: the await's whose resume state
+#     that is (StructField.held_in), else none.
 #   * The poll answers bool (LARB R78): true once the body has
 #     finished, its value stored in the future's `__result`, of the fn's
 #     declared type (a unit fn's future has none).  `await` polls until true,
@@ -1414,13 +1419,37 @@ fn al_if_value(lower: *AsyncLower, a: *AlFn, e: *Expr)
     a.cur = join
     al_add_point(a, e, tmp)
 
-# The resume state of an await of a future held in `self.<fut>`: poll it,
+# Where an awaited future lives.
+enum AlPlace
+    Local(StrView)              # a future kept in this local
+    Awaited(*StructField)       # one the await builds, in `__awaited`
+
+fn al_place(at: AlPlace, span: SrcSpan) -> *Expr
+    match at
+        Local(name) => al_self_field(name, span)
+        Awaited(child) => al_awaited_field(child.name, span)
+
+# The place of await `k`'s child, a future of async fn `g`.
+fn al_add_awaited(a: *AlFn, k: i32, g: *AlAsync) -> *StructField
+    if a.awaited == null
+        al_set_struct(al_extra(a, AL_AWAITED), al_awaited_struct_name(a.entry.name))
+    var l: AlLocal
+    l.name = al_numbered("__future_", k)
+    al_set_struct(@l, al_future_struct_name(g.name))
+    let child: *StructField = al_field_of(@l)
+    child.next = a.awaited
+    a.awaited = child
+    child
+
+# The resume state of an await of the future of `g` at `at`: poll it,
 # Pending until it answers true, then deliver its result to `d`.
-fn al_resume_future(lower: *AsyncLower, a: *AlFn, g: *AlAsync, fut: StrView, d: *AlDest, span: SrcSpan)
-    let addr: *Expr = al_expr(ExprKind.Unary, span)
-    addr.op = OpKind.Addr
-    addr.operand = al_self_field(fut, span)
+fn al_resume_future(lower: *AsyncLower, a: *AlFn, g: *AlAsync, at: AlPlace, d: *AlDest,
+                    span: SrcSpan)
+    let addr: *Expr = al_unary(OpKind.Addr, al_place(at, span))
     let resume: *AlBlock = al_new_block(a)
+    match at
+        Awaited(child) => child.held_in = resume.idx
+        Local(_) => pass
     al_goto(a, resume, span)
     a.cur = resume
     al_emit(a, al_if(al_poll_not_ready(al_call(al_poll_fn_name(g.name), addr, span)), al_poll_pending_stmt(span), span))
@@ -1433,7 +1462,7 @@ fn al_resume_future(lower: *AsyncLower, a: *AlFn, g: *AlAsync, fut: StrView, d: 
             return
         al_no_value(lower.ctx, a, g, span)
         return
-    al_deliver(a, ao_result_of(lower, g.f, al_self_field(fut, span), al_self_field(fut, span), span), d)
+    al_deliver(a, ao_result_of(lower, g.f, al_place(at, span), al_place(at, span), span), d)
 
 # `await inner` into `d`: a resume point.  An async fn's call builds its
 # future into a field once, and the resume state polls it until it answers
@@ -1450,8 +1479,7 @@ fn al_lower_await(lower: *AsyncLower, a: *AlFn, aw: *Expr, d: *AlDest)
     let w: AlAwaited = al_awaited(lower, a, inner)
     match w.kind
         AwaitKind.Future =>
-            let fut: StrView = al_numbered("__future_", k)
-            al_set_struct(al_extra(a, fut), al_future_struct_name(w.callee.name))
+            let child: *StructField = al_add_awaited(a, k, w.callee)
             # The user's call, at its own span, builds the future: a private
             # fn of another file is refused there, and a method's receiver is
             # lent as the call lends it.  The poll's call is the compiler's own.
@@ -1459,17 +1487,19 @@ fn al_lower_await(lower: *AsyncLower, a: *AlFn, aw: *Expr, d: *AlDest)
                 inner.left = al_hoist(lower, a, inner.left)
             inner.args = al_hoist_list(lower, a, inner.args)
             inner.next = null
-            # The field is this await's own: the call builds the future in it.
-            let built: *Stmt = al_assign_self(fut, inner, span)
+            # No child is alive here: the call builds the future in the field.
+            let built: *Stmt = al_stmt(StmtKind.Assign, span)
+            built.if_cond = al_awaited_field(child.name, span)
+            built.assign_value = inner
             built.fresh_place = true
             al_emit(a, built)
-            al_resume_future(lower, a, w.callee, fut, d, span)
+            al_resume_future(lower, a, w.callee, AlPlace.Awaited(child), d, span)
         AwaitKind.Held =>
             # `await p`, p a held future (R79): its future already lives in a
             # field of ours (`self.p`), so the resume state polls it in place;
             # one already finished answers true at once and only its
             # `__result` is read.
-            al_resume_future(lower, a, w.callee, inner.ident, d, span)
+            al_resume_future(lower, a, w.callee, AlPlace.Local(inner.ident), d, span)
         AwaitKind.Untyped =>
             al_untyped_receiver(lower.ctx, a, aw)
         AwaitKind.Source =>
@@ -2304,6 +2334,18 @@ fn al_future_struct(a: *AlFn, name_sv: StrView) -> *StructDef
     s.fields = head
     s
 
+# `struct <f>$Awaited { __future_0, __future_1, .. }`, overlaid.
+fn al_awaited_struct(a: *AlFn) -> *StructDef
+    let s: *StructDef = compile_new<StructDef>()
+    s.name = al_awaited_struct_name(a.entry.name)
+    s.overlaid = true
+    while a.awaited != null
+        let child: *StructField = a.awaited
+        a.awaited = child.next
+        child.next = s.fields
+        s.fields = child
+    s
+
 # The async fn `node` made its future's constructor, in place: `fn
 # <f>(params) -> <f>$Future`, whose body is `<f>$Future { __poll: <poll>,
 # __state: 0, p: p, .. }`; a local's field is left out, so zero.
@@ -2524,6 +2566,8 @@ fn al_lower_fn(lower: *AsyncLower, g: *AlAsync) -> i32
         return a.errs
     poll.poll_of = node
     poll.poll_owner = g.owner
+    if a.awaited != null
+        module_append_struct(m, al_awaited_struct(a))
     module_append_struct(m, al_future_struct(a, fut))
     al_make_constructor(a, node, fut, poll_name)
     match ao_drop_impl(lower, a, fut)

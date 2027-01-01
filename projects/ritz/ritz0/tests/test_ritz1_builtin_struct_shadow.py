@@ -474,8 +474,10 @@ _STRUCTDEF_BUILDERS = {
     ("mono_clone.ritz", "tuple_subst"): 1,
     # A generic specialisation clones its fields from the source template.
     ("mono_clone.ritz", "clone_and_specialize_struct"): 2,
-    # The async lowering's per-coroutine and root `Future` structs.
+    # The async lowering's per-coroutine and root `Future` structs, and the
+    # overlaid place for the futures a coroutine awaits.
     ("async_lower.ritz", "al_future_struct"): 1,
+    ("async_lower.ritz", "al_awaited_struct"): 1,
     ("async_check.ritz", "al_inject_future"): 1,
 }
 

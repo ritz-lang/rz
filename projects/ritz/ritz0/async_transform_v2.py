@@ -7,7 +7,7 @@ An async fn becomes three items:
         __poll: fn(*u8) -> bool     # first, then the state, -1 once finished),
         __state: i32                # __result (the fn's declared type; none
         __result: i32               # for a unit fn), the params, every local,
-        ...                         # and each awaited future / await result
+        ...                         # each await result, and `__awaited`
     fn fetch(x: i32) -> fetch$Future             # the future in state 0
     fn fetch$poll(self: *fetch$Future) -> bool   # true once Ready
 
@@ -17,6 +17,12 @@ AGAST #3606.  The doc's examples write them as the compiler does.)
 A poll answers `bool` (LARB R78, AGAST #3728): false while Pending, true once
 the body has finished, having stored its value in `__result`.  `await` polls
 until true, then reads the field, so any result type comes back whole.
+
+The futures a body awaits are never alive together: one is built, polled to its
+end and read before the next is built.  They share one place, `__awaited`, of
+the generated overlaid struct `fetch$Awaited { __future_0, __future_1, .. }`,
+each of whose fields starts at its first byte.  Which of them it holds is told
+by `__state`: the child of the await whose resume state that is, else none.
 
 The header is the same in every future (LARB R79, AGAST #4006), so a
 `@&Future` reaches any of them: `future_poll(f)` calls `f.__poll(f)`.  A
@@ -47,13 +53,13 @@ dispatch loop over them:
                 if (*self).i < (*self).n  { state = 2 } else { state = 4 }
                 continue
             if (*self).__state == 2           # build the awaited future
-                (*self).__future_0 = dbl((*self).i)
+                (*self).__awaited.__future_0 = dbl((*self).i)
                 (*self).__state = 3
                 continue
             if (*self).__state == 3           # resume point: poll it
-                if !dbl$poll(@(*self).__future_0)
+                if !dbl$poll(@(*self).__awaited.__future_0)
                     return false              # Pending: resume here next poll
-                (*self).s = (*self).s + (*self).__future_0.__result
+                (*self).s = (*self).s + (*self).__awaited.__future_0.__result
                 (*self).i = (*self).i + 1
                 (*self).__state = 1
                 continue
@@ -82,6 +88,10 @@ from move_state import field_path
 # `fetch_Future`.  The spelling lives here and nowhere else.
 FUTURE_SUFFIX = '$Future'
 POLL_SUFFIX = '$poll'
+AWAITED_SUFFIX = '$Awaited'
+
+# The future's field holding the child it is awaiting, of type `<fn>$Awaited`.
+AWAITED_FIELD = '__awaited'
 
 
 def future_type_name(fn_name: str) -> str:
@@ -92,6 +102,11 @@ def future_type_name(fn_name: str) -> str:
 def poll_fn_name(fn_name: str) -> str:
     """`async fn fetch`'s generated poll fn: `fetch$poll`."""
     return fn_name + POLL_SUFFIX
+
+
+def awaited_type_name(fn_name: str) -> str:
+    """The type of `async fn fetch`'s place for the futures it awaits."""
+    return fn_name + AWAITED_SUFFIX
 
 
 def async_fn_of_future_type(name: str) -> Optional[str]:
@@ -364,8 +379,8 @@ def arm_binding_types(m: rast.Match, local_types: Dict[str, Optional[rast.Type]]
 def _building(store: rast.AssignStmt) -> rast.AssignStmt:
     """`store`, of a child future into its field, marked `builds_in_place`:
     the child's constructor writes the field itself.  Its arguments are
-    evaluated before it runs and none can name the field, so nothing reads
-    the field while it is written."""
+    evaluated before it runs and none can name the field or reach another child in the same place, so
+    nothing reads the field while it is written."""
     store.builds_in_place = True
     return store
 
@@ -878,8 +893,15 @@ class AsyncStateMachine:
     constructor_fn: rast.FnDef
     poll_fn: rast.FnDef
     num_states: int
+    # `NAME$Awaited`, the overlaid struct of the futures the body awaits; None
+    # when it awaits none.
+    awaited_struct: Optional[rast.StructDef] = None
     # `impl Drop for NAME$Future`: what a future dropped unfinished holds.
     drop_impl: Optional[rast.ImplBlock] = None
+
+    def structs(self) -> List[rast.StructDef]:
+        """The types it declares."""
+        return [s for s in (self.awaited_struct, self.future_struct) if s is not None]
 
 
 class AsyncLoweringError(Exception):
@@ -1402,6 +1424,10 @@ class SimpleBodyTransformer:
             field=name
         )
 
+    def awaited_field(self, name: str, span) -> rast.Field:
+        """(*self).__awaited.name"""
+        return rast.Field(span=span, expr=self.self_field(AWAITED_FIELD, span), field=name)
+
     def _shadowed(self, names: Set[str], node):
         """`node` rewritten with `names` (a pattern's or a `for`'s own) left alone."""
         hidden = names & self.fields
@@ -1752,9 +1778,11 @@ class _Owned:
     place: str   # the field holding the value
     type: rast.Type
     span: Optional[rast.Span]
-    flag: Optional[str]    # the field holding its live flag; None: always holds one
+    flag: Optional[str]    # the field holding its live flag; None for an awaited future
     # The live flag of each field path the body may move out of it, by path.
     parts: Dict[str, str] = field(default_factory=dict)
+    # An awaited future's: the one state it is held in, its await's resume state.
+    waits_in: Optional[int] = None
 
 
 @dataclass
@@ -1825,6 +1853,8 @@ class _CfgBuilder:
         # lowering first meets it: the future's own drop (drop_impl) drops
         # the live ones in reverse.
         self.held: Dict[str, _Owned] = {}
+        # The futures the body awaits, in the order lowering meets them.
+        self.awaited: List[Tuple[str, rast.Type]] = []
         for flag in gen.flags.values():
             self._add_field(flag, self._bool())
         for parts in gen.part_flags.values():
@@ -2075,6 +2105,14 @@ class _CfgBuilder:
         self.extra_fields.append((name, ty))
         self.rw.fields.add(name)
         return name
+
+    def _add_awaited(self, k: int, symbol: str, span) -> rast.Field:
+        """The place of await `k`'s child, a future of the async fn `symbol`."""
+        if not self.awaited:
+            self._add_field(AWAITED_FIELD, self.gen._make_named_type(awaited_type_name(self.gen.symbol)))
+        name = f"__future_{k}"
+        self.awaited.append((name, self.gen._make_named_type(future_type_name(symbol))))
+        return self.rw.awaited_field(name, span)
 
     # -- statements --------------------------------------------------------
 
@@ -2613,21 +2651,20 @@ class _CfgBuilder:
             # `recv.m(args)` stays a method call, so the receiver is lent as
             # any method call lends it; what it builds is `m`'s future.
             symbol, decl = method
-            fut = self._add_field(f"__future_{k}", self.gen._make_named_type(future_type_name(symbol)))
+            fut = self._add_awaited(k, symbol, self.span)
             with self.rw.taking(inner):
                 recv = self.hoist(inner.expr)
                 args = [self.hoist(a) for a in inner.args]
             self.emit(_building(rast.AssignStmt(
-                span=aw.span, target=self.rw.self_field(fut, self.span),
+                span=aw.span, target=copy.deepcopy(fut),
                 value=_taking_as(inner, rast.MethodCall(
                     span=inner.span, expr=recv, method=inner.method, args=args,
                     name_span=inner.name_span)))))
-            self._resume_on(symbol, decl.name, self.rw.self_field(fut, self.span), aw, dest,
-                            built=self._hold_future(fut, symbol, aw.span))
+            self._resume_on(symbol, decl.name, fut, aw, dest, built=True)
             return
         if self.gen._is_async_call(inner):
             fn_name = inner.func.name
-            fut = self._add_field(f"__future_{k}", self.gen._make_named_type(future_type_name(fn_name)))
+            fut = self._add_awaited(k, fn_name, self.span)
             with self.rw.taking(inner):
                 args = [self.hoist(a) for a in inner.args]
             # The call keeps its source spans: it is the user's call of `foo`,
@@ -2638,11 +2675,10 @@ class _CfgBuilder:
             # the module's debug info.  The resume state is emitted
             # next, so `foo$poll` inherits the location.
             self.emit(_building(rast.AssignStmt(
-                span=aw.span, target=self.rw.self_field(fut, self.span),
+                span=aw.span, target=copy.deepcopy(fut),
                 value=_taking_as(inner, rast.Call(
                     span=inner.span, func=rast.Ident(span=inner.func.span, name=fn_name), args=args)))))
-            self._resume_on(fn_name, fn_name, self.rw.self_field(fut, self.span), aw, dest,
-                            built=self._hold_future(fut, fn_name, aw.span))
+            self._resume_on(fn_name, fn_name, fut, aw, dest, built=True)
             return
         source_type, _ = self.gen._poll_source(inner, aw)
         answer = f"__poll_{k}"
@@ -2666,13 +2702,12 @@ class _CfgBuilder:
         taken.moves_binding = True
         self.deliver(self.abi.expr_value(taken), dest)
 
-    def _hold_future(self, fut: str, symbol: str, span) -> bool:
-        """The future an await builds into `fut`: one dropped while it waits
-        drops it.  It needs no flag of its own: zeroed by the constructor
-        until built, and emptied by its own poll once finished, it then
-        holds nothing to drop."""
-        self._hold(_Owned(fut, self.gen._make_named_type(future_type_name(symbol)), span, None))
-        return True
+    def _hold_future(self, fut: rast.Field, symbol: str, span, resume: int):
+        """The future an await built at `fut`: one dropped while it waits
+        drops it.  It waits in the state `resume` and no other, so that state
+        is its flag: in any other the place holds nothing, or another child."""
+        self._hold(_Owned(fut.field, self.gen._make_named_type(future_type_name(symbol)), span, None,
+                          waits_in=resume))
 
     def _resume_on(self, symbol: str, fn_name: str, fut: rast.Expr, aw: rast.Await, dest,
                    built: bool = False):
@@ -2684,6 +2719,8 @@ class _CfgBuilder:
         polled = rast.Call(span=self.span, func=rast.Ident(span=self.span, name=poll_fn_name(symbol)),
                            args=[rast.UnaryOp(span=self.span, op='@', operand=fut)])
         resume = self.new_block()
+        if built:
+            self._hold_future(fut, symbol, aw.span, resume)
         self.goto(resume)
         self.cur = resume
         self.emit(rast.ExprStmt(span=self.span, expr=rast.If(
@@ -2777,6 +2814,7 @@ class TrueAsyncGenerator:
         # What the future holds, each with its live flag, in the order the
         # body declares it; its drop drops the live ones in reverse.
         held: List[_Owned] = []
+        awaited: List[Tuple[str, rast.Type]] = []
         if not self.analysis.await_points:
             body = self._straight_body(rewriter)
             num_states = 1
@@ -2792,6 +2830,7 @@ class TrueAsyncGenerator:
             extra = cfg.extra_fields
             num_states = len(cfg.blocks)
             held = list(cfg.held.values())
+            awaited = cfg.awaited
 
         fields_ = PollAbi.header(self.dummy_span)
         if self.fn_def.ret_type is not None:
@@ -2806,10 +2845,16 @@ class TrueAsyncGenerator:
         future_name = future_type_name(self.symbol)
         future_struct = rast.StructDef(span=self.dummy_span, name=future_name, fields=fields_)
 
+        awaited_struct = None
+        if awaited:
+            awaited_struct = rast.StructDef(span=self.dummy_span, name=awaited_type_name(self.symbol),
+                                            fields=awaited, overlaid=True)
+
         flags = [name for name, _ in extra if name.startswith('__live')]
         return AsyncStateMachine(
             original_fn=self.fn_def,
             future_struct=future_struct,
+            awaited_struct=awaited_struct,
             constructor_fn=self._generate_constructor(future_name, flags),
             poll_fn=self._generate_poll_fn(future_name, body),
             num_states=num_states,
@@ -2832,13 +2877,16 @@ class TrueAsyncGenerator:
         for owned in reversed(held):
             # Located at the value: a drop is a call, which needs a line.
             at = owned.span or self.fn_def.span
-            gone = rast.DropPlace(span=at, place=rw.self_field(owned.place, at), type=copy.deepcopy(owned.type),
+            if owned.waits_in is not None:
+                place = rw.awaited_field(owned.place, at)
+                holds = rast.BinOp(span=at, op='==', left=rw.self_field('__state', at),
+                                   right=rast.IntLit(span=at, value=owned.waits_in))
+            else:
+                place, holds = rw.self_field(owned.place, at), rw.self_field(owned.flag, at)
+            gone = rast.DropPlace(span=at, place=place, type=copy.deepcopy(owned.type),
                                   field_flags=_part_places(rw, owned))
-            if owned.flag is None:
-                stmts.append(gone)
-                continue
             stmts.append(rast.ExprStmt(span=at, expr=rast.If(
-                span=at, cond=rw.self_field(owned.flag, at),
+                span=at, cond=holds,
                 then_block=rast.Block(span=at, stmts=[gone], expr=None), else_block=None)))
         self_param = rast.Param(span=span, name='self', type=rast.PtrType(
             span=span, inner=self._make_named_type(future_name), mutable=True))

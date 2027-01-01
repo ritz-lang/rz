@@ -48,7 +48,7 @@ from metadata import type_to_string
 from async_transform_v2 import (analyze_for_lowering, generate_from, self_await, impl_owners,
                                 AsyncStateMachine, UntypedAsyncLocal, AsyncLoweringError,
                                 poll_source_outside_async, DeclSigs,
-                                PollAbi, future_type_name, poll_fn_name, async_fn_of_future_type)
+                                PollAbi, AWAITED_FIELD, awaited_type_name, future_type_name, poll_fn_name, async_fn_of_future_type)
 from const_eval import ConstEvaluator, ConstEvalError, fold_literal_i64, is_sizeof
 from move_checker import MoveChecker, MoveTypes, field_path, path_within, _subst as move_subst
 from type_checker import TypeChecker
@@ -68,7 +68,7 @@ from emitter.common import (EmitError, InternalError, _is_float_lit_operand,
 # The layout records and the ABI size helper were `emitter_llvmlite` names
 # before the split; keep re-exporting them (slice 4).
 from emitter.layout import (FieldLayout, StructLayout, StructRegistry,
-                            _abi_size_align, _is_laid_out)
+                            _abi_size_align, _is_laid_out, overlaid_storage)
 
 
 # `let s: String = "abc"` with no `import ritzlib.string`. ritz1's
@@ -3073,6 +3073,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for item in module.items:
             if isinstance(item, rast.EnumDef):
                 self._define_enum(item)
+        for item in module.items:
+            if isinstance(item, rast.StructDef) and item.overlaid:
+                self._check_overlaid(item)
 
         # Process type aliases (must come after struct types)
         for item in module.items:
@@ -3443,9 +3446,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
             future-size: <bytes> <fn> (<field> <bytes>, ..)
 
-        with its three largest fields.  A future holds every awaited child's
-        future and every local kept across an await by value, so a caller's
-        size includes its callees'."""
+        with its three largest fields.  A future holds by value every local
+        kept across an await, and the futures it awaits in one place as large
+        as the largest (`__future_K`, each listed at its own size), so a
+        caller's size includes its largest callee's."""
         lines = []
         for item in module.items:
             symbol, instance = getattr(item, 'future_of', (None, False))
@@ -3457,8 +3461,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             llvm = self.struct_types.get(item.name)
             if llvm is None or not _is_laid_out(llvm):
                 continue
-            fields = sorted(((_abi_size_align(ty)[0], name)
-                             for (name, _), ty in zip(item.fields, llvm.elements)), reverse=True)
+            held = [(name, ty) for name, ty in item.fields if name != AWAITED_FIELD]
+            held += self.struct_fields.get(awaited_type_name(symbol), [])
+            fields = sorted(((_abi_size_align(self._ritz_type_to_llvm(ty))[0], name)
+                             for name, ty in held), reverse=True)
             biggest = ", ".join(f"{name} {size}" for size, name in fields[:3])
             lines.append((_abi_size_align(llvm)[0], symbol, biggest))
         for size, symbol, biggest in sorted(lines, reverse=True):
@@ -3568,7 +3574,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 source = getattr(owner, 'source_file', None)
             sm.future_struct.future_of = (symbol, bool(getattr(fn, 'is_monomorphized', False)))
             drop_fn = sm.drop_impl.methods[0]
-            for gen in (sm.future_struct, sm.constructor_fn, sm.poll_fn, sm.drop_impl, drop_fn):
+            for gen in (*sm.structs(), sm.constructor_fn, sm.poll_fn, sm.drop_impl, drop_fn):
                 if source is not None:
                     gen.source_file = source
                 gen.is_pub = getattr(fn, 'is_pub', False)
@@ -3584,7 +3590,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for item in module.items:
             if isinstance(item, rast.FnDef) and getattr(item, 'is_async', False):
                 sm = lowered(item, item, item.name)
-                new_items.append(sm.future_struct)     # The Future struct
+                new_items.extend(sm.structs())
                 new_items.append(sm.drop_impl)
                 # Special handling for async main: rename constructor, add wrapper
                 if item.name == 'main':
@@ -3614,7 +3620,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                         if hasattr(method, attr):
                             setattr(ctor, attr, getattr(method, attr))
                     impl.methods.append(ctor)
-                    new_items.append(sm.future_struct)
+                    new_items.extend(sm.structs())
                     new_items.append(sm.drop_impl)
                     new_items.append(sm.poll_fn)
                 new_items.append(impl)
@@ -3687,7 +3693,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         is_packed = struct_def.has_attr('packed')
 
         # Register in struct registry for layout computation
-        self.struct_registry.declare(struct_def.name, struct_def.fields, packed=is_packed)
+        self.struct_registry.declare(struct_def.name, struct_def.fields, packed=is_packed,
+                                     overlaid=struct_def.overlaid)
 
         # Create LLVM identified struct type (opaque - no body yet)
         # This ensures structs with the same field layout are distinguishable
@@ -3705,6 +3712,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         and alignment in the struct registry.
         """
         struct_type = self.struct_types[struct_def.name]
+        if struct_def.overlaid:
+            layout = self.struct_registry.compute_layout(struct_def.name, self._ritz_type_size_and_align)
+            struct_type.set_body(overlaid_storage(layout.size, layout.alignment))
+            return
         field_types = [self._ritz_type_to_llvm(ty) for _, ty in struct_def.fields]
         struct_type.set_body(*field_types)
 
@@ -3713,6 +3724,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             struct_def.name,
             self._ritz_type_size_and_align
         )
+
+    def _check_overlaid(self, struct_def: rast.StructDef):
+        """An overlaid struct's storage was sized from its fields' Ritz types;
+        a field LLVM lays out larger would run past its end."""
+        size, align = _abi_size_align(self.struct_types[struct_def.name])
+        for name, ty in struct_def.fields:
+            field_size, field_align = _abi_size_align(self._ritz_type_to_llvm(ty))
+            if field_size > size or field_align > align:
+                raise InternalError(f"`{struct_def.name}` is {size} bytes aligned to {align}; its field "
+                                    f"`{name}` is {field_size} aligned to {field_align}")
 
     def _declare_enum(self, enum_def: rast.EnumDef):
         """Declare an enum type (opaque, no body yet).
@@ -4422,6 +4443,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if name == field_name:
                 return i
         raise self._err(f"Unknown field '{field_name}' in struct '{struct_name}'")
+
+    def _struct_field_ptr(self, ptr: ir.Value, struct_name: str, field: str) -> ir.Value:
+        """The address of `field` of the struct `struct_name` at `ptr`.  An
+        overlaid struct's fields all start where it does, each of its own type."""
+        idx = self._get_struct_field_index(struct_name, field)
+        zero = ir.Constant(self.i32, 0)
+        layout = self.struct_registry.get_layout(struct_name)
+        if layout is not None and layout.overlaid:
+            return self.builder.bitcast(ptr, self._ritz_type_to_llvm(layout.fields[idx].ritz_type).as_pointer())
+        return self.builder.gep(ptr, [zero, ir.Constant(self.i32, idx)])
 
     def _get_struct_name_from_type(self, ty: ir.Type) -> Optional[str]:
         """Get the struct name from an LLVM type."""
@@ -12597,8 +12628,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                        if isinstance(pointee, ir.BaseStructType) else None)
         if not struct_name:
             raise self._err(f"Cannot access field on type: {self._type_spelling(str(ptr.type))}")
-        idx = self._get_struct_field_index(struct_name, field)
-        return self.builder.gep(ptr, [zero, ir.Constant(self.i32, idx)])
+        return self._struct_field_ptr(ptr, struct_name, field)
 
     def _emit_await(self, await_expr: rast.Await) -> ir.Value:
         """Emit an await expression.
@@ -13662,8 +13692,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         struct_name = self._get_struct_name_from_type(base.type.pointee)
         if not struct_name or not self._struct_has_field(struct_name, expr.field):
             return None
-        idx = self._get_struct_field_index(struct_name, expr.field)
-        return self.builder.gep(base, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
+        return self._struct_field_ptr(base, struct_name, expr.field)
 
     def _names_a_value(self, name: str) -> bool:
         """Is `name` a value or a type in scope, not a module's qualifier?"""

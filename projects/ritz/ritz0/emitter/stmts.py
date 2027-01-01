@@ -741,9 +741,8 @@ class StmtEmitter:
         if getattr(stmt, 'builds_in_place', False) and isinstance(pointee_type, ir.BaseStructType):
             # A child future's constructor writes the field: no copy of the
             # future in this frame.
-            idx = self._get_struct_field_index(
-                self._get_struct_name_from_type(pointee_type), stmt.target.field)
-            field_ptr = self.builder.gep(struct_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx)])
+            field_ptr = self._struct_field_ptr(
+                struct_ptr, self._get_struct_name_from_type(pointee_type), stmt.target.field)
             val = self._emit_assign_value(stmt, target_enum, target_slot)
             self.builder.store_fresh(val, field_ptr)
             return None

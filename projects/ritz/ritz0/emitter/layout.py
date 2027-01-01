@@ -73,6 +73,14 @@ def _abi_size_align(ty: ir.Type) -> tuple:
     return 8, 8
 
 
+def overlaid_storage(size: int, align: int) -> ir.Type:
+    """`size` bytes aligned to `align`, which divides it: the body of a struct
+    whose fields all start at its first byte.  A word is an integer, or past
+    8 bytes a vector, which LLVM aligns to its size."""
+    word = ir.IntType(align * 8) if align <= 8 else ir.VectorType(ir.IntType(64), align // 8)
+    return ir.ArrayType(word, size // align)
+
+
 def _is_laid_out(ty: ir.Type) -> bool:
     """True when `_abi_size_align(ty)` is final: `ty` and every type it holds
     by value have their bodies."""
@@ -101,6 +109,7 @@ class StructLayout:
     fields: List[FieldLayout]
     size: int           # Total size in bytes (with padding)
     alignment: int      # Struct alignment (max of field alignments)
+    overlaid: bool = False   # every field is at offset 0 (rast.StructDef.overlaid)
 
     def get_field(self, name: str) -> Optional[FieldLayout]:
         """Get field layout by name."""
@@ -141,10 +150,15 @@ class StructRegistry:
         self._pending: Dict[str, List[Tuple[str, rast.Type]]] = {}
         # Track which structs are packed (no alignment padding)
         self._packed: set = set()
+        # Structs whose fields all start at offset 0 (rast.StructDef.overlaid)
+        self._overlaid: set = set()
 
-    def declare(self, name: str, fields: List[Tuple[str, rast.Type]], packed: bool = False) -> None:
+    def declare(self, name: str, fields: List[Tuple[str, rast.Type]], packed: bool = False,
+                overlaid: bool = False) -> None:
         """Declare a struct with its fields. Layout is computed lazily."""
         self._pending[name] = fields
+        if overlaid:
+            self._overlaid.add(name)
         if packed:
             self._packed.add(name)
 
@@ -167,6 +181,7 @@ class StructRegistry:
         current_offset = 0
         max_alignment = 1
         is_packed = name in self._packed
+        is_overlaid = name in self._overlaid
 
         for idx, (field_name, field_type) in enumerate(fields):
             size, alignment = type_resolver(field_type)
@@ -174,20 +189,20 @@ class StructRegistry:
                 max_alignment = max(max_alignment, alignment)
 
                 # Add padding for alignment
-                if current_offset % alignment != 0:
+                if not is_overlaid and current_offset % alignment != 0:
                     current_offset += alignment - (current_offset % alignment)
             # For packed structs, alignment is 1 and no padding is added
 
             field_layouts.append(FieldLayout(
                 name=field_name,
                 index=idx,
-                offset=current_offset,
+                offset=0 if is_overlaid else current_offset,
                 size=size,
                 alignment=1 if is_packed else alignment,
                 ritz_type=field_type
             ))
 
-            current_offset += size
+            current_offset = max(current_offset, size) if is_overlaid else current_offset + size
 
         # Add tail padding for struct alignment (not for packed structs)
         if not is_packed and current_offset % max_alignment != 0:
@@ -197,7 +212,8 @@ class StructRegistry:
             name=name,
             fields=field_layouts,
             size=current_offset,
-            alignment=max_alignment
+            alignment=max_alignment,
+            overlaid=is_overlaid
         )
         self._layouts[name] = layout
         return layout
