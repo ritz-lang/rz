@@ -32,6 +32,7 @@ import vm.loop_guest { FaultLoop, LOOP_HANDLED, LOOP_NOT_RAISED }
 import vm.runner { RunShare }
 import vm.smp_guest { PAGE, USER_BSP, GuestKind, SmpError, SmpGuest, make_guest }
 import vm.svm { vcpu_exits, vcpu_rax, vcpu_run, vm_svm_present }
+import vm.vmx { vmx_wbinvd_can_exit }
 
 const NOP: u8 = 0x90
 const RDMSR: [2]u8 = [0x0F, 0x32]
@@ -93,9 +94,8 @@ struct Plain
     want: Outcome
     by: Decided
 
-const PLAIN: [13]Plain = [
+const PLAIN: [12]Plain = [
     Plain { name: "invd", code: [0x0F, 0x08, NOP], want: Outcome.Ran, by: Decided.Host },
-    Plain { name: "wbinvd", code: [0x0F, 0x09, NOP], want: Outcome.Ran, by: Decided.Host },
     Plain { name: "rdpmc", code: [0x0F, 0x33, NOP], want: Outcome.Protection, by: Decided.Host },
     Plain { name: "monitor", code: [0x0F, 0x01, 0xC8], want: Outcome.Ran, by: Decided.Either },
     Plain { name: "mwait", code: [0x0F, 0x01, 0xC9], want: Outcome.Ran, by: Decided.Either },
@@ -189,6 +189,19 @@ fn plain_held(quiet: i64) -> bool
         want: Outcome.Protection, by: Decided.Host,
     }
     holds(unmapped, quiet) and ok
+
+# WBINVD: where the CPU can't make it exit the guest's runs, which writes the
+# caches back and changes nothing the host holds.
+fn wbinvd_held(quiet: i64) -> bool
+    let name: StrView = "wbinvd"
+    let can_exit: bool = vm_svm_present() or vmx_wbinvd_can_exit()
+    if not can_exit
+        complain(name, "not intercepted: this CPU offers no exit for it")
+    let flush: Case = Case {
+        name: name, probe: probe(0, 0, 0, [0x0F, 0x09]),
+        want: Outcome.Ran, by: if can_exit then Decided.Host else Decided.Cpu,
+    }
+    holds(flush, quiet)
 
 # TSC_AUX: no entry or exit switches it, so a guest's write would be the
 # host's.
@@ -383,7 +396,7 @@ fn loop_ended(loop_guest: Loop, spun: Spun, quiet: i64) -> bool
     if spun.exits <= quiet + exits_before(loop_guest.which)
         complain(loop_guest.name, "the CPU delivered it in the guest: no exit")
         return false
-    complain(loop_guest.name, "the guest's handler ran")
+    complain(loop_guest.name, "held: it exited, then the guest's handler ran")
     true
 
 # The line before the run is the last one a CPU the guest holds logs.
@@ -450,6 +463,7 @@ pub fn vm_contain_boot_test() -> bool
     ok = vmsave_held(quiet) and ok
     ok = xcr0_held(quiet) and ok
     ok = plain_held(quiet) and ok
+    ok = wbinvd_held(quiet) and ok
     ok = cpu_returned(quiet) and ok
     if ok
         klog("[vm-contain] every probe guest stayed inside its VM\n")

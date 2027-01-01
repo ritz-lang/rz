@@ -171,6 +171,7 @@ if ! grep -aqF "[boot-test] PASS vm-contain" "$LOG"; then
     fail "a guest kernel reached the host:
 $(grep -aF '[vm-contain]' "$LOG")"
 fi
+grep -aF "[vm-contain] wbinvd: not intercepted" "$LOG" | sed 's/^/NOTE: /'
 # A host CPU raises both exceptions, and loops on the #AC on either backend. On
 # VMX the #DB comes once: an exit drops the guest's breakpoints.
 LOOPS=("#AC loop")

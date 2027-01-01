@@ -158,7 +158,7 @@ both backends:
 | any other MSR, `rdpmc`, `ins`, `outs`, CR8 on VMX | `#GP` |
 | `in`, `out` | an empty bus: all ones, and nothing |
 | `xsetbv` | `#GP`, unless it is the XCR0 the host runs |
-| `invd`, `wbinvd`, `monitor`, `mwait` | nothing happens |
+| `invd`, `wbinvd`, `monitor`, `mwait` | nothing happens, but for `wbinvd` on a CPU that offers no exit for it (a VMX one under Hyper-V): it writes the caches back, and no data changes |
 | `vmrun`, `vmload`, `vmsave`, `stgi`, `clgi`, `skinit`, `invlpga`, the VMX instructions | `#UD` |
 
 **A guest kernel does not keep the CPU.** The host's tick exits any guest,
