@@ -65,6 +65,17 @@
 #     when the boot has settled;
 #   - tick_stuck is ended at its 500 ms health_ms, a failure not retried.
 #
+# And the log_probe services, each with a log of its own that log_check reads
+# with svc, in two more boots, of one storage disk:
+#
+#   - log_alpha's and log_beta's logs have their own stdout and stderr and
+#     nothing of the other's; `-n 1` gives one line; `-f` gives new ones;
+#   - `svc logs svcd` has svcd's own lines;
+#   - log_crasher's status has its crash, how it exited and its last words,
+#     after the restart;
+#   - svcstore moves the logs to the disk, and the second boot reads both
+#     boots' lines.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -103,7 +114,8 @@ os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/order_probe.elf" \
-         "$INITRAMFS_TEST/health_probe.elf" \
+         "$INITRAMFS_TEST/health_probe.elf" "$INITRAMFS_TEST/log_probe.elf" \
+         "$INITRAMFS_BIN/svclog.elf" "$INITRAMFS_BIN/svcstore.elf" \
          "$INITRAMFS_TEST/hello.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -136,45 +148,61 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-SERIAL="$WORK/serial.log"
-: >"$SERIAL"
-echo "=== Boot: mode=services, svcd supervising svc_probe"
-qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
-    -display none -no-reboot -monitor none \
-    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$WORK/esp" \
-    -device virtio-blk-pci,drive=initramfs \
-    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
-    -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
-QEMU_PID=$!
+qemu-img create -q -f raw "$WORK/storage.raw" 256M || { echo "FAIL: qemu-img create failed"; exit 1; }
 
-# mode=services never powers off: wait for the restarted probe to settle,
-# the order checks to end and both unhealthy probes to be failed, for QEMU
-# to exit early, or for the boot cap.
-waited=0
-while kill -0 "$QEMU_PID" 2>/dev/null; do
-    grep -aq "^\[svc_probe\] steady" "$SERIAL" \
-        && grep -aq "^\[order_probe\] checked" "$SERIAL" \
-        && grep -aq "^\[order_probe\] verbs checked" "$SERIAL" \
-        && grep -aq "^\[svcd\] health_mute failed" "$SERIAL" \
-        && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" \
-        && grep -aq "^\[order_probe\] every mark 3 " "$SERIAL" \
-        && grep -aq "^\[order_probe\] boot mark 1 " "$SERIAL" \
-        && grep -aq "^\[order_probe\] missed mark 1 " "$SERIAL" \
-        && grep -aq "^\[order_probe\] slow mark 2 " "$SERIAL" && break
-    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
-    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
-    sleep 1
-    waited=$((waited + 1))
-done
-# One more poll interval, so the steady run's refusals are on the log.
-sleep 1
-kill "$QEMU_PID" 2>/dev/null
-wait "$QEMU_PID" 2>/dev/null
-QEMU_PID=""
-tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
+# boot NAME PATTERN...: boot, with the drives in `storage`, until a line of the
+# serial log matches each PATTERN, for QEMU to exit early, or for the boot cap:
+# mode=services never powers off. The log is left in $WORK/NAME.clean.log.
+storage=()
+boot() {
+    local name="$1" serial="$WORK/$1.log" waited=0 pattern left
+    shift
+    : >"$serial"
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
+        -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" \
+        -device virtio-blk-pci,drive=initramfs \
+        -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+        "${storage[@]}" \
+        -serial "file:$serial" >"$WORK/qemu-$name.log" 2>&1 &
+    QEMU_PID=$!
+    while kill -0 "$QEMU_PID" 2>/dev/null; do
+        left=0
+        for pattern in "$@"; do grep -aqE "$pattern" "$serial" || left=1; done
+        [ "$left" -eq 0 ] && break
+        grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$serial" && break
+        [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
+        sleep 1
+        waited=$((waited + 1))
+    done
+    # One more poll interval, so the steady run's refusals are on the log, and
+    # svcstore's sync is done.
+    sleep 6
+    kill "$QEMU_PID" 2>/dev/null
+    wait "$QEMU_PID" 2>/dev/null
+    QEMU_PID=""
+    tr -d '\r' <"$serial" >"$WORK/$name.clean.log"
+}
+
+# The planted record of tick_missed is in the image's /var, which a storage
+# disk's would hide.
+echo "=== Boot 1: mode=services, no storage disk, svcd supervising the probes"
+boot serial '^\[svc_probe\] steady' '^\[order_probe\] checked' '^\[order_probe\] verbs checked' \
+    '^\[svcd\] health_mute failed' '^\[svcd\] health_deaf failed' \
+    '^\[order_probe\] every mark 3 ' '^\[order_probe\] boot mark 1 ' \
+    '^\[order_probe\] missed mark 1 ' '^\[order_probe\] slow mark 2 '
+storage=(-device virtio-blk-pci,drive=storage
+         -drive "file=$WORK/storage.raw,format=raw,if=none,id=storage")
+echo "=== Boot 2: a new storage disk"
+boot first '^\[log_probe\] checked' '^\[order_probe\] verbs checked'
+echo "=== Boot 3: the same storage disk"
+boot again '^\[log_probe\] checked'
 LOG="$WORK/serial.clean.log"
 
+# Each program's lines reach the console through a collector of their own, so
+# they keep their order among themselves only: what two programs did is
+# compared by the times in their lines.
 ok=1
 fail() { echo "FAIL: $*"; ok=0; }
 has() { grep -aqF -- "$1" "$LOG"; }
@@ -256,8 +284,9 @@ between() { sed -n "/^\[order_probe\] $1 exited/,/^\[order_probe\] $2 exited/p" 
 listed() { grep -aE "^$1 " <<<"$2" | sed 's/ [0-9]*s$//'; }
 has "[svcd] verb_off is disabled" || fail "svcd did not say verb_off is disabled"
 before=$(sed '/^\[order_probe\] list exited/q' "$LOG")
-grep -aq "^\[svcd\] started verb_off" <<<"$before" && fail "a disabled service was started at boot"
-[ "$(listed verb_off "$before")" = "verb_off inactive disabled" ] || fail "svc list did not show verb_off inactive and disabled"
+for name in verb_off verb_off_want; do
+    [ "$(listed "$name" "$before")" = "$name inactive disabled" ] || fail "svc list did not show $name inactive and disabled"
+done
 [ "$(listed health_well "$before")" = "health_well ready enabled" ] || fail "svc list did not show health_well ready and enabled"
 [ "$(listed order_cycle_x "$before")" = "order_cycle_x failed enabled" ] || fail "svc list did not show order_cycle_x failed"
 
@@ -270,7 +299,10 @@ for line in 'state = "ready"' 'enabled = false' 'enabled_by = "manifest"' 'manif
 done
 grep -aqE "^pid = [1-9][0-9]*$" <<<"$status" || fail "svc status verb_off named no pid"
 
-has "[svcd] passed: verb_off is disabled until reboot; stopped verb_off" || fail "svc disable --now did not disable and stop verb_off"
+has "[svcd] passed: verb_off is disabled until reboot; stopped verb_off" \
+    || fail "svc disable --now did not disable and stop verb_off, for want of a disk until reboot"
+grep -aqF "[svcd] passed: verb_off is disabled; stopped verb_off" "$WORK/first.clean.log" \
+    || fail "svc disable --now did not disable verb_off for good with a storage disk"
 records=$(grep -a "^\[order_probe\] verb_off's record: " "$LOG" | sed 's/.*: //' | paste -sd, -)
 [ "$records" = "enabled = false,enabled = true" ] || fail "verb_off's records were '$records'"
 again=$(between "disable --now verb_off" list)
@@ -282,8 +314,12 @@ done
 [ "$(grep -ac "^\[svcd\] started verb_off " "$LOG")" -eq 1 ] || fail "enabling verb_off started it"
 
 # A stop waits for Drained, or for drain_ms.
-drain=$(sed -n 's/^\[\(svcd\|health_probe\)\] \(draining\|nothing in flight\|health_drain drained\|stopped health_drain\).*/\2/p' "$LOG" | paste -sd, -)
-want="draining,nothing in flight,health_drain drained,stopped health_drain"
+said() { sed -n "s/^\[$1\] \($2\).*/\1/p" "$LOG" | paste -sd, -; }
+drain=$(said health_probe 'draining\|nothing in flight')
+want="draining,nothing in flight"
+[ "$drain" = "$want,$want" ] || fail "health_drain's two drains went '$drain', not '$want' twice"
+drain=$(said svcd 'health_drain drained\|stopped health_drain')
+want="health_drain drained,stopped health_drain"
 [ "$drain" = "$want,$want" ] || fail "the stop and the restart of health_drain went '$drain', not '$want' twice"
 has "[svcd] passed: health_drain was not running" || fail "a second stop of health_drain did not say it was not running"
 for verb in started restarted; do
@@ -328,12 +364,14 @@ gap=$(sed -n 's/^\[order_probe\] every mark [0-9]* at \([0-9]*\) ms/\1/p' "$LOG"
 [ "$(marks prep)" -eq 1 ] || fail "tick_prep, which tick_setup wants, left $(marks prep) mark(s), not one"
 [ "$(marks needed)" -eq 1 ] || fail "tick_needed, which tick_boot wants, left $(marks needed) mark(s), not one"
 [ "$(marks missed)" -eq 1 ] || fail "tick_missed left $(marks missed) mark(s), not one"
-order=$(sed -n 's/^\[order_probe\] \(prep\|setup\|needed\|boot\) mark .*/\1/p' "$LOG" | tr '\n' ' ')
+# The names of the marks $1 matches, by the time each was left.
+in_order() { sed -n "s/^\[order_probe\] \($1\) mark [0-9]* at \([0-9]*\) ms/\2 \1/p" "$LOG" | sort -sn | cut -d' ' -f2; }
+order=$(in_order 'prep\|setup\|needed\|boot' | tr '\n' ' ')
 [ "$order" = "prep setup needed boot " ] || fail "what tick_setup and tick_boot want did not run before each: $order"
 has "[svcd] tick_missed missed a run while the machine was off" || fail "svcd did not say that tick_missed missed a run"
 grep -aq "its run was not recorded\|the record of its last run" "$LOG" && fail "a record was not read or not written"
 [ "$(marks setup)" -eq 1 ] || fail "tick_setup left $(marks setup) mark(s), not one"
-first_tick=$(sed -n 's/^\[order_probe\] \(setup\|every\) mark .*/\1/p' "$LOG" | head -n 1)
+first_tick=$(in_order 'setup\|every' | head -n 1)
 [ "$first_tick" = "setup" ] || fail "tick_every ran before tick_setup, which it requires"
 has "[svcd] tick_setup finished in " || fail "svcd did not say that tick_setup finished"
 has "[svcd] tick_slow is still starting: skipped the run now due" || fail "no run of tick_slow was skipped"
@@ -341,26 +379,49 @@ has "[svcd] tick_stuck ran past its 500 ms: ended" || fail "tick_stuck was not e
 [ "$(grep -ac "^\[svcd\] started tick_stuck " "$LOG")" -eq 1 ] || fail "tick_stuck did not run exactly once"
 
 # A disabled timer, and what the verbs make of it.
-off_marks() { grep -ac "^\[order_probe\] off mark " <<<"$1"; }
-[ "$(off_marks "$(sed '/^\[order_probe\] start exited/q' "$LOG")")" -eq 0 ] || fail "tick_off, disabled, ran before it was started"
+# off_marks TEST REQUEST: how many of tick_off's marks were left at a time
+# that is TEST (-le, -gt) when REQUEST exited.
+off_marks() {
+    local at mark n=0
+    at=$(sed -n "s/^\[order_probe\] $2 exited [0-9]* at \([0-9]*\) ms/\1/p" "$LOG" | head -n 1)
+    [ -n "$at" ] || { echo "no '$2'"; return; }
+    for mark in $(sed -n 's/^\[order_probe\] off mark [0-9]* at \([0-9]*\) ms/\1/p' "$LOG"); do
+        [ "$mark" "$1" "$at" ] && n=$((n + 1))
+    done
+    echo "$n"
+}
+[ "$(off_marks -le start)" = 0 ] || fail "tick_off, disabled, ran before it was started"
 has "[svcd] passed: started tick_off, which ran and exited 0" || fail "svc start tick_off did not pass at its exit 0"
 has "[order_probe] start tick_off exited 0" || fail "svc start tick_off did not exit 0"
 status=$(between "start tick_off" "status tick_off")
 grep -aqx 'last_run_end = "ended"' <<<"$status" || fail "svc status tick_off did not say its run ended"
 grep -aq "^next_run" <<<"$status" && fail "svc status gave tick_off, disabled, a next run"
-[ "$(off_marks "$(sed '/^\[order_probe\] enable --now tick_off exited/q' "$LOG")")" -eq 2 ] || fail "a start and an enable --now did not run tick_off once each"
+[ "$(off_marks -le "enable --now tick_off")" = 2 ] || fail "a start and an enable --now did not run tick_off once each"
 grep -aqE "^next_run_in_ms = [0-9]+$" <<<"$(sed -n '/^\[order_probe\] enable --now tick_off exited/,$p' "$LOG")" || fail "svc status gave tick_off, enabled, no next run"
 [ "$(marks off)" -ge 3 ] || fail "tick_off's timer did not run it once it was enabled"
-[ "$(off_marks "$(sed -n '/^\[order_probe\] disable --now tick_off exited/,$p' "$LOG")")" -eq 0 ] || fail "tick_off ran after svc disable --now"
+[ "$(off_marks -gt "disable --now tick_off")" = 0 ] || fail "tick_off ran after svc disable --now"
 has "[order_probe] stop tick_hang exited 0" || fail "tick_hang could not be stopped while its start waited"
 has "[svcd] failed: tick_hang did not start: it stopped before it was ready" || fail "the start of tick_hang was not told of the stop"
 has "[order_probe] start tick_hang exited 1" || fail "the start of tick_hang, stopped, did not exit 1"
 
+# log_check's word on each log, in both boots of the storage disk.
+for name in first again; do
+    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$WORK/$name.clean.log" && fail "$name: kernel exception or panic"
+    bash "$SCRIPT_DIR/kernel_complaints.sh" "$WORK/$name.clean.log" || ok=0
+    for what in alpha beta last-line svcd crash crash-exit follow on-disk; do
+        grep -aqxF "[log_probe] $what holds" "$WORK/$name.clean.log" || fail "$name: log_check's check of $what does not hold"
+    done
+done
+grep -aqF "[log_probe] log_alpha has 1 boot(s)" "$WORK/first.clean.log" || fail "log_alpha's log did not start with the first boot"
+grep -aqF "[log_probe] log_alpha has 2 boot(s)" "$WORK/again.clean.log" || fail "the second boot did not read the first's lines"
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, the probes, init) ---"
-    grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|init)\]" "$LOG" | tail -n 80
+    grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|log_probe|init)\]" "$LOG" | tail -n 80
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
+    echo "--- the second boot (log_probe) ---"
+    grep -aE "^\[(log_probe|svcstore)\]" "$WORK/again.clean.log"
     exit 1
 fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
@@ -373,4 +434,6 @@ echo "PASS: a disabled timer ran when it was started, by its timer once enabled,
 echo "PASS: a stop waited for Drained, and ended a service that never drained at its drain_ms"
 echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
 echo "PASS: a 2 s timer left $every marks 2 s apart, a timer after boot left one, a run still going was not stacked, one past its limit was ended, what a run wants ran first, and a missed run ran once"
+echo "PASS: two services' logs held their own lines alone; svc logs gave one line, new lines and svcd's own; a crash and its last words outlived the restart"
+echo "PASS: the logs reached the disk, and the next boot read both boots' lines"
 exit 0

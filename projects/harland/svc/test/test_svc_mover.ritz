@@ -1,0 +1,175 @@
+# Moving logs from RAM to disk (src/svc_mover.ritz): each segment once, each
+# boot marked once, and nothing let go before it is asked for.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, list_dir, mkdir_all, path_exists, path_join, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_read, expect_write, sandbox_path }
+import svc_mover {
+    Held, LOG_KIB_DEFAULT, Mover, boot_number, log_limit, release, save_crash, set_log_limit,
+}
+import svc_segment { write_segment }
+
+# A mover between two scratch directories under `base`, for boot 7.
+fn mover_in(base: StrView) -> Mover
+    Mover {
+        ram_root: path_join(base, "ram"), disk_root: path_join(base, "disk"),
+        boot: string_from("7"),
+    }
+
+[[test_helper]]
+fn put(m: @Mover, service: StrView, seq: i64, text: StrView)
+    let dir: String = path_join(m.ram_root.as_view(), service)
+    assert mkdir_all(dir.as_view()).is_ok(), "the service's directory"
+    assert write_segment(dir.as_view(), 1, seq, text).is_ok(), "a segment"
+
+[[test_helper]]
+fn moved(m: @Mover)
+    assert m.move_new().is_ok(), "the disk takes the logs"
+
+[[test_helper]]
+fn held(m: @Mover) -> Vec<Held>
+    match m.held()
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the RAM lists"
+            unreachable("the assert stopped the test")
+
+[[test_helper]]
+fn disk_text(m: @Mover, service: StrView) -> String
+    let dir: String = path_join(m.disk_root.as_view(), service)
+    expect_read(path_join(dir.as_view(), "current").as_view())
+
+[[test]]
+fn test_svc_mover_each_service_goes_to_its_own_log_once() -> i32
+    let base: String = sandbox_path("svc_mover", "")
+    let m: Mover = mover_in(base.as_view())
+    put(@m, "alpha", 0, "a0\n")
+    put(@m, "beta", 0, "b0\n")
+    moved(@m)
+    put(@m, "alpha", 1, "a1\n")
+    moved(@m)
+    let alpha: String = disk_text(@m, "alpha")
+    let beta: String = disk_text(@m, "beta")
+    discard_tree(base.as_view())
+    assert alpha.eq("-- boot 7 --\na0\na1\n"), "alpha's, marked once"
+    assert beta.eq("-- boot 7 --\nb0\n"), "beta's, and none of alpha's"
+    0
+
+[[test]]
+fn test_svc_mover_ram_is_held_until_it_is_released() -> i32
+    let base: String = sandbox_path("svc_mover_held", "")
+    let m: Mover = mover_in(base.as_view())
+    put(@m, "alpha", 0, "a0\n")
+    assert held(@m).len() == 0, "the disk has nothing yet"
+    moved(@m)
+    let kept: Vec<Held> = held(@m)
+    let count: i64 = kept.len()
+    put(@m, "alpha", 1, "a1\n")
+    release(kept)
+    let left: i64 = held(@m).len()
+    let fresh: bool = path_exists(path_join(m.ram_root.as_view(), "alpha/1.1.log").as_view())
+    discard_tree(base.as_view())
+    assert count == 1
+    assert left == 0
+    assert fresh, "what came after the sync stays"
+    0
+
+[[test]]
+fn test_svc_mover_a_disk_that_refuses_leaves_the_ram() -> i32
+    let base: String = sandbox_path("svc_mover_refused", "")
+    let m = Mover {
+        ram_root: path_join(base.as_view(), "ram"), disk_root: string_from("/dev/null/log"),
+        boot: string_from("7"),
+    }
+    put(@m, "alpha", 0, "a0\n")
+    let refused: bool = m.move_new().is_err()
+    let fresh: bool = path_exists(path_join(m.ram_root.as_view(), "alpha/1.0.log").as_view())
+    discard_tree(base.as_view())
+    assert refused, "the disk's error"
+    assert fresh, "still only in RAM"
+    0
+
+[[test]]
+fn test_svc_mover_keeps_the_newest_five_crashes() -> i32
+    let base: String = sandbox_path("svc_mover_crash", "")
+    let m: Mover = mover_in(base.as_view())
+    let ram: String = path_join(m.ram_root.as_view(), "alpha")
+    assert mkdir_all(ram.as_view()).is_ok(), "the service's directory"
+    for run in [90, 100, 110, 120, 130, 140]
+        var path: String = path_join(ram.as_view(), "")
+        format_into(@&path, "{run}.crash")
+        expect_write(path.as_view(), "crash\n")
+    moved(@m)
+    let disk: String = path_join(m.disk_root.as_view(), "alpha")
+    let names = list_dir(disk.as_view())
+    let oldest: bool = path_exists(path_join(disk.as_view(), "crash-7-90").as_view())
+    let newest: bool = path_exists(path_join(disk.as_view(), "crash-7-140").as_view())
+    let left = list_dir(ram.as_view())
+    discard_tree(base.as_view())
+    match names
+        Ok(n) =>
+            assert n.len() == 5
+        Err(_) =>
+            assert false, "the disk lists"
+    match left
+        Ok(n) =>
+            assert n.len() == 0, "RAM keeps none the disk has"
+        Err(_) =>
+            assert false, "the RAM lists"
+    assert newest and not oldest, "run 90 is older than run 100"
+    0
+
+[[test]]
+fn test_svc_mover_a_services_limit_is_its_own() -> i32
+    let dir: String = sandbox_path("svc_mover_limit", "")
+    assert log_limit(dir.as_view()) == LOG_KIB_DEFAULT * 1024, "unless it is set"
+    let set = set_log_limit(dir.as_view(), 64)
+    let limit: i64 = log_limit(dir.as_view())
+    discard_tree(dir.as_view())
+    assert set.is_ok(), "the limit is noted"
+    assert limit == 65536
+    0
+
+[[test]]
+fn test_svc_mover_says_when_it_moved_a_crash() -> i32
+    let base: String = sandbox_path("svc_mover_says", "")
+    let m: Mover = mover_in(base.as_view())
+    let ram: String = path_join(m.ram_root.as_view(), "alpha")
+    assert mkdir_all(ram.as_view()).is_ok(), "the service's directory"
+    let none = m.move_new()
+    assert save_crash(ram.as_view(), 90, "crash\n").is_ok(), "a crash"
+    let one = m.move_new()
+    discard_tree(base.as_view())
+    match none
+        Ok(crashed) => assert not crashed, "nothing to move"
+        Err(_) => assert false, "an empty directory moves"
+    match one
+        Ok(crashed) => assert crashed, "to be synced at once"
+        Err(_) => assert false, "the crash moves"
+    0
+
+[[test]]
+fn test_svc_mover_each_boot_is_one_more_and_keeps_its_number() -> i32
+    let base: String = sandbox_path("svc_mover_boot", "")
+    assert mkdir_all(base.as_view()).is_ok(), "a scratch directory"
+    let count: String = path_join(base.as_view(), "disk/boots")
+    let first_ram: String = path_join(base.as_view(), "first")
+    let next_ram: String = path_join(base.as_view(), "next")
+    let first = boot_number(count.as_view(), first_ram.as_view())
+    let again = boot_number(count.as_view(), first_ram.as_view())
+    let next = boot_number(count.as_view(), next_ram.as_view())
+    discard_tree(base.as_view())
+    assert number_in(first).eq("1"), "the first boot"
+    assert number_in(again).eq("1"), "svcstore started again in it"
+    assert number_in(next).eq("2"), "the boot after"
+    0
+
+fn number_in(got: Result<String, Errno>) -> String
+    match got
+        Ok(text) => text
+        Err(e) => string_from(e.name())

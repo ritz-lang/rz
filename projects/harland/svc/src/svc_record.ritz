@@ -1,0 +1,153 @@
+# svc_record: a service's output as log records (docs/SUPERVISOR.md section
+# 20.2). A record is one line: when it was read, a space, and the text.
+#
+# Pure: the caller reads the pipe and the clock. test/test_svc_record.ritz
+# runs it on the host.
+
+import ritzlib.byte_search { count_byte }
+import ritzlib.datetime { UnixTime, UtcDateTime, UtcOffset }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+# The most text a record holds, so that one fits a message (ritzlib.ipc): a
+# longer line is split.
+pub const LINE_MAX: i64 = 4000
+# How many records a crash record keeps.
+pub const TAIL_LINES: i64 = 20
+
+const MS_PER_SEC: i64 = 1000
+const UTC_ZONE: StrView = "Z"
+const LOST_WORD: StrView = "lost "
+const LINES_WORD: StrView = " lines"
+
+# A moment on both clocks.
+pub struct Stamp
+    unix_ms: i64                # 0 while the wall clock is unknown
+    boot_ms: i64
+
+impl Stamp
+    # UTC to the ms, or `+SECONDS` since boot while the wall clock is unknown.
+    pub fn text(self: Stamp) -> String
+        match self.utc_second()
+            Some(second) =>
+                var out: String = string_from(second.as_view().take(second.len() - UTC_ZONE.len))
+                push_thousandths(@&out, self.unix_ms % MS_PER_SEC)
+                out.push_str(UTC_ZONE)
+                out
+            None =>
+                var out: String = string_new()
+                format_into(@&out, "+{self.boot_ms / MS_PER_SEC}")
+                push_thousandths(@&out, self.boot_ms % MS_PER_SEC)
+                out
+
+    # `2026-12-31T12:00:00Z`; None while the wall clock is unknown.
+    fn utc_second(self: Stamp) -> Option<String>
+        if self.unix_ms <= 0
+            return None
+        let second = UnixTime { seconds: self.unix_ms / MS_PER_SEC, nanos: 0 }
+        match UtcDateTime.from_unix(second)
+            Ok(t) => t.to_rfc3339(UtcOffset.zero()).ok()
+            Err(_) => None
+
+# `.NNN`, for 0 <= `ms` < 1000.
+fn push_thousandths(out: @&String, ms: i64)
+    let digits: String = string_from_i64(MS_PER_SEC + ms)
+    out.push('.')
+    out.push_str(digits.as_view().skip(1))
+
+# What a service wrote, becoming records.
+pub struct Recorder
+    partial: String             # the line that has not ended
+    ready: String               # whole records nobody has taken
+    recent: Vec<String>         # the last TAIL_LINES records, oldest first
+
+pub fn recorder_new() -> Recorder
+    Recorder { partial: string_new(), ready: string_new(), recent: vec_new<String>() }
+
+impl Recorder
+    # Take `text`, read at `now`: each line that ends in it is a record.
+    pub fn feed(self: @&Recorder, text: StrView, now: Stamp)
+        var rest: StrView = text
+        while rest.len > 0
+            let room: i64 = LINE_MAX - self.partial.len()
+            let end: i64 = rest.find_byte('\n')
+            if end <= room and end < rest.len
+                self.partial.push_str(rest.take(end))
+                self.close_line(now)
+                rest = rest.skip(end + 1)
+            else if rest.len <= room
+                self.partial.push_str(rest)
+                return
+            else
+                self.partial.push_str(rest.take(room))
+                self.close_line(now)
+                rest = rest.skip(room)
+
+    # The writers have gone: a line they left unfinished is a record too.
+    pub fn finish(self: @&Recorder, now: Stamp)
+        if self.partial.len() > 0
+            self.close_line(now)
+
+    # The records since the last take.
+    pub fn take(self: @&Recorder) -> String
+        self.ready.take()
+
+    # How many bytes take would give.
+    pub fn waiting(self: @Recorder) -> i64
+        self.ready.len()
+
+    # The last TAIL_LINES records, taken or not.
+    pub fn tail(self: @Recorder) -> String
+        var out: String = string_new()
+        for i in 0..self.recent.len()
+            out.push_string(@self.recent[i])
+        out
+
+    fn close_line(self: @&Recorder, now: Stamp)
+        var record: String = now.text()
+        record.push(' ')
+        record.push_string(@self.partial)
+        record.push('\n')
+        self.partial.clear()
+        self.ready.push_string(@record)
+        if self.recent.len() == TAIL_LINES
+            self.recent.remove_at(0)
+        self.recent.push(record)
+
+# The last `n` lines of `text`, whose last byte is a newline: all of it when
+# it has fewer.
+pub fn last_lines(text: StrView, n: i64) -> StrView
+    var left: i64 = n
+    var at: i64 = text.len
+    while at > 0
+        if text.get(at - 1) == '\n'
+            if left == 0
+                return text.skip(at)
+            left -= 1
+        at -= 1
+    if n > 0 then text else text.skip(text.len)
+
+# The record that stands where `n` lines were dropped.
+pub fn lost_record(n: i64, now: Stamp) -> String
+    var out: String = now.text()
+    format_into(@&out, " {LOST_WORD}{n}{LINES_WORD}\n")
+    out
+
+# How many of the service's lines dropping `text` loses: its lines, a
+# lost_record at its start counting for the lines it stands for.
+pub fn lost_lines(text: StrView) -> i64
+    let lines: i64 = count_byte(text, '\n')
+    match stands_for(text.take(text.find_byte('\n')))
+        Some(n) => lines - 1 + n
+        None => lines
+
+# How many lines `record` stands for; None unless it is a lost_record.
+fn stands_for(record: StrView) -> Option<i64>
+    let words: StrView = record.split_once(' ')?.after
+    if not words.starts_with(LOST_WORD) or not words.ends_with(LINES_WORD)
+        return None
+    let n: i64 = words.slice(LOST_WORD.len, words.len - LINES_WORD.len).parse_i64()?
+    if n > 0 then Some(n) else None
