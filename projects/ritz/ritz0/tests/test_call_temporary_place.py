@@ -198,6 +198,37 @@ fn pick(o: @Option<i32>) -> @Option<i32>
 """)
 
 
+# Results that own their elements through a Vec: an element is part of the
+# temporary, and drops with it. What runs is in test/test_vec_element_of_temporary.ritz,
+# whose harness links ritzlib.
+OWNED_PRELUDE = ("import ritzlib.gvec { Vec, vec_new }\nimport ritzlib.string { String, string_from }\n\n" + PRELUDE + """\
+struct W
+    rs: Vec<R>
+    names: Vec<String>
+    shelves: Vec<Vec<R>>
+
+fn mkl() -> Vec<R>
+    calls = calls + 1
+    var v: Vec<R> = vec_new<R>()
+    v.push(R {})
+    v.push(R {})
+    v[1].x = 7
+    v
+
+fn mkw() -> W
+    var names: Vec<String> = vec_new<String>()
+    names.push(string_from("abc"))
+    names.push(string_from("vwxyz"))
+    var shelves: Vec<Vec<R>> = vec_new<Vec<R>>()
+    shelves.push(mkl())
+    W { rs: mkl(), names: names, shelves: shelves }
+
+fn same_text(s: @String) -> @String
+    s
+
+""")
+
+
 def _prelude(name: str) -> str:
     if name.startswith("vec_"):
         return VEC_PRELUDE
@@ -276,6 +307,35 @@ REFUSED = {
 }
 
 
+# An element of a Vec the temporary owns is freed with it. One test a compiler
+# takes every row, for the suite's count is capped (tools/test_budget.toml).
+OWNED_REFUSED = {
+    "store_elem_field": ("^mkw().rs[1].x = 3", ref_rules.STORE_INTO_TEMP),
+    "store_elem_array": ("^mkw().rs[1].n[2] = 3", ref_rules.STORE_INTO_TEMP),
+    "store_nested_elem_field": ("^mkw().shelves[0][1].x = 3", ref_rules.STORE_INTO_TEMP),
+    "store_nested_elem": ("^mkw().shelves[0][1] = mk()", ref_rules.STORE_INTO_TEMP),
+    "mut_self_nested_elem": ("^mkw().shelves[0][1].bump()", ref_rules.MUT_SELF_ON_TEMP),
+    "addr_nested_elem_let": ("let p: @R = ^@mkw().shelves[0][1]\nif p.x != 7\n    return 1",
+                             ref_rules.ADDR_OF_TEMP),
+    "store_result_elem_field": ("^mkl()[1].x = 3", ref_rules.STORE_INTO_TEMP),
+    "store_result_elem_array": ("^mkl()[1].n[2] = 3", ref_rules.STORE_INTO_TEMP),
+    "store_elem": ("^mkl()[1] = mk()", ref_rules.STORE_INTO_TEMP),
+    "mut_self_elem": ("^mkw().rs[1].bump()", ref_rules.MUT_SELF_ON_TEMP),
+    "mut_self_string": ("^mkw().names[0].push_str(\"de\")", ref_rules.MUT_SELF_ON_TEMP),
+    "addr_elem_let": ("let p: @R = ^@mkw().rs[1]\nif p.x != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "addr_string_let": ("let s: @String = ^@mkw().names[1]\nif s.len() != 5\n    return 1",
+                        ref_rules.ADDR_OF_TEMP),
+    "addr_result_elem_let": ("let p: @R = ^@mkl()[1]\nif p.x != 7\n    return 1", ref_rules.ADDR_OF_TEMP),
+    "returned_ref": ("if same_text(^@mkw().names[1]).len() != 5\n    return 1",
+                     ref_rules.lent_temp_escapes("@mkw().names[1]")),
+}
+
+# ritz0 indexes a String only by name, so this shape is ritz1's alone.
+OWNED_REFUSED_RITZ1 = {
+    "addr_string_byte": ("let p: @u8 = ^@mkw().names[1][0]\nif *p != 118\n    return 1", ref_rules.ADDR_OF_TEMP),
+}
+
+
 def _located(text: str, prelude: str = PRELUDE) -> tuple[str, str]:
     """`text` without its `^`, and where the `^` was in the program, `line:col`:
     line 1 of the body is the line after the prelude and `fn main`."""
@@ -285,18 +345,31 @@ def _located(text: str, prelude: str = PRELUDE) -> tuple[str, str]:
     return text.replace("^", "", 1), f"{line}:{col}"
 
 
+def _check_refused(compile_with, compiler: str, name: str, row: tuple[str, str], prelude: str) -> None:
+    """`compiler` refuses the row with its message, at its `^`."""
+    marked, message = row
+    body, where = _located(marked, prelude)
+    comp, ll, _ = compile_with(compiler, name, _prog(body, prelude=prelude))
+    out = comp.stdout + comp.stderr
+    assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
+    assert "Traceback" not in out, f"{name}:\n{out[-2000:]}"
+    assert message in out, f"{name}:\n{out[-1500:]}"
+    assert f"main.ritz:{where}:" in out, f"{name}: wanted {where}:\n{out[-1500:]}"
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(REFUSED))
 def test_a_store_or_lasting_at_into_a_calls_temporary_is_refused(compile_with, name, compiler):
-    marked, message = REFUSED[name]
-    body, where = _located(marked, _prelude(name))
-    comp, ll, _ = compile_with(compiler, name, _prog(body, prelude=_prelude(name)))
-    out = comp.stdout + comp.stderr
-    assert comp.returncode != 0 and not ll.exists(), f"{compiler} took {name}:\n{out[-1500:]}"
-    assert "Traceback" not in out, out[-2000:]
-    assert message in out, out[-1500:]
-    assert f"main.ritz:{where}:" in out, f"wanted {where}:\n{out[-1500:]}"
+    _check_refused(compile_with, compiler, name, REFUSED[name], _prelude(name))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_store_or_lasting_at_into_a_temporarys_vec_element_is_refused(compile_with, compiler):
+    rows = OWNED_REFUSED if compiler == "ritz0" else OWNED_REFUSED | OWNED_REFUSED_RITZ1
+    for name, row in rows.items():
+        _check_refused(compile_with, compiler, name, row, OWNED_PRELUDE)
 
 
 # What still compiles and runs: reads, a read-only method, and `@` of a

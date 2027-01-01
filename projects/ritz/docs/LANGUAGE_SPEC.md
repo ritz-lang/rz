@@ -6938,7 +6938,11 @@ same store by its auto-borrow), are errors. A call returning `*T` gives the plac
 points at, which may be written. An element of a call's array result reads like a
 field of a call's struct result (AGAST #3234): `mka()[1].x`, `mka()[1].get()` and
 `mv().a[1].get()` read it, and `mka()[1].x = 3` or a `self: @&T` method on it is
-the same error.
+the same error. So is an element of a `Vec` or `String` the temporary owns, since
+it is freed with it: `mk().names[1].len()` and `look(@mk().items[1])` read it, and
+`mk().items[1].x = 3`, `mk().names[0].push_str("s")` and a lasting
+`@mk().items[1]` are errors. What a pointer or a `Span` field of the temporary
+reaches isn't part of it: it is a place, and may be written.
 
 ```ritz expect-error="a store into a call's temporary is lost: bind the call to a local first"
 struct Counter
@@ -6983,6 +6987,20 @@ fn make() -> Counter
 fn main() -> i32
     let c: @Counter = @make()
     c.n
+```
+
+```ritz expect-error="`@` of a call's temporary outlives it: bind the call to a local first, or pass it straight to a call"
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from }
+
+fn names() -> Vec<String>
+    var v: Vec<String> = vec_new<String>()
+    v.push(string_from("abc"))
+    v
+
+fn main() -> i32
+    let first: @String = @names()[0]
+    first.len() as i32
 ```
 
 A struct or array literal is a temporary by the same rule: `@` or `@&` of one
