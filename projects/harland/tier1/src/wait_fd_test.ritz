@@ -16,7 +16,11 @@
 #      gone; a read end has no room to wait for, so it is Err(BadF)
 #   6  a virtual machine this process has no capability for makes the wait
 #      Err(Perm)
+#   7  a child killed as it parks in a wait nothing else ends still exits:
+#      the kill is not lost between the wait's last look and its sleep
 #
+# `wait_fd_test park` is the child of claim 7: it writes a byte to its stdout
+# and parks on its stdin, a pipe nobody writes.
 # `wait_fd_test write` and `wait_fd_test send` are the children of claim 4:
 # each lets the parent park, then writes to its stdout or sends on the
 # endpoint it was seeded.
@@ -25,7 +29,7 @@
 import ritzlib.cap { CAP_TYPE_CHANNEL, CapHandle, ChannelPair, channel_create, seed_of_type }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, O_RDONLY, fd_open, fd_stdout, pipe }
+import ritzlib.fd { Fd, Pipe, O_RDONLY, fd_open, fd_stdin, fd_stdout, pipe }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Message, Watch, recv, send }
 import ritzlib.strview { StrView }
@@ -43,6 +47,14 @@ const THIS_PROGRAM: StrView = "/test/wait_fd_test"
 # How long a child of claim 4 leaves the parent to park. The parent's wait
 # ends no sooner than that after the spawn, or something else ended it.
 const LEAD_MS: i64 = 200
+# Claim 7: the children killed, each this much longer after its byte than the
+# one before. The sweep crosses the child's whole way into its park, and a
+# lost kill needs one that lands in the last microsecond or so of it.
+const KILLS: i64 = 400
+const KILL_STEP_NS: i64 = 50
+# Past READY_MS, so the wait's own end never passes for the kill's.
+const PARK_MS: i64 = 60_000
+const KILLED: i32 = 137
 
 # What one wait on `fd` alone gave.
 enum Woke
@@ -255,9 +267,54 @@ fn check_vm() -> i32
             say("a virtual machine nobody gave us was watched")
             62
 
+# The child of claim 7. Only a kill ends it in time.
+fn park() -> i32
+    if fd_stdout().write_all("p".as_bytes()).is_err()
+        return 1
+    let stdin: Fd = fd_stdin()
+    let _ = wait_on(@stdin, PARK_MS)
+    1
+
+# Kill a child that parks on `hold`, `delay_ns` after its byte comes through
+# `said`: whether it exits, killed, within READY_MS.
+fn kill_ends_park(hold: @Pipe, said: @Pipe, delay_ns: i64) -> Result<bool, Errno>
+    let argv: []StrView = ["wait_fd_test", "park"]
+    var cmd: Command = command(THIS_PROGRAM, @argv)
+    cmd.stdin_from(@hold.read)
+    cmd.stdout_to(@said.write)
+    var child: Child = cmd.spawn()?
+    var byte: [1]u8
+    said.read.read_exact(@byte)?
+    let parking: Instant = Instant.now()
+    while parking.elapsed().as_nanos() < delay_ns
+        pass
+    child.kill()?
+    let ended: Option<i32> = child.wait_timeout(duration_ms(READY_MS))?
+    if ended.is_none()
+        child.stop()
+    Ok(ended.unwrap_or(0) == KILLED)
+
+fn check_killed_park() -> i32
+    let hold: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) => return 70
+    let said: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) => return 71
+    for i in 0..KILLS
+        match kill_ends_park(@hold, @said, i * KILL_STEP_NS)
+            Ok(ended) =>
+                if not ended
+                    print("[wait_fd_test] FAIL: a kill did not end the park of child {i}\n")
+                    return 72
+            Err(e) =>
+                print("[wait_fd_test] FAIL: child {i} to kill: {e.name()}\n")
+                return 73
+    0
+
 pub fn main(args: Span<StrView>) -> i32
     if args.len == 2
-        return speak(args[1])
+        return if args[1].eq("park") then park() else speak(args[1])
     let piped: i32 = check_pipe()
     if piped != 0
         return piped
@@ -273,4 +330,7 @@ pub fn main(args: Span<StrView>) -> i32
     let roomy: i32 = check_room()
     if roomy != 0
         return roomy
-    check_vm()
+    let refused: i32 = check_vm()
+    if refused != 0
+        return refused
+    check_killed_park()
