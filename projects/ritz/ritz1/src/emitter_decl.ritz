@@ -2329,7 +2329,7 @@ pub fn try_method_carrier(s: @&EmitterState, inner: *Expr) -> StrView
 # rejects a `store double %<i64>`.
 pub fn int_to_float_slot(s: @&EmitterState, val_reg: i32, dst_ty: TypeKind, value: *Expr) -> i32
     if expr_is_definitely_int(s, value)
-        return s.emit_int_into_float_slot(val_reg, float_slot_unsigned(s.sym.mono.pctx, value), dst_ty)
+        return emit_int_value_into_float(s, value, val_reg, dst_ty)
     val_reg
 
 fn is_int_ty(t: TypeKind) -> bool
@@ -2365,7 +2365,7 @@ fn expr_is_definitely_int(s: @&EmitterState, e: *Expr) -> bool
                 return is_int_ty(expr_slot_ty(e))
             return false
         _ => pass
-    if e.kind == ExprKind.Unary and e.op == OpKind.Neg
+    if e.kind == ExprKind.Unary and (e.op == OpKind.Neg or e.op == OpKind.BitNot)
         return expr_is_definitely_int(s, e.operand)
     if e.kind == ExprKind.Binary
         if e.op == OpKind.Add or e.op == OpKind.Sub or e.op == OpKind.Mul or e.op == OpKind.Div or e.op == OpKind.Mod or e.op == OpKind.BitAnd or e.op == OpKind.BitOr or e.op == OpKind.BitXor or e.op == OpKind.Shl or e.op == OpKind.Shr
@@ -2386,7 +2386,7 @@ pub fn emit_field_elem_narrow(s: @&EmitterState, val_reg: i32, elem_ty: TypeKind
     # `r.a = 3`, `p[i] = 3`, `x = 3`) is sitofp'd; it stored the i64.
     if elem_ty == TypeKind.F32 or elem_ty == TypeKind.F64
         if expr_is_definitely_int(s, value)
-            return s.emit_int_into_float_slot(val_reg, float_slot_unsigned(s.sym.mono.pctx, value), elem_ty)
+            return emit_int_value_into_float(s, value, val_reg, elem_ty)
     if elem_ty == TypeKind.F32 and expr_slot_ty(value) == TypeKind.F64
         let tf: i32 = ir_fptrunc_f64_f32(s, val_reg)
         return tf
@@ -2706,6 +2706,44 @@ pub fn struct_value_name(s: @&EmitterState, e: *Expr) -> StrView
 # =============================================================================
 # From emitter_expr_arith.ritz: pure helpers the above needs.
 # =============================================================================
+# The value `val` of integer `e`, held at `e`'s own width: an operator's may
+# have bits above it (`x << 8` of a u32), which a cast or a store drops and a
+# float would keep.
+pub fn emit_int_at_own_width(s: @&EmitterState, e: *Expr, val: i32) -> i32
+    if e.kind != ExprKind.Binary and e.kind != ExprKind.Unary
+        return val
+    emit_int_settle(s, int_operand_shape(s, e), val)
+
+# The i64 register `val` cut to `shape` and extended back by its sign.
+pub fn emit_int_settle(s: @&EmitterState, shape: IntShape, val: i32) -> i32
+    if shape.bits >= 64
+        return val
+    let narrow: i32 = s.next_reg()
+    format_into(s, "  %.{narrow} = trunc i64 %.{val} to i{shape.bits}\n")
+    let extend: StrView = if shape.unsigned then "zext" else "sext"
+    let settled: i32 = s.next_reg()
+    format_into(s, "  %.{settled} = {extend} i{shape.bits} %.{narrow} to i64\n")
+    settled
+
+# The integer `value`, emitted as `val`, for a float slot of type `dst`.
+pub fn emit_int_value_into_float(s: @&EmitterState, value: *Expr, val: i32, dst: TypeKind) -> i32
+    let held: i32 = emit_int_at_own_width(s, value, val)
+    s.emit_int_into_float_slot(held, float_slot_unsigned(s.sym.mono.pctx, value), dst)
+
+# Coerce a method call's arg register `reg` to its `f32` / `f64` param `p`:
+# fptrunc a double (a float literal is always one), fpext a float, convert an
+# integer by its sign, as the free-call cascade does.  Returns `reg` for a
+# non-float param or an arg already at the param's width.
+pub fn method_float_arg(s: @&EmitterState, p: *Param, arg: *Expr, reg: i32) -> i32
+    if p.param_type != TypeKind.F32 and p.param_type != TypeKind.F64
+        return reg
+    var src_ty: TypeKind = TypeKind.I64
+    if arg != null
+        src_ty = float_arg_src_type(s, arg, p.param_type)
+    if src_ty != TypeKind.F32 and src_ty != TypeKind.F64
+        return emit_int_value_into_float(s, arg, reg, p.param_type)
+    s.emit_float_coerce(reg, src_ty, p.param_type)
+
 # the shape of integer expression `e`: its width in bits and
 # whether it is unsigned.  get_expr_type says a binary has its left operand's type, which
 # would make `(1 + a) >> 1` signed for `a: u64`.  Here the wider operand wins, at

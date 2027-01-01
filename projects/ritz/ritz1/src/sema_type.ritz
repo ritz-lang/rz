@@ -409,8 +409,8 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
         return sema_ty_none(t)
     var bt: SemaTy
     sema_expr_ty(sm, b, @bt)
-    if bt.kind == TypeKind.Array
-        return sema_arr_elem(@bt, t)
+    if bt.kind == TypeKind.Array and sema_arr_elem(@bt, t) != TypeKind.Unknown
+        return t.kind
     # `(*r)[i]` / `(**r)[i]` with `r: **[N]T`: the `[N]T` `*r` points at.
     match sx_ptr_ptr_array_local(sm, b)
         Some(r) =>
@@ -427,12 +427,7 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
         None => pass
     # `(**q)[i]` with a local `q: ***[N]T`, `(*fs)[i]` with a local `fs: @[N]fn(..)`.
     match sx_local_written_array(sm, b)
-        Some(la) =>
-            var lt: SemaTy
-            match tr_shape(la)
-                Some(sh) => sema_arr_ty(@lt, sh.leaf_type, sh.leaf_name, sh)
-                None => sema_arr_ty(@lt, la.elem.kind, la.elem.name, null)
-            return sema_arr_elem(@lt, t)
+        Some(la) => return sx_written_array_elem(la, t)
         None => pass
     # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field or local `[K]*[N]..T`.
     match sx_elem_pointed_array(sm, b)
@@ -451,6 +446,9 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
                     return sema_arr_elem(@a, t)
                 if sema_let_struct_array(v)
                     return sema_ty_set(t, TypeKind.Struct, v.let_name, TypeKind.Void, null)
+                match sx_inferred_array(sm, v)
+                    Some(array) => return sx_written_array_elem(array, t)
+                    None => pass
             None => pass
     # A global, field or call that holds one.
     match sx_base_ptr_array(sm, b)
@@ -472,6 +470,32 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
     if bt.kind == TypeKind.Ptr and primitive_name_len(bt.pointee) > 0
         return sema_ty_set(t, bt.pointee, strview_empty(), TypeKind.Void, null)
     sema_ty_none(t)
+
+# The element of the array `array`, a row of an N-D one.
+fn sx_written_array_elem(array: *TypeRef, t: *SemaTy) -> TypeKind
+    var held: SemaTy
+    match tr_shape(array)
+        Some(sh) => sema_arr_ty(@held, sh.leaf_type, sh.leaf_name, sh)
+        None =>
+            let elem: *TypeRef = array.elem
+            if elem.kind == TypeKind.Array and elem.elem.kind != TypeKind.Array
+                return sema_arr_ty(t, elem.elem.kind, elem.elem.name, null)   # a 2-D array's row
+            sema_arr_ty(@held, elem.kind, elem.name, null)
+    sema_arr_elem(@held, t)
+
+# The array an unannotated local holds, when its elements are integers or a
+# struct Sema knows: a generic's instance keeps its template's `T`.
+fn sx_inferred_array(sm: @&Sema, v: @SemaVar) -> Option<*TypeRef>
+    if v.kind != TypeKind.Unknown and v.kind != TypeKind.Array
+        return None
+    let array: *TypeRef = v.tref?
+    if array.kind != TypeKind.Array or array.elem == null
+        return None
+    var leaf: *TypeRef = array.elem
+    while leaf.kind == TypeKind.Array and leaf.elem != null
+        leaf = leaf.elem
+    let known_struct: bool = leaf.kind == TypeKind.Struct and sema_named_type(sm, leaf.name)
+    if known_struct or ty_int_bits(leaf.kind) > 0 then Some(array) else None
 
 # The `r: **[N]T` local of `b`, `*r` or `**r`: both index the `[N]T` `*r`
 # points at (the emitter's deref_array_view).  None for any other base.
@@ -1076,18 +1100,20 @@ pub fn sema_payload_name(sm: @&Sema, e: *Expr) -> StrView
     let scalar: TypeKind = sema_tagged_primitive_payload(carrier.name, false)
     if type_is_scalar_leaf(scalar) then ty_name(scalar) else strview_empty()
 
-# Field `i` of the tuple struct `tup` (a `let (a, b, ..)`'s initialiser's type).
+# Field `i` of the tuple struct `tup`; None when it has no such field.
+pub fn sema_tuple_field(sm: @&Sema, tup: *SemaTy, i: i32) -> Option<*StructField>
+    let st: *StructDef = sema_recv_struct(sm, tup)?
+    var f: *StructField = st.fields
+    for _ in 0..i
+        f = nonnull(f)?.next
+    nonnull(f)
+
+# The type of field `i` of the tuple struct `tup` (a `let (a, b, ..)`'s
+# initialiser's type).
 pub fn sema_tuple_field_ty(sm: @&Sema, tup: *SemaTy, i: i32, t: *SemaTy) -> TypeKind
-    let st: *StructDef = match sema_recv_struct(sm, tup)
+    let f: *StructField = match sema_tuple_field(sm, tup, i)
         Some(found) => found
         None => return sema_ty_none(t)
-    var f: *StructField = st.fields
-    var k: i32 = 0
-    while f != null and k < i
-        f = f.next
-        k += 1
-    if f == null
-        return sema_ty_none(t)
     var pointee: TypeKind = TypeKind.Void
     match f.field_type
         TypeKind.Ptr =>
@@ -1102,17 +1128,12 @@ pub fn sema_tuple_field_ty(sm: @&Sema, tup: *SemaTy, i: i32, t: *SemaTy) -> Type
 # the packed inner pointee of tuple field `i` (`U` for a `**U`
 # element, a deeper `T + PTR_DEPTH_UNIT` for `***T`), else TypeKind.Void.
 pub fn sema_tuple_field_inner(sm: @&Sema, tup: *SemaTy, i: i32) -> i32
-    let st: *StructDef = match sema_recv_struct(sm, tup)
-        Some(found) => found
-        None => return (TypeKind.Void as i32)
-    var f: *StructField = st.fields
-    var k: i32 = 0
-    while f != null and k < i
-        f = f.next
-        k += 1
-    if f == null or f.field_type != TypeKind.PtrPtr
-        return (TypeKind.Void as i32)
-    f.inner_pointee_type
+    match sema_tuple_field(sm, tup, i)
+        Some(f) =>
+            if f.field_type == TypeKind.PtrPtr
+                return f.inner_pointee_type
+        None => pass
+    TypeKind.Void as i32
 
 # a nameless tuple literal `(a, b,..)` is a struct of its
 # elements, which Sema makes once per literal (sema_tuple_new): a struct
@@ -1734,6 +1755,12 @@ fn sx_var_slot_ty(v: *SemaVar) -> TypeKind
     if v.kind == TypeKind.Unknown
         if v.lent != null
             return sx_lent_slot_ty(v.lent)
+        # A `for` variable, or a `let` of an element, whose type is written.
+        match v.tref
+            Some(tr) =>
+                if ty_int_bits(tr.kind) > 0
+                    return tr.kind
+            None => pass
         # An unannotated `let`: the initialiser's slot, which emit_var_decl
         # infers (a float method's width, else i64).  Not let_check's view:
         # that types a `match` initialiser's arms, where the emitter keeps i64.
@@ -3059,10 +3086,11 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
         ExprKind.Ident =>
             return sx_ident_slot_ty(sm, e)
         ExprKind.If | ExprKind.Match =>
-            # An operand's float (sema_note_operand_float); else the default.
-            let af: TypeKind = expr_sema_ty(e)
-            if af == TypeKind.F32 or af == TypeKind.F64
-                return af
+            # An operand's float (sema_note_operand_float) or the integer its
+            # arms yield (sema_note_int_value); else the default.
+            let noted: TypeKind = expr_sema_ty(e)
+            if noted == TypeKind.F32 or noted == TypeKind.F64 or ty_int_bits(noted) > 0
+                return noted
             return TypeKind.I64
         ExprKind.Unary =>
             if e.op != OpKind.Deref

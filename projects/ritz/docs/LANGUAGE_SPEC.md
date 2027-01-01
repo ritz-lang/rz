@@ -2764,6 +2764,18 @@ parameter. In a float slot an integer arm converts as it would into a typed
 exact in the slot (`i32` or `u32` into `f64`, by its own signedness). Any other
 integer arm (`i64`, `u64`) is refused as lossy: write `n as f64`.
 
+Arms that are all integers merge at the width of the widest arm, with the
+first arm's signedness. An untyped literal arm is an `i64`, as it is anywhere
+without a slot, so `if c then n else 0` is an `i64` for any `n`.
+
+```ritz body
+let n: i16 = -3
+let m: i32 = 7
+let c = n < 0
+let wide = if c then n else m    # an i32
+let most = if c then n else 0    # an i64
+```
+
 As with the else-less `if`, an `if` or `match` used as a statement has no
 merged value, so its arms may end in values of any types.
 

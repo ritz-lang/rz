@@ -423,6 +423,11 @@ empty. A note that belongs to a move goes on that check's own entry.
   `sema_walk` notes it on the operand and re-types the operator once the
   operands are walked; `emitter_dispatch` merges the arms at it.
 
+- `operand_int` — an integer `if` / `match` has the widest arm's width and the
+  first arm's sign (§7.5), and so does a value read out of it. `sema_walk`
+  notes the shape on the merge; `emitter_dispatch` cuts the merged i64 to it,
+  and an operator, a cast or an untyped `let` over the merge reads the note.
+
 - `own_check` — the move check (§13, #2158), on Sema since #3507: a use
   of a moved value, a move out of a reference, an array element or a global,
   a `:&` param's referent read by value, and a deferred statement checked at

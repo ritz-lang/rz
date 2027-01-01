@@ -161,6 +161,7 @@ SOURCES = \
 	sema \
 	sema_type \
 	operand_float \
+	operand_int \
 	sema_probe \
 	must_use \
 	ctor_enum \

@@ -103,6 +103,8 @@ import no_effect   # a statement with no effect (LARB R64)
 
 import operand_float   # an `if` / `match` operand's float
 
+import operand_int   # and its integer type
+
 import own_check   # the move check
 
 import pass_value
@@ -309,6 +311,7 @@ fn sema_walk_arms(sm: @&Sema, scrut: *Expr, arms: *MatchArm, owner: *Expr,
         sema_walk_expr(sm, arm.body)
         bool_note_arm_value(sm, arm)   # while its binding is in scope
         sema_note_arm_value(sm, owner, arm)   # after it: a nested `if`'s own note
+        sema_note_arm_int(sm, arm)
 
         if owner != null and not discard and not arm.is_pass
             ctor_note_value(sm, arm.body)   # while its binding is in scope
@@ -394,6 +397,8 @@ fn sema_walk_expr(sm: @&Sema, e: *Expr)
             float_mix_begin(sm, @fm, e as i64, not discard, e.span.line, e.span.col)
             let judge: Option<ArmJudge> = sema_walk_arms(sm, scrut, e.args as *MatchArm, e, discard)
 
+            sema_note_int_value(e)
+
             sema_probe_record_arms(sm, e)   # its arms' bindings are noted now
 
             float_mix_settle(sm, @fm)
@@ -408,11 +413,11 @@ fn sema_walk_expr(sm: @&Sema, e: *Expr)
                     index_refuse_check(sm, e)
             sema_walk_expr(sm, e.first_operand())
             sema_walk_expr(sm, e.second_operand())
-            sema_renote_float_operator(sm, e)
+            sema_renote_operator(sm, e)
         ExprKind.Unary =>
             deref_value_check(sm, e)   # `*v`, v a value
             sema_walk_expr(sm, e.operand)
-            sema_renote_float_operator(sm, e)
+            sema_renote_operator(sm, e)
 
             if through_addr_deref(sm, e) != e
                 sm.addr_derefs.push(e)
@@ -641,14 +646,20 @@ fn sema_bind_decl_init(sm: @&Sema, st: *Stmt)
 
 # `for x in it`: x is an element of `it` (or of what `@it` / `@&it` points
 # at), read outside the loop's binding; a range's x is left unknown.
-fn sema_bind_for(sm: @&Sema, st: *Stmt)
+# `element` is its written type, where one is known.
+fn sema_bind_for(sm: @&Sema, st: *Stmt, element: Option<*TypeRef>)
     var t: SemaTy
     sema_ty_unknown(@t)
     if st.for_end == null
         var it: *Expr = st.for_start
         if it != null and it.kind == ExprKind.Unary and (it.op == OpKind.Addr or it.op == OpKind.AddrMut)
             it = it.operand
-        sema_for_var_ty(sm, it, @t)
+        if sema_for_var_ty(sm, it, @t) == TypeKind.Unknown
+            match element
+                Some(tr) =>
+                    if tr.kind == TypeKind.Struct and sema_named_type(sm, tr.name)
+                        sema_ty_set(@t, TypeKind.Struct, tr.name, TypeKind.Void, null)
+                None => pass
     sema_bind_ty(sm, st.for_var, @t, false)
     # an element of a `[N]*U` array (`for p in w.a`, `for p in T`)
     # is a `*U`; record U so `*p` keeps its width (the emitter's
@@ -678,19 +689,12 @@ fn sema_bind_tuple(sm: @&Sema, st: *Stmt)
     var tup: SemaTy
     sema_expr_ty(sm, st.var_init, @tup)
     sema_tuple_pattern_check(sm, st, @tup)   # LARB R67
-    var t: SemaTy
-    sema_tuple_field_ty(sm, @tup, 0, @t)
-    sema_bind_ty(sm, st.var_name, @t, false)
-    sema_tuple_inner_note(sm, @tup, 0)
-    sema_tuple_field_ty(sm, @tup, 1, @t)
-    sema_bind_ty(sm, st.assign_target, @t, false)
-    sema_tuple_inner_note(sm, @tup, 1)
+    sema_bind_tuple_field(sm, st.var_name, @tup, 0)
+    sema_bind_tuple_field(sm, st.assign_target, @tup, 1)
     var i: i32 = 2
     var tn: *TupleName = st.tuple_more
     while tn != null
-        sema_tuple_field_ty(sm, @tup, i, @t)
-        sema_bind_ty(sm, tn.name, @t, false)
-        sema_tuple_inner_note(sm, @tup, i)
+        sema_bind_tuple_field(sm, tn.name, @tup, i)
         tn = tn.next
         i += 1
     bool_note_tuple(sm, st)
@@ -759,6 +763,14 @@ fn sema_tuple_inner_note(sm: @&Sema, tup: *SemaTy, i: i32)
     if inner != (TypeKind.Void as i32)
         let lv: *SemaVar = sm.scope.get_ptr((sm.scope.len() as i32 - 1) as i64)
         lv.inner = inner
+
+# Bind `name` to field `i` of the tuple struct `tup`.
+fn sema_bind_tuple_field(sm: @&Sema, name: StrView, tup: *SemaTy, i: i32)
+    var t: SemaTy
+    sema_tuple_field_ty(sm, tup, i, @t)
+    sema_bind_ty(sm, name, @t, false)
+    sema_note_tref(sm, name, tuple_field_tref(sm, tup, i))
+    sema_tuple_inner_note(sm, tup, i)
 
 fn sema_bind_param(sm: @&Sema, p: *Param)
     var t: SemaTy
@@ -918,7 +930,7 @@ fn sema_walk_block(sm: @&Sema, first: *Stmt, void_tail: i32)
 
                 let for_element: Option<*TypeRef> = for_element_tref(sm, st)
                 let for_mark: i32 = (sm.scope.len() as i32)
-                sema_bind_for(sm, st)
+                sema_bind_for(sm, st, for_element)
                 sema_note_tref(sm, st.for_var, for_element)
                 narrow_sema_for(sm, st)
 
@@ -1089,6 +1101,10 @@ fn sema_walk_block(sm: @&Sema, first: *Stmt, void_tail: i32)
                                 sema_walk_expr(sm, st.while_cond)
                             StmtKind.LocalFieldIndexAssign | StmtKind.MemberIndexAssign =>
                                 index_field_scalar_check(sm, st)
+                                sema_walk_expr(sm, st.if_cond)   # the pointer of `(*p).f[i]`
+                                sema_walk_expr(sm, st.while_cond)
+                            StmtKind.MemberAssign =>
+                                sema_walk_expr(sm, st.if_cond)
                             _ => pass
                     sema_walk_expr(sm, st.assign_value)
         ref_loan_after(sm, st)   # a declaration holds its `@x`
