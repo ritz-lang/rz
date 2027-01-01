@@ -1022,55 +1022,39 @@ pub fn vmm_tables_missing(vaddr: u64) -> i64
         return 1
     0
 
+# The table that entry `index` of `table_phys` names, built zeroed when the
+# entry is empty. A user leaf below (need_user) gets PTE_USER here. None when
+# a table can't be had or the entry is a huge page.
+#
+# Two CPUs may map into one address space at once: a process on an AP, and
+# the BSP granting it a window. Each installs its table by compare-and-swap,
+# and the loser frees its own and uses the winner's.
+fn vmm_table_below(table_phys: u64, index: u64, need_user: u64) -> Option<u64>
+    let at: *u64 = phys_to_virt(table_phys + index * 8) as *u64
+    var entry: u64 = atomic_load(at)
+    if (entry & PTE_PRESENT) == 0
+        let fresh: u64 = vmm_alloc_table()
+        if fresh == 0
+            return None
+        let seen: u64 = atomic_cmpxchg(at, entry, fresh | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
+        if seen == entry
+            return Some(fresh)
+        pmm_free_page(fresh)
+        entry = seen
+    if (entry & PTE_HUGE) != 0
+        return None
+    if need_user != 0 and (entry & PTE_USER) == 0
+        atomic_fetch_or(at, PTE_USER)
+    Some(entry & PTE_ADDR_MASK)
+
 # The page table holding vaddr's 4 KiB leaf in the walk PML4, built (each
 # missing level a zeroed table) as needed. A user leaf (need_user) gets
 # PTE_USER on every level above it. None when a table can't be had or a huge
 # page is on the way.
 fn vmm_leaf_table_make(vaddr: u64, need_user: u64) -> Option<u64>
-    let pml4i: u64 = vmm_pml4_index(vaddr)
-    let pdpti: u64 = vmm_pdpt_index(vaddr)
-    let pdi: u64 = vmm_pd_index(vaddr)
-
-    let pml4_entry: u64 = vmm_get_entry(vmm_pml4_phys(), pml4i)
-    var pdpt_phys: u64 = 0
-    if (pml4_entry & PTE_PRESENT) == 0
-        pdpt_phys = vmm_alloc_table()
-        if pdpt_phys == 0
-            return None
-        vmm_set_entry(vmm_pml4_phys(), pml4i, pdpt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
-    else
-        pdpt_phys = pml4_entry & PTE_ADDR_MASK
-        if need_user != 0 and (pml4_entry & PTE_USER) == 0
-            vmm_set_entry(vmm_pml4_phys(), pml4i, pml4_entry | PTE_USER)
-
-    let pdpt_entry: u64 = vmm_get_entry(pdpt_phys, pdpti)
-    var pd_phys: u64 = 0
-    if (pdpt_entry & PTE_PRESENT) == 0
-        pd_phys = vmm_alloc_table()
-        if pd_phys == 0
-            return None
-        vmm_set_entry(pdpt_phys, pdpti, pd_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
-    else
-        if (pdpt_entry & PTE_HUGE) != 0
-            return None
-        pd_phys = pdpt_entry & PTE_ADDR_MASK
-        if need_user != 0 and (pdpt_entry & PTE_USER) == 0
-            vmm_set_entry(pdpt_phys, pdpti, pdpt_entry | PTE_USER)
-
-    let pd_entry: u64 = vmm_get_entry(pd_phys, pdi)
-    var pt_phys: u64 = 0
-    if (pd_entry & PTE_PRESENT) == 0
-        pt_phys = vmm_alloc_table()
-        if pt_phys == 0
-            return None
-        vmm_set_entry(pd_phys, pdi, pt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
-    else
-        if (pd_entry & PTE_HUGE) != 0
-            return None
-        pt_phys = pd_entry & PTE_ADDR_MASK
-        if need_user != 0 and (pd_entry & PTE_USER) == 0
-            vmm_set_entry(pd_phys, pdi, pd_entry | PTE_USER)
-    Some(pt_phys)
+    let pdpt: u64 = vmm_table_below(vmm_pml4_phys(), vmm_pml4_index(vaddr), need_user)?
+    let pd: u64 = vmm_table_below(pdpt, vmm_pdpt_index(vaddr), need_user)?
+    vmm_table_below(pd, vmm_pd_index(vaddr), need_user)
 
 # Map a single 4KB page
 # Returns 0 on success, -1 on error (e.g., out of memory for page tables)

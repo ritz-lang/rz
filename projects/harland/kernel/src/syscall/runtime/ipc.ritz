@@ -7,6 +7,7 @@
 
 import klog { klog }
 import mm.uptr { uptr_check_read, uptr_check_write }
+import ipc.channel { channel_init }
 import ipc.message { Message }
 import ipc.service { service_admits }
 import ipc.syscall { ChannelHandles, sys_channel_create, sys_ipc_send, sys_ipc_recv, sys_ipc_close }
@@ -19,15 +20,26 @@ import cap.syscall {
     sys_cap_grant, sys_cap_revoke, sys_cap_close, sys_cap_derive, sys_cap_info, sys_cap_check,
     sys_shm_map, sys_shm_create,
 }
+import mm.shm { shm_irqsave }
 import mm.vmm { vmm_get_current_pml4 }
+import proc.waitset { waitset_irqsave }
 import syscall.errno { Errno }
 import syscall.runtime.process { current_pid }
 import syscall.runtime.job { job_grants_into }
+import syscall.runtime.stale_attach { drop_if_retired }
 import syscall.runtime.net { net_service_pid }
 import syscall.runtime.upath { UserPath, user_path_in }
 import cap.namespace { cap_ns_narrow }
 import fs.links { Follow }
 import serial { StrView }
+
+# Channels, shm objects and the kernel's inboxes start here: their locks clear
+# IF from now on. Before the first of any is made, with no AP running a
+# process yet.
+pub fn ipc_init()
+    channel_init()
+    shm_irqsave(true)
+    waitset_irqsave(true)
 
 # IPC syscalls - use current_pid() instead of hardcoded 1
 pub fn sys_channel_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
@@ -104,9 +116,14 @@ pub fn sys_cap_revoke_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 pub fn sys_cap_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     return sys_cap_close(current_pid(), rdi)
 
-# shm_map(handle, least): the caller's page table is the one loaded
+# shm_map(handle, least): the caller's page table is the one loaded. A
+# retired object maps nothing, and the handle that named it goes.
 pub fn sys_shm_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    return sys_shm_map(current_pid(), vmm_get_current_pml4(), rdi, rsi)
+    let pid: u32 = current_pid()
+    let mapped: i64 = sys_shm_map(pid, vmm_get_current_pml4(), rdi, rsi)
+    if mapped == Errno.NoDev as i64
+        drop_if_retired(pid, rdi)
+    mapped
 
 # shm_create(size): a new anonymous object's grantable handle in the
 # caller's table.

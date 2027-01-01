@@ -50,7 +50,7 @@ The assembly stubs are wider than the Ritz tests. `SWAPGS_IF_USER` and `irq_stub
 | `SYSCALL_ABSTRACTION.md` | Harland backend is "via IPC/ring buf" | Entry is `syscall` / `sysretq` in `syscall_entry.s`, with an `iretq` exit for a non-canonical return RIP. The SPSC ring is the frame dataplane beside that ABI, not a replacement for it. |
 | `numbers.ritz` header, `test_harland_syscall_dispatch.py` | 60 and 61 are free (removed by AGAST #2122, declared but never dispatched) | They stay free. This design does not declare them. `NetInfo` is 224. `NetAddr` is 225. |
 
-`ipc/channel.ritz` is not the documented Zeus ring. It is a copied linked-list queue, `CHANNEL_QUEUE_MAX` 16, `MAX_CHANNELS` 256.
+`ipc/channel.ritz` is not the documented Zeus ring. It is a copied linked-list queue, `CHANNEL_QUEUE_MAX` 16.
 
 ## Goals and non-goals
 

@@ -181,6 +181,9 @@ WAITSET_STUB = """\
 pub fn cap_irq_owner(object_id: u64) -> u32
     0
 
+pub fn channel_handle_bits(pid: u64, packed: u64) -> u32
+    0
+
 pub fn cpu_kick_if_idle(cpu: i32)
     return
 
@@ -192,28 +195,30 @@ pub fn cpu_kick(cpu: i32)
 # The modules a channel program links: the channel, what it allocates from
 # and wipes with, and the wait set its sends wake.
 CHANNEL_MODULES = list(dict.fromkeys([
-    "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
+    "ipc.channel", "ipc.quota", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
     "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
     "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.count",
     "mm.vmm", "ritzlib.cpu", "ritzlib.memory", *proc_modules("proc.waitset"), *SERIAL]))
 
+
+# Channels in the program's own storage: it has no kernel heap, so a queue
+# is filled by its count.
 CHANNEL_PRELUDE = """\
-    var closed: ChannelEndpoint
-    closed.state = CHAN_STATE_CLOSED
-    closed.queue_count = 0
-    var lonely: ChannelEndpoint
-    lonely.state = CHAN_STATE_OPEN
-    lonely.peer = 0 as *ChannelEndpoint
-    lonely.queue_count = 0
-    var full: ChannelEndpoint
-    full.state = CHAN_STATE_OPEN
+    channel_install(@g_channels)
+    let quiet: ChannelPair = channel_create(0)
+    let sender: *ChannelEndpoint = quiet.endpoint_a
+    let filling: ChannelPair = channel_create(0)
+    let full: *ChannelEndpoint = filling.endpoint_b
     full.queue_count = CHANNEL_QUEUE_MAX
-    var sender: ChannelEndpoint
-    sender.state = CHAN_STATE_OPEN
-    sender.peer = @full
-    sender.queue_count = 0
-    var msg: Message
+    let parted: ChannelPair = channel_create(0)
+    let lonely: *ChannelEndpoint = parted.endpoint_a
+    let closed: *ChannelEndpoint = parted.endpoint_b
+    let _parted: i32 = channel_close(closed)
+    var long: Message = Message {}
+    long.header.payload_len = MSG_MAX_PAYLOAD as u32 + 1
+    var msg: Message = Message {}
 """
+CHANNEL_STORAGE = "\nvar g_channels: [4]Channel\n"
 
 
 @pytest.mark.integration
@@ -224,21 +229,23 @@ def test_ipc_errors_are_errno(compiler, tmp_path):
     while the peer is open and Pipe once it has gone."""
     none = "0 as *ChannelEndpoint"
     cases = [
-        (f"channel_send({none}, @msg, 1)", "Errno.Inval as i32"),
-        ("channel_send(@closed, @msg, 1)", "Errno.BadF as i32"),
-        ("channel_send(@lonely, @msg, 1)", "Errno.Pipe as i32"),
-        ("channel_send(@sender, @msg, 1)", "Errno.Again as i32"),
+        (f"channel_send({none}, @msg, 1, JobAccount.none())", "Errno.Inval as i32"),
+        ("channel_send(closed, @msg, 1, JobAccount.none())", "Errno.BadF as i32"),
+        ("channel_send(lonely, @msg, 1, JobAccount.none())", "Errno.Pipe as i32"),
+        ("channel_send(filling.endpoint_a, @msg, 1, JobAccount.none())", "Errno.Again as i32"),
+        ("channel_send(sender, @long, 1, JobAccount.none())", "Errno.Inval as i32"),
         (f"channel_recv({none}, @msg, 0 as *u32)", "Errno.Inval as i32"),
-        ("channel_recv(@closed, @msg, 0 as *u32)", "Errno.BadF as i32"),
-        ("channel_recv(@lonely, @msg, 0 as *u32)", "Errno.Pipe as i32"),
-        ("channel_recv(@sender, @msg, 0 as *u32)", "Errno.Again as i32"),
+        ("channel_recv(closed, @msg, 0 as *u32)", "Errno.BadF as i32"),
+        ("channel_recv(lonely, @msg, 0 as *u32)", "Errno.Pipe as i32"),
+        ("channel_recv(sender, @msg, 0 as *u32)", "Errno.Again as i32"),
         (f"channel_close({none})", "Errno.Inval as i32"),
+        ("channel_close(closed)", "Errno.BadF as i32"),
     ]
     # The syscall layer's handle checks live in harland/test/test_ipc_cap.ritz,
     # which links the cap table; these cases stay on the channel functions
     # underneath.
     header = ("import ritzlib.option\nimport syscall.errno\nimport ipc.message\n"
-              "import ipc.channel\n\n" + PMM_STUB + WAITSET_STUB)
+              "import ipc.channel\nimport proc.job\n\n" + CHANNEL_STORAGE + PMM_STUB + WAITSET_STUB)
     _check(compiler, tmp_path, header, cases,
            CHANNEL_MODULES,
            prelude=CHANNEL_PRELUDE)
@@ -251,22 +258,21 @@ def test_endpoint_state_is_what_a_wait_reads(compiler, tmp_path):
     DATA (1) while a message is queued, PEER_CLOSE (4) once the peer is gone
     or the endpoint itself is closed, 0 while quiet."""
     cases = [
-        ("channel_object_bits(channel_object(@sender))", "0"),
-        ("channel_object_bits(channel_object(@full))", "1"),
-        ("channel_object_bits(channel_object(@lonely))", "4"),
-        ("channel_object_bits(channel_object(@closed))", "4"),
+        ("channel_object_bits(channel_object(sender))", "0"),
+        ("channel_object_bits(channel_object(full))", "1"),
+        ("channel_object_bits(channel_object(lonely))", "4"),
+        ("channel_object_bits(channel_object(closed))", "4"),
         ("channel_object_bits(0)", "4"),
-        ("channel_object_bits(channel_object(@gone))", "5"),
+        ("channel_object_bits(channel_object(gone))", "5"),
     ]
     prelude = CHANNEL_PRELUDE + """\
-    full.peer = @sender
-    var gone: ChannelEndpoint
-    gone.state = CHAN_STATE_OPEN
-    gone.peer = @closed
+    let left: ChannelPair = channel_create(0)
+    let gone: *ChannelEndpoint = left.endpoint_a
     gone.queue_count = 2
+    let _left: i32 = channel_close(left.endpoint_b)
 """
     header = ("import ritzlib.option\nimport syscall.errno\nimport ipc.message\n"
-              "import ipc.channel\n\n" + PMM_STUB + WAITSET_STUB)
+              "import ipc.channel\nimport proc.job\n\n" + CHANNEL_STORAGE + PMM_STUB + WAITSET_STUB)
     _check(compiler, tmp_path, header, cases,
            CHANNEL_MODULES,
            prelude=prelude)

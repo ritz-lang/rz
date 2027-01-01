@@ -30,7 +30,6 @@ EXEMPT = {
         f"{_KERNEL}fs/syscall.ritz:sys_dup": _SERVES,
         f"{_KERNEL}fs/syscall.ritz:sys_ftruncate": _SERVES,
         f"{_KERNEL}fs/syscall.ritz:sys_lseek": _SERVES,
-        f"{_KERNEL}ipc/channel.ritz:channel_create": _SERVES,
         f"{_KERNEL}proc/sched.ritz:sched_yield": _SERVES,
         f"{_KERNEL}vm/svm.ritz:vcpu_exits": _SERVES,
         f"{_KERNEL}vm/svm.ritz:vcpu_set_rip": _SERVES,
