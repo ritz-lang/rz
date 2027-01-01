@@ -39,7 +39,9 @@
 # A boot passes when rz exits 0, the machine powers off, and no kernel
 # exception, panic or fault is on the serial console. The guest's test
 # output, rz's per-file lines included, is printed after each boot, and
-# --set ends with a line per package, `PASS|FAIL PACKAGE SECONDS`.
+# --set ends with a line per package, `PASS|FAIL PACKAGE SECONDS`. A guest
+# that reset instead (a triple fault logs nothing) fails as that, with its
+# registers and scheduler state (reset_watch.py).
 #
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead.
@@ -49,7 +51,8 @@
 #        BOOT_TIMEOUT=N  seconds a PACKAGE boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR   copy the serial log (rz_test.log; under --set,
 #                        rz_test.<package>.log each, and rz_test.tsv, a
-#                        `package verdict seconds` row each) into DIR
+#                        `package verdict seconds` row each) into DIR; a
+#                        guest that reset adds its log's name + .reset.log
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass (or the REQUIRE_KVM skip); 1 a check or a build failed; 2 a
@@ -201,7 +204,7 @@ boot_one() {
     local label="$1" timeout="$2" log="$3" program="$4"
     shift 4
     local run="$program${*:+ $*}"
-    local vars=() qrc started rc=0
+    local vars=() watched=() qrc started watcher ended reset="${log%.log}.reset.log" rc=0
     printf '%s\n' "-- run=$run" > "$WORK/cmdline"
     rm -f "$WORK/esp.img"
     python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
@@ -216,16 +219,26 @@ boot_one() {
     cp --sparse=always "$WORK/data.pristine.img" "$WORK/data.img" \
         || { echo "FAIL: copying the storage disk failed"; return 1; }
 
+    mapfile -t watched < <(python3 "$SCRIPT_DIR/reset_watch.py" --args "$WORK/qmp.sock")
+    rm -f "$WORK/qmp.sock"
+
     echo "--- boot: $run (timeout ${timeout}s)"
     started=$(date +%s)
+    python3 "$SCRIPT_DIR/reset_watch.py" "$KERNEL_ELF" "$WORK/qmp.sock" --cpus 4 > "$reset" &
+    watcher=$!
     timeout "$timeout" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
-        -display none -vga none -no-reboot -monitor none -serial "file:$log" \
+        -display none -vga none "${watched[@]}" -monitor none -serial "file:$log" \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "file=$WORK/esp.img,format=raw,if=none,id=esp" \
         -device virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=0 \
         -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
         -device virtio-blk-pci,drive=data,disable-legacy=on
     qrc=$?
+    # A QEMU that never started leaves it waiting for the socket.
+    [ "$qrc" -eq 0 ] || kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    ended=$?
+    [ -s "$reset" ] || rm -f "$reset"
     WALL=$(( $(date +%s) - started ))
     rm -f "$WORK/data.img"
 
@@ -238,6 +251,12 @@ boot_one() {
         rc=1
     elif [ "$qrc" -ne 0 ]; then
         echo "FAIL: QEMU exited $qrc"
+        rc=1
+    elif [ "$ended" -eq 1 ]; then
+        echo "FAIL: $(cat "$reset")"
+        rc=1
+    elif [ "$ended" -ne 0 ]; then
+        echo "FAIL: QEMU exited 0 with no word that the guest powered off (reset_watch.py exit $ended)"
         rc=1
     fi
     if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log"; then

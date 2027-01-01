@@ -489,18 +489,23 @@ def vcpu_lines(registers: str) -> list[str]:
 class QmpSession(Protocol):
     """A QMP session that passes HMP commands on (fbcon_screen.Qmp)."""
 
-    def hmp(self, command: str) -> str: ...
+    def hmp(self, command: str, cpu: int = 0) -> str: ...
 
 
 class QmpHmp:
     """The dump's monitor over a QMP session: its HMP commands go through
-    human-monitor-command."""
+    human-monitor-command. That forgets `cpu N` at once, so the CPU is kept
+    here and given with each command."""
 
     def __init__(self, qmp: QmpSession):
         self.qmp = qmp
+        self.cpu = 0
 
     def run(self, cmd: str) -> str:
-        return self.qmp.hmp(cmd)
+        if cmd.startswith("cpu "):
+            self.cpu = int(cmd.removeprefix("cpu "))
+            return ""
+        return self.qmp.hmp(cmd, self.cpu)
 
 
 def stall_report(qmp: QmpSession, kernel_elf: str | None, cpus: int,

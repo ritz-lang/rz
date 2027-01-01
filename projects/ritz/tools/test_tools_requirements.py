@@ -135,6 +135,7 @@ LOCAL_MODULES = {
     "stage_tree",  # projects/builder/stage_tree.py, on sys.path by builder_src_key.py
     "wifi_ap",  # projects/harland/tools/, the simulated radio's access point
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder
+    "stall_dump",  # projects/harland/tools/, the kernel state of a stopped guest
     "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
     "netd_crash_session",  # projects/harland/tools/, the crash-netd boot session

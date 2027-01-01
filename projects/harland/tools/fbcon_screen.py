@@ -244,8 +244,19 @@ class Qmp:
                 if "return" in reply or "error" in reply:
                     return reply
 
-    def hmp(self, command: str) -> str:
-        reply = self.call("human-monitor-command", **{"command-line": command})
+    def event(self) -> dict:
+        """The next event, waited for. One that comes while `call` waits for
+        its reply is dropped."""
+        with self._lock:
+            while True:
+                message = self._read()
+                if "event" in message:
+                    return message
+
+    def hmp(self, command: str, cpu: int = 0) -> str:
+        """An HMP command's answer, read from `cpu`. Each command gets a
+        monitor of its own, so an HMP `cpu N` does not reach the next one."""
+        reply = self.call("human-monitor-command", **{"command-line": command, "cpu-index": cpu})
         return reply.get("return", "")
 
 
