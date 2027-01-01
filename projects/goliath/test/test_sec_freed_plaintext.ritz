@@ -1,0 +1,215 @@
+# What a sealed dataset's writes and reads leave in freed memory. Once its
+# key is unloaded nothing of its files may be in the process's heap, in use
+# or freed (heap_scan.ritz looks for bytes_of's pattern there).
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.strview { StrView, strview_from_bytes }
+import cryptosec.x25519 { X25519PublicKey }
+import goliath.drop_box { drop_create, drop_put, drop_collect }
+import goliath.file_data { file_create, file_write, symlink_read, symlink_write, inode_create }
+import goliath.file_records { FileError }
+import goliath.graft { Graft, GraftError, graft_apply, graft_plan }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.inode { InodeKind }
+import goliath.host_entropy { HostEntropy }
+import goliath.names { SipNames }
+import goliath.record { RecordSize }
+import goliath.share_item { DROP_PART_BYTES }
+import goliath.volume { MODE_DIR }
+import test.support.file_volume { at, bytes_of, owner }
+import test.support.heap_scan { heap_holds_pattern, sealed_home }
+import test.support.homes { KEY_A, T2, Vol, held, key_of, ok }
+
+# Past every inode number the volume gave out.
+const INO: u64 = 900
+const NAME_SEED: i64 = 99
+const NAME_LEN: i64 = 60
+const NAMES: i64 = 12
+
+# bytes_of, wiped when the test is done with it.
+fn pattern(len: i64, seed: i64) -> SecretBytes
+    SecretBytes.from_vec(bytes_of(len, seed))
+
+[[test_helper]]
+fn stored<T>(r: Result<T, FileError>)
+    assert r.is_ok(), "the operation runs"
+
+[[test_helper]]
+fn write_file(v: @&Vol, len: i64)
+    let data: SecretBytes = pattern(len, 4)
+    ok(v.write("/f", data.view(), None, false, T2))
+
+# A name of `len` pattern bytes; its '/' bytes are made a letter.
+fn name_of(len: i64) -> SecretBytes
+    let raw: SecretBytes = pattern(len, NAME_SEED)
+    let bytes: [u8] = raw.view()
+    for i in 0..len
+        if bytes[i] == '/'
+            bytes[i] = 'x'
+    raw
+
+# A path in the root: `len` bytes, '/' and a name.
+fn path_of(len: i64) -> SecretBytes
+    let raw: SecretBytes = name_of(len)
+    let bytes: [u8] = raw.view()
+    bytes[0] = '/'
+    raw
+
+[[test_helper]]
+fn make_named(v: @&Vol, len: i64)
+    let path: SecretBytes = path_of(len)
+    ok(v.make_dir(strview_from_bytes(path.view()), MODE_DIR, T2))
+
+[[test_helper]]
+fn remove_named(v: @&Vol, len: i64)
+    let path: SecretBytes = path_of(len)
+    ok(v.remove_dir(strview_from_bytes(path.view()), T2))
+
+# The inode of the directory `path`, made in the selected dataset.
+[[test_helper]]
+fn made_dir(v: @&Vol, path: StrView) -> u64
+    ok(v.make_dir(path, MODE_DIR, T2))
+    match v.stat(path)
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "the directory stats"
+            0
+
+# The scan's oracle: it finds a pattern in use, and one a plain Vec freed.
+[[test_helper]]
+fn free_a_pattern()
+    let data: Vec<u8> = bytes_of(300, 1)
+    assert heap_holds_pattern(), "the scan sees bytes in use"
+    assert data.len() == 300, "300 bytes"
+
+[[test]]
+fn test_heap_scan_sees_a_freed_vec_and_no_wiped_one() -> i32
+    if true
+        let wiped: SecretBytes = pattern(300, 1)
+        assert wiped.len() == 300, "300 bytes"
+    assert not heap_holds_pattern(), "a wiped buffer is gone"
+    free_a_pattern()
+    assert heap_holds_pattern(), "a freed one is not"
+    0
+
+# A file of records written, its log records committed, the key unloaded.
+[[test]]
+fn test_log_refuses_to_leave_a_committed_write_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    write_file(@&v, 9000)
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# The same with the log written by a sync first, sealed from its payload buffer.
+[[test]]
+fn test_log_refuses_to_leave_a_synced_write_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    write_file(@&v, 9000)
+    ok(v.sync())
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# A small file's bytes, inline in its inode, written past the log.
+[[test]]
+fn test_inline_file_refuses_to_leave_its_bytes_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    if true
+        let data: SecretBytes = pattern(1000, 4)
+        stored(file_create(v.groups(), INO, @owner(), at(1)))
+        stored(file_write(v.groups(), INO, 0, data.view(), at(2), RecordSize.standard()))
+        stored(file_write(v.groups(), INO, 500, data.view(), at(3), RecordSize.standard()))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# A symbolic link's target, stored and read back past the log.
+[[test]]
+fn test_symlink_refuses_to_leave_its_target_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    if true
+        let target: SecretBytes = pattern(1000, 4)
+        stored(inode_create(v.groups(), INO, InodeKind.Symlink, 0, @owner(), at(1)))
+        stored(symlink_write(v.groups(), INO, target.view(), at(2)))
+        stored(symlink_write(v.groups(), INO, target.view(), at(3)))
+        assert symlink_read(v.groups(), INO).is_ok(), "the target reads back"
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the target is in memory"
+    0
+
+# Names of many lengths put in a directory, listed and taken out again: a
+# freed block is soon used again for one of its size, which hides a leak.
+[[test]]
+fn test_directory_refuses_to_leave_a_name_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    for i in 0..NAMES
+        make_named(@&v, NAME_LEN + i * 16)
+    assert v.commit().is_ok(), "commit"
+    assert v.entries("/").is_ok(), "the directory lists"
+    for i in 0..NAMES
+        remove_named(@&v, NAME_LEN + i * 16)
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no name is in memory"
+    0
+
+# A small file moved from the system dataset into the sealed one in the open
+# group: a graft's own commit would leave the system's copy on the disk, and
+# the simulated disk is in the heap.
+[[test]]
+fn test_graft_refuses_to_leave_an_inline_file_in_freed_memory() -> i32
+    let names: SipNames = SipNames { k0: 0, k1: 0 }
+    var v: Vol = sealed_home()
+    let home: u64 = held(@&v, "a")
+    let to: u64 = made_dir(@&v, "/d")
+    ok(v.select(SYSTEM_DATASET))
+    let from: u64 = made_dir(@&v, "/d")
+    if true
+        let data: SecretBytes = pattern(1000, 4)
+        ok(v.write("/d/f", data.view(), None, false, T2))
+    match graft_plan(v.groups(), @names, SYSTEM_DATASET, from, home, to, INO, NAMES)
+        Ok(plan) =>
+            assert graft_apply(@plan, v.groups(), @names, at(1)).is_ok(), "the file moves"
+        Err(_) =>
+            assert false, "the graft is planned"
+    ok(v.select(home))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# An entry of a drop box, several parts long, opened and moved into the
+# dataset. The staged entry was sealed by a writer who holds no key.
+[[test]]
+fn test_drop_box_refuses_to_leave_a_collected_entry_in_freed_memory() -> i32
+    var rng: HostEntropy = HostEntropy.new()
+    var v: Vol = sealed_home()
+    let to: X25519PublicKey = match drop_create(@&v, @key_of(KEY_A), @&rng)
+        Ok(public) => public
+        Err(_) =>
+            assert false, "the drop box is made"
+            unreachable("asserted")
+    if true
+        let data: SecretBytes = pattern(DROP_PART_BYTES * 9 + 77, 4)
+        let raw: SecretBytes = name_of(NAME_LEN + 100)
+        let name: StrView = strview_from_bytes(raw.view())
+        assert drop_put(@&v, @to, name, data.view(), @&rng).is_ok(), "the entry is staged"
+    match drop_collect(@&v, @key_of(KEY_A), "", T2)
+        Ok(n) =>
+            assert n.moved == 1, "one entry moved"
+        Err(_) =>
+            assert false, "the owner collects"
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the entry is in memory"
+    0
+
+# A machine that ends wipes the write its log has not sealed yet, freeing
+# nothing. The file's name is its own, so only its bytes are looked for.
+[[test]]
+fn test_wipe_keys_refuses_to_leave_an_unsynced_write_in_memory() -> i32
+    var v: Vol = sealed_home()
+    write_file(@&v, 9000)
+    v.wipe_keys()
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
