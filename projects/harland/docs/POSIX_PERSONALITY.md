@@ -201,7 +201,7 @@ and a file's `read`, `write` and `fsync` do not wait for the disk:
   copies a read's out when its task runs again.
 - one task at a time has a call under way on an open host file. The others,
   and a `close`, `dup2`, `lseek` or `ftruncate` of it, wait for their turn.
-  A call's runs of 64 KiB follow each other with nothing of the same open
+  A call's runs of 256 KiB follow each other with nothing of the same open
   file between them. Another open of the file, a second process's say, may
   come between two runs.
 - a program's first touch of a page of its image reads the file the same way:
