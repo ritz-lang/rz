@@ -37,6 +37,11 @@
 #                              image's bootstrap.  Unset: each keeps its own
 #                              default (mostly 8).  A whole number >= 1; per
 #                              gate, so RZ_GATE_SLOTS gates may run N each
+#   RZ_GATE_TMP_ROOT=/tmp      a tmpfs for the gate's TMPDIR, on a host whose
+#                              disk is too slow for its boots.  run-gate.sh
+#                              checks the space and RAM and keeps to the disk
+#                              without them.  Unset: beside the checkout.  Not
+#                              where /tmp is noexec
 #   RZ_TRAIN_DEPTH=6           trains the coordinator may queue in flight
 #                              (train.sh).  A whole number >= 1.
 #   RZ_TRAIN_HOSTS="a b c"     hosts `train.sh gate --next` may start a
@@ -135,6 +140,12 @@ rz_host_env_load() {
                     return 1
                 }
                 ;;
+            RZ_GATE_TMP_ROOT)
+                [[ "$val" =~ ^/[^[:space:]\"\']*$ ]] || {
+                    echo "error: $RZ_HOST_ENV_FILE:$n: $key must be an absolute path: '$val'" >&2
+                    return 1
+                }
+                ;;
             RZ_ROOM_ACCOUNTS)
                 [[ "$val" =~ ^(default|/[^[:space:]\"\']*)([[:space:]]+(default|/[^[:space:]\"\']*))*$ ]] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a space-separated list of" \
@@ -165,7 +176,7 @@ rz_host_env_load() {
                     "RZ_ROOM_MEMORY_HIGH RZ_ROOM_MEMORY_MAX RZ_GATE_SLOTS" \
                     "RZ_TRAIN_SLOTS RZ_TEST_BUDGET_SCALE RZ_CPU_FACTOR RZ_GATE_JOBS" \
                     "RZ_GATE_CASE_TIMEOUT_MS RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_GATE_SHARD_HOSTS" \
-                    "RZ_ROOM_ACCOUNTS" \
+                    "RZ_ROOM_ACCOUNTS RZ_GATE_TMP_ROOT" \
                     "RZ_TOOLCHAIN_PUBLISH_DIR RZ_TOOLCHAIN_URL)" >&2
                 return 1
                 ;;

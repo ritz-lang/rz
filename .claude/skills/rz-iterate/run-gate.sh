@@ -14,6 +14,8 @@
 #   RZ_TRAIN_SLOTS of those, train gates only    (default: host.env, else 0)
 #   RZ_GATE_JOBS   the gate's -j, every tool's   (default: host.env, else each
 #                                                 tool's own)
+#   RZ_GATE_TMP_ROOT  put the gate's TMPDIR there, a tmpfs (default: host.env,
+#                  else beside the checkout)
 #   RZ_HOST_ENV    per-host config file          (default: ~/.config/rz/host.env)
 #   RZ_GATE_DIR    where logs and slot locks go  (default: ~/dev/ritz-lang/gate-logs)
 #   RZ_GATE_POLL   seconds between slot polls    (default: 20; tests use less)
@@ -156,6 +158,16 @@
 #     SETUP ERROR (exit 2) naming the dir, and the command never runs.  The
 #     log's header names the dir (TMPDIR=); the trap removes it with the
 #     checkout.  RZ_GATE_PROBE overrides the probe (tests).
+#     RZ_GATE_TMP_ROOT in host.env puts it in <that dir>/<unit>.tmp instead,
+#     for a host whose disk can't carry its boots: on one EBS volume at 95%
+#     busy, guests lost seconds to a write and boots failed that pass on a
+#     tmpfs.  It is used only when RZ_GATE_TMP_NEED is free there and the RAM
+#     holds that beside the gate (a tmpfs is RAM); if not, the gate takes the
+#     path beside its checkout and the log says why (TMPDIR_FALLBACK=).
+#     Looked at again when the slot is taken, so the last TMPDIR= counts.
+#     TMPDIR_PEAK_MIB= at the end is what the gate's TMPDIR held at most.
+#   * a killed gate's trap never ran: what ended units left in either place
+#     is cleared when a gate starts (CLEARED), a tmpfs's leftovers being RAM.
 #   * a venv that matches the commit's projects/ritz/requirements.lock: when
 #     the lock pinned shellcheck-py, every host whose venv
 #     had not been re-synced failed its tests, a red train for a host
@@ -633,6 +645,33 @@ unit_occupied() {
     [[ "$state" == deactivating ]] && return 0
     [[ "$tasks" =~ ^[0-9]{1,9}$ ]] && (( tasks > 0 ))
 }
+# rz_gate_sweep <dir>...: remove the checkouts and TMPDIRs in each that a unit
+# left which has ended and holds no process, printing each one's path.
+rz_gate_sweep() {
+    local dir left unit
+    for dir in "$@"; do
+        for left in "$dir"/ritz-gate-*; do
+            [[ -d "$left" && ! -L "$left" ]] || continue
+            unit="$(basename "$left" .tmp)"
+            systemctl --user is-active -q "$unit" && continue
+            unit_occupied "$unit" && continue
+            chmod -R u+rwx "$left" 2>/dev/null
+            rm -rf "$left" && echo "$left"
+        done
+    done
+}
+# rz_gate_tmp_lacks <root> <bytes>: why <root> can't hold a gate's TMPDIR of
+# that size; nothing when it can.
+rz_gate_tmp_lacks() {
+    local root="$1" need="$2" gib=$((1024 ** 3)) free ram
+    [[ -d "$root" && -w "$root" ]] || { echo "$root is no directory this user can write"; return; }
+    free="$(df -B1 --output=avail "$root" 2>/dev/null | tail -n 1)"
+    (( ${free:-0} >= need )) || { echo "$root has $((${free:-0} / gib)) GiB free, a gate needs $((need / gib))"; return; }
+    ram="$(awk '/^MemAvailable:/ { print $2 }' "${RZ_MEMINFO:-/proc/meminfo}")"
+    ram=$((${ram:-0} * 1024))
+    (( ram >= need + RZ_GATE_RAM )) \
+        || echo "$((ram / gib)) GiB of RAM available, a gate and its TMPDIR need $(((need + RZ_GATE_RAM) / gib))"
+}
 STRAGGLER=""
 k=1
 while :; do
@@ -647,7 +686,21 @@ while :; do
 done
 # The unit's checkout, and its own exec-able TMPDIR beside it.
 TREE="$GATES/.trees/$UNIT"
-GATE_TMP="$TREE.tmp"
+DISK_TMP="$TREE.tmp"
+GATE_TMP="$DISK_TMP"
+# What a gate's TMPDIR is taken to need in RZ_GATE_TMP_ROOT: 48 boots at once,
+# the pool's width on 192 CPUs, of 1.2 GB, the most one of ten measured held
+# (the guest that builds ritz1), and 8 GiB for the suites.  A bound, until
+# full gates have logged their TMPDIR_PEAK_MIB.  And the RAM the gate takes
+# beside it: ritz-gate.slice's peak on that host was 43 GB.
+TMP_NEED="$(rz_size_bytes "${RZ_GATE_TMP_NEED:-64G}")"
+RZ_GATE_RAM=$((43 * 1024 ** 3))
+TMP_ROOT="${RZ_GATE_TMP_ROOT-${HOST_ENV[RZ_GATE_TMP_ROOT]:-}}"
+TMP_FALLBACK=""
+if [[ -n "$TMP_ROOT" ]]; then
+    TMP_FALLBACK="$(rz_gate_tmp_lacks "$TMP_ROOT" "$TMP_NEED")"
+    [[ -n "$TMP_FALLBACK" ]] || GATE_TMP="$TMP_ROOT/$UNIT.tmp"
+fi
 
 # A process stuck in D state (see the header).  The first look
 # is the common, healthy path: one ps, no wait.  A candidate counts only if
@@ -694,6 +747,7 @@ done
 [[ -z "$STRAGGLER" ]] || printf 'STRAGGLER %s still holds processes; this gate runs as %s\n' "$STRAGGLER" "$UNIT" >> "$LOG"
 printf 'UNIT=%s\nSHA=%s\nBASE=%s\nCMD=%s\nTMPDIR=%s\nWT=%s\nBUDGET_SCALE=%s\nCPU_FACTOR=%s\nGATE_JOBS=%s\nSLOTS=%s TRAIN_SLOTS=%s\nSHARDS=%s\n' \
     "$UNIT" "$SHA" "$BASE" "$CMD" "$GATE_TMP" "$WT" "$BUDGET_SCALE" "$CPU_FACTOR_HDR" "$GATE_JOBS_HDR" "$SLOTS" "$TSLOTS" "$SHARD_HOSTS" >> "$LOG"
+[[ -z "$TMP_FALLBACK" ]] || echo "TMPDIR_FALLBACK=$TMP_FALLBACK" >> "$LOG"
 # The compiler build decision: fetch a published
 # toolchain-<key> (and skip the bootstrap jobs) or build it.
 if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
@@ -864,7 +918,14 @@ untree() {
     # The gate's TMPDIR.  A test may leave a read-only dir, or one with no
     # read/search bit (mode 000) that `chmod -R u+w` can't descend into.
     chmod -R u+rwx "$RZ_TMPDIR" 2>/dev/null
-    rm -rf "$RZ_TMPDIR"
+    rm -rf "$RZ_TMPDIR" "$RZ_TREE.peak"
+}
+# The MiB the gate's TMPDIR holds, kept in $RZ_TREE.peak when it is a new high.
+tmp_sample() {
+    local now high
+    now="$(du -sm "$RZ_TMPDIR" 2>/dev/null | cut -f1)"
+    high="$(cat "$RZ_TREE.peak" 2>/dev/null)"
+    [ "${now:-0}" -le "${high:--1}" ] || echo "${now:-0}" > "$RZ_TREE.peak"
 }
 # run-gate's scratch in the worktree it tests (see the header).
 # Untracked only: a tracked file of that name is the caller's content.
@@ -952,6 +1013,15 @@ dequeue
 unmark
 echo "SLOT=$s START $(date -Is)" >> "$RZ_LOG"
 untree
+rz_gate_sweep "$(dirname "$RZ_TREE")" ${RZ_TMP_ROOT:+"$RZ_TMP_ROOT"} | sed 's/^/CLEARED /' >> "$RZ_LOG"
+rz_worktree . prune
+if [ "$RZ_TMPDIR" != "$RZ_DISK_TMP" ]; then
+    lacks="$(rz_gate_tmp_lacks "$RZ_TMP_ROOT" "$RZ_TMP_NEED")"
+    if [ -n "$lacks" ]; then
+        RZ_TMPDIR="$RZ_DISK_TMP"
+        printf 'TMPDIR=%s\nTMPDIR_FALLBACK=%s\n' "$RZ_TMPDIR" "$lacks" >> "$RZ_LOG"
+    fi
+fi
 t0=$(date +%s)
 if ! { mkdir -p "$(dirname "$RZ_TREE")" \
         && rz_worktree . add -q --detach "$RZ_TREE" "$RZ_SHA" >> "$RZ_LOG" 2>&1; }; then
@@ -970,8 +1040,13 @@ else
         echo "SETUP ERROR: this host's python3 ($(command -v python3 || echo none)) does not match projects/ritz/requirements.lock; not a test failure: $why.  Fix: python3 -m pip install -r projects/ritz/requirements.lock" >> "$RZ_LOG"
         rc=2
     else
+        (exec 9>&-; while tmp_sample; do sleep "$RZ_TMP_POLL"; done) >/dev/null 2>&1 &
+        sampler=$!
         (cd "$RZ_TREE" && TMPDIR="$RZ_TMPDIR" bash -c "$RZ_CMD") >> "$RZ_LOG" 2>&1
         rc=$?
+        kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+        tmp_sample
+        echo "TMPDIR_PEAK_MIB=$(cat "$RZ_TREE.peak")" >> "$RZ_LOG"
         tree_now="$(git -C "$RZ_TREE" rev-parse HEAD)"
     fi
 fi
@@ -1002,7 +1077,7 @@ EOF
 # By path, never as `bash -c "$INNER"` (see the header).
 SCRIPT="${LOG%.log}.unit.sh"
 # The lock check's helpers and rz_worktree (host-env.sh) go first: the unit sources nothing.
-{ declare -f rz_lock_pins rz_venv_drift rz_worktree; printf '%s\n' "$INNER"; } > "$SCRIPT"
+{ declare -f rz_lock_pins rz_venv_drift rz_worktree unit_occupied rz_gate_sweep rz_gate_tmp_lacks; printf '%s\n' "$INNER"; } > "$SCRIPT"
 
 # The unit's build step (scripts/toolchain-build.sh) resolves the seed from
 # these too, so a gate with a mirror builds seeded rather than falling back
@@ -1037,6 +1112,9 @@ systemd-run --user --quiet --unit="$UNIT" --collect --working-directory="$WT" \
     --setenv=RZ_TRAIN="${RZ_GATE_TRAIN:-0}" \
     --setenv=RZ_HOLD="${RZ_GATE_TRAIN_HOLD:-600}" \
     --setenv=RZ_TREE="$TREE" \
+    --setenv=RZ_DISK_TMP="$DISK_TMP" --setenv=RZ_TMP_ROOT="$TMP_ROOT" \
+    --setenv=RZ_TMP_NEED="$TMP_NEED" --setenv=RZ_GATE_RAM="$RZ_GATE_RAM" \
+    --setenv=RZ_TMP_POLL="${RZ_GATE_TMP_POLL:-30}" \
     --setenv=RZ_TMPDIR="$GATE_TMP" --setenv=RZ_PROBE="$PROBE" \
     --setenv=RZ_STARVE="${RZ_GATE_STARVE:-2700}" \
     --setenv=RZ_TEST_BUDGET_SCALE="$BUDGET_SCALE" \
