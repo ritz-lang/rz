@@ -1,9 +1,10 @@
 # A signed binary: the package chain of trust (pkg_chain.ritz) applied to one
-# executable. Its index is two lines of TOML naming the service the binary
+# executable. Its index is TOML naming the service the binary
 # is for and its SHA-256:
 #
 #     service = "netd"
 #     sha256 = "<64 lowercase hex digits>"
+#     manifest = "<64 more>"      # of its manifest, for `svc install`
 #
 # and the signed index of `<path>` lives beside it at `<path>.sig`. svcd
 # verifies the chain, then checks the index against the service it is
@@ -14,6 +15,7 @@
 import ritzlib.ascii { ascii_is_hex, ascii_is_upper }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { Span }
@@ -28,6 +30,7 @@ pub const SIG_SUFFIX: StrView = ".sig"
 
 const SERVICE_KEY: StrView = "service"
 const SHA256_KEY: StrView = "sha256"
+const MANIFEST_KEY: StrView = "manifest"
 const SHA256_HEX_LEN: i64 = 64
 
 # Why a verified index does not vouch for a binary.
@@ -39,6 +42,7 @@ pub enum BinaryIndexError
     BadHash(String)                     # `sha256` is not 64 lowercase hex digits
     WrongService(String)                # the service the index names instead
     HashMismatch                        # the binary is not the one signed
+    ManifestMismatch                    # the manifest is not
 
 impl BinaryIndexError
     # One line saying why, for svcd's log.
@@ -53,6 +57,7 @@ impl BinaryIndexError
             BadHash(h) => format_into(@&out, "`{h.as_view()}` is not a SHA-256")
             WrongService(s) => format_into(@&out, "signed for service `{s.as_view()}`")
             HashMismatch => format_into(@&out, "the binary is not the one signed")
+            ManifestMismatch => format_into(@&out, "the manifest is not the one signed")
         out
 
 # The path a binary's signed index lives at: `binary_path` + ".sig".
@@ -63,19 +68,36 @@ pub fn sig_path(binary_path: StrView) -> String
 
 # The index text that vouches for `binary` as `service`'s executable.
 pub fn binary_index(service: StrView, binary: [u8]) -> Result<String, TomlWriteError>
+    package_index(service, binary, None)
+
+# The index text that vouches for `binary` as `service`'s executable and,
+# if one is given, for `manifest` as its manifest.
+pub fn package_index(
+    service: StrView, binary: [u8], manifest: Option<StrView>,
+) -> Result<String, TomlWriteError>
     var entries: Vec<TomlEntry> = vec_new<TomlEntry>()
-    entries.push(TomlEntry {
-        key: string_from(SERVICE_KEY),
-        value: TomlValue.Text(string_from(service)),
-    })
-    entries.push(TomlEntry {
-        key: string_from(SHA256_KEY),
-        value: TomlValue.Text(hex_digest(binary)),
-    })
+    entries.push(text_entry(SERVICE_KEY, string_from(service)))
+    entries.push(text_entry(SHA256_KEY, hex_digest(binary)))
+    match manifest
+        Some(text) => entries.push(text_entry(MANIFEST_KEY, hex_digest(text.as_bytes())))
+        None => pass
     let doc: TomlDocument = TomlDocument { entries: entries }
     var out: String = string_new()
     toml_write(@doc, @&out)?
     Ok(out)
+
+fn text_entry(key: StrView, value: String) -> TomlEntry
+    TomlEntry { key: string_from(key), value: TomlValue.Text(value) }
+
+# Ok when `index`, the bytes a verified chain vouched for, names the SHA-256
+# of `manifest`.
+pub fn check_manifest(index: [u8], manifest: StrView) -> Result<(), BinaryIndexError>
+    let doc: TomlDocument = match toml_parse(strview_from_bytes(index))
+        Ok(d) => d
+        Err(e) => return Err(BinaryIndexError.Syntax(e))
+    let hash: StrView = text_at(@doc, MANIFEST_KEY)?
+    let actual: String = hex_digest(manifest.as_bytes())
+    if actual.eq(hash) then Ok(()) else Err(BinaryIndexError.ManifestMismatch)
 
 # Ok when `index`, the bytes a verified chain vouched for, names `service`
 # and the SHA-256 of `binary`. The index is parsed in full and refused on
@@ -87,7 +109,7 @@ pub fn check_binary(index: [u8], service: StrView, binary: [u8]) -> Result<(), B
     let entries: Span<TomlEntry> = doc.entries()
     for i in 0..entries.len
         let key: StrView = entries[i].key.as_view()
-        if not key.eq(SERVICE_KEY) and not key.eq(SHA256_KEY)
+        if not key.eq(SERVICE_KEY) and not key.eq(SHA256_KEY) and not key.eq(MANIFEST_KEY)
             return Err(BinaryIndexError.UnknownKey(string_from(key)))
     let named: StrView = text_at(@doc, SERVICE_KEY)?
     let hash: StrView = text_at(@doc, SHA256_KEY)?

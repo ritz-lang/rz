@@ -1,0 +1,133 @@
+# svc_installed: the files of the services `svc install` installed
+# (docs/SUPERVISOR.md 21.5):
+#
+#     /var/etc/services/NAME.toml     the manifest, which svcd reads at boot
+#                                     as it does the image's
+#     /var/lib/svcd/installed/NAME/   `binary`, and `index`, which signs both
+#
+# Others that hold the whole tree can write there, so whoever starts one of
+# these checks its signature first (Installed.package, svc_trust).
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    mkdir_all_mode, path_dirname, path_exists, path_join, read_file_capped, remove_dir_all, rename,
+    unlink, write_file, write_file_bytes_mode,
+}
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import svc_abi.svc_admin { MANIFEST_SUFFIX }
+import svc_install { ServiceInstallError, Package, installable }
+import svc_trust { MAX_BINARY_BYTES, MAX_SIGNATURE_BYTES }
+
+const INSTALLED_ROOT: StrView = "/var/lib/svcd/installed"
+const MANIFESTS_ROOT: StrView = "/var/etc/services"
+# Where a manifest of a service there is may be: the layers of /etc.
+const MANIFEST_ROOTS: []StrView = ["/etc/services", MANIFESTS_ROOT, "/run/etc/services"]
+const BINARY: StrView = "binary"
+const INDEX: StrView = "index"
+const NEW_SUFFIX: StrView = ".new"
+const MANIFEST_BYTES_MAX: i64 = 65536
+const PRIVATE_DIR_MODE: i32 = 448       # 0700
+const PUBLIC_DIR_MODE: i32 = 493        # 0755
+const EXEC_MODE: i32 = 448              # 0700
+
+# Why an installed service's files are no package.
+pub enum InstalledFault
+    Unreadable(Errno)
+    Refused(ServiceInstallError)
+
+impl InstalledFault
+    pub fn describe(self: @InstalledFault) -> String
+        match *self
+            Unreadable(e) =>
+                var out: String = string_from("its installed files are unreadable: ")
+                out.push_str(e.name())
+                out
+            Refused(e) => e.describe()
+
+pub struct InstalledFiles
+    root: String                # before each path: empty for the machine's own
+
+impl InstalledFiles
+    pub fn system() -> InstalledFiles
+        InstalledFiles.under("")
+
+    pub fn under(root: StrView) -> InstalledFiles
+        InstalledFiles { root: string_from(root) }
+
+    # Whether `svc install` installed service `name`.
+    pub fn has(self: @InstalledFiles, name: StrView) -> bool
+        path_exists(self.dir(name).as_view())
+
+    # Whether a layer of /etc has a manifest for `name`.
+    pub fn is_taken(self: @InstalledFiles, name: StrView) -> bool
+        for dir in MANIFEST_ROOTS
+            if path_exists(self.manifest_in(dir, name).as_view())
+                return true
+        false
+
+    # Write `package`'s binary and index. Without its manifest, svcd knows no
+    # such service.
+    pub fn write_binary(self: @InstalledFiles, package: @Package) -> Result<(), Errno>
+        let name: StrView = package.manifest.name.as_view()
+        let dir: String = self.dir(name)
+        mkdir_all_mode(dir.as_view(), PRIVATE_DIR_MODE)?
+        let binary: String = path_join(dir.as_view(), BINARY)
+        write_file_bytes_mode(binary.as_view(), package.binary.as_view().as_bytes(), EXEC_MODE)?
+        let index: String = path_join(dir.as_view(), INDEX)
+        write_file(index.as_view(), package.signed.as_view())?
+        Ok(())
+
+    # Write `package`'s manifest, all of it or none.
+    pub fn write_manifest(self: @InstalledFiles, package: @Package) -> Result<(), Errno>
+        let name: StrView = package.manifest.name.as_view()
+        let manifest: String = self.manifest_in(MANIFESTS_ROOT, name)
+        mkdir_all_mode(path_dirname(manifest.as_view()), PUBLIC_DIR_MODE)?
+        var fresh: String = manifest.clone()
+        fresh.push_str(NEW_SUFFIX)
+        write_file(fresh.as_view(), package.text.as_view())?
+        rename(fresh.as_view(), manifest.as_view())
+
+    # Service `name`'s files as they are now, their signature unchecked.
+    pub fn package(self: @InstalledFiles, name: StrView) -> Result<Package, InstalledFault>
+        let dir: String = self.dir(name)
+        let manifest: String = self.manifest_in(MANIFESTS_ROOT, name)
+        let text: String = read(manifest.as_view(), MANIFEST_BYTES_MAX)?
+        let binary: String = read(path_join(dir.as_view(), BINARY).as_view(), MAX_BINARY_BYTES)?
+        let signed: String = read(path_join(dir.as_view(), INDEX).as_view(), MAX_SIGNATURE_BYTES)?
+        match installable(text.as_view())
+            Ok(parsed) =>
+                Ok(Package { manifest: parsed, text: text, binary: binary, signed: signed })
+            Err(e) => Err(InstalledFault.Refused(e))
+
+    # Delete service `name`'s files, its manifest first.
+    pub fn delete(self: @InstalledFiles, name: StrView) -> Result<(), Errno>
+        gone(unlink(self.manifest_in(MANIFESTS_ROOT, name).as_view()))?
+        gone(remove_dir_all(self.dir(name).as_view()))
+
+    fn dir(self: @InstalledFiles, name: StrView) -> String
+        path_join(self.at(INSTALLED_ROOT).as_view(), name)
+
+    fn manifest_in(self: @InstalledFiles, dir: StrView, name: StrView) -> String
+        var file: String = string_from(name)
+        file.push_str(MANIFEST_SUFFIX)
+        path_join(self.at(dir).as_view(), file.as_view())
+
+    fn at(self: @InstalledFiles, path: StrView) -> String
+        var place: String = self.root.clone()
+        place.push_str(path)
+        place
+
+fn read(path: StrView, max: i64) -> Result<String, InstalledFault>
+    match read_file_capped(path, max)
+        Ok(text) => Ok(text)
+        Err(e) => Err(InstalledFault.Unreadable(e))
+
+fn gone<T>(removed: Result<T, Errno>) -> Result<(), Errno>
+    match removed
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoEnt => Ok(())
+                _ => Err(e)

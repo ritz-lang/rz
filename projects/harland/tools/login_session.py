@@ -63,8 +63,9 @@ shell_session.py does (its Console types a line at once). The session:
  12. $TMPDIR is /home/USER/.cache/tmp/J: empty at login, it takes a file,
      and the machine's /tmp is not in the session's view.
  13. `exit`, with a `sleep` left running in the background: the job's end
-     wipes the home key (`[keys] job J ended: 1 home key(s) wiped of 1
-     held`) and locks the home, authd reports `authd: session job J ended`,
+     gives up its home key, the end of the job svcd holds for the account's
+     services, of which none runs, wipes it (`[keys] job S ended: 1 home
+     key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
      and `login: ` comes back. A job ends only once every process in it has
      exited, so the key going says the leftover went with the session.
  14. With --second, the account NAME (password NAME) logs in on the same
@@ -109,15 +110,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 
 from fbcon_screen import Qmp
-from shell_session import Console, NETD_CONFIGURED, PROMPT, is_prompt_line
+from shell_session import Console, PROMPT, is_prompt_line
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
 PHRASE_PROMPT = b"new phrase: "
 PHRASE_REFUSED = b"phrase: wrong password"
 PHRASE_CHANGED = b"phrase: changed; trusted prompts show it from your next login"
+# svcd starts netd, whose own lines go to its log; resolvd says on the console
+# that netd has a lease.
+LEASED = b"[resolvd] lease servers:"
 REFUSAL = b"Login incorrect"
 # authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
 REJECT_DELAY = 1.0
@@ -200,6 +205,8 @@ SWAP_STEPS = {
                   [SWAPPED, r"authd: drained", TOOK_UP, r"FAIL"]),
     "rollback": (7003, [SWAPPED, r"authd: drained", TOOK_UP], []),
 }
+# The last job that held a home's key has ended.
+WIPED = re.compile(rb"\[keys\] job \d+ ended: 1 home key\(s\) wiped of 1 held")
 # What the kernel says as a home's key arrives: the home made, or opened.
 MADE = "its own dataset now"
 OPENED = "unlocked"
@@ -483,9 +490,9 @@ class Session:
         counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
         self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
         # Its lease line must not land in a command's output.
-        if NETD_CONFIGURED not in self.con.seen:
-            self.expect(NETD_CONFIGURED)
-        self.check(NETD_CONFIGURED in self.con.seen, "netd has a lease", self.con.buf)
+        if LEASED not in self.con.seen:
+            self.expect(LEASED)
+        self.check(LEASED in self.con.seen, "netd has a lease", self.con.buf)
 
         sent = self.answer(self.user, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):
@@ -747,8 +754,8 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
-        if NETD_CONFIGURED not in self.con.seen:
-            self.expect(NETD_CONFIGURED)
+        if LEASED not in self.con.seen:
+            self.expect(LEASED)
         for state in (MADE, OPENED):
             job = self.log_in_stalled(qmp, drive, state)
             if job is None or not self.log_out(job):
@@ -792,16 +799,17 @@ class Session:
         """`exit`: the key is wiped, the home locks, and `login: ` is back
         (True)."""
         self.con.type_line("exit")
-        wiped = f"[keys] job {number} ended: 1 home key(s) wiped of 1 held".encode()
+        given_up = f"[keys] job {number} ended: 0 home key(s) wiped of 1 held".encode()
         locked = b"kfs: 1 home(s) locked"
         ended = f"authd: session job {number} ended".encode()
-        # The kernel and authd print these on their own, in either order;
-        # the prompt comes only after all three.
-        out, came = self.con.expect_all([wiped, locked, ended], self.timeout)
+        # The kernel and authd print these on their own, in any order; the
+        # prompt comes only after them all.
+        out, came = self.con.expect_all([given_up, WIPED, locked, ended], self.timeout)
         shown = out if out is not None else self.con.buf
-        self.check(came[0], f"the logout wipes the home key: `{wiped.decode()}`", shown)
-        self.check(came[1], "the home locks with the last session's key", shown)
-        self.check(came[2], f"`exit` ends the session: `{ended.decode()}`", shown)
+        self.check(came[0], f"the logout gives up the session's key: `{given_up.decode()}`", shown)
+        self.check(came[1], "the key is wiped with the job of the account's services", shown)
+        self.check(came[2], "the home locks with it", shown)
+        self.check(came[3], f"`exit` ends the session: `{ended.decode()}`", shown)
         if out is None:
             return False
         after = "`login: ` comes only after the key is wiped, the home locked and the session ended"
@@ -845,6 +853,32 @@ def main(argv: list[str]) -> int:
     qemu = argv[split + 1:]
     if not qemu:
         parser.error("no QEMU command after --")
+
+    def session(con: Console) -> Session:
+        return Session(con, opts.timeout, opts.boot, opts.user, opts.password, opts.home,
+                       opts.node, opts.second, opts.homeless, opts.swap)
+
+    def drive(con: Console) -> int:
+        return session(con).run_locked(opts.locked) if opts.locked else session(con).run()
+
+    if not opts.stall:
+        return with_console(opts.log, qemu, drive)
+    # Under /tmp, as the console's socket is.
+    with tempfile.TemporaryDirectory(prefix="rz_qmp_", dir=os.environ.get("SOCK_DIR", "/tmp")) as qmp_dir:
+        qmp_path = os.path.join(qmp_dir, "qmp.sock")
+
+        def drive_stalled(con: Console) -> int:
+            qmp = Qmp(qmp_path, time.monotonic() + opts.timeout)
+            return session(con).run_stalled(qmp, opts.stall)
+
+        return with_console(opts.log, [*qemu, "-qmp", f"unix:{qmp_path},server=on,wait=off"],
+                            drive_stalled)
+
+
+def with_console(log_path: str, qemu: list[str], drive: Callable[[Console], int]) -> int:
+    """Boot `qemu` with its serial port on a unix socket and have `drive` play
+    it, what it says going to `log_path` too: drive's exit status, or 3 when
+    QEMU could not be started."""
     # Under /tmp, as shell_session.py: sun_path holds 107 bytes.
     sock_dir = tempfile.mkdtemp(prefix="rz_login_", dir=os.environ.get("SOCK_DIR", "/tmp"))
     sock_path = os.path.join(sock_dir, "con.sock")
@@ -852,12 +886,9 @@ def main(argv: list[str]) -> int:
     srv.bind(sock_path)
     srv.listen(1)
     srv.settimeout(30)
-    qemu += ["-chardev", f"socket,id=con,path={sock_path}",
+    qemu = [*qemu, "-chardev", f"socket,id=con,path={sock_path}",
              "-serial", "none",
              "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
-    qmp_path = os.path.join(sock_dir, "qmp.sock")
-    if opts.stall:
-        qemu += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:
@@ -870,13 +901,8 @@ def main(argv: list[str]) -> int:
             err = proc.stderr.read().decode(errors="replace") if proc.poll() is not None else ""
             print(f"FAIL: QEMU never connected its serial port {err.strip()}")
             return 1
-        with open(opts.log, "wb") as log:
-            session = Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
-                              opts.password, opts.home, opts.node, opts.second, opts.homeless,
-                              opts.swap)
-            if opts.stall:
-                return session.run_stalled(Qmp(qmp_path, time.monotonic() + opts.timeout), opts.stall)
-            return session.run_locked(opts.locked) if opts.locked else session.run()
+        with open(log_path, "wb") as log:
+            return drive(Console(conn, log))
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -884,8 +910,6 @@ def main(argv: list[str]) -> int:
         srv.close()
         try:
             os.unlink(sock_path)
-            if os.path.exists(qmp_path):
-                os.unlink(qmp_path)
             os.rmdir(sock_dir)
         except OSError:
             pass

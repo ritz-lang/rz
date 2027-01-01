@@ -1,0 +1,204 @@
+# Installing a service (src/svc_install.ritz, src/svc_installed.ritz): what a
+# manifest is told to ask for, what is pending and who may approve it, and
+# the files of an installed service, in a sandbox.
+
+import ritzlib.fs { discard_tree, path_join, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import svc_install {
+    Installs, PENDING_MS, Package, Proposer, asks_of, installable, installs_new,
+}
+import svc_installed { InstalledFiles }
+import svc_manifest { Manifest }
+import svcd_binary { installed_package }
+
+const AARON: u32 = 1000
+const JIMMY: u32 = 1001
+
+# A service that asks for something of each kind.
+fn web_text() -> String
+    var text: String = plain("web")
+    text.push_str("serves = [\"web\"]\nspawns = true\n")
+    text.push_str("[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\", \"list\"]\n")
+    text.push_str("[[cap]]\nkind = \"connect\"\nservice = \"svcd.admin\"\nrights = [\"view\"]\n")
+    text
+
+fn plain(name: StrView) -> String
+    var text: String = string_new()
+    format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n")
+    text
+
+[[test_helper]]
+fn package_of(text: StrView) -> Package
+    let manifest: Manifest = match installable(text)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "it can be installed"
+            return package_of(plain("web").as_view())
+    Package {
+        manifest: manifest, text: string_from(text), binary: string_from("ELF"),
+        signed: string_from("signed"),
+    }
+
+[[test_helper]]
+fn proposed(installs: @&Installs, name: StrView, by: u32, now_ms: i64) -> bool
+    installs.propose(package_of(plain(name).as_view()), Proposer.Account(by), now_ms).is_ok()
+
+[[test]]
+fn test_a_manifest_is_told_line_by_line() -> i32
+    let asks: Vec<String> = asks_of(web_text().as_view())
+    assert asks.len() == 4, "two capabilities, a name and its job"
+    assert asks[0].as_view().eq("namespace /: read list")
+    assert asks[1].as_view().eq("connect svcd.admin: view")
+    assert asks[2].as_view().eq("serve web")
+    assert asks[3].as_view().eq("start programs")
+    assert asks_of(plain("web").as_view()).len() == 0, "nothing"
+    0
+
+[[test]]
+fn test_a_device_cap_without_a_class_is_told_as_every_nic() -> i32
+    let asks: Vec<String> = asks_of("[[cap]]\nkind = \"device\"\nrights = [\"assign\"]\n")
+    assert asks[0].as_view().eq("device net: assign")
+    0
+
+[[test]]
+fn test_a_line_can_hide_nothing_from_a_prompt() -> i32
+    let asks: Vec<String> = asks_of("[[cap]]\nkind = \"namespace\"\npath = \"/a\\u001b[2K\\\"b\"\n")
+    assert asks[0].as_view().eq("namespace /a?[2K?b"), "no escape and no quote"
+    0
+
+[[test]]
+fn test_what_only_the_image_may_have_is_not_installed() -> i32
+    let kernel: String = plain("disk")
+    var text: String = kernel.clone()
+    text.push_str("managed = \"kernel\"\n")
+    match installable(text.as_view())
+        Ok(_) =>
+            assert false, "kernel-managed"
+        Err(e) =>
+            assert e.describe().as_view().contains("the kernel runs"), "why"
+    match installable(plain("authd").as_view())
+        Ok(_) =>
+            assert false, "a login service's name"
+        Err(e) =>
+            assert e.describe().as_view().contains("authd is the name of a login service"), "why"
+    var share: String = plain("web")
+    share.push_str("cpu = \"service\"\n")
+    assert installable(share.as_view()).is_err(), "a CPU of its own"
+    0
+
+[[test]]
+fn test_an_install_is_approved_only_once_read_and_granted() -> i32
+    var installs: Installs = installs_new()
+    assert proposed(@&installs, "web", AARON, 0), "pending"
+    assert installs.is_pending("web", 1), "it is"
+    assert installs.take("web", 1).is_none(), "nobody read it"
+    assert not installs.grant("web", 1), "so no right to it is given"
+    assert installs.read("web", 1).is_some(), "read"
+    assert installs.take("web", 1).is_none(), "and still not granted"
+    assert installs.grant("web", 1), "granted"
+    match installs.take("web", 1)
+        Some(p) =>
+            assert p.manifest.name.as_view().eq("web")
+        None =>
+            assert false, "approved"
+    assert installs.take("web", 1).is_none(), "once"
+    0
+
+[[test]]
+fn test_who_may_approve_an_install_needs_no_prompt_for_their_own() -> i32
+    var installs: Installs = installs_new()
+    let mine: Package = package_of(plain("web").as_view())
+    assert installs.propose(mine, Proposer.Installer, 0).is_ok(), "pending"
+    assert installs.take("web", 1).is_some(), "approved"
+    0
+
+[[test]]
+fn test_what_was_read_is_not_replaced() -> i32
+    var installs: Installs = installs_new()
+    assert proposed(@&installs, "web", AARON, 0), "pending"
+    assert proposed(@&installs, "web", AARON, 1), "its proposer changes it"
+    assert not proposed(@&installs, "web", JIMMY, 2), "nobody else does"
+    let _ = installs.read("web", 3)
+    assert not proposed(@&installs, "web", AARON, 4), "nor its proposer once it was read"
+    assert not proposed(@&installs, "mail", AARON, 4), "nor by another name"
+    assert proposed(@&installs, "mail", JIMMY, 4), "another account has its own"
+    0
+
+[[test]]
+fn test_an_install_lapses() -> i32
+    var installs: Installs = installs_new()
+    assert proposed(@&installs, "web", AARON, 0), "pending"
+    assert installs.due_ms().unwrap_or(0) == PENDING_MS, "until then"
+    let _ = installs.read("web", 100)
+    assert installs.is_pending("web", PENDING_MS + 99), "as long after it was read"
+    assert installs.grant("web", PENDING_MS + 99), "and granted in time"
+    assert installs.take("web", PENDING_MS + 100).is_none(), "but not approved in time"
+    assert installs.due_ms().is_none(), "nothing is held"
+    0
+
+[[test]]
+fn test_few_installs_are_pending_at_once() -> i32
+    var installs: Installs = installs_new()
+    var account: u32 = AARON
+    for name in ["one", "two", "three", "four"]
+        assert proposed(@&installs, name, account, 0), "room"
+        account += 1
+    assert not proposed(@&installs, "five", account, 0), "no more"
+    assert proposed(@&installs, "five", account, PENDING_MS), "until they lapse"
+    0
+
+[[test]]
+fn test_an_installed_service_reads_back_and_goes_whole() -> i32
+    let root: String = sandbox_path("svc_installed", "")
+    defer discard_tree(root.as_view())
+    let files = InstalledFiles.under(root.as_view())
+    let web: Package = package_of(web_text().as_view())
+    assert not files.is_taken("web") and not files.has("web"), "nothing is there"
+    assert files.write_binary(@web).is_ok(), "the binary"
+    assert not files.is_taken("web"), "no manifest names it yet"
+    assert files.write_manifest(@web).is_ok(), "the manifest"
+    assert files.is_taken("web") and files.has("web"), "installed"
+    match files.package("web")
+        Ok(p) =>
+            assert p.text.as_view().eq(web_text().as_view()), "the manifest"
+            assert p.binary.as_view().eq("ELF"), "the binary"
+            assert p.signed.as_view().eq("signed"), "its index"
+        Err(_) =>
+            assert false, "it reads"
+    assert files.delete("web").is_ok(), "removed"
+    assert not files.is_taken("web") and not files.has("web"), "nothing is left"
+    assert files.delete("web").is_ok(), "removing nothing is no failure"
+    0
+
+[[test]]
+fn test_an_installed_service_that_lost_a_file_says_so() -> i32
+    let root: String = sandbox_path("svc_installed_lost", "")
+    defer discard_tree(root.as_view())
+    let files = InstalledFiles.under(root.as_view())
+    let web: Package = package_of(web_text().as_view())
+    let _ = files.write_binary(@web)
+    let _ = files.write_manifest(@web)
+    let index: String = path_join(root.as_view(), "var/lib/svcd/installed/web/index")
+    assert unlink(index.as_view()).is_ok(), "the index is there"
+    match files.package("web")
+        Ok(_) =>
+            assert false, "its signature is gone"
+        Err(e) =>
+            assert e.describe().as_view().contains("unreadable"), "why"
+    0
+
+[[test]]
+fn test_an_installed_service_whose_signature_fails_gives_no_program() -> i32
+    let root: String = sandbox_path("svc_installed_forged", "")
+    defer discard_tree(root.as_view())
+    let files = InstalledFiles.under(root.as_view())
+    let web: Package = package_of(web_text().as_view())
+    assert files.write_binary(@web).is_ok() and files.write_manifest(@web).is_ok(), "installed"
+    assert files.package("web").is_ok(), "its files read"
+    assert installed_package(@files, "web").is_err(), "and are not used"
+    0

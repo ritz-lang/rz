@@ -104,9 +104,9 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import lib.grants { GRANTS }
 import lib.session_grants { SESSION_DEVICES }
-import svc_logs { is_own_log }
+import svc_abi.svc_logs { is_own_log }
 import svc_mover { LOG_KIB_DEFAULT }
-import svc_admin {
+import svc_abi.svc_admin {
     ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
 }
 import update_ask { APPROVAL_SERVICE }
@@ -428,7 +428,7 @@ impl ManifestError
 
 # `derive` lets a service narrow its tree into views it passes on, as sshd
 # does for a login's session; every seed carries GRANT already.
-const NAMESPACE_RIGHTS: [7]RightWord = [
+pub const NAMESPACE_RIGHTS: [7]RightWord = [
     RightWord { word: "read", bit: CAP_RIGHT_READ },
     RightWord { word: "write", bit: CAP_RIGHT_WRITE },
     RightWord { word: "execute", bit: CAP_RIGHT_EXECUTE },
@@ -438,14 +438,14 @@ const NAMESPACE_RIGHTS: [7]RightWord = [
     RightWord { word: "derive", bit: CAP_RIGHT_DERIVE },
 ]
 
-const CHANNEL_RIGHTS: [3]RightWord = [
+pub const CHANNEL_RIGHTS: [3]RightWord = [
     RightWord { word: "send", bit: CAP_RIGHT_SEND },
     RightWord { word: "recv", bit: CAP_RIGHT_RECV },
     RightWord { word: "derive", bit: CAP_RIGHT_DERIVE },
 ]
 
 # `serve` is what taking the resolver service needs: GRANT on RESOLVER.
-const RESOLVER_RIGHTS: [3]RightWord = [
+pub const RESOLVER_RIGHTS: [3]RightWord = [
     RightWord { word: "read", bit: CAP_RIGHT_READ },
     RightWord { word: "serve", bit: CAP_RIGHT_GRANT },
     RightWord { word: "derive", bit: CAP_RIGHT_DERIVE },
@@ -498,6 +498,8 @@ const CONNECT_KIND: StrView = "connect"
 # its grants and devices.
 const USERS_SEEDS: i64 = 1
 const SEAT_JOB_SEEDS: i64 = 1
+# Likewise for users' own services: `services`, and the right to ask for them.
+const USER_SERVICES_SEEDS: i64 = 2
 # The keys of a [timer].
 const TIMER_KEYS: [4]StrView = ["every", "calendar", "after_boot", "missed"]
 # The keys of a connect cap.
@@ -522,7 +524,8 @@ pub fn services_dir(args: Span<StrView>) -> StrView
 # never a manifest's, so neither a swap nor an installed package can add
 # one, or widen what one is lent.
 pub enum LoginService
-    Authd               # the grant sources, every session's devices, `users`, the seat's job
+    Authd               # the grant sources, every session's devices, `users`, the seat's job,
+                        # and what users' own services take
     Sshd                # the grant sources: its sessions run in its own job, with no device
 
 pub const LOGIN_SERVICES: []LoginService = [LoginService.Authd, LoginService.Sshd]
@@ -553,12 +556,20 @@ impl LoginService
             Authd => true
             Sshd => false
 
+    # Whether it is lent what giving sessions their users' own services takes,
+    # by a svcd that was: none is where no svcd runs them.
+    pub fn lends_user_services(self: LoginService) -> bool
+        match self
+            Authd => true
+            Sshd => false
+
     # The most seeds svcd lends it for its sessions, beside its manifest's.
     pub fn seeds(self: LoginService) -> i64
         let devices: i64 = if self.lends_session_devices() then SESSION_DEVICES.len else 0
         let users: i64 = if self.lends_users() then USERS_SEEDS else 0
         let seat: i64 = if self.lends_seat_job() then SEAT_JOB_SEEDS else 0
-        GRANTS.len + devices + users + seat
+        let services: i64 = if self.lends_user_services() then USER_SERVICES_SEEDS else 0
+        GRANTS.len + devices + users + seat + services
 
 # The login service named `name`; None for any other name.
 pub fn login_service(name: StrView) -> Option<LoginService>
@@ -666,22 +677,22 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("log_kib")
 
 # The text at `key`: Missing when absent, WrongType when not text.
-fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
+pub fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
     match doc.get(key)
-        Some(v) => text_of(v, key)
+        Some(v) => toml_text(v, key)
         None => Err(ManifestError.Missing(key))
 
-fn text_of(v: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
+pub fn toml_text(v: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
     match v.get_string()
         Some(s) => Ok(s)
         None => Err(ManifestError.WrongType(string_from(key)))
 
 # The bool at `key`, false when absent.
-fn flag_of(doc: @TomlDocument, key: StrView) -> Result<bool, ManifestError>
+pub fn flag_of(doc: @TomlDocument, key: StrView) -> Result<bool, ManifestError>
     flag_or(doc, key, false)
 
 # The bool at `key`, `absent` when there is none.
-fn flag_or(doc: @TomlDocument, key: StrView, absent: bool) -> Result<bool, ManifestError>
+pub fn flag_or(doc: @TomlDocument, key: StrView, absent: bool) -> Result<bool, ManifestError>
     match doc.get(key)
         Some(v) =>
             match v.get_bool()
@@ -690,7 +701,7 @@ fn flag_or(doc: @TomlDocument, key: StrView, absent: bool) -> Result<bool, Manif
         None => Ok(absent)
 
 # The array of strings at `key`, empty when absent.
-fn texts_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
+pub fn texts_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
     var texts: Vec<String> = vec_new<String>()
     let v: @TomlValue = match doc.get(key)
         Some(found) => found
@@ -700,11 +711,11 @@ fn texts_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestErr
         _ => return Err(ManifestError.WrongType(string_from(key)))
     let items: Span<TomlValue> = v.items()
     for i in 0..items.len
-        texts.push(string_from(text_of(@items[i], key)?))
+        texts.push(string_from(toml_text(@items[i], key)?))
     Ok(texts)
 
 # The list of service names at `key`, empty when absent.
-fn names_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
+pub fn names_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
     let names: Vec<String> = texts_of(doc, key)?
     for i in 0..names.len()
         if not is_manifest_name(names[i].as_view())
@@ -730,7 +741,7 @@ fn service_named(name: StrView) -> Result<String, ManifestError>
 
 fn service_kind_of(doc: @TomlDocument) -> Result<ServiceKind, ManifestError>
     let word: StrView = match doc.get("kind")
-        Some(v) => text_of(v, "kind")?
+        Some(v) => toml_text(v, "kind")?
         None => return Ok(ServiceKind.Service)
     match word
         "service" => Ok(ServiceKind.Service)
@@ -771,7 +782,7 @@ fn when_of(table: @TomlValue) -> Result<When, ManifestError>
                 return Err(ManifestError.TwoSchedules("every"))
             if boot_ms.is_some()
                 return Err(ManifestError.TwoSchedules("after_boot"))
-            let text: StrView = text_of(v, "calendar")?
+            let text: StrView = toml_text(v, "calendar")?
             return match parse_calendar(text)
                 Some(c) => Ok(When.OnCalendar(c))
                 None => Err(ManifestError.BadValue("calendar", string_from(text)))
@@ -788,7 +799,7 @@ fn duration_of(
     table: @TomlValue, key: StrView, min_ms: i64,
 ) -> Result<Option<i64>, ManifestError>
     let text: StrView = match table.get_field(key)
-        Some(v) => text_of(v, key)?
+        Some(v) => toml_text(v, key)?
         None => return Ok(None)
     match parse_duration_ms(text)
         Some(ms) =>
@@ -799,7 +810,7 @@ fn duration_of(
 
 fn missed_of(table: @TomlValue) -> Result<MissedRun, ManifestError>
     let word: StrView = match table.get_field("missed")
-        Some(v) => text_of(v, "missed")?
+        Some(v) => toml_text(v, "missed")?
         None => return Ok(MissedRun.Run)
     match word
         "run" => Ok(MissedRun.Run)
@@ -808,9 +819,9 @@ fn missed_of(table: @TomlValue) -> Result<MissedRun, ManifestError>
 
 # A service is restarted on a failure unless it says otherwise, a one-shot
 # never.
-fn restart_of(doc: @TomlDocument, kind: ServiceKind) -> Result<RestartPolicy, ManifestError>
+pub fn restart_of(doc: @TomlDocument, kind: ServiceKind) -> Result<RestartPolicy, ManifestError>
     let word: StrView = match doc.get("restart")
-        Some(v) => text_of(v, "restart")?
+        Some(v) => toml_text(v, "restart")?
         None =>
             return match kind
                 Service => Ok(RestartPolicy.OnFailure)
@@ -825,7 +836,7 @@ fn restart_of(doc: @TomlDocument, kind: ServiceKind) -> Result<RestartPolicy, Ma
 
 fn swap_of(doc: @TomlDocument) -> Result<SwapMode, ManifestError>
     let word: StrView = match doc.get("swap")
-        Some(v) => text_of(v, "swap")?
+        Some(v) => toml_text(v, "swap")?
         None => return Ok(SwapMode.Live)
     match word
         "live" => Ok(SwapMode.Live)
@@ -835,7 +846,7 @@ fn swap_of(doc: @TomlDocument) -> Result<SwapMode, ManifestError>
 
 fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
     let word: StrView = match doc.get("managed")
-        Some(v) => text_of(v, "managed")?
+        Some(v) => toml_text(v, "managed")?
         None => return Ok(Managed.Supervisor)
     if word.eq("supervisor")
         return Ok(Managed.Supervisor)
@@ -847,7 +858,7 @@ fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
 # write on a running machine never gives it.
 fn cpu_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<CpuShare, ManifestError>
     let word: StrView = match doc.get("cpu")
-        Some(v) => text_of(v, "cpu")?
+        Some(v) => toml_text(v, "cpu")?
         None => return Ok(CpuShare.Any)
     if word.eq("any")
         return Ok(CpuShare.Any)
@@ -864,7 +875,7 @@ const MIB: u64 = 1024 * 1024
 const PROCS_MAX_MAX: i64 = 512
 const HEALTH_MS_DEFAULT: i64 = 5000
 pub const HEALTH_MS_MAX: i64 = 600000
-const DRAIN_MS_DEFAULT: i64 = 2000
+pub const DRAIN_MS_DEFAULT: i64 = 2000
 pub const DRAIN_MS_MAX: i64 = 600000
 # The bounds of log_kib.
 const LOG_KIB_MIN: i64 = 64
@@ -878,7 +889,7 @@ pub const ACTIVATE_LIMIT_MS: i64 = 5000
 pub const OVERLAP_DRAIN_MS_MAX: i64 = 5000
 
 # memory_mib, cpu_weight and procs_max, each absent for no limit.
-fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
+pub fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
     var limits: JobLimits = JobLimits.none()
     match integer_in(doc, "memory_mib", MEMORY_MIB_MIN, 1 << 40)?
         Some(mib) => limits = limits.with_mem_max(mib as u64 * MIB)
@@ -893,13 +904,13 @@ fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
 
 # How long a service with a control page has to say Ready, or a one-shot may
 # run: 0, its default, for no limit.
-fn health_ms_of(doc: @TomlDocument, kind: ServiceKind) -> Result<i64, ManifestError>
+pub fn health_ms_of(doc: @TomlDocument, kind: ServiceKind) -> Result<i64, ManifestError>
     match kind
         Service => Ok(integer_in(doc, "health_ms", 1, HEALTH_MS_MAX)?.unwrap_or(HEALTH_MS_DEFAULT))
         OneShot => Ok(integer_in(doc, "health_ms", 0, HEALTH_MS_MAX)?.unwrap_or(0))
 
 # The integer at `key`, from `lo` to `hi`; None when absent.
-fn integer_in(
+pub fn integer_in(
     doc: @TomlDocument, key: StrView, lo: i64, hi: i64,
 ) -> Result<Option<i64>, ManifestError>
     let v: @TomlValue = match doc.get(key)
@@ -937,13 +948,13 @@ fn caps_of(
     Ok(caps)
 
 # The text a cap table must have at `key`.
-fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
+pub fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
     match table.get_field(key)
-        Some(v) => text_of(v, key)
+        Some(v) => toml_text(v, key)
         None => Err(ManifestError.Missing(key))
 
 # UnknownKey for a key of `table` that is not one of `keys`.
-fn only_keys(table: @TomlValue, keys: [StrView]) -> Result<(), ManifestError>
+pub fn only_keys(table: @TomlValue, keys: [StrView]) -> Result<(), ManifestError>
     let fields: Span<TomlEntry> = table.fields()
     for i in 0..fields.len
         let key: StrView = fields[i].key.as_view()
@@ -1006,7 +1017,7 @@ fn connect_bit(name: StrView, word: StrView) -> Option<u32>
 fn device_scope(table: @TomlValue) -> Result<DeviceScope, ManifestError>
     let class: Option<@TomlValue> = table.get_field("class")
     let address: StrView = match table.get_field("address")
-        Some(v) => text_of(v, "address")?
+        Some(v) => toml_text(v, "address")?
         None => return device_class(class)
     if class.is_some()
         return Err(ManifestError.ClassAndAddress)
@@ -1017,7 +1028,7 @@ fn device_scope(table: @TomlValue) -> Result<DeviceScope, ManifestError>
 # The class `value` names, or DEFAULT_DEVICE_CLASS when there is none.
 fn device_class(value: Option<@TomlValue>) -> Result<DeviceScope, ManifestError>
     let word: StrView = match value
-        Some(v) => text_of(v, "class")?
+        Some(v) => toml_text(v, "class")?
         None => return Ok(DeviceScope.Class(DEFAULT_DEVICE_CLASS))
     match DeviceClass.named(word)
         Some(class) => Ok(DeviceScope.Class(class))
@@ -1058,14 +1069,14 @@ fn namespace_path_ok(table: @TomlValue) -> Result<(), ManifestError>
     Ok(())
 
 # The words of a cap's `rights` array, none when it has none.
-fn right_words(table: @TomlValue) -> Result<Vec<StrView>, ManifestError>
+pub fn right_words(table: @TomlValue) -> Result<Vec<StrView>, ManifestError>
     var words: Vec<StrView> = vec_new<StrView>()
     let v: @TomlValue = match table.get_field("rights")
         Some(found) => found
         None => return Ok(words)
     let items: Span<TomlValue> = v.items()
     for i in 0..items.len
-        words.push(text_of(@items[i], "rights")?)
+        words.push(toml_text(@items[i], "rights")?)
     Ok(words)
 
 # The rights a cap's `rights` array names, or 0 for none.
@@ -1093,7 +1104,7 @@ fn right_bit(kind: CapKind, word: StrView) -> Result<u32, ManifestError>
         Some(bit) => Ok(bit)
         None => Err(ManifestError.UnknownRight(kind.word(), string_from(word)))
 
-fn bit_named(table: [RightWord], word: StrView) -> Option<u32>
+pub fn bit_named(table: [RightWord], word: StrView) -> Option<u32>
     for r in table
         if r.word.eq(word)
             return Some(r.bit)

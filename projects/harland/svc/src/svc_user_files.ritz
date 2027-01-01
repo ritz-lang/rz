@@ -1,0 +1,328 @@
+# svc_user_files: the files of an account's user services
+# (docs/SUPERVISOR.md 22.1, 22.5), which svcd reads and writes for it:
+#
+#     HOME/.config/services/NAME.toml     a service's manifest, the account's own
+#     HOME/.config/services/NAME.state    whether it starts at the first login
+#     HOME/.local/state/services/NAME.log what its last runs printed
+#     /var/log/svc-users/ID/NAME.log      the same of a service that starts at boot
+#     RUN/NAME.state                      whether it starts, until reboot
+#     KEPT/NAME/manifest, KEPT/NAME/exec  svcd's copy of a service that starts
+#                                         at boot, whose home is locked then
+#
+# RUN and KEPT are svcd's own. The account writes everything in its home, and
+# svcd holds the whole tree, so svcd opens each file there below the home's
+# own directory, following no link (ritzlib.confined), and reads no more of
+# it than its limit.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd {
+    Fd, O_APPEND, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_WRONLY, Stat, fd_open,
+}
+import ritzlib.fs {
+    DirIter, dir_adopt, list_dir, mkdir_all_mode, mode_is_file, path_join, read_file,
+    read_file_bytes_capped, remove_dir_all, rename, unlink, write_file, write_file_bytes_mode,
+}
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import svc_abi.svc_admin { MANIFEST_SUFFIX, is_manifest_name }
+import svc_enabled { Enabled, record_text }
+import svc_store { Lasting }
+import svc_trust { MAX_BINARY_BYTES }
+
+const KEPT_ROOT: StrView = "/var/lib/svcd/users"
+const RUN_ROOT: StrView = "/run/svcd/users"
+const BOOT_LOGS_ROOT: StrView = "/var/log/svc-users"
+const SERVICES_DIR: StrView = ".config/services"
+const LOGS_DIR: StrView = ".local/state/services"
+const RECORD_SUFFIX: StrView = ".state"
+const LOG_SUFFIX: StrView = ".log"
+const KEPT_MANIFEST: StrView = "manifest"
+const KEPT_BINARY: StrView = "exec"
+const NEW_SUFFIX: StrView = ".new"
+const MANIFEST_BYTES_MAX: i64 = 65536
+const RECORD_BYTES_MAX: i64 = 4096
+# A service's log starts over once it is this long, as the service starts.
+const LOG_BYTES_MAX: i64 = 1048576
+const PRIVATE_DIR_MODE: i32 = 448       # 0700
+const HOME_FILE_MODE: i32 = 420         # 0644
+const HOME_DIR_MODE: i32 = 493          # 0755
+const LOG_MODE: i32 = 384               # 0600
+const EXEC_MODE: i32 = 448              # 0700
+
+# Why svcd did not read or write one of an account's files.
+pub enum UserFileError
+    NoRoot(Errno)               # the directory it is below can't be opened: a locked home
+    Refused(ConfineError)       # a link, a missing file, ...
+    NotFile                     # a directory, or something that is no file
+    TooLong(i64)                # past this many bytes
+    Io(Errno)
+
+# Where a run's output goes.
+pub struct LogFile
+    root: String                # the directory of svcd's or of the home that `dir` stays in
+    dir: String
+    path: String
+
+impl UserFileError
+    pub fn describe(self: @UserFileError) -> String
+        var out: String = string_new()
+        match *self
+            NoRoot(e) => format_into(@&out, "its directory can't be opened ({e.name()})")
+            Refused(e) => out = e.describe()
+            NotFile => out.push_str("not a file")
+            TooLong(max) => format_into(@&out, "longer than {max} bytes")
+            Io(e) => out.push_str(e.message())
+        out
+
+    # Whether there is just no such file.
+    pub fn is_missing(self: @UserFileError) -> bool
+        match *self
+            Refused(e) =>
+                match e
+                    Io(errno) => is_no_entry(errno)
+                    _ => false
+            Io(errno) => is_no_entry(errno)
+            NoRoot(_) => false
+            NotFile => false
+            TooLong(_) => false
+
+fn is_no_entry(e: Errno) -> bool
+    match e
+        NoEnt => true
+        _ => false
+
+# A service svcd keeps a copy of, to start with its home locked.
+pub struct Kept
+    manifest: String            # its text
+    binary: Vec<u8>
+
+# Where one account's files are.
+pub struct UserFiles
+    home: String
+    run: String                 # svcd's records of it until reboot
+    kept: String                # svcd's copies of its boot services
+    boot_logs: String
+
+impl UserFiles
+    # The files of the account numbered `id` whose home is `home`.
+    pub fn of(id: u32, home: StrView) -> UserFiles
+        UserFiles.under("", id, home)
+
+    # Those files below the directory `root`: empty for the machine's own.
+    pub fn under(root: StrView, id: u32, home: StrView) -> UserFiles
+        UserFiles {
+            home: format_place(root, home), run: account_dir(root, RUN_ROOT, id),
+            kept: account_dir(root, KEPT_ROOT, id),
+            boot_logs: account_dir(root, BOOT_LOGS_ROOT, id),
+        }
+
+    # The names of the services the account has manifests of, in no order;
+    # none when it has no directory of them.
+    pub fn names(self: @UserFiles) -> Result<Vec<String>, UserFileError>
+        var names: Vec<String> = vec_new<String>()
+        let root: ConfinedRoot = opened(self.home.as_view())?
+        let dir: Fd = match root.open_file(SERVICES_DIR, O_RDONLY | O_DIRECTORY)
+            Ok(fd) => fd
+            Err(e) =>
+                let why = UserFileError.Refused(e)
+                return if why.is_missing() then Ok(names) else Err(why)
+        var entries: DirIter = match dir_adopt(dir.raw())
+            Ok(d) => d
+            Err(e) => return Err(UserFileError.Io(e))
+        loop
+            let file: StrView = match entries.next_entry()
+                Some(entry) => entry.name
+                None => return Ok(names)
+            if file.ends_with(MANIFEST_SUFFIX)
+                let name: StrView = file.take(file.len - MANIFEST_SUFFIX.len)
+                if is_manifest_name(name)
+                    names.push(string_from(name))
+
+    # The text of the manifest of `name`.
+    pub fn manifest(self: @UserFiles, name: StrView) -> Result<String, UserFileError>
+        let path: String = beside(SERVICES_DIR, name, MANIFEST_SUFFIX)
+        text_below(self.home.as_view(), path.as_view(), MANIFEST_BYTES_MAX)
+
+    # Whether `name` starts at the account's first login after a boot: as
+    # svcd's record until reboot says, else the one in the home, else as its
+    # manifest does, `by_default`.
+    pub fn enabled(self: @UserFiles, name: StrView, by_default: bool) -> Enabled
+        let this_boot: String = beside(self.run.as_view(), name, RECORD_SUFFIX)
+        match read_file(this_boot.as_view())
+            Ok(text) => return Enabled.by_record(text.as_view(), ConfigLayer.Temporary)
+            Err(e) =>
+                if not is_no_entry(e)
+                    return Enabled.unreadable(string_from(e.name()))
+        let path: String = beside(SERVICES_DIR, name, RECORD_SUFFIX)
+        match text_below(self.home.as_view(), path.as_view(), RECORD_BYTES_MAX)
+            Ok(text) => Enabled.by_record(text.as_view(), ConfigLayer.Unlayered)
+            Err(e) =>
+                if e.is_missing()
+                    return Enabled.by_default(by_default)
+                Enabled.unreadable(e.describe())
+
+    # Record whether `name` starts at the first login. A lasting record takes
+    # the place of one until reboot, which would hide it.
+    pub fn record(
+        self: @UserFiles, name: StrView, on: bool, lasting: Lasting,
+    ) -> Result<(), UserFileError>
+        let this_boot: String = beside(self.run.as_view(), name, RECORD_SUFFIX)
+        match lasting
+            UntilReboot =>
+                made(mkdir_all_mode(self.run.as_view(), PRIVATE_DIR_MODE))?
+                made(write_file(this_boot.as_view(), record_text(on)))?
+                Ok(())
+            Always =>
+                let root: ConfinedRoot = opened(self.home.as_view())?
+                let path: String = beside(SERVICES_DIR, name, RECORD_SUFFIX)
+                var file: Fd = within(root.create(path.as_view(), HOME_FILE_MODE))?
+                defer file.close_quiet()
+                made(file.write_str(record_text(on)))?
+                gone(unlink(this_boot.as_view()))
+
+    # The log a run of `name` goes to, made and not too long, which no link
+    # led to.
+    pub fn log_in_home(self: @UserFiles, name: StrView) -> Result<LogFile, UserFileError>
+        let root: ConfinedRoot = opened(self.home.as_view())?
+        within(root.mkdir_all(LOGS_DIR, HOME_DIR_MODE))?
+        let path: String = beside(LOGS_DIR, name, LOG_SUFFIX)
+        let flags: i32 = O_WRONLY | O_APPEND | O_NONBLOCK
+        let log: Fd = match root.open_file(path.as_view(), flags)
+            Ok(fd) => fd
+            Err(e) =>
+                let why = UserFileError.Refused(e)
+                if not why.is_missing()
+                    return Err(why)
+                within(root.create_new(path.as_view(), HOME_FILE_MODE))?
+        start_over(log)?
+        Ok(LogFile {
+            root: self.home.clone(), dir: path_join(self.home.as_view(), LOGS_DIR),
+            path: path_join(self.home.as_view(), path.as_view()),
+        })
+
+    # The log a run of `name`, a service that starts at boot, goes to: its
+    # home may be locked.
+    pub fn boot_log(self: @UserFiles, name: StrView) -> Result<LogFile, UserFileError>
+        made(mkdir_all_mode(self.boot_logs.as_view(), PRIVATE_DIR_MODE))?
+        let path: String = beside(self.boot_logs.as_view(), name, LOG_SUFFIX)
+        let log: Fd = made(fd_open(path.as_view(), O_WRONLY | O_APPEND | O_CREAT, LOG_MODE))?
+        start_over(log)?
+        Ok(LogFile { root: self.boot_logs.clone(), dir: self.boot_logs.clone(), path: path })
+
+    # The names of the services svcd keeps to start at boot.
+    pub fn kept_names(self: @UserFiles) -> Vec<String>
+        match list_dir(self.kept.as_view())
+            Ok(names) => names
+            Err(_) => vec_new<String>()     # it keeps none, or no pool holds them
+
+    # svcd's copy of `name`.
+    pub fn read_kept(self: @UserFiles, name: StrView) -> Result<Kept, UserFileError>
+        let dir: String = path_join(self.kept.as_view(), name)
+        let manifest: String = path_join(dir.as_view(), KEPT_MANIFEST)
+        let binary: String = path_join(dir.as_view(), KEPT_BINARY)
+        let text: String = made(read_file(manifest.as_view()))?
+        let bytes: Vec<u8> = made(read_file_bytes_capped(binary.as_view(), MAX_BINARY_BYTES))?
+        Ok(Kept { manifest: text, binary: bytes })
+
+    # Keep a copy of `name`, in place of an earlier one. The manifest is
+    # renamed into place last: a copy without one is not started.
+    pub fn keep(self: @UserFiles, name: StrView, copy: @Kept) -> Result<(), UserFileError>
+        self.forget(name)?
+        let dir: String = path_join(self.kept.as_view(), name)
+        made(mkdir_all_mode(dir.as_view(), PRIVATE_DIR_MODE))?
+        let binary: String = path_join(dir.as_view(), KEPT_BINARY)
+        made(write_file_bytes_mode(binary.as_view(), span_from_vec(@copy.binary), EXEC_MODE))?
+        let manifest: String = path_join(dir.as_view(), KEPT_MANIFEST)
+        let fresh: String = beside(dir.as_view(), KEPT_MANIFEST, NEW_SUFFIX)
+        made(write_file(fresh.as_view(), copy.manifest.as_view()))?
+        made(rename(fresh.as_view(), manifest.as_view()))
+
+    # Keep no copy of `name`: it does not start at boot any more.
+    pub fn forget(self: @UserFiles, name: StrView) -> Result<(), UserFileError>
+        let dir: String = path_join(self.kept.as_view(), name)
+        gone(remove_dir_all(dir.as_view()))
+
+# The bytes of the program at `path`, an absolute path at or below `root`,
+# opened below it.
+pub fn read_program(root: StrView, path: StrView) -> Result<Vec<u8>, UserFileError>
+    read_below(root, path, MAX_BINARY_BYTES)
+
+# The same of any file of at most `max` bytes.
+pub fn read_below(root: StrView, path: StrView, max: i64) -> Result<Vec<u8>, UserFileError>
+    let below: StrView = path.skip(root.len).trim_start_byte('/')
+    bytes_below(root, below, max)
+
+# Empty `log` if it is too long, and close it. An Err when it is no file.
+fn start_over(log: Fd) -> Result<(), UserFileError>
+    var file: Fd = log
+    defer file.close_quiet()
+    if checked_length(@file)? > LOG_BYTES_MAX
+        let _ = file.truncate(0)
+    Ok(())
+
+fn format_place(root: StrView, path: StrView) -> String
+    var place: String = string_from(root)
+    place.push_str(path)
+    place
+
+fn account_dir(root: StrView, base: StrView, id: u32) -> String
+    var dir: String = format_place(root, base)
+    format_into(@&dir, "/{id}")
+    dir
+
+# `dir`/`name``suffix`.
+fn beside(dir: StrView, name: StrView, suffix: StrView) -> String
+    var path: String = string_new()
+    format_into(@&path, "{dir}/{name}{suffix}")
+    path
+
+fn opened(root: StrView) -> Result<ConfinedRoot, UserFileError>
+    match confined_root_open(root)
+        Ok(dir) => Ok(dir)
+        Err(e) => Err(UserFileError.NoRoot(e))
+
+fn within<T>(done: Result<T, ConfineError>) -> Result<T, UserFileError>
+    match done
+        Ok(value) => Ok(value)
+        Err(e) => Err(UserFileError.Refused(e))
+
+fn made<T>(done: Result<T, Errno>) -> Result<T, UserFileError>
+    match done
+        Ok(value) => Ok(value)
+        Err(e) => Err(UserFileError.Io(e))
+
+# A removal, done as well when there was nothing to remove.
+fn gone<T>(done: Result<T, Errno>) -> Result<(), UserFileError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => if is_no_entry(e) then Ok(()) else Err(UserFileError.Io(e))
+
+fn text_below(root: StrView, path: StrView, max: i64) -> Result<String, UserFileError>
+    let bytes: Vec<u8> = bytes_below(root, path, max)?
+    Ok(string_from(strview_from_bytes(span_from_vec(@bytes))))
+
+# The file at `path` below `root`, at most `max` bytes. It is opened without
+# waiting, so one that is no file can't hold svcd up.
+fn bytes_below(root: StrView, path: StrView, max: i64) -> Result<Vec<u8>, UserFileError>
+    let dir: ConfinedRoot = opened(root)?
+    var file: Fd = within(dir.open_file(path, O_RDONLY | O_NONBLOCK))?
+    defer file.close_quiet()
+    let length: i64 = checked_length(@file)?
+    if length > max
+        return Err(UserFileError.TooLong(max))
+    var bytes: Vec<u8> = vec_zeroed<u8>(length)
+    let got: i64 = made(file.read_full(span_from_vec(@bytes)))?
+    bytes.truncate(got)
+    Ok(bytes)
+
+fn checked_length(file: @Fd) -> Result<i64, UserFileError>
+    let is: Stat = made(file.stat())?
+    if not mode_is_file(is.type_mode())
+        return Err(UserFileError.NotFile)
+    Ok(is.byte_size())

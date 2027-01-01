@@ -6,7 +6,9 @@
 # system's services is lent DATASET too, and the svcd sshd runs under the
 # source of every account grant, for a manifest with `logins = true`. The
 # svcd authd runs under is lent the GPU and AUDIO besides, `users`, the job
-# sessions are made under, and on a display the job its seat runs in. svcd
+# sessions are made under, on a display the job its seat runs in, and where
+# users have services of their own what authd gives each session to reach
+# them. The system's is lent `services`, the job those run under. svcd
 # reads every manifest in /etc/services, or in the directory its one
 # argument names (src/svc_manifest.ritz), and starts each service in a job
 # of its own under `system`, with exactly the capabilities its manifest
@@ -44,7 +46,7 @@
 # row with no Pong are a crash too (src/svc_health.ritz). Any other service
 # is ready once its program runs.
 #
-# svcd serves `svcd.admin` (src/svc_admin.ritz, src/svcd_admin.ritz) and
+# svcd serves `svcd.admin` (svc_abi/src/svc_admin.ritz, src/svcd_admin.ritz) and
 # carries out the requests `svc` sends there one at a time. A client needs a
 # capability to connect, and the right its request takes in it. The next
 # change to a service waits for the one under way. A rehearsal
@@ -91,6 +93,16 @@
 # still going is skipped, and one missed while the machine was off
 # (src/svcd_timers.ritz) runs once the boot's services have settled, one
 # timer at a time.
+# svcd supervises each account's own services too (docs/SUPERVISOR.md 22):
+# a UserSet of those that start at its login and one of those that start at
+# boot, each with a job of its own under `services`. authd tells it of accounts
+# and sessions; `svc --user` reaches the services of the account whose
+# session asks. Each capability of one is cut from svcd's own once
+# src/svc_user_check.ritz finds a session of the account has as much.
+#
+# A signed service that a request proposes is pending until it is approved
+# (src/svc_install.ritz), and is then written to the pool and supervised
+# (21.5); its files' signature is checked again at each of its starts.
 #
 # Once every service has been up for a while (src/svc_ready.ritz) a svcd
 # holding DATASET tells the kernel that this boot came up, so the next one
@@ -104,7 +116,8 @@
 
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.cap {
-    CapHandle, seed_of_object, seed_of_type, nth_seed_of_type, CAP_RIGHT_GRANT,
+    CapHandle, seed_of_object, seed_of_type, CAP_RIGHT_CREATE,
+    CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT, CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
     CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
     CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI, CAP_TYPE_GPU,
     CAP_TYPE_AUDIO,
@@ -114,7 +127,8 @@ import ritzlib.command { Child, Command, command }
 import ritzlib.config { LayeredConfig, config_names, config_read_layered }
 import ritzlib.dataset { dataset_ready }
 import ritzlib.errno { Errno }
-import ritzlib.fs { path_join, read_file, read_file_capped }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { path_join, read_file, read_file_capped, sync }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Client, Watch }
@@ -122,13 +136,14 @@ import ritzlib.service { service_handover, service_narrow, service_serve }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.job {
-    Job, JobUsage, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, job_usage,
+    Job, JobUsage, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, job_of,
+    job_usage,
 }
 import ritzlib.option { Option }
 import ritzlib.ptr { replace_value }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control {
     ADOPT_FLAG, AnswerError, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS,
@@ -138,13 +153,16 @@ import ritzlib.time { duration_ms, now, sleep_ms }
 import ritzlib.tz { TimeZone }
 import pkg_install { Trust }
 import pkg_installed { Installed }
-import svc_admin { MANIFEST_SUFFIX, admin_service }
+import svc_abi.svc_admin {
+    ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX, admin_service, allows,
+    missing_right,
+}
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Managed, Manifest, NameGrant,
     ServiceKind, SwapMode, parse_manifest, services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
-import svc_order { Gate, Graph, graph_new }
+import svc_order { Gate, Graph, graph_new, service_named }
 import svc_ready { Readiness }
 import svc_schedule { Schedule }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
@@ -155,10 +173,14 @@ import svc_status {
     status_body,
 }
 import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
+import svc_abi.svc_mint { APPROVAL_RIGHTS, ELEVATED_RIGHTS }
 import svc_enabled { Enabled }
+import svc_install { Installs, Package, Proposer, installs_new }
+import svc_installed { InstalledFiles }
+import svcd_propose { Reader, read_package }
 import svc_timer { Clocks, Run }
 import svc_packaged { Packaged, packaged }
-import svc_rehearse {
+import svc_abi.svc_rehearse {
     Action, Clearance, EnableAsk, Ledger, Outcome, PackageRef, Request, ledger_new,
 }
 import svc_trust { MAX_BINARY_BYTES, load_installed, load_roots }
@@ -166,29 +188,42 @@ import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
     check_schema, control_new, start_candidate,
 }
+import lib.login_env { SHARED_TMPDIR, login_environment }
+import lib.scratch { scratch_make, scratch_path, scratch_remove }
+import lib.session_notice { Notice, SessionAccount, services_job_body }
+import lib.svcd_line { USER_SERVICES_RIGHTS, user_services_seed }
+import lib.view { Mount, hide_shipped }
+import svc_accounts { Accounts, SessionJobs, accounts_new, forget_ended }
+import svc_records { NoRecord, Records }
+import svc_user_caps { CutFrom, SessionReach }
+import svc_user_check {
+    CheckError, Checked, CheckedCopy, Devices, check_in_home, program_of, session_reach, startable,
+}
+import svc_user_files { Kept, LogFile, UserFileError, UserFiles }
+import svc_user_manifest { Subtree, UserCap, UserManifest, UserStart, parse_user_manifest }
 import svcd_binary {
-    BinaryCopy, BinaryError, checked_copy, drop_copy, make_binary_dir, rehearsal_copy,
-    verified_copy,
+    BinaryCopy, BinaryError, InstalledBuild, checked_copy, drop_copy, installed_build,
+    installed_package, make_binary_dir, rehearsal_copy, user_copy, verified_copy,
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants {
-    SEAT_JOB_RIGHTS, SESSION_DEVICES, SessionCap, SessionDevice, USERS_RIGHTS, session_cap,
-    source_rights,
+    LoginJob, SEAT_JOB_RIGHTS, SERVICES_JOB_RIGHTS, SESSION_DEVICES, SessionCap, SessionDevice,
+    USERS_RIGHTS, login_job_seed, session_cap, source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin {
-    AdminRequest, Callers, answer, answer_quietly, callers_new, refusal_of, send_body,
+    AdminRequest, Ask, Callers, answer, answer_quietly, callers_new, refusal_of, send_body,
 }
 import svc_numbers { Numbers, numbers_new }
 import svc_store {
     EnableStore, Lasting, RecordError, load_numbers, numbers_path, save_numbers, var_is_kept,
 }
-import svcd_mint { Wanted, describe_for, mint_for }
+import svcd_mint { Wanted, describe_for, describe_install_for, mint_for }
 import svcd_runs { JobRuns, job_runs_new }
 import svcd_timers { clocks_at }
-import svc_logs { OWN_LOG, own_log }
-import svcd_logs { Logs, RunOutput, logs_new }
-import svclog_args { lines_to }
+import svc_abi.svc_logs { OWN_LOG, own_log }
+import svcd_logs { Logs, RunOutput, logs_new, logs_none, run_into }
+import svclog_args { SVCLOG_PATH, lines_to }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
@@ -199,9 +234,8 @@ import svcd_overlap {
 # it and passing that on to them, never ending or listing it.
 const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DERIVE
 const EXIT_NO_SYSTEM_JOB: i32 = 2
-# Which of the jobs init seeds svcd with is which, after `system`, the first.
-const USERS_JOB_SEED: i64 = 1
-const SEAT_JOB_SEED: i64 = 2
+# The jobs init lends for logins are seeded after `system`.
+const LOGIN_JOB_SEEDS: i64 = 1
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
 # How often svcd looks at the page of a service for its Ready or its Drained.
@@ -213,6 +247,8 @@ struct Holdings
     system: Job
     users: Option<CapHandle>    # the job login sessions run under: lent by init, held by init
     seat: Option<CapHandle>     # the job a display's seat runs in, lent on a display alone
+    services: Option<CapHandle> # the job users' own services run under, lent where svcd runs them
+    user_services: Option<CapHandle>    # asks for a caller's own services, for authd to pass on
     namespace: Option<CapHandle>
     channel: Option<CapHandle>
     resolver: Option<CapHandle>
@@ -257,6 +293,8 @@ enum SeedKind
     Device(SessionDevice)       # what every session may have (`logins = true`)
     Users                       # the job sessions are made under (`logins = true`)
     Seat                        # the job a display's seat runs in (`logins = true`)
+    ServicesJob                 # the job users' own services run under (`logins = true`)
+    UserServices                # asking for a caller's own services (`logins = true`)
 
 impl SeedKind
     fn word(self: SeedKind) -> StrView
@@ -266,6 +304,8 @@ impl SeedKind
             Device(device) => device.word()
             Users => "users"
             Seat => "seat job"
+            ServicesJob => "services job"
+            UserServices => "user services"
 
 # Why a service did not start.
 enum StartError
@@ -278,6 +318,9 @@ enum StartError
     Limits(Errno)               # the kernel refused the manifest's limits on its job
     Spawn(Errno)                # the program did not start
     Control(Errno)              # no control page for it
+    NotAllowed(String)          # a user service its account may not have, or can't be read
+    NotCopied(String)           # svcd could not copy a user service's program
+    NoLog(String)               # a user service has nowhere to print to
 
 impl StartError
     # The start can't succeed on a retry: the manifest asks for too much.
@@ -292,6 +335,9 @@ impl StartError
             Limits(_) => true
             Spawn(_) => false
             Control(_) => false
+            NotAllowed(_) => true
+            NotCopied(_) => false
+            NoLog(_) => true
 
     fn describe(self: @StartError) -> String
         var out: String = string_new()
@@ -307,6 +353,9 @@ impl StartError
             Limits(e) => format_into(@&out, "its job refused its limits: {e.name()}")
             Spawn(e) => format_into(@&out, "did not start: {e.name()}")
             Control(e) => format_into(@&out, "no control page: {e.name()}")
+            NotAllowed(why) => out.push_str(why.as_view())
+            NotCopied(why) => out.push_str(why.as_view())
+            NoLog(e) => format_into(@&out, "no log: {e.as_view()}")
         out
 
 # How a program of a service starts.
@@ -320,6 +369,7 @@ enum Role
 struct Build
     binary: Option<String>
     manifest: Manifest
+    installed: bool             # with no binary: `svc install`'s, checked at each start
 
 impl Build
     fn program(self: @Build) -> StrView
@@ -377,6 +427,8 @@ struct Service
     ping_seq: u32               # the request whose answer is the last Ping's Pong
     watch: WatchWindow          # after a swap: a failure rolls back
     runs: JobRuns               # a one-shot's, and its timer
+    user: Option<UserRun>       # an account's own; None for the system's
+    collectors: Vec<Child>      # of a user's: what still writes its runs' logs
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -657,6 +709,56 @@ impl Service
                 print("[svcd] lost {self.name()} (errno {e.code()})\n")
                 self.on_exit(EXIT_LOST, now_ms)
 
+    # Start the service's own program: a user's once its files have been
+    # read and checked again, from the manifest they hold now.
+    fn start_first(
+        self: @&Service, holdings: @Holdings, logs: @&Logs,
+    ) -> Result<Running, StartError>
+        let launch: UserLaunch = match @self.user
+            Some(user) => user.prepare(self.name())?
+            None => return self.start_system(holdings, logs)
+        self.current.manifest = launch.manifest.clone()
+        let copy: String = launch.program.clone()
+        var lines: Pipe = match pipe()
+            Ok(p) => p
+            Err(e) => return Err(StartError.NoLog(string_from(e.message())))
+        var output: RunOutput = run_into(lines.write)
+        let collector: Result<Child, StartError> = collect(@launch.log, holdings, @lines.read)
+        lines.read.close_quiet()
+        match collector
+            Ok(child) => self.collectors.push(child)
+            Err(e) =>
+                output.close()
+                drop_copy(copy.as_view())
+                return Err(e)
+        let program: StrView = copy.as_view()
+        let started = start_service(
+            holdings, self.manifest(), program, Role.First, @output, Some(@launch),
+        )
+        drop_copy(copy.as_view())
+        output.close()
+        started
+
+    # Start the service's program: an installed one's from its files once
+    # their signature is checked again, with the manifest it signs.
+    fn start_system(
+        self: @&Service, holdings: @Holdings, logs: @&Logs,
+    ) -> Result<Running, StartError>
+        if not self.current.installed or self.current.binary.is_some()
+            return start_logged(holdings, logs, self.manifest(), self.program(), Role.First)
+        let build: InstalledBuild = self.checked_install()?
+        self.current.manifest = build.manifest.clone()
+        let copy: StrView = build.copy.path.as_view()
+        let started = start_logged(holdings, logs, self.manifest(), copy, Role.First)
+        drop_copy(copy)
+        started
+
+    fn checked_install(self: @Service) -> Result<InstalledBuild, StartError>
+        let files = InstalledFiles.system()
+        match installed_build(@files, self.name())
+            Ok(build) => Ok(build)
+            Err(why) => Err(StartError.NotAllowed(why))
+
     # Start the program. A service with a control page is ready once it
     # says so there; any other once it runs. A one-shot is never ready.
     fn launch(self: @&Service, holdings: @Holdings, logs: @&Logs, now_ms: i64)
@@ -664,7 +766,7 @@ impl Service
         self.take_staged()
         if self.is_one_shot()
             self.runs.begin(self.name(), now_ms)
-        match start_service(holdings, logs, self.manifest(), self.program(), Role.First)
+        match self.start_first(holdings, logs)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
@@ -935,7 +1037,7 @@ impl Seed
                     Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
             Device(_) => self.source.narrow(rights)
-            Users | Seat => self.source.narrow(rights)
+            Users | Seat | ServicesJob | UserServices => self.source.narrow(rights)
 
 # The manifest's caps, each matched to the handle svcd gives it from, then
 # for a service that starts logins what its LoginService is lent: the
@@ -979,13 +1081,35 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             Some(source) =>
                 seeds.push(Seed { kind: SeedKind.Seat, source: source, rights: SEAT_JOB_RIGHTS })
             None => pass
+    if service.lends_user_services()
+        match holdings.services
+            Some(source) =>
+                let rights: u32 = SERVICES_JOB_RIGHTS
+                seeds.push(Seed { kind: SeedKind.ServicesJob, source: source, rights: rights })
+            None => pass
+        match holdings.user_services
+            Some(source) =>
+                let rights: u32 = USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE
+                seeds.push(Seed { kind: SeedKind.UserServices, source: source, rights: rights })
+            None => pass
     Ok(seeds)
 
-# Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
-# new job under `system` with exactly the capabilities the manifest lists,
-# writing to a log of its own.
-fn start_service(
+# Start a system service as start_service does, writing to a log of its own,
+# whose collector ends once the last program holding it has.
+fn start_logged(
     holdings: @Holdings, logs: @&Logs, manifest: @Manifest, program: StrView, role: Role,
+) -> Result<Running, StartError>
+    var output: RunOutput = logs.begin_run(manifest.name.as_view(), manifest.log_kib)
+    let started = start_service(holdings, manifest, program, role, @output, None)
+    output.close()
+    started
+
+# Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
+# new job under `system` with exactly the capabilities the manifest lists:
+# for a user service, those `user` was cut. It writes to `output`.
+fn start_service(
+    holdings: @Holdings, manifest: @Manifest, program: StrView, role: Role, output: @RunOutput,
+    user: Option<@UserLaunch>,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     if manifest.names.len() > 0 and holdings.service.is_none()
@@ -1006,12 +1130,12 @@ fn start_service(
                 end_job(@job, manifest.name.as_view())
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
-    var output: RunOutput = logs.begin_run(manifest.name.as_view(), manifest.log_kib)
-    let spawned = match names_into(holdings, manifest, @&narrowed)
-        Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, @output, @&narrowed)
+    let made = match user
+        Some(launch) => launch.caps_into(holdings, @&narrowed)
+        None => names_into(holdings, manifest, @&narrowed)
+    let spawned = match made
+        Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, output, @&narrowed, user)
         Err(e) => Err(e)
-    # Its collector ends once the last program holding it has.
-    output.close()
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
@@ -1049,6 +1173,7 @@ fn names_into(
 fn spawn_into(
     job: @Job, manifest: @Manifest, program: StrView, role: Role, seeds: @Vec<Seed>,
     control: @Option<ControlShm>, output: @RunOutput, narrowed: @&Vec<CapHandle>,
+    user: Option<@UserLaunch>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(program)
@@ -1073,6 +1198,14 @@ fn spawn_into(
     cmd.in_job(job)
     cmd.exact_caps()
     output.give(@&cmd)
+    var env: Vec<StrView> = vec_new<StrView>()
+    match user
+        Some(launch) =>
+            for i in 0..launch.env.len()
+                env.push(launch.env[i].as_view())
+            cmd.environment(span_from_vec<StrView>(@env))
+            cmd.current_dir(launch.dir.as_view())
+        None => pass
     # A swap's successor is marked, so the kernel homes it off the BSP, on
     # the CPU it keeps for the device the successor takes when there is one:
     # on the BSP, the next swap's Freeze would wait behind everything CPU 0
@@ -1188,9 +1321,11 @@ struct Supervisor
     holdings: Holdings
     logs: Logs
     graph: Graph
+    kernel: Vec<Manifest>       # of the services the kernel runs
+    dir: String                 # its manifests'; empty for an account's
     services: Vec<Service>
     numbers: Numbers            # what a grant word for one service names it by
-    enables: EnableStore        # the records of which start at boot
+    enables: Records            # which start without being asked
     starts: Vec<StartUnderway>
     stops: Vec<StopUnderway>
     zone: TimeZone              # the machine's, as svcd starts: a calendar's times are in it
@@ -1202,11 +1337,13 @@ struct Supervisor
 fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
     var found: Manifests = load_manifests(dir)
     let graph: Graph = graph_new(@found.supervised, @found.kernel)
-    let enables = EnableStore.system(dir)
+    let enables = Records.Etc(EnableStore.system(dir))
+    let files = InstalledFiles.system()
     var services: Vec<Service> = vec_new<Service>()
     while found.supervised.len() > 0
         let i: i64 = services.len()
         var service: Service = service_new(found.supervised.remove(0), @enables)
+        service.current.installed = files.has(service.name())
         let missing: [String] = graph.missing_wants(i)
         for m in 0..missing.len
             let wanted: StrView = missing[m].as_view()
@@ -1224,7 +1361,8 @@ fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
                     service.step(Event.Start(0), 0)
         services.push(service)
     var sup = Supervisor {
-        holdings: holdings, logs: logs, graph: graph, services: services, numbers: numbers_new(),
+        holdings: holdings, logs: logs, graph: graph, kernel: found.kernel, dir: string_from(dir),
+        services: services, numbers: numbers_new(),
         enables: enables, starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
         zone: local_zone(), catching_up: None,
     }
@@ -1249,7 +1387,8 @@ impl Supervisor
     # Give each service its number: the one an earlier svcd of this boot
     # kept in `dir`'s file, or a new one. When that file can't be read no
     # service has one, so a right on one service is a right on none.
-    fn number_services(self: @&Supervisor, dir: StrView)
+    fn number_services(self: @&Supervisor)
+        let dir: StrView = self.dir.as_view()
         if not dir.starts_with("/")
             return
         let path: String = numbers_path(dir)
@@ -1260,9 +1399,44 @@ impl Supervisor
                 return
         for i in 0..self.services.len()
             let _ = self.numbers.assign(self.services[i].name())
+        self.keep_numbers()
+
+    fn keep_numbers(self: @Supervisor)
+        let path: String = numbers_path(self.dir.as_view())
         match save_numbers(path.as_view(), @self.numbers)
             Ok(_) => pass
             Err(e) => print("[svcd] could not keep {path.as_view()}: {e.name()}\n")
+
+    # The graph with service `manifest` too, once it can start in it and no
+    # service that runs is stopped by it. Why not, otherwise.
+    fn graph_with(self: @Supervisor, manifest: @Manifest) -> Result<Graph, String>
+        var all: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..self.services.len()
+            all.push(self.services[i].manifest().clone())
+        all.push(manifest.clone())
+        let graph: Graph = graph_new(@all, @self.kernel)
+        match graph.fault(all.len() - 1)
+            Some(fault) => return Err(fault.describe())
+            None => pass
+        for i in 0..self.services.len()
+            if is_going(self.services[i].state) and graph.fault(i).is_some()
+                var why: String = string_new()
+                format_into(@&why, "with it {self.services[i].name()} could not start again")
+                return Err(why)
+        Ok(graph)
+
+    # Whether a service has the name `name`, the kernel's too.
+    fn is_known(self: @Supervisor, name: StrView) -> bool
+        self.find(name).is_some() or service_named(@self.kernel, name).is_some()
+
+    # Supervise the installed service `manifest`, `graph` the one with it.
+    fn take_in(self: @&Supervisor, manifest: Manifest, graph: Graph)
+        var service: Service = service_new(manifest, @self.enables)
+        service.current.installed = true
+        self.services.push(service)
+        self.graph = graph
+        for i in 0..self.services.len()
+            self.services[i].settle_fault(self.graph.fault(i).is_some())
 
     fn states(self: @Supervisor) -> Vec<State>
         var states: Vec<State> = vec_new<State>()
@@ -1361,9 +1535,12 @@ impl Supervisor
                     let _ = self.start_inactive(i, 0)
                 Inactive | Listening | Starting | Ready | Stopping | Failed => pass
 
-    # Have the logs keep a record of service `i`'s crash, if it had one.
+    # Have the logs keep a record of service `i`'s crash, if it had one. A
+    # user's leaves none: the system's records are not the account's to fill.
     fn log_crash(self: @&Supervisor, i: i64)
         let service: @&Service = @&self.services[i]
+        if service.user.is_some()
+            return
         match replace_value<Option<i64>>(@&service.crashed_run, None)
             Some(run) =>
                 match service.last_exit
@@ -1620,18 +1797,18 @@ impl Supervisor
     fn list(self: @Supervisor, now_ms: i64) -> String
         var out: String = string_new()
         for i in 0..self.services.len()
-            let service: @Service = @self.services[i]
-            let line: String = list_line(
-                service.name(), service.state.word(), @service.enabled, now_ms - service.since_ms,
-            )
-            out.push_str(line.as_view())
+            out.push_str(self.list_line_of(i, now_ms).as_view())
         out
+
+    fn list_line_of(self: @Supervisor, at: i64, now_ms: i64) -> String
+        let service: @Service = @self.services[at]
+        list_line(service.name(), service.state.word(), @service.enabled, now_ms - service.since_ms)
 
     # Record whether service `at` starts at boot: what was done, for the
     # verdict.
     fn record_enabled(
         self: @&Supervisor, at: i64, on: bool, lasting: Lasting,
-    ) -> Result<String, RecordError>
+    ) -> Result<String, NoRecord>
         let name: StrView = self.graph.name(at)
         self.enables.record(name, on, lasting)?
         let by_default: bool = self.services[at].manifest().enabled
@@ -1639,6 +1816,10 @@ impl Supervisor
         let lasts: bool = match lasting
             UntilReboot => false
             Always => var_is_kept()
+        if lasts
+            match sync()
+                Ok(_) => pass
+                Err(e) => return Err(NoRecord.Etc(RecordError.Write(e)))
         var done: String = string_new()
         format_into(@&done, "{name} is {self.services[at].enabled.word()}")
         if not lasts
@@ -1663,12 +1844,13 @@ struct Trial
 struct Desk
     services_dir: StrView
     callers: Callers
+    installs: Installs
     ledger: Ledger
     trials: Vec<Trial>
 
 # Move the requests on: the starts and stops under way, then the rehearsal in
 # flight or the next request.
-fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
+fn serve_requests(desk: @&Desk, sup: @&Supervisor, users: @&Users, now_ms: i64)
     sup.carry_on(now_ms)
     if desk.trials.len() > 0
         let ended: Option<Finish> = desk.trials[0].candidate.poll(now_ms)
@@ -1680,30 +1862,44 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
         return
     let busy: Vec<String> = sup.busy()
     match desk.callers.next(@busy)
-        Some(asked) => serve(desk, sup, asked, now_ms)
+        Some(asked) => serve(desk, sup, users, asked, now_ms)
         None => return
     # So a stop with nothing to wait for is answered now.
     sup.carry_on(now_ms)
 
 # Carry out `asked`, or begin to, if its caller may ask it.
-fn serve(desk: @&Desk, sup: @&Supervisor, asked: AdminRequest, now_ms: i64)
+fn serve(desk: @&Desk, sup: @&Supervisor, users: @&Users, asked: AdminRequest, now_ms: i64)
     let caller: CapHandle = asked.channel
-    let req: Request = match asked.request
-        Ok(r) => r
+    let asker_pid: u32 = asked.asker
+    let grant: u32 = asked.grant
+    let ask: Ask = match asked.request
+        Ok(a) => a
         Err(why) =>
             answer(@caller, Outcome.Refused, why.as_view())
+            return
+    let req: Request = match ask
+        Do(r) => r
+        Hear(notice) =>
+            users.hear(notice, grant, caller, now_ms)
             return
     let number: Option<u16> = match req.service_name()
         Some(n) => sup.numbers.service_number(n)
         None => None
-    match refusal_of(@req, asked.grant, number)
+    match refusal_of(@req, grant, number)
         Some(why) =>
             answer(@caller, Outcome.Refused, why.as_view())
             return
         None => pass
     if req.user
-        answer(@caller, Outcome.Refused, "no user services")
+        users.ask(req, asker_pid, caller)
         return
+    match req.action
+        Install =>
+            let whole: bool = allows(grant, ADMIN_INSTALL, None)
+            let by = Asking { pid: asker_pid, may_install: whole }
+            propose(desk, sup, users, @req, caller, by, now_ms)
+            return
+        _ => pass
     match req.service_name()
         Some(name) => serve_named(desk, sup, @req, caller, asked.asker, name, now_ms)
         None =>
@@ -1723,6 +1919,26 @@ fn serve_named(
         Logs(ask) =>
             if name.eq(OWN_LOG)
                 sup.logs.serve(caller, own_log(desk.services_dir).as_view(), ask)
+                return
+        Approve =>
+            approve(desk, sup, caller, name, now_ms)
+            return
+        Describe =>
+            match desk.installs.read(name, now_ms)
+                Some(asks) =>
+                    describe_install_for(caller, name, @asks)
+                    return
+                None => pass
+        Mint(rights) =>
+            if desk.installs.is_pending(name, now_ms)
+                if not desk.installs.grant(name, now_ms)
+                    answer(@caller, Outcome.Refused, "nobody was told what the install asks for")
+                    return
+                let number: Option<u16> = sup.numbers.service_number(name)
+                let wanted = Wanted {
+                    service: name, number: number, rights: rights, gives: APPROVAL_RIGHTS,
+                }
+                mint_for(caller, sup.holdings.service, pid, @wanted)
                 return
         _ => pass
     let at: i64 = match sup.find(name)
@@ -1764,9 +1980,133 @@ fn serve_named(
         Describe => describe_for(caller, sup.graph.name(at))
         Mint(rights) =>
             let number: Option<u16> = sup.numbers.service_number(name)
-            let wanted = Wanted { service: name, number: number, rights: rights }
+            let wanted = Wanted {
+                service: name, number: number, rights: rights, gives: ELEVATED_RIGHTS,
+            }
             mint_for(caller, sup.holdings.service, pid, @wanted)
-        Handover | List => pass
+        Handover | List | Install | Approve => pass
+
+# Who asks for an install.
+struct Asking
+    pid: u32
+    may_install: bool           # it may approve any install
+
+# `svc install`: hold the package `req` names until it is approved, once it
+# is signed and could be installed, and answer `caller` with what it asks
+# for.
+fn propose(
+    desk: @&Desk, sup: @&Supervisor, users: @Users, req: @Request, caller: CapHandle, by: Asking,
+    now_ms: i64,
+)
+    match proposed(desk, sup, users, req, by, now_ms)
+        Ok(name) =>
+            let asks: Vec<String> = desk.installs.asks(name.as_view())
+            var body: String = string_new()
+            format_into(@&body, "{name.as_view()} asks for:\n")
+            if asks.len() == 0
+                body.push_str("    nothing\n")
+            for i in 0..asks.len()
+                format_into(@&body, "    {asks[i].as_view()}\n")
+            var said: String = string_new()
+            let n: StrView = name.as_view()
+            format_into(@&said, "{n} is pending: ")
+            if not by.may_install
+                format_into(@&said, "sudo --service {n} -- ")
+            format_into(@&said, "svc install --approve {n}")
+            answer_with_body(caller, body.as_view(), said.as_view())
+        Err(why) => answer(@caller, Outcome.Refused, why.as_view())
+
+# The name of the service `req` asks to install, now pending; why it isn't,
+# otherwise.
+fn proposed(
+    desk: @&Desk, sup: @&Supervisor, users: @Users, req: @Request, by: Asking, now_ms: i64,
+) -> Result<String, String>
+    if not sup.dir.as_view().eq(DEFAULT_SERVICES_DIR)
+        return Err(string_from("this svcd has no place for an installed service"))
+    if not var_is_kept()
+        return Err(string_from("the system has no writable pool to install to"))
+    var proposer: Proposer = Proposer.Installer
+    var reader: Reader = Reader.Whole
+    match users.account_of(by.pid)
+        Some(at) =>
+            reader = Reader.Session(users.reach_of(at)?)
+            if not by.may_install
+                proposer = Proposer.Account(users.who(at).id.value)
+        None =>
+            if not by.may_install
+                return Err(string_from("the caller is in no account's session"))
+    let manifest: StrView = req.manifest_path().unwrap_or("")
+    let binary: StrView = req.binary_path().unwrap_or("")
+    let package: Package = match read_package(@reader, manifest, binary)
+        Ok(p) => p
+        Err(e) => return Err(e.describe())
+    let name: String = package.manifest.name.clone()
+    is_free(sup, name.as_view())?
+    let _ = sup.graph_with(@package.manifest)?
+    if sup.numbers.assign(name.as_view()).is_none()
+        return Err(string_from("svcd has no number left for a service"))
+    sup.keep_numbers()
+    match desk.installs.propose(package, proposer, now_ms)
+        Ok(_) => Ok(name)
+        Err(why) => Err(string_from(why))
+
+# Ok when no service has the name `name`: a service there is changes by an
+# update.
+fn is_free(sup: @Supervisor, name: StrView) -> Result<(), String>
+    if not sup.is_known(name) and not InstalledFiles.system().is_taken(name)
+        return Ok(())
+    var why: String = string_new()
+    format_into(@&why, "there is a service {name} already")
+    Err(why)
+
+# `svc install --approve`: install the pending service `name`, not enabled.
+fn approve(desk: @&Desk, sup: @&Supervisor, caller: CapHandle, name: StrView, now_ms: i64)
+    let package: Package = match desk.installs.take(name, now_ms)
+        Some(p) => p
+        None =>
+            var none: String = string_new()
+            format_into(@&none, "no approved install of {name} is pending")
+            answer(@caller, Outcome.Refused, none.as_view())
+            return
+    match install(sup, package)
+        Ok(_) =>
+            print("[svcd] installed {name}\n")
+            var done: String = string_new()
+            format_into(@&done, "{name} is installed: svc enable --now {name}")
+            answer(@caller, Outcome.Passed, done.as_view())
+        Err(why) => answer(@caller, Outcome.Failed, why.as_view())
+
+# Write `package`'s files and supervise its service. On an Err, no file is
+# left.
+fn install(sup: @&Supervisor, package: Package) -> Result<(), String>
+    let name: StrView = package.manifest.name.as_view()
+    is_free(sup, name)?
+    let graph: Graph = sup.graph_with(@package.manifest)?
+    let files = InstalledFiles.system()
+    match written(sup, @files, @package)
+        Ok(_) =>
+            sup.take_in(package.manifest.clone(), graph)
+            Ok(())
+        Err(why) =>
+            let _ = files.delete(name)
+            Err(why)
+
+# The manifest goes last: a start of svcd that finds one finds the rest.
+fn written(sup: @Supervisor, files: @InstalledFiles, package: @Package) -> Result<(), String>
+    let name: StrView = package.manifest.name.as_view()
+    match files.write_binary(package)
+        Ok(_) => pass
+        Err(e) => return Err(string_from(e.message()))
+    match sup.enables.record(name, false, Lasting.Always)
+        Ok(_) => pass
+        Err(e) => return Err(e.describe())
+    match files.write_manifest(package)
+        Ok(_) => pass
+        Err(e) => return Err(string_from(e.message()))
+    # A reboot, or a power cut, after the answer finds it installed.
+    match sync()
+        Ok(_) => Ok(())
+        Err(e) => Err(string_from(e.message()))
 
 # Answer `caller` with `body`, whole lines, then a verdict that says `detail`.
 fn answer_with_body(caller: CapHandle, body: StrView, detail: StrView)
@@ -2016,7 +2356,7 @@ fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
-    let next = Build { binary: Some(copy.path), manifest: manifest }
+    let next = Build { binary: Some(copy.path), manifest: manifest, installed: false }
     match carry_out(sup, at, next, asked.how, asked.asker, now_ms)
         Ok(done) =>
             format_into(@&why, "swap of {name} to {binary} ({cleared}): {done.as_view()}")
@@ -2069,12 +2409,15 @@ fn packaged_build(service: @Service, package: @PackageRef) -> Result<Build, Stri
         Some(bytes) => bytes
         None => running_program(service)?
     match service.copy_bytes(program)
-        Ok(copy) => Ok(Build { binary: Some(copy.path), manifest: manifest })
+        Ok(copy) => Ok(Build { binary: Some(copy.path), manifest: manifest, installed: false })
         Err(e) => Err(e.describe(package.dir.as_view()))
 
 # The bytes of what `service` runs now. The build a swap makes owns its copy,
 # so it can't share the running one's.
 fn running_program(service: @Service) -> Result<String, String>
+    if service.current.installed and service.current.binary.is_none()
+        let files = InstalledFiles.system()
+        return Ok(installed_package(@files, service.name())?.binary)
     match read_file_capped(service.program(), MAX_BINARY_BYTES)
         Ok(bytes) => Ok(bytes)
         Err(e) =>
@@ -2169,12 +2512,22 @@ fn roll_back(sup: @&Supervisor, at: i64, caller: CapHandle, asker: Asker, now_ms
         return
     let name: StrView = sup.graph.name(at)
     var why: String = string_new()
-    let back: Build = match sup.services[at].take_previous()
+    var back: Build = match sup.services[at].take_previous()
         Some(b) => b
         None =>
             format_into(@&why, "{name} has no earlier build to roll back to")
             answer(@caller, Outcome.Refused, why.as_view())
             return
+    if back.installed and back.binary.is_none()
+        match sup.services[at].checked_install()
+            Ok(build) =>
+                back.binary = Some(build.copy.path)
+                back.manifest = build.manifest
+            Err(e) =>
+                sup.services[at].keep_previous(back)
+                format_into(@&why, "{name}: {e.describe().as_view()}")
+                answer(@caller, Outcome.Refused, why.as_view())
+                return
     let to: String = string_from(back.program())
     let how: SwapHow = swap_how_of(sup.services[at].manifest().swap, FREEZE_LIMIT_MS)
     match carry_out(sup, at, back, how, asker, now_ms)
@@ -2357,7 +2710,7 @@ fn live_swap(
     match check_schema(@holdings.system, program, @page_live, running.child.pid())
         Ok(_) => pass
         Err(e) => return Err(SwapError.NotReadable(e))
-    let started: Result<Running, StartError> = start_service(
+    let started: Result<Running, StartError> = start_logged(
         holdings, logs, @build.manifest, program, Role.Successor,
     )
     let next: Running = match started
@@ -2450,7 +2803,7 @@ fn swap_overlap(
     let holdings: @Holdings = @sup.holdings
     let service: @&Service = @&sup.services[at]
     let name: StrView = service.name()
-    let started: Result<Running, StartError> = start_service(
+    let started: Result<Running, StartError> = start_logged(
         holdings, @&sup.logs, @next.manifest, next.program(), Role.Standby,
     )
     let standby: Running = match started
@@ -2692,14 +3045,14 @@ fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView
 
 # A service that does not run, enabled as its record in `enables` or its
 # manifest says.
-fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
+fn service_new(manifest: Manifest, enables: @Records) -> Service
     let enabled: Enabled = enables.read(manifest.name.as_view(), manifest.enabled)
     match enabled.fault()
         Some(fault) =>
             print("[svcd] {manifest.name.as_view()}'s enable record is refused: {fault}\n")
         None => pass
     Service {
-        current: Build { binary: None, manifest: manifest },
+        current: Build { binary: None, manifest: manifest, installed: false },
         previous: None,
         next_copy: None,
         enabled: enabled,
@@ -2722,7 +3075,834 @@ fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
         ping_seq: 0,
         watch: watch_none(),
         runs: job_runs_new(),
+        user: None, collectors: vec_new<Child>(),
     }
+
+# ============================================================================
+# The accounts' own services (docs/SUPERVISOR.md section 22)
+# ============================================================================
+
+# The most services svcd supervises for one account, of each kind.
+const USER_SERVICES_MAX: i64 = 32
+# Requests that wait for a change to their service, every account's together.
+const USER_ASKS_MAX: i64 = 16
+
+# Where a start of a user service gets what it runs and may hold.
+struct UserRun
+    who: SessionAccount
+    files: UserFiles
+    from: UserStart
+    devices: Devices
+    job: u64                    # the job its account's services of this kind run under
+
+# One start of a user service, checked: its files as they were just read.
+struct UserLaunch
+    manifest: Manifest
+    caps: Checked
+    program: String             # svcd's copy, for this start alone
+    log: LogFile
+    dir: String
+    env: Vec<String>
+
+impl UserRun
+    # Read service `name`'s files again and check them.
+    fn prepare(self: @UserRun, name: StrView) -> Result<UserLaunch, StartError>
+        let start = startable(@self.who, @self.files, name, self.from, self.devices)
+        let read: CheckedCopy = match start
+            Ok(r) => r
+            Err(e) => return Err(StartError.NotAllowed(e.describe()))
+        let log: LogFile = match self.log_file(name)
+            Ok(l) => l
+            Err(e) => return Err(StartError.NoLog(e.describe()))
+        match user_copy(self.who.id.value, name, span_from_vec<u8>(@read.binary))
+            Ok(copy) =>
+                Ok(UserLaunch {
+                    manifest: read.checked.manifest.service.clone(), caps: read.checked,
+                    program: copy.path, log: log, dir: self.start_dir(), env: self.environment(),
+                })
+            Err(e) => Err(StartError.NotCopied(e.describe("its program")))
+
+    fn log_file(self: @UserRun, name: StrView) -> Result<LogFile, UserFileError>
+        match self.from
+            Login => self.files.log_in_home(name)
+            Boot => self.files.boot_log(name)
+
+    fn start_dir(self: @UserRun) -> String
+        match self.from
+            Login => self.who.home.clone()
+            Boot => string_from("/")
+
+    # A login's, with a temporary directory the services share.
+    fn environment(self: @UserRun) -> Vec<String>
+        let home: StrView = self.who.home.as_view()
+        let tmpdir: String = match self.from
+            Login => scratch_path(home, self.job)
+            Boot => string_from(SHARED_TMPDIR)
+        login_environment(self.who.name.as_view(), home, tmpdir.as_view())
+
+const COLLECTOR_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE
+
+# Start svclog, beside the services in their account's job, to append
+# what comes down `input` to the log, holding its directory alone: cut
+# from `root` first, so a link its owner put in the way leads nowhere
+# else.
+fn collect(log: @LogFile, holdings: @Holdings, input: @Fd) -> Result<Child, StartError>
+    let kind: SeedKind = SeedKind.Service(CapKind.Namespace)
+    let whole: CapHandle = match holdings.namespace
+        Some(h) => h
+        None => return Err(StartError.NotHeld(kind))
+    let root: StrView = log.root.as_view()
+    let dir: CapHandle = match cut_below(@whole, root, log.dir.as_view(), COLLECTOR_RIGHTS)
+        Ok(h) => h
+        Err(e) => return Err(StartError.Narrow(kind, e))
+    defer dir.close()
+    let args: []StrView = [SVCLOG_PATH, log.path.as_view()]
+    var cmd: Command = command(SVCLOG_PATH, @args)
+    cmd.stdin_from(input)
+    cmd.in_job(@holdings.system)
+    cmd.exact_caps()
+    match cmd.seed_cap(@dir)
+        Ok(_) => pass
+        Err(e) => return Err(StartError.Seed(e))
+    match cmd.spawn()
+        Ok(child) => Ok(child)
+        Err(e) => Err(StartError.Spawn(e))
+
+# `path` with `rights`, cut from `whole` by way of `root`: the kernel then
+# holds the path, its links followed, to `root`.
+fn cut_below(
+    whole: @CapHandle, root: StrView, path: StrView, rights: u32,
+) -> Result<CapHandle, Errno>
+    let top: CapHandle = whole.narrow_namespace(root, rights | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE)?
+    let cut: Result<CapHandle, Errno> = top.narrow_namespace(path, rights | CAP_RIGHT_GRANT)
+    let _ = top.close()
+    cut
+
+impl UserLaunch
+    # The capabilities the service may hold, each cut from svcd's own and
+    # added to `narrowed`.
+    fn caps_into(
+        self: @UserLaunch, holdings: @Holdings, narrowed: @&Vec<CapHandle>,
+    ) -> Result<(), StartError>
+        # At boot no session has hidden the account store from /etc yet.
+        match holdings.namespace
+            Some(whole) =>
+                match hide_shipped(@whole)
+                    Ok(_) => pass
+                    Err(e) => return Err(StartError.Narrow(SeedKind.Service(CapKind.Namespace), e))
+            None => pass
+        let caps: @Vec<UserCap> = @self.caps.manifest.caps
+        for i in 0..caps.len()
+            narrowed.push(self.cut(holdings, @caps[i], self.caps.cuts[i])?)
+        Ok(())
+
+    fn cut(
+        self: @UserLaunch, holdings: @Holdings, cap: @UserCap, from: CutFrom,
+    ) -> Result<CapHandle, StartError>
+        match *cap
+            Namespace(tree) => self.cut_subtree(holdings, @tree, from)
+            Channel(rights) =>
+                cut_own(SeedKind.Service(CapKind.Channel), holdings.channel, rights)
+            Resolver(rights) =>
+                cut_own(SeedKind.Service(CapKind.Resolver), holdings.resolver, rights)
+            Hypervisor(rights) =>
+                let source: Option<CapHandle> = session_cap(Grant.Hypervisor).source()
+                cut_own(SeedKind.Logins(Grant.Hypervisor), source, rights)
+            Gpu(rights) => cut_own(SeedKind.Device(SessionDevice.Gpu), holdings.gpu, rights)
+            Audio(rights) => cut_own(SeedKind.Device(SessionDevice.Audio), holdings.audio, rights)
+
+    # `tree` cut from the mount of the session's view it is in, never from the
+    # whole tree: the kernel then holds the path, its links followed, to that
+    # mount.
+    fn cut_subtree(
+        self: @UserLaunch, holdings: @Holdings, tree: @Subtree, from: CutFrom,
+    ) -> Result<CapHandle, StartError>
+        let kind: SeedKind = SeedKind.Service(CapKind.Namespace)
+        let whole: CapHandle = match holdings.namespace
+            Some(h) => h
+            None => return Err(StartError.NotHeld(kind))
+        let mount: @Mount = match from
+            Mount(at) => @self.caps.reach.mounts[at]
+            Own => unreachable("a namespace is cut from a mount")
+        match cut_below(@whole, mount.root.as_view(), tree.path.as_view(), tree.rights)
+            Ok(h) => Ok(h)
+            Err(e) => Err(StartError.Narrow(kind, e))
+
+fn cut_own(kind: SeedKind, source: Option<CapHandle>, rights: u32) -> Result<CapHandle, StartError>
+    match source
+        Some(own) =>
+            match own.narrow(rights | CAP_RIGHT_GRANT)
+                Ok(h) => Ok(h)
+                Err(e) => Err(StartError.Narrow(kind, e))
+        None => Err(StartError.NotHeld(kind))
+
+# An account's services of one kind, and the job they run under. The job of
+# those that start at its login has its home key held for it.
+struct UserSet
+    account: i64                # its index in Accounts
+    from: UserStart
+    job: Job
+    sup: Supervisor
+
+# A request about its sender's own services.
+struct UserAsk
+    caller: CapHandle
+    account: i64
+    request: Request
+
+# Every account svcd was told of, and their services.
+struct Users
+    holdings: Holdings
+    devices: Devices
+    accounts: Accounts
+    sets: Vec<UserSet>
+    asks: Vec<UserAsk>          # in the order they came
+
+fn users_new(holdings: @Holdings) -> Users
+    Users {
+        holdings: *holdings,
+        devices: Devices { gpu: holdings.gpu.is_some(), audio: holdings.audio.is_some() },
+        accounts: accounts_new(), sets: vec_new<UserSet>(), asks: vec_new<UserAsk>(),
+    }
+
+# The manifests that parse of `files`' services that start at `from`.
+fn user_manifests(files: @UserFiles, from: UserStart) -> Vec<Manifest>
+    var found: Vec<Manifest> = vec_new<Manifest>()
+    let names: Vec<String> = match from
+        Login =>
+            match files.names()
+                Ok(n) => n
+                Err(e) =>
+                    print("[svcd] a user's manifests: {e.describe().as_view()}\n")
+                    vec_new<String>()
+        Boot => files.kept_names()
+    for i in 0..names.len()
+        if found.len() >= USER_SERVICES_MAX
+            break
+        match user_manifest(files, names[i].as_view(), from)
+            Some(manifest) => found.push(manifest.service)
+            None => pass
+    found
+
+# The manifest of service `name` of `files`, if it parses, is of that name
+# and starts at `from`. A request that names the service says what is wrong.
+fn user_manifest(files: @UserFiles, name: StrView, from: UserStart) -> Option<UserManifest>
+    let text: String = match from
+        Login => files.manifest(name).ok()?
+        Boot => files.read_kept(name).ok()?.manifest
+    let manifest: UserManifest = parse_user_manifest(text.as_view()).ok()?
+    if manifest.start != from or not manifest.service.name.as_view().eq(name)
+        return None
+    Some(manifest)
+
+# Whether a service in `state` runs, or is about to.
+fn is_going(state: State) -> bool
+    match state
+        Waiting | Starting | Ready | Stopping | Listening => true
+        Inactive | Failed => false
+
+impl UserSet
+    # Take up the services `found`, new ones beside those there are, and how
+    # they depend on each other now. A change that would put a running
+    # service in a cycle is not taken: why, for the log.
+    fn take_up(self: @&UserSet, found: @Vec<Manifest>, who: @SessionAccount, devices: Devices)
+        var all: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..self.sup.services.len()
+            let service: @Service = @self.sup.services[i]
+            match service_named(found, service.name())
+                Some(at) => all.push(found[at].clone())
+                None => all.push(service.manifest().clone())
+        for i in 0..found.len()
+            if self.sup.find(found[i].name.as_view()).is_none() and all.len() < USER_SERVICES_MAX
+                all.push(found[i].clone())
+        let kernel: Vec<Manifest> = vec_new<Manifest>()
+        let graph: Graph = graph_new(@all, @kernel)
+        for i in 0..self.sup.services.len()
+            if is_going(self.sup.services[i].state) and graph.fault(i).is_some()
+                print("[svcd] {who.name.as_view()}'s manifests are not taken up: ")
+                print("{self.sup.services[i].name()}, which runs, could not start\n")
+                return
+        for i in self.sup.services.len()..all.len()
+            var service: Service = service_new(all[i].clone(), @self.sup.enables)
+            service.user = Some(self.run_of(who, devices))
+            self.sup.services.push(service)
+        for i in 0..all.len()
+            let service: @&Service = @&self.sup.services[i]
+            service.enabled = self.sup.enables.read(all[i].name.as_view(), all[i].enabled)
+            service.settle_fault(graph.fault(i).is_some())
+        self.sup.graph = graph
+
+    fn run_of(self: @UserSet, who: @SessionAccount, devices: Devices) -> UserRun
+        UserRun {
+            who: who.clone(), files: files_of(who), from: self.from, devices: devices,
+            job: self.job.id().unwrap_or(0),
+        }
+
+    # The account is `who` now: every later start is held to that.
+    fn learn(self: @&UserSet, who: @SessionAccount, devices: Devices)
+        for i in 0..self.sup.services.len()
+            self.sup.services[i].user = Some(self.run_of(who, devices))
+
+    # Start every enabled service that does not run.
+    fn start_enabled(self: @&UserSet, now_ms: i64)
+        for i in 0..self.sup.services.len()
+            if self.sup.services[i].enabled.on and not is_going(self.sup.services[i].state)
+                self.sup.services[i].begin_start(now_ms)
+
+    # Whether a service of it runs or is about to, or its last lines are still
+    # to be written, or someone waits for one.
+    fn is_busy(self: @UserSet) -> bool
+        for i in 0..self.sup.services.len()
+            if is_going(self.sup.services[i].state)
+                return true
+            if self.sup.services[i].collectors.len() > 0
+                return true
+        self.sup.starts.len() > 0 or self.sup.stops.len() > 0
+
+    # Forget the collectors that have written their run's last line.
+    fn reap_collectors(self: @&UserSet)
+        for i in 0..self.sup.services.len()
+            let collectors: @&Vec<Child> = @&self.sup.services[i].collectors
+            var c: i64 = 0
+            while c < collectors.len()
+                match collectors[c].try_wait()
+                    Ok(exited) =>
+                        if exited.is_none()
+                            c += 1
+                            continue
+                    Err(_) => pass
+                collectors.remove_at(c)
+
+    fn runs(self: @UserSet, name: StrView) -> bool
+        match self.sup.find(name)
+            Some(at) => is_going(self.sup.services[at].state)
+            None => false
+
+impl Service
+    # A service that does not run is failed while its manifest has a fault,
+    # and may be started again once it has none.
+    fn settle_fault(self: @&Service, faulty: bool)
+        match self.state
+            Inactive =>
+                if faulty
+                    self.state = State.Failed(Reason.Dependencies)
+            Failed(reason) =>
+                match reason
+                    Dependencies =>
+                        if not faulty
+                            self.state = State.Inactive
+                    _ => pass
+            _ => pass
+
+# The job login sessions run under, if svcd was lent it.
+struct UsersJob
+    users: Option<CapHandle>
+
+impl SessionJobs for UsersJob
+    fn look(self: @UsersJob, job: u64) -> Result<(), Errno>
+        let users: CapHandle = match self.users
+            Some(h) => h
+            None => return Err(Errno.NoDev)
+        let opened: Job = Job.from_handle(users).open_child(job)?
+        let _ = opened.handle().close()
+        Ok(())
+
+fn files_of(who: @SessionAccount) -> UserFiles
+    UserFiles.of(who.id.value, who.home.as_view())
+
+impl Users
+    fn who(self: @Users, account: i64) -> @SessionAccount
+        @self.accounts.members[account].who
+
+    fn set_of(self: @Users, account: i64, from: UserStart) -> Option<i64>
+        for i in 0..self.sets.len()
+            if self.sets[i].account == account and self.sets[i].from == from
+                return Some(i)
+        None
+
+    # The account's set of services that start at `from`, made with a job of
+    # its own under `services` if there is none.
+    fn made_set(self: @&Users, account: i64, from: UserStart) -> Result<i64, Errno>
+        match self.set_of(account, from)
+            Some(i) => return Ok(i)
+            None => pass
+        let services: CapHandle = match self.holdings.services
+            Some(h) => h
+            None => return Err(Errno.NoDev)
+        let job: Job = Job.from_handle(services).create_child()?
+        var holdings: Holdings = self.holdings
+        holdings.system = job
+        let files: UserFiles = files_of(self.who(account))
+        let enables: Records = match from
+            Login => Records.Home(files)
+            Boot => Records.Kept(files)
+        let none: Vec<Manifest> = vec_new<Manifest>()
+        self.sets.push(UserSet {
+            account: account, from: from, job: job,
+            sup: Supervisor {
+                holdings: holdings, logs: logs_none(), graph: graph_new(@none, @none),
+                kernel: vec_new<Manifest>(),
+                dir: string_new(), services: vec_new<Service>(),
+                numbers: numbers_new(), enables: enables, starts: vec_new<StartUnderway>(),
+                stops: vec_new<StopUnderway>(), zone: TimeZone.utc(), catching_up: None,
+            },
+        })
+        Ok(self.sets.len() - 1)
+
+    # Read the manifests of set `s` again.
+    fn reload(self: @&Users, s: i64)
+        let who: SessionAccount = self.who(self.sets[s].account).clone()
+        let files: UserFiles = files_of(@who)
+        let found: Vec<Manifest> = user_manifests(@files, self.sets[s].from)
+        self.sets[s].take_up(@found, @who, self.devices)
+
+    # Hear `notice` from a caller whose grant word is `grant`.
+    fn hear(self: @&Users, notice: Notice, grant: u32, caller: CapHandle, now_ms: i64)
+        if not allows(grant, ADMIN_SESSIONS, None)
+            answer(@caller, Outcome.Refused, missing_right(ADMIN_SESSIONS, None).as_view())
+            return
+        match notice
+            Started(job, who) => self.hear_started(job, who, caller)
+            Held(job) => self.hear_held(job, caller, now_ms)
+            Ended(job) =>
+                let known: bool = self.accounts.ended(job).is_some()
+                # Before the answer: a home no service holds open is locked by
+                # the time the logout is over.
+                self.end_idle()
+                let said: StrView = if known then "session over" else "no such session"
+                answer(@caller, Outcome.Passed, said)
+            Known(who) =>
+                self.hear_account(who, now_ms)
+                answer(@caller, Outcome.Passed, "account known")
+
+    # Whether `job` is a job made directly under `users`, as a session's is.
+    fn is_session_job(self: @Users, job: u64) -> bool
+        self.session_jobs().look(job).is_ok()
+
+    fn session_jobs(self: @Users) -> UsersJob
+        UsersJob { users: self.holdings.users }
+
+    fn hear_started(self: @&Users, job: u64, who: SessionAccount, caller: CapHandle)
+        if not self.is_session_job(job)
+            answer(@caller, Outcome.Refused, "the job is no session's")
+            return
+        let account: i64 = self.accounts.started(job, who)
+        self.learn(account)
+        let services: Result<u64, Errno> = match self.made_set(account, UserStart.Login)
+            Ok(s) => self.sets[s].job.id()
+            Err(e) => Err(e)
+        match services
+            Ok(id) =>
+                print("[svcd] job {job} is a session of {self.who(account).name.as_view()}\n")
+                answer_with_body(caller, services_job_body(id).as_view(), "session known")
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "no job for its services: {e.name()}")
+                answer(@caller, Outcome.Failed, why.as_view())
+
+    # The home key is held for the services of session `job`'s account: read
+    # them, and at its first login since boot start those that are enabled.
+    fn hear_held(self: @&Users, job: u64, caller: CapHandle, now_ms: i64)
+        let account: i64 = match self.accounts.of_session(job)
+            Some(at) => at
+            None =>
+                answer(@caller, Outcome.Refused, "the job is no session's")
+                return
+        let s: i64 = match self.set_of(account, UserStart.Login)
+            Some(i) => i
+            None => unreachable("a session's account has its set of services")
+        # Answered first: whoever starts the session waits for this.
+        answer(@caller, Outcome.Passed, "home open")
+        if not self.accounts.members[account].unlocked
+            self.accounts.members[account].unlocked = true
+            let home: StrView = self.who(account).home.as_view()
+            match scratch_make(home, self.sets[s].job.id().unwrap_or(0))
+                Ok(_) => pass
+                Err(e) =>
+                    let why: String = e.describe()
+                    print("[svcd] no temporary directory in {home}: {why.as_view()}\n")
+        self.reload(s)
+        if not self.accounts.members[account].greeted
+            self.accounts.members[account].greeted = true
+            self.sets[s].start_enabled(now_ms)
+
+    # There is an account `who`, as each authd says when it starts: start its
+    # services that start at boot, or if they were started, stop those it may
+    # not have any more.
+    fn hear_account(self: @&Users, who: SessionAccount, now_ms: i64)
+        let account: i64 = self.accounts.known(who)
+        let jobs: UsersJob = self.session_jobs()
+        forget_ended(@&self.accounts, account, @jobs)
+        self.learn(account)
+        let is_new: bool = self.set_of(account, UserStart.Boot).is_none()
+        if is_new and files_of(self.who(account)).kept_names().len() == 0
+            return
+        let s: i64 = match self.made_set(account, UserStart.Boot)
+            Ok(i) => i
+            Err(e) =>
+                let name: StrView = self.who(account).name.as_view()
+                print("[svcd] no job for {name}'s boot services: {e.name()}\n")
+                return
+        self.reload(s)
+        if is_new
+            self.sets[s].start_enabled(now_ms)
+        else
+            self.stop_disallowed(s, now_ms)
+
+    fn stop_disallowed(self: @&Users, s: i64, now_ms: i64)
+        let who: SessionAccount = self.who(self.sets[s].account).clone()
+        let files: UserFiles = files_of(@who)
+        let services: @&Vec<Service> = @&self.sets[s].sup.services
+        for i in 0..services.len()
+            if not is_going(services[i].state)
+                continue
+            match startable(@who, @files, services[i].name(), UserStart.Boot, self.devices)
+                Ok(_) => pass
+                Err(e) =>
+                    print("[svcd] stopping {who.name.as_view()}'s {services[i].name()}: ")
+                    print("{e.describe().as_view()}\n")
+                    services[i].wind_down(Event.Stop, now_ms)
+
+    fn learn(self: @&Users, account: i64)
+        let who: SessionAccount = self.who(account).clone()
+        for i in 0..self.sets.len()
+            if self.sets[i].account == account
+                self.sets[i].learn(@who, self.devices)
+
+    # The account whose session the job of process `pid` is.
+    fn account_of(self: @Users, pid: u32) -> Option<i64>
+        self.accounts.of_session(job_of(pid as i32).ok()?)
+
+    # What of the tree a session of the account reaches.
+    fn reach_of(self: @Users, account: i64) -> Result<SessionReach, String>
+        match session_reach(self.who(account), UserStart.Login, self.devices)
+            Ok(reach) => Ok(reach)
+            Err(e) => Err(e.describe())
+
+    # Take `request`, which process `pid` sent, about its own account's
+    # services: the account whose session its job is.
+    fn ask(self: @&Users, request: Request, pid: u32, caller: CapHandle)
+        match self.account_of(pid)
+            Some(at) =>
+                if not self.accounts.members[at].unlocked
+                    answer(
+                        @caller, Outcome.Refused, "the home is not open to the account's services",
+                    )
+                else if self.asks.len() >= USER_ASKS_MAX
+                    answer(@caller, Outcome.Refused, "svcd has too many callers: ask again")
+                else
+                    self.asks.push(UserAsk { caller: caller, account: at, request: request })
+            None => answer(@caller, Outcome.Refused, "the caller is in no account's session")
+
+    # Whether `ask` is to change a service whose last change is under way.
+    fn is_held_up(self: @Users, ask: @UserAsk) -> bool
+        let name: StrView = match ask.request.service_name()
+            Some(n) => n
+            None => return false
+        if not ask.request.action.changes_service()
+            return false
+        for i in 0..self.sets.len()
+            let set: @UserSet = @self.sets[i]
+            if set.account == ask.account
+                match set.sup.find(name)
+                    Some(at) =>
+                        if set.sup.is_changing(at)
+                            return true
+                    None => pass
+        false
+
+    # Move every account's services on, and answer whom that lets svcd answer.
+    fn go_on(self: @&Users, now_ms: i64)
+        for i in 0..self.sets.len()
+            self.sets[i].sup.round(now_ms)
+            self.sets[i].sup.carry_on(now_ms)
+            self.sets[i].reap_collectors()
+        var a: i64 = 0
+        while a < self.asks.len()
+            if self.is_held_up(@self.asks[a])
+                a += 1
+                continue
+            let ask: UserAsk = self.asks.remove(a)
+            self.serve_ask(@ask, now_ms)
+            for i in 0..self.sets.len()
+                self.sets[i].sup.carry_on(now_ms)
+        self.end_idle()
+
+    fn due_ms(self: @Users, now_ms: i64) -> Option<i64>
+        var due: Option<i64> = None
+        for i in 0..self.sets.len()
+            due = earliest(due, self.sets[i].sup.due_ms(now_ms))
+        due
+
+    # End the job of each account that is not logged in and has no service
+    # running in it: the kernel then wipes the home key held for it.
+    fn end_idle(self: @&Users)
+        var i: i64 = 0
+        while i < self.sets.len()
+            let account: i64 = self.sets[i].account
+            let is_over: bool = self.sets[i].from == UserStart.Login and
+                not self.accounts.is_logged_in(account) and not self.sets[i].is_busy()
+            if not is_over
+                i += 1
+                continue
+            let set: UserSet = self.sets.remove(i)
+            let who: @SessionAccount = self.who(account)
+            let _ = scratch_remove(who.home.as_view(), set.job.id().unwrap_or(0))
+            end_job(@set.job, "a user's services")
+            print("[svcd] {who.name.as_view()} is logged out and has no service running\n")
+            self.accounts.members[account].unlocked = false
+
+    # Carry out `ask`, or begin to.
+    fn serve_ask(self: @&Users, ask: @UserAsk, now_ms: i64)
+        for i in 0..self.sets.len()
+            if self.sets[i].account == ask.account
+                self.reload(i)
+        if ask.request.binary_path().is_some()
+            answer(@ask.caller, Outcome.Refused, "a user service runs its manifest's `exec` alone")
+            return
+        let name: StrView = match ask.request.service_name()
+            Some(n) => n
+            None =>
+                self.answer_list(ask, now_ms)
+                return
+        match ask.request.action
+            Enable(how) => self.enable(ask, name, how, now_ms)
+            _ => self.serve_named(ask, name, now_ms)
+
+    # A line for each service of the account that runs or has a manifest in
+    # the home.
+    fn answer_list(self: @Users, ask: @UserAsk, now_ms: i64)
+        let who: @SessionAccount = self.who(ask.account)
+        let files: UserFiles = files_of(who)
+        var names: Vec<String> = files.names().unwrap_or(vec_new<String>())
+        for s in 0..self.sets.len()
+            if self.sets[s].account == ask.account
+                for i in 0..self.sets[s].sup.services.len()
+                    let name: StrView = self.sets[s].sup.services[i].name()
+                    if self.sets[s].runs(name) and not contains_text(@names, name)
+                        names.push(string_from(name))
+        var lines: String = string_new()
+        for i in 0..names.len()
+            lines.push_str(self.line_of(ask.account, @files, names[i].as_view(), now_ms).as_view())
+        answer_with_body(ask.caller, lines.as_view(), "services listed")
+
+    # The list's line for service `name`: why it can't be started, for one
+    # that does not run and may not.
+    fn line_of(self: @Users, account: i64, files: @UserFiles, name: StrView, now_ms: i64) -> String
+        let set: Option<i64> = self.found(account, name)
+        let runs: bool = match set
+            Some(s) => self.sets[s].runs(name)
+            None => false
+        var line: String = string_new()
+        if not runs
+            match check_in_home(self.who(account), files, name, self.devices)
+                Ok(_) => pass
+                Err(e) =>
+                    format_into(@&line, "{name} refused: {e.describe().as_view()}\n")
+                    return line
+        match set
+            Some(s) =>
+                match self.sets[s].sup.find(name)
+                    Some(at) => return self.sets[s].sup.list_line_of(at, now_ms)
+                    None => pass
+            None => pass
+        format_into(@&line, "{name} inactive disabled\n")
+        line
+
+    # The set the account's service `name` is in: that of the services that
+    # start at boot while svcd keeps a copy of it or it runs from one.
+    fn found(self: @Users, account: i64, name: StrView) -> Option<i64>
+        match self.set_of(account, UserStart.Boot)
+            Some(s) =>
+                match self.sets[s].sup.find(name)
+                    Some(at) =>
+                        let service: @Service = @self.sets[s].sup.services[at]
+                        if service.enabled.on or is_going(service.state)
+                            return Some(s)
+                    None => pass
+            None => pass
+        let s: i64 = self.set_of(account, UserStart.Login)?
+        if self.sets[s].sup.find(name).is_some() then Some(s) else None
+
+    # Any verb but enable, on service `name`.
+    fn serve_named(self: @&Users, ask: @UserAsk, name: StrView, now_ms: i64)
+        let caller: CapHandle = ask.caller
+        let who: SessionAccount = self.who(ask.account).clone()
+        let files: UserFiles = files_of(@who)
+        let s: i64 = match self.found(ask.account, name)
+            Some(i) => i
+            None =>
+                refuse_absent(caller, @who, @files, name, self.devices)
+                return
+        let from: UserStart = self.sets[s].from
+        let sup: @&Supervisor = @&self.sets[s].sup
+        let at: i64 = match sup.find(name)
+            Some(i) => i
+            None => unreachable("found names a set that has the service")
+        match ask.request.action
+            Start | Restart =>
+                # Checked before anything stops, so a bad file ends no service.
+                match startable(@who, @files, name, from, self.devices)
+                    Ok(_) => pass
+                    Err(e) =>
+                        refuse_service(caller, name, @e)
+                        return
+                if refuse_unstartable(sup, at, caller)
+                    return
+                match ask.request.action
+                    Restart => restart(sup, at, caller, None, now_ms)
+                    _ => sup.start(at, caller, string_new(), now_ms)
+            Stop => sup.stop(at, caller, string_new())
+            Status =>
+                let facts: StatusFacts = sup.status_facts(at, now_ms)
+                let body: String = status_body(name, @sup.services[at].enabled, @facts)
+                answer_with_body(caller, body.as_view(), name)
+            Disable(how) =>
+                match from
+                    Login => disable(sup, at, caller, how)
+                    Boot => self.disable_boot(s, at, ask, how)
+            _ => answer(@caller, Outcome.Refused, "that is for the system's services alone")
+
+    # `svc --user disable` of service `at` of set `s`, which starts at boot:
+    # drop svcd's copy, and stop it if asked.
+    fn disable_boot(self: @&Users, s: i64, at: i64, ask: @UserAsk, how: EnableAsk)
+        let name: String = string_from(self.sets[s].sup.graph.name(at))
+        if how.until_reboot
+            answer(
+                @ask.caller, Outcome.Refused, "a service that starts at boot is disabled for good",
+            )
+            return
+        match files_of(self.who(ask.account)).forget(name.as_view())
+            Ok(_) => pass
+            Err(e) =>
+                refuse_copy(ask.caller, @e)
+                return
+        self.sets[s].sup.services[at].enabled = Enabled.by_default(false)
+        var done: String = string_new()
+        format_into(@&done, "{name.as_view()} is disabled")
+        if not how.now
+            answer(@ask.caller, Outcome.Passed, done.as_view())
+            return
+        done.push_str("; ")
+        self.sets[s].sup.stop(at, ask.caller, done)
+
+    # `svc --user enable NAME`, as the manifest in the home says it starts.
+    fn enable(self: @&Users, ask: @UserAsk, name: StrView, how: EnableAsk, now_ms: i64)
+        let who: SessionAccount = self.who(ask.account).clone()
+        let files: UserFiles = files_of(@who)
+        let checked: Checked = match check_in_home(@who, @files, name, self.devices)
+            Ok(c) => c
+            Err(e) =>
+                refuse_service(ask.caller, name, @e)
+                return
+        let from: UserStart = checked.manifest.start
+        let other: UserStart = match from
+            Login => UserStart.Boot
+            Boot => UserStart.Login
+        match self.set_of(ask.account, other)
+            Some(s) =>
+                if self.sets[s].runs(name)
+                    answer(
+                        @ask.caller, Outcome.Refused,
+                        "it runs as its manifest was before its `start` changed: stop it first",
+                    )
+                    return
+            None => pass
+        match from
+            Login =>
+                match files.forget(name)
+                    Ok(_) => pass
+                    Err(e) =>
+                        refuse_copy(ask.caller, @e)
+                        return
+                self.enable_in(ask, name, from, HOLDS_HOME, how, now_ms)
+            Boot => self.enable_boot(ask, checked, name, how, now_ms)
+
+    # Enable service `name`, checked, in its set, telling the caller `note`.
+    fn enable_in(
+        self: @&Users, ask: @UserAsk, name: StrView, from: UserStart, note: StrView, how: EnableAsk,
+        now_ms: i64,
+    )
+        let s: i64 = match self.made_set(ask.account, from)
+            Ok(i) => i
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "no job for the account's services: {e.name()}")
+                answer(@ask.caller, Outcome.Failed, why.as_view())
+                return
+        self.reload(s)
+        let sup: @&Supervisor = @&self.sets[s].sup
+        let at: i64 = match sup.find(name)
+            Some(i) => i
+            None =>
+                answer(
+                    @ask.caller, Outcome.Refused, "the account has as many services as svcd supervises",
+                )
+                return
+        # A caller that has left misses it, as it does its verdict.
+        let _ = send_body(@ask.caller, note)
+        match from
+            Login => enable(sup, at, ask.caller, how, now_ms)
+            Boot =>
+                var done: String = string_new()
+                format_into(@&done, "{name} is enabled")
+                if not var_is_kept()
+                    done.push_str(" until reboot")
+                if not how.now
+                    answer(@ask.caller, Outcome.Passed, done.as_view())
+                    return
+                done.push_str("; ")
+                sup.start(at, ask.caller, done, now_ms)
+
+    # Enable `checked`, a service that starts at boot: svcd keeps a copy, for
+    # the home is locked then.
+    fn enable_boot(
+        self: @&Users, ask: @UserAsk, checked: Checked, name: StrView, how: EnableAsk, now_ms: i64,
+    )
+        if how.until_reboot
+            answer(
+                @ask.caller, Outcome.Refused, "a service that starts at boot is not enabled until reboot",
+            )
+            return
+        let who: SessionAccount = self.who(ask.account).clone()
+        let binary: Vec<u8> = match program_of(@who, @checked, self.devices)
+            Ok(b) => b
+            Err(e) =>
+                refuse_service(ask.caller, name, @e)
+                return
+        let copy = Kept { manifest: checked.text, binary: binary }
+        match files_of(@who).keep(name, @copy)
+            Ok(_) => self.enable_in(ask, name, UserStart.Boot, RUNS_A_COPY, how, now_ms)
+            Err(e) => refuse_copy(ask.caller, @e)
+
+const HOLDS_HOME: StrView = "While it runs, your home stays unlocked after you log out.\n"
+const RUNS_A_COPY: StrView = "It runs from a copy made now, not from your home: enable again to update.\n"
+
+# Refuse `caller` its service `name`, for `e`.
+fn refuse_service(caller: CapHandle, name: StrView, e: @CheckError)
+    var why: String = string_new()
+    format_into(@&why, "{name}: {e.describe().as_view()}")
+    answer(@caller, Outcome.Refused, why.as_view())
+
+# Say to `caller` that svcd's copy of a service was not made, or not dropped.
+fn refuse_copy(caller: CapHandle, e: @UserFileError)
+    var why: String = string_new()
+    format_into(@&why, "svcd's copy of it: {e.describe().as_view()}")
+    answer(@caller, Outcome.Failed, why.as_view())
+
+# Refuse `caller` service `name`, which svcd has not taken up, with why.
+fn refuse_absent(
+    caller: CapHandle, who: @SessionAccount, files: @UserFiles, name: StrView, devices: Devices,
+)
+    match check_in_home(who, files, name, devices)
+        Err(e) => refuse_service(caller, name, @e)
+        Ok(checked) =>
+            match checked.manifest.start
+                Boot => refuse_service(caller, name, @CheckError.OtherStart(UserStart.Boot))
+                Login =>
+                    answer(
+                        @caller, Outcome.Refused, "the account's manifests can't be taken up together",
+                    )
 
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log is read while it runs
@@ -2733,8 +3913,10 @@ pub fn main(args: Span<StrView>) -> i32
             return EXIT_NO_SYSTEM_JOB
     let holdings: Holdings = Holdings {
         system: Job.from_handle(system),
-        users: nth_seed_of_type(CAP_TYPE_JOB, USERS_JOB_SEED),
-        seat: nth_seed_of_type(CAP_TYPE_JOB, SEAT_JOB_SEED),
+        users: login_job_seed(LoginJob.Users, LOGIN_JOB_SEEDS),
+        seat: login_job_seed(LoginJob.Seat, LOGIN_JOB_SEEDS),
+        services: login_job_seed(LoginJob.Services, LOGIN_JOB_SEEDS),
+        user_services: user_services_seed(),
         namespace: seed_of_type(CAP_TYPE_NAMESPACE),
         channel: seed_of_type(CAP_TYPE_CHANNEL),
         resolver: seed_of_type(CAP_TYPE_RESOLVER),
@@ -2755,10 +3937,12 @@ pub fn main(args: Span<StrView>) -> i32
     print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)
     make_binary_dir()
-    sup.number_services(dir)
+    sup.number_services()
     var desk: Desk = Desk {
-        services_dir: dir, callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
+        services_dir: dir, callers: callers_new(), installs: installs_new(), ledger: ledger_new(),
+        trials: vec_new<Trial>(),
     }
+    var accounts: Users = users_new(@sup.holdings)
     let clock: Instant = Instant.now()
     var ready: Readiness = Readiness.Starting
     loop
@@ -2769,11 +3953,15 @@ pub fn main(args: Span<StrView>) -> i32
         if ready.came_up(sup.all_up(), now_ms) and sup.holdings.dataset.is_some()
             report_ready()
         desk.callers.listen(now_ms)
-        serve_requests(@&desk, @&sup, now_ms)
+        serve_requests(@&desk, @&sup, @&accounts, now_ms)
+        accounts.go_on(now_ms)
         sup.logs.round(now_ms)
         let services_due: Option<i64> = earliest(sup.due_ms(now_ms), sup.timers_due_ms(clocks))
         var due: Option<i64> = earliest(desk.callers.due_ms(), services_due)
+        due = earliest(due, accounts.due_ms(now_ms))
+        due = earliest(due, desk.installs.due_ms())
         due = earliest(due, sup.logs.due_ms(now_ms))
+        desk.installs.expire(now_ms)
         let rehearsing: bool = desk.trials.len() > 0
         # A request that waits behind no rehearsal is due now.
         let busy: Vec<String> = sup.busy()

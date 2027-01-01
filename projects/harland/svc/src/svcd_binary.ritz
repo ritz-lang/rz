@@ -16,15 +16,20 @@ import ritzlib.fs { mkdir, path_dirname, path_join, rmdir, unlink, write_file_by
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { span_from_strview }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { now }
 import pkg_installed { Installed }
+import svc_install { Package }
+import svc_installed { InstalledFiles }
+import svc_manifest { Manifest }
 import svc_trust {
-    Roots, TrustError, load_installed, load_roots, read_binary, verify_binary,
+    Roots, TrustError, check_signed_package, load_installed, load_roots, read_binary, verify_binary,
 }
 
 pub const BINARY_DIR: StrView = "/run/svcd/bin"
 const REHEARSAL_SUBDIR: StrView = "rehearsal"
+const INSTALLED_SUBDIR: StrView = "installed"
 const BINARY_DIR_MODE: i32 = 448   # 0700
 const RUN_DIR_MODE: i32 = 493      # 0755, /run if svcd is first to want it
 const EXEC_MODE: i32 = 448         # 0700
@@ -75,7 +80,7 @@ pub fn checked_copy(
 ) -> Result<BinaryCopy, BinaryError>
     var name: String = string_new()
     format_into(@&name, "{generation}")
-    write_copy(name.as_view(), service, bytes)
+    write_copy(name.as_view(), service, span_from_strview(bytes.as_view()))
 
 # svcd's copy of the binary at `path`, unchecked, for a rehearsal as
 # `service`: one at a time, since svcd runs one rehearsal at a time.
@@ -83,14 +88,56 @@ pub fn rehearsal_copy(service: StrView, path: StrView) -> Result<BinaryCopy, Bin
     let bytes: String = match read_binary(path)
         Ok(b) => b
         Err(e) => return Err(BinaryError.Read(e))
-    write_copy(REHEARSAL_SUBDIR, service, bytes)
+    write_copy(REHEARSAL_SUBDIR, service, span_from_strview(bytes.as_view()))
 
-# `bytes` written to BINARY_DIR/`subdir`/`service`.
-fn write_copy(subdir: StrView, service: StrView, bytes: String) -> Result<BinaryCopy, BinaryError>
+# svcd's copy of `bytes`, the program of the user service `service` of the
+# account numbered `account`: for one start, and dropped after it.
+pub fn user_copy(account: u32, service: StrView, bytes: [u8]) -> Result<BinaryCopy, BinaryError>
+    var subdir: String = string_new()
+    format_into(@&subdir, "user-{account}")
+    write_copy(subdir.as_view(), service, bytes)
+
+# Whether `package` is signed to be installed as its service.
+pub fn check_package(package: @Package) -> Result<(), TrustError>
+    let roots: Roots = load_roots()
+    let installed: Installed = load_installed()?
+    check_signed_package(
+        package.manifest.name.as_view(), package.text.as_view(),
+        span_from_strview(package.binary.as_view()), span_from_strview(package.signed.as_view()),
+        @roots, @installed, now().tv_sec as u64,
+    )
+
+# An installed service as it may be started now: its manifest, and svcd's
+# copy of its binary.
+pub struct InstalledBuild
+    manifest: Manifest
+    copy: BinaryCopy
+
+# Installed service `name`, read from `files` and its signature checked
+# again. Why it may not start, otherwise.
+pub fn installed_build(files: @InstalledFiles, name: StrView) -> Result<InstalledBuild, String>
+    let package: Package = installed_package(files, name)?
+    match write_copy(INSTALLED_SUBDIR, name, span_from_strview(package.binary.as_view()))
+        Ok(copy) => Ok(InstalledBuild { manifest: package.manifest.clone(), copy: copy })
+        Err(e) => Err(e.describe("its binary"))
+
+# Installed service `name`'s files, their signature checked again; or why
+# they may not be used.
+pub fn installed_package(files: @InstalledFiles, name: StrView) -> Result<Package, String>
+    let package: Package = match files.package(name)
+        Ok(p) => p
+        Err(e) => return Err(e.describe())
+    if not package.manifest.name.as_view().eq(name)
+        return Err(string_from("its installed manifest names another service"))
+    match check_package(@package)
+        Ok(_) => Ok(package)
+        Err(e) => Err(e.describe())
+
+# `content` written to BINARY_DIR/`subdir`/`service`.
+fn write_copy(subdir: StrView, service: StrView, content: [u8]) -> Result<BinaryCopy, BinaryError>
     let dir: String = path_join(BINARY_DIR, subdir)
     make_dir(dir.as_view(), BINARY_DIR_MODE)
     let path: String = path_join(dir.as_view(), service)
-    let content: [u8] = span_from_strview(bytes.as_view())
     match write_file_bytes_mode(path.as_view(), content, EXEC_MODE)
         Ok(_) => Ok(BinaryCopy { path: path, digest: sha256_digest(content) })
         Err(e) => Err(BinaryError.Write(e))
