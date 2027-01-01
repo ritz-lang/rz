@@ -63,6 +63,8 @@ PYTHON_FILES = [
     "projects/ritz/ritz0/binder_names.py",
     "projects/ritz/ritz0/builtin_types.py",
     "projects/ritz/ritz0/compiler_identity.py",
+    "projects/ritz/ritz0/const_eval.py",
+    "projects/ritz/ritz0/decl_names.py",
     "projects/ritz/ritz0/emitter/__init__.py",
     "projects/ritz/ritz0/emitter/fn_cache.py",
     "projects/ritz/ritz0/import_resolver.py",

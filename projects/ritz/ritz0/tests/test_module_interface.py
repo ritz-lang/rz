@@ -274,6 +274,27 @@ class TestWorktreeIndependence:
         [entry] = store.rglob(f"*.{mi.IFACE_EXT}")
         assert str(tmp_path).encode() not in entry.read_bytes()
 
+    def test_hit_keys_a_files_own_types_by_the_loading_file(self, tmp_path, store):
+        # A type that is its file's own keys its methods' symbols by that
+        # file, so a hit stored from another path must be keyed by this one:
+        # its module's object, compiled here, defines no other symbol.
+        text = ("const N: i64 = 2\n\nenum Kind\n    A\n\npub struct Sized\n    xs: [N]i64\n\n"
+                "pub struct Plain\n    a: i64\n")
+        a, b = _worktrees(tmp_path)
+        a.write_text(text)
+        b.write_text(text)
+
+        def keys(module):
+            return {i.name: i.decl_key for i in module.items if hasattr(i, "decl_key")}
+        stored = keys(mi.load_interface(str(a)))
+        digest = mi.interface_hash(str(a))
+        mi.PARSED.clear()
+        loaded = keys(mi.load_interface(str(b)))
+        assert mi.PARSED == []
+        assert loaded == keys(mi.parse_source(text, str(b)))
+        assert {n for n in loaded if loaded[n] != stored[n]} == {"Kind", "Sized"}
+        assert mi.hash_interface(mi.strip_module(mi.parse_source(text, str(b)))) == digest
+
     def test_hits_and_misses_counted(self, tmp_path, store, monkeypatch):
         # Separately from compiled objects: the gate's double-compile report
         # reads hits/misses as object compiles.

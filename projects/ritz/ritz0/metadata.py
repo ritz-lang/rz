@@ -352,8 +352,9 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
 
 # The on-disk metadata format's version.  Bump it when a field's absence
 # would change emitted code: an old cache then misses instead of compiling
-# with the old rule.  v2 added decl_key, the type key of a method symbol.
-METADATA_SCHEMA = 2
+# with the old rule.  v2 added decl_key, the type key of a method symbol;
+# v3 keys a `pub` type over a private name of its file by its file too.
+METADATA_SCHEMA = 3
 
 
 def metadata_to_json(meta: ModuleMetadata) -> str:

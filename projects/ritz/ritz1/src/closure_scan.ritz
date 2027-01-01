@@ -11,6 +11,7 @@
 
 import ritzlib.bump
 import ritzlib.gvec
+import ritzlib.hash { fnv1a_byte, fnv1a_init }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.io
 import ritzlib.memory
@@ -29,6 +30,7 @@ import module_text
 import name_index { NameIndex, name_index_new }
 import out_of_memory { out_of_memory_exit }
 import parser_gen { parser_init }
+import same_decl { Decl, decl_new, definitions_of, own_types }
 import struct_variants
 import tokens_gen
 import type_twins
@@ -47,6 +49,7 @@ struct Item
 # A struct, enum, type alias or trait.
 struct TypeDecl
     module: i64         # its file's place in Closure.modules
+    from: i64
     name: i64           # its name's token
     to: i64
     kind: TypeNote
@@ -219,7 +222,9 @@ fn outline(ctx: @&ParseCtx, c: @&Closure, at: i64, vm: *VisMod) -> Vec<Item>
             # A trait's name is settled as a type's is: an impl, a bound
             # and a check of one against the other each mean the trait in
             # their own file's namespace.
-            c.types.push(TypeDecl { module: at, name: name, to: item.to, kind: TypeNote.Trait })
+            c.types.push(TypeDecl {
+                module: at, from: item.from, name: name, to: item.to, kind: TypeNote.Trait
+            })
             vis_trait_name(vm, text)
         else if kind == TOK_STRUCT or kind == TOK_ENUM or kind == TOK_TYPE
             var note: TypeNote = TypeNote.Struct
@@ -228,7 +233,9 @@ fn outline(ctx: @&ParseCtx, c: @&Closure, at: i64, vm: *VisMod) -> Vec<Item>
             else if kind == TOK_TYPE
                 note = TypeNote.Alias
                 c.add_fact(FactKind.Alias, at, name, @item)
-            c.types.push(TypeDecl { module: at, name: name, to: item.to, kind: note })
+            c.types.push(TypeDecl {
+                module: at, from: item.from, name: name, to: item.to, kind: note
+            })
             vis_type_name(vm, text)
         else if kind == TOK_CONST and const_type_is_one_word(@c.modules[at].tokens, item.head)
             c.add_fact(FactKind.Const, at, name, @item)
@@ -307,24 +314,85 @@ fn is_shared(names: @NameIndex<i64>, name: StrView) -> bool
         Some(place) => names.following(place).is_some()
         None => false
 
+# The hash of the attributes in `lines` that say something of the item itself
+# (`[[packed]]`), not where it exists.
+fn layout_attrs_hash(lines: [Token]) -> u64
+    var h: u64 = fnv1a_init()
+    var i: i64 = 0
+    while i < lines.len
+        let name: StrView = lines[i].text
+        if is_attr_setting(lines, i) and (name.eq("target_os") or name.eq("target_arch"))
+            i += 3
+            continue
+        if lines[i].kind == TOK_IDENT or lines[i].kind == TOK_STRING
+            h = fnv1a_byte(h, ' ')
+            for b in name
+                h = fnv1a_byte(h, b)
+        i += 1
+    h
+
+# The declaration of module `at` whose attributes start at token `from`, named
+# by token `name`, before `to`.
+fn decl_of(ctx: @&ParseCtx, c: @Closure, at: i64, from: i64, name: i64, to: i64) -> Decl
+    let layout: u64 = layout_attrs_hash(c.modules[at].tokens[from..name - 1])
+    let is_pub: bool = name >= 2 and c.modules[at].tokens[name - 2].kind == TOK_PUB
+    decl_new(c.modules[at].tokens[name - 1..to], vis_module(ctx, c.modules[at].key),
+             c.modules[at].path, is_pub, layout)
+
+# Key each `pub` type that is its file's own by its file too, for its methods'
+# symbols. `types` and `facts` hold each module's together, in module order.
+fn key_own_types(ctx: @&ParseCtx, c: @Closure)
+    var next_type: i64 = 0
+    var next_fact: i64 = 0
+    for at in 0..c.modules.len()
+        let first_type: i64 = next_type
+        var decls: Vec<Decl> = vec_new<Decl>()
+        while next_type < c.types.len() and c.types[next_type].module == at
+            let t: TypeDecl = c.types[next_type]
+            decls.push(decl_of(ctx, c, at, t.from, t.name, t.to))
+            next_type += 1
+        while next_fact < c.facts.len() and c.facts[next_fact].module == at
+            let f: Fact = c.facts[next_fact]
+            if f.kind == FactKind.Const
+                decls.push(decl_of(ctx, c, at, f.from, f.name, f.to))
+            next_fact += 1
+        let own: Vec<i64> = own_types(@decls)
+        for i in 0..own.len()
+            let t: TypeDecl = c.types[first_type + own.get(i)]
+            type_key_own(ctx, c.modules[at].tokens[t.name..t.to], c.modules[at].path)
+
+# The consts of the closure another of its consts shares a name with.
+fn push_shared_consts(ctx: @&ParseCtx, c: @Closure, decls: @&Vec<Decl>)
+    var names: NameIndex<i64> = name_index_new<i64>()
+    for i in 0..c.facts.len()
+        let f: Fact = c.facts[i]
+        if f.kind == FactKind.Const
+            names.add(c.modules[f.module].tokens[f.name].text, i)
+    for i in 0..c.facts.len()
+        let f: Fact = c.facts[i]
+        if f.kind == FactKind.Const and is_shared(@names, c.modules[f.module].tokens[f.name].text)
+            decls.push(decl_of(ctx, c, f.module, f.from, f.name, f.to))
+
 # Rename each type another file's type shares a name with, where type_twins
 # says so, in the tokens. False once two definitions are refused.
 fn settle_twins(ctx: @&ParseCtx, c: @&Closure) -> bool
+    key_own_types(ctx, c)
     var names: NameIndex<i64> = name_index_new<i64>()
     for i in 0..c.types.len()
         let t: TypeDecl = c.types[i]
         names.add(c.modules[t.module].tokens[t.name].text, i)
-    var shared: bool = false
+    var decls: Vec<Decl> = vec_new<Decl>()     # the shared types, as noted, then consts
     for i in 0..c.types.len()
         let t: TypeDecl = c.types[i]
         let name: StrView = c.modules[t.module].tokens[t.name].text
         if is_shared(@names, name)
             type_note(ctx, c.modules[t.module].tokens.as_ptr(), t.to as i32, name,
                       c.modules[t.module].path, 0, 1, t.kind)
-            shared = true
-    if not shared
+            decls.push(decl_of(ctx, c, t.module, t.from, t.name, t.to))
+    if decls.is_empty()
         return true
-    if type_twins_settle(ctx, c.modules[0].path)
+    push_shared_consts(ctx, c, @&decls)
+    if type_twins_settle(ctx, c.modules[0].path, @definitions_of(@decls))
         return false
     # A type's key is its text as written, so before any of it is renamed.
     for i in 0..c.types.len()

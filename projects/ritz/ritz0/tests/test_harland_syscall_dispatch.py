@@ -114,6 +114,10 @@ DISPATCHED = {
 def _compile(compiler, tmp_path, src, name, extra=()):
     path = tmp_path / f"{name}.ritz"
     path.write_text(src)
+    return _compile_file(compiler, tmp_path, path, name, extra)
+
+
+def _compile_file(compiler, tmp_path, path, name, extra=()):
     ll = tmp_path / f"{name}_{compiler}.ll"
     env = dict(os.environ, RITZ_PATH=f"{RITZ_ROOT}:{KERNEL_SRC}:{HARLAND}:{tmp_path}")
     if compiler == "ritz0":
@@ -142,9 +146,10 @@ def _run(compiler, tmp_path, src, modules):
             path = BOOT_ABI_SRC / (mod.removeprefix("boot_abi.").replace(".", "/") + ".ritz")
         else:
             path = KERNEL_SRC / (mod.replace(".", "/") + ".ritz")
-        text = path.read_text()
         extra = ("--no-runtime",) if compiler == "ritz0" else ()
-        objs.append(str(_compile(compiler, tmp_path, text, mod.replace(".", "_"), extra)))
+        # From its own place, where its importers find it: a copy is another
+        # file, whose types over its private names are its own (§15.3).
+        objs.append(str(_compile_file(compiler, tmp_path, path, mod.replace(".", "_"), extra)))
     # A program with its own cpu_index stub (the PMM tests drive the CPU) keeps it.
     hooked = src if "fn cpu_index" in src else src + CPU_HOOKS
     objs.insert(0, str(_compile(compiler, tmp_path, hooked, "t")))

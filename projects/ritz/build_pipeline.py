@@ -617,12 +617,12 @@ def closure_memo_put(material: dict, value: dict, files) -> None:
 # A top-level private fn, whose symbol carries its file, and a
 # generic declaration, whose instance is emitted in another file's object and
 # may call that fn by its symbol. A private type's methods carry its file too,
-# and any importer calls them. Line-based and generous: a
-# false match only costs a store hit.
+# and so do a `pub` type's that names a private type or const, and any importer
+# calls them. Line-based and generous: a false match only costs a store hit.
 _PRIVATE_FN_RE = re.compile(r"^(?:(?:async|const|unsafe)\s+)*fn\s+(?!main\b)\w", re.M)
 _GENERIC_DECL_RE = re.compile(
     r"^\s*(?:pub\s+)?(?:fn\s+\w+\s*<|impl\s*<|struct\s+\w+\s*<|enum\s+\w+\s*<)", re.M)
-_PRIVATE_TYPE_RE = re.compile(r"^(?:struct|enum|type)\s+\w", re.M)
+_PRIVATE_TYPE_OR_CONST_RE = re.compile(r"^(?:struct|enum|type|const)\s+(?!fn\b)\w", re.M)
 
 
 def _symbol_search_entries(cache: BuildCache, compiler: str) -> List[str]:
@@ -650,7 +650,7 @@ def _path_bound_modules(src: Path, closure, search_entries) -> List[str]:
     identity `ext/<name>` only, so two directories' copies shared a key while
     their objects named different symbols: a harness compiled in one linked
     against the other's object and failed with an undefined `helper__<hash>`.
-    Such a module's path joins the key when it has a private type, or a
+    Such a module's path joins the key when it has a private type or const, or a
     private fn that a generic's instance can reach from another object.
     """
     bound = []
@@ -661,7 +661,7 @@ def _path_bound_modules(src: Path, closure, search_entries) -> List[str]:
             text = p.read_text(errors="replace")
         except OSError:
             continue
-        if _PRIVATE_TYPE_RE.search(text) or (
+        if _PRIVATE_TYPE_OR_CONST_RE.search(text) or (
                 _PRIVATE_FN_RE.search(text) and _GENERIC_DECL_RE.search(text)):
             below = cas.search_entry_key(str(p), search_entries)
             bound.append(str(p) if below is None else f"{p}:{below}")

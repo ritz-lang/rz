@@ -8670,10 +8670,14 @@ with no importer's own type of its name, nor with another import's private one.
 A type that a module reaches only through its own plain `import` is
 not in its importers' namespaces (§15.4), so it conflicts with nothing there.
 The two are two types, and each file's code means the one it sees. An identical
-repeat in one file, or of two `pub` types, is one definition, not two; a
-private type is its own file's however alike another file's is, and so are its
-methods. Here `ritzlib.box` imports `ritzlib.memory`,
-whose `Heap` this file never sees, so its own `Heap` builds:
+repeat in one file, or of two `pub` types, is one definition, not two. Two
+`pub` types are identical when they say the same, attributes other than
+`[[target_os]]` and `[[target_arch]]` included, and every name they say means
+one declaration in both files. `pub struct S` over a field `inner: Inner` is
+two types where each file has an `Inner` of its own, and so it is with a type
+alias, or a const that sizes an array. A private type is its own file's however
+alike another file's is, and so are its methods. Here `ritzlib.box` imports
+`ritzlib.memory`, whose `Heap` this file never sees, so its own `Heap` builds:
 
 ```ritz
 import ritzlib.box
@@ -8718,8 +8722,9 @@ fn main() -> i32
 A bare variant is judged over the enums its file sees. `Comment` is ambiguous
 only where two enums that the file sees both declare it, not because an enum
 some import uses privately declares one too. A method's symbol is `T_m`
-with a key of its type's declaration text, and of its file for a private type,
-so two types of one name in one program may each have a method of one name. A
+with a key of its type's declaration text, and of its file for a private type
+or a type whose text names something private to the file, so two types of one
+name in one program may each have a method of one name. A
 generic's instance for one of them and its instance for the other are shared
 only if they are the same code (§11.4), and so is a generated `E.from`, so
 neither type ever runs the other's.

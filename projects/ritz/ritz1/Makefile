@@ -220,6 +220,7 @@ SOURCES = \
 	module_text \
 	closure_scan \
 	seen_names \
+	same_decl \
 	type_twins \
 	main_abi \
 	main
