@@ -6067,7 +6067,9 @@ has handed to `spawn`. A task that cannot go on *parks*: it names what it
 waits for (an fd a read or a write would not block on, a deadline, a wake from
 another task) and its poll answers Pending. `run_spawned` and `block_on` poll
 every task that is due and, when none is, wait in one `poll(2)` for the first
-thing any task is parked on. The same module serves Linux and Harland.
+thing any task is parked on. Tasks whose deadlines have passed by then are
+polled first, the earliest deadline first. The same module serves Linux and
+Harland.
 
 Waiting is for readiness: the kernel is never handed a buffer to fill later.
 A task waits for one thing at a time; two waits at once are two tasks.

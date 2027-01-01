@@ -444,17 +444,20 @@ fn main() -> i32
     if await b.finish() == 3 then 0 else 5
 """, 0),
     "driven_by_a_runtime": (LOUD.replace(
-        "import", "import ritzlib.async.runtime { Runtime, pause }\nimport ritzlib.time { duration_ms }\nimport", 1)
+        "import", "import ritzlib.async.runtime { Runtime, deadline_in, reached }\nimport ritzlib.instant { Instant }\n"
+        "import ritzlib.time { duration_ms }\nimport", 1)
         + """\
-async fn waits(l: Loud, ms: i64) -> i32
-    await pause(duration_ms(ms))
+async fn waits(l: Loud, until: Instant) -> i32
+    await reached(until)
     note(7)
     l.id
 
 fn main() -> i32
     var rt: Runtime = Runtime.new()
-    var a: BoxFuture<i32> = box_future(waits(Loud { id: 1 }, 20))
-    var b: BoxFuture<i32> = box_future(waits(Loud { id: 2 }, 1))
+    let sooner: Instant = deadline_in(duration_ms(1))
+    let later: Instant = sooner.saturating_add(duration_ms(19))
+    var a: BoxFuture<i32> = box_future(waits(Loud { id: 1 }, later))
+    var b: BoxFuture<i32> = box_future(waits(Loud { id: 2 }, sooner))
     rt.spawn(a.future())
     rt.spawn(b.future())
     let moved: BoxFuture<i32> = a       # the future stays where it was spawned
