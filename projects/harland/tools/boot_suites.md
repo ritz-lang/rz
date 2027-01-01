@@ -116,6 +116,7 @@ In the gate:
 | `test_svcd_boot.sh` | `mode=services`, with svcd running only its own test manifests: `order_probe` stops and restarts services and asserts every move svcd makes, which a shared svcd that also runs netd would add to |
 | `test_svcd_critical_boot.sh` | `mode=services` with a blank storage disk: a root-critical service, which changes when svcd starts every other one |
 | `test_netd_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_blk_assign_boot.sh` and `test_blockdrv_boot.sh` (each also with `DISK=nvme` and `DISK=ahci`), `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh`, `test_service_names_boot.sh`, `test_service_demand_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_tcp_boot.sh`, a step for each NIC | the test is `/bin/init`, against a TCP peer of its own behind a lossy link |
 | `test_wifi_boot.sh` | the boot word `wifi-sim`, and an access point on the other end of the NIC |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
 | `test_login_boot.sh` | five boots of one storage disk, each with boot words of its own: the console login, `run=`, `mode=shell`; a sixth stalls its disk under a login, over QMP |
@@ -139,7 +140,7 @@ In no gate, run by hand:
 | `test_laptop_boot.sh`, `test_laptop_prism_boot.sh`, `test_release_boot.sh` | the disk image a user boots |
 | `test_dataset_boot.sh` | six boots of one root pool, updated, rolled back and fallen back from |
 | `test_intent_log_boot.sh`, `test_pool_scale_boot.sh`, `test_oom_build_boot.sh` | hard kills, a disk or a memory size of their own |
-| `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_tcp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh` | the test is `/bin/init` |
+| `test_abi_note_boot.sh`, `test_bridge_boot.sh`, `test_net_capacity_boot.sh`, `test_ntp_boot.sh`, `test_valet_boot.sh`, `test_prof_boot.sh` | the test is `/bin/init` |
 | `test_netd_rehearse_boot.sh` | services of its own |
 | `test_lx_net_boot.sh`, `test_lx_net2g_boot.sh`, `test_lx_oci_boot.sh`, `test_lx_docker_boot.sh`, `test_lx_l9_boot.sh` | lx with a NIC, a registry, or an image the caller names (`lx_posix.py`, `lx_hosted.py`) |
 | `test_lx_vf_boot.sh` | an igb PF whose VF lx hands to a container, and QEMU's monitor forwarding a host port to the VF's own address |

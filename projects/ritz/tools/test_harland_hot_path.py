@@ -60,6 +60,31 @@ entry:
   ret %Option$u64 zeroinitializer
 }
 
+; A failed check's way out: it flushes stdout through a pointer, and exits.
+define internal void @__ritz_slice_trap(ptr %msg, i64 %len) cold noinline noreturn nounwind {
+entry:
+  call void @stdout_release__3()
+  unreachable
+}
+
+define internal void @__ritz_overflow_trap(ptr %msg, i64 %len) cold noinline noreturn nounwind {
+entry:
+  call void @stdout_release__3()
+  unreachable
+}
+
+define void @ritz_platform_fatal(ptr %msg, i64 %len) {
+entry:
+  call void @stdout_release__3()
+  ret void
+}
+
+define void @stdout_release__3() {
+entry:
+  %.2 = call i64 %.1(ptr null)
+  ret void
+}
+
 ; Reached from nothing: an indirect call here is off the packet path.
 define void @setup__99(ptr %hook) {
 entry:
@@ -104,6 +129,18 @@ def _an_indirect_call_nothing_on_the_path_reaches_is_ignored(hot, _tmp):
     assert hot.indirect_paths(fns, [ROOT]) == []
 
 
+def _a_stop_that_ends_netd_is_not_on_the_path(hot, _tmp):
+    for stop in ("__ritz_overflow_trap", "__ritz_slice_trap", "ritz_platform_fatal"):
+        trap = f"call void @{stop}(ptr @.str.0, i64 42)"
+        fns = _fns(hot, trap)
+        assert fns["stdout_release__3"].indirect, "the stop does flush through a pointer"
+        assert hot.indirect_paths(fns, [ROOT]) == [], stop
+    found = hot.indirect_paths(_fns(hot, trap + "\n  " + INDIRECT), [ROOT])
+    assert len(found) == 1, "a function that can trap is still checked"
+    found = hot.indirect_paths(_fns(hot, "call void @stdout_release__3()"), [ROOT])
+    assert len(found) == 1, "the same flush outside a stop is on the path"
+
+
 def _the_roots_are_every_instances_passes(hot, _tmp):
     names = [
         "NetSvc$VirtioNic_NetdClock_ShmWake_service",
@@ -138,6 +175,7 @@ ROWS = [
      _an_indirect_call_two_calls_down_is_found_with_its_path),
     ("an indirect call nothing on the path reaches is ignored",
      _an_indirect_call_nothing_on_the_path_reaches_is_ignored),
+    ("a stop that ends netd is not on the path", _a_stop_that_ends_netd_is_not_on_the_path),
     ("the roots are every instance's passes", _the_roots_are_every_instances_passes),
     ("an IR dir with no pass is an error, not a pass", _an_ir_dir_with_no_pass_is_an_error_not_a_pass),
     ("a clean IR dir passes and a dirty one fails", _a_clean_ir_dir_passes_and_a_dirty_one_fails),

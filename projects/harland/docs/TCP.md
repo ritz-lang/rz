@@ -281,10 +281,10 @@ Per-connection caps are `SND_CAP` (256 KiB), the receive hold (256 KiB)
 and the reassembly area: the out-of-order queue (`OOO_MAX * MAX_SEG`)
 plus the staging arena (`RCV_ARENA`) a gap fill is gathered into. An in-order segment with an empty queue is not copied; `event_data` borrows it until the next entry point. The table
 cap is `MAX_CONN = 256` connections plus listeners, each with its own send
-slot (`SEND_SLOTS`). The send slots are `.bss`, which the loader maps on
-demand, and the receive holds are anonymous memory netd maps at bring-up
-(`tcp_hold_map`), so a connection costs memory only for the bytes its rings
-have held. An active open past the cap is `OpenError.TableFull`:
+slot (`SEND_SLOTS`). The send slots and the receive holds are anonymous
+memory netd maps at bring-up (`tcp_buffers_map`), so a send allocates
+nothing and a connection costs memory only for the bytes its rings have
+held. An active open past the cap is `OpenError.TableFull`:
 the app's `EV_ERROR` status is `ENFILE` (-23), libnet's `NetError.Full`;
 with no ephemeral port free it is `EADDRNOTAVAIL` (-99). A SYN past the cap
 is dropped. An attachment that
@@ -633,7 +633,8 @@ receives, verifies every segment's checksums and retransmits what it
 loses (go-back-N with a 200 ms RTO and fast retransmit). Between QEMU and
 the fixture, `tools/lossy_proxy.py` faults the bulk port's frames only
 (`BULK_*` in the script: 0.5% loss, 0.2% corruption, 0.5% duplication and
-0.5% reordering by default).
+0.5% reordering by default). The gate runs it on each NIC with a tenth of
+those.
 
 ### Baseline
 

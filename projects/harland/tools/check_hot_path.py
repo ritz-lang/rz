@@ -8,6 +8,8 @@ instance's pass (service, poll, poll_phased) as a root, follows the direct
 calls through every module, and fails if a function it reaches makes an
 indirect call: a call whose callee is a register, not a function. The
 allocator's page hooks are such calls, so a pass that allocates fails too.
+A failed check (arithmetic, a slice's bounds) ends netd, so what it calls on
+the way out is not the packet path.
 
     check_hot_path.py              build netd's IR and check it
     check_hot_path.py --ir DIR     check the .ll files already in DIR
@@ -16,10 +18,11 @@ Exit: 0 nothing reachable calls indirectly, 1 something does (each path is
 printed), 2 an error (no IR, or no root in it).
 """
 
+import contextlib
 import os
 import re
-import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -28,17 +31,24 @@ HARLAND = Path(__file__).resolve().parents[1]
 ROOT = HARLAND.parents[1]
 RITZ = ROOT / "projects" / "ritz"
 SYSTEM = HARLAND / "system"
-IR_DIR = SYSTEM / "build" / "debug" / "obj"
 
 # The passes netd runs per wake: every instance of each is a root. ritz1's
 # symbol for an instance ends in 16 hex digits of a digest of its code.
 ROOTS = re.compile(r"^NetSvc\$.*_(service|poll|poll_phased)(__[0-9a-f]{16})?$")
+
+# Where a program that must stop goes: the traps of the checks the compiler
+# emits, and the hook ritzlib's own checks end in. None returns.
+STOPS = re.compile(r"^(__ritz_\w+_trap|ritz_platform_fatal)$")
 
 _NAME = r'(?:"[^"]*"|[-\w.$]+)'
 _DEFINE = re.compile(r"^define\b[^@]*@(" + _NAME + r")\(")
 _CALL = re.compile(r"\b(?:call|invoke)\b(.*)$")
 # The callee: the first function or register name an argument list follows.
 _CALLEE = re.compile(r"([@%])(" + _NAME + r")\(")
+
+
+class CheckError(Exception):
+    """netd's IR could not be made."""
 
 
 @dataclass
@@ -82,8 +92,9 @@ def parse_module(text: str, fns: Dict[str, Fn]) -> None:
 
 
 def indirect_paths(fns: Dict[str, Fn], roots: List[str]) -> List[str]:
-    """For each function reachable from `roots` that calls indirectly, the
-    call chain from a root to it and the call, one line each."""
+    """For each function reachable from `roots`, but not through STOPS, that
+    calls indirectly: the call chain from a root to it and the call, one line
+    each."""
     parent: Dict[str, Optional[str]] = {r: None for r in roots}
     queue = list(roots)
     found: List[str] = []
@@ -98,7 +109,7 @@ def indirect_paths(fns: Dict[str, Fn], roots: List[str]) -> List[str]:
                 chain.append(parent[chain[-1]])
             found.append(" -> ".join(reversed(chain)) + ": " + fn.indirect[0])
         for callee in sorted(fn.callees):
-            if callee not in parent:
+            if callee not in parent and not STOPS.match(callee):
                 parent[callee] = name
                 queue.append(callee)
     return found
@@ -125,18 +136,31 @@ def check(ir_dir: Path) -> int:
     return 0
 
 
-def build_ir() -> bool:
-    """netd's IR, every module's, kept in IR_DIR. ritz1, the compiler the
-    gate builds packages with, unless COMPILER says otherwise."""
-    env = dict(os.environ)
-    env["RITZ_PATH"] = str(RITZ) + (os.pathsep + env["RITZ_PATH"] if env.get("RITZ_PATH") else "")
-    cmd = [sys.executable, str(RITZ / "build.py"), "build", str(SYSTEM), "-g", "--no-cache",
-           "--compiler", os.environ.get("COMPILER", "ritz1")]
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if r.returncode != 0:
-        print(f"check_hot_path: building netd's IR failed:\n{r.stdout}{r.stderr}", file=sys.stderr)
-        return False
-    return True
+def build_ir(out: Path) -> Path:
+    """Build netd into `out` and return the directory with its modules' IR.
+    Nothing in the tree is written: other boots stage from system/build.
+    ritz1, the compiler the gate builds packages with, unless COMPILER says
+    otherwise. Raises CheckError when it does not build."""
+    sys.path.insert(0, str(RITZ))
+    import build_pipeline
+    import manifest
+    import resolve
+
+    # The path `rz` gives a build: the package, then what it depends on.
+    paths = [*resolve.dependency_package_dirs(SYSTEM), RITZ]
+    os.environ["RITZ_PATH"] = os.pathsep.join(str(p) for p in paths)
+    config = manifest.load(SYSTEM / "ritz.toml")
+    netd = next(b for b in manifest.plan_binaries(SYSTEM, config).buildable if b.name == "netd")
+    with contextlib.redirect_stdout(sys.stderr):
+        elf = build_pipeline.compile_freestanding_binary(
+            netd, out, SYSTEM, keep_artifacts=True, use_cache=False,
+            profile=manifest.get_build_profile(config, None),
+            dependencies=resolve.package_import_namespaces(config, SYSTEM),
+            source_roots=resolve.package_sources(config),
+            compiler=os.environ.get("COMPILER", "ritz1"))
+    if elf is None:
+        raise CheckError("netd did not build")
+    return out / "obj"
 
 
 def main(argv: List[str]) -> int:
@@ -145,9 +169,12 @@ def main(argv: List[str]) -> int:
     if len(argv) != 1:
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    if not build_ir():
-        return 2
-    return check(IR_DIR)
+    with tempfile.TemporaryDirectory(prefix="netd-ir-") as tmp:
+        try:
+            return check(build_ir(Path(tmp)))
+        except CheckError as e:
+            print(f"check_hot_path: {e}", file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":

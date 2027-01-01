@@ -133,7 +133,8 @@ and `NetSvc` and `AppWake` in `system/src/netsvc.ritz`.
   parser reads it in place. TX builds frames in place.
 - No dynamic dispatch on the packet path: `Queue` and `Clock` are generic
   parameters (and the app wake is `AppWake`), and `harland/tools/check_hot_path.py`
-  checks that nothing netd's passes reach in its IR makes an indirect call.
+  checks that nothing netd's passes reach in its IR makes an indirect call
+  (what a failed check calls as it ends netd aside).
 - Batching everywhere: bursts of up to 64 frames, one doorbell per burst.
 
 ## 3. Guests: Linux programs and containers in lx

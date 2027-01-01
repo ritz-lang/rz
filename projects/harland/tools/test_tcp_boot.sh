@@ -5,7 +5,8 @@
 # tools/tcp_wire.py and prints a PASS line per check (docs/TCP.md).
 #
 #   bash projects/harland/tools/test_tcp_boot.sh
-#   SKIP_BUILD=1 bash ...     reuse the ELFs the last run built
+#   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
+#   COMPILER=ritz0 ...        which OS image (default ritz1)
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
 #   NIC=virtio|e1000e         one NIC (default: both, in turn)
 #   SERVE_MODE=clients|flood|both
@@ -47,8 +48,6 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
-ROOT_DIR="$(cd "$PROJECTS_DIR/.." && pwd)"
 GUEST_MAC="52:54:00:12:34:56"
 SERVE_PORT=7004                 # tcp_serve_test listens here
 BULK_PORT=7004                  # the fixture's bulk service; the proxy faults it
@@ -82,18 +81,9 @@ BULK_DELAY_MS="${BULK_DELAY_MS:-1}"
 BULK_JITTER_MS="${BULK_JITTER_MS:-0}"
 BULK_SEED="${BULK_SEED:-5152}"
 
-STAGE="$PROJECTS_DIR/indium/tools/indium_build.py"
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    (cd "$ROOT_DIR" && ./rz build harland) || { echo "FAIL: building harland"; exit 1; }
-    (cd "$ROOT_DIR" && ./rz build projects/harland/tier1) || { echo "FAIL: building tier1"; exit 1; }
-    python3 "$STAGE" stage --build-only
-    brc=$?
-    [ "$brc" -eq 3 ] && { echo "SETUP ERROR: a toolchain binary is missing" >&2; exit 3; }
-    [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
-fi
-KERNEL_ELF="$HARLAND_DIR/build/debug/harland.elf"
-LOADER_EFI="$HARLAND_DIR/build/debug/BOOTX64.EFI"
-for f in "$KERNEL_ELF" "$LOADER_EFI"; do
+. "$HARLAND_DIR/tools/os_out.sh"
+os_out_build
+for f in "$INITRAMFS_BIN/netd.elf" "$INITRAMFS_TEST/tcp_test.elf" "$INITRAMFS_TEST/tcp_serve_test.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -102,13 +92,11 @@ done
 python3 "$HARLAND_DIR/tools/check_hot_path.py" || { echo "FAIL: netd's packet path reaches an indirect call, or its IR did not build"; exit 1; }
 
 WORK="$(mktemp -d)"
-trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$WORK"/*.out "$WORK"/body-* "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/test" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-python3 "$STAGE" stage --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging failed"; exit 1; }
-[ -f "$WORK/test/tcp_test.elf" ] || { echo "FAIL: tcp_test.elf was not staged"; exit 1; }
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
+trap '[ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$WORK"/*.out "$WORK"/body-* "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --init tcp_test --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --init tcp_serve_test --output "$WORK/initramfs-serve.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (serve) failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
