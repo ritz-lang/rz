@@ -998,3 +998,135 @@ def a_gated_twin_no_file_sees_with_another_coexists(compiler, tmp_path):
     main = "import ga { Term }\nimport ge { Term }\n\nfn main() -> i32\n    0\n"
     _refused(compiler, kinds, {"ga": GATED, "ge": "pub enum Term\n    On\n", "t": main},
              "t", "Conflicting")
+
+
+def _same_text(decl, inner_a, make_a, inner_b, make_b, read):
+    """Files `a` and `b`, which declare the `pub` type `decl` word for word
+    over an `inner` of their own, and `a2` and `b2`, which hide them.  Each
+    side's generic `via` makes its S, 40 or 5, and reads it (`read`) in the
+    object of the file that calls it."""
+    def side(n, inner, make):
+        return {n: f"{inner}\n{decl}\npub fn mk{n}() -> S\n    {make}\n",
+                f"{n}2": f"import {n}\n\npub fn via{n}<T>(x: T) -> i64\n    let s = mk{n}()\n{read}"}
+    return {**side("a", inner_a, make_a), **side("b", inner_b, make_b)}
+
+
+READ_V = "    s.v\n"
+WIDE = "Inner { a: 1, b: 2, c: 3 }"
+INNER_A = "struct Inner\n    a: i64\n"
+INNER_B = "struct Inner\n    a: i64\n    b: i64\n    c: i64\n"
+
+# What a word in the text of a `pub` type can name: each a file's own.
+SAME_TEXT = {
+    "private_struct": ("struct", _same_text(
+        "pub struct S\n    inner: Inner\n    v: i64\n",
+        INNER_A, "S { inner: Inner { a: 1 }, v: 40 }",
+        INNER_B, f"S {{ inner: {WIDE}, v: 5 }}", READ_V)),
+    "alias": ("struct", _same_text(
+        "pub struct S\n    w: W\n    v: i64\n",
+        "type W = i64\n", "S { w: 1, v: 40 }",
+        "type W = [3]i64\n", "S { w: [1, 2, 3], v: 5 }", READ_V)),
+    "const_length": ("struct", _same_text(
+        "pub struct S\n    xs: [N]i64\n    v: i64\n",
+        "const N: i64 = 1\n", "S { xs: [1], v: 40 }",
+        "const N: i64 = 3\n", "S { xs: [1, 2, 3], v: 5 }", READ_V)),
+    "enum_payload": ("enum", _same_text(
+        "pub enum S\n    Off\n    On(Inner, i64)\n",
+        INNER_A, "S.On(Inner { a: 1 }, 40)",
+        INNER_B, f"S.On({WIDE}, 5)",
+        "    match s\n        S.On(_, v) => v\n        S.Off => 0\n")),
+    # `Mid` is the same text too, and `pub`: what differs is a step further.
+    "through_a_pub_type": ("struct", _same_text(
+        "pub struct S\n    mid: *Mid\n    inner: Mid\n    v: i64\n\n"
+        "pub struct Mid\n    up: *S\n    inner: Inner\n",
+        INNER_A, "S { mid: null, inner: Mid { up: null, inner: Inner { a: 1 } }, v: 40 }",
+        INNER_B, f"S {{ mid: null, inner: Mid {{ up: null, inner: {WIDE} }}, v: 5 }}",
+        READ_V)),
+}
+
+
+@_row
+def one_text_over_two_private_names_is_two_types(compiler, tmp_path):
+    """Two `pub` types of the same text are one definition only where each
+    name in it means one declaration.  Here a word of the text is each
+    file's own: two types, each with its layout where no file sees both, and
+    a conflict in one that does."""
+    for case, (kind, files) in SAME_TEXT.items():
+        hidden = tmp_path / case
+        hidden.mkdir()
+        main = ("import a2 { viaa }\nimport b2 { viab }\n\n"
+                "fn main() -> i32\n    (viaa<i32>(0) * 2 + viab<i32>(0)) as i32\n")
+        ran = _run(compiler, hidden, {**files, "main": main})
+        assert ran == 85, f"{case}: exit {ran}"
+        seen = tmp_path / f"{case}_seen"
+        seen.mkdir()
+        main = "import a\nimport b\n\nfn main() -> i32\n    0\n"
+        _refused(compiler, seen, {**files, "main": main}, "main",
+                 f"Conflicting {kind} definition for 'S'")
+
+
+@_row
+def one_text_over_the_same_names_is_one_type(compiler, tmp_path):
+    """Two `pub` types of the same text whose every name means one
+    declaration, itself included, are one: a file that sees both builds, and
+    a value of one is a value of the other."""
+    c = ("pub const N: i64 = 2\n\npub struct Inner\n    a: i64\n\npub type W = i32\n")
+    decl = ("import c\n\npub struct S<T>\n    next: *S<T>\n    inner: Inner\n"
+            "    xs: [N * 2]W\n    held: T\n\n"
+            "pub struct P\n    s: S<i64>\n    v: i64\n\n")
+    a = decl + ("pub fn mka() -> P\n    P { s: S<i64> { next: null, inner: Inner { a: 1 },"
+                " xs: [1, 2, 3, 4], held: 6 }, v: 40 }\n")
+    b = decl + "pub fn readb(p: P) -> i64\n    p.v + p.s.held\n"
+    main = "import a\nimport b\n\nfn main() -> i32\n    readb(mka()) as i32\n"
+    assert _run(compiler, tmp_path, {"c": c, "a": a, "b": b, "main": main}) == 46
+
+
+@_row
+def one_texts_two_types_keep_their_own_methods(compiler, tmp_path):
+    """Both `S`es define `get`, over their own `Inner`: two symbols, spelled
+    alike by every compiler, though the text around them is the same."""
+    files = dict(SAME_TEXT["private_struct"][1])
+    for n, add in (("a", 1), ("b", 2)):
+        files[n] += f"\nimpl S\n    pub fn get(self: @S) -> i64\n        self.v + {add}\n"
+        files[f"{n}2"] = files[f"{n}2"].replace("    s.v\n", "    s.get()\n")
+    files["main"] = ("import a2 { viaa }\nimport b2 { viab }\n\n"
+                     "fn main() -> i32\n    (viaa<i32>(0) + viab<i32>(0)) as i32\n")
+    assert _run(compiler, tmp_path, files) == 41 + 7
+    if compiler != "ritz0":
+        spelled = [re.findall(r"@\"?(S_get__[0-9a-f]+)", (tmp_path / f"a_{c}.ll").read_text())
+                   for c in (compiler, "ritz0") if _compile(c, tmp_path, "a")]
+        assert spelled[0] == spelled[1], spelled
+
+
+@_row
+def types_that_say_different_things_are_two(compiler, tmp_path):
+    """What tells two `pub` types apart is all they say: a type argument, a
+    discriminant, `[[packed]]`.  Each pair is two types, hidden or seen."""
+    c = "pub struct Held<T>\n    x: T\n\npub struct Wide\n    a: i64\n    b: i64\n"
+    held = "pub struct S\n    h: Held<{}>\n    v: i64\n"
+    flat = "pub struct S\n    h: u8\n    v: i64\n"
+    tagged = "pub enum S: u8\n    One = {}\n    Two = {}\n"
+    cases = {
+        "type_argument": ("struct", held.format("i64"), "S { h: Held<i64> { x: 1 }, v: 40 }",
+                          held.format("Wide"),
+                          "S { h: Held<Wide> { x: Wide { a: 1, b: 2 } }, v: 5 }", READ_V),
+        "packed": ("struct", flat, "S { h: 1, v: 40 }",
+                   "[[packed]]\n" + flat, "S { h: 1, v: 5 }", READ_V),
+        "discriminant": ("enum", tagged.format(1, 40), "S.Two",
+                         tagged.format(5, 6), "S.One", "    (s as u8) as i64\n"),
+    }
+    for case, (kind, decl_a, make_a, decl_b, make_b, read) in cases.items():
+        imports = "import ritzlib.option\nimport c\n\n"
+        files = _same_text("", imports + decl_a, make_a, imports + decl_b, make_b, read)
+        for where, imported, text in (
+                ("hidden", "import a2 { viaa }\nimport b2 { viab }\n", None),
+                ("seen", "import a\nimport b\n", f"Conflicting {kind} definition for 'S'")):
+            row = tmp_path / f"{case}_{where}"
+            row.mkdir()
+            body = "(viaa<i32>(0) * 2 + viab<i32>(0)) as i32" if text is None else "0"
+            both = {"c": c, **files, "main": f"{imported}\nfn main() -> i32\n    {body}\n"}
+            if text is None:
+                ran = _run(compiler, row, both)
+                assert ran == 85, f"{case}: exit {ran}"
+            else:
+                _refused(compiler, row, both, "main", text)

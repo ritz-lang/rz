@@ -23,6 +23,7 @@ import ritz_ast as rast
 import array_rules
 import index_rules
 import interp_spec
+from decl_names import own_types
 from qualified_access import module_item_access_removed
 from monomorph import TypeSubstitution
 
@@ -66,14 +67,34 @@ def type_key(tokens: List[Token], start: int, end: int, is_pub: bool) -> int:
     symbols: decl_key, and for a non-`pub` type its file's symbol_file_key
     after a NUL.  A private type is its own file's (§15.3), so another
     file's of the same text is another type, with methods of their own
-    symbols.  ritz1's sv_decl_key computes the same."""
+    symbols.  So is a `pub` type whose text names something private to the
+    file: parse_module keys those (decl_names.own_types), once it has every
+    declaration.  ritz1's sv_decl_key computes the same."""
     h = decl_key(tokens, start, end)
-    if is_pub or start >= len(tokens) or not tokens[start].span.file:
+    if is_pub or start >= len(tokens):
         return h
-    from module_interface import symbol_file_key
-    for b in b"\0" + symbol_file_key(tokens[start].span.file).encode():
-        h = ((h ^ b) * _FNV_PRIME) & _MASK64
-    return h
+    return FileKey.of(h, tokens[start].span.file)
+
+
+class FileKey(int):
+    """The key of a type that is its own file's, whatever another file says:
+    `text_key`, its text's, with the file's.  It keeps `text_key` so that the
+    interface store can hold it for any copy of the file (module_interface's
+    _Pickler)."""
+
+    text_key: int
+
+    @classmethod
+    def of(cls, text_key: int, file: str) -> int:
+        if not file:
+            return text_key
+        from module_interface import symbol_file_key
+        key = text_key
+        for b in b"\0" + symbol_file_key(file).encode():
+            key = ((key ^ b) * _FNV_PRIME) & _MASK64
+        own = cls(key)
+        own.text_key = text_key
+        return own
 
 
 # ritz1's call_check.ritz cc_interp_parse says the same.
@@ -3530,6 +3551,8 @@ class Parser:
             raise
         self._check_unmatched_indent(None)
 
+        for item in own_types(items):
+            item.decl_key = FileKey.of(item.decl_key, item.span.file)
         items.extend(_enum_from_fns(items, span.file))
         return rast.Module(span, items)
 

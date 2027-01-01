@@ -103,7 +103,7 @@ _FINGERPRINT: Optional[str] = None
 
 # The files whose code determines the parsed AST and its stripping.
 _FINGERPRINT_FILES = ("tokens.py", "lexer.py", "parser.py", "ritz_ast.py",
-                      "module_interface.py")
+                      "decl_names.py", "module_interface.py")
 
 
 def symbol_file_key(path: str) -> str:
@@ -481,7 +481,8 @@ def interface_text(source: str, tokens: list, module: rast.Module) -> str:
 def _canon(obj, out: list, keep_spans: bool) -> None:
     """Deterministic token stream of an AST value (no hash-seed ordering)."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
-        out.append(repr(obj))
+        # A type key that holds the file's: the text's, whichever copy is read.
+        out.append(repr(getattr(obj, "text_key", obj)))
     elif isinstance(obj, Span):
         out.append(f"@{obj.line}:{obj.column}:{obj.length}" if keep_spans else "@")
     elif isinstance(obj, enum.Enum):
@@ -543,19 +544,25 @@ def _store_key(abs_path: str, source_bytes: bytes) -> str:
 
 # The persistent id the module's own path is pickled as. Every span the lexer
 # makes for a module carries the path it was given (`Span.file`), and it is
-# the only place the path reaches the interface; the pickle stores this
-# placeholder instead and the loader binds it to the path being loaded.
+# the only place the path itself reaches the interface; the pickle stores this
+# placeholder instead and the loader binds it to the path being loaded. A type
+# that is its file's own carries a key made from the path (parser.FileKey):
+# the pickle stores its text's key, and the loader makes the key again.
 _PATH_PID = "path"
 
 
 class _Pickler(pickle.Pickler):
     def __init__(self, f, abs_path: str) -> None:
+        from parser import FileKey
         super().__init__(f, pickle.HIGHEST_PROTOCOL)
         self._abs_path = abs_path
+        self._file_key = FileKey
 
     def persistent_id(self, obj):
         if type(obj) is str and obj == self._abs_path:
             return _PATH_PID
+        if type(obj) is self._file_key:
+            return obj.text_key
         return None
 
 
@@ -565,6 +572,9 @@ class _Unpickler(pickle.Unpickler):
         self._abs_path = abs_path
 
     def persistent_load(self, pid):
+        if type(pid) is int:
+            from parser import FileKey
+            return FileKey.of(pid, self._abs_path)
         if pid != _PATH_PID:
             raise pickle.UnpicklingError(f"unknown persistent id {pid!r}")
         return self._abs_path

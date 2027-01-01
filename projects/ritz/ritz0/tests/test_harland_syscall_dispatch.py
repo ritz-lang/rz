@@ -138,10 +138,12 @@ def _run(compiler, tmp_path, src, modules):
     objs = []
     for mod in modules:
         extra = ("--no-runtime",) if compiler == "ritz0" else ()
-        # From its own path: a private function's symbol is named after it, and
-        # a generic made in another module calls one.
-        objs.append(str(_compile_file(
-            compiler, tmp_path, module_path(mod), "mod_" + mod.replace(".", "_"), extra)))
+        # From its own path, where its importers find it. A private function's
+        # symbol is named after that path, and a generic made in another module
+        # calls one; a copy is another file, whose types over its private names
+        # are its own (§15.3).
+        objs.append(str(_compile_file(compiler, tmp_path, module_path(mod),
+                                      "mod_" + mod.replace(".", "_"), extra)))
     # A program with its own cpu_index stub (the PMM tests drive the CPU) keeps it.
     hooked = src if "fn cpu_index" in src else src + CPU_HOOKS
     objs.insert(0, str(_compile(compiler, tmp_path, hooked, "t")))

@@ -650,8 +650,9 @@ def test_path_bound_modules_skips_package_modules(tmp_path):
 @pytest.mark.parametrize("text", [
     "struct S\n    a: i64\n",
     "enum E\n    A\n",
+    "const N: i64 = 2\n\npub struct S\n    xs: [N]i64\n",
     "fn helper() -> i32\n    1\n\npub fn id<T>(x: T) -> T\n    x\n",
-], ids=["private-struct", "private-enum", "private-fn-and-generic"])
+], ids=["private-struct", "private-enum", "private-const-in-a-type", "private-fn-and-generic"])
 def test_a_path_bound_module_is_keyed_by_the_search_path(tmp_path, monkeypatch, text):
     """A file outside every checkout and package spells its symbols by its
     path below the longest search entry, so two search paths that spell them
