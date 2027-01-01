@@ -545,6 +545,61 @@ l17="$(RZ_GATE_CMD='test ! -e "$TMPDIR/stale"' gate "$W" t17)"
 check 'grep -qx EXIT=0 "$l17"' "a stale TMPDIR from a killed gate is replaced ($(grep '^EXIT=' "$l17"))"
 check '[[ ! -e "$GT" ]]' "and removed afterwards"
 
+# 17b. host.env's RZ_GATE_TMP_ROOT puts that TMPDIR elsewhere (a tmpfs),
+#      when the space and the RAM for a whole gate are there.
+mkdir -p "$T/ram"; GR="$T/ram/ritz-gate-t17.tmp"
+echo "RZ_GATE_TMP_ROOT=$T/ram" > "$T/tmp.env"
+printf 'MemTotal: 999999999999 kB\nMemAvailable: 999999999999 kB\n' > "$T/meminfo"
+tmpgate() { RZ_HOST_ENV="$T/tmp.env" RZ_MEMINFO="$T/meminfo" RZ_GATE_TMP_NEED=1M gate "$@"; }
+l17="$(RZ_GATE_CMD="$cmd17" tmpgate "$W" t17)"
+check 'grep -qx EXIT=0 "$l17" && [[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GR" ]]' "RZ_GATE_TMP_ROOT moves the command's TMPDIR (got $(cat "$RZ_TEST_ORDER.tmpdir"))"
+check 'sed "/^WAITING/q" "$l17" | grep -qx "TMPDIR=$GR"' "the header names it"
+check '[[ ! -e "$GR" ]]' "and it is removed afterwards"
+l17="$(RZ_GATE_TMP_ROOT= RZ_GATE_CMD="$cmd17" tmpgate "$W" t17)"
+check '[[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]]' "an empty RZ_GATE_TMP_ROOT in the environment wins over host.env"
+# Not enough of either: the disk path, and the header says why.
+l17="$(RZ_HOST_ENV="$T/tmp.env" RZ_MEMINFO="$T/meminfo" RZ_GATE_TMP_NEED=999999G RZ_GATE_CMD="$cmd17" gate "$W" t17)"
+check 'grep -qx EXIT=0 "$l17" && [[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]]' "too little space there: the TMPDIR stays beside the checkout"
+check 'grep -q "^TMPDIR_FALLBACK=$T/ram has .* free, a gate needs" "$l17"' "and the log says so ($(grep '^TMPDIR_FALLBACK' "$l17"))"
+printf 'MemAvailable: 1048576 kB\n' > "$T/meminfo"
+l17="$(RZ_GATE_CMD="$cmd17" tmpgate "$W" t17)"
+check '[[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]] && grep -q "^TMPDIR_FALLBACK=1 GiB of RAM available" "$l17"' "too little RAM: the same ($(grep '^TMPDIR_FALLBACK' "$l17"))"
+printf 'MemAvailable: 999999999999 kB\n' > "$T/meminfo"
+echo "RZ_GATE_TMP_ROOT=$T/absent" > "$T/tmp.env"
+l17="$(RZ_GATE_CMD="$cmd17" tmpgate "$W" t17)"
+check '[[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]] && grep -q "^TMPDIR_FALLBACK=$T/absent is no directory" "$l17"' "a root that is not there: the same"
+for v in ram "/a b" ""; do
+    echo "RZ_GATE_TMP_ROOT=$v" > "$T/tmp.env"
+    check '! RZ_HOST_ENV="$T/tmp.env" gate "$W" t17 > "$T/badroot" 2>&1 && grep -q "RZ_GATE_TMP_ROOT must be an absolute path" "$T/badroot"' "host.env refuses RZ_GATE_TMP_ROOT='$v'"
+done
+echo "RZ_GATE_TMP_ROOT=$T/ram" > "$T/tmp.env"
+# A gate killed before its trap ran: the next gate's start clears what units
+# that have ended left, and nothing of a unit that runs or still has processes.
+for u in dead live busy; do
+    mkdir -p "$T/ram/ritz-gate-$u.tmp/ro" "$RZ_GATE_DIR/.trees/ritz-gate-$u.tmp" "$RZ_GATE_DIR/.trees/ritz-gate-$u"
+done
+chmod a-w "$T/ram/ritz-gate-dead.tmp/ro"; mkdir -p "$T/ram/mine.tmp"
+touch "$RZ_TEST_ACTIVE/ritz-gate-live"; echo 2 > "$RZ_TEST_ACTIVE/ritz-gate-busy.tasks"
+l17="$(RZ_GATE_CMD='exit 0' tmpgate "$W" t17)"
+check '[[ ! -e "$T/ram/ritz-gate-dead.tmp" && ! -e "$RZ_GATE_DIR/.trees/ritz-gate-dead.tmp" && ! -e "$RZ_GATE_DIR/.trees/ritz-gate-dead" ]]' "an ended unit's TMPDIRs and checkout are cleared"
+check '[[ -d "$T/ram/ritz-gate-live.tmp" && -d "$RZ_GATE_DIR/.trees/ritz-gate-live" ]]' "a running unit's are kept"
+check '[[ -d "$T/ram/ritz-gate-busy.tmp" && -d "$RZ_GATE_DIR/.trees/ritz-gate-busy" ]]' "so are a straggler's, whose unit still has processes"
+check '[[ -d "$T/ram/mine.tmp" ]]' "and a directory no gate made"
+check 'grep -q "^CLEARED .*ritz-gate-dead.tmp" "$l17"' "the log names what was cleared"
+rm -f "$RZ_TEST_ACTIVE/ritz-gate-live" "$RZ_TEST_ACTIVE/ritz-gate-busy.tasks"
+rm -rf "$T/ram/"*.tmp "$RZ_GATE_DIR/.trees/"ritz-gate-{live,busy}{,.tmp}
+# The space is looked at again when the slot is taken: a queued gate may wait
+# an hour.  Here the RAM goes while the gate waits for the slot.
+exec 8>"$RZ_GATE_DIR/.gate-slot-0"; flock 8
+( sleep 2; printf 'MemAvailable: 1048576 kB\n' > "$T/meminfo"; sleep 1; flock -u 8 ) &
+l17="$(RZ_GATE_POLL=0.2 RZ_GATE_CMD="$cmd17" tmpgate "$W" t17 8>&-)"; wait; exec 8>&-
+check 'grep -qx "TMPDIR=$GR" "$l17" && [[ "$(cat "$RZ_TEST_ORDER.tmpdir")" == "$GT" ]]' "RAM gone by the time the slot is free: the gate runs on the disk path"
+check '[[ "$(sed -n "s/^TMPDIR=//p" "$l17" | tail -n 1)" == "$GT" ]] && grep -q "^TMPDIR_FALLBACK=" "$l17"' "and the log's last TMPDIR= is the one it used"
+printf 'MemAvailable: 999999999999 kB\n' > "$T/meminfo"
+# The peak, which RZ_GATE_TMP_NEED's default is read from.
+l17="$(RZ_GATE_TMP_POLL=0.2 RZ_GATE_CMD='head -c 9000000 /dev/zero > "$TMPDIR/big"; sleep 1; rm "$TMPDIR/big"' tmpgate "$W" t17)"
+check '[[ "$(sed -n "s/^TMPDIR_PEAK_MIB=//p" "$l17")" -ge 8 ]]' "the log has the TMPDIR's peak size ($(grep '^TMPDIR_PEAK' "$l17"))"
+
 # 18. The diff base: ci-local --diff-base skips the ritz0 step
 #     when nothing since the base can reach it.  No origin/main and no
 #     RZ_GATE_BASE: no base, so the default command passes none (step runs).
