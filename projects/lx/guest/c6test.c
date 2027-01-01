@@ -1057,12 +1057,117 @@ static void test_link_inodes(void) {
     sys1(SYS_unlink, file);
 }
 
+static char *limits_column(char *at, const char *text, i64 width) {
+    i64 n = 0;
+    for (; text[n] != 0; n++) {
+        *at++ = text[n];
+    }
+    for (; n < width; n++) {
+        *at++ = ' ';
+    }
+    return at;
+}
+
+static char *limits_value(char *at, u64 value) {
+    if (value == ~0UL) {
+        return limits_column(at, "unlimited", 21);
+    }
+    char digits[21];
+    i64 first = 20;
+    digits[20] = 0;
+    do {
+        digits[--first] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    return limits_column(at, digits + first, 21);
+}
+
+/* Whether the limits file in buf[0..n) is, byte for byte, what getrlimit
+   says laid out as Linux does. */
+static int limits_match(i64 n) {
+    static const char *const rows[16][2] = {
+        {"Max cpu time", "seconds"}, {"Max file size", "bytes"},
+        {"Max data size", "bytes"}, {"Max stack size", "bytes"},
+        {"Max core file size", "bytes"}, {"Max resident set", "bytes"},
+        {"Max processes", "processes"}, {"Max open files", "files"},
+        {"Max locked memory", "bytes"}, {"Max address space", "bytes"},
+        {"Max file locks", "locks"}, {"Max pending signals", "signals"},
+        {"Max msgqueue size", "bytes"}, {"Max nice priority", ""},
+        {"Max realtime priority", ""}, {"Max realtime timeout", "us"},
+    };
+    static char want[2048];
+    char *at = limits_column(want, "Limit", 26);
+    at = limits_column(at, "Soft Limit", 21);
+    at = limits_column(at, "Hard Limit", 21);
+    at = limits_column(at, "Units", 10);
+    *at++ = '\n';
+    for (i64 i = 0; i < 16; i++) {
+        u64 lim[2] = {0, 0};
+        sys2(SYS_getrlimit, i, lim);
+        at = limits_column(at, rows[i][0], 26);
+        at = limits_value(at, lim[0]);
+        at = limits_value(at, lim[1]);
+        if (rows[i][1][0] != 0) {
+            at = limits_column(at, rows[i][1], 10);
+        }
+        *at++ = '\n';
+    }
+    *at = 0;
+    return n == at - want && has(buf, n, want);
+}
+
+/* A child lowers its own limits; its parent reads them by its pid. */
+static void test_proc_limits(void) {
+    i64 n = slurp("/proc/self/limits");
+    check("/proc/self/limits is getrlimit's, as Linux lays it out", limits_match(n), n);
+    int ready[2];
+    int go[2];
+    char byte = 0;
+    sys1(SYS_pipe, ready);
+    sys1(SYS_pipe, go);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        u64 files[2] = {77, 88};
+        u64 stack[2] = {1048576, 1048576};
+        sys4(SYS_prlimit64, 0, 7, files, 0);
+        sys4(SYS_prlimit64, 0, 3, stack, 0);
+        int ok = limits_match(slurp("/proc/self/limits"));
+        sys3(SYS_write, ready[1], &byte, 1);
+        sys3(SYS_read, go[0], &byte, 1);
+        sys1(SYS_exit, ok ? 0 : 1);
+    }
+    sys3(SYS_read, ready[0], &byte, 1);
+    char path[40];
+    char *at = limits_column(path, "/proc/", 6);
+    at = limits_value(at, (u64)child);
+    while (at[-1] == ' ') {
+        at--;
+    }
+    at = limits_column(at, "/limits", 7);
+    *at = 0;
+    n = slurp(path);
+    check("/proc/<pid>/limits is that process's own",
+          n > 0 && has(buf, n, "Max open files            77                   88                   files     \n")
+              && has(buf, n, "Max stack size            1048576              1048576              bytes     \n"), n);
+    n = slurp("/proc/self/limits");
+    check("and not the reader's", limits_match(n) && !has(buf, n, "Max open files            77 "), n);
+    sys3(SYS_write, go[1], &byte, 1);
+    int status = -1;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("the child reads the limits it set", status == 0, status);
+    for (int i = 0; i < 2; i++) {
+        sys1(SYS_close, ready[i]);
+        sys1(SYS_close, go[i]);
+    }
+}
+
 static void test_limits(void) {
     u64 lim[2] = {0, 0};
     i64 r = sys2(SYS_getrlimit, 7, lim);
     check("getrlimit nofile", r == 0 && lim[0] > 0, (i64)lim[0]);
     r = sys4(SYS_prlimit64, 0, 3, 0, lim);
     check("prlimit64 stack", r == 0 && lim[0] > 0, r);
+    test_proc_limits();
     u64 cpus = 0;
     r = sys3(SYS_sched_getaffinity, 0, 8, &cpus);
     check("sched_getaffinity", r == 8 && cpus == 1, r);

@@ -3,7 +3,7 @@
 # bytes come from lxk's state is written by a function here from the plain
 # values lxk passes, so each is tested without a guest.
 
-import ritzlib.fmt.digits { FMT_DEC_MAX, FMT_HEX_MAX, fmt_i64_into, fmt_u64_hex_into }
+import ritzlib.fmt.digits { FMT_DEC_MAX, FMT_HEX_MAX, fmt_i64_into, fmt_u64_hex_into, fmt_u64_into }
 import ritzlib.fmt.fill { Fill }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -13,6 +13,7 @@ import lib.args { Accounts }
 import lib.caps { CapSets }
 import lib.linux { DT_DIR, DT_REG, FitError, LinkError, write_dirent }
 import lib.nic { Nic }
+import lib.rlimit { Limits, RLIM_INFINITY, RLIM_NLIMITS }
 import lib.rtnl { interface_count, interface_name }
 
 pub const DT_CHR: u8 = 2
@@ -81,6 +82,7 @@ pub enum Node: u8
     ProcDomainname = 59
     ProcTimerSlack = 60     # a task's PR_SET_TIMERSLACK, in ns
     ProcIfInet6 = 61
+    ProcLimits = 62         # a process's resource limits
 
 # What stat reports a node as.
 pub enum NodeClass
@@ -109,7 +111,7 @@ pub const PID_LIMIT: i64 = 4194304
 const TREES: [3]StrView = ["/proc", "/dev", "/sys"]
 
 # Each directory's children in the order a listing gives them.
-const ENTRIES: [61]Entry = [
+const ENTRIES: [62]Entry = [
     Entry { path: "/proc", name: "proc", node: Node.ProcRoot, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/self", name: "self", node: Node.ProcSelf, parent: Node.ProcRoot, class: NodeClass.Dir },
     Entry { path: "/proc/cpuinfo", name: "cpuinfo", node: Node.ProcCpuinfo, parent: Node.ProcRoot, class: NodeClass.File },
@@ -131,6 +133,7 @@ const ENTRIES: [61]Entry = [
     Entry { path: "/proc/self/auxv", name: "auxv", node: Node.ProcAuxv, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/self/task", name: "task", node: Node.ProcTask, parent: Node.ProcSelf, class: NodeClass.Dir },
     Entry { path: "/proc/self/comm", name: "comm", node: Node.ProcComm, parent: Node.ProcSelf, class: NodeClass.File },
+    Entry { path: "/proc/self/limits", name: "limits", node: Node.ProcLimits, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/self/timerslack_ns", name: "timerslack_ns", node: Node.ProcTimerSlack, parent: Node.ProcSelf, class: NodeClass.File },
     Entry { path: "/proc/thread-self/children", name: "children", node: Node.ProcChildren, parent: Node.ProcThreadSelf, class: NodeClass.File },
     Entry { path: "/proc/sys", name: "sys", node: Node.ProcSys, parent: Node.ProcRoot, class: NodeClass.Dir },
@@ -208,6 +211,10 @@ const MS_PER_HUNDREDTH: i64 = 10
 # meminfo's label column and number column, as Linux pads them.
 const MEMINFO_LABEL: i64 = 16
 const MEMINFO_NUMBER: i64 = 8
+# limits' column widths, as Linux pads them, the gap after each included.
+const LIMIT_NAME: i64 = 26
+const LIMIT_VALUE: i64 = 21
+const LIMIT_UNIT: i64 = 10
 # maps prints an address as eight hex digits at least.
 const MAPS_ADDR: i64 = 8
 const KB_WIDTH: i64 = 8
@@ -617,6 +624,60 @@ pub fn write_meminfo(out: @&Fill, total: u64, free: u64)
     meminfo_line(out, "SwapTotal:", 0)
     meminfo_line(out, "SwapFree:", 0)
 
+# A resource's row in /proc/<pid>/limits.
+struct LimitRow
+    name: StrView
+    unit: StrView           # "" for a priority, which has none
+
+# By resource number, RLIMIT_CPU first.
+const LIMIT_ROWS: [RLIM_NLIMITS]LimitRow = [
+    LimitRow { name: "Max cpu time", unit: "seconds" },
+    LimitRow { name: "Max file size", unit: "bytes" },
+    LimitRow { name: "Max data size", unit: "bytes" },
+    LimitRow { name: "Max stack size", unit: "bytes" },
+    LimitRow { name: "Max core file size", unit: "bytes" },
+    LimitRow { name: "Max resident set", unit: "bytes" },
+    LimitRow { name: "Max processes", unit: "processes" },
+    LimitRow { name: "Max open files", unit: "files" },
+    LimitRow { name: "Max locked memory", unit: "bytes" },
+    LimitRow { name: "Max address space", unit: "bytes" },
+    LimitRow { name: "Max file locks", unit: "locks" },
+    LimitRow { name: "Max pending signals", unit: "signals" },
+    LimitRow { name: "Max msgqueue size", unit: "bytes" },
+    LimitRow { name: "Max nice priority", unit: "" },
+    LimitRow { name: "Max realtime priority", unit: "" },
+    LimitRow { name: "Max realtime timeout", unit: "us" },
+]
+
+# `text`, padded to `width`.
+fn column(out: @&Fill, text: StrView, width: i64)
+    format_into(out, "{text}")
+    pad(out, width - text.len)
+
+fn limit_column(out: @&Fill, value: u64)
+    var digits: [FMT_DEC_MAX]u8
+    let text: StrView = if value == RLIM_INFINITY then "unlimited" else fmt_u64_into(@digits, value)
+    column(out, text, LIMIT_VALUE)
+
+# /proc/<pid>/limits: a header, then a row for each resource.
+pub fn write_limits(out: @&Fill, limits: @Limits)
+    column(out, "Limit", LIMIT_NAME)
+    column(out, "Soft Limit", LIMIT_VALUE)
+    column(out, "Hard Limit", LIMIT_VALUE)
+    column(out, "Units", LIMIT_UNIT)
+    format_into(out, "\n")
+    for resource in 0..RLIM_NLIMITS
+        let row: LimitRow = LIMIT_ROWS[resource]
+        match limits.get(resource)
+            Some(limit) =>
+                column(out, row.name, LIMIT_NAME)
+                limit_column(out, limit.soft)
+                limit_column(out, limit.hard)
+                if row.unit.len > 0
+                    column(out, row.unit, LIMIT_UNIT)
+                format_into(out, "\n")
+            None => unreachable("every row is a resource of the table")
+
 # /proc/thread-self/children: each of `pids` with a space after it, and no
 # line end.
 pub fn write_children(out: @&Fill, pids: [i64])
@@ -779,6 +840,7 @@ fn pid_node(inner: StrView, holder: Holder) -> SynthHit
         "/mem" => SynthHit.Found(Node.ProcMem)
         "/auxv" => SynthHit.Found(Node.ProcAuxv)
         "/comm" => SynthHit.Found(Node.ProcComm)
+        "/limits" => SynthHit.Found(Node.ProcLimits)
         "/timerslack_ns" => SynthHit.Found(Node.ProcTimerSlack)
         "/task" =>
             match holder
