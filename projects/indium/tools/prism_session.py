@@ -2226,10 +2226,20 @@ class Art:
     def login_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
         """The login surface: the art, the full bar, and one field."""
         stage = self.stage(width, height, face)
-        fx, fy, _, _ = stage.field
         return (self.art_shown(width, height, rgb, stage, [stage.bar, stage.field])
                 and self.bar_problem(width, height, rgb, stage, True) is None
-                and pixel(rgb, width, fx, fy) == self.k.field_border
+                and self.field_shown(width, rgb, stage))
+
+    def phrase_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The login asking for a personal phrase: the field says so, and a
+        panel explaining it covers the bar and some of the art."""
+        return (self.field_shown(width, rgb, self.stage(width, height, face))
+                and self.field_line(width, height, rgb, face) == self.k.phrase_prompt)
+
+    def field_shown(self, width: int, rgb: bytes, stage) -> bool:
+        """The login field's border and background are where `stage` has them."""
+        fx, fy, _, _ = stage.field
+        return (pixel(rgb, width, fx, fy) == self.k.field_border
                 and pixel(rgb, width, fx + 2, fy + 2) == self.k.field_bg)
 
     def field_line(self, width: int, height: int, rgb: bytes, face) -> str:

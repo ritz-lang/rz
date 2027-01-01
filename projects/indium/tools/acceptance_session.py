@@ -55,9 +55,6 @@ STAGE_LINE = re.compile(r"^STAGE (\S+) (PASS|FAIL|SKIP)(?: (.*))?$")
 
 HOST = "10.0.2.2"
 PHRASE = "acceptance walk"
-# What the greeter's field has room for of "choose your personal phrase"
-# (prism src/greeter/core.ritz PHRASE_PROMPT).
-PHRASE_PROMPT = "choose your personal"
 TERMINAL_CHORD = "alt-ret"
 ONE_REPLY = "1 packets transmitted, 1 received"
 KEY = "k"
@@ -329,7 +326,7 @@ def log_in(walk: Walk, first: bool) -> str:
     walk.type_line(walk.answers["password"])
     if first:
         walk.need(walk.state.wait_frame(walk.qmp, "the greeter to ask for a phrase",
-                                        lambda f: (m1.login_field(f) or "").startswith(PHRASE_PROMPT)),
+                                        m1.asks_phrase),
                   "the greeter never asked for a personal phrase")
         walk.type_line(PHRASE)
     walk.need(m1._session_job(walk.state, walk.qmp, 1), "the login started no session")

@@ -1767,7 +1767,7 @@ THEME_SRC = ROOT / "projects" / "prism" / "src" / "prismd" / "theme.ritz"
 # and what the phrase command changes it to.
 FIRST_PHRASE = "harland was here"
 NEW_PHRASE = "green door by the sea"
-PHRASE_LABEL = "your phrase: "
+PHRASE_LABEL = "your personal phrase: "
 PHRASE_REFUSED = "phrase: wrong password"
 PHRASE_CHANGED = "phrase: changed; trusted prompts show it from your next login"
 # The prompt's panel (prism src/prompt/core.ritz): its colour, its size in
@@ -2085,6 +2085,11 @@ def login_field(frame: "Frame") -> str | None:
     if not art.login_frame(frame.width, frame.height, frame.rgb, face):
         return None
     return art.field_line(frame.width, frame.height, frame.rgb, face)
+
+
+def asks_phrase(frame: "Frame") -> bool:
+    """Whether the greeter is asking a first login for a personal phrase."""
+    return _art().phrase_frame(frame.width, frame.height, frame.rgb, _frame_face(frame))
 
 
 def greeter_screen(frame: "Frame") -> str | None:

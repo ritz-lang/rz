@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SESSION_SRC = ROOT / "projects" / "prism" / "src" / "session"
 ART_SRC = SESSION_SRC / "art.ritz"
 FIELD_SRC = SESSION_SRC / "login_field.ritz"
+GREETER_SRC = ROOT / "projects" / "prism" / "src" / "greeter" / "core.ritz"
 
 ASSETS = ROOT / "projects" / "indium" / "assets"
 SPLASH_PNG = ASSETS / "indium.png"
@@ -93,9 +94,11 @@ class Consts:
     placeholder: str
     denied: str
     name_prompt: str
+    phrase_prompt: str
 
 
-def load_consts(art_src: Path = ART_SRC, field_src: Path = FIELD_SRC) -> Consts:
+def load_consts(art_src: Path = ART_SRC, field_src: Path = FIELD_SRC,
+                greeter_src: Path = GREETER_SRC) -> Consts:
     art = art_src.read_text()
     field = field_src.read_text()
     return Consts(
@@ -116,6 +119,7 @@ def load_consts(art_src: Path = ART_SRC, field_src: Path = FIELD_SRC) -> Consts:
         placeholder=_const_text(field, "PLACEHOLDER"),
         denied=_const_text(field, "DENIED"),
         name_prompt=_const_text(field, "NAME_PROMPT"),
+        phrase_prompt=_const_text(greeter_src.read_text(), "PHRASE_PROMPT"),
     )
 
 

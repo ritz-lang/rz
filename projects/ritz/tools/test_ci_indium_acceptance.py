@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "indium" / "tools"))
 
 import acceptance_session as walk  # noqa: E402
+import prism_m1  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 NO_VMX = "SKIP this host lends a guest neither VMX nor SVM"
@@ -148,3 +149,45 @@ def test_the_boots_run_every_stage_and_a_failed_one_ends_the_walk(capsys):
     assert walk.run_stages(stages, guest) is False
     assert capsys.readouterr().out.splitlines() == [
         "STAGE setup PASS done (0s)", "STAGE lx SKIP no SVM (0s)", "STAGE login FAIL no prompt"]
+
+
+# A face that needs no font built: a character's glyph is its code's bits.
+FACE = (10, 21, {0: " ", **{code: chr(code) for code in range(ord("!"), ord("~") + 1)}})
+
+
+def login_asking(text: str, boxed: bool = True) -> prism_m1.Frame:
+    """A frame of the login field alone, saying `text`, with neither the art
+    nor the bar: what the greeter's explanation may cover of them. Not
+    `boxed`, the text is there with no field round it."""
+    width, height = 640, 480
+    art = prism_m1._art()
+    rgb = prism_m1._blank_rgb(width, height, (0, 0, 0))
+
+    def fill(x: int, y: int, w: int, h: int, colour: tuple[int, int, int]) -> None:
+        for row in range(y, y + h):
+            rgb[(row * width + x) * 3:(row * width + x + w) * 3] = bytes(colour) * w
+
+    font_w, font_h, glyphs = FACE
+    stage = art.stage(width, height, FACE)
+    x, y, w, h = stage.field
+    if boxed:
+        fill(x, y, w, h, art.k.field_border)
+        fill(x + 1, y + 1, w - 2, h - 2, art.k.field_bg)
+    masks = {char: mask for mask, char in glyphs.items()}
+    left, top = stage.field_text(art.k.field_pad)
+    for col, char in enumerate(text):
+        for p in range(font_w * font_h):
+            if masks[char] >> p & 1:
+                fill(left + col * font_w + p % font_w, top + p // font_w, 1, 1, (255, 255, 255))
+    return prism_m1.Frame(width, height, bytes(rgb))
+
+
+@pytest.mark.unit
+def test_the_walk_knows_the_phrase_step_without_the_bar(monkeypatch):
+    monkeypatch.setattr(prism_m1, "_FACES_CACHE", (1280, {"SMALL": FACE}))
+    k = prism_m1._art().k
+    asking = login_asking(k.phrase_prompt)
+    assert prism_m1.asks_phrase(asking)
+    assert prism_m1.login_field(asking) is None, "the login of a name or a password has its bar"
+    assert not prism_m1.asks_phrase(login_asking(k.name_prompt))
+    assert not prism_m1.asks_phrase(login_asking(k.phrase_prompt, boxed=False))

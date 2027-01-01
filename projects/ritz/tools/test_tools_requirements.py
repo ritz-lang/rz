@@ -144,6 +144,7 @@ LOCAL_MODULES = {
     "vcpu_steal",  # projects/harland/tools/, the host's steal of a QEMU guest's vCPU threads
     "session_suite",  # projects/harland/tools/, the suites typed at rzsh
     "esp_image",  # projects/harland/inventory/, the ESP image tool
+    "prism_m1",  # projects/indium/tools/, the split session's boot driver
     "prism_session",  # projects/indium/tools/, the Prism boot driver
     "prism_art",  # projects/indium/tools/, what the Prism session draws from its art
     "splash_art",  # projects/indium/tools/, the loader's boot splash, scaled at build time
