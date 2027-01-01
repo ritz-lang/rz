@@ -440,20 +440,19 @@ fn decl_emit_init(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type: TypeKin
 # The value is copied over it as a whole-array store into a local of the
 # sub-array's type would be: a row `[M]T` by emit_array_local_whole_assign
 # (a `[M]T` local, global, field, `*p`, literal or fill) or as a row of
-# another N-D array (`m[1] = n[0]`); a plane by emit_nd_plane_store.  A
-# move-only leaf stays refused, as for a whole N-D array: the old
-# elements would never drop and the source's would drop twice.
-fn emit_nd_sub_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
+# another N-D array (`m[1] = n[0]`); a plane by emit_nd_plane_store.
+# `place` is the target as written: the old elements it holds drop first.
+fn emit_nd_sub_store(s: @&EmitterState, stmt: *Stmt, place: *Expr, dst: *NdIndexPtr)
     let sh: *ArrayShape = dst.shape
     let v: *Expr = stmt.assign_value
-    if sh.leaf_type == TypeKind.Struct and sh.leaf_name.len > 0 and own_type_is_move_only(s, sh.leaf_name)
-        s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a row of a multi-dimensional array of a move-only type is not supported in ritz1 (assign each element)")
-        return
     if sh.rank - dst.depth >= 2
-        emit_nd_plane_store(s, dst.reg, nd_shape_from(sh, dst.depth), v)
+        emit_nd_plane_store(s, place, dst.reg, nd_shape_from(sh, dst.depth), v)
         return
     let m: i32 = sh.dims[sh.rank - 1]
     let leaf_sv: StrView = sh.leaf_name
+    if leaf_owns(s, sh.leaf_type, leaf_sv)
+        emit_owning_array_store(s, place, dst.reg, array_src(m, sh.leaf_type, leaf_sv), v)
+        return
     # A row of another N-D array, `n[0]`: copied from the address its GEP gives.
     match nd_index_shape(s, v)
         Some(nd) =>
@@ -466,6 +465,23 @@ fn emit_nd_sub_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
         None => pass
     emit_array_local_whole_assign(s, dst.reg, m, sh.leaf_type, leaf_sv, v)
 
+# Whether an array's element, of kind `elem` and struct `name`, owns something.
+fn leaf_owns(s: @&EmitterState, elem: TypeKind, name: StrView) -> bool
+    elem == TypeKind.Struct and name.len > 0 and own_type_is_move_only(s, name)
+
+# Store `value`, a whole `arr` whose elements own something, to `place`, at
+# `dst`: built aside, since `value` may read what it replaces, then copied in
+# once the old elements have dropped.
+fn emit_owning_array_store(s: @&EmitterState, place: *Expr, dst: i32, arr: ArraySrc, value: *Expr)
+    let built: i32 = s.next_reg()
+    s.entry_alloca_reg_begin(built)
+    emit_local_array_llvm_type(s, arr.size, arr.elem, arr.name)
+    format_into(s, "\n")
+    s.entry_alloca_reg_end()
+    emit_array_local_whole_assign(s, built, arr.size, arr.elem, arr.name, value)
+    own_drop_replaced(s, place, dst, arr.size, arr.name)
+    emit_local_array_copy(s, arr.size, arr.elem, arr.name, built, dst)
+
 # `g[i] = v` / `h.m[i] = v` statements over an N-D array, as the
 # index chain `place` (built by the caller) names: one index short of a 2-D
 # array's leaf, so a row store.
@@ -475,38 +491,31 @@ fn emit_nd_stmt_row_store(s: @&EmitterState, stmt: *Stmt, place: *Expr)
         None =>
             s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a row or a whole struct element of a multi-dimensional array is not supported in ritz1 (assign each element or field)")
             return
-    emit_nd_elem_store(s, stmt, @dst)
+    emit_nd_elem_store(s, stmt, place, @dst)
 
 # store stmt.assign_value into the N-D element `dst` points
 # at, at the leaf's width (as a 1-D local array element store does).  A row
-# or plane is copied over by emit_nd_sub_store.
+# or plane is copied over by emit_nd_sub_store.  `place` is the target as
+# written.
 #
 # a whole struct element `g[i][j] = q` stores the `%P` at the
 # element's address, as the 1-D `[N]P` element store does, dropping
 # the old element first.  A leaf naming no struct (a
 # generic clone that kept `T`) stays the located error: `store %T`
 # would be invalid IR.
-fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
+fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, place: *Expr, dst: *NdIndexPtr)
     let sh: *ArrayShape = dst.shape
     if sh.leaf_type == TypeKind.Struct and not s.is_elem_aggregate_name(sh.leaf_name)
         s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a row or a whole struct element of a multi-dimensional array is not supported in ritz1 (assign each element or field)")
         return
     if dst.depth < sh.rank
-        emit_nd_sub_store(s, stmt, dst)
+        emit_nd_sub_store(s, stmt, place, dst)
         return
     if sh.leaf_type == TypeKind.Struct
         let sval: i32 = emit_store_into_slot(s, stmt.assign_value, TypeKind.Struct, sh.leaf_name)
         # LARB R39: the old element drops after v, before the
-        # store, when a binding owns the array (`g`, `h.m`).
-        let place: *Expr = stmt.if_cond as *Expr
-        let held: *Expr = nd_chain_base(s, place).base
-        if container_rows_shape(s, held).is_some()
-            own_drop_old_container_elem(s, held, dst.reg, sh.leaf_name)
-        else
-            var arr: *Expr = place
-            while arr != null and arr.kind == ExprKind.Index
-                arr = arr.left
-            own_drop_old_elem(s, arr, dst.reg, sh.leaf_name)
+        # store, when a binding or a Vec owns the array (`g`, `h.m`, `v`).
+        own_drop_replaced(s, place, dst.reg, 1, sh.leaf_name)
         emit_struct_store_or_copy(s, TypeKind.Struct, sh.leaf_name, sval, dst.reg)
         return
     let ty: StrView = s.elem_mem_llvm(sh.leaf_type)
@@ -628,7 +637,15 @@ fn emit_local_assign(s: @&EmitterState, stmt: *Stmt, local: *LocalVar)
     # array into local `a`.
     if var_type == TypeKind.Array
         if lv_array_shape(local).is_none()
-            emit_array_local_whole_assign(s, loc, lv_array_size(local), lv_array_elem_type(local), lv_name(local), stmt.assign_value)
+            let arr: ArraySrc = array_src(lv_array_size(local), lv_array_elem_type(local),
+                                          lv_name(local))
+            if own_local_reach(s, local) == OwnReach.Ref and leaf_owns(s, arr.elem, arr.name)
+                var place: Expr = Expr {
+                    kind: ExprKind.Ident, span: stmt.span, ident: stmt.assign_target
+                }
+                emit_owning_array_store(s, @place, loc, arr, stmt.assign_value)
+                return
+            emit_array_local_whole_assign(s, loc, arr.size, arr.elem, arr.name, stmt.assign_value)
             return
     # `p = s` (`s: @&S`) into a `*S` local.  `let` only;
     # see the note in emit_fn.
@@ -870,12 +887,18 @@ fn assign_to_deref(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr) -> bool
         # `*(q + k) = v` too, the plane k on.
         match deref_nd_shape(s, target_expr.operand)
             Some(plane) =>
-                emit_nd_plane_store(s, emit_array_ptr_value(s, target_expr.operand), plane, stmt.assign_value)
+                let dst: i32 = emit_array_ptr_value(s, target_expr.operand)
+                emit_nd_plane_store(s, target_expr, dst, plane, stmt.assign_value)
                 return true
             None => pass
         match array_ptr_shape(s, target_expr.operand)
             Some(arr_dst) =>
-                emit_array_local_whole_assign(s, emit_array_ptr_value(s, target_expr.operand), arr_dst.size, arr_dst.elem, arr_dst.name, stmt.assign_value)
+                let dst: i32 = emit_array_ptr_value(s, target_expr.operand)
+                if leaf_owns(s, arr_dst.elem, arr_dst.name)
+                    emit_owning_array_store(s, target_expr, dst, arr_dst, stmt.assign_value)
+                else
+                    emit_array_local_whole_assign(s, dst, arr_dst.size, arr_dst.elem, arr_dst.name,
+                                                  stmt.assign_value)
                 return true
             None => pass
         if stmt.assign_value.kind == ExprKind.ArrayLit or stmt.assign_value.kind == ExprKind.ArrayFill
@@ -1155,13 +1178,12 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
     else
         set_match_float_hint(s, stmt.assign_value, value_type, no_name())
         val = emit_expr(s, stmt.assign_value)
-    # LARB R58 (§13.6): `*p = v` through a reference drops the pointee's
-    # old value after v, before the store.  Only a literal `*p` target --
-    # not an index the rewrites restated as a deref -- and never through
-    # a `*T`, whose pointee may be uninitialised.
+    # §13.6: `*p = v` through a reference, and `v[i] = x` in a
+    # Vec, drop the old value after the new one is evaluated, before the
+    # store; never through a `*T`, whose pointee may be uninitialised.
     if value_type == TypeKind.Struct and struct_name.len > 0
         let deref: bool = orig_target.kind == ExprKind.Unary and orig_target.op == OpKind.Deref
-        if orig_reach == OwnReach.Ref and deref
+        if orig_reach == OwnReach.Ref and (deref or orig_target.kind == ExprKind.Index)
             own_drop_old_ref_value(s, ptr, struct_name)
         else if elem_of != null
             # LARB R39: an element of an array view, as of an array.
@@ -1278,7 +1300,7 @@ fn emit_assign_to_expr(s: @&EmitterState, stmt: *Stmt)
     if target_expr.kind == ExprKind.Index
         match emit_nd_index_ptr(s, target_expr)
             Some(nd_dst) =>
-                emit_nd_elem_store(s, stmt, @nd_dst)
+                emit_nd_elem_store(s, stmt, target_expr, @nd_dst)
                 return
             None => pass
 
@@ -2233,11 +2255,14 @@ fn emit_nd_whole_assign(s: @&EmitterState, stmt: *Stmt, sh: *ArrayShape) -> bool
 # and copied over, so `*q = [ [q[1][0], ..], ..]` reads the old plane, as a
 # 1-D `*p = [..]` does (emit_array_local_whole_assign).  A wrong length was
 # refused, located, by R42 (ref_literal_length); emit_nd_array_init_into
-# refuses it again rather than store a short row.
-fn emit_nd_plane_store(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape, value: *Expr)
-    if emit_nd_array_init_copy(s, dst_ptr, sh, value)
+# refuses it again rather than store a short row.  Leaves that own something
+# are built in the temporary whatever `value` is: the old ones, `place`'s, drop
+# between the two.
+fn emit_nd_plane_store(s: @&EmitterState, place: *Expr, dst_ptr: i32, sh: *ArrayShape, value: *Expr)
+    let owning: bool = leaf_owns(s, sh.leaf_type, sh.leaf_name)
+    if not owning and emit_nd_array_init_copy(s, dst_ptr, sh, value)
         return
-    if value.kind != ExprKind.ArrayLit and value.kind != ExprKind.ArrayFill
+    if not owning and value.kind != ExprKind.ArrayLit and value.kind != ExprKind.ArrayFill
         s.emit_nd_error_sv(value.span.line, value.span.col, "whole-plane store through a pointer to a plane of a multi-dimensional array is not supported by ritz1 from this value (only a nested literal or fill, or a whole N-D array or plane)")
         return
     let tmp: i32 = s.next_reg()
@@ -2245,7 +2270,9 @@ fn emit_nd_plane_store(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape, value: 
     s.emit_array_shape_llvm(sh, 0)
     format_into(s, "\n")
     s.entry_alloca_reg_end()
-    if emit_nd_array_init_into(s, sh, 0, tmp, value)
+    let copied: bool = owning and emit_nd_array_init_copy(s, tmp, sh, value)
+    if copied or emit_nd_array_init_into(s, sh, 0, tmp, value)
+        own_drop_replaced(s, place, dst_ptr, shape_leaf_count(sh), sh.leaf_name)
         emit_nd_plane_copy(s, sh, 0, dst_ptr, tmp)
 
 # `x.f[i] = v` where `f` is a pointer field (`*T` / `**T`):

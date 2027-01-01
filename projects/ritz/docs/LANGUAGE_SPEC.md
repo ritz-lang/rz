@@ -7891,6 +7891,33 @@ element always holds a value. An array of any rank is dropped element by element
 in index order (`g[0][0]`, `g[0][1]`, … `g[1][0]`), as a rank-1 array is. Both
 compilers do all of this (AGAST #3376, #3377).
 
+An element of a Vec is the same place (§7.8): the Vec owns it, so `v[i] = x`
+drops the old element, after `x` and before the store, as `v.set(i, x)` does.
+So does a store into part of one (`v[i].f = x`, `v[i][j] = x`), and so it is
+when `v` is a field, an element or reached through an `@&Vec<T>`. The slot must
+hold a value: fill a new one with `push`, and take an element out with
+`replace`, `remove` or `pop`, never by storing over a slot `ptr_read` has
+emptied. Through a `*Vec<T>` (`q[i] = x`) it is a raw write, as below,
+and so is a store through a `Span<T>`, whose buffer is a `*T`.
+
+```ritz
+import ritzlib.gvec
+
+struct Counted
+    drops: *i32
+
+impl Drop for Counted
+    fn drop(self: @&Counted)
+        *self.drops += 1
+
+fn main() -> i32
+    var drops: i32 = 0
+    var v = vec_new<Counted>()
+    v.push(Counted { drops: @&drops })
+    v[0] = Counted { drops: @&drops }     # drops the one pushed
+    drops - 1                             # 0
+```
+
 A store through an `@&T`, a `:&` parameter, or a place reached through one
 (`p.t = v`, `p.a[i] = v`, `*p = v`, `h = v` on `h:& T`), drops the old value
 in the same order: after `v`, before the store. A mutable borrow always refers

@@ -7,6 +7,7 @@ The instance's `data: *T` is a `*[N]T`, so `v[i]` is a row, as an element of a
 The rows are the element read, written, borrowed, lent and looped over, by how
 the Vec is reached (a local, a field, a reference, a call's result) and what
 the array holds; an array that owns something; then the Vec's own methods.
+Last, STORES: what a store into a Vec or over a whole array drops (§13.6).
 Each exits with what its program means, so no compiler is the oracle.
 """
 
@@ -209,10 +210,6 @@ TABLE = [
     _refused("owned_row_moved_out", "    let z = ^d[0]\n    0\n", MOVE_OUT, setup=LISTS),
     _refused("owned_row_pushed", "    d.push(^d[0])\n    0\n", MOVE_OUT, setup=LISTS),
     _refused("owned_element_moved_out", "    let z = ^d[0][1]\n    0\n", MOVE_OUT, setup=LISTS),
-    # ritz0 takes this and never drops the old array.
-    Row("owned_array_stored", for_header.RITZ1S, table_rows._refusal(
-        TYPES + "pub fn main() -> i32\n" + LISTS + "    ^d[0] = [vec_new<i32>(), vec_new<i32>()]\n    0\n",
-        Prefix("assigning a row of a multi-dimensional array of a move-only type is not supported"))),
     # The Vec's own methods.
     _row("pop", "    let r: [2]i32 = v.pop()\n    r[0] * 10 + v.len() as i32\n", 51),
     _row("get", "    let r = v.get(1)\n    r[0] * 10 + r[1]\n", 56),
@@ -220,6 +217,104 @@ TABLE = [
     _row("grown", "    for i in 0..20\n        v.push([i as i32, 1])\n    v[21][0] + v[0][0] + v[1][1]\n", 28),
     _row("zeroed", "    var z = vec_zeroed<[2]i32>(3)\n    z[2][1] = 4\n    z[2][1] * 10 + z[1][1]\n", 40, setup=""),
 ]
+
+
+OWNERS = """\
+struct F
+    d: D
+    n: i32
+
+struct Held
+    v: Vec<D>
+
+struct Pair
+    a: [2]D
+
+struct Grid
+    g: [1][2]D
+
+struct Seen
+    s: Span<F>
+
+struct Cells
+    cells: [2]D
+
+impl IndexMut for Cells
+    fn index_mut(self: @&Cells, key: i64) -> @&D
+        @&self.cells[key]
+
+impl Held
+    fn store(self: @&Held, p: *i32)
+        self.v[0] = mk(p)
+
+fn mk(p: *i32) -> D
+    D { hits: p }
+
+"""
+
+
+def _counted(name, setup, store, want, fns=""):
+    """How many `D`s are dropped by the end of the scope that runs `setup`, then
+    the store under test. One that leaks the old value counts short."""
+    inner = "".join(f"        {line}\n" for line in (setup + "\n" + store).splitlines())
+    return _row("store_" + name, "    if true\n" + inner + "    *p\n", want,
+                setup="    var hits: i32 = 0\n    let p: *i32 = @&hits\n", fns=OWNERS + fns)
+
+
+ONE = "var d = vec_new<D>()\nd.push(mk(p))"
+FIELDS = "var d = vec_new<F>()\nd.push(F { d: mk(p), n: 3 })"
+ROW = "var d = vec_new<[2]D>()\nd.push([mk(p), mk(p)])"
+PAIR = "var g: [2]D = [mk(p), mk(p)]"
+PLANE = "var g: [1][2]D = [ [mk(p), mk(p)]]"
+TWO = "[mk(p), mk(p)]"
+
+STORES = [
+    # An element of a Vec, by the way to the Vec.
+    _counted("local", ONE, "d[0] = mk(p)", 2),
+    _counted("each_time", ONE, "for i in 0..3\n    d[0] = mk(p)", 4),
+    _counted("match_arm", ONE, "match *p\n    0 => d[0] = mk(p)\n    _ => pass", 2),
+    _counted("through_ref", ONE, "f(@&d, p)", 2, "fn f(v: @&Vec<D>, p: *i32)\n    v[0] = mk(p)\n\n"),
+    _counted("through_deref_of_ref", ONE, "f(@&d, p)", 2, "fn f(v: @&Vec<D>, p: *i32)\n    (*v)[0] = mk(p)\n\n"),
+    _counted("generic", ONE, "f<D>(@&d, mk(p))", 2, "fn f<T>(v: @&Vec<T>, x: T)\n    v[0] = x\n\n"),
+    _counted("vec_field", ONE, "var h = Held { v: d }\nh.v[0] = mk(p)", 2),
+    _counted("vec_field_of_self", ONE, "var h = Held { v: d }\nh.store(p)", 2),
+    _counted("vec_in_a_vec", ONE, "var o = vec_new<Vec<D>>()\no.push(d)\no[0][0] = mk(p)", 2),
+    _counted("vec_in_a_vec_through_ref", ONE, "var o = vec_new<Vec<D>>()\no.push(d)\nf(@&o, p)", 2,
+             "fn f(o: @&Vec<Vec<D>>, p: *i32)\n    o[0][0] = mk(p)\n\n"),
+    # A part of an element.
+    _counted("field", FIELDS, "d[0].d = mk(p)", 2),
+    _counted("array_field", "var d = vec_new<Pair>()\nd.push(Pair { a: [mk(p), mk(p)] })", f"d[0].a = {TWO}", 4),
+    _counted("array_field_element", "var d = vec_new<Pair>()\nd.push(Pair { a: [mk(p), mk(p)] })", "d[0].a[1] = mk(p)", 3),
+    # An element that isn't a struct: an enum, a tuple's part.
+    _counted("option", "var d = vec_new<Option<D>>()\nd.push(Some(mk(p)))", "d[0] = None", 1),
+    _counted("tuple", "var d = vec_new<(D, i32)>()\nd.push((mk(p), 1))", "d[0].0 = mk(p)", 2),
+    # A whole array, in a Vec or a grid.
+    _counted("row", ROW, f"d[0] = {TWO}", 4),
+    _counted("row_from_a_local", ROW, f"let a: [2]D = {TWO}\nd[0] = a", 4),
+    _counted("row_that_reads_the_old", "var d = vec_new<[2]F>()\nd.push([F { d: mk(p), n: 3 }, F { d: mk(p), n: 4 }])",
+             "d[0] = [F { d: mk(p), n: d[0][1].n }, F { d: mk(p), n: 1 }]\n*p = *p * 10 + d[0][0].n", 26),
+    _counted("grid_row", PLANE, f"g[0] = {TWO}", 4),
+    _counted("field_grid_row", "var h = Grid { g: [ [mk(p), mk(p)]] }", f"h.g[0] = {TWO}", 4),
+    _counted("grid_plane", "var g: [1][1][2]D = [ [ [mk(p), mk(p)]]]", f"g[0] = [ {TWO}]", 4),
+    # Through a reference to an array.
+    _counted("array_ref", PAIR, "f(@&g, p)", 4, f"fn f(r: @&[2]D, p: *i32)\n    *r = {TWO}\n\n"),
+    _counted("array_ref_from_a_local", PAIR, "f(@&g, p)", 4,
+             f"fn f(r: @&[2]D, p: *i32)\n    let a: [2]D = {TWO}\n    *r = a\n\n"),
+    _counted("array_lent", PAIR, "f(g, p)", 4, f"fn f(r:& [2]D, p: *i32)\n    r = {TWO}\n\n"),
+    _counted("array_ref_element", PAIR, "let r: @&[2]D = @&g\n(*r)[0] = mk(p)", 3),
+    _counted("grid_ref", PLANE, "f(@&g, p)", 4, f"fn f(r: @&[1][2]D, p: *i32)\n    *r = [ {TWO}]\n\n"),
+    _counted("index_mut", "var m: Cells = Cells { cells: [mk(p), mk(p)] }", "m[0] = mk(p)", 3),
+    _counted("element_that_is_a_ref", "var g: D = mk(p)\nvar d = vec_new<@&D>()\nd.push(@&g)", "*d[0] = mk(p)", 2),
+    # A raw write drops nothing: a `*T` on the way, or a Span's buffer.
+    _counted("raw_pointer_to_vec", ONE, "let q: *Vec<D> = @&d\nq[0] = mk(p)", 1),
+    _counted("raw_buffer", ONE, "d.data[0] = mk(p)", 1),
+    _counted("raw_element_pointer", "var g: F = F { d: mk(p), n: 1 }\nvar d = vec_new<*F>()\nd.push(@&g)", "d[0].d = mk(p)", 1),
+    _counted("raw_span", ONE, "f(@&d, p)", 1, "fn f(s: Span<D>, p: *i32)\n    s[0] = mk(p)\n\n"),
+    _counted("raw_span_row_element", ROW, "f(@&d, p)", 2, "fn f(s: Span<[2]D>, p: *i32)\n    s[0][1] = mk(p)\n\n"),
+    _counted("raw_span_field_through_ref", FIELDS, "var h = Seen { s: @&d }\nf(@&h, p)", 1,
+             "fn f(h: @&Seen, p: *i32)\n    h.s[0].d = mk(p)\n\n"),
+]
+TABLE += STORES
 
 
 @pytest.mark.integration

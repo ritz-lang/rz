@@ -560,7 +560,9 @@ class StmtEmitter:
                 while isinstance(base, rast.Grouped):
                     base = base.expr
                 raise EmitError(array_rules.ELEMENT_NOT_ARRAY, base.span)
-            self.builder.store(self._convert_type(val, ptr.type.pointee, stmt.value), ptr)
+            val = self._convert_type(val, ptr.type.pointee, stmt.value)
+            self._drop_old_element(stmt.target, ptr)
+            self.builder.store(val, ptr)
             return None
         # Each route addresses the base first, then emits the index
         # (index_of), then v (emit_val): LARB R61.
@@ -635,6 +637,7 @@ class StmtEmitter:
             val = self._convert_type(
                 self._emit_assign_value(stmt, target_enum, target_slot),
                 data_ptr.type.pointee)
+            self._drop_old_element(stmt.target, ptr)
             self.builder.store(val, ptr)
             return None
 
