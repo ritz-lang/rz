@@ -408,6 +408,7 @@ fi
 . "$PROJECTS_DIR/harland/tools/os_out.sh"
 . "$PROJECTS_DIR/harland/tools/authd_swap_files.sh"
 . "$SCRIPT_DIR/root_volume.sh"
+. "$ROOT_DIR/projects/ritz/tools/sock_dir.sh"
 os_out_build
 
 # The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC:
@@ -432,6 +433,10 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
 done
 
 WORK="$(mktemp -d)"
+# The stages' QMP and VNC sockets, as STAGE-qmp.sock. Not under $WORK: a
+# gate's TMPDIR is deep enough to put a long stage's path past the 107 bytes
+# a socket's may have.
+SOCK_DIR="$(sock_dir rz_prism. rzinstall-uninstall-qmp.sock)" || { rm -rf "$WORK"; exit 1; }
 cleanup() {
     if [ -n "${KEEP_WORK:-}" ]; then
         mkdir -p "$KEEP_WORK"
@@ -483,7 +488,7 @@ cleanup() {
             cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
         fi
     fi
-    rm -rf "$WORK"
+    rm -rf "$WORK" "$SOCK_DIR"
 }
 trap cleanup EXIT
 
@@ -843,10 +848,10 @@ boot() {
     if [ "$scenario" = "vkcube-gpu" ]; then
         # The display's own picture is read over VNC: guest memory is the
         # session's back buffer.
-        vk=(--vkcube-gpu --vnc "$dir/vnc.sock")
+        vk=(--vkcube-gpu --vnc "$SOCK_DIR/$name-vnc.sock")
         machine=("${qemu_venus[@]}")
         display=(-display "${VENUS_DISPLAY:-egl-headless,rendernode=$VENUS_RENDER_NODE}"
-                 -vnc "unix:$dir/vnc.sock")
+                 -vnc "unix:$SOCK_DIR/$name-vnc.sock")
     fi
     if [ "$scenario" = "steven" ]; then
         vk=(--steven --steven-session-s "$STEVEN_SESSION_S")
@@ -869,7 +874,7 @@ boot() {
     local words="$PRISM_CMDLINE"
     [ "$serial" = none ] || words="log-input $PRISM_CMDLINE"
     volume_words "$esp" "$words" || return 1
-    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$SOCK_DIR/$name-qmp.sock" \
         --shots "$dir" --timeout "$timeout" ${vk[@]+"${vk[@]}"} -- \
         "${qemu[@]}" "${machine[@]}" -serial "$serial" "${display[@]}"
 }
@@ -887,7 +892,7 @@ boot_home() {
     local dir="$WORK/$name"
     mkdir -p "$dir"
     volume_words "$WORK/esp" "$PRISM_CMDLINE" || return 1
-    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$SOCK_DIR/$name-qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" --home-persist "$home_persist" -- \
         qemu-system-x86_64 -audio none "${qemu_home[@]}" -serial none -display none
 }
@@ -951,7 +956,7 @@ boot_split() {
     mkdir -p "$dir"
     authd_swap_files "$WORK/swap" || { echo "FAIL: signing the authd builds failed" >&2; return 1; }
     image_volume "$SPLIT_ESP" "-- mode=prism-v2" "${AUTHD_SWAP_ARGS[@]}" || return 1
-    python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$SOCK_DIR/m1-qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_split[@]}" -display none
 }
@@ -964,7 +969,7 @@ boot_elevate() {
     mkdir -p "$dir"
     image_volume "$ELEVATE_ESP" "-- mode=prism-v2" \
         --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" || return 1
-    python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$SOCK_DIR/elevate-qmp.sock" \
         --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 3 / 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
 }
@@ -996,7 +1001,7 @@ boot_update() {
     # Another release number in the signed index
     sed 's/^sequence = 2$/sequence = 9/' "$pkgs/echo-2.rzpkg" > "$pkgs/bad.rzpkg"
     update_volume "$UPDATE_ESP" "$keys" "$pkgs" || return 1
-    python3 "$SCRIPT_DIR/prism_m1.py" update --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_m1.py" update --qmp "$SOCK_DIR/update-qmp.sock" \
         --serial "$WORK/update-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_update[@]}" -display none
 }
@@ -1011,11 +1016,11 @@ boot_a11y() {
     image_volume "$A11Y_ESP" "-- mode=prism-v2 sshd=on a11y=on" \
         --file "$INITRAMFS_TEST/prism-a11y.elf:/bin/prism-a11y" \
         --dir "$dir/keys:/etc/sshd/authorized_keys" || return 1
-    python3 "$SCRIPT_DIR/prism_a11y.py" --iris-mcp "$IRIS_MCP" --iris-qmp "$dir/iris.sock" \
+    python3 "$SCRIPT_DIR/prism_a11y.py" --iris-mcp "$IRIS_MCP" --iris-qmp "$SOCK_DIR/a11y-iris.sock" \
         --guest "ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o LogLevel=ERROR -i $dir/key -p $A11Y_PORT $LOGIN_NAME@127.0.0.1" \
-        --qmp "$dir/qmp.sock" --serial "$WORK/a11y-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        --qmp "$SOCK_DIR/a11y-qmp.sock" --serial "$WORK/a11y-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_a11y[@]}" -display none \
-        -qmp "unix:$dir/iris.sock,server=on,wait=off"
+        -qmp "unix:$SOCK_DIR/a11y-iris.sock,server=on,wait=off"
 }
 
 # `rz key` as a developer whose home is $1, with this account's build cache.
@@ -1039,7 +1044,7 @@ boot_trust() {
     cp "$dir/mine/.config/rz/keys/root.pub" "$pkgs/mine.pub"
     fingerprint="$(key_of "$dir/mine" show)" || { echo "FAIL: rz key show failed"; return 1; }
     update_volume "$TRUST_ESP" "$dir/dev" "$pkgs" || return 1
-    python3 "$SCRIPT_DIR/prism_m1.py" trust --qmp "$dir/qmp.sock" --fingerprint "$fingerprint" \
+    python3 "$SCRIPT_DIR/prism_m1.py" trust --qmp "$SOCK_DIR/trust-qmp.sock" --fingerprint "$fingerprint" \
         --serial "$WORK/trust-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_trust[@]}" -display none
 }
@@ -1058,7 +1063,7 @@ boot_apps() {
         fi
         machine+=("$word")
     done
-    python3 "$SCRIPT_DIR/prism_m1.py" apps --parts "$PRISM_APPS" --bin-dir "$INITRAMFS_BIN" --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/prism_m1.py" apps --parts "$PRISM_APPS" --bin-dir "$INITRAMFS_BIN" --qmp "$SOCK_DIR/apps-qmp.sock" \
         --serial "$WORK/apps-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 5 / 2))" -- \
         qemu-system-x86_64 -audio none "${machine[@]}" -display none
 }
@@ -1144,16 +1149,16 @@ boot_prismd() {
             break
         fi
     done
-    rm -f "$dir/qmp.sock"
+    rm -f "$SOCK_DIR/prismd-qmp.sock"
     python3 "$SCRIPT_DIR/prismd_pointer.py" walk --serial "$serial" \
-        --qmp "$dir/qmp.sock" --timeout "$TIMEOUT" 2>"$dir/walk.log" &
+        --qmp "$SOCK_DIR/prismd-qmp.sock" --timeout "$TIMEOUT" 2>"$dir/walk.log" &
     local walker=$! rc=0
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -machine q35 \
         "${VGPU_VIDEO[@]}" \
         -device "virtio-keyboard-pci,romfile=" \
         -device "virtio-tablet-pci" \
-        -qmp "unix:$dir/qmp.sock,server=on,wait=off" \
+        -qmp "unix:$SOCK_DIR/prismd-qmp.sock,server=on,wait=off" \
         -serial "file:$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${pvars[@]}" \
         -drive "$ESP_DRIVE" "${ROOT_DRIVE[@]}" >/dev/null 2>&1 || rc=$?
@@ -1496,7 +1501,7 @@ resize_boot() {
     shift 3
     mkdir -p "$dir"
     volume_words "$WORK/esp" "$cmdline" || return 1
-    python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$dir/qmp.sock" \
+    python3 "$SCRIPT_DIR/vgpu_resize.py" --serial "$dir/serial.log" --qmp "$SOCK_DIR/${dir##*/}-qmp.sock" \
         --shots "$dir" --sizes "$sizes" --timeout "$TIMEOUT" "$@" -- \
         qemu-system-x86_64 -audio none ${accel[@]+"${accel[@]}"} "${qemu_machine[@]}" \
         -serial "file:$dir/serial.log"
@@ -1827,11 +1832,11 @@ stage_vkcube_window() {
     # The standard image: the cube's shaders are in its /share.
     image_volume "$VULKAN_ESP" "-- mode=prism-v2" \
         || return 1
-    out="$(python3 "$SCRIPT_DIR/prism_m1.py" vkcube-gpu --qmp "$dir/qmp.sock" --vnc "$dir/vnc.sock" \
+    out="$(python3 "$SCRIPT_DIR/prism_m1.py" vkcube-gpu --qmp "$SOCK_DIR/vkcube-window-qmp.sock" --vnc "$SOCK_DIR/vkcube-window-vnc.sock" \
         --serial "$WORK/vkcube-window-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         "$VENUS_QEMU" -audio none "${qemu_venus[@]}" \
         -display "${VENUS_DISPLAY:-egl-headless,rendernode=$VENUS_RENDER_NODE}" \
-        -vnc "unix:$dir/vnc.sock")" || rc=1
+        -vnc "unix:$SOCK_DIR/vkcube-window-vnc.sock")" || rc=1
     printf '%s\n' "$out"
     for marker in "VKWIN DEVICE" "VKWIN PLACED" "VKWIN DRAWN" "VKWIN SPIN turned" "VKWIN SHARP" \
                   "VKWIN FRAMES" "VKWIN RATE" "VKWIN CLOSED"; do
@@ -2007,7 +2012,7 @@ stage_rzinstall() {
     for leg in install kept uninstall gone; do
         dir="$WORK/rzinstall-$leg"
         mkdir -p "$dir"
-        if ! python3 "$SCRIPT_DIR/prism_m1.py" rz-install --leg "$leg" --qmp "$dir/qmp.sock" \
+        if ! python3 "$SCRIPT_DIR/prism_m1.py" rz-install --leg "$leg" --qmp "$SOCK_DIR/rzinstall-$leg-qmp.sock" \
                 --serial "$dir/serial.log" --shots "$dir" --timeout "$timeout" -- \
                 qemu-system-x86_64 -audio none "${machine[@]}" -display none; then
             echo "----- rzinstall \`$leg\` boot serial log -----" >&2
@@ -2108,7 +2113,7 @@ run_home_move_stage() {
         machine+=("${word/file=$HOME_QCOW2,/file=$disk,}")
     done
     volume_words "$WORK/esp" "-- mode=prism-v2" || return 1
-    out="$(python3 "$SCRIPT_DIR/prism_m1.py" home-move --qmp "$dir/qmp.sock" \
+    out="$(python3 "$SCRIPT_DIR/prism_m1.py" home-move --qmp "$SOCK_DIR/home-move-qmp.sock" \
         --serial "$dir/serial.log" --shots "$dir" --timeout "$TIMEOUT" \
         --home /home/harland --files "$HOME_MOVE_FILES" \
         --probe "$HOME_MOVE_PROBE" --probe-sha256 "$sha" -- \

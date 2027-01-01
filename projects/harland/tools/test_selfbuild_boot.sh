@@ -62,7 +62,9 @@
 # host's reference build, the image, the boot, the copy-out and checks).
 #
 # Under KVM the ritz1 build also holds the kernel to its limit on stretches
-# over 100 us without a switch point (tools/stretch_budget.py and .toml).
+# over 100 us without a switch point (tools/stretch_budget.py and .toml). A
+# boot over it that lost too much CPU time to the host to tell prints
+# `stretch INCONCLUSIVE:` and passes its other checks.
 #
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
@@ -106,6 +108,7 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 
 EXIT_SETUP=3
+EXIT_INCONCLUSIVE=4
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 
 # PACKAGE (in the monorepo), BIN, its build PROFILE, and the known-failures/
@@ -351,7 +354,8 @@ fi
 # The kernel's longest non-preemptible stretches, against their stored limit
 # (SMP_SCALE.md section 4.7). TCG's are not a CPU's times.
 if [ "$TARGET" = ritz1 ] && [ -z "$LOAD" ] && [ "$ACCEL" = kvm ]; then
-    python3 "$SCRIPT_DIR/stretch_budget.py" "$LOG" ritz1 || rc=1
+    python3 "$SCRIPT_DIR/stretch_budget.py" "$LOG" ritz1
+    case $? in 0|"$EXIT_INCONCLUSIVE") ;; *) rc=1 ;; esac
 fi
 phase checks
 WHAT="$BIN"

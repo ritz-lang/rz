@@ -986,6 +986,10 @@ SCALING = ("scaling INCONCLUSIVE: every boot lost over 3% of its CPU time to the
            "speedup at 16 CPUs: 5.41")
 
 
+STRETCH = ("stretch INCONCLUSIVE: the boot lost 9.97% of its CPU time to the host, over 3%: "
+           "calls: 1.62 per 1,000 (limit 1.5)")
+
+
 FLICK = ("pointer flick INCONCLUSIVE: the host held QEMU off its CPUs for 62% of the flicks, more "
          "than 40%: 14 of 100 arrow placements were over the 16667us budget")
 
@@ -995,22 +999,23 @@ def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     tools/blackout_judge.py, its blackouts or its late echoes), a boot test
     whose check could not judge it (boot_suite.py, under the test's key), a
     loaded call its control kept pace with (tools/service_sched_rows.py) and
-    scaling figures a busy host spoiled (tools/scaling_ratchet.py) pass their
+    scaling figures or kernel stretches a busy host spoiled
+    (tools/scaling_ratchet.py, tools/stretch_budget.py) pass their
     other checks and say so in one line each: the summary names them apart
     from the failures, each once, the last line counts them, and the exit
     stays 0."""
     output = (f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[test-all] {BESIDE}\n{BESIDE}\n"
               f"[build-all] {ECHO}\n[boots] {CALL}\n{CALL}\n[boots] {SCALING}\n{SCALING}\n"
-              f"[boots] {FLICK}\n{FLICK}\n")
+              f"[boots] {FLICK}\n{FLICK}\n[boots] {STRETCH}\n{STRETCH}\n")
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output=output)
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert "⚠ INCONCLUSIVE: 6 check(s)" in out, out
+    assert "⚠ INCONCLUSIVE: 7 check(s)" in out, out
     assert all(out.count(f"  - {line}") == 1
-               for line in (INCONCLUSIVE, BESIDE, ECHO, CALL, SCALING, FLICK)), out
+               for line in (INCONCLUSIVE, BESIDE, ECHO, CALL, SCALING, FLICK, STRETCH)), out
     last = out.strip().splitlines()[-1]
-    assert last.startswith("✓ all steps passed") and "6 INCONCLUSIVE" in last, last
+    assert last.startswith("✓ all steps passed") and "7 INCONCLUSIVE" in last, last
     # A judged blackout adds no heading.
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output="  a blackout of 4000 us: judged\n")

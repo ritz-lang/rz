@@ -23,6 +23,11 @@ STEAL_MAX_PERCENT of its CPU time to the host. Otherwise it is INCONCLUSIVE.
 CPU 0's share is taken from quiet boots alone: a host that slows the other
 CPUs lowers it.
 
+Each boot has held its own stretches over 100 us to their budget
+(stretch_budget.py). One whose output says `stretch INCONCLUSIVE:` was over it
+on a busy host: unless another boot at that CPU count was within it, that is
+INCONCLUSIVE here too.
+
 LSCPU is the host's `lscpu -e=CPU,CORE,MAXMHZ`. The speedups are judged only
 on a host with an equal full core for each CPU of the largest boot. Elsewhere
 the larger boots run on slower cores or on threads that share one, which no
@@ -48,6 +53,7 @@ WINDOW = re.compile(HEAD + r"FWDRATE (\d+) ms$", re.M)
 TOTALS = re.compile(HEAD + r"calls (\d+) forwarded (\d+) per_mille \d+ cpu0_share ([\d.]+)%$", re.M)
 CPU = re.compile(HEAD + r"(\d+) busy [\d.]+% forwards \d+ steal_ns (\d+) stretches \d+ over_budget \d+"
                  r"(?: top from_ns=(\d+) site=(\S+))?", re.M)
+STRETCHES = re.compile(r"^stretch INCONCLUSIVE: .*? over [\d.]+%: (.+)$", re.M)
 STEAL_MAX_PERCENT = 3.0
 FULL_CORE_MIN = 0.9         # of the fastest core's top speed: a part's favoured cores differ by less
 EXIT_INCONCLUSIVE = 4
@@ -82,6 +88,7 @@ class Boot:
     longest_ns: int
     longest_at: str
     steal_percent: float    # of the window on every CPU
+    stretches: str          # the stretch rates past their budget that went unjudged
 
     @property
     def quiet(self) -> bool:
@@ -95,12 +102,14 @@ def parse(text: str) -> Boot | None:
     if not (window and totals and rows) or int(window[1]) == 0 or int(totals[1]) == 0:
         return None
     ms = int(window[1])
+    stretches = STRETCHES.search(text)
     longest, cpu, site = max((int(ns or 0), int(cpu), site) for cpu, _, ns, site in rows)
     return Boot(
         cpus=len(rows), ms=ms, cpu0_share=float(totals[3]),
         forwards=1000 * int(totals[2]) / int(totals[1]),
         longest_ns=longest, longest_at=f"CPU {cpu} {site}",
-        steal_percent=100 * sum(int(steal) for _, steal, _, _ in rows) / (ms * 1e6 * len(rows)))
+        steal_percent=100 * sum(int(steal) for _, steal, _, _ in rows) / (ms * 1e6 * len(rows)),
+        stretches=stretches[1] if stretches else "")
 
 
 def full_cores(text: str) -> int:
@@ -172,6 +181,10 @@ def judge(boots: list[Boot | None], limits: Limits, cores: int) -> Verdict:
     for n, floor in sorted(limits.speedup.items()):
         v.hold(f"speedup at {n} CPUs", n, at[n], lambda b: alone_ms / b.ms, floor, ".2f", floor=True,
                fit=cores >= limits.cpus)
+    for n, tried in sorted(at.items()):
+        if all(b.stretches for b in tried):
+            v.again(n)
+            v.unjudged.append(f"stretches over 100 us at {n} CPUs: {tried[-1].stretches}")
     return v
 
 

@@ -190,7 +190,7 @@ def test_boot_script_runs_every_venus_machine_on_the_venus_qemu(tmp_path):
 set -euo pipefail
 ACCEL=kvm VENUS_QEMU={qemu}
 ACCEL_ARGS=(-accel kvm -cpu host) VENUS_ACCEL_ARGS=(-accel {HONOURED} -cpu host)
-WORK={tmp_path}/work VULKAN_ESP={tmp_path}/vulkan-esp TIMEOUT=1 VULKAN_SWEEP_S=1
+WORK={tmp_path}/work SOCK_DIR={tmp_path}/socks VULKAN_ESP={tmp_path}/vulkan-esp TIMEOUT=1 VULKAN_SWEEP_S=1
 VENUS_RENDER_NODE=/dev/dri/renderD129 PRISM_CMDLINE=x SCRIPT_DIR={tmp_path}
 mkdir -p "$WORK/esp/harland" "$VULKAN_ESP/harland"
 volume_words() {{ echo "$2" > "$1/harland/cmdline"; }}

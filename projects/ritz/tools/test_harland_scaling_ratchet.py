@@ -111,6 +111,18 @@ def check_a_figure_past_its_limit_only_on_a_busy_host_is_not_judged():
     assert len(judged(*curve(busy), log(16, 20_000)).over) == 1, "and fails when it is slow too"
 
 
+def check_a_boot_whose_stretches_went_unjudged_is_repeated():
+    """stretch_budget.py's line in a boot's output (AGAST #7776). A boot past
+    the budget on a quiet host never gets here: it fails."""
+    rate = "calls: 1.62 per 1,000 (limit 1.5)"
+    busy = log(2, 80_000) + f"\nstretch INCONCLUSIVE: the boot lost 9.97% of its CPU time to the host, over 3%: {rate}\n"
+    v = judged(*curve()[::2], busy)
+    assert (v.over, v.repeat) == ([], [2])
+    assert v.unjudged == [f"stretches over 100 us at 2 CPUs: {rate}"]
+    settled = judged(*curve(), busy)
+    assert (settled.over, settled.unjudged, settled.repeat) == ([], [], []), "another boot at 2 CPUs was judged"
+
+
 def check_the_speedup_is_over_the_1_cpu_build_less_its_steal():
     """Else a busy host's slow 1-CPU boot would hide a lost speedup."""
     v = judged(*curve(log(16, 16_000), one=log(1, 100_000, share=100.0, steal_ns=10_000_000_000)))
@@ -201,6 +213,7 @@ def test_the_scaling_ratchet(tmp_path, capsys):
     check_a_repeat_that_meets_the_limit_passes()
     check_a_figure_a_busy_host_left_within_its_limit_passes()
     check_a_figure_past_its_limit_only_on_a_busy_host_is_not_judged()
+    check_a_boot_whose_stretches_went_unjudged_is_repeated()
     check_the_speedup_is_over_the_1_cpu_build_less_its_steal()
     check_a_hosts_full_cores_are_counted()
     check_only_the_speedups_go_unjudged_without_enough_full_cores()

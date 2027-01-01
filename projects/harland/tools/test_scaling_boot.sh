@@ -9,7 +9,8 @@
 #   - the speedup over the 1-CPU build at each CPU count.
 #
 # Each boot is tools/test_selfbuild_boot.sh with REFERENCE=0, so a build that
-# fails, a panic or a fault fails here too. tools/scaling_ratchet.py judges.
+# fails, a panic, a fault or stretches over their budget on a quiet host fail
+# here too. tools/scaling_ratchet.py judges.
 # When a figure misses its limit, or the host took too much CPU time to tell,
 # the boots behind it run again, up to ROUNDS times in all, and the best of
 # each is judged: a busy host only adds to a time. When it was only the host,

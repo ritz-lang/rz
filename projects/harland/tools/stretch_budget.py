@@ -22,12 +22,19 @@ They are apart because under a hypervisor an interrupt's stretch is mostly VM
 exits (re-arming the timer), which follow the host's load. The limits are not
 zero for the same reason: no switch point cuts an exit.
 
+A busy host only adds stretches, so a boot within the limits passes on any
+host. One over a limit fails if the host left it alone: it lost at most
+scaling_ratchet.py's STEAL_MAX_PERCENT of its CPU time to other work.
+Otherwise it is not judged, and one `stretch INCONCLUSIVE:` line gives the
+numbers, which the gate's summary lists. Where no steal is counted it reads 0,
+so the boot is judged.
+
 A log without the counters fails: an unmeasured build is not under budget.
 
     stretch_budget.py SERIAL_LOG TARGET [--limits FILE]
 
 Exit 0 at or under the limit, 1 over it or unmeasured, 2 for a target with no
-limits.
+limits, EXIT_INCONCLUSIVE over it on a busy host.
 """
 
 from __future__ import annotations
@@ -38,6 +45,9 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+
+import scaling_ratchet
+from scaling_ratchet import EXIT_INCONCLUSIVE, STEAL_MAX_PERCENT
 
 LIMITS = Path(__file__).with_name("stretch_budget.toml")
 PREFIX = "[selfbuild] counters "
@@ -64,6 +74,8 @@ class Reading:
     calls: int
     over_budget: int
     sites: tuple[Site, ...]
+    steal_percent: float    # of the build's time on every CPU
+    quiet: bool             # the host left the boot alone
 
     def rates(self) -> dict[str, float]:
         """Stretches over budget per 1,000 system calls, by limit name."""
@@ -92,8 +104,11 @@ def read_log(text: str) -> Reading:
         raise Unmeasured("no CPU printed its over_budget count")
     if sum(cpus.values()) != sum(s.count for s in sites):
         raise Unmeasured("the OVER_BUDGET rows do not add up to the CPUs' counts")
+    boot = scaling_ratchet.parse(text)
+    if boot is None:
+        raise Unmeasured("no build time to take the steal from")
     sites.sort(key=lambda s: -s.count)
-    return Reading(calls, sum(cpus.values()), tuple(sites))
+    return Reading(calls, sum(cpus.values()), tuple(sites), boot.steal_percent, boot.quiet)
 
 
 def limits_of(limits: Path, target: str) -> dict[str, float] | None:
@@ -116,17 +131,26 @@ def main(argv: list[str] | None = None) -> int:
     except Unmeasured as why:
         print(f"FAIL: the stretch counters are missing: {why}")
         return 1
-    print(f"stretches over 100 us: {got.over_budget} in {got.calls} calls")
-    failed = False
+    print(f"stretches over 100 us: {got.over_budget} in {got.calls} calls, steal {got.steal_percent:.2f}%")
+    past = []
     for name, rate in got.rates().items():
+        line = f"{name}: {rate:.2f} per 1,000 (limit {limits[name]})"
         over = rate > limits[name]
-        failed |= over
-        print(f"{'FAIL:' if over else ' '} {name}: {rate:.2f} per 1,000 (limit {limits[name]})")
-    if failed:
+        if over:
+            past.append(line)
+        if over and got.quiet:
+            print(f"FAIL: {line}, steal {got.steal_percent:.2f}%")
+        else:
+            print(f"  {line}")
+    if past:
         print("  the sites with the most (SMP_SCALE.md 4.7: give the longest path a switch point):")
         for s in got.sites[:WORST_SITES]:
             print(f"    cpu {s.cpu} {s.name}: {s.count}, longest {s.longest_ns // 1000} us")
-    return 1 if failed else 0
+    if past and not got.quiet:
+        print(f"stretch INCONCLUSIVE: the boot lost {got.steal_percent:.2f}% of its CPU time to the host, "
+              f"over {STEAL_MAX_PERCENT:g}%: " + "; ".join(past))
+        return EXIT_INCONCLUSIVE
+    return 1 if past else 0
 
 
 if __name__ == "__main__":

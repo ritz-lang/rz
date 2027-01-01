@@ -582,7 +582,9 @@ A boot test on 16 CPUs runs a fixed `-j 16` build and asserts:
 - **Longest non-preemptible stretch** under its budget. Today the ratchet
   holds the longest one's bucket, and `tools/stretch_budget.py` the rate of
   stretches over budget, per 1,000 system calls (`tools/stretch_budget.toml`,
-  section 4.7), on every `ritz1` self-build boot under KVM.
+  section 4.7), on every `ritz1` self-build boot under KVM. A boot over that
+  budget fails if it lost at most 3% of its CPU time to the host, else it is
+  INCONCLUSIVE, and the scaling test boots that CPU count again.
 - **Forwards per system call** for the build, falling each phase.
 
 The numbers are stored in the repository and a regression fails the gate.

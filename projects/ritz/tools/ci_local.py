@@ -1760,11 +1760,13 @@ def write_results(where: str | None, rc: int, verdicts: dict[str, str]) -> None:
 # ssh gap ran slow, harland's tools/service_sched_rows.py's for a call to a
 # marked service under load that an unmarked call over the same load kept
 # pace with, harland's tools/scaling_ratchet.py's for scaling figures no
-# boot on a quiet host with CPUs enough could give, indium's
+# boot on a quiet host with CPUs enough could give, harland's
+# tools/stretch_budget.py's for kernel stretches over budget in a boot that
+# lost CPU time to the host, indium's
 # tools/prism_session.py's for a pointer flick under which the host held
 # QEMU, and boot_suite.py's for a test whose check said so (a
 # suite_checks.Inconclusive, printed under the test's key).
-INCONCLUSIVE_LINE = re.compile(r"(?:blackout|ssh gap|echo|call under load|scaling|pointer flick) INCONCLUSIVE: [^\n]*"
+INCONCLUSIVE_LINE = re.compile(r"(?:blackout|ssh gap|echo|call under load|scaling|stretch|pointer flick) INCONCLUSIVE: [^\n]*"
                                r"|[\w.-]+/[\w.-]+: INCONCLUSIVE [^\n]*")
 # netd_edit_session.py's line when an ssh gap over its limit passed only on
 # a repeat swap: passed, and listed so an intermittent gap stays in sight.

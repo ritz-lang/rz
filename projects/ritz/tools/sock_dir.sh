@@ -18,8 +18,9 @@
 # /tmp: ENOSPC on every gate, bangerang 2026-11-19) moves on to the next.
 # With none left it fails (status 1), naming each candidate and why.
 #
-# Sourced by bench/run.sh, nexus/test/e2e_large_page.sh and
-# harland/tools/test_tier1_boot.sh; the one copy.
+# Sourced by bench/run.sh, nexus/test/e2e_large_page.sh,
+# harland/tools/test_tier1_boot.sh and indium/tools/test_prism_boot.sh; the
+# one copy.
 # smoke_stack's harness.short_sock_dir is the Python twin; both are pinned
 # row for row by projects/ritz/tools/test_harness_sock_path.py.
 

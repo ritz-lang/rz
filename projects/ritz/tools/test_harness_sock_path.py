@@ -118,7 +118,8 @@ def test_e2e_large_page_socket_fits_sun_path_under_long_tmpdir(tmp_path):
 # mktemp fails.  One copy, tools/sock_dir.sh, which each one sources.
 TIER1_SH = REPO / "projects" / "harland" / "tools" / "test_tier1_boot.sh"
 SOCK_DIR_SH = REPO / "projects" / "ritz" / "tools" / "sock_dir.sh"
-SOCK_DIR_SCRIPTS = (RUN_SH, E2E_SH, TIER1_SH)
+PRISM_SH = REPO / "projects" / "indium" / "tools" / "test_prism_boot.sh"
+SOCK_DIR_SCRIPTS = (RUN_SH, E2E_SH, TIER1_SH, PRISM_SH)
 
 
 def _sock_dir(script: Path, env: dict, prefix: str = "rz_t", namelen: int = 9):
@@ -131,18 +132,36 @@ def _sock_dir(script: Path, env: dict, prefix: str = "rz_t", namelen: int = 9):
     return r.returncode, r.stdout.strip(), r.stderr
 
 
-@pytest.mark.parametrize("script", SOCK_DIR_SCRIPTS, ids=lambda p: p.name)
-def test_harness_sources_the_shared_sock_dir_not_its_own_copy(script):
-    text = script.read_text()
-    assert not re.search(r"^\s*sock_dir\s*\(\)", text, re.MULTILINE), f"{script.name} defines its own sock_dir()"
-    assert re.search(r'^\. "\$\w+/projects/ritz/tools/sock_dir\.sh"$', text, re.MULTILINE), script.name
+def test_harness_sources_the_shared_sock_dir_not_its_own_copy():
+    for script in SOCK_DIR_SCRIPTS:
+        text = script.read_text()
+        assert not re.search(r"^\s*sock_dir\s*\(\)", text, re.MULTILINE), f"{script.name} defines its own sock_dir()"
+        assert re.search(r'^\. "\$\w+/projects/ritz/tools/sock_dir\.sh"$', text, re.MULTILINE), script.name
 
 
-@pytest.mark.parametrize("script", SOCK_DIR_SCRIPTS, ids=lambda p: p.name)
-def test_harness_takes_its_socket_dir_from_sock_dir_not_a_hardcoded_tmp(script):
-    text = script.read_text()
-    assert not re.search(r"mktemp\s+-d\s+/tmp/", text), f"{script.name} still hardcodes /tmp"
-    assert re.search(r'^SOCK_DIR="?\$\(sock_dir [\w.]+ [\w."-]+\)"? \|\| ', text, re.MULTILINE), script.name
+def test_harness_takes_its_socket_dir_from_sock_dir_not_a_hardcoded_tmp():
+    for script in SOCK_DIR_SCRIPTS:
+        text = script.read_text()
+        assert not re.search(r"mktemp\s+-d\s+/tmp/", text), f"{script.name} still hardcodes /tmp"
+        assert re.search(r'^SOCK_DIR="?\$\(sock_dir [\w.]+ [\w."-]+\)"? \|\| ', text, re.MULTILINE), script.name
+
+
+def test_every_prism_stage_binds_its_sockets_where_the_longest_name_fits():
+    """A stage's sockets under $WORK put rzinstall's `uninstall` at 108 bytes
+    in a train gate's TMPDIR (AGAST #7776). Each is in $SOCK_DIR, under a
+    name of its own no longer than the one sock_dir made room for."""
+    script = PRISM_SH.read_text()
+    code = "\n".join(line for line in script.split("\n") if not line.lstrip().startswith("#"))
+    [longest] = re.findall(r"sock_dir [\w.]+ ([\w.-]+)\)", code)
+    sockets = set(re.findall(r'[^\s"=:]+\.sock\b', code)) - {longest}
+    assert sockets, "the stages name no socket"
+    [dirs] = re.findall(r"for b in ([\w -]+); do", code)
+    for path in sockets:
+        assert path.startswith("$SOCK_DIR/"), path
+        for stage in dirs.split():
+            name = path.removeprefix("$SOCK_DIR/")
+            name = name.replace("rzinstall-$leg", "$name").replace("${dir##*/}", "$name").replace("$name", stage)
+            assert "$" not in name and len(name) <= len(longest), (path, name)
 
 
 def _clean_env(**kw) -> dict:
