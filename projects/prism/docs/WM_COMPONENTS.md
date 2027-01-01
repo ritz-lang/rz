@@ -51,7 +51,9 @@ apps.conf ─► launcher ─► prism-session ─► app process ─► prismd 
                                              first Commit
 ```
 
-1. **Registry entry.** An app is one line of `/etc/prism/apps.conf`:
+1. **Registry entry.** An app is one line of `/etc/prism/apps.conf`, or of
+   the file an installed package brings
+   ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 2.4):
    `id | name | exec | accepts | role | launch`, with role `toplevel`
    ([`broker/registry.ritz`](../src/broker/registry.ritz) parses it; the
    launcher ranks the same entries). `launch` may be left out (a `terminal`

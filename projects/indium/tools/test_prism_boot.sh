@@ -204,7 +204,8 @@
 # svcd swaps the running service to the new build at once. The second boots
 # the new system, where `rz uninstall hailer` is refused, since the image's
 # manifest would be left with no program, and installs the program hailcat.
-# The third runs hailcat and uninstalls it; the fourth has it no more.
+# The third runs hailcat, starts the two apps its package registers from the
+# launcher, and uninstalls it; the fourth has none of them.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -1966,7 +1967,7 @@ stage_rzinstall() {
         bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
     done
     rm -f "$disk" "$vol.goliath"
-    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and rz uninstall removed a program"
+    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed was in the launcher, started, until rz uninstall removed it"
 }
 
 stage_a11y() {

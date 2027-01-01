@@ -312,17 +312,22 @@ The part `gpu`:
 runs through the trusted prompt: UNASKED, TAMPERED, CANCEL, SWAP, INSTALL,
 SECOND and, across a reboot, BOOT.
 
-`rz-install` is one of three boots of the same root and storage disks,
+`rz-install` is one of four boots of the same root and storage disks,
 named by --leg:
 
   install    `rz install hailer`, typed in a workspace in the home, builds
              the service of test/fixtures/hailer and raises the trusted
              prompt (INSTALL); once the password is given, svcd runs the new
              build in place of the image's (SWAP).
-  uninstall  the system is the clone the install staged and it has the new
-             build (BOOTED); `rz uninstall hailer` is approved (UNINSTALL).
-  gone       the system is the clone the uninstall staged, without
-             /bin/hailer (GONE).
+  kept       the system is the clone the install staged and it has the new
+             build (BOOTED); `rz uninstall hailer` is refused (REFUSED), and
+             `rz install hailcat` is approved (INSTALL).
+  uninstall  hailcat runs (RUNS). The launcher lists the two apps its package
+             registers, by names nothing else on the system has: one shows
+             its window (PANE), the other starts by its id (DIRECT).
+             `rz uninstall hailcat` is approved (UNINSTALL).
+  gone       the system is the clone the uninstall staged, with no hailcat
+             (GONE), and the launcher lists neither app (UNLISTED).
 
 `elevate` boots to the first prompt (READY to JOB) and then, with
 /bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
@@ -679,6 +684,7 @@ _CALC_WINDOW = re.compile(r"calc: window (\d+)x(\d+), fixed (\d+)x(\d+)")
 # The launcher's keys and lines, and calc's.
 LAUNCHER_CHORD = "alt-grave_accent"
 LAUNCHER_UP = "prism-wm: the launcher is up"
+SESSION_ASKED = "prism-wm: asked the session: "
 LAUNCHER_DOWN = "prism-wm: the launcher is down"
 # The launcher's first frame after a show: prism-wm's time from the chord to
 # the commit, on the clock and on its CPU clock. One frame at 60 Hz.
@@ -801,7 +807,6 @@ CHOOSE_FIXTURE = HERE.parent / "test" / "fixtures" / "m6" / CHOOSE_QUERY
 # The command-line leg: a line no app or program matches, run in a pane.
 RUN_LINE = "echo m6-ok"
 RUN_TEXT = "m6-ok"
-RUN_ASKED = f"prism-wm: asked the session: run {RUN_LINE}"
 RUN_APP = "prismterm"
 # How long the finished line's pane must keep its output.
 RUN_STAYS_S = 2.0
@@ -4177,12 +4182,19 @@ def update(args: argparse.Namespace) -> int:
 # `rz install` and `rz uninstall` over four boots of one machine
 # (test_prism_boot.sh's rzinstall stage). hailer is the service of
 # test/fixtures/hailer: the image's /bin/hailer only sleeps, and the build
-# the guest makes says so. hailcat is a program the image has not.
+# the guest makes says so. hailcat is a program the image has not, and its
+# package registers two apps that run it. The launcher offers every program
+# of /bin too, so the apps are searched for by their names.
 HAIL_WORKSPACE = "/home/harland/hail"
 HAILER_STARTED = "[svcd] started hailer pid "
 HAILER_NEW = "[hailer] the build rz install made is running"
 HAILER_STAYS = "service hailer stays and would have no /bin/hailer to run"
 CAME_UP = "reported that the system came up"
+HAILCAT = "/bin/hailcat"
+HAILCAT_SAYS = "hailcat is installed"
+HAILCAT_PANE_NAME = "ahoy there"
+HAILCAT_DIRECT_NAME = "distant salvo"
+HAILCAT_DIRECT_ID = "hailcat-direct"
 STATUS_SHOWN = re.compile(r"^status (\d+)$")
 STATUS_NOT_FOUND = 127  # rzsh's, for a command that is not there
 
@@ -4304,24 +4316,45 @@ def _hail_kept(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 def _hail_uninstall(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """RUNS and UNINSTALL hailcat."""
+    """RUNS, PANE, DIRECT and UNINSTALL hailcat."""
     if not _booted(state, qmp, "hailcat"):
         return False
     if (status := _status_of(state, qmp, "hailcat")) != 0:
         print(f"FAIL: RUNS `hailcat` exited {status}")
         return False
     print("RUNS the installed hailcat")
-    return _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None
+    return (_run_from_launcher(state, qmp, "PANE", HAILCAT_PANE_NAME, HAILCAT, HAILCAT_SAYS)
+            and _hailcat_direct(state, qmp)
+            and _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None)
+
+
+def _hailcat_direct(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """DIRECT: the app the session starts by its id. It opens no window, and
+    what it prints goes to the console."""
+    since = _enter_in_launcher(state, qmp, HAILCAT_DIRECT_NAME, f"launch {HAILCAT_DIRECT_ID}")
+    if since is None:
+        return False
+    launched = state.wait(qmp, f"the session to launch {HAILCAT_DIRECT_ID}",
+                          lambda _q: parse_launched(_serial_since(state, since), HAILCAT_DIRECT_ID))
+    if launched is None or not _wait_line(state, qmp, HAILCAT_SAYS, since):
+        return False
+    print(f"DIRECT the launcher listed {HAILCAT_DIRECT_NAME!r} and the session started it: {launched.line}")
+    return True
 
 
 def _hail_gone(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """GONE."""
+    """GONE and UNLISTED."""
     if not _booted(state, qmp, "hailcat-removed"):
         return False
     if (status := _status_of(state, qmp, "hailcat")) != STATUS_NOT_FOUND:
         print(f"FAIL: GONE `hailcat` exited {status}")
         return False
     print("GONE the boot after the uninstall has no hailcat, and still the new hailer")
+    # With no app of the name, Enter runs the words themselves.
+    for name in (HAILCAT_PANE_NAME, HAILCAT_DIRECT_NAME):
+        if _enter_in_launcher(state, qmp, name, f"run {name}") is None:
+            return False
+    print("UNLISTED the launcher has neither of hailcat's apps")
     return True
 
 
@@ -6059,41 +6092,58 @@ def _find_and_open(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return _play_and_quit(state, qmp, "OPEN", since, conn)
 
 
-def _run_line(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """RUN: a command line in a terminal pane, which keeps its output until
-    a key is typed."""
-    before = len(prismd_connections(_serial(state.serial_path)))
-    since = _launcher_query(state, qmp, RUN_LINE, False)
+def _enter_in_launcher(state: Watch, qmp: fbcon_screen.Qmp, query: str, request: str) -> int | None:
+    """`query` and Enter in the launcher, which must ask the session for
+    `request`: the serial log's length before it, None on a failure."""
+    since = _launcher_query(state, qmp, query, False)
     if since is None:
-        return False
+        return None
     state.send(qmp, "ret")
-    if not (_wait_line(state, qmp, RUN_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+    asked = f"{SESSION_ASKED}{request}\n"
+    if not (_wait_line(state, qmp, asked, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return None
+    return since
+
+
+def _run_from_launcher(state: Watch, qmp: fbcon_screen.Qmp, tag: str, query: str, line: str,
+                       text: str) -> bool:
+    """`query` and Enter in the launcher run `line` in a terminal pane, which
+    shows `text` and keeps it until a key is typed."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _enter_in_launcher(state, qmp, query, f"run {line}")
+    if since is None:
         return False
     started = _app_connected(state, qmp, RUN_APP, since, before)
     if started is None:
         return False
     launched, conn = started
-    print(f"RUN Enter asked the session to run `{RUN_LINE}`: {launched.line}, prismd connection {conn.id}")
+    print(f"{tag} Enter asked the session to run `{line}` for {query!r}: {launched.line}, "
+          f"prismd connection {conn.id}")
 
     def printed(_q) -> bool:
         rect = window_rect(_serial_since(state, since), conn.id, conn.pid)
         frame = None if rect is None else state.shot(qmp)
         if frame is None:
             return False
-        return RUN_TEXT in (line.strip() for line in terminal_lines(frame, rect))
+        return text in (shown.strip() for shown in terminal_lines(frame, rect))
 
-    if state.wait(qmp, f"{RUN_TEXT} in the new terminal pane", printed) is None:
+    if state.wait(qmp, f"{text} in the new terminal pane", printed) is None:
         return False
     time.sleep(RUN_STAYS_S)
     if revoked(_serial_since(state, since), conn.id) or not printed(qmp):
-        print(f"FAIL: the pane did not keep {RUN_TEXT} for {RUN_STAYS_S:.0f} s after the line finished")
+        print(f"FAIL: the pane did not keep {text} for {RUN_STAYS_S:.0f} s after the line finished")
         return False
-    print(f"RUN the new terminal pane shows {RUN_TEXT} and keeps it once the line has finished")
+    print(f"{tag} the new terminal pane shows {text} and keeps it once the line has finished")
     state.send(qmp, "ret")
     if not _connection_gone(state, qmp, RUN_APP, since, conn):
         return False
-    print("RUN a key closed the finished pane")
+    print(f"{tag} a key closed the finished pane")
     return True
+
+
+def _run_line(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """RUN: a command line in a terminal pane."""
+    return _run_from_launcher(state, qmp, "RUN", RUN_LINE, RUN_LINE, RUN_TEXT)
 
 
 # M6's gate, each step from the launcher, by the name its failure gives.

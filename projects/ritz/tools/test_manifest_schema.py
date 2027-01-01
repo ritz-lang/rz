@@ -62,16 +62,23 @@ def _walk(node, path: tuple[str, ...]):
 
 @cache
 def _functions(rel: str) -> dict[str, str]:
-    """Function name -> source text, for every def (or Ritz fn) in a file."""
+    """Function name -> source text, for every def or fn in a file."""
     src = (REPO / rel).read_text()
     if rel.endswith(".ritz"):
-        return {m[1]: m[0] for m in re.finditer(
-            r"^(?:pub )?fn (\w+).*\n(?:(?:[ \t].*)?\n)*", src, re.M)}
+        return _ritz_functions(src)
     out = {}
     for n in ast.walk(ast.parse(src)):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out.setdefault(n.name, ast.get_source_segment(src, n))
     return out
+
+
+def _ritz_functions(src: str) -> dict[str, str]:
+    """Each fn's text without its comments: its header and the deeper lines
+    under it."""
+    code = re.sub(r"(?m)^\s*#.*\n", "", src)
+    fn = re.compile(r"(?m)^( *)(?:pub )?fn (\w+).*\n(?:(?:\1 +.*)?\n)*")
+    return {m[2]: m[0] for m in fn.finditer(code)}
 
 
 # --- liveness and coverage ---------------------------------------------------

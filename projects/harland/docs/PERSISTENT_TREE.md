@@ -305,7 +305,7 @@ as the system and cannot change it.
 | `dns` (`lookup_host`, `default_server`, resolvd, `confine`) | `resolv.conf`, `hosts`, `resolve.toml` and the hosts file it names |
 | `svcd` | `services/*.toml`, `sshd/*.toml` |
 | `indium` init (`ssh_seed`) | `sshd/authorized_keys/*` |
-| `prism` (wm, session, broker, `prism-open`) | `prism/apps.conf` |
+| `prism` (wm, session, broker, `prism-open`) | `prism/apps.conf`, `packages/installed.toml`, `prism/apps/*.conf` |
 | `ssh` client | `ssh/ssh_config` and what it includes |
 | `cryptosec` (`CaStore.load_system`: `grab`, `deckard`, `lx pull`, ...) | the CA bundles, `ssl/certs/ca-certificates.crt` first |
 | `lx` | `lx/mirror` |
