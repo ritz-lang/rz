@@ -28,9 +28,9 @@ import libvm.hyring {
 import libvm.load { plan_with, load_bias, Image, ImageError }
 import libvm.machine {
     CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, IPI_VECTOR, LARGE_PAGE, MAIL_GPA,
-    MAIL_LEN, PAGE, PARK_GPA, PARK_IDLE, PARK_READY, PC_IDLE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES,
-    RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, STOP_GPA, TSS_BYTES, TSS_IOMAP, TSS_RSP0,
-    TSS_SEL, U64_MAX, VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
+    MAIL_LEN, PAGE, PARK_GPA, PARK_IDLE, PARK_READY, PC_IDLE, PC_PARK, PC_SYSCALLS, PC_TSS,
+    PT_GPA, PT_PAGES, RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, STOP_GPA, TSS_BYTES,
+    TSS_IOMAP, TSS_RSP0, TSS_SEL, U64_MAX, VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
 }
 import libvm.pt {
     LEAF_SUP, LEAF_USER, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at,
@@ -2655,9 +2655,6 @@ fn owner_of(key: u64) -> Owner
 fn owner_key_at(n: i64, follow: bool) -> u64
     g_names.inode(name_ino(n, if follow then FinalLink.Follow else FinalLink.Keep))
 
-fn same_owner(a: Owner, b: Owner) -> bool
-    a.uid == b.uid and a.gid == b.gid
-
 # Record that the task made the file at g_path[0..n]: it owns it, and its
 # group is the directory's when the directory is set-group-ID.
 fn record_created(n: i64, dir: DirInfo)
@@ -2668,9 +2665,7 @@ fn record_created(n: i64, dir: DirInfo)
 # The file `key` is `owner`'s. The table keeps only what owner_of does not
 # say without it. A full table leaves the file as unlisted.
 fn record_owner(key: u64, owner: Owner)
-    if same_owner(owner_of(key), owner)
-        return
-    match g_owners.set(key, owner)
+    match g_owners.change(key, owner_of(key), owner)
         Ok(_) => pass
         Err(_) => pass
 
@@ -6368,7 +6363,7 @@ fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
     if new_uid == ID_KEEP and new_gid == ID_KEEP
         return 0
     let owner: Owner = kept_owner(was, new_uid, new_gid)
-    match g_owners.set(key, owner)
+    match g_owners.change(key, was, owner)
         Ok(_) => pass
         Err(_) => return ENOSPC
     drop_set_id_bits(n, follow)
@@ -13541,6 +13536,12 @@ fn cpu_page() -> u64
     asm x86_64 (out page: rax):
         movq %gs:0x78, %rax
     page
+
+# One more on this vCPU's count of the syscalls it took (PC_SYSCALLS),
+# which only this vCPU writes.
+fn count_syscall()
+    let slot: u64 = cpu_page() + PC_SYSCALLS
+    store_u64(slot, load_u64(slot) +% 1)
 
 # Where the entry stubs keep the user's register at SAVE_* offset `off`.
 fn save_slot(off: u64) -> u64
@@ -23177,7 +23178,9 @@ fn store_unlocked(va: u64, bytes: [u8]) -> bool
 
 pub fn lxk_on_syscall() -> i64
     match clock_without_lock()
-        Answered => return 0
+        Answered =>
+            count_syscall()
+            return 0
         Taken => pass
         Waits => lock_kernel()
         NotClock => lock_kernel()
@@ -23194,6 +23197,7 @@ pub fn lxk_on_syscall() -> i64
         unlock_kernel()
         return 0
     end_fault_wait(g_cur)
+    count_syscall()
     if nr == LINUX_RT_SIGRETURN and task_ok(g_cur)
         return_from_handler(g_cur)
         unlock_kernel()

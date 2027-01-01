@@ -112,8 +112,9 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     # harland/tools/test_lx_linux_boot.sh, and busybox-job, l4test, captest
     # (no libc), c6test, smptest, ptracetest and gdbtest by harland's boot
     # suite lx and gdbprog and gdbprog-pie by its suite lx-alpine
-    # (harland/tools/suite_machine.sh), and iperf3-musl by
-    # rperf/tools/iperf3.py.
+    # (harland/tools/suite_machine.sh), iperf3-musl by
+    # rperf/tools/iperf3.py, and sysloop (no libc) by
+    # indium/tools/ltpbench_boot.sh.
     "projects/lx/guest/busybox-job",
     "projects/lx/guest/busybox-musl",
     "projects/lx/guest/c6test",
@@ -129,6 +130,7 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     "projects/lx/guest/gdbprog-pie",
     "projects/lx/guest/smptest",
     "projects/lx/guest/speedtest",
+    "projects/lx/guest/sysloop",
 })
 
 # Compiler-emitted LLVM IR starts with this line (ritz0 and clang both write
