@@ -9,8 +9,8 @@ Now:
 
   * gdt.ritz: index 3 is user data (0x1B), index 4 is 64-bit user code
     (0x23), and GDT_SYSRET_BASE (0x13) is what STAR[63:48] holds.
-  * Both STAR writers (syscall/runtime/entry.ritz syscall_init and
-    syscall_entry.s syscall_msr_init) put that base in STAR[63:48].
+  * STAR's one writer, syscall_entry.s syscall_msr_init, which every CPU
+    runs, puts that base in STAR[63:48].
   * syscall_entry's exit is SYSRETQ, guarded: a non-canonical return RIP
     would #GP in ring 0 on Intel CPUs with the user's RSP (the SYSRET
     erratum), so it takes the IRETQ exit (syscall_exit_iret) instead. That
@@ -41,6 +41,7 @@ ISR_S = KERNEL / "isr_stubs.s"
 PROC_SWITCH_S = KERNEL / "proc_switch.s"
 GDT = SRC / "arch" / "x86_64" / "gdt.ritz"
 CPU_SMP = SRC / "arch" / "x86_64" / "cpu_smp.ritz"
+PERCPU = SRC / "arch" / "x86_64" / "percpu.ritz"
 EXCEPTIONS = SRC / "arch" / "x86_64" / "exceptions.ritz"
 SCHED = SRC / "proc" / "sched.ritz"
 ENTRY = SRC / "syscall" / "runtime" / "entry.ritz"
@@ -106,17 +107,12 @@ def test_sysret_base_selects_user_data_and_code():
     assert (base + 16) | 3 == _const(gdt, "GDT_USER_CODE")
 
 
-# --- STAR[63:48] is set by both writers --------------------------------------
+# --- STAR[63:48] is set by its one writer ------------------------------------
 
-def test_syscall_init_puts_the_sysret_base_in_star_63_48():
-    entry = _code(ENTRY)
-    init = _ritz_fn(entry, "syscall_init")
-    assert _const(entry, "STAR_SYSRET_BASE_SHIFT") == 48
-    assert _const(entry, "STAR_KERNEL_CS_SHIFT") == 32
-    assert re.search(
-        r"wrmsr\(MSR_STAR, \(SYSRET_BASE << STAR_SYSRET_BASE_SHIFT\) \| "
-        r"\(KERNEL_CS << STAR_KERNEL_CS_SHIFT\)\)", init), "STAR[63:48] left 0"
-    assert _const(entry, "SYSRET_BASE") == SYSRET_BASE
+def test_syscall_init_leaves_the_syscall_msrs_to_cpu_bringup():
+    """A second writer on the BSP hid what the other CPUs ran with (#7686)."""
+    assert "wrmsr(" not in _code(ENTRY)
+    assert "syscall_msr_init()" in _ritz_fn(_code(PERCPU), "cpu_bringup")
 
 
 def test_syscall_msr_init_puts_the_sysret_base_in_star_63_48():

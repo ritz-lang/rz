@@ -40,7 +40,7 @@ STR = str(RITZLIB / "str.ritz")
 # The tests' helpers take StrView text (S-TEXT-1): link the span/strview
 # bridges they call, the same way.
 TEXT = [str(RITZLIB / "span.ritz"), str(RITZLIB / "ascii.ritz"), str(RITZLIB / "strview.ritz")]
-PIPE_MODULES = ["fs/pipe.ritz", "mm/heap.ritz", "syscall/errno.ritz", STR, *TEXT]
+PIPE_MODULES = ["fs/pipe.ritz", "mm/heap.ritz", "mm/user.ritz", "syscall/errno.ritz", STR, *TEXT]
 FS_MODULES = [*fdt.FS_MODULES, *(m for m in TEXT if m not in fdt.FS_MODULES)]
 
 
@@ -952,7 +952,7 @@ def test_read_write_close_route_pipe_fds_before_the_console():
         body = _fn(FILE, name)
         assert call in body, f"{name} never reaches the pipe"
         # before the console path, so a redirected 0-2 reaches the pipe
-        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
+        console = "tty_console_read(" if name == "sys_read_handler" else "console_write("
         assert body.index(call) < body.index(console), name
     assert "is_pipe_fd(" in _fn(FILE, "sys_close_handler")
     # a redirected stdio fd is no terminal

@@ -363,6 +363,9 @@ ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 ma
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
 SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_DISPLAY_OK + SMP_FS_OK + SMP_POOL_OK + SMP_LOCK_OK + SMP_LOCK_LATER_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
+# The CR4 guards every CPU turned on, read back from the CPUs themselves.
+GUARDS_OK = "[cpu-state] guards on: SMEP SMAP UMIP; 4 CPUs\n"
+GUARDS_ONE_CPU = GUARDS_OK.replace("4 CPUs", "1 CPUs")
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
 # it, from the banner on.
@@ -394,7 +397,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -689,7 +692,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK
+              + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -774,6 +777,30 @@ def test_missing_per_cpu_syscall_stack_verdict_fails(tree):
 
 
 @pytest.mark.integration
+def test_every_cpu_must_report_the_guards_its_host_has(tree):
+    """A boot prints one guards line for all its CPUs. Under `-cpu host` a
+    guard the host's CPU has must be in it; a named CPU model passes without
+    it, since the model may not have it."""
+    def boots(line, cpu, verdict):
+        r = _run(tree, PASSED.replace(GUARDS_OK, line), env_extra={"QEMU_CPU": cpu})
+        assert r.returncode == (1 if verdict else 0), r.stdout + r.stderr
+        assert verdict in r.stdout, r.stdout
+
+    flags = Path("/proc/cpuinfo").read_text().split("\nflags", 1)[-1].split("\n", 1)[0].split()
+    no_line = "FAIL (native): no guards line for 4 CPUs"
+    rows = [("no line", ("", "host", no_line)),
+            ("one CPU missing", (GUARDS_OK.replace("4 CPUs", "3 CPUs"), "host", no_line))]
+    for guard in ("SMEP", "SMAP", "UMIP"):
+        without = GUARDS_OK.replace(f" {guard}", "")
+        rows.append((f"{guard} off, named model", (without, "Haswell-v1", "")))
+        if guard.lower() in flags:
+            rows.append((f"{guard} off, host has it", (
+                without, "host",
+                f"FAIL (native): the host has {guard}, but not every CPU turned it on")))
+    assert_rows(boots, rows)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "mbox, verdict",
     [
@@ -832,7 +859,8 @@ def test_every_ap_must_see_the_unmap(tree, tlb, verdict):
 def test_one_cpu_must_say_it_has_no_ap_to_ping(tree, line, rc):
     """At -smp 1 there is no AP: the kernel says so, and silence fails. Nor
     does it run the SMP syscall-stack self-test (init_smp needs an AP)."""
-    log = PASSED.replace(SMP_OK, line).replace(PTY_POLL_OK, PTY_POLL_ONE_CPU)
+    log = (PASSED.replace(SMP_OK, line).replace(PTY_POLL_OK, PTY_POLL_ONE_CPU)
+           .replace(GUARDS_OK, GUARDS_ONE_CPU))
     r = _run(tree, log, env_extra={"QEMU_SMP": "1"})
     assert r.returncode == rc, r.stdout + r.stderr
     assert "PASS (native): one CPU, no SMP syscall-stack self-test to run" in r.stdout

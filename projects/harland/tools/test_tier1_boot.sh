@@ -1163,6 +1163,29 @@ smp_stacks() {
     fi
 }
 
+# user_guards_on NAME: pass only if every CPU -smp starts holds the CR4 guards
+# (SMEP, SMAP, UMIP) its CPU model has, by the kernel's own line. Under
+# `-cpu host` those are the host's; for a named model the line must be there
+# with the CPU count, whatever guards it names.
+user_guards_on() {
+    local line flag
+    line="$(grep -aoE '\[cpu-state\] guards on:[A-Za-z ]+; [0-9]+ CPUs' "$WORK/$1.log" | head -1)"
+    if [ "${line##*; }" != "$SMP_NCPUS CPUs" ]; then
+        echo "FAIL ($1): no guards line for $SMP_NCPUS CPUs (got: ${line:-none})"
+        return 1
+    fi
+    if [ "${ACCEL_ARGS[-1]}" = host ]; then
+        for flag in smep smap umip; do
+            grep -m1 '^flags' /proc/cpuinfo | grep -qw "$flag" || continue
+            if ! grep -qw "${flag^^}" <<<"$line"; then
+                echo "FAIL ($1): the host has ${flag^^}, but not every CPU turned it on (got: $line)"
+                return 1
+            fi
+        done
+    fi
+    echo "PASS ($1): ${line#*] }"
+}
+
 # mbox_round_trip NAME: pass only if every AP -smp starts answered the BSP's
 # pings over its mailbox from its idle loop (docs/SMP_USER.md
 # §6): one "[mbox] round trip OK: cpu K answered 64 pings" line per AP, K
@@ -1427,6 +1450,7 @@ if [ "$MODE" = kvm ]; then
     # owner-side unmap and the kernel-half flush are the proof,
     # and the mailbox round trip is what serves them. They run on every
     # boot; check their verdicts here, where the tagged path is live.
+    user_guards_on kvm || rc=1
     mbox_round_trip kvm || rc=1
     tlb_owner_unmap kvm || rc=1
     smp_user kvm || rc=1
@@ -1483,6 +1507,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
     entropy_source_ok native || rc=1
     wall_clock native || rc=1
     smp_stacks native || rc=1
+    user_guards_on native || rc=1
     mbox_round_trip native || rc=1
     tlb_owner_unmap native || rc=1
     smp_user native || rc=1
@@ -1545,6 +1570,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     entropy_source_ok grub || rc=1
     wall_clock grub || rc=1
     smp_stacks grub || rc=1
+    user_guards_on grub || rc=1
     mbox_round_trip grub || rc=1
     tlb_owner_unmap grub || rc=1
     smp_user grub || rc=1
@@ -1566,6 +1592,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     all_passed grub-reboot || rc=1
     boot_tests_passed grub-reboot || rc=1
     smp_stacks grub-reboot || rc=1
+    user_guards_on grub-reboot || rc=1
     mbox_round_trip grub-reboot || rc=1
     tlb_owner_unmap grub-reboot || rc=1
     smp_user grub-reboot || rc=1

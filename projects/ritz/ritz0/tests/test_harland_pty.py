@@ -31,6 +31,7 @@ RITZ_ROOT = RITZ0_DIR.parent
 PROJECTS = RITZ_ROOT.parent
 KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
+USER = KERNEL_SRC / "mm" / "user.ritz"
 PTY = KERNEL_SRC / "tty" / "pty.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 
@@ -293,13 +294,17 @@ CLAIMS = {
 }
 
 
+# The kernel modules the program links, and their paths in its tree.
+REAL = [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz"),
+        (USER, "mm/user.ritz")]
+
+
 @pytest.mark.integration
 def test_pty_pair(tmp_path):
     tree = tmp_path / "tree"
-    for src, rel in [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]:
+    for src, rel in REAL:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
-    (tree / "mm").mkdir(exist_ok=True)
     (tree / "mm" / "heap.ritz").write_text(HEAP_STUB)
     (tmp_path / "t.ritz").write_text(PROGRAM)
     env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
@@ -307,7 +312,7 @@ def test_pty_pair(tmp_path):
     # helpers need span/strview, as the pipes host test links them.
     units = [(tmp_path / "t.ritz", "t", ())] + [
         (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
-        [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
+        REAL] + [
         (tree / "mm" / "heap.ritz", "heap", ("--no-runtime",))] + [
         (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
         for name in ("str.ritz", "span.ritz", "ascii.ritz", "strview.ritz")]
@@ -403,7 +408,7 @@ def test_read_write_close_route_pty_fds_before_the_console():
     for name, call in (("sys_read_handler", "pty_read_wait("), ("sys_write_handler", "pty_write_wait(")):
         body = _fn(FILE, name)
         assert call in body, f"{name} never reaches a pty"
-        console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
+        console = "tty_console_read(" if name == "sys_read_handler" else "console_write("
         assert body.index(call) < body.index(console), name
     assert "fs_pty_end(" in _fn(FILE, "sys_close_handler")
     assert "is_pty_fd(" in _fn(FILE, "tty_fd_ok")

@@ -12,7 +12,8 @@
 #   Both run from syscalls, which enter with IF=0 (SFMASK), as the wake
 #   needs
 
-import ritzlib.span { span_from_ptr }
+import ritzlib.span { span_from_ptr, span_of_bytes }
+import mm.user { user_copy, user_store }
 import klog { klog, klog_dec }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
@@ -219,6 +220,10 @@ fn queued_message_free(entry: *QueuedMessage)
     span_from_ptr<u8>(entry as *u8, written).secure_zero()
     kfree(entry as *u8)
 
+# The first `len` payload bytes of `msg`, which may be in the caller's memory.
+fn payload_of(msg: *Message, len: i64) -> [u8]
+    span_from_ptr<u8>(@msg.payload[0], len)
+
 # ============================================================================
 # Channel Send
 # ============================================================================
@@ -246,9 +251,10 @@ pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) 
         return Errno.Again as i32
 
     # `msg` is the sender's memory, which another process can share: the
-    # length checked here is the one copied and stored.
-    let payload_len: u32 = volatile_load(@msg.header.payload_len)
-    if payload_len as u64 > MSG_MAX_PAYLOAD
+    # header is copied once, and the length checked is the one stored.
+    var header: MsgHeader
+    user_copy(span_of_bytes(@&header), span_of_bytes(@&msg.header))
+    if header.payload_len as u64 > MSG_MAX_PAYLOAD
         return Errno.Inval as i32
 
     # Allocate a queue entry: a whole QueuedMessage, the 4 KiB Message and
@@ -258,14 +264,9 @@ pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) 
     if entry == 0 as *QueuedMessage
         return Errno.NoMem as i32
 
-    # Copy the message
-    (*entry).msg.header.msg_type = (*msg).header.msg_type
-    (*entry).msg.header.flags = (*msg).header.flags
-    (*entry).msg.header.seq = (*msg).header.seq
-    entry.msg.header.payload_len = payload_len
-
-    for i in 0..payload_len as i64
-        entry.msg.payload[i] = msg.payload[i]
+    entry.msg.header = header
+    let sent: i64 = header.payload_len as i64
+    user_copy(payload_of(@&entry.msg, sent), payload_of(msg, sent))
 
     (*entry).sender_pid = sender_pid
     (*entry).next = 0 as *QueuedMessage
@@ -321,18 +322,13 @@ pub fn channel_recv(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: *u32)
         (*endpoint).queue_tail = 0 as *QueuedMessage
     (*endpoint).queue_count = (*endpoint).queue_count - 1
 
-    # Copy to output
-    (*msg).header.msg_type = (*entry).msg.header.msg_type
-    (*msg).header.flags = (*entry).msg.header.flags
-    (*msg).header.seq = (*entry).msg.header.seq
     let payload_len: u32 = entry.msg.header.payload_len
-    msg.header.payload_len = payload_len
-
-    for i in 0..payload_len as i64
-        msg.payload[i] = entry.msg.payload[i]
+    let sent: i64 = payload_len as i64
+    user_copy(span_of_bytes(@&msg.header), span_of_bytes(@&entry.msg.header))
+    user_copy(payload_of(msg, sent), payload_of(@&entry.msg, sent))
 
     if sender_pid != 0 as *u32
-        *sender_pid = (*entry).sender_pid
+        user_store(sender_pid, entry.sender_pid)
 
     queued_message_free(entry)
 

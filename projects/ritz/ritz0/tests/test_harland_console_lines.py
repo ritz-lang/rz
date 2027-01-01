@@ -244,12 +244,16 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
     assert "LineBuf" not in netd and "format_into" not in netd, \
         "netd still builds lines by hand instead of one buffered print"
 
-    # The kernel: sys_write's console path hands the whole write over once,
+    # The kernel: sys_write's console path hands the write over in pieces as
+    # long as COM1's ring, so one that fits goes over once,
     # and klog_serial_write_all puts a write that fits on in one take,
     # draining one UART burst a take while it waits for room.
-    handler = _fn_body(KERNEL_SRC / "syscall" / "runtime" / "file.ritz", "sys_write_handler")
-    assert handler.count("klog_serial_write_all(") == 1, handler
-    assert "klog_serial_drain" not in handler, handler
+    file = KERNEL_SRC / "syscall" / "runtime" / "file.ritz"
+    assert _fn_body(file, "sys_write_handler").count("console_write(") == 1
+    console = _fn_body(file, "console_write")
+    assert console.count("klog_serial_write_all(") == 1, console
+    assert "serial_out_capacity()" in console, console
+    assert "klog_serial_drain" not in console, console
     put = _fn_body(KERNEL_SRC / "klog.ritz", "klog_serial_write_all")
     lines = [ln.strip() for ln in put.splitlines() if ln.strip()]
     take = lines.index("let h: LogHold = klog_take()")

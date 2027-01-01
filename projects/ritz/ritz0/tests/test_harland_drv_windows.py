@@ -258,7 +258,7 @@ def test_dma_alloc_enters_the_holders_domain():
     # The device's address: the IOVA in a domain, the physical address of a
     # trusted device's run, else 0 (drivers/dma_trust.ritz dma_view).
     assert re.search(r"Domain\(_\) =>.*?\n\s+iova\n\s+Physical =>.*?\n\s+phys\n\s+CpuOnly => 0", body, re.S), body
-    assert "(*out).iova = published" in body
+    assert "user_store(out, DmaAlloc { iova: published," in body
 
 
 def test_mmio_leaves_are_uncached_device_user_nx():

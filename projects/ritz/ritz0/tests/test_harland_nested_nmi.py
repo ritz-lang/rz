@@ -77,13 +77,13 @@ def test_nmi_stub_is_its_own_entry_on_the_paranoid_body():
     parts = _nmi_parts()
     assert list(parts) == ["isr_stub_2", "1", ".Lnmi_nested", ".Lnmi_nested_out",
                            ".Lnmi_first", ".Lnmi_repeat", ".Lnmi_end_repeat"]
-    assert parts["isr_stub_2"][:2] == ["cld", "pushq %rdx"]
+    assert parts["isr_stub_2"][:3] == ["cld", "CLEAR_AC", "pushq %rdx"]
     assert parts[".Lnmi_end_repeat"][0] == "PARANOID_BODY 2"
 
 
 def test_nested_checks_ring_repeat_window_executing_and_df():
     parts = _nmi_parts()
-    entry = parts["isr_stub_2"]
+    entry = parts["isr_stub_2"][1:]     # past CLEAR_AC, which changes only flags
     # From ring 3 nothing is nested.
     assert entry[2:4] == ["testq $3, 16(%rsp)", "jnz .Lnmi_first"]
     # RIP in [.Lnmi_repeat, .Lnmi_end_repeat): return at once.
@@ -133,8 +133,9 @@ def test_nmi_stack_size_is_ist4s():
     assert re.search(rf"^var nmi_stack: \[{size}\]u8$", _code(GDT), re.M)
 
 
-def test_syscall_clears_df_and_tf():
-    """SFMASK clears DF (the nested-NMI window above) and TF: a debugger
+def test_syscall_clears_df_tf_and_ac():
+    """SFMASK clears DF (the nested-NMI window above), AC (ring 0's window on
+    user pages, mm/user.ritz) and TF: a debugger
     single-stepping a program's SYSCALL (debug/rdb.ritz) would otherwise
     take #DB at CPL 0 on the kernel's first instruction, which the stub
     does not serve and the kernel treats as its own fault."""
@@ -142,11 +143,10 @@ def test_syscall_clears_df_and_tf():
     init = asm[asm.index("\nsyscall_msr_init:"):asm.index(".size syscall_msr_init")]
     assert re.search(r"^\.set RFLAGS_DF, 0x400$", asm, re.M)
     assert re.search(r"^\.set RFLAGS_TF, 0x100$", asm, re.M)
-    assert "movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF), %eax" in init
-    ritz = _code(ENTRY_RITZ)
-    assert "const RFLAGS_DF: u64 = 0x400" in ritz
-    assert "const RFLAGS_TF: u64 = 0x100" in ritz
-    assert "wrmsr(MSR_SFMASK, RFLAGS_IF | RFLAGS_DF | RFLAGS_TF)" in _ritz_fn(ritz, "syscall_init")
+    assert re.search(r"^\.set RFLAGS_AC, 0x40000$", asm, re.M)
+    assert "movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF | RFLAGS_AC), %eax" in init
+    # cpu_bringup's call is the one that sets it, on every CPU.
+    assert "wrmsr(" not in _code(ENTRY_RITZ)
 
 
 # --- the "nmi-nest" boot self-test ------------------------------------------------

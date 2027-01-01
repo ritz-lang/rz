@@ -1,10 +1,11 @@
-"""Every interrupt and exception entry of the kernel clears RFLAGS.DF.
+"""Every interrupt and exception entry of the kernel clears RFLAGS.DF and AC.
 
 The CPU leaves DF as the interrupted code had it, and ring 3 may set it. The
 kernel's compiled code copies and fills with `rep movsq` and `rep stos`, which
 write downward over other memory while DF is set. So each stub in
 isr_stubs.s must run `cld` before its first call, whichever common path it
-takes there. SYSCALL clears DF through SFMASK instead.
+takes there. AC opens user pages to ring 0 (CR4.SMAP), so each stub runs
+`clac` there too. SYSCALL clears both through SFMASK instead.
 """
 
 import re
@@ -49,10 +50,11 @@ def before_first_call(code: dict[str, list[str]], stub: str) -> list[str]:
 
 
 @pytest.mark.integration
-def test_every_stub_clears_the_direction_flag_before_it_calls(code):
+def test_every_stub_clears_df_and_ac_before_it_calls(code):
     stubs = [name for name in code if STUB.fullmatch(name)]
     assert len(stubs) == 83
     assert [s for s in stubs if "cld" not in before_first_call(code, s)] == []
+    assert [s for s in stubs if "clac" not in before_first_call(code, s)] == []
 
 
 @pytest.mark.unit
