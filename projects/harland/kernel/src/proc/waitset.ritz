@@ -45,6 +45,8 @@
 #     live here, not in a wait call.
 #   * An inbox per process slot: up to INBOX_CAP {handle, bits} records the
 #     kernel queues (ATTACH), scanned by every wait, sources listed or not.
+#     A process waiting to have one queued parks on BLOCK_INBOX, tagged with
+#     the inbox's pid, and is woken when records are taken or the pid goes.
 #   * Channel endpoints and the input device. A listed endpoint is read, not
 #     latched: it is DATA while it holds a message and PEER_CLOSE once its
 #     peer has closed (ipc/channel.ritz channel_object_bits). The input
@@ -80,7 +82,8 @@
 # is lost (test/test_smp_proto.ritz checks the protocol under TSO).
 
 import proc.table {
-    MAX_PROCS, BLOCK_WAIT, proc_at, proc_slot_of, proc_slots_end, proc_wake_kernel, proc_wake_pid
+    MAX_PROCS, BLOCK_INBOX, BLOCK_SERVICE, BLOCK_WAIT, proc_at, proc_slot_of, proc_slots_end,
+    proc_wake_kernel, proc_wake_pid, proc_wake_tagged,
 }
 import driver_abi.wait {
     WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_LINK,
@@ -460,7 +463,11 @@ struct ShmLatch
 
 var shm_latches: [SHM_LATCH_MAX]ShmLatch
 var inbox: [MAX_PROCS * INBOX_CAP]WaitEvent  # slot-major
-var inbox_len: [MAX_PROCS]u32       # by process slot
+# Records ever queued and ever taken, by process slot. The BSP alone posts
+# and moves `inbox_posted`; the process alone collects, on its own CPU, and
+# moves `inbox_taken`. Both wrap; only their difference matters.
+var inbox_posted: [MAX_PROCS]u32
+var inbox_taken: [MAX_PROCS]u32
 var inbox_pid: [MAX_PROCS]u64       # the pid the slot's records are for
 
 # What ShmNotify did.
@@ -509,6 +516,9 @@ pub fn shm_latch_drop(object_id: u64, pid: u64)
     if i >= 0
         shm_latches[i].in_use = false
         shm_latches[i].bits = 0
+        # A storage call parked on the object looks again: this may be its
+        # service letting the exchange go (fs/link_rows.ritz).
+        proc_wake_tagged(BLOCK_SERVICE, object_id)
 
 # `pid` has a latch for `object_id` (it holds a handle).
 pub fn shm_latch_held(object_id: u64, pid: u64) -> bool
@@ -539,12 +549,15 @@ pub fn notify_bits_ok(bits: u32) -> bool
 
 # ShmNotify from `from_pid`: OR `bits` into the latch of every other
 # process that holds `object_id`, mapped or not, and wake each one parked
-# on its wait set. Userspace may post only DATA and SPACE. IF=0.
+# on its wait set. Userspace may post only DATA and SPACE. An object no
+# other process holds may be a storage exchange whose client is the
+# kernel (fs/store_link.ritz): the caller parked on it is woken too. IF=0.
 pub fn shm_notify(object_id: u64, from_pid: u64, bits: u32) -> Notify
     if not notify_bits_ok(bits)
         return Notify.BadBits
     if shm_latch_post_peers(object_id, from_pid, bits)
         return Notify.Posted
+    proc_wake_tagged(BLOCK_SERVICE, object_id)
     Notify.NoPeer
 
 # The kernel's post of `bits` from `from_pid` onto every other holder's
@@ -572,13 +585,27 @@ fn inbox_slot(pid: u64) -> i32
         Some(i) => i
         None => return -1
     if inbox_pid[slot] != pid
+        # An exit empties the slot's inbox (waitset_forget_pid), so naming
+        # its next owner drops no record, whichever CPU does.
+        if inbox_pid[slot] != 0
+            inbox_empty(slot)
         inbox_pid[slot] = pid
-        inbox_len[slot] = 0
     slot
+
+fn inbox_empty(slot: i32)
+    atomic_store(@inbox_taken[slot], atomic_load(@inbox_posted[slot]))
+
+# The records waiting in `slot`'s inbox.
+fn inbox_count(slot: i32) -> u32
+    atomic_load(@inbox_posted[slot]) -% atomic_load(@inbox_taken[slot])
+
+# Where `slot`'s record number `n` lives.
+fn inbox_at(slot: i32, n: u32) -> i32
+    slot * INBOX_CAP as i32 + (n % INBOX_CAP) as i32
 
 # A kernel post of `{handle, bits}` (ATTACH) on `pid`'s inbox, waking it if
 # parked on its wait set. False, and nothing queued, for an unknown pid or
-# a full inbox (INBOX_CAP records not yet copied out). IF=0.
+# a full inbox (INBOX_CAP records not yet copied out). The BSP's. IF=0.
 pub fn waitset_inbox_post(pid: u64, handle: u64, bits: u32) -> bool
     waitset_inbox_post_grant(pid, handle, bits, 0)
 
@@ -587,13 +614,15 @@ pub fn waitset_inbox_post(pid: u64, handle: u64, bits: u32) -> bool
 # can write into an event.
 pub fn waitset_inbox_post_grant(pid: u64, handle: u64, bits: u32, grant: u32) -> bool
     let slot: i32 = inbox_slot(pid)
-    if slot < 0 or inbox_len[slot] >= INBOX_CAP
+    if slot < 0 or inbox_count(slot) >= INBOX_CAP
         return false
-    let at: i32 = slot * INBOX_CAP as i32 + inbox_len[slot] as i32
+    let posted: u32 = atomic_load(@inbox_posted[slot])
+    let at: i32 = inbox_at(slot, posted)
     inbox[at].handle = handle
     inbox[at].bits = bits
     inbox[at].grant = grant
-    inbox_len[slot] = inbox_len[slot] + 1
+    # The record before the count that shows it.
+    atomic_store(@inbox_posted[slot], posted +% 1)
     proc_wake_pid(pid, BLOCK_WAIT)
     true
 
@@ -602,10 +631,10 @@ pub fn waitset_inbox_len(pid: u64) -> u32
     let slot: i32 = inbox_slot(pid)
     if slot < 0
         return 0
-    inbox_len[slot]
+    inbox_count(slot)
 
 # Process `pid` is going away (its capability table is freed): its latches
-# and its inbox go with it.
+# and its inbox go with it, and whoever waits for room there looks again.
 pub fn waitset_forget_pid(pid: u64)
     var i: i32 = 0
     while i < SHM_LATCH_MAX
@@ -616,9 +645,10 @@ pub fn waitset_forget_pid(pid: u64)
     var slot: i32 = 0
     while slot < MAX_PROCS
         if inbox_pid[slot] == pid
-            inbox_len[slot] = 0
+            inbox_empty(slot)
             inbox_pid[slot] = 0
         slot = slot + 1
+    proc_wake_tagged(BLOCK_INBOX, pid)
 
 # ============================================================================
 # Collecting a wait
@@ -834,7 +864,7 @@ pub fn waitset_pending(plan: *WaitPlan, pid: u64) -> bool
             return true
         s = s + 1
     let slot: i32 = plan_inbox(plan, pid)
-    slot >= 0 and inbox_len[slot] > 0
+    slot >= 0 and inbox_count(slot) > 0
 
 # The slot of the inbox `plan` collects for `pid`, or -1 for none.
 fn plan_inbox(plan: @WaitPlan, pid: u64) -> i32
@@ -882,20 +912,15 @@ pub fn waitset_collect(plan: *WaitPlan, pid: u64, out_cap: u32) -> Collected
             collected_push(@got, src.handle, bits, 0)
         s = s + 1
     let slot: i32 = plan_inbox(plan, pid)
-    if slot >= 0 and inbox_len[slot] > 0 and got.count < cap
-        var take: u32 = cap - got.count
-        if take > inbox_len[slot]
-            take = inbox_len[slot]
-        let base: i32 = slot * INBOX_CAP as i32
-        var r: u32 = 0
-        while r < take
-            collected_push(@got, inbox[base + r as i32].handle, inbox[base + r as i32].bits,
-                           inbox[base + r as i32].grant)
-            r = r + 1
-        # The rest move to the front, in order.
-        var k: u32 = take
-        while k < inbox_len[slot]
-            inbox[base + (k - take) as i32] = inbox[base + k as i32]
-            k = k + 1
-        inbox_len[slot] = inbox_len[slot] - take
+    if slot >= 0 and inbox_count(slot) > 0 and got.count < cap
+        let room: u32 = cap - got.count
+        let waiting: u32 = inbox_count(slot)
+        let take: u32 = if waiting < room then waiting else room
+        let first: u32 = atomic_load(@inbox_taken[slot])
+        for r in 0..take
+            let record: WaitEvent = inbox[inbox_at(slot, first +% r)]
+            collected_push(@got, record.handle, record.bits, record.grant)
+        # The copies before the count that gives their places back.
+        atomic_store(@inbox_taken[slot], first +% take)
+        proc_wake_tagged(BLOCK_INBOX, pid)
     got

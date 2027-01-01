@@ -1,0 +1,389 @@
+# The kernel's exchange rows (fs/link_rows.ritz): which exchange a call on
+# a served path takes, the service that calls its own mount, and what ends
+# a caller parked in a sync: its service's exit, its service letting the
+# exchange go, its own kill. On the real proc table and latches.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.errno { Errno }
+import proc.table {
+    BLOCK_INBOX, BLOCK_SERVICE, PROC_BLOCKED, proc_at, proc_block, proc_current_slot, proc_enter_init,
+    proc_mark_exit, proc_new_child, proc_set_current, proc_start, proc_state, proc_table_reset,
+}
+import driver_abi.wait { EVENT_ATTACH, WAIT_OUT_CAP }
+import proc.waitset {
+    Collected, INBOX_CAP, WaitPlan, shm_latch_create, shm_latch_drop, wait_plan_new,
+    waitset_collect, waitset_forget_pid, waitset_inbox_len, waitset_inbox_post,
+}
+import storage_abi.exchange { STORE_REGION_SIZE }
+import storage_abi.ring { StoreClient, StoreServer, store_region }
+import fs.store_proxy { ProxyEnd }
+import fs.link_rows {
+    LinkRoute, LinkWait, StoreLinkError, link_route, link_row_add, link_row_at, link_row_confirm,
+    link_row_end, link_row_gone, link_rows_count, link_rows_irqsave, link_rows_reset,
+    link_rows_service_exited, link_wait_room,
+}
+
+const GOLIATHD: u32 = 40
+const OTHER: u32 = 41
+const CALLER: u32 = 2               # the caller's pid in its row
+const OBJECT: u64 = 7
+const OTHER_OBJECT: u64 = 8
+
+# proc/table.ritz's and sync/spin.ritz's CPU hooks: one CPU, nothing to kick.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+# proc/waitset.ritz's hooks into the capability and channel tables: no IRQ
+# is owned and no channel is open here.
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+pub fn channel_object_bits(object_id: u64) -> u32
+    0
+
+# The scheduler's block: counts each, and while the caller sleeps does what
+# the test set: the service named exits, the service lets the exchange go,
+# or the caller is told to exit.
+var g_blocks: i32 = 0
+var g_exits_while_parked: u32 = 0
+var g_drops_while_parked: bool = false
+var g_killed_while_parked: bool = false
+var g_collects_while_parked: u64 = 0
+var g_leaves_while_parked: u64 = 0
+
+pub fn sched_block()
+    g_blocks += 1
+    if g_exits_while_parked != 0
+        link_rows_service_exited(g_exits_while_parked)
+    if g_drops_while_parked
+        shm_latch_drop(OBJECT, GOLIATHD as u64)
+    if g_killed_while_parked
+        kill_caller()
+    if g_collects_while_parked != 0
+        collect_one(g_collects_while_parked)
+    if g_leaves_while_parked != 0
+        waitset_forget_pid(g_leaves_while_parked)
+
+# A child of init running, holding no row, its slot; goliathd holds OBJECT,
+# as link_make's grant gives it.
+[[test_helper]]
+fn fresh() -> i32
+    proc_table_reset()
+    link_rows_reset()
+    link_rows_irqsave(false)
+    g_blocks = 0
+    g_exits_while_parked = 0
+    g_drops_while_parked = false
+    g_killed_while_parked = false
+    g_collects_while_parked = 0
+    g_leaves_while_parked = 0
+    shm_latch_drop(OBJECT, GOLIATHD as u64)
+    assert proc_enter_init(0) == 0, "init enters the table"
+    let slot: i32 = proc_new_child()
+    assert slot >= 0, "a slot for the caller"
+    proc_start(slot)
+    proc_set_current(slot)
+    assert shm_latch_create(OBJECT, GOLIATHD as u64), "goliathd's latch"
+    slot
+
+# The running process is told to exit, as a kill tells it.
+[[test_helper]]
+fn kill_caller()
+    match proc_mark_exit(proc_at(proc_current_slot()).pid)
+        Ok(_) => pass
+        Err(_) => assert false, "the caller is not init"
+
+[[test_helper]]
+fn refusal(slot: i32, caller: u32, service: u32, on_bsp: bool) -> StoreLinkError
+    match link_route(slot, caller, service, on_bsp)
+        Ok(_) =>
+            assert false, "refused"
+            StoreLinkError.Full
+        Err(e) => e
+
+[[test_helper]]
+fn route(slot: i32, caller: u32, service: u32, on_bsp: bool) -> LinkRoute
+    match link_route(slot, caller, service, on_bsp)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "routed"
+            LinkRoute.Make
+
+[[test]]
+fn test_link_route_refuses_a_service_its_own_mount_as_busy() -> i32
+    let slot: i32 = fresh()
+    let why: StoreLinkError = refusal(slot, GOLIATHD, GOLIATHD, true)
+    assert why == StoreLinkError.OwnMount
+    assert why.errno() == Errno.Busy, "Busy, not a wait on itself"
+    assert refusal(slot, GOLIATHD, GOLIATHD, false) == StoreLinkError.OwnMount, "on an AP too"
+    link_row_add(slot, GOLIATHD, GOLIATHD, OBJECT)
+    let own: StoreLinkError = refusal(slot, GOLIATHD, GOLIATHD, true)
+    assert own == StoreLinkError.OwnMount, "whatever its row says"
+    0
+
+[[test]]
+fn test_link_route_never_gives_a_process_the_row_its_slot_was_left_with() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    assert route(slot, CALLER, GOLIATHD, true) == LinkRoute.Current, "the caller's own"
+    assert route(slot, CALLER + 1, GOLIATHD, true) == LinkRoute.Make, "the slot's next process"
+    assert refusal(slot, CALLER + 1, GOLIATHD, false) == StoreLinkError.Forward, "made on the BSP"
+    0
+
+[[test]]
+fn test_link_route_makes_a_row_only_on_the_bsp() -> i32
+    let slot: i32 = fresh()
+    assert route(slot, CALLER, GOLIATHD, true) == LinkRoute.Make, "no row yet"
+    assert refusal(slot, CALLER, GOLIATHD, false) == StoreLinkError.Forward, "an AP forwards"
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    assert route(slot, CALLER, GOLIATHD, false) == LinkRoute.Current, "its row, on any CPU"
+    assert route(slot, CALLER, OTHER, true) == LinkRoute.Make, "a row with another service"
+    link_rows_service_exited(GOLIATHD)
+    assert route(slot, CALLER, GOLIATHD, true) == LinkRoute.Make, "the service left"
+    assert refusal(slot, CALLER, GOLIATHD, false) == StoreLinkError.Forward
+    assert refusal(-1, CALLER, GOLIATHD, true) == StoreLinkError.NoService, "no slot"
+    0
+
+[[test]]
+fn test_link_rows_count_and_end() -> i32
+    let slot: i32 = fresh()
+    assert link_row_at(slot).is_none(), "no row yet"
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    match link_row_at(slot)
+        Some(row) =>
+            assert row.service == GOLIATHD
+            assert row.pid == CALLER
+        None => assert false, "its row"
+    assert link_row_at(-1).is_none(), "no slot"
+    link_row_add(slot, OTHER, CALLER, OTHER_OBJECT)
+    assert link_rows_count() == 1, "a live row is not replaced in place"
+    match link_row_end(slot)
+        Some(row) => assert row.object == OBJECT, "the object to let go"
+        None => assert false, "it was live"
+    assert link_rows_count() == 0
+    assert link_row_end(slot).is_none(), "ended once"
+    0
+
+[[test]]
+fn test_link_rows_service_exit_wakes_only_its_callers() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    proc_block(BLOCK_SERVICE, OBJECT)
+    link_rows_service_exited(OTHER)
+    assert proc_state(slot) == PROC_BLOCKED, "another service's exit"
+    assert not link_row_gone(slot)
+    link_rows_service_exited(GOLIATHD)
+    assert proc_state(slot) != PROC_BLOCKED, "its service's exit wakes it"
+    assert link_row_gone(slot)
+    0
+
+struct Rig
+    mem: Vec<u8>
+
+fn rig() -> Rig
+    Rig { mem: vec_zeroed<u8>(STORE_REGION_SIZE as i64) }
+
+fn end_on(r: @Rig, slot: i32) -> ProxyEnd<LinkWait>
+    let wait = LinkWait { slot: slot, object: OBJECT, pid: CALLER as u64, service: GOLIATHD as u64 }
+    ProxyEnd.new(StoreClient.new(store_region(r.mem.as_ptr() as u64)), wait)
+
+[[test]]
+fn test_link_rows_sync_parked_on_a_service_that_exits_is_io() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    g_exits_while_parked = GOLIATHD
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io, "the exit ends the call"
+    assert g_blocks == 1, "it slept once, and the exit woke it"
+    assert proc_state(slot) != PROC_BLOCKED, "awake"
+    0
+
+[[test]]
+fn test_link_rows_sync_on_a_service_already_gone_never_sleeps() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    link_rows_service_exited(GOLIATHD)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io
+    assert g_blocks == 0, "the re-check after the block saw the exit"
+    assert proc_state(slot) != PROC_BLOCKED
+    0
+
+# A service that never answers holds nobody: the caller's kill ends the
+# call it is parked in.
+[[test]]
+fn test_link_rows_kill_ends_a_wait_on_a_service_that_never_answers() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    g_killed_while_parked = true
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io, "the kill ends the call"
+    assert g_blocks == 1, "it slept once, and the kill woke it"
+    assert proc_state(slot) != PROC_BLOCKED, "awake, on its way to exit"
+    0
+
+[[test]]
+fn test_link_rows_a_killed_caller_never_sleeps() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    kill_caller()
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io
+    assert g_blocks == 0, "the look after the block saw the kill"
+    0
+
+# A service that lets the exchange go while it runs on wakes the caller
+# parked on it; the row is gone, so the next call makes a new exchange.
+[[test]]
+fn test_link_rows_a_service_letting_go_ends_the_wait() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    g_drops_while_parked = true
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io, "the drop ends the call"
+    assert g_blocks == 1, "the drop woke it"
+    assert proc_state(slot) != PROC_BLOCKED
+    assert link_row_gone(slot)
+    assert route(slot, CALLER, GOLIATHD, true) == LinkRoute.Make, "a new exchange next time"
+    0
+
+# The service says it is parked but holds the exchange no more: the notify
+# wakes nobody, and the call ends without sleeping.
+[[test]]
+fn test_link_rows_a_notify_nobody_takes_ends_the_call() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var server: StoreServer = StoreServer.new(store_region(r.mem.as_ptr() as u64))
+    server.park(true)
+    shm_latch_drop(OBJECT, GOLIATHD as u64)
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io
+    assert g_blocks == 0, "it never slept"
+    assert link_row_gone(slot)
+    0
+
+# A row made while its service was exiting on another CPU, after that
+# exit's sweep: the look after the add finds it no longer serves, and the
+# call ends rather than wait for an exit that has been.
+[[test]]
+fn test_link_rows_a_row_made_after_its_service_left_is_gone() -> i32
+    let slot: i32 = fresh()
+    link_rows_service_exited(GOLIATHD)
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    link_row_confirm(slot, true)
+    assert not link_row_gone(slot), "a service that still serves"
+    assert link_row_end(slot).is_some()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    link_row_confirm(slot, false)
+    assert link_row_gone(slot), "one whose mounts went"
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io
+    assert g_blocks == 0, "it never slept"
+    0
+
+# The oldest record of `pid`'s inbox, taken.
+fn collect_one(pid: u64) -> u64
+    var plan: WaitPlan = wait_plan_new()
+    let got: Collected = waitset_collect(@plan, pid, 1)
+    got.events[0].handle
+
+# A second process, the service, with a full inbox: its pid.
+[[test_helper]]
+fn crowded_service() -> u32
+    let slot: i32 = proc_new_child()
+    assert slot >= 0, "a slot for the service"
+    let pid: u64 = proc_at(slot).pid
+    waitset_forget_pid(pid)
+    for handle in 1..INBOX_CAP as u64 + 1
+        assert waitset_inbox_post(pid, handle, EVENT_ATTACH), "room for a record"
+    pid as u32
+
+[[test]]
+fn test_link_wait_room_sleeps_until_the_service_collects() -> i32
+    let slot: i32 = fresh()
+    let service: u32 = crowded_service()
+    g_collects_while_parked = service as u64
+    assert link_wait_room(service).is_ok(), "there is room now"
+    assert g_blocks == 1, "it slept once"
+    assert proc_state(slot) != PROC_BLOCKED, "and the collect woke it"
+    assert link_wait_room(service).is_ok()
+    assert g_blocks == 1, "with room there is no sleep"
+    0
+
+[[test]]
+fn test_link_wait_room_ends_with_the_service_or_the_caller() -> i32
+    let slot: i32 = fresh()
+    let service: u32 = crowded_service()
+    g_leaves_while_parked = service as u64
+    assert link_wait_room(service).is_ok(), "the next try finds it gone"
+    assert g_blocks == 1
+    assert proc_state(slot) != PROC_BLOCKED, "its exit woke the caller"
+    let again: i32 = fresh()
+    let other: u32 = crowded_service()
+    g_killed_while_parked = true
+    match link_wait_room(other)
+        Ok(_) => assert false, "a caller told to exit asks no more"
+        Err(why) => assert why == StoreLinkError.NoService
+    assert g_blocks == 1
+    assert proc_state(again) != PROC_BLOCKED, "the kill woke it"
+    0
+
+[[test]]
+fn test_link_wait_room_is_not_woken_by_another_inbox() -> i32
+    let slot: i32 = fresh()
+    let service: u32 = crowded_service()
+    let other: u32 = crowded_service()
+    proc_block(BLOCK_INBOX, service as u64)
+    collect_one(other as u64)
+    assert proc_state(slot) == PROC_BLOCKED, "another service's room"
+    collect_one(service as u64)
+    assert proc_state(slot) != PROC_BLOCKED, "its own"
+    0
+
+# A post between two collects takes the place a collect gave back: the
+# records come out in order, none lost, however often the places go round.
+[[test]]
+fn test_inbox_keeps_every_record_in_order_as_it_goes_round() -> i32
+    fresh()
+    let service: u64 = crowded_service() as u64
+    assert not waitset_inbox_post(service, 99, EVENT_ATTACH), "full"
+    let last: u64 = INBOX_CAP as u64 * 5
+    for handle in INBOX_CAP as u64 + 1..last + 1
+        assert collect_one(service) == handle - INBOX_CAP as u64, "the oldest first"
+        assert waitset_inbox_post(service, handle, EVENT_ATTACH), "in the place it left"
+    var plan: WaitPlan = wait_plan_new()
+    let rest: Collected = waitset_collect(@plan, service, WAIT_OUT_CAP)
+    assert rest.count == INBOX_CAP, "the rest at once"
+    assert rest.events[0].handle == last - INBOX_CAP as u64 + 1
+    assert rest.events[7].handle == last
+    assert waitset_inbox_len(service) == 0
+    0

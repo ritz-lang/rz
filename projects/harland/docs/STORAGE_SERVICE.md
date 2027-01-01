@@ -763,6 +763,17 @@ the 5 s group close fires on time with no thread of its own. In the kernel
 today it is `kpool`'s: the boot CPU's 10 ms tick wakes that thread once a
 commit, a scrub step or a reseal step is due (`K/fs/pool_thread.ritz`).
 
+**`sync(2)` is a `Sync` on every served mount**, a request with no fields
+that goliathd answers as it answers `Fsync`, without a handle. The kernel
+saves its own disk, then asks each service on the caller's exchange with it,
+the next after one fails, and returns the first failure; `NoDev` only when
+there is neither a disk nor a served mount. Any caller may ask, because a
+sync changes and shows nothing, and the kernel lets only a process that may
+write its namespace call `sync(2)`. A service is never asked by itself: its
+own `sync(2)` passes over its mount, and any other call it makes on its own
+mount is refused with `Busy`, where it would otherwise wait on itself
+(`K/fs/served_form.ritz`, `K/fs/store_link.ritz`).
+
 ### 5.6 mmap and faults
 
 `Mmap` takes an fd, an offset and a length. The kernel finds the object and

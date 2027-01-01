@@ -1123,7 +1123,8 @@ PER_SLOT_ARRAYS = [
     ("proc/waitset.ritz", "waitset_deadline", "MAX_PROCS", "u64"),
     ("proc/waitset.ritz", "waitset_console", "MAX_PROCS", "bool"),
     ("proc/waitset.ritz", "inbox", r"MAX_PROCS \* INBOX_CAP", "WaitEvent"),
-    ("proc/waitset.ritz", "inbox_len", "MAX_PROCS", "u32"),
+    ("proc/waitset.ritz", "inbox_posted", "MAX_PROCS", "u32"),
+    ("proc/waitset.ritz", "inbox_taken", "MAX_PROCS", "u32"),
     ("proc/waitset.ritz", "inbox_pid", "MAX_PROCS", "u64"),
 ]
 

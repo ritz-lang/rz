@@ -1,0 +1,103 @@
+# One client of a served pool, driven straight through decode() and
+# Pool.apply(): its arena, its handles, its grant page and its authority.
+# Each ask() lays the request out as the kernel's proxy would
+# (storage_abi's ArenaPlacer and store_req), so the codec is the real one.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange {
+    AuthPage, AuthCap, GrantEntry, StatRecord, STORE_AUTH_ROOT_MAX, STORE_AUTH_CAPS,
+    STORE_HANDLES_MAX, STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_RIGHT_CREATE, STORE_RIGHT_DELETE,
+    STORE_RIGHT_LIST,
+}
+import storage_abi.request { StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_ARGS, NO_RANGE, store_req }
+import goliathd.authority { Authority, authority_read }
+import goliathd.grants { Grants, GrantPage }
+import goliathd.handles { Handles }
+import goliathd.pool { Pool, Reply, Caller }
+import goliathd.request { Taken, decode }
+import test.support.ram_disk { RamDisk }
+
+pub const ARENA_BYTES: i64 = 65536
+pub const ALL_RIGHTS: u32 = STORE_RIGHT_READ | STORE_RIGHT_WRITE | STORE_RIGHT_CREATE | STORE_RIGHT_DELETE | STORE_RIGHT_LIST
+
+pub struct Session
+    arena: Vec<u8>
+    handles: Handles
+    grant_page: GrantPage
+    auth_page: AuthPage
+    last_data: ArenaRange          # where the last request's data was
+
+# A capability on `root` with `rights`.
+pub fn auth_cap(root: StrView, rights: u32) -> AuthCap
+    var c: AuthCap = AuthCap { rights: rights, root_len: root.len as u32, root: [0; STORE_AUTH_ROOT_MAX] }
+    let bytes: Span<u8> = @c.root
+    bytes[0..root.len].copy_from(root.as_bytes())
+    c
+
+# A session whose authority is `caps`.
+pub fn session_with(caps: [AuthCap]) -> Session
+    var s: Session = Session {
+        arena: vec_zeroed<u8>(ARENA_BYTES), handles: Handles.new(),
+        grant_page: [GrantEntry { handle: 0, rights: 0, object: 0 }; STORE_HANDLES_MAX],
+        auth_page: AuthPage {
+            seq: 2, grant: 0, count: caps.len as u32,
+            caps: [AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }; STORE_AUTH_CAPS],
+        },
+        last_data: NO_RANGE,
+    }
+    for i in 0..caps.len
+        s.auth_page.caps[i] = caps[i]
+    s
+
+# A session that may do anything anywhere.
+pub fn session() -> Session
+    let caps: [1]AuthCap = [auth_cap("/", ALL_RIGHTS)]
+    session_with(@caps)
+
+impl Session
+    # Run `kind` with `args`, its paths `path` and `path2` and a data range
+    # of `data` bytes, which `put` (when not empty) is copied into first.
+    pub fn ask_with(
+        self: @&Session, pool: @&Pool<RamDisk>, kind: StoreKind, args: ReqArgs, path: StrView,
+        path2: StrView, data: i64, put: [u8],
+    ) -> Result<Reply, Errno>
+        var placer: ArenaPlacer = ArenaPlacer.new(span_from_vec<u8>(@self.arena))
+        var a: ReqArgs = args
+        if path.len > 0
+            a.path = placer.place(path.as_bytes()).unwrap()
+        if path2.len > 0
+            a.path2 = placer.place(path2.as_bytes()).unwrap()
+        if data > 0
+            a.data = placer.reserve(data).unwrap()
+        self.last_data = a.data
+        if put.len > 0
+            let into: Span<u8> = self.data()
+            into[0..put.len].copy_from(put)
+        let auth: Authority = authority_read(@self.auth_page).unwrap()
+        var grants: Grants = Grants.at(@self.grant_page)
+        match decode(store_req(kind, 1, @a), span_from_vec<u8>(@self.arena))
+            Ok(t) =>
+                var caller: Caller = Caller {
+                    handles: @&self.handles, grants: @&grants, auth: @auth,
+                    arena: span_from_vec<u8>(@self.arena),
+                }
+                pool.apply(@t, @&caller)
+            Err(why) => Err(why.errno())
+
+    pub fn ask(self: @&Session, pool: @&Pool<RamDisk>, kind: StoreKind, args: ReqArgs, path: StrView) -> Result<Reply, Errno>
+        let none: [0]u8 = []
+        self.ask_with(pool, kind, args, path, "", 0, @none)
+
+    # The last request's data range.
+    pub fn data(self: @Session) -> Span<u8>
+        let all: Span<u8> = span_from_vec<u8>(@self.arena)
+        all[self.last_data.off as i64..self.last_data.off as i64 + self.last_data.len as i64]
+
+    # The StatRecord the last request wrote.
+    pub fn stat(self: @Session) -> StatRecord
+        *(self.data().ptr as *StatRecord)

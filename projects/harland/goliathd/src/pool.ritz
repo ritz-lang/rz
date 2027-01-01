@@ -1,0 +1,578 @@
+# goliathd.pool: the pool the service serves, one checked request at a time
+#
+# A Pool is a Goliath 2 volume, the path it is served at, and its clocks:
+# changes are stamped with the wall clock, and the commit deadline is on the
+# since-boot one, which a clock change does not move. apply() runs one request decode() has checked:
+# the client's authority for the path, then the volume operation, then the
+# answer written into the request's data range. It never trusts the
+# client's word for a handle (Handles) or a right (Authority).
+#
+# A request that only reads may run in a gather pass (attempt): a read the
+# disk has to fetch is queued, the request stops before it has changed
+# anything, and it is Waiting, to run again once the read lands
+# (docs/STORAGE_SERVICE.md section 5.3). A request that changes the pool
+# always runs to its end, waiting for the disk in place.
+#
+# Changes go into the volume's open group and its intent log; a Fsync makes
+# them durable at once (Volume.sync), and the group is committed when the
+# oldest change in it is COMMIT_WINDOW_NS old, at the deadline the server's
+# loop waits for (commit_deadline). Operations run to their end before the
+# next starts: the service's one thread owns the volume, and takes no locks.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.span { Span, span_of_bytes, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import goliath.combined_writes { CombinedWrites }
+import goliath.format { BLOCK_SIZE }
+import goliath.inode { InodeKind }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.tier { Tier }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import goliath.volume {
+    Volume, VolumeError, VolumeStat, VolumeEntry, FileHandle, DirHandle, EntriesPage,
+}
+import storage_abi.exchange {
+    StatRecord, EntryHead, SpaceRecord, STORE_OPEN_WRITE, STORE_OPEN_CREATE, STORE_OPEN_EXCL,
+    STORE_OPEN_TRUNC, STORE_END_OF_DIR, STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_RIGHT_CREATE,
+    STORE_RIGHT_DELETE, STORE_WRITE_APPEND,
+}
+import storage_abi.request { StoreKind, StoreFileKind, ArenaRange }
+import goliathd.authority { Authority, root_holds }
+import goliathd.errors { volume_errno }
+import goliathd.grants { Grants }
+import goliathd.handles { Handles, Held, Access }
+import goliathd.request { Taken }
+
+# How long a change may sit in the open group before it is committed: the
+# kernel's pool commits on the same window.
+pub const COMMIT_WINDOW_NS: i64 = 5_000_000_000
+
+# The mode bits a request may set: permissions, setuid, setgid, sticky.
+const MODE_BITS: u64 = 0xFFF
+
+# The most bytes one STORE_ENTRIES entry takes: a 48-byte EntryHead and the
+# longest name (goliath.path NAME_MAX, 255), 8-aligned.
+const ENTRY_BYTES_MAX: i64 = 48 + 256
+
+# A request's answer: the completion's value and aux.
+pub struct Reply
+    value: u64
+    aux: u64
+
+const NOTHING: Reply = Reply { value: 0, aux: 0 }
+
+# What running a request came to.
+pub enum Outcome
+    Answered(Result<Reply, Errno>)
+    Waiting                       # a read it needs is queued: run it again once that lands
+
+# What one exchange brings to a request: its handles, its grant page, its
+# authority as read for this batch, and its arena.
+pub struct Caller
+    handles: @&Handles
+    grants: @&Grants
+    auth: @Authority
+    arena: Span<u8>
+
+# What the pool has done, for /sys/storage.
+pub struct PoolStats
+    requests: u64
+    refused: u64                  # answered with an error
+    commits: u64
+    syncs: u64
+    failed_commits: u64
+    waits: u64                    # requests that waited for a queued read
+
+# What a pool reads the time from, each in ns.
+pub struct Clocks
+    since_boot: fn() -> i64       # monotonic: the commit deadline
+    wall: fn() -> i64             # since the Unix epoch: what a change is stamped with
+
+pub struct Pool<D>
+    vol: Volume<PoolDevices<CombinedWrites<D>>, PoolSpace>
+    mount: String                 # the resolved path the pool is served at
+    clocks: Clocks
+    changed_at: Option<i64>       # since boot, when the oldest uncommitted change was made
+    stats: PoolStats
+
+impl<D: LabelDevice + Gathering> Pool<D>
+    # The pool `vol`, served at `mount` (resolved, absolute), on `clocks`.
+    pub fn new(
+        vol: Volume<PoolDevices<CombinedWrites<D>>, PoolSpace>, mount: StrView, clocks: Clocks,
+    ) -> Pool<D>
+        Pool {
+            vol: vol, mount: string_from(mount), clocks: clocks, changed_at: None,
+            stats: PoolStats { requests: 0, refused: 0, commits: 0, syncs: 0, failed_commits: 0, waits: 0 },
+        }
+
+    pub fn stats(self: @Pool<D>) -> PoolStats
+        self.stats
+
+    pub fn volume(self: @&Pool<D>) -> @&Volume<PoolDevices<CombinedWrites<D>>, PoolSpace>
+        @&self.vol
+
+    # The disk the pool is on: its first and only device.
+    pub fn disk(self: @&Pool<D>) -> @&D
+        self.vol.groups().device().device(0).device()
+
+    # When the open group must be committed, or None while it holds no change.
+    pub fn commit_deadline(self: @Pool<D>) -> Option<i64>
+        match self.changed_at
+            Some(t) => Some(t + COMMIT_WINDOW_NS)
+            None => None
+
+    # Commit the open group if its deadline has passed at `now`.
+    pub fn commit_if_due(self: @&Pool<D>, now: i64) -> Result<(), Errno>
+        match self.commit_deadline()
+            Some(due) =>
+                if now >= due
+                    return self.commit()
+                Ok(())
+            None => Ok(())
+
+    # Commit the open group now. A failed commit leaves the changes owed:
+    # the next deadline tries again.
+    pub fn commit(self: @&Pool<D>) -> Result<(), Errno>
+        match self.vol.commit()
+            Ok(_) =>
+                self.stats.commits += 1
+                self.changed_at = None
+                Ok(())
+            Err(why) =>
+                self.stats.failed_commits += 1
+                self.changed_at = Some((self.clocks.since_boot)())
+                Err(volume_errno(why))
+
+    # Close every handle a departed client left open.
+    pub fn release(self: @&Pool<D>, held: Vec<Held>)
+        for i in 0..held.len()
+            match held[i]
+                File(f, _) =>
+                    match self.vol.close_file(f)
+                        Ok(_) => pass
+                        # Closed by an earlier failure: nothing is left to free.
+                        Err(_) => pass
+                Dir(_) => pass
+
+    # Run the request `t` for a caller: its answer, or the errno it fails
+    # with. Nothing in `t` is trusted beyond what decode() checked.
+    pub fn apply(self: @&Pool<D>, t: @Taken, caller: @&Caller) -> Result<Reply, Errno>
+        self.stats.requests += 1
+        let answer: Result<Reply, Errno> = self.run(t, caller)
+        if answer.is_err()
+            self.stats.refused += 1
+        answer
+
+    # Run `t` as apply() does, in a gather pass when `gather` is true and
+    # `t` only reads: Waiting when it stopped on a read the disk queued.
+    pub fn attempt(self: @&Pool<D>, t: @Taken, caller: @&Caller, gather: bool) -> Outcome
+        if not gather or not only_reads(t.kind)
+            return Outcome.Answered(self.apply(t, caller))
+        self.disk().gather(true)
+        let answer: Result<Reply, Errno> = self.run(t, caller)
+        self.disk().gather(false)
+        if answer.is_err() and self.disk().queued()
+            self.stats.waits += 1
+            return Outcome.Waiting
+        self.stats.requests += 1
+        if answer.is_err()
+            self.stats.refused += 1
+        Outcome.Answered(answer)
+
+    fn run(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        match t.kind
+            Stat =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let st: VolumeStat = checked<VolumeStat>(self.vol.stat(p))?
+                put_stat(c.arena, t.data, @st)?
+                Ok(NOTHING)
+            Open => self.open(t, c)
+            OpenDir =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let d: DirHandle = checked<DirHandle>(self.vol.open_dir(p))?
+                held_id(c, Held.Dir(d), STORE_RIGHT_READ)
+            Close => self.close(t.handle, c)
+            Read =>
+                let f: FileHandle = file_of(c, t.handle, Access.ReadOnly)?
+                let n: i64 = checked<i64>(self.vol.read_at(@f, t.offset, slice(c.arena, t.data)))?
+                Ok(Reply { value: n as u64, aux: 0 })
+            Write => self.write(t, c)
+            Truncate =>
+                let f: FileHandle = file_of(c, t.handle, Access.ReadWrite)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.truncate(@f, t.offset, now))?
+                Ok(NOTHING)
+            StatHandle =>
+                let f: FileHandle = file_of(c, t.handle, Access.ReadOnly)?
+                let st: VolumeStat = checked<VolumeStat>(self.vol.stat_handle(@f))?
+                put_stat(c.arena, t.data, @st)?
+                Ok(NOTHING)
+            Entries => self.entries(t, c)
+            Fsync =>
+                if c.handles.get(t.handle).is_none()
+                    return Err(Errno.BadF)
+                self.stats.syncs += 1
+                checked<()>(self.vol.sync())?
+                Ok(NOTHING)
+            Mkdir =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_CREATE)?
+                let mode: u32 = mode_of(t.arg)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.make_dir(p, mode, now))?
+                Ok(NOTHING)
+            Remove =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
+                let st: VolumeStat = checked<VolumeStat>(self.vol.stat(p))?
+                if st.kind.is_directory()
+                    return Err(Errno.IsDir)
+                let now: i64 = self.change()
+                checked<()>(self.vol.remove(p, now))?
+                Ok(NOTHING)
+            RemoveDir =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.remove_dir(p, now))?
+                Ok(NOTHING)
+            Rename =>
+                let from: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
+                let to: StrView = self.reach(c, t.path2(), STORE_RIGHT_CREATE)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.move_to(from, to, now))?
+                Ok(NOTHING)
+            Link =>
+                let from: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
+                let to: StrView = self.reach(c, t.path2(), STORE_RIGHT_CREATE)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.hard_link(from, to, now))?
+                Ok(NOTHING)
+            Symlink =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_CREATE)?
+                let mtime: i64 = time_of(t.arg)?
+                self.change()
+                checked<()>(self.vol.make_symlink(p, t.path2(), mtime))?
+                Ok(NOTHING)
+            ReadLink =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let target: SecretBytes = checked<SecretBytes>(self.vol.read_link(p))?
+                let out: Span<u8> = slice(c.arena, t.data)
+                let n: i64 = if target.len() < out.len then target.len() else out.len
+                let bytes: [u8] = target.view()
+                out[0..n].copy_from(bytes[0..n])
+                Ok(Reply { value: n as u64, aux: target.len() as u64 })
+            Chmod =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
+                let mode: u32 = mode_of(t.arg)?
+                let now: i64 = self.change()
+                checked<()>(self.vol.set_mode(p, mode, now))?
+                Ok(NOTHING)
+            ChmodHandle =>
+                let mode: u32 = mode_of(t.arg)?
+                match c.handles.get(t.handle)
+                    Some(h) =>
+                        let now: i64 = self.change()
+                        match h
+                            File(f, _) => checked<()>(self.vol.set_mode_handle(@f, mode, now))?
+                            Dir(d) => checked<()>(self.vol.set_mode_dir(@d, mode, now))?
+                        Ok(NOTHING)
+                    None => Err(Errno.BadF)
+            SetModified =>
+                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
+                let mtime: i64 = time_of(t.arg)?
+                self.change()
+                checked<()>(self.vol.set_mtime(p, mtime))?
+                Ok(NOTHING)
+            Space =>
+                if not c.auth.holds(STORE_RIGHT_READ)
+                    return Err(Errno.Acces)
+                put_space(c.arena, t.data, self.space())?
+                Ok(NOTHING)
+            ReadFile => self.read_file(t, c)
+            # It names another exchange's handle: the server runs it
+            # (Server.share), with both tables.
+            Share => Err(Errno.Inval)
+            # Any caller may ask: a sync changes nothing and shows nothing,
+            # and the kernel lets only a process that may write its
+            # namespace call sync(2).
+            Sync =>
+                self.stats.syncs += 1
+                checked<()>(self.vol.sync())?
+                Ok(NOTHING)
+
+    # The volume's path for the absolute `path`, once the caller's
+    # authority reaches it with `rights`. A path the pool is not served at
+    # is not found; one the caller may not touch is refused first, so a
+    # refusal says nothing about what is there.
+    fn reach(self: @Pool<D>, c: @&Caller, path: StrView, rights: u32) -> Result<StrView, Errno>
+        if not c.auth.allows(path, rights)
+            return Err(Errno.Acces)
+        let mount: StrView = self.mount.as_view()
+        if not root_holds(mount, path)
+            return Err(Errno.NoEnt)
+        if mount.len == 1
+            return Ok(path)
+        if path.len == mount.len
+            return Ok("/")
+        Ok(path.skip(mount.len))
+
+    # Stamp a change: the wall clock's now, and the open group owes a
+    # commit from now on.
+    fn change(self: @&Pool<D>) -> i64
+        if self.changed_at.is_none()
+            self.changed_at = Some((self.clocks.since_boot)())
+        (self.clocks.wall)()
+
+    fn open(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        let writes: bool = (t.flags & STORE_OPEN_WRITE) != 0
+        let creates: bool = (t.flags & STORE_OPEN_CREATE) != 0
+        let excl: bool = (t.flags & STORE_OPEN_EXCL) != 0
+        let trunc: bool = (t.flags & STORE_OPEN_TRUNC) != 0
+        if (excl and not creates) or (trunc and not writes)
+            return Err(Errno.Inval)
+        var rights: u32 = STORE_RIGHT_READ
+        if writes
+            rights = rights | STORE_RIGHT_WRITE
+        if creates
+            rights = rights | STORE_RIGHT_CREATE
+        let p: StrView = self.reach(c, t.path(), rights)?
+        let mode: u32 = mode_of(t.arg)?
+        if creates
+            self.create(p, mode, excl)?
+        let f: FileHandle = checked<FileHandle>(self.vol.open_file(p))?
+        if trunc
+            let now: i64 = self.change()
+            match self.vol.truncate(@f, 0, now)
+                Ok(_) => pass
+                Err(why) =>
+                    self.close_volume_file(f)
+                    return Err(volume_errno(why))
+        let access: Access = if writes then Access.ReadWrite else Access.ReadOnly
+        let granted: u32 = if writes then STORE_RIGHT_READ | STORE_RIGHT_WRITE else STORE_RIGHT_READ
+        match held_id(c, Held.File(f, access), granted)
+            Ok(r) => Ok(r)
+            Err(why) =>
+                self.close_volume_file(f)
+                Err(why)
+
+    # An empty file at `p` unless one is there; Exist with `excl` when one is.
+    fn create(self: @&Pool<D>, p: StrView, mode: u32, excl: bool) -> Result<(), Errno>
+        match self.vol.stat(p)
+            Ok(st) =>
+                if excl
+                    return Err(Errno.Exist)
+                if st.kind.is_directory()
+                    return Err(Errno.IsDir)
+                Ok(())
+            Err(why) =>
+                match why
+                    VolumeError.NotFound =>
+                        let now: i64 = self.change()
+                        let nothing: [0]u8 = []
+                        checked<()>(self.vol.write(p, @nothing, Some(mode), true, now))
+                    _ => Err(volume_errno(why))
+
+    fn close_volume_file(self: @&Pool<D>, f: FileHandle)
+        match self.vol.close_file(f)
+            Ok(_) => pass
+            # The volume has already let go of it: nothing to free.
+            Err(_) => pass
+
+    # A write at the request's offset, or with STORE_WRITE_APPEND at the
+    # file's end as it is now: its bytes, and the offset after them.
+    fn write(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        let f: FileHandle = file_of(c, t.handle, Access.ReadWrite)?
+        let appends: bool = (t.flags & STORE_WRITE_APPEND) != 0
+        if appends and t.offset != 0
+            return Err(Errno.Inval)
+        var at: u64 = t.offset
+        if appends
+            let st: VolumeStat = checked<VolumeStat>(self.vol.stat_handle(@f))?
+            at = st.size
+        let now: i64 = self.change()
+        checked<()>(self.vol.write_at(@f, at, slice(c.arena, t.data), now))?
+        Ok(Reply { value: t.data.len as u64, aux: at + t.data.len as u64 })
+
+    # Another exchange's open `h`, its handle `id`, installed under the
+    # same id in the caller's table (STORE_SHARE): a file is held once more,
+    # so each holder's close lets go of its own. Busy when the id is taken.
+    pub fn share(self: @&Pool<D>, h: Held, id: u32, c: @&Caller) -> Result<Reply, Errno>
+        self.stats.requests += 1
+        let answer: Result<Reply, Errno> = self.install(h, id, c)
+        if answer.is_err()
+            self.stats.refused += 1
+        answer
+
+    fn install(self: @&Pool<D>, h: Held, id: u32, c: @&Caller) -> Result<Reply, Errno>
+        let copy: Held = match h
+            File(f, access) => Held.File(checked<FileHandle>(self.vol.hold(@f))?, access)
+            Dir(d) => Held.Dir(d)
+        match c.handles.install(id, copy)
+            Ok(_) =>
+                c.grants.set(Handles.slot_of(id), id, rights_of(copy))
+                Ok(Reply { value: id as u64, aux: 0 })
+            Err(_) =>
+                match copy
+                    File(f, _) => self.close_volume_file(f)
+                    Dir(_) => pass
+                Err(Errno.Busy)
+
+    fn close(self: @&Pool<D>, id: u32, c: @&Caller) -> Result<Reply, Errno>
+        match c.handles.close(id)
+            Some(h) =>
+                c.grants.clear(Handles.slot_of(id))
+                match h
+                    File(f, _) => checked<()>(self.vol.close_file(f))?
+                    Dir(_) => pass
+                Ok(NOTHING)
+            None => Err(Errno.BadF)
+
+    fn entries(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        let d: DirHandle = match c.handles.get(t.handle)
+            Some(h) =>
+                match h
+                    Dir(d) => d
+                    File(_, _) => return Err(Errno.NotDir)
+            None => return Err(Errno.BadF)
+        let max: i64 = t.data.len as i64 / ENTRY_BYTES_MAX
+        if max == 0
+            return Err(Errno.Inval)
+        let page: EntriesPage = checked<EntriesPage>(self.vol.entries_page(@d, t.offset, max))?
+        let out: Span<u8> = slice(c.arena, t.data)
+        var at: i64 = 0
+        for i in 0..page.entries.len()
+            at = put_entry(out, at, @page.entries[i])
+        let next: u64 = match page.next
+            Some(cookie) => cookie
+            None => STORE_END_OF_DIR
+        Ok(Reply { value: page.entries.len() as u64, aux: next })
+
+    fn read_file(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+        let f: FileHandle = checked<FileHandle>(self.vol.open_file(p))?
+        let read: Result<Reply, Errno> = self.read_whole(@f, slice(c.arena, t.data))
+        self.close_volume_file(f)
+        read
+
+    fn read_whole(self: @&Pool<D>, f: @FileHandle, out: Span<u8>) -> Result<Reply, Errno>
+        let st: VolumeStat = checked<VolumeStat>(self.vol.stat_handle(f))?
+        let n: i64 = checked<i64>(self.vol.read_at(f, 0, out))?
+        Ok(Reply { value: n as u64, aux: st.size })
+
+    # The pool's room, as a Space request answers it.
+    pub fn space(self: @&Pool<D>) -> SpaceRecord
+        let room: i64 = self.vol.groups().room(Tier.Write)
+        SpaceRecord {
+            total: (self.vol.groups().space().total_blocks() * BLOCK_SIZE) as u64,
+            free: (self.vol.groups().space().free_blocks() * BLOCK_SIZE) as u64,
+            writable: if room > 0 then (room * BLOCK_SIZE) as u64 else 0,
+        }
+
+# Whether a request of `kind` changes nothing, in the pool or in the
+# caller's handles, before it answers: only such a request may stop on a
+# queued read and be run again.
+fn only_reads(kind: StoreKind) -> bool
+    match kind
+        Stat | StatHandle | Read | ReadFile | Entries | ReadLink => true
+        Open | OpenDir | Close | Write | Truncate | Fsync | Mkdir | Remove | RemoveDir | Rename => false
+        Link | Symlink | Chmod | ChmodHandle | SetModified | Space | Sync | Share => false
+
+fn checked<T>(r: Result<T, VolumeError>) -> Result<T, Errno>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(volume_errno(why))
+
+# The bytes of `range` in `arena`: decode() checked that they lie inside it.
+fn slice(arena: Span<u8>, range: ArenaRange) -> Span<u8>
+    arena[range.off as i64..range.off as i64 + range.len as i64]
+
+# A new id for `h` in the caller's table, and its grant entry.
+fn held_id(c: @&Caller, h: Held, rights: u32) -> Result<Reply, Errno>
+    match c.handles.open(h)
+        Ok(id) =>
+            c.grants.set(Handles.slot_of(id), id, rights)
+            Ok(Reply { value: id as u64, aux: 0 })
+        Err(why) =>
+            match why
+                Full => Err(Errno.MFile)
+                Taken => unreachable("open takes a free slot")
+
+# What an open allows, as its grant entry says: a directory and a
+# read-only file read, a read-write file writes too.
+fn rights_of(h: Held) -> u32
+    match h
+        File(_, access) =>
+            if access.writes() then STORE_RIGHT_READ | STORE_RIGHT_WRITE else STORE_RIGHT_READ
+        Dir(_) => STORE_RIGHT_READ
+
+# The file handle `id` names in the caller's table, if it allows `need`.
+fn file_of(c: @&Caller, id: u32, need: Access) -> Result<FileHandle, Errno>
+    match c.handles.get(id)
+        Some(h) =>
+            match h
+                File(f, access) =>
+                    if need.writes() and not access.writes()
+                        return Err(Errno.BadF)
+                    Ok(f)
+                Dir(_) => Err(Errno.IsDir)
+        None => Err(Errno.BadF)
+
+fn mode_of(arg: u64) -> Result<u32, Errno>
+    if arg > MODE_BITS
+        return Err(Errno.Inval)
+    Ok(arg as u32)
+
+fn time_of(arg: u64) -> Result<i64, Errno>
+    if arg > 0x7FFF_FFFF_FFFF_FFFF
+        return Err(Errno.Inval)
+    Ok(arg as i64)
+
+fn file_kind(kind: InodeKind) -> StoreFileKind
+    match kind
+        File => StoreFileKind.File
+        Directory => StoreFileKind.Dir
+        Symlink => StoreFileKind.Symlink
+
+fn stat_record(st: @VolumeStat) -> StatRecord
+    StatRecord {
+        ino: st.ino, size: st.size, mtime_ns: st.mtime_ns, mode: st.mode, links: st.links,
+        kind: file_kind(st.kind) as u8, _pad: [0; 7],
+    }
+
+# `st` as a StatRecord at the front of `range`; Inval when it does not fit.
+fn put_stat(arena: Span<u8>, range: ArenaRange, st: @VolumeStat) -> Result<(), Errno>
+    var rec: StatRecord = stat_record(st)
+    let bytes: Span<u8> = span_of_bytes<StatRecord>(@&rec)
+    if (range.len as i64) < bytes.len
+        return Err(Errno.Inval)
+    let out: Span<u8> = slice(arena, range)
+    out[0..bytes.len].copy_from(bytes)
+    Ok(())
+
+fn put_space(arena: Span<u8>, range: ArenaRange, space: SpaceRecord) -> Result<(), Errno>
+    var rec: SpaceRecord = space
+    let bytes: Span<u8> = span_of_bytes<SpaceRecord>(@&rec)
+    if (range.len as i64) < bytes.len
+        return Err(Errno.Inval)
+    let out: Span<u8> = slice(arena, range)
+    out[0..bytes.len].copy_from(bytes)
+    Ok(())
+
+# `e` written at byte `at` of `out` as an EntryHead, its name and zeros to
+# the next multiple of 8; the byte after it. entries() asked the volume for
+# no more entries than fit at ENTRY_BYTES_MAX each.
+fn put_entry(out: Span<u8>, at: i64, e: @VolumeEntry) -> i64
+    let name: Span<u8> = span_from_vec<u8>(@e.name)
+    var head: EntryHead = EntryHead { stat: stat_record(@e.stat), name_len: name.len as u32, _pad: 0 }
+    let head_bytes: Span<u8> = span_of_bytes<EntryHead>(@&head)
+    out[at..at + head_bytes.len].copy_from(head_bytes)
+    let name_at: i64 = at + head_bytes.len
+    out[name_at..name_at + name.len].copy_from(name)
+    let end: i64 = (name_at + name.len + 7) / 8 * 8
+    out[name_at + name.len..end].fill(0)
+    end

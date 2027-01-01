@@ -1,0 +1,184 @@
+# A disk that is plain memory, as a Goliath 2 device: the block device the
+# service's host tests format a pool on. It can be told to fail every write
+# and flush from a point on, as a disk that went away would; and to be
+# slow, when a read in a gather pass is queued until the test lands it,
+# failed if the test says so.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import cryptosec.hash { HashError, hash_256_in }
+import cryptosec.vector_section { ProcessVectors }
+import goliath.uberblock_ring { DeviceError, LabelDevice }
+import blockdrv.blk_labels { Gathering }
+
+# 36 MiB: the labels and two 16 MiB regions, the smallest pool whose
+# metadata keeps two copies on one device.
+pub const RAM_DISK_BYTES: i64 = 37748736
+
+# A read of `len` bytes at `byte`, queued or landed.
+pub struct RamRead
+    byte: i64
+    len: i64
+    ok: bool
+
+pub struct RamDisk
+    bytes: Vec<u8>
+    failing: bool               # every write and flush fails
+    slow: bool                  # a read in a gather pass is queued
+    fail_landing: bool          # a read that lands, lands failed
+    lose_landing: bool          # a read that lands is gone before it is asked again
+    gathering: bool
+    queued: bool
+    queue: Vec<RamRead>
+    landed: Vec<RamRead>
+    landed_count: u64
+    reads: i64                  # reads of the disk's bytes, landed or in place
+
+pub fn ram_disk() -> RamDisk
+    RamDisk {
+        bytes: vec_zeroed<u8>(RAM_DISK_BYTES), failing: false, slow: false, fail_landing: false,
+        lose_landing: false,
+        gathering: false, queued: false, queue: vec_new<RamRead>(), landed: vec_new<RamRead>(),
+        landed_count: 0, reads: 0,
+    }
+
+impl RamDisk
+    fn range(self: @RamDisk, at: i64, len: i64) -> Result<Span<u8>, DeviceError>
+        let all: Span<u8> = span_from_vec<u8>(@self.bytes)
+        if at < 0 or len < 0 or at > all.len or len > all.len - at
+            return Err(DeviceError.OutOfRange)
+        Ok(all[at..at + len])
+
+    # The landed read of `len` bytes at `byte`, forgotten: whether it was
+    # good; None when there is none.
+    fn take_landed(self: @&RamDisk, byte: i64, len: i64) -> Option<bool>
+        for i in 0..self.landed.len()
+            if self.landed[i].byte == byte and self.landed[i].len == len
+                let ok: bool = self.landed[i].ok
+                self.landed.remove_at(i)
+                return Some(ok)
+        None
+
+    fn is_queued(self: @RamDisk, byte: i64, len: i64) -> bool
+        for i in 0..self.queue.len()
+            if self.queue[i].byte == byte and self.queue[i].len == len
+                return true
+        false
+
+impl Gathering for RamDisk
+    fn gather(self: @&RamDisk, on: bool)
+        self.gathering = on
+        if on
+            self.queued = false
+
+    fn queued(self: @RamDisk) -> bool
+        self.queued
+
+    # Every queued read lands: failed when fail_landing says so, and
+    # dropped at once when lose_landing does.
+    fn land(self: @&RamDisk) -> i64
+        let n: i64 = self.queue.len()
+        while self.queue.len() > 0
+            var read: RamRead = self.queue.remove(0)
+            read.ok = not self.fail_landing
+            if not self.lose_landing
+                self.landed.push(read)
+            self.landed_count += 1
+        n
+
+    fn landed(self: @RamDisk) -> u64
+        self.landed_count
+
+    fn reads_in_flight(self: @RamDisk) -> i64
+        self.queue.len()
+
+    fn arm(self: @&RamDisk) -> bool
+        false
+
+    fn disarm(self: @&RamDisk)
+        pass
+
+impl LabelDevice for RamDisk
+    fn byte_count(self: @RamDisk) -> i64
+        self.bytes.len()
+
+    fn read_at(self: @&RamDisk, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        let there: Span<u8> = self.range(byte, into.len)?
+        match self.take_landed(byte, into.len)
+            Some(ok) =>
+                if not ok
+                    return Err(DeviceError.Failed)
+            None =>
+                if self.slow and self.gathering
+                    if not self.is_queued(byte, into.len)
+                        self.queue.push(RamRead { byte: byte, len: into.len, ok: true })
+                    self.queued = true
+                    return Err(DeviceError.Pending)
+        self.reads += 1
+        into.copy_from(there)
+        Ok(())
+
+    fn write_at(self: @&RamDisk, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        if self.failing
+            return Err(DeviceError.Failed)
+        self.range(byte, from.len)?.copy_from(from)
+        Ok(())
+
+    fn flush(self: @&RamDisk) -> Result<(), DeviceError>
+        if self.failing then Err(DeviceError.Failed) else Ok(())
+
+    fn digest(self: @&RamDisk, alg: u8, data: [u8], out: [u8]) -> Result<(), HashError>
+        hash_256_in<ProcessVectors>(alg, data, out, @&ProcessVectors {})
+
+# The same RamDisk lent to a pool, so a test can mount it again after the
+# first pool is gone. The RamDisk outlives every DiskRef made from it.
+pub struct DiskRef
+    disk: *RamDisk
+
+impl RamDisk
+    pub fn share(self: @&RamDisk) -> DiskRef
+        DiskRef { disk: self as *RamDisk }
+
+impl LabelDevice for DiskRef
+    fn byte_count(self: @DiskRef) -> i64
+        self.disk.bytes.len()
+
+    fn read_at(self: @&DiskRef, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        let d: @&RamDisk = @&*self.disk
+        d.read_at(byte, into)
+
+    fn write_at(self: @&DiskRef, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        let d: @&RamDisk = @&*self.disk
+        d.write_at(byte, from)
+
+    fn flush(self: @&DiskRef) -> Result<(), DeviceError>
+        let d: @&RamDisk = @&*self.disk
+        d.flush()
+
+    fn digest(self: @&DiskRef, alg: u8, data: [u8], out: [u8]) -> Result<(), HashError>
+        hash_256_in<ProcessVectors>(alg, data, out, @&ProcessVectors {})
+
+impl Gathering for DiskRef
+    fn gather(self: @&DiskRef, on: bool)
+        let d: @&RamDisk = @&*self.disk
+        d.gather(on)
+
+    fn queued(self: @DiskRef) -> bool
+        self.disk.queued
+
+    fn land(self: @&DiskRef) -> i64
+        let d: @&RamDisk = @&*self.disk
+        d.land()
+
+    fn landed(self: @DiskRef) -> u64
+        self.disk.landed_count
+
+    fn reads_in_flight(self: @DiskRef) -> i64
+        self.disk.queue.len()
+
+    fn arm(self: @&DiskRef) -> bool
+        false
+
+    fn disarm(self: @&DiskRef)
+        pass
