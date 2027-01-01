@@ -21,6 +21,7 @@ from netd_edit_session import (  # noqa: E402
     judge_gap,
     longest_gap_ms,
     needs_repeat,
+    succeeded,
     swap_windows,
 )
 
@@ -184,3 +185,27 @@ def test_each_window_takes_the_first_swap_line_after_it_was_typed():
     second = seen.index(b"> svc swap")
     windows = swap_windows(seen, [(0, 1.0, 2.0), (second, 3.0, 4.0)])
     assert [w.swap.blackout_us for w in windows] == [5000, 7000]
+
+
+SWAPPED = "[svcd] swap of netd from /bin/netd to /run/svcd/bin/1/netd, asked by pid 518: swapped"
+
+# (the lines a command and its `echo status=$?` left, whether it succeeded)
+STATUSES = [
+    (["status=0"], True),
+    ([SWAPPED, "status=0", ""], True),
+    ([f"status=0{SWAPPED}", ""], True),
+    (["status=0[   12.345678] kfs: group commit"], True),
+    (["status=1"], False),
+    ([f"status=1{SWAPPED}"], False),
+    ([f"status=10{SWAPPED}"], False),
+    (["status=01"], False),
+    (["status=0 of 3"], False),
+    ([f"{SWAPPED} status=0"], False),
+    ([SWAPPED], False),
+    ([], False),
+]
+
+
+def test_a_status_is_read_with_a_logged_line_glued_to_it():
+    for lines, want in STATUSES:
+        assert succeeded(lines) is want, lines

@@ -64,6 +64,9 @@ EDITED = "edited-in-indium"
 SSHD_LISTENS = b"sshd: listening on port 22"
 VERSION_LINE = re.compile(r'pub const NETD_VERSION: StrView = "([^"]+)"')
 BLACKOUT = re.compile(rb"\[svcd\] swapped netd pid \d+ for pid \d+: blackout (\d+) us")
+# What `echo status=$?` leaves for a command that succeeded. rzsh writes the
+# newline apart, so a line logged on the console can land right after the 0.
+SUCCEEDED = re.compile(r"status=0(\[[^\]]+\] .*)?")
 # svcd's verdict on a swap whose blackout is held to the budget (svcd_blackout Budget).
 JUDGED = b"budget judged"
 REPEATS_MAX = 2
@@ -269,6 +272,10 @@ def report_gap(verdict, windows: list[SwapWindow], times: list[float],
           f"{longest_gap_ms(times, began - SETTLE_S, began):.0f} ms")
 
 
+def succeeded(lines: list[str]) -> bool:
+    return any(SUCCEEDED.fullmatch(line) for line in lines)
+
+
 def edit_version(con: TimedConsole, timeout: float, old: str, new: str) -> bool:
     """Replace `old` with `new` in SOURCE on Buddhafinger's screen, save and
     quit. False when the screen does not show `new` or the save is refused."""
@@ -286,8 +293,7 @@ def edit_version(con: TimedConsole, timeout: float, old: str, new: str) -> bool:
 
 def session(con: TimedConsole, run, verdict, timeout: float, ssh: list[str]) -> None:
     def ok(command: str, what: str) -> None:
-        # svcd logs to this console too, so the status may not be last.
-        run(f"{command}; echo status=$?", what, lambda ls: "status=0" in ls)
+        run(f"{command}; echo status=$?", what, succeeded)
 
     # Each swap: where the console stood, when it was typed, when its
     # prompt came back (SETTLE_S later when the session waited after it).
