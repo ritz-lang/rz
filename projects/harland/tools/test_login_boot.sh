@@ -73,6 +73,10 @@
 #   - boot 6, `mode=login` on a blank disk of its own, stalls that disk for
 #     over 5 s under each of harland's two logins, as his home is made and as
 #     it is opened: both get their shell, and svcd never takes authd for hung;
+#   - boot 7, `mode=login` on another blank disk, starves the machine of CPU
+#     until one password hash takes 6 s, past the 3 s svcd waits: a wrong
+#     password is refused and harland logs in, and svcd never takes authd for
+#     hung;
 #   - the disk holds neither the kept file's name nor its text in the clear,
 #     and `goliath2 check` finds nothing wrong with it without the keys.
 #
@@ -290,6 +294,12 @@ truncate -s 512M "$STALLED"
 QEMU=("${QEMU[@]/"file=$STORAGE,"/"file=$STALLED,"}")
 login "$LOGS/login6.log" 1 --stall storage
 
+echo "=== Boot 7: mode=login, the machine starved of CPU under a refusal and a login"
+STARVED="$WORK/starved.img"
+truncate -s 512M "$STARVED"
+QEMU=("${QEMU[@]/"file=$STALLED,"/"file=$STARVED,"}")
+login "$LOGS/login7.log" 1 --starve
+
 echo "=== The storage disk, without the keys"
 "$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }
 for text in keepsake still-here-after-the-reboot jimmys-own-words scratch-under-the-users-key; do
@@ -298,5 +308,5 @@ for text in keepsake still-here-after-the-reboot jimmys-own-words scratch-under-
         exit 1
     fi
 done
-echo "PASS: stop a system service from a console session with sudo, the password read by authd alone, and start it again through the authd swapped in; log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in; authd swapped and rolled back with a session logged in leaves it running, and a build that never becomes healthy is never given its names; a login on a disk stalled for over 5 s gets its shell, with authd never taken for hung"
+echo "PASS: stop a system service from a console session with sudo, the password read by authd alone, and start it again through the authd swapped in; log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in; authd swapped and rolled back with a session logged in leaves it running, and a build that never becomes healthy is never given its names; a login on a disk stalled for over 5 s gets its shell, and so does one on a machine so short of CPU that a password hash takes 6 s, with authd never taken for hung"
 exit 0

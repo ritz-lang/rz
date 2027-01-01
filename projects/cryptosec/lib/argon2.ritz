@@ -14,7 +14,9 @@
 #
 # The optional secret (K) keys the derivation and is not stored; an empty
 # span gives the unkeyed form. `Argon2Inputs.derive` fills a caller-sized
-# tag and `derive_key` the keyslot's 32-byte master key.
+# tag and `derive_key` the keyslot's 32-byte master key. A derivation is slow
+# by design: `derive_watched` is `derive` for a caller that has to show it is
+# alive meanwhile.
 
 import ritzlib.endian { endian_read_u64_le, endian_write_u32_le, endian_write_u64_le }
 import ritzlib.gvec { Vec, vec_zeroed }
@@ -38,6 +40,8 @@ const MAX_LANES: i64 = 16777215
 const MAX_FIELD: i64 = 4294967295
 # Each address block holds one pseudo-random word per segment index.
 const ADDRESSES_PER_BLOCK: i64 = 128
+# The most blocks filled, 1 MiB of them, between two signs of life.
+const BLOCKS_PER_SIGN: i64 = 1024
 # Above 64 bytes H' chains 64-byte BLAKE2b digests, the first 32 of each.
 const H_PRIME_DIRECT_MAX: i64 = 64
 const H_PRIME_WORD: i64 = 32
@@ -137,6 +141,20 @@ impl Argon2Params
     pub fn parallelism(self: @Argon2Params) -> u32
         self.lanes
 
+# Who is told, while a derivation runs, that it is still going.
+pub trait Progress
+    # Called before the work starts, at the start of each segment and after
+    # every 1 MiB filled within one: as often for one cost whatever the
+    # password, the salt and the secret are.
+    fn still_working(self: @&Self)
+
+# Nobody is waiting for a sign of life.
+pub struct Unwatched
+
+impl Progress for Unwatched
+    fn still_working(self: @&Unwatched)
+        pass
+
 # The secret inputs to a derivation. Each field is a view into the caller's
 # memory, which must outlive the call. An empty secret gives the unkeyed
 # form; empty associated data binds nothing extra into H0.
@@ -181,59 +199,8 @@ impl Argon2Inputs
     # every error.
     pub fn derive(self: @Argon2Inputs, params: @Argon2Params,
                   out: [u8]) -> Result<(), Argon2Error>
-        validate(self, params, out.len)?
-
-        let lanes: i64 = params.lanes as i64
-        let passes: i64 = params.passes as i64
-        let memory: i64 = params.memory_kib as i64
-        let blocks: i64 = SYNC_POINTS * lanes * (memory / (SYNC_POINTS * lanes))
-        let lane_len: i64 = blocks / lanes
-        let segment_len: i64 = lane_len / SYNC_POINTS
-
-        let h0: [64]u8 = compute_h0(self, params, out.len)?
-
-        var working: Argon2Memory = match Argon2Memory.new(blocks)
-            Some(m) => m
-            None => return Err(Argon2Error.AllocationFailed)
-
-        # Seed B[l][0] and B[l][1] with H'(H0 || j || l) for j = 0, 1.
-        var seed: [72]u8 = [0; 72]
-        for i in 0..64
-            seed[i] = h0[i]
-        var block_bytes: [1024]u8 = [0; 1024]
-        for lane in 0..lanes
-            endian_write_u32_le(@seed, 64, 0)
-            endian_write_u32_le(@seed, 68, lane as u32)
-            h_prime(@seed, @block_bytes)?
-            working.write_block_bytes(lane * lane_len, @block_bytes)
-            endian_write_u32_le(@seed, 64, 1)
-            h_prime(@seed, @block_bytes)?
-            working.write_block_bytes(lane * lane_len + 1, @block_bytes)
-
-        for round in 0..passes
-            for slice in 0..SYNC_POINTS
-                for lane in 0..lanes
-                    fill_segment(@&working, round, slice, lane, blocks, passes,
-                        lanes, lane_len, segment_len)
-
-        # Xor each lane's last block, then H' the result into `out`.
-        var final_block: [128]u64 = [0; 128]
-        for lane in 0..lanes
-            let last: [u64] = working.block(lane * lane_len + lane_len - 1)
-            for k in 0..BLOCK_WORDS
-                final_block[k] = final_block[k] ^ last[k]
-
-        var final_bytes: [1024]u8 = [0; 1024]
-        for k in 0..BLOCK_WORDS
-            endian_write_u64_le(@final_bytes, k * 8, final_block[k])
-        h_prime(@final_bytes, out)?
-
-        wipe_bytes(@h0)
-        wipe_bytes(@seed)
-        wipe_bytes(@block_bytes)
-        wipe_words(@final_block)
-        wipe_bytes(@final_bytes)
-        Ok(())
+        var nobody = Unwatched {}
+        derive_watched(self, params, out, @&nobody)
 
     # The 32-byte master key form: `derive` into a fresh tag, for the key the
     # FDE keyslot stores.
@@ -241,6 +208,65 @@ impl Argon2Inputs
         var tag: [32]u8 = [0; 32]
         self.derive(params, @tag)?
         Ok(tag)
+
+# `inputs.derive(params, out)`, telling `watcher` all through the work that it
+# goes on.
+pub fn derive_watched<W: Progress>(inputs: @Argon2Inputs, params: @Argon2Params, out: [u8],
+                                   watcher: @&W) -> Result<(), Argon2Error>
+    validate(inputs, params, out.len)?
+
+    watcher.still_working()
+    let lanes: i64 = params.lanes as i64
+    let passes: i64 = params.passes as i64
+    let memory: i64 = params.memory_kib as i64
+    let blocks: i64 = SYNC_POINTS * lanes * (memory / (SYNC_POINTS * lanes))
+    let lane_len: i64 = blocks / lanes
+    let segment_len: i64 = lane_len / SYNC_POINTS
+
+    let h0: [64]u8 = compute_h0(inputs, params, out.len)?
+
+    var working: Argon2Memory = match Argon2Memory.new(blocks)
+        Some(m) => m
+        None => return Err(Argon2Error.AllocationFailed)
+
+    # Seed B[l][0] and B[l][1] with H'(H0 || j || l) for j = 0, 1.
+    var seed: [72]u8 = [0; 72]
+    for i in 0..64
+        seed[i] = h0[i]
+    var block_bytes: [1024]u8 = [0; 1024]
+    for lane in 0..lanes
+        endian_write_u32_le(@seed, 64, 0)
+        endian_write_u32_le(@seed, 68, lane as u32)
+        h_prime(@seed, @block_bytes)?
+        working.write_block_bytes(lane * lane_len, @block_bytes)
+        endian_write_u32_le(@seed, 64, 1)
+        h_prime(@seed, @block_bytes)?
+        working.write_block_bytes(lane * lane_len + 1, @block_bytes)
+
+    for round in 0..passes
+        for slice in 0..SYNC_POINTS
+            for lane in 0..lanes
+                fill_segment(@&working, round, slice, lane, blocks, passes,
+                    lanes, lane_len, segment_len, watcher)
+
+    # Xor each lane's last block, then H' the result into `out`.
+    var final_block: [128]u64 = [0; 128]
+    for lane in 0..lanes
+        let last: [u64] = working.block(lane * lane_len + lane_len - 1)
+        for k in 0..BLOCK_WORDS
+            final_block[k] = final_block[k] ^ last[k]
+
+    var final_bytes: [1024]u8 = [0; 1024]
+    for k in 0..BLOCK_WORDS
+        endian_write_u64_le(@final_bytes, k * 8, final_block[k])
+    h_prime(@final_bytes, out)?
+
+    wipe_bytes(@h0)
+    wipe_bytes(@seed)
+    wipe_bytes(@block_bytes)
+    wipe_words(@final_block)
+    wipe_bytes(@final_bytes)
+    Ok(())
 
 # The working set: `blocks` blocks of BLOCK_WORDS words, zeroed on creation
 # and wiped when the derivation ends, on every path.
@@ -470,9 +496,9 @@ fn next_addresses(input_block: [u64], zero_block: [u64], address_block: [u64])
 
 # Fill one segment of one lane (RFC 9106 §3.4). `mem` is written in place;
 # the segment it reads from lanes already finished in this slice.
-fn fill_segment(mem: @&Argon2Memory, round: i64, slice: i64, lane: i64,
-                blocks: i64, passes: i64, lanes: i64,
-                lane_len: i64, segment_len: i64)
+fn fill_segment<W: Progress>(mem: @&Argon2Memory, round: i64, slice: i64, lane: i64,
+                             blocks: i64, passes: i64, lanes: i64,
+                             lane_len: i64, segment_len: i64, watcher: @&W)
     let data_independent: bool = round == 0 and slice < 2
 
     var input_block: [128]u64 = [0; 128]
@@ -498,6 +524,8 @@ fn fill_segment(mem: @&Argon2Memory, round: i64, slice: i64, lane: i64,
     var out_block: [128]u64 = [0; 128]
 
     for i in start..segment_len
+        if (i - start) % BLOCKS_PER_SIGN == 0
+            watcher.still_working()
         let pos: i64 = slice * segment_len + i
         var prev_index: i64 = pos - 1
         if pos == 0

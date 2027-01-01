@@ -6,6 +6,7 @@
                      [--homeless NAME] [--swap] -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --stall DRIVE -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT --starve -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a line at once). The session:
@@ -97,6 +98,14 @@ after the kernel says a request has waited DISK_WAITS's 2 s, which is past the
 3 s of unanswered Pings svcd calls a hang. Both logins get their shell, and
 svcd never says authd hung.
 
+With --starve, a wrong password is timed at full speed, and then the machine
+gets so little of the host's CPU that the same refusal's one Argon2id hash
+takes STARVED_HASH_S, past the 3 s of unanswered Pings svcd calls a hang. So
+starved, it refuses a wrong password and logs USER in, and svcd never says
+authd hung. A hash that still takes under STARVED_HASH_MIN_S, as when the
+host was busier at the timing, proves nothing: the refusal is asked for again
+with half the CPU or less, STARVE_TRIES times in all.
+
 Exit 0 when every step passed, 1 when one failed, 3 when QEMU could not be
 started.
 """
@@ -106,10 +115,12 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 
@@ -233,6 +244,15 @@ LOGIN_FAILED = b"login: authd could not complete the request"
 # Bytes a second: one request, then nothing for minutes.
 STALLED_BPS = 1
 MOVED_MS = re.compile(rb"its own dataset now, \d+ files moved in, (\d+) ms")
+# How long --starve makes one password hash take, and the least that proves
+# anything: svcd calls 3 s of unanswered Pings a hang.
+STARVED_HASH_S = 6.0
+STARVED_HASH_MIN_S = 4.0
+# With the refusal at full speed, fewer than the 5 in a row that lock a name
+# out (projects/authd/lib/throttle.ritz MAX_FAILURES).
+STARVE_TRIES = 3
+# The starved machine runs for a part of each period and is stopped the rest.
+STARVE_PERIOD_S = 0.1
 # What svcd says as it ends a service that answers no Ping.
 HUNG = b"[svcd] authd hung"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -885,6 +905,48 @@ class Session:
             print(f"the home's dataset took {moved.group(1).decode()} ms")
         return started.group(1).decode()
 
+    def refusal(self) -> float | None:
+        """How long one Argon2id hash took authd: a wrong password's refusal
+        less the delay it ends with. None when no refusal came."""
+        entered = self.answer(self.user, "wrong-password")
+        out = self.con.expect_first([REFUSAL, LOGIN_FAILED, HUNG], self.timeout)
+        took = time.monotonic() - (entered or 0.0) - REJECT_DELAY
+        if not self.check(entered is not None and out is not None and out[0] == 0,
+                          "a wrong password is refused, and nothing worse", self.con.buf):
+            return None
+        return took if self.expect(LOGIN_PROMPT) is not None else None
+
+    def run_starved(self, qemu_pid: int) -> int:
+        """USER in and out, the machine starved of CPU from a wrong password
+        before the login until its prompt."""
+        out = self.expect(LOGIN_PROMPT)
+        if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
+            return 1
+        if LEASED not in self.con.seen:
+            self.expect(LEASED)
+        full_speed = self.refusal()
+        if full_speed is None:
+            return 1
+        share = min(1.0, max(full_speed, 0.01) / STARVED_HASH_S)
+        job = None
+        for _ in range(STARVE_TRIES):
+            with Starved(qemu_pid, share):
+                starved = self.refusal()
+                if starved is None:
+                    return 1
+                print(f"one hash took {starved:.1f} s on {share:.1%} of the CPU, "
+                      f"{full_speed:.1f} s on all of it")
+                if starved >= STARVED_HASH_MIN_S:
+                    job = self.log_in(self.user, MADE)
+                    break
+            share *= min(0.5, starved / STARVED_HASH_S)
+        self.check(starved >= STARVED_HASH_MIN_S,
+                   f"the starved hash took at least {STARVED_HASH_MIN_S:.0f} s")
+        self.check(HUNG not in self.con.seen, "svcd never takes authd for hung", self.con.seen)
+        if job is None or not self.log_out(job):
+            return 1
+        return 1 if self.failed else 0
+
     def log_out(self, number: str) -> bool:
         """`exit`: the key is wiped, the home locks, and `login: ` is back
         (True)."""
@@ -907,6 +969,34 @@ class Session:
             return False
         out = self.expect(LOGIN_PROMPT)
         return self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
+
+
+class Starved:
+    """While entered, the process `pid` runs for `share` of the time."""
+
+    def __init__(self, pid: int, share: float):
+        self.pid = pid
+        self.run_s = STARVE_PERIOD_S * share
+        self.over = threading.Event()
+        self.thread = threading.Thread(target=self._starve, daemon=True)
+
+    def _starve(self) -> None:
+        try:
+            while not self.over.is_set():
+                os.kill(self.pid, signal.SIGSTOP)
+                self.over.wait(STARVE_PERIOD_S - self.run_s)
+                os.kill(self.pid, signal.SIGCONT)
+                time.sleep(self.run_s)
+        except ProcessLookupError:
+            pass        # QEMU is gone, and the console says so
+
+    def __enter__(self) -> "Starved":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.over.set()
+        self.thread.join()
 
 
 def set_disk_bps(qmp: Qmp, drive: str, bps: int) -> None:
@@ -939,6 +1029,8 @@ def main(argv: list[str]) -> int:
                         help="swap authd while USER is logged in (tools/authd_swap_files.sh)")
     parser.add_argument("--stall", metavar="DRIVE",
                         help="stall the QEMU drive DRIVE, the storage disk, under each login")
+    parser.add_argument("--starve", action="store_true",
+                        help="starve the machine of CPU under a refusal and a login")
     parser.add_argument("--elevate", metavar="SERVICE",
                         help="a running system service USER stops with sudo before logging out")
     opts = parser.parse_args(argv[:split])
@@ -953,6 +1045,20 @@ def main(argv: list[str]) -> int:
     def drive(con: Console) -> int:
         return session(con).run_locked(opts.locked) if opts.locked else session(con).run()
 
+    if opts.starve:
+        with tempfile.TemporaryDirectory(prefix="rz_login_pid_") as pid_dir:
+            pid_path = os.path.join(pid_dir, "qemu.pid")
+
+            def drive_starved(con: Console) -> int:
+                # Written before the machine starts, so before its first byte.
+                out = con.expect(b"\n", opts.timeout)
+                if out is None:
+                    print("FAIL: the machine never said anything")
+                    return 1
+                with open(pid_path, encoding="ascii") as pid_file:
+                    return session(con).run_starved(int(pid_file.read()))
+
+            return with_console(opts.log, [*qemu, "-pidfile", pid_path], drive_starved)
     if not opts.stall:
         return with_console(opts.log, qemu, drive)
     # Under /tmp, as the console's socket is.

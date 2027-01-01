@@ -5,13 +5,14 @@ import ritzlib.span { Bytes }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
-import cryptosec.argon2 { Argon2Params }
+import cryptosec.argon2 { Argon2Params, Unwatched }
 import cryptosec.sealed_box { seal_to, open_sealed }
 import cryptosec.x25519 { X25519PublicKey, X25519Secret }
 
 import lib.account { AccountId }
-import lib.keys { KeyError, KeyFormatError, KeyRecord, KeySlot, SealNonces, SealedKeys }
+import lib.keys { KeyError, KeyFormatError, KeyRecord, KeySlot, SealNonces, SealedKeys, Sealing }
 import lib.keys { UserKeys, encode_public_key, parse_public_key, parse_sealed_keys }
+import lib.keys { open_keys, open_sealed_keys, seal_keys }
 
 const ACCOUNT: u32 = 1000
 const SECRET: StrView = "correct horse"
@@ -29,8 +30,12 @@ fn keys_of(private: u8, home: u8) -> UserKeys
 
 [[test_helper]]
 fn sealed(keys: @UserKeys, secret: StrView, slot: KeySlot) -> SealedKeys
-    let fresh = SealNonces { salt: [7; 16], nonce: [9; 12] }
-    match keys.seal(secret.as_bytes(), slot, account(ACCOUNT), fresh, @cheap())
+    var nobody = Unwatched {}
+    let sealing = Sealing {
+        slot: slot, account: account(ACCOUNT),
+        fresh: SealNonces { salt: [7; 16], nonce: [9; 12] }, params: cheap(),
+    }
+    match seal_keys(keys, secret.as_bytes(), @sealing, @&nobody)
         Ok(s) => s
         Err(_) =>
             assert false, "the keys seal"
@@ -52,9 +57,10 @@ fn same_keys(keys: @UserKeys, other: @UserKeys) -> bool
 
 [[test]]
 fn test_keys_open_with_the_secret_that_sealed_them() -> i32
+    var nobody = Unwatched {}
     let keys = keys_of(1, 2)
     let copy = sealed(@keys, SECRET, KeySlot.Password)
-    match copy.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT))
+    match open_sealed_keys(@copy, SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT), @&nobody)
         Ok(opened) =>
             assert same_keys(@keys, @opened), "the same keys come back"
         Err(_) =>
@@ -63,9 +69,11 @@ fn test_keys_open_with_the_secret_that_sealed_them() -> i32
 
 [[test]]
 fn test_keys_refuse_a_wrong_secret() -> i32
+    var nobody = Unwatched {}
     let keys = keys_of(1, 2)
     let copy = sealed(@keys, SECRET, KeySlot.Password)
-    match copy.open("Correct horse".as_bytes(), KeySlot.Password, account(ACCOUNT))
+    match open_sealed_keys(@copy, "Correct horse".as_bytes(), KeySlot.Password, account(ACCOUNT),
+                           @&nobody)
         Ok(_) =>
             assert false, "another secret opens nothing"
         Err(e) =>
@@ -81,11 +89,14 @@ fn test_keys_refuse_a_wrong_secret() -> i32
 
 [[test]]
 fn test_keys_copy_is_bound_to_its_account_and_slot() -> i32
+    var nobody = Unwatched {}
     let keys = keys_of(1, 2)
     let copy = sealed(@keys, SECRET, KeySlot.Password)
-    let elsewhere = copy.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT + 1))
+    let elsewhere = open_sealed_keys(@copy, SECRET.as_bytes(), KeySlot.Password,
+                                     account(ACCOUNT + 1), @&nobody)
     assert elsewhere.is_err(), "another account's copy does not open"
-    let other_slot = copy.open(SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+    let other_slot = open_sealed_keys(@copy, SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT),
+                                      @&nobody)
     assert other_slot.is_err(), "a password copy does not open as a recovery copy"
     0
 
@@ -100,6 +111,7 @@ fn test_keys_public_half_comes_from_the_private_half() -> i32
 
 [[test]]
 fn test_sealed_keys_stored_form_round_trips() -> i32
+    var nobody = Unwatched {}
     let keys = keys_of(5, 6)
     let copy = sealed(@keys, SECRET, KeySlot.Recovery)
     let text: String = copy.encode()
@@ -108,7 +120,8 @@ fn test_sealed_keys_stored_form_round_trips() -> i32
         Ok(back) =>
             let again: String = back.encode()
             assert again.as_view().eq(text.as_view()), "the same text"
-            match back.open(SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+            match open_sealed_keys(@back, SECRET.as_bytes(), KeySlot.Recovery, account(ACCOUNT),
+                                   @&nobody)
                 Ok(opened) =>
                     assert same_keys(@keys, @opened), "and it opens"
                 Err(_) =>
@@ -144,21 +157,23 @@ fn test_sealed_keys_parse_refuses_each_bad_field() -> i32
 
 [[test]]
 fn test_key_record_opens_either_copy_and_checks_the_public_half() -> i32
+    var nobody = Unwatched {}
     let keys = keys_of(1, 2)
     var record = KeyRecord {
         public: keys.public(),
         by_password: sealed(@keys, SECRET, KeySlot.Password),
         by_recovery: sealed(@keys, "the code", KeySlot.Recovery),
     }
-    match record.open("the code".as_bytes(), KeySlot.Recovery, account(ACCOUNT))
+    match open_keys(@record, "the code".as_bytes(), KeySlot.Recovery, account(ACCOUNT), @&nobody)
         Ok(opened) =>
             assert same_keys(@keys, @opened), "the recovery copy"
         Err(_) =>
             assert false, "the code opens its copy"
-    let crossed = record.open("the code".as_bytes(), KeySlot.Password, account(ACCOUNT))
+    let crossed = open_keys(@record, "the code".as_bytes(), KeySlot.Password, account(ACCOUNT),
+                            @&nobody)
     assert crossed.is_err(), "not the password copy"
     record.public = keys_of(3, 2).public()
-    match record.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT))
+    match open_keys(@record, SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT), @&nobody)
         Ok(_) =>
             assert false, "a swapped public key is caught"
         Err(e) =>
@@ -202,6 +217,7 @@ fn test_public_key_stored_form_round_trips() -> i32
 # with the private key the member's password unseals, and with no other.
 [[test]]
 fn test_keys_published_public_key_receives_a_share_key_the_password_opens() -> i32
+    var nobody = Unwatched {}
     let jimmy = keys_of(1, 2)
     let jimmys_public: X25519PublicKey = jimmy.public()
     let published: String = encode_public_key(@jimmys_public)
@@ -219,7 +235,8 @@ fn test_keys_published_public_key_receives_a_share_key_the_password_opens() -> i
         Err(_) =>
             assert false, "the share key seals to the published key"
     let copy = sealed(@jimmy, SECRET, KeySlot.Password)
-    let opened: UserKeys = match copy.open(SECRET.as_bytes(), KeySlot.Password, account(ACCOUNT))
+    let opened: UserKeys = match open_sealed_keys(@copy, SECRET.as_bytes(), KeySlot.Password,
+                                                  account(ACCOUNT), @&nobody)
         Ok(k) => k
         Err(_) =>
             assert false, "the password opens the account's keys"

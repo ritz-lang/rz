@@ -53,16 +53,16 @@ import ritzlib.service_conn { AppliedIds, applied_ids_new }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import cryptosec.argon2 { Argon2Error, Argon2Params }
+import cryptosec.argon2 { Argon2Error, Argon2Params, Progress }
 import cryptosec.fde_recovery { RECOVERY_SECRET_BYTES, RecoveryCode, RecoveryError }
 import cryptosec.x25519 { X25519PublicKey }
 
 import lib.account { Account, AccountId, Bundle, Grant, HomeKind, NameError, check_display_name }
 import lib.account { check_name, check_phrase }
 import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNonces, SealedKeys }
-import lib.keys { UserKeys }
+import lib.keys { Sealing, UserKeys, open_keys, seal_keys }
 import lib.login_env { home_of }
-import lib.password { PasswordHash }
+import lib.password { PasswordHash, hash_password, password_matches }
 import lib.run_state { MAX_RUN_SESSIONS, RunSession, RunState }
 import lib.store { AccountStore, Saved, StoreError }
 import lib.throttle { FAILURE_WINDOW_MS, NameFailures, Throttle }
@@ -88,8 +88,8 @@ pub trait Host
     # Milliseconds on a clock that never goes back.
     fn now_ms(self: @&Self) -> i64
     fn sleep_ms(self: @&Self, ms: i64)
-    # A request goes on: called before each Argon2id hash, the slow step of
-    # most, for a host whose supervisor ends a service that falls silent.
+    # A request goes on: called all through each Argon2id hash, the slow step
+    # of most, for a host whose supervisor ends a service that falls silent.
     fn still_working(self: @&Self)
     # Fill `out` with random bytes fit for a key.
     fn fill_random(self: @&Self, out: [u8]) -> Result<(), Errno>
@@ -235,6 +235,16 @@ struct Secrets
     hash: PasswordHash
     keys: KeyRecord
 
+# An account whose password is being checked.
+struct Known
+    id: AccountId
+    hash: PasswordHash
+
+# An account whose keys are being opened.
+struct Sealed
+    id: AccountId
+    keys: KeyRecord
+
 # The service: the store, the cost new hashes are made at, and what it
 # remembers between requests.
 pub struct Authd<H: Host>
@@ -258,6 +268,12 @@ pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) ->
         applied: applied_ids_new(),
     }
 
+# Every hash authd makes is watched by the service itself, which passes each
+# sign of life to its host.
+impl<H: Host> Progress for Authd<H>
+    fn still_working(self: @&Authd<H>)
+        self.host.still_working()
+
 impl<H: Host> Authd<H>
     # The accounts, to read.
     pub fn store(self: @Authd<H>) -> @AccountStore
@@ -274,9 +290,11 @@ impl<H: Host> Authd<H>
         if self.throttle.is_locked(name, now)
             self.host.sleep_ms(REJECT_DELAY_MS)
             return Verdict.Throttled
-        self.host.still_working()
-        let found: Option<AccountId> = match self.store.find(name)
-            Some(a) => if a.hash.matches(password) then Some(a.id) else None
+        let known: Option<Known> = match self.store.find(name)
+            Some(a) => Some(Known { id: a.id, hash: a.hash })
+            None => None
+        let found: Option<AccountId> = match known
+            Some(k) => if password_matches(@k.hash, password, self) then Some(k.id) else None
             None => self.decoy_refusal(password)
         match found
             Some(id) =>
@@ -583,8 +601,7 @@ impl<H: Host> Authd<H>
         let record: KeyRecord = match self.store.by_id(account)
             Some(a) => a.keys
             None => return Err(AuthError.Rejected)
-        self.host.still_working()
-        match record.open(password.as_bytes(), KeySlot.Password, account)
+        match open_keys(@record, password.as_bytes(), KeySlot.Password, account, self)
             Ok(keys) => Ok(keys)
             Err(e) => Err(AuthError.Keys(e))
 
@@ -597,7 +614,6 @@ impl<H: Host> Authd<H>
         match self.session_name(job)
             Some(name) => self.verify(name.as_view(), password)
             None =>
-                self.host.still_working()
                 self.decoy_refusal(password)
                 self.host.sleep_ms(REJECT_DELAY_MS)
                 Verdict.Rejected
@@ -640,10 +656,12 @@ impl<H: Host> Authd<H>
             Err(e) => return Err(AuthError.BadRecoveryCode(e))
         if new.is_empty()
             return Err(AuthError.EmptyPassword)
-        self.host.still_working()
-        let opened: Option<UserKeys> = match self.store.find(name)
-            Some(a) =>
-                match a.keys.open(typed.secret(), KeySlot.Recovery, a.id)
+        let sealed: Option<Sealed> = match self.store.find(name)
+            Some(a) => Some(Sealed { id: a.id, keys: a.keys })
+            None => None
+        let opened: Option<UserKeys> = match sealed
+            Some(s) =>
+                match open_keys(@s.keys, typed.secret(), KeySlot.Recovery, s.id, self)
                     Ok(keys) => Some(keys)
                     Err(_) => None
             None => self.decoy_keys(code)
@@ -696,14 +714,16 @@ impl<H: Host> Authd<H>
     # No account, after the same Argon2id work a real account's check
     # costs: an unknown name answers no sooner than a wrong password. The
     # decoy opens nothing, whatever it says.
-    fn decoy_refusal(self: @Authd<H>, password: StrView) -> Option<AccountId>
-        match self.decoy.matches(password)
+    fn decoy_refusal(self: @&Authd<H>, password: StrView) -> Option<AccountId>
+        let decoy: PasswordHash = self.decoy
+        match password_matches(@decoy, password, self)
             true => None
             false => None
 
     # No keys, after the Argon2id work opening a real account's would cost.
-    fn decoy_keys(self: @Authd<H>, code: StrView) -> Option<UserKeys>
-        match self.decoy.matches(code)
+    fn decoy_keys(self: @&Authd<H>, code: StrView) -> Option<UserKeys>
+        let decoy: PasswordHash = self.decoy
+        match password_matches(@decoy, code, self)
             true => None
             false => None
 
@@ -810,8 +830,8 @@ impl<H: Host> Authd<H>
         var fresh = SealNonces { salt: [0; KEY_SALT_LEN], nonce: [0; NONCE_LEN] }
         self.fill(@fresh.salt)?
         self.fill(@fresh.nonce)?
-        self.host.still_working()
-        match keys.seal(secret, slot, account, fresh, @self.params)
+        let sealing = Sealing { slot: slot, account: account, fresh: fresh, params: self.params }
+        match seal_keys(keys, secret, @sealing, self)
             Ok(s) => Ok(s)
             Err(e) => Err(AuthError.Keys(e))
 
@@ -843,8 +863,8 @@ impl<H: Host> Authd<H>
             return Err(AuthError.EmptyPassword)
         var salt: [16]u8 = [0; 16]
         self.fill(@salt)?
-        self.host.still_working()
-        match PasswordHash.new(password, salt, @self.params)
+        let params: Argon2Params = self.params
+        match hash_password(password, salt, @params, self)
             Ok(h) => Ok(h)
             Err(e) => Err(AuthError.Hash(e))
 

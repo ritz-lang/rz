@@ -21,7 +21,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import cryptosec.argon2 { Argon2Error, Argon2Inputs, Argon2Params }
+import cryptosec.argon2 { Argon2Error, Argon2Inputs, Argon2Params, Progress, derive_watched }
 import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.x25519 { X25519PublicKey, X25519Secret }
@@ -123,31 +123,39 @@ impl UserKeys
     pub fn public(self: @UserKeys) -> X25519PublicKey
         self.private.public()
 
-    # The keys sealed under `secret`, as `slot` of `account`'s copies, with a
-    # key Argon2id derives from `secret` and the fresh salt at `params`.
-    pub fn seal(self: @UserKeys, secret: [u8], slot: KeySlot, account: AccountId,
-                fresh: SealNonces, params: @Argon2Params) -> Result<SealedKeys, KeyError>
-        var copy = SealedKeys.empty()
-        copy.params = *params
-        copy.salt = fresh.salt
-        copy.nonce = fresh.nonce
-        let kek: Kek = derive_kek(secret, @copy.salt, params)?
-        var plain = Plaintext { bytes: [0; SEALED_LEN] }
-        let all: [u8] = @plain.bytes
-        all.slice(0, KEY_LEN).copy_from(@self.private.scalar)
-        all.slice(KEY_LEN, SEALED_LEN).copy_from(@self.home.key)
-        let aead = ChaCha20Poly1305.new(kek.key)
-        let aad: [AAD_LEN]u8 = associated_data(slot, account)
-        match aead.seal(copy.nonce, @aad, @plain.bytes, @copy.sealed)
-            Ok(tag) => copy.tag = tag
-            Err(e) => return Err(KeyError.Cipher(e))
-        Ok(copy)
+# `keys` sealed under `secret` as `sealing` says, with a key Argon2id derives
+# from `secret` and the fresh salt; signs of life go to `watcher` while it
+# does.
+pub fn seal_keys<W: Progress>(keys: @UserKeys, secret: [u8], sealing: @Sealing,
+                              watcher: @&W) -> Result<SealedKeys, KeyError>
+    var copy = SealedKeys.empty()
+    copy.params = sealing.params
+    copy.salt = sealing.fresh.salt
+    copy.nonce = sealing.fresh.nonce
+    let kek: Kek = derive_kek(secret, @copy.salt, @copy.params, watcher)?
+    var plain = Plaintext { bytes: [0; SEALED_LEN] }
+    let all: [u8] = @plain.bytes
+    all.slice(0, KEY_LEN).copy_from(@keys.private.scalar)
+    all.slice(KEY_LEN, SEALED_LEN).copy_from(@keys.home.key)
+    let aead = ChaCha20Poly1305.new(kek.key)
+    let aad: [AAD_LEN]u8 = associated_data(sealing.slot, sealing.account)
+    match aead.seal(copy.nonce, @aad, @plain.bytes, @copy.sealed)
+        Ok(tag) => copy.tag = tag
+        Err(e) => return Err(KeyError.Cipher(e))
+    Ok(copy)
 
 # The random bytes one sealing needs, fresh from the caller's CSPRNG: a new
 # salt makes a new wrapping key, so the nonce never repeats under one.
 pub struct SealNonces
     salt: [KEY_SALT_LEN]u8
     nonce: [NONCE_LEN]u8
+
+# Which copy of whose keys a sealing makes, and the cost of opening it.
+pub struct Sealing
+    slot: KeySlot
+    account: AccountId
+    fresh: SealNonces
+    params: Argon2Params
 
 # The plaintext a copy seals: the private scalar, then the home key. Wiped
 # when it is dropped.
@@ -188,24 +196,6 @@ impl SealedKeys
             tag: [0; AEAD_TAG_LEN],
         }
 
-    # The keys, opened with `secret` as `slot` of `account`'s copies.
-    # Err(WrongSecret) for any other secret, slot or account, and for a copy
-    # that was altered; nothing is returned then.
-    pub fn open(self: @SealedKeys, secret: [u8], slot: KeySlot,
-                account: AccountId) -> Result<UserKeys, KeyError>
-        let kek: Kek = derive_kek(secret, @self.salt, @self.params)?
-        let aead = ChaCha20Poly1305.new(kek.key)
-        var plain = Plaintext { bytes: [0; SEALED_LEN] }
-        let aad: [AAD_LEN]u8 = associated_data(slot, account)
-        match aead.open(self.nonce, @aad, @self.sealed, self.tag, @plain.bytes)
-            Ok(_) => pass
-            Err(_) => return Err(KeyError.WrongSecret)
-        var keys = UserKeys.zeroed()
-        let all: [u8] = @plain.bytes
-        keys.private_bytes().copy_from(all.slice(0, KEY_LEN))
-        keys.home_bytes().copy_from(all.slice(KEY_LEN, SEALED_LEN))
-        Ok(keys)
-
     # The stored form.
     pub fn encode(self: @SealedKeys) -> String
         var out: String = render_cost(@self.params)
@@ -219,6 +209,26 @@ impl SealedKeys
         format_into(@&out, "${salt.as_view()}${nonce.as_view()}${sealed.as_view()}")
         out
 
+# The keys `copy` holds, opened with `secret` as `slot` of `account`'s copies,
+# with signs of life to `watcher` while the secret is hashed.
+# Err(WrongSecret) for any other secret, slot or account, and for a copy
+# that was altered; nothing is returned then.
+pub fn open_sealed_keys<W: Progress>(copy: @SealedKeys, secret: [u8], slot: KeySlot,
+                                     account: AccountId,
+                                     watcher: @&W) -> Result<UserKeys, KeyError>
+    let kek: Kek = derive_kek(secret, @copy.salt, @copy.params, watcher)?
+    let aead = ChaCha20Poly1305.new(kek.key)
+    var plain = Plaintext { bytes: [0; SEALED_LEN] }
+    let aad: [AAD_LEN]u8 = associated_data(slot, account)
+    match aead.open(copy.nonce, @aad, @copy.sealed, copy.tag, @plain.bytes)
+        Ok(_) => pass
+        Err(_) => return Err(KeyError.WrongSecret)
+    var keys = UserKeys.zeroed()
+    let all: [u8] = @plain.bytes
+    keys.private_bytes().copy_from(all.slice(0, KEY_LEN))
+    keys.home_bytes().copy_from(all.slice(KEY_LEN, SEALED_LEN))
+    Ok(keys)
+
 # What authd stores of an account's keys: the public half, and the private
 # key and home key sealed under the password and under the recovery code.
 pub struct KeyRecord
@@ -226,23 +236,20 @@ pub struct KeyRecord
     by_password: SealedKeys
     by_recovery: SealedKeys
 
-impl KeyRecord
-    # The keys, opened with `secret` from the copy `slot` names.
-    # Err(WrongSecret) as SealedKeys.open; Err(NotThePublicHalf) when the
-    # opened private key is not the stored public key's, and the keys are
-    # wiped then.
-    pub fn open(self: @KeyRecord, secret: [u8], slot: KeySlot,
-                account: AccountId) -> Result<UserKeys, KeyError>
-        let copy: @SealedKeys = match slot
-            Password => @self.by_password
-            Recovery => @self.by_recovery
-        let keys: UserKeys = copy.open(secret, slot, account)?
-        let derived: [KEY_LEN]u8 = keys.public().to_bytes()
-        let stored: [KEY_LEN]u8 = self.public.to_bytes()
-        if not strview_from_bytes(@derived).eq(strview_from_bytes(@stored))
-            return Err(KeyError.NotThePublicHalf)
-        Ok(keys)
-
+# The keys `record` holds, opened with `secret` from the copy `slot` names, as
+# open_sealed_keys does. Err(NotThePublicHalf) when the opened private key is
+# not the stored public key's, and the keys are wiped then.
+pub fn open_keys<W: Progress>(record: @KeyRecord, secret: [u8], slot: KeySlot,
+                              account: AccountId, watcher: @&W) -> Result<UserKeys, KeyError>
+    let copy: @SealedKeys = match slot
+        Password => @record.by_password
+        Recovery => @record.by_recovery
+    let keys: UserKeys = open_sealed_keys(copy, secret, slot, account, watcher)?
+    let derived: [KEY_LEN]u8 = keys.public().to_bytes()
+    let stored: [KEY_LEN]u8 = record.public.to_bytes()
+    if not strview_from_bytes(@derived).eq(strview_from_bytes(@stored))
+        return Err(KeyError.NotThePublicHalf)
+    Ok(keys)
 
 # A sealed copy from its stored form.
 pub fn parse_sealed_keys(text: StrView) -> Result<SealedKeys, KeyFormatError>
@@ -294,10 +301,11 @@ fn decodes_exactly(out: [u8], text: StrView) -> bool
         Err(_) => false
 
 # The wrapping key `secret` derives under `salt` at `params`.
-fn derive_kek(secret: [u8], salt: [u8], params: @Argon2Params) -> Result<Kek, KeyError>
+fn derive_kek<W: Progress>(secret: [u8], salt: [u8], params: @Argon2Params,
+                           watcher: @&W) -> Result<Kek, KeyError>
     var kek = Kek { key: [0; KEY_LEN] }
     let inputs = Argon2Inputs.new(secret, salt)
-    match inputs.derive(params, @kek.key)
+    match derive_watched(@inputs, params, @kek.key, watcher)
         Ok(_) => Ok(kek)
         Err(e) => Err(KeyError.Derivation(e))
 
