@@ -227,6 +227,18 @@ def test_a_cpu_that_blocks_or_returns_to_user_serves_its_mailbox():
     assert "sched_user_irq_end()" in served and "from_process(frame.cs)" in served
 
 
+def test_a_tick_takes_no_lock_for_a_process_nobody_profiles():
+    """Every CPU ticks. One lock they all took there stopped a 96-CPU guest
+    on 24 host CPUs: each hand-over waited for the next vCPU to be run."""
+    sampler = _code(SRC / "prof" / "sampler.ritz")
+    take = _body(sampler, "take_sample")
+    assert take.index("pid != atomic_load(@g_prof_target)") < take.index("return") < take.index("spin_lock(")
+    for name, value in (("prof_start", "target"), ("prof_stop", "0")):
+        body = _body(sampler, name)
+        store = body.index(f"atomic_store(@g_prof_target, {value})")
+        assert body.index("spin_lock(") < store < body.index("spin_unlock(")
+
+
 def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     """#4220's AP-call IPI and CPU-local device interrupts need a live AP.
 

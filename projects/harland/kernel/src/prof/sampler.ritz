@@ -2,7 +2,8 @@
 # ProfStart, ProfStop and ProfDrain syscalls (syscall/runtime/prof.ritz,
 # docs/PROFILING.md).
 #
-# One prof_abi Session for the whole machine, behind a leaf spinlock. Each
+# One prof_abi Session for the whole machine, behind a leaf spinlock that
+# only the sampled process's ticks and the three syscalls take. Each
 # sample is what an interrupt found running: the timer tick's on every CPU,
 # or, where CPUID leaf 0xA reports a core-cycles counter, the overflow
 # interrupt (PMI) of counter 0, which fires every PMU_PERIOD cycles the CPU
@@ -54,6 +55,11 @@ var g_prof: Session
 var g_prof_lock: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0]
 }
+# The pid a running session samples, 0 for none (an atomic word). Every CPU
+# reads it at every tick and takes the lock only for that process: a lock
+# all CPUs take a hundred times a second holds them all up once the host
+# runs fewer vCPUs than the guest has.
+var g_prof_target: u64
 # Whether each CPU's counter should be armed (1) or not (0), and whether it
 # is: a CPU's own entry is written only by that CPU.
 var g_pmu_want: u64
@@ -89,7 +95,7 @@ fn user_caller(rbp: u64) -> u64
 # Offer the session what this CPU interrupted.
 fn take_sample(kind: SampleKind, rip: u64, rbp: u64, user: bool)
     let pid: u64 = proc_current_pid()
-    if pid == 0
+    if pid == 0 or pid != atomic_load(@g_prof_target)
         return
     let caller: u64 = if user then user_caller(rbp) else 0
     let s = Sample {
@@ -184,6 +190,8 @@ pub fn prof_start(pid: u64) -> Result<SampleKind, ProfError>
                 None => pass
             let g: SpinGuard = spin_lock(@g_prof_lock)
             let started: Result<(), SessionError> = g_prof.start(me as u32, target as u32, kind)
+            if started.is_ok()
+                atomic_store(@g_prof_target, target)
             spin_unlock(@g_prof_lock, g)
             match started
                 Ok(_) =>
@@ -198,6 +206,8 @@ pub fn prof_stop() -> Result<u64, ProfError>
     let me: u64 = proc_current_pid()
     let g: SpinGuard = spin_lock(@g_prof_lock)
     let stopped: Result<u64, SessionError> = g_prof.stop(me as u32)
+    if stopped.is_ok()
+        atomic_store(@g_prof_target, 0)
     spin_unlock(@g_prof_lock, g)
     match stopped
         Ok(dropped) =>
