@@ -272,6 +272,8 @@ PRIVATE_ASYNC_CALLERS = {
     # The generated future is unspellable, so it is held untyped.
     "bare": ("import a\n\nfn main() -> i32\n    var f = fetch(41)\n    0\n",
              "4:13"),
+    "boxed": ("import a\nimport ritzlib.async.boxed\n\nfn main() -> i32\n    let b = box_future(fetch(41))\n"
+              "    await b.finish()\n", "5:24"),
 }
 
 

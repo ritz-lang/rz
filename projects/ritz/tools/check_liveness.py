@@ -68,6 +68,8 @@ EXTERNAL_DIRS = ("", "tools", "scripts")
 # with the reason it stays.  An entry that gains a production importer is
 # reported, so this list cannot outlive its reasons.
 RITZLIB_ALLOWLIST = {
+    "async/boxed.ritz": "BoxFuture, the public heap-held future; its tests and "
+                        "docs name it, no program yet",
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",

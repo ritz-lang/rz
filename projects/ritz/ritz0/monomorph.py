@@ -1270,7 +1270,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             generic_def.attrs,
             type_params=[],  # Specialized: no type parameters
             is_async=generic_def.is_async,  # Preserve async
-            is_pub=generic_def.is_pub  # Preserve visibility
+            is_pub=generic_def.is_pub,  # Preserve visibility
+            boxes_future=generic_def.boxes_future
         )
         # Mark as monomorphized - these should be emitted locally in each consuming module
         # Don't preserve source_file so _should_emit_body returns True
@@ -1337,7 +1338,8 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             fn.attrs,
             type_params=[],  # Specialized: no type parameters
             is_async=fn.is_async,  # Preserve async
-            is_pub=fn.is_pub  # Preserve visibility
+            is_pub=fn.is_pub,  # Preserve visibility
+            boxes_future=fn.boxes_future
         )
         # Mark as monomorphized - emit locally in each consuming module
         # Don't preserve source_file so _should_emit_body returns True

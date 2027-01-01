@@ -46,6 +46,10 @@ ROWS = {
                     "async fn go(x: i32) -> i32\n    await ready(x)\n\n" + _MAIN),
     # `await` in a sync fn: the emitter's poll loop.  Already located.
     "sync_await": _FETCH + "fn main() -> i32\n    await fetch(3)\n",
+    # The constructor's own exit, where an argument it owns has a drop.
+    "a_by_value_argument_with_a_drop": (
+        "struct Guard\n    id: i32\n\nimpl Drop for Guard\n    fn drop(self: @&Guard)\n        pass\n\n"
+        "async fn go(g: Guard) -> i32\n    g.id\n\n" + _MAIN),
 }
 
 

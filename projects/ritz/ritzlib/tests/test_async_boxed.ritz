@@ -1,0 +1,93 @@
+# test_async_boxed: futures on the heap, kept in a struct and a Vec, awaited
+# by themselves and run as tasks.
+
+import ritzlib.async.boxed { BoxFuture, box_future }
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.time { duration_ms }
+
+var g_dropped: i32 = 0
+
+struct Guard
+    id: i32
+
+impl Drop for Guard
+    fn drop(self: @&Guard)
+        g_dropped += self.id
+
+async fn square(n: i32) -> i32
+    await pause(duration_ms(1))
+    n * n
+
+async fn guarded(g: Guard) -> i32
+    let inner: Guard = Guard { id: 10 }
+    await pause(duration_ms(1))
+    g.id + inner.id
+
+async fn named(id: i32) -> Guard
+    Guard { id: id }
+
+# 1 + 2 + .. + n, each call's future in a box of the one before.
+async fn sum_to(n: i32) -> i32
+    if n == 0
+        return 0
+    let rest: BoxFuture<i32> = box_future(sum_to(n - 1))
+    n + await rest.finish()
+
+struct Job
+    id: i32
+    work: BoxFuture<i32>
+
+[[test]]
+fn test_a_box_gives_its_futures_result() -> i32
+    let b: BoxFuture<i32> = box_future(square(7))
+    assert b.valid(), "the heap had room"
+    assert await b.finish() == 49
+    0
+
+[[test]]
+fn test_an_async_fn_awaits_itself_through_a_box() -> i32
+    assert await sum_to(200) == 20100
+    0
+
+[[test]]
+fn test_a_struct_holds_a_box() -> i32
+    let job: Job = Job { id: 3, work: box_future(square(5)) }
+    let id: i32 = job.id
+    assert await job.work.finish() + id == 28
+    0
+
+[[test]]
+fn test_a_vec_of_boxes_runs_as_tasks() -> i32
+    var rt: Runtime = Runtime.new()
+    var boxes: Vec<BoxFuture<i32>> = vec_new()
+    for n in 1..5
+        boxes.push(box_future(square(n as i32)))
+    for i in 0..boxes.len()
+        rt.spawn(boxes[i].future())
+    assert rt.run_spawned().is_ok(), "every task ran to its end"
+    var total: i32 = 0
+    while boxes.len() > 0
+        let b: BoxFuture<i32> = boxes.pop()
+        total += await b.finish()
+    assert total == 30, "1 + 4 + 9 + 16"
+    0
+
+[[test]]
+fn test_a_box_drops_what_its_future_holds_once() -> i32
+    g_dropped = 0
+    if true
+        var unpolled: BoxFuture<i32> = box_future(guarded(Guard { id: 1 }))
+    assert g_dropped == 1, "never polled: the argument"
+    if true
+        var halfway: BoxFuture<i32> = box_future(guarded(Guard { id: 2 }))
+        assert not future_poll(halfway.future()), "pending at its first await"
+        assert g_dropped == 1, "nothing of a live future is dropped"
+    assert g_dropped == 13, "half-run: its local, then its argument"
+    if true
+        var unread: BoxFuture<Guard> = box_future(named(5))
+        assert future_poll(unread.future()), "no await: done at once"
+        assert g_dropped == 13, "the result waits in the box"
+    assert g_dropped == 18, "finished: the result nobody took"
+    0

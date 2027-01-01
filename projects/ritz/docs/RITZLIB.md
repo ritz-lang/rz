@@ -39,6 +39,7 @@ Currently (as of January 2026), ritzlib is a flat collection of 35 modules:
 - `async_net.ritz` - TCP accept, send and receive through a caller's io_uring
 - `async/runtime.ritz` - Tasks on one thread, each waiting for an fd, a deadline or another task
 - `async/queue.ritz` - A queue between tasks
+- `async/boxed.ritz` - An async fn's future on the heap, as a type a program can name
 - `async/blocking_fs.ritz` - Blocking file calls behind `async fn`
 
 **Utilities:**

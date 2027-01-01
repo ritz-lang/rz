@@ -58,6 +58,8 @@ def test_compile_file_runs_the_pass_list_in_order():
     must be a call before _check_type_names takes its name for a type.
     _rewrite_variant_fns (AGAST #5760) is new: `E.V` as a fn value names
     its generated constructor before any check reads the name.
+    _rewrite_box_future is new: `box_future(f(..))` is a call of `f`'s
+    companion before _type types it, once _check_names has judged the source.
     The typing pass's errors (_check_types) are reported after _emit,
     before _write writes the .ll, so the emitter's words win where both
     refuse (AGAST #4260)."""
@@ -65,7 +67,7 @@ def test_compile_file_runs_the_pass_list_in_order():
         "_parse", "_lower_main", "_resolve", "_check_impl_targets", "_rewrite_enum_from",
         "_rewrite_named_variants", "_rewrite_variant_fns", "_eval_array_sizes", "_check_type_names", "_check_value_cycles",
         "_check_binders", "_check_reachable",
-        "_check_names", "_infer_struct_lit_args", "_type",
+        "_check_names", "_rewrite_box_future", "_infer_struct_lit_args", "_type",
         "_check_no_effect", "_check_ownership", "_monomorph", "_check_instances", "_emit",
         "_check_types", "_write",
     ]

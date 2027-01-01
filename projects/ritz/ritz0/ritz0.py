@@ -35,6 +35,7 @@ from selective_import import check_selective_imports
 from import_visibility import check_import_visibility
 import module_interface
 import main_abi
+from boxed_future import as_written, rewrite_box_future
 from name_resolver import resolve_names, NameError as RitzNameError
 from binder_names import check_binders
 from builtin_types import check_builtin_impls, check_unknown_impl_targets
@@ -220,7 +221,7 @@ class _Compile:
 def _report(errors, prefix: str = '') -> bool:
     """Print each error to stderr, after `prefix`; True if there were none."""
     for err in errors:
-        print(f"{prefix}{err}", file=sys.stderr)
+        print(f"{prefix}{as_written(str(err))}", file=sys.stderr)
     return not errors
 
 
@@ -433,6 +434,13 @@ def _check_names(ctx: _Compile) -> bool:
     if not ctx.check_names:
         return True
     return _report(resolve_names(ctx.module, ctx.module_names), "Name error: ")
+
+
+def _rewrite_box_future(ctx: _Compile) -> bool:
+    """`box_future(f(a))` -> the generated `f$boxed(a)` (LANGUAGE_SPEC
+    §16.6).  After _check_names, which judges the source's own names; before
+    _type, so the call is typed and checked as any other."""
+    return _report(rewrite_box_future(ctx.module), "Error: ")
 
 
 def _infer_struct_lit_args(ctx: _Compile) -> bool:
@@ -655,6 +663,7 @@ PASSES = (
     _check_binders,
     _check_reachable,
     _check_names,
+    _rewrite_box_future,
     _infer_struct_lit_args,
     _type,
     _check_no_effect,
@@ -726,7 +735,7 @@ def compile_file(source_path: str, output_path: str, no_runtime: bool = False,
         # A source error the emitter is the first pass to notice. It already
         # carries `file:line:column`, so report it like any other diagnostic
         # and stop -- re-raising would bury it under a Python traceback.
-        print(f"Compiler error: {e}", file=sys.stderr)
+        print(f"Compiler error: {as_written(str(e))}", file=sys.stderr)
         return False
     except Exception as e:
         print(f"Compiler error: {e}", file=sys.stderr)

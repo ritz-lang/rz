@@ -207,8 +207,11 @@ Use it where a future cannot pass through:
 
 - a `Drop` that must wait (close a connection politely);
 - a function reached through a `fn` pointer, which cannot be async;
-- a cycle of async fns. An async fn cannot await itself, so one fn of the
-  cycle is an ordinary fn that awaits the next in place:
+- a cycle of async fns that may block the tasks above it. An async fn cannot
+  await itself, so one fn of the cycle is an ordinary fn that awaits the next
+  in place. To suspend instead, keep every fn async and await the nested call
+  through a box, `await box_future(run_turn(@&child)).finish()`
+  (LANGUAGE_SPEC §16.6):
 
 ```ritz
 async fn run_turn(session: @&Session) -> Outcome
@@ -243,11 +246,10 @@ Three rules to design around:
   where it stands: a local, a parameter, `self`, or a field path
   (`self.conn.read(..)`). Bind a call's result to a typed local first.
 - An async fn cannot await itself, directly or through other async fns: its
-  future would contain itself. Write the recursion as a loop, or break the
-  cycle as Pattern 8 does.
+  future would contain itself. Write the recursion as a loop, await the inner
+  call through a box (§16.6), or break the cycle as Pattern 8 does.
 - A local the future holds is dropped where its block is left, as in any fn
-  (§16.5). A future abandoned before it finishes drops nothing, so drive
-  every future you build to its end.
+  (§16.5), and a future dropped before it finishes drops what it holds.
 - Ownership goes through an `await` as through a call: a by-value argument of
   an awaited call is the callee's, and the value the `await` gives is owned
   by whatever takes it, once.

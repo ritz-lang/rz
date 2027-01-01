@@ -479,6 +479,8 @@ _STRUCTDEF_BUILDERS = {
     ("async_lower.ritz", "al_future_struct"): 1,
     ("async_lower.ritz", "al_awaited_struct"): 1,
     ("async_check.ritz", "al_inject_future"): 1,
+    # `f$Block { future }`, the heap block `box_future` builds `f`'s future in.
+    ("boxed_future.ritz", "block_struct"): 1,
 }
 
 _FN_RE = re.compile(r"^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)", re.M)

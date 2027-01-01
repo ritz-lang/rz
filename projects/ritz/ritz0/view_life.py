@@ -4,7 +4,9 @@ outlive the value it borrows from (LANGUAGE_SPEC §13.5's second rule), and a
 local must be written before it's read (§13.6, init_parts.py).
 
 A **view type** is `StrView`, `Span<T>`, `@T` or `@&T`, or a struct, enum,
-tuple, array or generic argument holding one. A raw `*T` isn't one.
+tuple, array or generic argument holding one. A raw `*T` isn't one. A
+`BoxFuture<T>` is one: its call's future keeps what the call was lent, and
+nothing in its type says what that was.
 
 A value **borrows from** a local root `x` (a by-value local or parameter) when
 it's `@x`, `@&x` or `@x.f`, or a view-typed result of a call given a receiver
@@ -43,7 +45,9 @@ import init_parts
 import ritz_ast as rast
 from match_place import Matched, write_reaches
 from move_state import OwnershipError, _is_lending_param, _subst, _type_key
+from future_rules import FUTURE
 from ref_rules import view_escapes, view_outlives
+from boxed_future import BOX_TYPE, BOXED_SUFFIX
 from unreachable_call import is_unreachable_call
 
 
@@ -102,6 +106,19 @@ class _Root:
 Roots = Tuple[_Root, ...]
 
 NONE: Roots = ()
+
+# What a `BoxFuture` views: whatever its call was lent, which its type can't
+# say (boxed_future.py).  Any place can hold it.
+ANYTHING = rast.NamedType(None, 'unknown', [])
+
+
+def _is_box(ty: Optional[rast.Type]) -> bool:
+    return isinstance(ty, rast.NamedType) and ty.name.split('$', 1)[0] == BOX_TYPE
+
+
+def _boxes(name: str) -> bool:
+    """Whether the fn or method `name` is an async fn's `$boxed`."""
+    return name.split('$', 1)[-1].split('$', 1)[0] == BOXED_SUFFIX[1:]
 
 
 @dataclass
@@ -228,7 +245,7 @@ class ViewLife:
             return any(self._is_view(t, seen) for t in ty.elements)
         if not isinstance(ty, rast.NamedType) or self.types._is_param(ty):
             return False
-        if ty.name in ('StrView', 'Span'):
+        if ty.name in ('StrView', 'Span') or _is_box(ty):
             return True
         seen = set() if seen is None else seen
         if ty.name in seen:
@@ -753,13 +770,15 @@ class ViewLife:
         return _union(tuple(out))
 
     def _has(self, lender: _Lender, target: _Viewed) -> bool:
-        if lender.held or lender.sliced and target.run and self._key(target.ty) == 'u8':
+        if target.ty is ANYTHING or lender.held or lender.sliced and target.run and self._key(target.ty) == 'u8':
             return False
         if lender.owns:
             return self._owns(lender.ty, [target], in_enum=False) and not self._views(lender.ty, target)
         return self._views(lender.ty, target)
 
     def _views(self, ty: Optional[rast.Type], target: _Viewed) -> bool:
+        if target.ty is ANYTHING:
+            return False
         return any(v.run == target.run and self._key(v.ty) == self._key(target.ty)
                    for v in self._targets(ty) or [])
 
@@ -824,6 +843,8 @@ class ViewLife:
             return [_Viewed(rast.NamedType(ty.span, 'u8', []), run=True)]
         if ty.name == 'Span':
             return [_Viewed(ty.args[0], run=True)] if ty.args else None
+        if _is_box(ty):
+            return [_Viewed(ANYTHING, run=False)]
         seen = set() if seen is None else seen
         if ty.name in seen:
             return []
@@ -861,10 +882,14 @@ class ViewLife:
         return targets is not None and any(self._owns_one(ty, t, set(), in_enum) for t in targets)
 
     def _owns_one(self, ty: Optional[rast.Type], target: _Viewed, seen: Set[str], in_enum: bool) -> bool:
+        if target.ty is ANYTHING:
+            return True
         ty = self.types.resolve(ty)
         if ty is None:
             return False
         key = self._key(target.ty)
+        if _is_box(ty) and key == FUTURE:
+            return True
         if not target.run and _type_key(ty) == key:
             return True
         if isinstance(ty, rast.ArrayType):
@@ -956,7 +981,11 @@ class ViewLife:
             out.append(replace(got, roots=self._settle(got.roots)))
         return out
 
-    def _lent_result(self, lenders: List[_Lender], result: Optional[rast.Type]) -> Roots:
+    def _lent_result(self, lenders: List[_Lender], result: Optional[rast.Type], called: str = '') -> Roots:
+        """What the call of `called` gives, borrowed from `lenders`.  A future
+        keeps everything it was lent, and so does its box."""
+        if _boxes(called):
+            return _union(*[lender.roots for lender in lenders])
         return self._narrow(self._sure(lenders, result), result) if self._may_view(result) else NONE
 
     def _held(self, args) -> Roots:
@@ -978,7 +1007,8 @@ class ViewLife:
         if self._builds_variant(expr.func):
             return self._held(expr.args)
         result = gives if gives is not None else self._type(expr)
-        return self._lent_result(self._lenders(expr.args, params, result), result)
+        called = expr.func.name if isinstance(expr.func, rast.Ident) else ''
+        return self._lent_result(self._lenders(expr.args, params, result), result, called)
 
     def _method_params(self, ty: Optional[rast.Type], method: str) -> Optional[List[rast.Param]]:
         """The params of `ty`'s one method `method`, or None."""
@@ -1002,7 +1032,7 @@ class ViewLife:
             if ed is not None and any(v.name == expr.method for v in ed.variants):
                 return self._held(expr.args)
             params = self._method_params(static, expr.method)
-            return self._lent_result(self._lenders(expr.args, params, result), result)
+            return self._lent_result(self._lenders(expr.args, params, result), result, expr.method)
         recv_ty = self._type(recv)
         params = self._method_params(recv_ty, expr.method)
         has_self = bool(params) and params[0].name == 'self'
@@ -1016,7 +1046,7 @@ class ViewLife:
         held = lends and not self._only_reads(params[0])
         receiver = _Lender(self._settle(got), recv_ty, by_place, held)
         rest = self._lenders(expr.args, params[1:] if has_self else None, result)
-        return self._lent_result([receiver] + rest, result)
+        return self._lent_result([receiver] + rest, result, expr.method)
 
     def _field(self, expr: rast.Field) -> Roots:
         self._read_parts(expr)

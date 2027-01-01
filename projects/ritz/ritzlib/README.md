@@ -67,6 +67,7 @@ pub fn main() -> i32
 | `argspec.ritz` | `ritzlib.argspec` | Command-line parsing, the idiomatic way |
 | `ascii.ritz` | `ritzlib.ascii` | ASCII byte classification, case mapping and digit values |
 | `async/blocking_fs.ritz` | `ritzlib.async.blocking_fs` | File calls with an `async fn` signature |
+| `async/boxed.ritz` | `ritzlib.async.boxed` | an async fn's future on the heap, as a type a program can name |
 | `async/queue.ritz` | `ritzlib.async.queue` | A queue between tasks: any task pushes, one waits for the next item |
 | `async/runtime.ritz` | `ritzlib.async.runtime` | Tasks on one thread, each waiting for an fd, a deadline or another |
 | `async/tasks.ritz` | `ritzlib.async.tasks` | Multi-task async executor with io_uring |

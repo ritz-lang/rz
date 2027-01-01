@@ -92,6 +92,7 @@ SOURCES = \
 	async_check \
 	async_cycle \
 	async_source \
+	boxed_future \
 	async_lower \
 	import_vis \
 	parser_gen \

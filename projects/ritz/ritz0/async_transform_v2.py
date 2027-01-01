@@ -3033,7 +3033,7 @@ class TrueAsyncGenerator:
         is zeroed, as ritz1 builds it: a flag clear, a future it awaits not
         built yet, so a future dropped before its first poll drops only its
         params.  The locals are written before they are read."""
-        span = self.dummy_span
+        span = self.fn_def.span
         fut = '__fut'
         parts: List[Tuple[str, rast.Expr]] = [
             (PollAbi.POLL, self._make_ident(poll_fn_name(self.symbol))),

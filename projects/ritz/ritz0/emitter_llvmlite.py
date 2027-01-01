@@ -38,6 +38,7 @@ import ref_rules
 import let_rules
 import bool_rules
 import float_rules
+import boxed_future
 import future_rules
 import enum_rules
 import binder_names
@@ -3627,8 +3628,31 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             else:
                 new_items.append(item)
 
+        new_items += self._box_futures(new_items)
+
         # Return modified module
         return rast.Module(items=new_items, span=module.span)
+
+    def _box_futures(self, items: List[rast.Item]) -> List[rast.Item]:
+        """Give each boxing fn of `items` (boxed_future.py) its body, now that
+        the async fn it boxes is lowered; the items those bodies name."""
+        structs = {i.name: i for i in items if isinstance(i, rast.StructDef)}
+        made: List[rast.Item] = []
+
+        def box(fn: rast.FnDef, symbol: str) -> None:
+            head = dict(structs[fn.ret_type.name].fields)['at']
+            made.extend(boxed_future.build(fn, symbol, head))
+
+        for item in items:
+            if isinstance(item, rast.FnDef) and item.boxes_future and not item.type_params:
+                box(item, boxed_future.boxed_call(item).func.name)
+            elif isinstance(item, rast.ImplBlock) and not item.type_params:
+                by_name = {m.name: m for m in item.methods}
+                for method in item.methods:
+                    if method.boxes_future:
+                        boxed = by_name[boxed_future.boxed_call(method).method]
+                        box(method, self._impl_method_symbol(item, boxed))
+        return made
 
     def _part_of_type(self, ty: Optional[rast.Type], name: str) -> Optional[rast.Type]:
         """The type of field `name` of the struct `ty`, or None."""
@@ -6343,7 +6367,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 or callee_def.is_pub
                 or getattr(callee_def, 'is_decl', False)
                 or getattr(callee_def, 'is_monomorphized', False)
-                or getattr(callee_def, 'generated', False)
+                or (getattr(callee_def, 'generated', False) and not callee_def.boxes_future)
                 or callee_def.span is None
                 or not isinstance(callee_def.span.file, str)):
             return
@@ -7858,7 +7882,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn_def = self._fn_defs_by_name.get(name)
         if fn_def is not None and fn_def.has_attr('must_use'):
             raise EmitError(
-                f"result of [[must_use]] fn '{name}' is discarded", expr.span)
+                f"result of [[must_use]] {boxed_future.discarded(fn_def, 'fn', name)} is discarded",
+                expr.span)
 
     def _async_method_symbol(self, call: rast.MethodCall) -> Optional[str]:
         """The flattened fn name of the async method whose future `call`
@@ -7897,9 +7922,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     expr.method, future_rules.receiver_path(expr.expr, in_poll)), expr.span)
         declared = getattr(fn_def, 'declared_method', None) or fn_def
         if declared.has_attr('must_use'):
-            raise EmitError(
-                f"result of [[must_use]] method '{expr.method}' is discarded",
-                expr.span)
+            what = boxed_future.discarded(declared, 'method', expr.method)
+            raise EmitError(f"result of [[must_use]] {what} is discarded", expr.span)
 
     def _reject_discarded_tail(self, expr: Optional[rast.Expr]) -> None:
         """`_reject_discarded_must_use` for an expression whose value is

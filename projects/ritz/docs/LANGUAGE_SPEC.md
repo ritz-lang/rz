@@ -9336,9 +9336,10 @@ future cannot pass through waits without stopping the program's other tasks:
 a `Drop`, a function reached through a `fn` pointer, and an ordinary fn that
 breaks a cycle of async fns that would otherwise await themselves.
 
-**Not covered.**  A future stored by value in a struct field or an array needs
-a nameable type, which `Future` isn't; keep the future in a local and store an
-`@&Future` field to it, or drive it directly.  (LARB R79.)
+**A future somewhere else than a local.**  A future's own type can't be
+named, so a struct field, a `Vec` or a return type holds it as a
+`BoxFuture<T>` (§16.6), or an `@&Future` field refers to one kept in a local.
+(LARB R79.)
 
 The runtime waits for readiness with poll(2), on Linux and on Harland: see
 `ritzlib/async/runtime.ritz`, and `ritzlib/async/queue.ritz` for a queue
@@ -9529,7 +9530,8 @@ async fns and methods, would have a future with no size.  It is an error at an
 awaits itself, so its future would contain itself", or, for a longer cycle,
 "async fn `climb` awaits itself through `down`, so its future would contain
 itself".  Each instantiation of a generic is judged as the fn it is:
-`drive<Branch>` may await `drive<Leaf>`.  Write the recursion as a loop.
+`drive<Branch>` may await `drive<Leaf>`.  Write the recursion as a loop, or
+await the inner call through a box (§16.6).
 
 ```ritz expect-error="async fn `depth` awaits itself, so its future would contain itself"
 async fn depth(n: i32) -> i32
@@ -9696,6 +9698,96 @@ parts it binds; and a local declared in an `if` or a `match` that holds no
 `await` and is an operand of a larger expression.  In an async fn ritz0 may
 drop an awaited temporary later than the end of its statement, and always
 before the fn next suspends or returns.
+
+### 16.6 Boxed Futures
+
+`box_future(f(args))` builds the future of a call of an async fn in a heap
+block and answers a `BoxFuture<T>`, `T` being what `f` returns (`()` when it
+returns nothing).  Both are ritzlib's (`ritzlib/async/boxed.ritz`), and
+`BoxFuture<T>` is an ordinary type two pointers wide: a local, a struct field,
+a `Vec`'s element, what a fn returns.
+
+```ritz
+import ritzlib.async.boxed { BoxFuture, box_future }
+
+async fn square(n: i32) -> i32
+    n * n
+
+struct Job
+    id: i32
+    work: BoxFuture<i32>
+
+fn job(id: i32) -> Job
+    Job { id: id, work: box_future(square(id)) }
+
+fn main() -> i32
+    let j: Job = job(6)
+    let v: i32 = await j.work.finish()
+    v - 36
+```
+
+The argument is a call, of an async fn or an async method, and is checked as
+that call is: what it moves, lends and infers is the same.  Nothing of the
+body runs yet.  Anything else is refused:
+
+```ritz expect-error="`box_future` takes a call of an async fn, `box_future(f(..))`: it builds that call's future on the heap"
+import ritzlib.async.boxed { box_future }
+
+fn plain() -> i32
+    1
+
+fn main() -> i32
+    let b = box_future(plain())
+    0
+```
+
+| On a `BoxFuture<T>` | |
+|---|---|
+| `await b.finish()` | runs the future to its end and gives its `T`.  It takes the box, so the result is taken once: a second `finish` is a use of a moved value |
+| `b.future()` | the `@&Future` an executor drives (§16.3).  The future stays where it is when the box moves |
+| `b.valid()` | `false` when the heap had no room; such a box can't be finished or polled |
+
+**An async fn can await itself through a box**, each call's future in a block
+of its own:
+
+```ritz
+import ritzlib.async.boxed { BoxFuture, box_future }
+
+async fn depth(n: i32) -> i32
+    if n == 0
+        return 0
+    let deeper: BoxFuture<i32> = box_future(depth(n - 1))
+    1 + await deeper.finish()
+
+fn main() -> i32
+    let n: i32 = await depth(5)
+    n - 5
+```
+
+**A box borrows what its call was lent**, as the future in it does (§13.5), so
+it can't outlive it:
+
+```ritz expect-error="cannot return a view of local `n`: it ends with the fn; return an owned value"
+import ritzlib.async.boxed { BoxFuture, box_future }
+
+async fn read(n: @i32) -> i32
+    *n
+
+fn leak() -> BoxFuture<i32>
+    let n: i32 = 4
+    box_future(read(@n))
+
+fn main() -> i32
+    let b: BoxFuture<i32> = leak()
+    0
+```
+
+As with every view, what a callee keeps is not followed: a box pushed into a
+`Vec`, or the `@&Future` handed to `rt.spawn`, is the program's to keep alive.
+
+**Dropping a box** drops its future as §16.5 says, where it stands, and frees
+the block: a future never polled drops its arguments, a half-run one its live
+locals and the boxes among them, a finished one the result nobody took.
 
 ---
 

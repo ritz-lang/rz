@@ -156,6 +156,7 @@ itself.
 8. [Async Runtime](#async-runtime)
    - [async.runtime](#asyncruntime) - Tasks on one thread, waiting on fds, deadlines and each other
    - [async.queue](#asyncqueue) - A queue between tasks
+   - [async.boxed](#asyncboxed) - An async fn's future on the heap, for a field, a `Vec` or recursion
    - [async.tasks](#asynctasks) - Multi-task executor
    - [async.blocking_fs](#asyncblocking_fs) - Blocking file calls behind `async fn`
    - [uring](#uring) - io_uring bindings
@@ -6269,6 +6270,55 @@ fn main() -> i32
 |------|-------------|
 | `TaskQueue<T>` | Items in arrival order, and the task waiting for the next one |
 | `TaskPushError` | Why a push queued nothing: `Closed`, `NoMemory` |
+
+---
+
+### async.boxed
+
+**Module**: `ritzlib.async.boxed`
+
+An async fn's future in a heap block, as a type a program can name
+(LANGUAGE_SPEC §16.6). A future is as large as everything its async fn keeps
+across an `await` and can only be a local; a `BoxFuture<T>` is two pointers.
+Use one to keep a future in a struct or a `Vec`, to return one, to let an async
+fn await itself, or to keep a large, rare call out of its caller's future.
+
+```ritz
+import ritzlib.async.boxed { BoxFuture, box_future }
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.time { duration_ms }
+
+async fn square(n: i32) -> i32
+    await pause(duration_ms(1))
+    n * n
+
+fn main() -> i32
+    var rt: Runtime = Runtime.new()
+    var jobs: Vec<BoxFuture<i32>> = vec_new()
+    for n in 1..4
+        jobs.push(box_future(square(n as i32)))
+    for i in 0..jobs.len()
+        rt.spawn(jobs[i].future())
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return 1
+    var total: i32 = 0
+    while jobs.len() > 0
+        let job: BoxFuture<i32> = jobs.pop()
+        total += await job.finish()
+    total - 14
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `box_future(f(args))` | `-> BoxFuture<T>` | The future of that call of an async fn or async method `-> T`, built in a heap block. Nothing of it runs yet. Out of memory answers a box that is not `valid()`, the arguments dropped |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `b.finish()` | `async fn(self: BoxFuture<T>) -> T` | Run the future to its end, give its result and free the block. Takes the box |
+| `b.future()` | `fn(self: @&BoxFuture<T>) -> @&Future` | The future, for `rt.spawn` or `rt.block_on`. Keep the box until the task has ended; moving it meanwhile is fine |
+| `b.valid()` | `fn(self: @BoxFuture<T>) -> bool` | `false` when the heap had no room; don't finish or poll such a box |
 
 ---
 

@@ -1,0 +1,407 @@
+# boxed_future.ritz - `box_future(f(args))`: an async fn's future built in a
+# heap block (LANGUAGE_SPEC §16.6, ritzlib/async/boxed.ritz)
+#
+# A generated future's type can't be written, so no Ritz fn can take one by
+# value.  Each async fn that a `box_future` names gets a companion instead,
+#
+#     fn f$boxed(x: T) -> BoxFuture<R>
+#
+# and `box_future(f(a))` becomes the call `f$boxed(a)`: what it moves, lends,
+# infers and returns is then judged as for any call.  A method's companion is a
+# method of each impl that declares it async, so `box_future(c.m(a))` is
+# `c.m$boxed(a)` and dispatches as `c.m(a)` does.
+#
+# rewrite_box_future runs once names are checked and before anything is typed.
+# It gives a companion the body
+#
+#     var __future = f(x)
+#     unreachable()
+#
+# which moves the params and, for a generic `f`, names the instance that is
+# boxed.  Once every fn is concrete, build_boxed_futures gives it the body that
+# is emitted:
+#
+#     let __at: *f$Block = malloc(sizeof(f$Block)) as *f$Block
+#     if __at != null
+#         __at.future = f(x)              # built in place
+#     BoxFuture<R> { at: __at as *FutureHead<R>, drop_at: f$unbox }
+#
+# with `struct f$Block { future: f$Future }` and `fn f$unbox(at: *u8)`, which
+# drops the future at `at` (FnDef.unboxes).  ritz0's twin is boxed_future.py.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_empty }
+
+import ast
+import async_analysis   # al_fn_locals
+import async_ast        # the node builders
+import async_await      # al_method_owner
+import async_typing     # AsyncLower, AlAsync
+import ast_helpers      # ParseCtx
+import body_names { NameRole, NameUse, body_name_uses }
+import compile_arena
+import diag
+
+const BOX_FUTURE: StrView = "box_future"
+const MODULE: StrView = "ritzlib/async/boxed.ritz"
+
+const NOT_A_CALL: StrView = "`box_future` takes a call of an async fn, `box_future(f(..))`: it builds that call's future on the heap"
+
+const HELD: StrView = "__future"
+const AT: StrView = "__at"
+
+# --- `box_future(f(args))` to `f$boxed(args)` ---------------------------------
+
+struct Boxing
+    ctx: @&ParseCtx
+    builtin: *FnDef        # `box_future`'s own declaration
+    module: *Module
+    path: StrView          # the input file, for a fn that records none
+    fns: Vec<*FnDef>       # the async fns boxed, each once
+    methods: Vec<StrView>  # the async methods' names
+    errors: i32
+
+# By the file's normal path: a dependency's is `ritzlib/./async/boxed.ritz`.
+fn is_builtin(f: *FnDef) -> bool
+    if not f.name.eq(BOX_FUTURE)
+        return false
+    match path_absolute(f.def_file)
+        Ok(path) => path.as_view().ends_with(MODULE)
+        Err(_) => f.def_file.ends_with(MODULE)
+
+fn find_builtin(m: *Module) -> Option<*FnDef>
+    var f: *FnDef = m.functions
+    while f != null
+        if is_builtin(f)
+            return Some(f)
+        f = f.next
+    None
+
+# Whether the call node `e` names a fn, and not a local, in the body `uses`
+# are of.
+fn names_a_fn(uses: @Vec<NameUse>, e: *Expr) -> bool
+    for i in 0..uses.len()
+        match uses[i].node
+            Some(node) =>
+                if node == e
+                    return true
+            None => pass
+    false
+
+fn note_name(names: @&Vec<StrView>, name: StrView)
+    for known in names
+        if known.eq(name)
+            return
+    names.push(name)
+
+impl Boxing
+    fn async_fn(self: @Boxing, name: StrView) -> Option<*FnDef>
+        var f: *FnDef = self.module.functions
+        while f != null
+            if f.is_async and f.name.eq(name) and not name.eq("main")
+                return Some(f)
+            f = f.next
+        None
+
+    fn declares_async_method(self: @Boxing, name: StrView) -> bool
+        var ib: *ImplBlock = self.module.impls
+        while ib != null
+            var f: *FnDef = ib.methods
+            while f != null
+                if f.is_async and f.name.eq(name)
+                    return true
+                f = f.next
+            ib = ib.next
+        false
+
+    # Note the async fn or method `call` calls; its companion's name, or None
+    # when it calls neither.
+    fn companion_of(self: @&Boxing, call: *Expr, uses: @Vec<NameUse>) -> Option<StrView>
+        if call == null or call.next != null
+            return None
+        match call.kind
+            ExprKind.Call =>
+                if call.func_name.len == 0 or not names_a_fn(uses, call)
+                    return None
+                let f: *FnDef = self.async_fn(call.func_name)?
+                for known in self.fns
+                    if known == f
+                        return Some(boxed_name(f.name))
+                self.fns.push(f)
+                Some(boxed_name(f.name))
+            ExprKind.Method =>
+                if not self.declares_async_method(call.ident)
+                    return None
+                note_name(@&self.methods, call.ident)
+                Some(boxed_name(call.ident))
+            _ => None
+
+    # Turn the `box_future(..)` call `e` into the companion's.
+    fn rewrite(self: @&Boxing, e: *Expr, uses: @Vec<NameUse>, file: StrView)
+        let call: *Expr = e.args
+        let name: StrView = match self.companion_of(call, uses)
+            Some(found) => found
+            None =>
+                var msg: String = string_from(NOT_A_CALL)
+                diag_error_buf(self.ctx, if file.len > 0 then file else self.path, e.span, @msg)
+                self.errors += 1
+                return
+        let after: *Expr = e.next
+        *e = *call
+        e.next = after
+        if e.kind == ExprKind.Call
+            e.func_name = name
+        else
+            e.ident = name
+
+    fn body(self: @&Boxing, f: *FnDef)
+        if f.body == null
+            return
+        let uses: Vec<NameUse> = body_name_uses(f, None)
+        for use in uses
+            match use.role
+                Callee =>
+                    if use.name.eq(BOX_FUTURE)
+                        match use.node
+                            Some(e) => self.rewrite(e, @uses, f.def_file)
+                            None => pass
+                _ => pass
+
+    fn bodies(self: @&Boxing, first: *FnDef)
+        var f: *FnDef = first
+        while f != null
+            self.body(f)
+            f = f.next
+
+    fn add_companions(self: @&Boxing)
+        for f in self.fns
+            let made: *FnDef = companion(f, al_call(f.name, args_of(f.params), fn_span(f)))
+            made.body.var_init.call_type_suffix = own_suffix(f.type_params)
+            fn_copy_instance_attrs(self.ctx, made, self.builtin)
+            module_append_fn(self.module, made)
+        var ib: *ImplBlock = self.module.impls
+        while ib != null
+            self.add_to_impl(ib)
+            ib = ib.next
+
+    fn add_to_impl(self: @&Boxing, ib: *ImplBlock)
+        var last: *FnDef = ib.methods
+        while last != null and last.next != null
+            last = last.next
+        let written_last: *FnDef = last
+        var f: *FnDef = ib.methods
+        while f != null
+            if f.is_async
+                for name in self.methods
+                    if f.name.eq(name)
+                        last.next = method_companion(ib, f)
+                        last = last.next
+                        fn_copy_instance_attrs(self.ctx, last, self.builtin)
+            if f == written_last
+                return
+            f = f.next
+
+# `f`'s companion's name, which the prose here spells `f$boxed`.  The IR spells
+# a later `$` as `_` (ir_name), so the `.` keeps it from being a method
+# `f_boxed` of a generic type's instance.
+fn boxed_name(name: StrView) -> StrView
+    compile_join2(name, "$.boxed")
+
+fn fn_span(f: *FnDef) -> SrcSpan
+    SrcSpan { line: f.line, col: f.col }
+
+# `$T$U`: the type arguments a generic's own body passes on for `<T, U>`.
+fn own_suffix(params: *TypeParam) -> StrView
+    var suffix: StrView = strview_empty()
+    var p: *TypeParam = params
+    while p != null
+        suffix = compile_join3(suffix, "$", p.name)
+        p = p.next
+    suffix
+
+# Each of `params` by name.
+fn args_of(params: *Param) -> *Expr
+    var head: *Expr = null
+    var last: *Expr = null
+    var p: *Param = params
+    while p != null
+        let arg: *Expr = al_ident(p.name, p.name_span)
+        if last == null
+            head = arg
+        else
+            last.next = arg
+        last = arg
+        p = p.next
+    head
+
+fn method_companion(ib: *ImplBlock, f: *FnDef) -> *FnDef
+    let span: SrcSpan = fn_span(f)
+    let call: *Expr = al_expr(ExprKind.Method, span)
+    call.ident = f.name
+    call.bracket = span
+    if param_is_self(f.params)
+        call.left = al_ident(f.params.name, span)
+        call.args = args_of(f.params.next)
+    else
+        call.left = al_ident(ib.type_name, span)
+        call.args = args_of(f.params)
+    companion(f, call)
+
+# `f`'s companion, whose body asks for `call`'s future.
+fn companion(f: *FnDef, call: *Expr) -> *FnDef
+    let span: SrcSpan = fn_span(f)
+    let made: *FnDef = compile_new<FnDef>()
+    *made = *f
+    made.next = null
+    made.name = boxed_name(f.name)
+    made.params = copy_params(f.params)
+    made.is_async = false
+    made.is_local = true
+    made.from_generated = true
+    made.boxes_future = true
+    made.return_type = TypeKind.Struct
+    made.return_type_name = compile_join2("BoxFuture$", f.ret_arg)
+    made.ret_fn_sig = null
+    made.ret_ref = null
+    made.ret_array = null
+    made.ret_ptr_array = null
+    made.ret_array_param = null
+    made.ret_ptr_ptr = null
+    let held: *Stmt = al_stmt(StmtKind.VarDecl, span)
+    held.var_name = HELD
+    held.var_init = call
+    held.name_span = span
+    held.next = al_expr_stmt(al_call("unreachable", null, span))
+    made.body = held
+    made
+
+fn copy_params(params: *Param) -> *Param
+    if params == null
+        return null
+    let p: *Param = compile_new<Param>()
+    *p = *params
+    p.next = copy_params(params.next)
+    p
+
+# Rewrite each `box_future(..)` of `m` in place and add the companions it
+# names.  `path` is the input file.  Answers the errors it reported.
+pub fn rewrite_box_future(ctx: @&ParseCtx, m: *Module, path: StrView) -> i32
+    let builtin: *FnDef = match find_builtin(m)
+        Some(found) => found
+        None => return 0
+    var boxing = Boxing {
+        ctx: ctx, builtin: builtin, module: m, path: path,
+        fns: vec_new<*FnDef>(), methods: vec_new<StrView>(), errors: 0
+    }
+    boxing.bodies(m.functions)
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        boxing.bodies(ib.methods)
+        ib = ib.next
+    if boxing.errors == 0
+        boxing.add_companions()
+    boxing.errors
+
+# --- The body that is emitted -------------------------------------------------
+
+# The async fn whose future the companion `f`, of `owner`'s impl, boxes.
+fn boxed_async(lower: *AsyncLower, f: *FnDef, owner: StrView) -> Option<*AlAsync>
+    let call: *Expr = f.body.var_init
+    if call.kind == ExprKind.Call
+        return al_call_of_async(lower, call)
+    var a: AlFn
+    al_fn_init(lower, @a, f, 1)
+    a.owner = if owner.len > 0 then owner else al_instance_owner(f)
+    al_fn_locals(lower, @a)
+    al_method_async(lower, al_method_owner(lower, @a, call), call.ident)
+
+fn cast_to(value: *Expr, pointee: StrView) -> *Expr
+    let e: *Expr = al_expr(ExprKind.Cast, value.span)
+    e.left = value
+    e.type_kind = TypeKind.Ptr
+    e.cast_pointee = TypeKind.Struct
+    e.ident = pointee
+    e
+
+fn field_init(name: StrView, value: *Expr, next: *FieldInit) -> *FieldInit
+    let fi: *FieldInit = compile_new<FieldInit>()
+    fi.name = name
+    fi.value = value
+    fi.next = next
+    fi
+
+fn block_struct(name: StrView, future: StrView) -> *StructDef
+    let field: *StructField = compile_new<StructField>()
+    field.name = "future"
+    field.field_type = TypeKind.Struct
+    field.field_type_name = future
+    let st: *StructDef = compile_new<StructDef>()
+    st.name = name
+    st.fields = field
+    st
+
+fn unbox_fn(name: StrView, future: StrView, like: *FnDef) -> *FnDef
+    let p: *Param = compile_new<Param>()
+    p.name = AT
+    p.param_type = TypeKind.Ptr
+    p.param_pointee_type = TypeKind.U8
+    p.name_span = fn_span(like)
+    let f: *FnDef = al_fn(like, name, p, TypeKind.Void, strview_empty(), al_pass(fn_span(like)))
+    f.is_pub = false
+    f.from_generated = true
+    f.unboxes = future
+    f
+
+fn build(lower: *AsyncLower, f: *FnDef, g: *AlAsync)
+    let span: SrcSpan = fn_span(f)
+    let call: *Expr = f.body.var_init
+    let future: StrView = al_future_struct_name(g.name)
+    let block: StrView = compile_join2(g.name, "$Block")
+    let unbox: StrView = compile_join2(g.name, "$.unbox")
+    module_append_struct(lower.module, block_struct(block, future))
+    module_append_fn(lower.module, unbox_fn(unbox, future, f))
+
+    let room: *Expr = al_call("malloc", al_call("sizeof", al_ident(block, span), span), span)
+    let place: *Stmt = al_decl(AT, TypeKind.Ptr, block, cast_to(room, block), true, "", span)
+    place.var_pointee_type = TypeKind.Struct
+
+    let store: *Stmt = al_stmt(StmtKind.MemberAssign, span)
+    store.if_cond = al_ident(AT, span)
+    store.assign_target = "future"
+    store.bracket = span
+    store.assign_value = call
+    store.fresh_place = true
+    let got_room: *Expr = al_binary(OpKind.Ne, al_ident(AT, span), al_expr(ExprKind.NilLit, span))
+    place.next = al_if(got_room, store, span)
+
+    let boxed: *Expr = al_expr(ExprKind.StructLit, span)
+    boxed.ident = f.return_type_name
+    let result: StrView = f.return_type_name.skip(f.return_type_name.find_byte('$'))
+    let head: StrView = compile_join2("FutureHead", result)
+    let drop_at: *FieldInit = field_init("drop_at", al_ident(unbox, span), null)
+    boxed.args = field_init("at", cast_to(al_ident(AT, span), head), drop_at) as *Expr
+    place.next.next = al_expr_stmt(boxed)
+    f.body = place
+
+fn build_all(lower: *AsyncLower, first: *FnDef, owner: StrView)
+    var f: *FnDef = first
+    while f != null
+        if f.boxes_future and f.type_params == null
+            match boxed_async(lower, f, owner)
+                Some(g) => build(lower, f, g)
+                None => unreachable("a companion calls its own async fn")
+        f = f.next
+
+# Give each concrete companion of `lower`'s module its real body, with the
+# block and the drop it names.  Before its async fn is lowered to a
+# constructor.
+pub fn build_boxed_futures(lower: *AsyncLower)
+    build_all(lower, lower.module.functions, strview_empty())
+    var ib: *ImplBlock = lower.module.impls
+    while ib != null
+        if ib.type_params == null
+            build_all(lower, ib.methods, ib.type_name)
+        ib = ib.next

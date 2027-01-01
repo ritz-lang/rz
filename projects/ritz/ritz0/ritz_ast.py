@@ -1033,6 +1033,9 @@ class FnDef(Item):
     # the body lives in another object; `body` is an empty Block and is
     # never emitted, so a call declares the fn as an import of it would.
     is_decl: bool = False
+    # Generated `NAME$boxed` of an async fn that `box_future` names
+    # (boxed_future.py): its body is made once the fn it boxes is lowered.
+    boxes_future: bool = False
 
     def __post_init__(self):
         if self.attrs is None:

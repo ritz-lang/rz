@@ -61,8 +61,8 @@ def test_section_16_3_documents_the_executor_interface():
     assert "block_on" in section and "@&p" in section, (
         "§16.3 must show ritzlib's `rt.block_on(@&p)` (LARB R79)"
     )
-    assert "stored by value" in section, (
-        "§16.3 must name what isn't covered: a future stored by value"
+    assert "`BoxFuture<T>` (§16.6)" in section, (
+        "§16.3 must say how a struct field or a `Vec` holds a future"
     )
     assert "`@&Future` field" in section, (
         "§16.3 must say an `@&Future` field to a future held elsewhere works"

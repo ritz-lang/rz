@@ -1,0 +1,100 @@
+# ritzlib/async/boxed.ritz - an async fn's future on the heap, as a type a program can name
+#
+# A future is as large as everything its async fn keeps across an `await`, and
+# its type has no name, so it can only be a local. `box_future(f(args))`
+# builds it in a heap block instead and answers a `BoxFuture<T>`, two
+# pointers wide, which can be a struct's field, a `Vec`'s element or what a fn
+# returns:
+#
+#     let turn: BoxFuture<i32> = box_future(play(@&board))
+#     let score: i32 = await turn.finish()
+#
+# An async fn may await itself through a box, each call's future in a block
+# of its own:
+#
+#     async fn depth(n: i32) -> i32
+#         if n == 0
+#             return 0
+#         let deeper: BoxFuture<i32> = box_future(depth(n - 1))
+#         1 + await deeper.finish()
+
+import ritzlib.drop
+import ritzlib.memory { free }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+
+# The `state` of a future whose body has finished.
+const FINISHED: i32 = -1
+
+# What every future of an async fn `-> T` starts with.
+struct FutureHead<T>
+    poll: fn(*u8) -> bool
+    state: i32
+    result: T                   # written once `state` is FINISHED
+
+# The future of an async fn `-> T` (`()` for one with no result), owned on
+# the heap. Dropping it drops the future where it stands: the locals of a
+# half-run body and the futures it awaits, or a result nobody took.
+#
+# A box borrows what its call was lent, as the future in it does, and can't
+# outlive it. As with any view, a box pushed into a `Vec` is not tracked from
+# there on: keep what it borrows alive yourself.
+pub struct BoxFuture<T>
+    at: *FutureHead<T>          # null once finished, or when out of memory
+    drop_at: fn(*u8)            # drops the unfinished future at `at`, in place
+
+# The future of `call`, a call of an async fn or async method, built in a heap
+# block. Nothing of it runs yet. Out of memory answers a box that is not
+# `valid()`, the call's arguments dropped.
+#
+# The compiler builds the box at each call: `call` is never a value.
+[[must_use]]
+pub fn box_future<T>(call: @&Future) -> BoxFuture<T>
+    unreachable("the compiler replaces every call of box_future")
+
+impl<T> BoxFuture<T>
+    # False when the heap had no room for the future. Don't finish or poll
+    # such a box.
+    pub fn valid(self: @BoxFuture<T>) -> bool
+        self.at != null
+
+    # The future, for an executor to drive: `rt.spawn(b.future())`. Once it has
+    # ended, `finish` gives its result at once.
+    #
+    # An executor keeps this reference until the future ends, and nothing
+    # checks that the box lives as long: a box dropped while its task is
+    # queued or parked leaves the executor polling freed memory. The same
+    # holds for a future kept in a local. Moving the box is fine, the future
+    # stays where it is.
+    pub fn future(self: @&BoxFuture<T>) -> @&Future
+        @&*(self.at as *Future)
+
+    # Run the future to its end and give its result; the block is freed. It
+    # takes the box, so a future is finished once.
+    pub async fn finish(self: BoxFuture<T>) -> T
+        await self.ended()
+        self.take()
+
+    # Poll the future once: pending until it has ended.
+    fn ended(self: @&BoxFuture<T>) -> Option<()>
+        if future_poll(self.future()) then Some(()) else None
+
+    # The finished future's result. A finished future holds nothing else, so
+    # its block is only freed.
+    fn take(self: @&BoxFuture<T>) -> T
+        let head: *FutureHead<T> = self.at
+        self.at = null
+        let result: T = ptr_read<T>(@(*head).result)
+        free(head as *u8)
+        result
+
+impl<T> Drop for BoxFuture<T>
+    fn drop(self: @&BoxFuture<T>)
+        if self.at == null
+            return
+        if (*self.at).state == FINISHED
+            let unread: T = self.take()
+            return
+        let drop_at: fn(*u8) = self.drop_at
+        drop_at(self.at as *u8)
+        free(self.at as *u8)

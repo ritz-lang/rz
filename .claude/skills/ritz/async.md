@@ -123,15 +123,19 @@ fn main() -> i32
   (`Plain(a) => await a.read(n)`), and a `match @&place` whose arms await
   wants its place typed the same way.
 - **An `async fn` can't await itself**, directly or through others: its
-  future would contain itself. Write the recursion as a loop, or make one fn
-  of the cycle an ordinary fn that awaits the next in place.
+  future would contain itself. Write the recursion as a loop, or await the
+  inner call through a box: `await box_future(walk(child)).finish()`.
 - **Drops run where the block is left**, as in any fn, awaits in between
   included. A future dropped before it finishes drops the locals it holds,
   then its by-value parameters (§16.5).
 - **An awaited value moves like a call's**: `await send(buf)` takes `buf`,
   and what the `await` gives is its taker's, or a temporary dropped once.
-- **Keep the future in a local.** A future has no nameable type, so it can't
-  be a struct field or an array element by value; store an `@&Future` to it.
+- **Keep the future in a local, or box it.** A future has no nameable type.
+  For a struct field, a `Vec` or a return value, `box_future(f(x))`
+  (`ritzlib.async.boxed`, §16.6) builds it on the heap as a `BoxFuture<T>`:
+  `await b.finish()` takes the box and gives the result, `rt.spawn(b.future())`
+  runs it as a task. Box a large call made rarely, too: its caller's future
+  then holds two pointers for it.
 - **Never read a future's or the runtime's internals** (`__result`, `__state`,
   `waker_io_result`). `await p` is how a result is read.
 - **Don't block in an `async fn`**: no blocking `read`, no `sleep`, no busy
