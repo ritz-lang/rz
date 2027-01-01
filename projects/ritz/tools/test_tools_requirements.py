@@ -94,6 +94,7 @@ LOCAL_MODULES = {
     "compiler_names",  # projects/ritz/compiler_names.py, the --compiler names
     "exec_tmpdir",
     "likely_tests",
+    "program_fuzz",  # tools/program_fuzz.py, random programs through every compiler
     "python_deps",
     "ritz0_scope",  # tools/ritz0_scope.py, the gate's diff scope
     "compiler_scope",  # tools/compiler_scope.py, may a gate skip the bootstrap
