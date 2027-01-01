@@ -19,10 +19,15 @@ R="$T/repo"; git init -q -b main "$R"; cd "$R" || exit 1
 # pkg: whose directory the tip lacks, theirs included.
 mkdir -p projects/{rz,wx}; echo x | tee projects/{rz,wx}/.keep >/dev/null
 echo x > README.md; git add .; git commit -qm init
-# change <path>...: one commit touching each path; prints its SHA.
+# change <path>...: one commit adding a comment to each path, a new ritz.toml
+# after a [package] (the planner reads manifests and modules); prints its SHA.
 change() {
     local p
-    for p in "$@"; do mkdir -p "$(dirname "$p")"; echo "$RANDOM" >> "$p"; done
+    for p in "$@"; do
+        mkdir -p "$(dirname "$p")"
+        [[ "$p" != */ritz.toml || -e "$p" ]] || printf '[package]\nname = "p"\n' > "$p"
+        echo "# $RANDOM" >> "$p"
+    done
     git add -A; git commit -qm "change $*"; git rev-parse HEAD
 }
 # targets [<range>]: the plan's target names on one line.
@@ -297,6 +302,58 @@ change projects/rythoz/lib/l.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets" "an on-hold package plans no smoke of its own"
 change projects/rythoz/lib/l.ritz projects/editor/src/e.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap entry:editor" "an on-hold package beside another: only the other's targets"
+git reset -q --hard "$mark"
+# A change to what a package shows its importers builds each package that
+# imports it, directly or through another, and runs none of their tests
+# (tools/api_importers.py; test_api_importers.py has the rule's cases).  A
+# car added a variant to rld's LinkError, ritz-c's match missed it, and its
+# smoke, which built rld alone, passed.
+mark="$(git rev-parse HEAD)"
+# package <dir> [<dependency dir>]: projects/<dir>/ritz.toml.
+package() {
+    mkdir -p "projects/$1/src"
+    printf '[package]\nname = "%s"\nsources = ["src"]\n\n[dependencies]\n' "${1//-/_}" > "projects/$1/ritz.toml"
+    [[ -z "${2:-}" ]] || printf '%s = { path = "../%s" }\n' "${2//-/_}" "$2" >> "projects/$1/ritz.toml"
+}
+# link_error <variant>...: rld's module, with a body no importer sees.
+link_error() {
+    { echo "pub enum LinkError"; printf '    %s\n' "$@"; printf '\npub fn link() -> i64\n    %s\n' "${BODY:-1}"; } \
+        > projects/rld/src/input.ritz
+}
+commit() { git add -A; git commit -qm "$1"; }
+package rld; package ritz-c rld; package ide ritz-c; package apart
+link_error Script
+echo 'import rld.input' > projects/ritz-c/src/harland.ritz
+echo 'import ritz_c.harland' > projects/ide/src/main.ritz
+echo 'import input' > projects/apart/src/main.ritz
+commit "rld and what imports it"
+link_error Script Assertion; commit "a new LinkError variant"; api="$(git rev-parse HEAD)"
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap build:ide build:ritz-c pkg:rld" "a public enum's new variant builds who imports it, directly or through another"
+b="$(bash "$SP" plan | grep '^build:ritz-c	')"
+has "$b" "\./rz build ritz-c --compiler ritz1;" "build: builds the importer under ritz1"
+eq "$(grep -c 'rz test' <<<"$b")" 0 "and runs none of its tests"
+eq "$(targets "$api^!")" "$(targets)" "X^! plans the same importers"
+(cd "$T/stub" && : > rz.log && printf 'print("ritz-c\\t1")\n' > projects/ritz/tools/known_failures.py && bash -c "$(cut -f2 <<<"$b")" >out.log 2>&1); rc=$?
+eq "$rc $(wc -l < "$T/stub/rz.log")" "0 0" "a build known failure excuses an importer's build"
+# What already builds an importer is not planned twice.
+link_error Script; echo '# x' >> projects/ritz-c/src/harland.ritz; commit "both"
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap build:ide pkg:ritz-c pkg:rld" "an importer the diff touches keeps its pkg:, which builds it"
+link_error Script Assertion; echo x >> rz; commit "the entry point too"
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap build-all pkg:rld pkg:rz" "build-all already builds every importer"
+BODY=2 link_error Script Assertion; commit "a body"
+eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:rld" "a body no importer sees plans none"
+# The rule cannot be read (here, a broken rz.toml): every package, never none.
+echo '[broken' >> rz.toml; commit "broken manifest"
+link_error Script; commit "a variant goes"
+eq "$(targets 2>/dev/null)" "smoke tools-ratchets ritz1-bootstrap build-all pkg:rld" "importers that can't be read are every package"
+has "$(bash "$SP" plan 2>&1 >/dev/null)" "importers.*build-all" "and the plan says so"
+# check holds a quote to them; a spec gate builds every package.
+q="smoke ${api:0:12} [smoke tools-ratchets ritz1-bootstrap pkg:rld] EXIT=0"
+out="$(bash "$SP" check "$api^..$api" "$q")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses build:ide build:ritz-c" "check refuses a quote without the importers' builds" \
+    || bad "check refuses a quote without the importers' builds (rc=$rc)"
+out="$(bash "$SP" check "$api^..$api" "gate 7740-x.log SHA=${api:0:12} TIER=spec FULL=[rld] EXIT=0")"; rc=$?
+eq "$rc" 0 "a spec gate, which builds every package, covers them"
 git reset -q --hard "$mark"
 
 # A CI boot script's pin.  Train e0f78f1e went red on

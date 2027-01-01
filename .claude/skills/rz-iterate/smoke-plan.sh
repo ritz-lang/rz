@@ -104,6 +104,14 @@
 #     one whose exclusion reason starts  nothing: the package is suspended
 #     "on hold" (rythoz, Aaron,          and no smoke builds or tests it
 #     2026-12-08)
+#     a change there that importers can    build:<pkg> for each package that
+#     see (a declaration, not a fn's       imports it, directly or through
+#     body: tools/api_importers.py)        another: its build under ritz1, not
+#                                          its tests, unless the plan already
+#                                          builds it (a variant added to rld's
+#                                          LinkError broke ritz-c's match, and
+#                                          the car's smoke built rld alone);
+#                                          build-all if the tool fails
 #   a projects/**/ritz.toml added        pkg:rz, as well as the package
 #     or removed (a workspace             rule above: `./rz test rz` holds
 #     member change)                      the deps-env corpus for every
@@ -265,6 +273,9 @@ cmd_of() {
         # first.
         pkg:*)            local p="${1#pkg:}"
                           echo "rc=0; kf() { python3 projects/ritz/tools/known_failures.py list --gate \$1 --compiler ritz1 | cut -f1 | grep -qxF '$p'; }; if kf build; then echo \"$p: build under ritz1 excused by known-failures/\"; exit 0; fi; ./rz build $p --compiler ritz1 || rc=1; if kf parity; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1 || rc=1; fi; exit \$rc" ;;
+        # An importer of a changed interface: pkg:'s build, excused as it is.
+        build:*)          local p="${1#build:}"
+                          echo "if python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1 | cut -f1 | grep -qxF '$p'; then echo \"$p: build under ritz1 excused by known-failures/\"; else ./rz build $p --compiler ritz1; fi" ;;
         # A language diff's package (see plan_targets): built under every
         # compiler the gate builds it with, all three in full (a package can
         # build under ritz0 while ritz1 refuses it), then tested under ritz1,
@@ -425,7 +436,8 @@ targets_of() {
 # tree against $ROOT so a scratch repo is judged by today's rule; a missing
 # tool or any failure counts as a change.  --proven: a closure a gate has
 # already proven (tools/compiler_ledger.py) is no language change.
-CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
+TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools"
+CLOSURE="$TOOLS/compiler_closure.py"
 
 # base_of <range...>: the range's near end (X^! -> X^, A..B -> A, A B -> A).
 base_of() {
@@ -455,6 +467,16 @@ ritz0_outside() {
         || echo "$candidates"
 }
 
+# importers_of <files> <range...>: the packages that import what the range
+# changed of a package's interface, one per line (tools/api_importers.py, run
+# as $CLOSURE is).  Fails when they can't be told.  Asked only when <files>,
+# the diff, has a package's module or manifest.
+importers_of() {
+    grep -E '^projects/.*(\.ritz|/ritz\.toml)$' <<<"$1" | grep -qv '^projects/ritz/' || return 0
+    shift
+    python3 "$TOOLS/api_importers.py" --repo "$ROOT" "$(base_of "$@")" "$TIP"
+}
+
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
 # ritz1_bootstrap or ritz1 (with unit ahead of the bootstrap, a fresh
@@ -477,9 +499,9 @@ ORDER=(smoke doc-examples tools-ratchets suite-count deps-env harness-selftest r
 needs_ritz1() { [[ "$1" == unit ]]; }
 
 # plan_targets <range...>: every target for the diff, smoke first, in ORDER,
-# then ci:/entry:/parity:/pkg:/skill: targets sorted.
+# then build:/ci:/entry:/parity:/pkg:/skill: targets sorted.
 plan_targets() {
-    local files t o p extra=() tip last
+    local files t o p extra=() tip last importers every
     local -A want=()
     files="$(git -C "$ROOT" diff --name-only "$@")" || die "bad range: $*"
     # The commit whose tree says where packages are (pkg_of): the range's
@@ -533,6 +555,19 @@ plan_targets() {
             unset 'want[$t]'; want[parity:${t#pkg:}]=1
         done
     fi
+    # The importers of a changed interface, but not one the plan builds
+    # already: by its own target, or in a sweep, which builds every package
+    # rz.toml does not exclude.
+    if ! importers="$(importers_of "$files" "$@")"; then
+        echo "smoke-plan: can't tell the importers of this diff: build-all" >&2
+        importers=""; [[ -n "${want[build-all-ritz1]:-}" ]] || want[build-all]=1
+    fi
+    every="${want[build-all]:-}${want[build-all-ritz1]:-}"
+    while IFS= read -r p; do
+        [[ -n "$p" && -z "${want[pkg:$p]:-}${want[parity:$p]:-}${want[entry:$p]:-}" ]] || continue
+        [[ -z "$every" ]] || grep -qxF -- "projects/$p" <<<"$EXCLUDED" || continue
+        want[build:$p]=1
+    done <<<"$importers"
     # tools-unit runs all of tools/ and unit all of ritz0, its -m inproc
     # half included: both, and the ratchets are covered.
     [[ -z "${want[tools-unit]:-}" || -z "${want[unit]:-}" ]] || unset 'want[tools-ratchets]'
@@ -545,7 +580,7 @@ plan_targets() {
     # rz's test.sh runs the corpus check itself.
     [[ -z "${want[pkg:rz]:-}${want[parity:rz]:-}" ]] || unset 'want[deps-env]'
     for o in "${ORDER[@]}"; do [[ -n "${want[$o]:-}" ]] && echo "$o"; done
-    for t in "${!want[@]}"; do case "$t" in entry:*|pkg:*|parity:*|skill:*|ci:*) extra+=("$t") ;; esac; done
+    for t in "${!want[@]}"; do case "$t" in build:*|entry:*|pkg:*|parity:*|skill:*|ci:*) extra+=("$t") ;; esac; done
     [[ ${#extra[@]} -eq 0 ]] || printf '%s\n' "${extra[@]}" | sort
 }
 
@@ -705,11 +740,13 @@ cmd_run() {
 # ritz1's build closure, so the spec tier does not vouch for them.  A pkg:
 # target is covered when its package is in FULL (ci_local's SPEC FULL line:
 # the packages the gate's diff touched, `rz test --full`), or FULL is `*` (a
-# gate with no base runs every package in full).  Nothing else: no parity
+# gate with no base runs every package in full).  A build: target is one of
+# `rz build --all`'s, unless rz.toml excludes it.  Nothing else: no parity
 # sweep, skill test, ci: pin, ritz0 suite or builder image.
 spec_covers() {
     case "$1" in
         smoke|doc-examples|tools-unit|tools-ratchets|ritz1-bootstrap|ritzlib-ritz1|build-all) return 0 ;;
+        build:*) ! git -C "$ROOT" show "$sha:rz.toml" 2>/dev/null | grep -q "^\"projects/${1#build:}\" *=" ;;
         pkg:*) [[ "$2" == " * " || "$2" == *" ${1#pkg:} "* ]] ;;
         *) return 1 ;;
     esac

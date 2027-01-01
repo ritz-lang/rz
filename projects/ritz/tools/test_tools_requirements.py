@@ -41,6 +41,7 @@ REQUIREMENTS = [
 # Modules importable without any declaration: the standard library, plus the
 # repo's own modules, which are resolved by path rather than installed.
 LOCAL_MODULES = {
+    "api_importers",  # tools/api_importers.py, who imports a changed interface
     "ci_local",
     "boot_pool",  # tools/boot_pool.py, the N-wide boot pool
     "qemu_log",  # tools/qemu_log.py, the gate's QEMU guests
@@ -67,6 +68,7 @@ LOCAL_MODULES = {
     "producers",  # projects/ritz/producers.py, rllvm/razm routing
     "cas",  # projects/ritz/cas.py, the artifact store (cas._TARGET pins)
     "compiler_identity",  # projects/ritz/ritz0/, the compiler hash
+    "module_interface",  # projects/ritz/ritz0/, what an importer sees of a module
     "emitter",  # projects/ritz/ritz0/emitter/, fn_cache's COMPILER_HASH
     "apply_string_migration",
     "check_liveness",
