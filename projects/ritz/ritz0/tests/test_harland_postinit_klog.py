@@ -306,8 +306,8 @@ def test_ring_write_byte_not_changed():
     """main's ring_write_byte came across, not the branch's clamped one."""
     body = _body(_code(KLOG), "ring_write_byte")
     # Indexes with i64 (ring_head is a u64; i32 was a needless narrowing).
-    assert body.index("ring_buffer[ring_head as i64] = c") < body.index("if ring_head >= RING_BUFFER_SIZE")
-    assert body.count("if ring_head >= RING_BUFFER_SIZE") == 1
+    assert body.index("*ring_byte(ring_head) = c") < body.index("if ring_head >= klog_ring_size")
+    assert body.count("if ring_head >= klog_ring_size") == 1
 
 
 def _metrics(tmp_path):

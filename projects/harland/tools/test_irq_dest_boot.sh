@@ -80,12 +80,17 @@
 #
 # Usage: tools/test_irq_dest_boot.sh
 #        IRQ_DEST_BOOTS="plain vtd amdvi"  which boots to run (default all)
+#        IRQ_DEST_CPUS=N  the machine's CPUs, 2 to 256 (default 2). Every AP is
+#                       past the 8-bit IDs: APIC IDs 256 to 455, then from
+#                       512. The checks on one AP are on APIC ID 256's, CPU 1,
+#                       which has an NVMe queue of its own
 #        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
 #                       TCG; tools/accel.sh)
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N seconds for the boot (default 240; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial logs (irq-dest.log, irq-dest-vtd.log,
 #                       irq-dest-amdvi.log) into DIR
+#        QEMU_MEM=SIZE  guest RAM (default 2G)
 #        OVMF_CODE=F    OVMF firmware to use (default: search the usual paths)
 #
 # Exit: 0 = pass; 1 = the boot or a check failed; 3 = a required tool is
@@ -99,7 +104,11 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 # Same packages as test_tier1_boot.sh: init's suite spawns all of them.
-# The CPU the AP gets: APIC ID = socket 1 << 8 (core IDs take 8 bits).
+CPUS="${IRQ_DEST_CPUS:-2}"
+# The BSP has socket 0 to itself and the APs fill the next ones, so APIC ID =
+# socket << 8 | core (core IDs take 8 bits).
+CORES_PER_SOCKET=200
+SOCKETS=$((1 + (CPUS - 1 + CORES_PER_SOCKET - 1) / CORES_PER_SOCKET))
 AP_APIC_ID=256
 # The I/O APIC ID the amdvi guest's firmware tables give.
 AMDVI_IOAPIC_ID=33
@@ -111,6 +120,7 @@ for b in $BOOTS; do
     case "$b" in plain|vtd|amdvi) ;; *) setup_error "unknown boot in IRQ_DEST_BOOTS: $b";; esac
 done
 
+[ "$CPUS" -ge 2 ] 2>/dev/null && [ "$CPUS" -le 256 ] || setup_error "IRQ_DEST_CPUS=$CPUS: not 2 to 256 (MAX_CPUS)"
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
 if [ -n "${OVMF_CODE:-}" ]; then
@@ -157,7 +167,10 @@ python3 -c 'import sys; open(sys.argv[1], "wb").truncate(16 << 20)' "$WORK/nvme.
 # boot NAME SERIAL: boot the machine, NAME "vtd" / "amdvi" with that IOMMU.
 # Fails, with the reason printed, if the guest never got to run.
 boot() {
-    local name="$1" serial="$2" machine="q35" iommu=() vars=() pxb=() gdb=()
+    local name="$1" serial="$2" machine="q35" iommu=() vars=() pxb=() gdb=() aps=() i
+    for ((i = 0; i < CPUS - 1; i++)); do
+        aps+=(-device "$AP_CPU,socket-id=$((1 + i / CORES_PER_SOCKET)),core-id=$((i % CORES_PER_SOCKET)),thread-id=0")
+    done
     [ "$ACCEL" = kvm ] && [ "$name" != plain ] && machine="q35,kernel-irqchip=split"
     # The IOMMU first: it must exist before the PCI devices it remaps.
     [ "$name" = vtd ] && iommu=(-device intel-iommu,intremap=on,eim=on)
@@ -174,10 +187,10 @@ boot() {
     fi
     : > "$serial"
     timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine "$machine" "${ACCEL_ARGS[@]}" \
-        -smp 1,sockets=2,cores=200,maxcpus=400 \
-        -device "$AP_CPU,socket-id=1,core-id=0,thread-id=0" \
+        -smp "1,sockets=$SOCKETS,cores=$CORES_PER_SOCKET,maxcpus=$((SOCKETS * CORES_PER_SOCKET))" \
+        "${aps[@]}" \
         "${iommu[@]}" \
-        -m 2G -display none -no-reboot -monitor none \
+        -m "${QEMU_MEM:-2G}" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \
         -device virtio-blk-pci,drive=initramfs \
@@ -224,11 +237,11 @@ check() {
         echo "FAIL: $P LAPIC not in x2APIC mode (APIC ID $AP_APIC_ID needs it)"
         rc=1
     fi
-    if grep -aqF "(1 APs started)" "$SERIAL"; then
-        echo "PASS: $P the AP (APIC ID $AP_APIC_ID) started"
+    if grep -aqF "($((CPUS - 1)) APs started)" "$SERIAL"; then
+        echo "PASS: $P every AP started ($((CPUS - 1)), from APIC ID $AP_APIC_ID)"
     else
         grep -aE "Boot APs|TIMEOUT|skipped" "$SERIAL" | head -5
-        echo "FAIL: $P the AP with APIC ID $AP_APIC_ID did not start: no \"(1 APs started)\""
+        echo "FAIL: $P an AP did not start: no \"($((CPUS - 1)) APs started)\""
         rc=1
     fi
     local vio vio_n vio_w

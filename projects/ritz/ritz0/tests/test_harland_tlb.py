@@ -21,7 +21,7 @@ from test_harland_mmio_window import VMM_MODULES
 VMM_SRC = KERNEL_SRC / "mm" / "vmm.ritz"
 TLB_SRC = KERNEL_SRC / "mm" / "tlb.ritz"
 
-TLB_MODULES = ["mm.tlb", "sync.mbox", "sync.kicktime", "arch.x86_64.tsc", "arch.x86_64.tsc_calc", "arch.x86_64.cpu_map"] + VMM_MODULES
+TLB_MODULES = ["mm.tlb", "sync.mbox", "sync.kicktime", "arch.x86_64.tsc", "arch.x86_64.tsc_calc"] + VMM_MODULES
 
 # A fake PML4 in .bss (phys == virt: no physmap on the host), not loaded on
 # any CPU, so neither the map nor the unmap runs invlpg (which faults in

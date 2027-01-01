@@ -64,8 +64,8 @@ import mm.slab {
     slab_class_bytes
 }
 
-# A sub-window's size in the kernel's window: 64 of them fill its 512 GiB.
-pub const SLAB_CPU_SPAN: u64 = 0x200000000         # 8 GiB
+# The largest sub-window a CPU's slot map covers, and the kernel's.
+pub const SLAB_CPU_SPAN: u64 = 0x40000000          # 1 GiB
 # Empty slabs a CPU keeps for each class before it gives them back.
 pub const SLAB_EMPTY_KEEP: i64 = 2
 # Partial slabs a CPU keeps for each class before the depot gets them.
@@ -78,7 +78,7 @@ pub const SLAB_CACHE_BYTES: u64 = 0x4000          # 16 KiB
 
 const WORD_BITS: u64 = 64
 # A sub-window's slot map: SLAB_CPU_SPAN / SLAB_BYTES bits.
-const SLOT_WORDS: i64 = 1024
+const SLOT_WORDS: i64 = 128
 const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
 const ADDRESS_TOP: u64 = 0xFFFFFFFFFFFFFFFF
 
@@ -105,9 +105,13 @@ pub enum SlabInitError
     BadCpuCount                 # none, or more than MAX_CPUS
     BadSpan                     # not a power of two of whole slabs, or past SLAB_CPU_SPAN
 
+pub enum SlabAddError
+    NoSuchCpu                   # outside the window
+    AlreadyAdded
+
 pub enum SlabAllocError
     TooBig                      # past SLAB_MAX_OBJECT: the caller's large path
-    NoSuchCpu
+    NoSuchCpu                   # outside the window, or not added
     WindowFull                  # the CPU's sub-window has no free slot
     NoPages                     # the pages refused a new slab
 
@@ -148,7 +152,8 @@ struct ClassCache
     # atomic_load for a recent count, as a remote free reads live_bits.
     cached: i64
 
-struct CpuSlabs
+# One CPU's slabs: memory its owner hands the heap with add_cpu.
+pub struct CpuSlabs
     classes: [SLAB_CLASSES]ClassCache
     slot_lock: SpinLock         # the slot map: taken by this CPU, given back by any
     slots: [SLOT_WORDS]u64       # a bit set while its slot is committed
@@ -169,7 +174,8 @@ pub struct SlabHeap
     committed: i64              # atomic: slabs committed now
     depots: [SLAB_CLASSES]LockedRing
     returning: LockedRing       # all free, mapped, for return_pages
-    percpu: [MAX_CPUS]CpuSlabs
+    percpu: [MAX_CPUS]*CpuSlabs # null until add_cpu: that CPU has no slabs
+    irqsave: bool
 
 fn bit_of(slot: i64) -> u64
     1 << ((slot as u64) % WORD_BITS)
@@ -201,7 +207,7 @@ fn free_error(e: ObjectError) -> SlabFreeError
 
 impl SlabHeap
     # Set the heap up over `window`, nothing committed, its slabs' pages
-    # from `pages`.
+    # from `pages`. No CPU can use it until add_cpu.
     pub fn init(
         self: @&SlabHeap, window: SlabWindow, pages: SlabPages, irq: LockIrq
     ) -> Result<(), SlabInitError>
@@ -215,7 +221,7 @@ impl SlabHeap
             return Err(SlabInitError.BadSpan)
         if ADDRESS_TOP - window.base < (window.cpus as u64) * window.span
             return Err(SlabInitError.BadBase)
-        let irqsave: bool = match irq
+        self.irqsave = match irq
             LockIrq.SaveAndClear => true
             LockIrq.LeaveAlone => false
         self.window = window
@@ -224,28 +230,47 @@ impl SlabHeap
         self.pages = pages
         atomic_store(@self.committed, 0)
         self.returning.lock = spin_new()
-        spin_set_irqsave(@self.returning.lock, irqsave)
+        spin_set_irqsave(@self.returning.lock, self.irqsave)
         self.returning.slabs = SlabRing.new()
         for k in 0..SLAB_CLASSES
             self.cache_caps[k] = match slab_class_bytes(k)
                 Some(bytes) => cap_of(bytes)
                 None => unreachable("every k below SLAB_CLASSES is a class")
             self.depots[k].lock = spin_new()
-            spin_set_irqsave(@self.depots[k].lock, irqsave)
+            spin_set_irqsave(@self.depots[k].lock, self.irqsave)
             self.depots[k].slabs = SlabRing.new()
         for c in 0..MAX_CPUS
-            for k in 0..SLAB_CLASSES
-                self.percpu[c].classes[k].partial = SlabRing.new()
-                self.percpu[c].classes[k].full = SlabRing.new()
-                self.percpu[c].classes[k].empty = SlabRing.new()
-                atomic_store(@self.percpu[c].classes[k].remote_hint, 0)
-                self.percpu[c].classes[k].cached = 0
-            self.percpu[c].slot_lock = spin_new()
-            spin_set_irqsave(@self.percpu[c].slot_lock, irqsave)
-            for w in 0..SLOT_WORDS
-                atomic_store(@self.percpu[c].slots[w], 0)
-            self.percpu[c].slot_hint = 0
+            self.percpu[c] = null
         Ok(())
+
+    # Give CPU `cpu` its slabs, empty, in `mem`, which stays for the heap's
+    # life. Before that CPU's first call, and once.
+    pub fn add_cpu(self: @&SlabHeap, cpu: i32, mem: *CpuSlabs) -> Result<(), SlabAddError>
+        if not (0 <= cpu < self.window.cpus)
+            return Err(SlabAddError.NoSuchCpu)
+        if self.percpu[cpu] != null
+            return Err(SlabAddError.AlreadyAdded)
+        for k in 0..SLAB_CLASSES
+            mem.classes[k].partial = SlabRing.new()
+            mem.classes[k].full = SlabRing.new()
+            mem.classes[k].empty = SlabRing.new()
+            atomic_store(@mem.classes[k].remote_hint, 0)
+            mem.classes[k].cached = 0
+        mem.slot_lock = spin_new()
+        spin_set_irqsave(@mem.slot_lock, self.irqsave)
+        for w in 0..SLOT_WORDS
+            atomic_store(@mem.slots[w], 0)
+        mem.slot_hint = 0
+        self.percpu[cpu] = mem
+        Ok(())
+
+    # Let each CPU's sub-window hold `slots` slabs, fewer than its span does:
+    # how a self-test fills one. None lifts the limit.
+    pub fn limit_slots(self: @&SlabHeap, slots: Option<i64>)
+        let whole: i64 = (self.window.span / SLAB_BYTES) as i64
+        self.slots_per_cpu = match slots
+            Some(n) => if 0 <= n < whole then n else whole
+            None => whole
 
     # Slabs committed now, wherever they are, returning ones included.
     pub fn slabs_committed(self: @SlabHeap) -> i64
@@ -267,7 +292,7 @@ impl SlabHeap
         Some(n)
 
     fn has_cpu(self: @SlabHeap, cpu: i32) -> bool
-        0 <= cpu < self.window.cpus
+        0 <= cpu < self.window.cpus and self.percpu[cpu] != null
 
     # ------------------------------------------------------------------------
     # Slots and pages
@@ -504,6 +529,8 @@ impl SlabHeap
         let offset: u64 = addr - w.base
         let origin: i64 = (offset >> self.span_shift) as i64
         let slot: i64 = ((offset & (w.span - 1)) / SLAB_BYTES) as i64
+        if self.percpu[origin] == null
+            return Err(SlabFreeError.NoSlab)
         if (atomic_load(@self.percpu[origin].slots[word_of(slot)]) & bit_of(slot)) == 0
             return Err(SlabFreeError.NoSlab)
         let s: Slab = Slab.holding(addr)

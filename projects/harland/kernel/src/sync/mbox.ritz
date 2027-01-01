@@ -3,14 +3,14 @@
 #
 # Every CPU owns its kernel state, and only the owner writes it. Another CPU
 # that needs a change posts the owner a message and kicks it. Each CPU has
-# one mailbox: a multi-producer, single-consumer ring of MBOX_SLOTS slots,
-# each one cache line:
+# one mailbox: a multi-producer, single-consumer ring of SLOTS slots
+# (mbox_ring_slots), each one cache line:
 #
 #   slot: seq u64 | kind u32 | from u16 | flags u16 | pid u64 | arg[5] u64
 #
 # It is Vyukov's bounded queue. `seq` says whose turn the slot is: `t` when
 # the producer holding ticket `t` may write it, `t + 1` once that producer
-# published it, `t + MBOX_SLOTS` once the owner took it (the next lap's free
+# published it, `t + SLOTS` once the owner took it (the next lap's free
 # value). Order is FIFO by ticket, so FIFO per producer.
 #
 # Sized by credit (SMP_SCALE.md 4.4), so a ring cannot fill: a sender holds
@@ -179,15 +179,17 @@ struct MboxSlot
 # Messages one sender may have in one CPU's ring at once.
 pub const MBOX_CREDIT: u64 = 8
 
-# Slots per ring: every CPU's credit. The seq arithmetic needs a power of
-# two, and MAX_CPUS is 64.
-pub const MBOX_SLOTS: u64 = MBOX_CREDIT * (MAX_CPUS as u64)
+# The CPUs that have a mailbox, 0 before mbox_install: the machine's.
+var mbox_cpus: i32 = 0
 
-# Every CPU's ring: CPU c's slots are [c * MBOX_SLOTS, c * MBOX_SLOTS + MBOX_SLOTS).
-# Not in .bss: MAX_CPUS * MBOX_SLOTS of these is 2 MiB the image would
-# carry (tools/kernel_headroom.py). The boot installs the bytes from the
-# kernel heap (mbox_install) before mbox_init. A host test installs its own
-# buffer.
+# Slots per ring, every CPU's credit.
+pub fn mbox_ring_slots() -> u64
+    MBOX_CREDIT * (mbox_cpus as u64)
+
+# Every CPU's ring, one after another, CPU 0's first. Together they grow
+# with the square of the CPUs (8 KiB at 4, 32 MiB at 256), so the boot takes
+# them from the kernel heap once it knows how many it has (mbox_install),
+# before mbox_init. A host test installs its own buffer.
 var mbox_slots: *MboxSlot = null
 # The edits a wait took and kept for the drain, after the rings in the
 # same bytes: CPU `from`'s kept by CPU `to` at owed_index(to, from) (the
@@ -210,8 +212,9 @@ var mbox_strays: [MAX_CPUS]u64
 # covered by a wake already in flight (senders add atomically).
 var mbox_moves_in: [MAX_CPUS]u64
 # Credit spent: messages CPU `from` has in CPU `to`'s ring, at
-# owed_index(to, from). The sender adds, the owner subtracts.
-var mbox_owed_count: [MAX_CPUS * MAX_CPUS]u32
+# owed_index(to, from), after the kept edits in the same bytes. The sender
+# adds, the owner subtracts.
+var mbox_owed_count: *u32 = null
 # The CPUs with a FORWARD or RETURN in CPU `to`'s ring, not yet taken.
 var mbox_wake_from: [MAX_CPUS]CpuSet
 # Edits kept in mbox_kept_edit, per CPU (the owner alone).
@@ -246,29 +249,43 @@ var mbox_chasing: [MAX_CPUS]u64
 pub fn mbox_msg(kind: u32) -> MboxMsg
     MboxMsg { kind: kind, from: cpu_index() as u16, flags: 0, pid: 0, arg: [0, 0, 0, 0, 0] }
 
-fn ring_bytes() -> u64
-    (MAX_CPUS as u64) * MBOX_SLOTS * (sizeof(MboxSlot) as u64)
+fn cpu_pairs(cpus: i32) -> u64
+    cpus as u64 * cpus as u64
 
-# Bytes mbox_install must provide: one cache line per slot, every CPU, and
-# room for a kept edit per pair of CPUs.
-pub fn mbox_storage_bytes() -> u64
-    ring_bytes() + (MAX_CPUS as u64) * (MAX_CPUS as u64) * (sizeof(Option<MboxMsg>) as u64)
+fn ring_bytes(cpus: i32) -> u64
+    cpu_pairs(cpus) * MBOX_CREDIT * (sizeof(MboxSlot) as u64)
 
-# Point the rings and the kept edits at `mem`. `mem` stays for the life of
-# the boot and holds mbox_storage_bytes() bytes.
-pub fn mbox_install(mem: *u8)
+fn kept_edit_bytes(cpus: i32) -> u64
+    cpu_pairs(cpus) * (sizeof(Option<MboxMsg>) as u64)
+
+# Bytes mbox_install must provide for `cpus` CPUs: one cache line per slot,
+# and a kept edit and a credit count for each pair of CPUs.
+pub fn mbox_storage_bytes(cpus: i32) -> u64
+    ring_bytes(cpus) + kept_edit_bytes(cpus) + cpu_pairs(cpus) * 4
+
+# Give CPUs 0..cpus, at most MAX_CPUS, their mailboxes, in `mem`, which stays
+# for the life of the boot and holds mbox_storage_bytes(cpus) bytes.
+pub fn mbox_install(mem: *u8, cpus: i32)
+    if not (0 < cpus <= MAX_CPUS)
+        unreachable("mailboxes for more CPUs than the kernel has")
+    let kept: *u8 = mem + ring_bytes(cpus)
     mbox_slots = mem as *MboxSlot
-    mbox_kept_edit = (mem + (ring_bytes() as i64)) as *Option<MboxMsg>
+    mbox_kept_edit = kept as *Option<MboxMsg>
+    mbox_owed_count = (kept + kept_edit_bytes(cpus)) as *u32
+    mbox_cpus = cpus
 
 fn slot_of(cpu: i32, ticket: u64) -> *MboxSlot
-    let index: u64 = (cpu as u64) * MBOX_SLOTS + ticket % MBOX_SLOTS
+    let index: u64 = (cpu as u64) * mbox_ring_slots() + ticket % mbox_ring_slots()
     mbox_slots + (index as i64)
 
 fn valid_cpu(cpu: i32) -> bool
-    0 <= cpu < MAX_CPUS
+    0 <= cpu < mbox_cpus
 
 fn owed_index(to: i32, from: i32) -> i64
-    (to as i64) * (MAX_CPUS as i64) + (from as i64)
+    (to as i64) * (mbox_cpus as i64) + (from as i64)
+
+fn owed_count_of(to: i32, from: i32) -> *u32
+    mbox_owed_count + owed_index(to, from)
 
 fn kept_edit_of(to: i32, from: i32) -> *Option<MboxMsg>
     mbox_kept_edit + owed_index(to, from)
@@ -280,7 +297,7 @@ fn is_wake(kind: u32) -> bool
 # on the BSP before any CPU posts (main.ritz init_smp, before ap_boot_all).
 pub fn mbox_init()
     var cpu: i32 = 0
-    while cpu < MAX_CPUS
+    while cpu < mbox_cpus
         mbox_tail[cpu] = 0
         mbox_head[cpu] = 0
         pc_kick_pending[cpu] = 0
@@ -288,8 +305,8 @@ pub fn mbox_init()
         mbox_strays[cpu] = 0
         mbox_moves_in[cpu] = 0
         mbox_wake_from[cpu] = CpuSet.empty()
-        for from in 0..MAX_CPUS
-            mbox_owed_count[owed_index(cpu, from)] = 0
+        for from in 0..mbox_cpus
+            *owed_count_of(cpu, from) = 0
         mbox_kept_publish[cpu] = None
         mbox_kept_call[cpu] = None
         mbox_kept_heap_return[cpu] = None
@@ -297,10 +314,10 @@ pub fn mbox_init()
         mbox_kept_edits[cpu] = 0
         mbox_serving[cpu] = None
         mbox_chasing[cpu] = 0
-        for from in 0..MAX_CPUS
+        for from in 0..mbox_cpus
             *kept_edit_of(cpu, from) = None
         var i: u64 = 0
-        while i < MBOX_SLOTS
+        while i < mbox_ring_slots()
             (*slot_of(cpu, i)).seq = i
             i = i + 1
         cpu = cpu + 1
@@ -331,7 +348,7 @@ fn mbox_enqueue(to: i32, msg: MboxMsg)
     # post.reserve: lock xadd on the tail draws ticket t.
     let t: u64 = atomic_fetch_add(@mbox_tail[to], 1)
     let slot: *MboxSlot = slot_of(to, t)
-    # post.wait_free: the slot is ours once the owner freed lap t - MBOX_SLOTS.
+    # post.wait_free: the slot is ours once the owner freed lap t - SLOTS.
     # Every sender within its credit (mbox_charge) leaves it free: a ring
     # holds every CPU's credit.
     if atomic_load(@(*slot).seq) != t
@@ -359,7 +376,7 @@ fn mbox_charge(to: i32, msg: MboxMsg)
     let from: i32 = msg.from as i32
     if not valid_cpu(from)
         unreachable("a mailbox message names no CPU as its sender")
-    let owed: u32 = atomic_fetch_add(@mbox_owed_count[owed_index(to, from)], 1)
+    let owed: u32 = atomic_fetch_add(owed_count_of(to, from), 1)
     if owed as u64 >= MBOX_CREDIT
         klog("[mbox] over credit: cpu ")
         klog_dec(from as i64)
@@ -401,13 +418,13 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     # take.copy: the body out first. Freeing first would let a producer
     # overwrite the body while it is read.
     let msg: MboxMsg = (*slot).msg
-    # take.free: seq = head + MBOX_SLOTS hands the slot to ticket head + MBOX_SLOTS.
+    # take.free: seq = head + SLOTS hands the slot to ticket head + SLOTS.
     compiler_barrier()
-    volatile_store(@(*slot).seq, head + MBOX_SLOTS)
+    volatile_store(@(*slot).seq, head + mbox_ring_slots())
     mbox_head[cpu] = head + 1
     # The refund is locked, so a sender that sees it sees take.free too.
     let from: i32 = msg.from as i32
-    atomic_fetch_sub(@mbox_owed_count[owed_index(cpu, from)], 1)
+    atomic_fetch_sub(owed_count_of(cpu, from), 1)
     if is_wake(msg.kind)
         # wake.clear: before the pick reads the `on` words, so a move
         # published after that read finds the bit clear and posts.
@@ -477,7 +494,7 @@ pub fn mbox_moves_in_count(cpu: i32) -> u64
 pub fn mbox_owed(to: i32, from: i32) -> u64
     if not valid_cpu(to) or not valid_cpu(from)
         return 0
-    atomic_load(@mbox_owed_count[owed_index(to, from)]) as u64
+    atomic_load(owed_count_of(to, from)) as u64
 
 # A request's level (test/test_smp_proto.ritz case_levels): a wait serves
 # every request up to the level of the reply it waits for, and keeps the
@@ -669,7 +686,7 @@ pub fn mbox_switch_turn()
 fn serve_kept_edits(me: i32)
     if mbox_kept_edits[me] == 0
         return
-    for from in 0..MAX_CPUS
+    for from in 0..mbox_cpus
         let slot: *Option<MboxMsg> = kept_edit_of(me, from)
         match *slot
             Some(msg) =>
@@ -811,7 +828,7 @@ impl Drop for EditChase
 
 # Whether some CPU's edit is chasing process `pid`.
 fn chased(pid: u64) -> bool
-    for cpu in 0..MAX_CPUS
+    for cpu in 0..mbox_cpus
         if atomic_load(@mbox_chasing[cpu]) == pid
             return true
     false

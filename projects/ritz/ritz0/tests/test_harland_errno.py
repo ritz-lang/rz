@@ -157,7 +157,7 @@ def test_uptr_faults_are_errno_fault(compiler, tmp_path):
         ("uptr_validate_read(0 as *u8, 0)", "0"),
     ]
     _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\nimport mm.uptr\n\n" + PMM_STUB, cases,
-           ["syscall.errno", "mm.uptr", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL])
+           ["syscall.errno", "mm.uptr", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "arch.x86_64.cpu_map", "sync.spin", *SERIAL])
 
 
 @pytest.mark.integration
@@ -321,7 +321,7 @@ ELF_PRELUDE = """\
         return 106
 """
 
-ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "sync.spin", *SERIAL]
+ELF_MODULES = ["loader.image", "loader.elf", "mm.vmm", "proc.job", "ritzlib.cpu", "mm.pmm", "arch.x86_64.cpu_map", "sync.spin", *SERIAL]
 
 
 # elf_exec calls into the kernel (extern fns: alloc_user_stack is in

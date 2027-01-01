@@ -228,7 +228,7 @@ assumptions no longer hold:
 ### 4.1 Per-CPU kernel heap (the keystone)
 
 The kernel heap (`mm/heap.ritz`) serves every CPU from a 512 GiB window at
-PML4[258], split into three bands (`mm/heap_layout.ritz`): a 2 GiB slab
+PML4[258], split into three bands (`mm/heap_layout.ritz`): a 1 GiB slab
 sub-window for each CPU index, a first-fit arena (`g_arena`), and large
 blocks of 1 MiB and up (`g_large`). Freed pages go back at the BSP's drain
 (`mm/heap_return.ritz`).
@@ -252,9 +252,11 @@ elastic, and only the fast path is per CPU:
   mapped in the window and freed by any CPU under the VRange lock.
 - **Return:** fully empty slabs above a per-CPU high-water mark go back to
   the PMM, so a burst on one CPU does not pin memory there for good.
-- **Address tells slab:** the 512 GiB window is split into per-CPU
-  sub-windows (8 GiB each for 64 CPUs), where each CPU makes its slabs
-  without a shared lock. A slab is aligned to its size, so a free finds
+- **Address tells slab:** the first 256 GiB of the 512 GiB window are split
+  into per-CPU sub-windows (1 GiB for each of `MAX_CPUS`), where each CPU
+  makes its slabs without a shared lock. A CPU whose sub-window is full
+  takes its small blocks from the arena, and a free tells the two apart by
+  the address. A slab is aligned to its size, so a free finds
   the slab from the pointer by rounding down, and reads the owning CPU
   from the slab's head. The owner is kept there rather than implied by the
   sub-window because a partial slab can move through the depot to another
@@ -286,6 +288,31 @@ caches and the node arena. That data belongs in memory objects and the page
 cache (ST8 and ST9 of #7143), which take frames from the PMM and give them
 back under pressure. It does not belong in the kernel heap. A measurement
 card splits heap_used by use so this can be confirmed.
+
+#### What a CPU costs
+
+`.bss` and the tables the boot sizes by the CPU count come to 3.95 MiB at 1
+CPU, 4.53 MiB at 16 and 47.95 MiB at 256, besides each AP's stacks. For each
+CPU that is 16 KiB of PCID generations, 14 KiB of slab lists, 64 bytes of
+steal time and, past 16 CPUs, 1 KiB of log ring. The mailboxes take 580 bytes
+for each pair of CPUs: 145 KiB at 16 CPUs, 36 MiB at 256.
+
+A kernel-half TLB shootdown asks every other CPU and waits for all of them.
+The boot times it (`[tlb] shootdown of N CPUs: T ns`, the mean of 16). In KVM
+guests on shared hosts, whose idle vCPUs must first be woken:
+
+| Other CPUs | Time |
+|---|---|
+| 3 | 12 to 17 µs |
+| 15 | 109 µs |
+| 63 | 8.0 ms |
+| 95 | 1.2 ms |
+| 127 | 10.8 ms |
+| 191 | 1.1 to 18.6 ms |
+| 255 (on 192 real CPUs) | 39 ms |
+
+The spread past 63 is the host waking vCPUs, so these bound the cost and do
+not show how it grows.
 
 ### 4.2 Pipes, ptys and channels as objects any CPU may touch
 
@@ -367,7 +394,9 @@ that reply on, no CPU moves the process until the edit is served
 Mailbox sizing changes with it, and has: the MAX_PROCS+2 bound is replaced
 by credit. Each sender holds at most `MBOX_CREDIT` (8) messages in any one
 CPU's ring, charged at the post and refunded at the take, so a ring of
-`MBOX_CREDIT × MAX_CPUS` slots cannot fill. FORWARD and RETURN are wakes,
+`MBOX_CREDIT` slots per CPU the machine has cannot fill. The rings of all
+CPUs grow with the square of their number (9 KiB at 4 CPUs, 36 MiB at 256),
+so they come from the heap once the MADT is read (`cpu_storage.ritz`). FORWARD and RETURN are wakes,
 not work: the move is published in the process's `on` word, so a sender
 with a wake still in the ring posts no second one, and many processes on
 one CPU moving at once cost one slot. A post past its credit is a bug that

@@ -143,7 +143,7 @@ tick's phase
 Only ring 3 is preempted. The kernel is never preempted, and a syscall leaves the CPU only
 by blocking.
 
-- **CPUs:** up to 64. A process is placed at spawn on the least-loaded CPU
+- **CPUs:** up to 256 (`MAX_CPUS`). A process is placed at spawn on the least-loaded CPU
   and never migrates ([`K/proc/place.ritz`](../kernel/src/proc/place.ritz)).
   There are no per-CPU run queues; each CPU scans the shared table for its
   own processes.

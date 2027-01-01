@@ -133,8 +133,8 @@ def test_irq_dest_boot_runs_after_the_tier1_boot_and_before_the_log_upload():
 def test_the_machine_has_an_apic_id_256_cpu():
     text = (REPO / SCRIPT).read_text()
     assert 'machine="q35"' in text and '-machine "$machine"' in text and "+x2apic" in text
-    assert "-smp 1,sockets=2,cores=200,maxcpus=400" in text
-    assert "socket-id=1,core-id=0,thread-id=0" in text
+    assert 'CPUS="${IRQ_DEST_CPUS:-2}"' in text and "CORES_PER_SOCKET=200" in text
+    assert "AP_APIC_ID=256" in text
 
 
 @pytest.mark.unit
@@ -182,8 +182,10 @@ def tree(tmp_path):
     return {"script": tools / "test_irq_dest_boot.sh", "stubs": stubs, "ovmf": ovmf, "tmp": tmp_path}
 
 
-def _run(tree, serial: str, boots: str = "plain", renumber_exit: int = 0) -> subprocess.CompletedProcess:
+def _run(tree, serial: str, boots: str = "plain", renumber_exit: int = 0,
+         cpus: int = 2) -> subprocess.CompletedProcess:
     env = {
+        "IRQ_DEST_CPUS": str(cpus),
         "IRQ_DEST_BOOTS": boots,
         "PATH": f"{tree['stubs']}{os.pathsep}{os.environ['PATH']}",
         "HOME": str(tree["tmp"]),
@@ -205,6 +207,25 @@ def test_a_good_boot_passes(tree):
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: [plain] APIC ID 256's device interrupts go to the BSP" in r.stdout
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cpus, sockets, last", [
+    (2, 2, "socket-id=1,core-id=0"), (192, 2, "socket-id=1,core-id=190"), (256, 3, "socket-id=2,core-id=54"),
+])
+def test_every_ap_is_past_the_8_bit_ids(tree, cpus, sockets, last):
+    r = _run(tree, PASSED.replace("(1 APs started)", f"({cpus - 1} APs started)"), cpus=cpus)
+    assert r.returncode == 0, r.stdout + r.stderr
+    argv = (tree["tmp"] / "stub.log").read_text()
+    assert f"-smp 1,sockets={sockets},cores=200,maxcpus={sockets * 200}" in argv
+    assert argv.count("-x86_64-cpu,socket-id=") == cpus - 1 and "socket-id=0" not in argv
+    assert f"{last},thread-id=0" in argv
+
+
+@pytest.mark.integration
+def test_a_boot_that_lost_an_ap_fails(tree):
+    r = _run(tree, PASSED, cpus=192)
+    assert r.returncode == 1 and '"(191 APs started)"' in r.stdout, r.stdout
 
 
 @pytest.mark.integration

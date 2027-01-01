@@ -5,7 +5,7 @@
 #
 # Depends on PMM for page table allocation.
 
-import arch.x86_64.cpu_map { MAX_CPUS }
+import arch.x86_64.cpu_map { MAX_CPUS, cpus_present }
 import klog { klog, klog_hex, klog_dec }
 import ritzlib.option
 import ritzlib.result { Result }
@@ -141,13 +141,16 @@ pub const PCID_LIVE_MAX: i32 = 544
 var g_pcid_enabled: bool = false
 var pcid_gen: [4096]u32
 # pc_seen[cpu * PCID_COUNT + pcid]: the generation of `pcid` that this CPU's
-# TLB reflects; 0 is "nothing yet", and the first load flushes. A megabyte,
-# so vmm_set_pcid_seen takes it from the kernel heap at boot instead of .bss:
-# in .bss it alone puts the image past the physical 8 MiB OVMF keeps ACPI NVS
-# in (kernel/linker.ld). Until it is installed every PCID reads as stale, so
-# a load flushes its tag before trusting it.
+# TLB reflects; 0 is "nothing yet", and the first load flushes. 16 KiB for
+# each CPU the machine has, so it comes from the kernel heap once the MADT has
+# counted them (vmm_set_pcid_seen). Until then every PCID reads as stale, so a
+# load flushes its tag before trusting it.
 var pc_seen: *u8 = 0 as *u8
-pub const PCID_SEEN_BYTES: u64 = (MAX_CPUS as u64) * (PCID_COUNT as u64) * 4
+
+# The bytes of pc_seen for `cpus` CPUs.
+pub fn vmm_pcid_seen_bytes(cpus: i32) -> u64
+    (cpus as u64) * (PCID_COUNT as u64) * 4
+
 # Each live space's page table (an atomic word, 0 for a free row) and its
 # PCID, written before it. A row never moves while its space lives, so a
 # switch on any CPU finds its own without the lock.
@@ -218,7 +221,7 @@ pub fn vmm_cpu_init()
 # callers ask about a space whose process cannot be picked anywhere.
 pub fn vmm_pml4_loaded_on(pml4: u64, except: i32) -> i32
     var c: i32 = 0
-    while c < MAX_CPUS
+    while c < cpus_present()
         if c != except and volatile_load(@pc_active_pml4[c]) == pml4
             return c
         c = c + 1
@@ -241,15 +244,15 @@ fn pc_seen_put(cpu: i32, pcid: u32, gen: u32)
     *slot = gen
 
 # Install pc_seen's storage, zeroed so every CPU's first load of a PCID
-# flushes. `mem` comes from the kernel heap once it is up; without it the
-# tagged-TLB path is turned off, and plain CR3 loads still flush.
-pub fn vmm_set_pcid_seen(mem: *u8)
+# flushes: `mem` holds vmm_pcid_seen_bytes(cpus), and no CPU past `cpus`
+# ever runs. Without it the tagged-TLB path is turned off, and plain CR3
+# loads still flush.
+pub fn vmm_set_pcid_seen(mem: *u8, cpus: i32)
     if mem == 0 as *u8
         g_pcid_enabled = false
         klog("[vmm] PCID off: no memory for pc_seen\n")
         return
-    for i in 0..PCID_SEEN_BYTES
-        *(mem + i) = 0
+    span_from_ptr<u8>(mem, vmm_pcid_seen_bytes(cpus) as i64).zero()
     pc_seen = mem
 
 fn pcid_ok(pcid: u32) -> bool

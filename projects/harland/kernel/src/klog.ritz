@@ -152,22 +152,35 @@ pub fn klog_crash_export()
 # Ring Buffer
 # ============================================================================
 #
-# Statically allocated (BSS), usable before the heap exists. Overwrites the
-# oldest bytes when full. 48 KiB holds a whole QEMU boot log up to the crash
-# dump (~23 KiB with every line stamped) with room for what follows.
+# Overwrites the oldest bytes when full. It starts in .bss, usable before
+# the heap exists: 48 KiB holds a whole QEMU boot log up to the crash dump
+# (~23 KiB with every line stamped) with room for what follows. Each CPU adds
+# its own boot lines, so a machine with many gets a larger one from the heap
+# (klog_ring_grow) before it starts them.
 
 pub const RING_BUFFER_SIZE: u64 = 49152
+# The most CPUs whose lines RING_BUFFER_SIZE has room for, and the room each
+# one's take when there are more.
+const RING_CPUS_COVERED: u64 = 16
+const RING_BYTES_PER_CPU: u64 = 1024
 
-var ring_buffer: [49152]u8
+var ring_buffer: [RING_BUFFER_SIZE]u8
+var ring_grown: *u8 = null     # the larger ring, once there is one
+var klog_ring_size: u64 = RING_BUFFER_SIZE
 var ring_head: u64 = 0         # Next write position
 var ring_wrapped: bool = false # Has the buffer wrapped around?
 var ring_total: u64 = 0        # Bytes ever written (klog_mark)
 
+fn ring_byte(at: u64) -> *u8
+    if ring_grown != null
+        return ring_grown + at
+    (@ring_buffer[0] as *u8) + at
+
 fn ring_write_byte(c: u8)
-    ring_buffer[ring_head as i64] = c
+    *ring_byte(ring_head) = c
     ring_total = ring_total + 1
     ring_head = ring_head + 1
-    if ring_head >= RING_BUFFER_SIZE
+    if ring_head >= klog_ring_size
         ring_head = 0
         ring_wrapped = true
 
@@ -178,17 +191,39 @@ pub fn ring_clear()
     ring_total = 0
     klog_line_start = true
 
+# The ring `cpus` CPUs' boot log needs, in bytes.
+pub fn klog_ring_bytes_for(cpus: u64) -> u64
+    if cpus <= RING_CPUS_COVERED
+        return RING_BUFFER_SIZE
+    RING_BUFFER_SIZE + cpus * RING_BYTES_PER_CPU
+
+# The most bytes the ring holds.
+pub fn ring_capacity() -> u64
+    klog_ring_size
+
+# Move the ring, with all it holds, to `mem`, which stays for the life of the
+# boot. Nothing for one no larger than the ring is.
+pub fn klog_ring_grow(mem: [u8])
+    let h: LogHold = klog_take()
+    if mem.len as u64 > klog_ring_size
+        let held: u64 = ring_copy(mem.ptr, mem.len) as u64
+        ring_grown = mem.ptr
+        klog_ring_size = mem.len as u64
+        ring_head = held
+        ring_wrapped = false
+    klog_give(h)
+
 # Valid bytes in the ring.
 fn ring_len() -> u64
     if ring_wrapped
-        return RING_BUFFER_SIZE
+        return klog_ring_size
     ring_head
 
 # Byte i of the ring in chronological order (0 = oldest).
 fn ring_at(i: u64) -> u8
     if ring_wrapped
-        return ring_buffer[((ring_head + i) % RING_BUFFER_SIZE) as i64]
-    ring_buffer[i as i64]
+        return *ring_byte((ring_head + i) % klog_ring_size)
+    *ring_byte(i)
 
 # Copy the newest min(ring length, max) bytes, oldest first, into dst.
 # Returns the count.

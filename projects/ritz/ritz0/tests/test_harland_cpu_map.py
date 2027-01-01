@@ -73,7 +73,7 @@ fn put_x2apic(buf: *u8, off: i64, x2apic_id: u32, flags: u8) -> i32
     0
 
 fn main() -> i32
-    if MAX_CPUS != 64
+    if MAX_CPUS != 256
         return 1
     cpu_map_reset()
     if num_cpus != 0 or cpu_index_of_apic_id(0) != -1
@@ -95,24 +95,24 @@ fn main() -> i32
     # An APIC ID that isn't in the table flags nothing.
     if cpu_map_mark_started(7) != -1 or cpu_map_started(0) != 0 or cpu_map_started(1) != 0
         return 9
-    if cpu_map_started(-1) != 0 or cpu_map_started(64) != 0
+    if cpu_map_started(-1) != 0 or cpu_map_started(256) != 0
         return 10
     # Fill to MAX_CPUS (well past the old 16); the next CPU is refused and changes nothing.
-    var id: u32 = 100
-    while num_cpus < 64
+    var id: u32 = 1000
+    while num_cpus < 256
         if cpu_map_add(id) != num_cpus as i32 - 1
             return 11
         id = id + 1
-    if cpu_map_add(300) != -1 or num_cpus != 64 or cpu_index_of_apic_id(300) != -1
+    if cpu_map_add(5000) != -1 or num_cpus != 256 or cpu_index_of_apic_id(5000) != -1
         return 12
-    if cpu_index_of_apic_id(111) != 15 or cpu_apic_ids[15] != 111 or cpu_index_of_apic_id(159) != 63
+    if cpu_index_of_apic_id(1011) != 15 or cpu_apic_ids[15] != 1011 or cpu_index_of_apic_id(1251) != 255
         return 13
-    # CPU indexes past 16 flag and read their own started flag.
-    if cpu_map_mark_started(140) != 44 or cpu_map_started(44) != 1 or cpu_map_started(43) != 0
+    # CPU indexes past 63 flag and read their own started flag.
+    if cpu_map_mark_started(1196) != 200 or cpu_map_started(200) != 1 or cpu_map_started(199) != 0
         return 15
     # reset forgets CPUs and their started flags
     cpu_map_reset()
-    if num_cpus != 0 or cpu_index_of_apic_id(16) != -1 or cpu_map_started(2) != 0 or cpu_map_started(44) != 0
+    if num_cpus != 0 or cpu_index_of_apic_id(16) != -1 or cpu_map_started(2) != 0 or cpu_map_started(200) != 0
         return 14
     # x2APIC IDs (32 bits, past the 8-bit xAPIC destination) are kept whole.
     if cpu_map_add(0) != 0 or cpu_map_add(0x12345) != 1 or cpu_apic_ids[1] != 0x12345
@@ -170,7 +170,7 @@ fn main() -> i32
         return 29
     if cpu_map_boot_begin(2) != 0 or not cpu_map_boot_abandon(2) or cpu_map_boot_claim(5) != -1
         return 30
-    if cpu_map_boot_claim(77) != -1 or cpu_map_boot_begin(-1) != -1 or cpu_map_boot_begin(64) != -1 or cpu_map_boot_abandon(64)
+    if cpu_map_boot_claim(77) != -1 or cpu_map_boot_begin(-1) != -1 or cpu_map_boot_begin(256) != -1 or cpu_map_boot_abandon(256)
         return 31
     cpu_map_boot_begin(1)
     cpu_map_reset()
@@ -191,7 +191,7 @@ fn main() -> i32
     cpu_map_mark_started(4)
     if place_pinned(1) != 1
         return 34
-    if place_pinned(3) != 2 or place_pinned(-1) != 2 or place_pinned(64) != 2
+    if place_pinned(3) != 2 or place_pinned(-1) != 2 or place_pinned(256) != 2
         return 35
     if place_pinned(0) != 2
         return 36
@@ -201,7 +201,7 @@ fn main() -> i32
     # cpu_map_apic_id (AGAST #4877): where the kernel aims netd's MSI-X.
     if cpu_map_apic_id(2).unwrap_or(0) != 4 or cpu_map_apic_id(0).unwrap_or(9) != 0
         return 38
-    if cpu_map_apic_id(4).is_some() or cpu_map_apic_id(-1).is_some() or cpu_map_apic_id(64).is_some()
+    if cpu_map_apic_id(4).is_some() or cpu_map_apic_id(-1).is_some() or cpu_map_apic_id(256).is_some()
         return 39
     # The BSP flags its own index when it starts the scheduler (sched_start):
     # /sys/cpu/0/started reads 1, and the BSP still is no placement target.
@@ -214,18 +214,18 @@ fn main() -> i32
     if place_pinned(-1) != 0 or place_pinned(1) != 0
         return 41
     cpu_map_mark_cpu_started(-1)
-    cpu_map_mark_cpu_started(64)
+    cpu_map_mark_cpu_started(256)
     if cpu_map_started(1) != 0
         return 42
     0
 """
 
-CLAIMS = {1: "MAX_CPUS is 64", 2: "reset empties the table", 3: "add returns CPU indexes in order",
+CLAIMS = {1: "MAX_CPUS is 256", 2: "reset empties the table", 3: "add returns CPU indexes in order",
           4: "APIC ID -> CPU index", 5: "absent APIC ID -> -1", 6: "mark_started returns the index",
           7: "only the AP's own index is flagged", 8: "APIC ID 255 flags index 3",
           9: "unknown APIC ID flags nothing", 10: "out-of-range index reads 0",
-          11: "add up to MAX_CPUS", 12: "65th CPU refused", 13: "16th and 64th CPUs recorded",
-          14: "reset clears started flags", 15: "CPU index 44 flags itself",
+          11: "add up to MAX_CPUS", 12: "257th CPU refused", 13: "16th and 256th CPUs recorded",
+          14: "reset clears started flags", 15: "CPU index 200 flags itself",
           16: "32-bit x2APIC ID kept whole", 17: "an ID > 255 needs x2APIC", 18: "IDs <= 255 don't",
           19: "MADT type 0 CPU recorded", 20: "MADT type 9 CPU recorded", 21: "online-capable type 9 recorded",
           22: "disabled CPUs skipped", 23: "a CPU in both type 0 and 9 keeps one index",
@@ -318,7 +318,7 @@ def test_no_file_spells_the_cpu_limit_again():
     """A [16] array with MAX_CPUS = 64 was a BSS overflow once CPU 16 booted
     (#4184): per-CPU arrays take their length from cpu_map's MAX_CPUS, and no
     module keeps a second limit."""
-    assert _max_cpus() >= 64
+    assert _max_cpus() >= 256
     for path in sorted(KERNEL_SRC.rglob("*.ritz")):
         code = _code(path)
         rel = path.relative_to(KERNEL_SRC)
@@ -376,7 +376,7 @@ def test_the_bsp_is_cpu_0_and_the_heap_drain_is_wired_before_any_ap_starts():
     assert "cpu_gs_init(BSP_CPU)" in smp, "the BSP takes an index other than BSP_CPU"
     assert "cpu_index_of_apic_id" not in smp, "the BSP is looked up by MADT position"
     assert "heap_wait_install()" in smp, "the heap's drain hooks are never registered"
-    assert smp.index("mbox_init()") < smp.index("heap_wait_install()") < smp.index("ap_boot_all()"), smp
+    assert smp.index("cpu_storage_init(") < smp.index("heap_wait_install()") < smp.index("ap_boot_all()"), smp
     install = _body(_code(KERNEL_SRC / "sync" / "heap_wait.ritz"), "heap_wait_install")
     assert "mbox_set_heap_return(heap_return_serve)" in install, "the BSP never runs a HEAP_RETURN"
     assert re.search(r"heap_set_return_hooks\(\s*post_heap_return\s*,\s*wait_heap_return\s*\)", install), install
