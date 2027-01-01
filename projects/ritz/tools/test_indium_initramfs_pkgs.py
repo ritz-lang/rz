@@ -69,7 +69,7 @@ BOOT_CONSUMERS = tuple(
     for name in (
         "session_suite.sh", "test_tier1_boot.sh", "test_shell_boot.sh",
         "test_deckard_monorepo_boot.sh",
-        "test_svcd_boot.sh", "test_job_limits_boot.sh",
+        "test_svcd_boot.sh", "test_svcd_critical_boot.sh", "test_job_limits_boot.sh",
         "test_wifi_boot.sh", "test_service_names_boot.sh",
         "test_netd_svcd_boot.sh", "test_netd_capture_boot.sh", "test_nic_handover_boot.sh", "test_exchange_handover_boot.sh",
         "test_blk_assign_boot.sh", "test_blockdrv_boot.sh",

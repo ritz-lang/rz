@@ -80,6 +80,13 @@
 # a crash with reason `memory`; `svc status` (src/svc_status.ritz) says so,
 # and what the job holds.
 #
+# A manifest with `root_critical = true` names a service that holds up what
+# would repair it (docs/SUPERVISOR.md section 23, src/svc_critical.ritz).
+# svcd starts those first, from copies in RAM, tries one that fails again
+# for ever, and refuses to stop it. When the image has one, svcd reads
+# nothing but the image until init says that storage has settled, and only
+# then loads the other manifests and starts their services.
+#
 # A restart starts the service again outside the crash budget. A restart's or a
 # swap's binary is started only if its signature chains to a trusted root
 # (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
@@ -124,11 +131,11 @@ import ritzlib.cap {
     CAP_TYPE_SERVICE, CAP_TYPE_DATASET, CAP_TYPE_PAGER, NET_SERVICE_OBJECT, SERVICE_ANY_NAME,
 }
 import ritzlib.command { Child, Command, command }
-import ritzlib.config { LayeredConfig, config_names, config_read_layered }
+import ritzlib.config { LayeredConfig, config_read_layered }
 import ritzlib.dataset { dataset_ready }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
-import ritzlib.fs { path_join, read_file, read_file_capped, sync }
+import ritzlib.fs { read_file, read_file_capped, sync }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Client, Watch }
@@ -154,13 +161,13 @@ import ritzlib.tz { TimeZone }
 import pkg_install { Trust }
 import pkg_installed { Installed }
 import svc_abi.svc_admin {
-    ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX, admin_service, allows,
-    missing_right,
+    ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, admin_service, allows, missing_right,
 }
 import svc_manifest {
-    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Managed, Manifest, NameGrant,
+    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
     ServiceKind, SwapMode, parse_manifest, services_dir,
 }
+import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new, service_named }
 import svc_ready { Readiness }
@@ -201,9 +208,10 @@ import svc_user_check {
 }
 import svc_user_files { Kept, LogFile, UserFileError, UserFiles }
 import svc_user_manifest { Subtree, UserCap, UserManifest, UserStart, parse_user_manifest }
+import svcd_manifests { Manifests, load_manifests, root_critical_manifests }
 import svcd_binary {
-    BinaryCopy, BinaryError, InstalledBuild, checked_copy, drop_copy, installed_build,
-    installed_package, make_binary_dir, rehearsal_copy, user_copy, verified_copy,
+    BinaryCopy, BinaryError, InstalledBuild, checked_copy, drop_copy, image_copy, installed_build,
+    installed_package, make_binary_dir, rehearsal_copy, room_for_copy, user_copy, verified_copy,
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants {
@@ -319,7 +327,7 @@ enum StartError
     Spawn(Errno)                # the program did not start
     Control(Errno)              # no control page for it
     NotAllowed(String)          # a user service its account may not have, or can't be read
-    NotCopied(String)           # svcd could not copy a user service's program
+    NotCopied(String)           # no copy of a user's or a root-critical service's program
     NoLog(String)               # a user service has nowhere to print to
 
 impl StartError
@@ -416,6 +424,7 @@ struct Service
     draining: Option<Draining>  # while Stopping: what it was told and until when
     held_by: Option<i64>        # while Waiting: the dependency it waits for
     restarts: Restarts
+    tried_ms: Option<i64>       # when it was last started
     crash_restarts: i64         # how often svcd started it again after a crash
     start_error: Option<String> # why its last start failed, when it did
     copies: i64                 # how many copies svcd has made, to name the next
@@ -442,6 +451,22 @@ impl Service
     # restarted or swapped to, else the manifest's.
     fn program(self: @Service) -> StrView
         self.current.program()
+
+    fn is_root_critical(self: @Service) -> bool
+        self.manifest().root_critical
+
+    # Have a root-critical service run from a copy in RAM, which the image's
+    # program is copied to once; any other runs from where it is.
+    fn keep_in_ram(self: @&Service) -> Result<(), StartError>
+        if not self.is_root_critical() or self.current.binary.is_some()
+            return Ok(())
+        let exec: StrView = self.manifest().exec.as_view()
+        match image_copy(self.name(), self.copies + 1, exec)
+            Ok(copy) =>
+                self.copies += 1
+                self.current.binary = Some(copy.path)
+                Ok(())
+            Err(e) => Err(StartError.NotCopied(e.describe(exec)))
 
     # Whether a build from before its last swap is kept to roll back to.
     fn has_previous(self: @Service) -> bool
@@ -539,6 +564,9 @@ impl Service
     fn look_at_watch(self: @&Service, now_ms: i64)
         if self.watch.passed(now_ms)
             print("[svcd] {self.name()} passed its watch window on {self.program()}\n")
+            # Its copies are in RAM, and it goes back to no build but by a swap.
+            if self.is_root_critical()
+                self.forget_previous()
 
     # Move by `event`, ending the job where the new state calls for it.
     fn step(self: @&Service, event: Event, now_ms: i64)
@@ -668,9 +696,12 @@ impl Service
             Waiting | Starting | Stopping | Failed => false
 
     # Stop the service if it runs, as `leave` says, and have it start again as
-    # soon as its dependencies let it, outside the crash budget.
+    # soon as its dependencies let it, outside the crash budget. A
+    # root-critical one's watch goes on: its old build is kept no longer
+    # than that.
     fn begin_restart(self: @&Service, leave: Leave, now_ms: i64)
-        self.watch.close()
+        if not self.is_root_critical()
+            self.watch.close()
         match self.state
             Starting | Ready =>
                 match leave
@@ -693,6 +724,18 @@ impl Service
                 self.restarts = restarts_new()
                 self.step(Event.Start(now_ms), now_ms)
             Waiting | Starting | Ready | Stopping => pass
+
+    # Once TRY_EVERY_MS has passed, try again to end the job of a
+    # root-critical service that would not end, and then to start it.
+    fn try_end_again(self: @&Service, now_ms: i64)
+        if now_ms >= self.end_again_ms().unwrap_or(now_ms + 1)
+            self.step(Event.Start(now_ms), now_ms)
+
+    # When try_end_again has something to do; None for any other service.
+    fn end_again_ms(self: @Service) -> Option<i64>
+        if not self.is_root_critical() or not self.state.is_unended()
+            return None
+        Some(self.since_ms + TRY_EVERY_MS)
 
     # Handle the program's exit, if it has exited.
     fn poll(self: @&Service, now_ms: i64)
@@ -739,11 +782,13 @@ impl Service
         output.close()
         started
 
-    # Start the service's program: an installed one's from its files once
-    # their signature is checked again, with the manifest it signs.
+    # Start the service's program: a root-critical one's from its copy in
+    # RAM, an installed one's from its files once their signature is checked
+    # again, with the manifest it signs.
     fn start_system(
         self: @&Service, holdings: @Holdings, logs: @&Logs,
     ) -> Result<Running, StartError>
+        self.keep_in_ram()?
         if not self.current.installed or self.current.binary.is_some()
             return start_logged(holdings, logs, self.manifest(), self.program(), Role.First)
         let build: InstalledBuild = self.checked_install()?
@@ -766,6 +811,7 @@ impl Service
         self.take_staged()
         if self.is_one_shot()
             self.runs.begin(self.name(), now_ms)
+        self.tried_ms = Some(now_ms)
         match self.start_first(holdings, logs)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
@@ -786,7 +832,7 @@ impl Service
                 let why: String = e.describe()
                 print("[svcd] {self.name()}: {why.as_view()}\n")
                 self.start_error = Some(why)
-                if e.is_refusal()
+                if e.is_refusal() and not self.is_root_critical()
                     self.step(Event.GiveUp(Reason.Refused), now_ms)
                 else
                     self.on_crash(now_ms)
@@ -942,19 +988,25 @@ impl Service
     fn on_crash(self: @&Service, now_ms: i64)
         if self.watch.covers(now_ms) and self.roll_back_failed(now_ms)
             return
+        if self.is_root_critical()
+            self.restart_in(wait_before_try(self.tried_ms, now_ms), now_ms)
+            return
         match self.manifest().restart
             Never =>
                 self.step(Event.GiveUp(Reason.NoRestart), now_ms)
                 return
             OnFailure | Always => pass
         match self.restarts.on_crash(now_ms)
-            RestartAfter(ms) =>
-                print("[svcd] restarting {self.name()} in {ms} ms\n")
-                self.crash_restarts += 1
-                self.step(Event.Retry(now_ms + ms), now_ms)
+            RestartAfter(ms) => self.restart_in(ms, now_ms)
             Failed =>
                 print("[svcd] {self.name()} failed: too many crashes in ten minutes\n")
                 self.step(Event.GiveUp(Reason.Crashes), now_ms)
+
+    # Start the service again after a crash, `ms` from now.
+    fn restart_in(self: @&Service, ms: i64, now_ms: i64)
+        print("[svcd] restarting {self.name()} in {ms} ms\n")
+        self.crash_restarts += 1
+        self.step(Event.Retry(now_ms + ms), now_ms)
 
 # The service's answer on `page` to the request `seq`; None until it answers.
 fn answer_to(page: @ControlShm, seq: Option<u32>) -> Option<Result<u64, AnswerError>>
@@ -1247,50 +1299,6 @@ fn spawn_into(
         Ok(child) => Ok(child)
         Err(e) => Err(StartError.Spawn(e))
 
-# The manifests in `dir`: of the services svcd supervises, and of those the
-# kernel runs. A file that is refused is named and left
-# out.
-struct Manifests
-    supervised: Vec<Manifest>
-    kernel: Vec<Manifest>
-
-fn load_manifests(dir: StrView) -> Manifests
-    var found = Manifests { supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>() }
-    let names: Vec<String> = match config_names(dir)
-        Ok(n) => n
-        Err(e) =>
-            print("[svcd] no manifests: {dir} (errno {e.errno().code()})\n")
-            return found
-    for i in 0..names.len()
-        let file: StrView = names[i].as_view()
-        if not file.ends_with(MANIFEST_SUFFIX)
-            continue
-        let manifest: Manifest = match load_manifest(dir, file)
-            Some(m) => m
-            None => continue
-        match manifest.managed
-            Kernel =>
-                print("[svcd] {manifest.name.as_view()}: kernel-managed, not started\n")
-                found.kernel.push(manifest)
-            Supervisor => found.supervised.push(manifest)
-    found
-
-# The manifest in `dir`/`file`; None, with the reason on the console, when
-# it can't be read or is refused.
-fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
-    let path: String = path_join(dir, file)
-    let read: LayeredConfig = match config_read_layered(path.as_view())
-        Ok(f) => f
-        Err(e) =>
-            print("[svcd] refused {file}: unreadable (errno {e.errno().code()})\n")
-            return None
-    match parse_manifest(read.text.as_view(), read.layer)
-        Ok(manifest) => Some(manifest)
-        Err(e) =>
-            let why: String = e.describe()
-            print("[svcd] refused {file}: {why.as_view()}\n")
-            None
-
 # ============================================================================
 # The services together
 # ============================================================================
@@ -1318,11 +1326,12 @@ struct StopUnderway
 # The services svcd supervises, how they depend on each other, and what it
 # can give them. A service has the same place in `services` and `graph`.
 struct Supervisor
+    dir: String                 # its manifests'; empty for an account's
+    awaits_storage: bool        # only the root-critical ones are here until storage settles
     holdings: Holdings
     logs: Logs
     graph: Graph
     kernel: Vec<Manifest>       # of the services the kernel runs
-    dir: String                 # its manifests'; empty for an account's
     services: Vec<Service>
     numbers: Numbers            # what a grant word for one service names it by
     enables: Records            # which start without being asked
@@ -1331,42 +1340,24 @@ struct Supervisor
     zone: TimeZone              # the machine's, as svcd starts: a calendar's times are in it
     catching_up: Option<i64>    # the service whose missed run was started last
 
-# The services with a manifest in `dir`: the enabled are waiting to start, or
-# for their timer, and those that never can are failed and named on the
-# console.
+# The services with a manifest in `dir`, or when some are root-critical those
+# alone, the others held until Supervisor.storage_settled.
 fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
-    var found: Manifests = load_manifests(dir)
-    let graph: Graph = graph_new(@found.supervised, @found.kernel)
-    let enables = Records.Etc(EnableStore.system(dir))
-    let files = InstalledFiles.system()
-    var services: Vec<Service> = vec_new<Service>()
-    while found.supervised.len() > 0
-        let i: i64 = services.len()
-        var service: Service = service_new(found.supervised.remove(0), @enables)
-        service.current.installed = files.has(service.name())
-        let missing: [String] = graph.missing_wants(i)
-        for m in 0..missing.len
-            let wanted: StrView = missing[m].as_view()
-            print("[svcd] {service.name()} wants `{wanted}`, which no manifest names\n")
-        match graph.fault(i)
-            Some(fault) =>
-                let why: String = fault.describe()
-                print("[svcd] {service.name()} not started: {why.as_view()}\n")
-                service.step(Event.GiveUp(Reason.Dependencies), 0)
-            None =>
-                if not service.enabled.on
-                    print("[svcd] {service.name()} is disabled\n")
-                    service.turn_timer_off()
-                else if service.manifest().timer.is_none()
-                    service.step(Event.Start(0), 0)
-        services.push(service)
+    let first: Vec<Manifest> = root_critical_manifests(dir)
+    let none: Vec<Manifest> = vec_new<Manifest>()
     var sup = Supervisor {
-        holdings: holdings, logs: logs, graph: graph, kernel: found.kernel, dir: string_from(dir),
-        services: services, numbers: numbers_new(),
-        enables: enables, starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
-        zone: local_zone(), catching_up: None,
+        dir: string_from(dir), awaits_storage: first.len() > 0, holdings: holdings, logs: logs,
+        graph: graph_new(@none, @none), kernel: vec_new<Manifest>(), services: vec_new<Service>(),
+        numbers: numbers_new(), enables: Records.Etc(EnableStore.system(dir)),
+        starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(), zone: TimeZone.utc(),
+        catching_up: None,
     }
-    sup.start_wanted()
+    if sup.awaits_storage
+        print("[svcd] {first.len()} root-critical service(s) first, ")
+        print("the rest once storage has settled\n")
+        sup.supervise(Manifests { supervised: first, kernel: none }, 0)
+    else
+        sup.supervise_rest(0)
     sup
 
 # The machine's time zone, or UTC, with the reason on the console.
@@ -1378,6 +1369,70 @@ fn local_zone() -> TimeZone
             TimeZone.utc()
 
 impl Supervisor
+    # Supervise the services of `found` beside those already here, which keep
+    # their places: the enabled are waiting to start, or for their timer, and
+    # those that never can are failed and named on the console.
+    fn supervise(self: @&Supervisor, found: Manifests, now_ms: i64)
+        let here: i64 = self.services.len()
+        var all: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..here
+            all.push(self.services[i].manifest().clone())
+        while found.supervised.len() > 0
+            all.push(found.supervised.remove(0))
+        self.kernel = found.kernel
+        self.graph = graph_new(@all, @self.kernel)
+        let files = InstalledFiles.system()
+        for i in here..all.len()
+            var service: Service = service_new(all.remove(here), @self.enables)
+            # The image gives a root-critical one: no pool is asked about it.
+            if not service.is_root_critical()
+                service.current.installed = files.has(service.name())
+            let missing: [String] = self.graph.missing_wants(i)
+            for m in 0..missing.len
+                let wanted: StrView = missing[m].as_view()
+                print("[svcd] {service.name()} wants `{wanted}`, which no manifest names\n")
+            match self.graph.fault(i)
+                Some(fault) =>
+                    let why: String = fault.describe()
+                    print("[svcd] {service.name()} not started: {why.as_view()}\n")
+                    service.step(Event.GiveUp(Reason.Dependencies), now_ms)
+                None =>
+                    if not service.enabled.on
+                        print("[svcd] {service.name()} is disabled\n")
+                        service.turn_timer_off()
+                    else if service.manifest().timer.is_none()
+                        service.step(Event.Start(now_ms), now_ms)
+            self.services.push(service)
+        self.start_wanted(now_ms)
+
+    # Supervise every service of the directory that is not here yet. A name a
+    # root-critical service has is its own: a manifest that gives it to
+    # another, an override among them, is refused.
+    fn supervise_rest(self: @&Supervisor, now_ms: i64)
+        self.zone = local_zone()
+        var found: Manifests = load_manifests(self.dir.as_view())
+        var rest = Manifests { supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>() }
+        rest.kernel = found.kernel
+        while found.supervised.len() > 0
+            let manifest: Manifest = found.supervised.remove(0)
+            let name: StrView = manifest.name.as_view()
+            if self.find(name).is_none()
+                rest.supervised.push(manifest)
+            else if not manifest.root_critical
+                print("[svcd] refused a manifest of {name}: ")
+                print("{name} is root-critical, and the image's\n")
+        self.supervise(rest, now_ms)
+
+    # Storage is as it will be this boot: start what waited for that. False
+    # when nothing did.
+    fn storage_settled(self: @&Supervisor, now_ms: i64) -> bool
+        if not self.awaits_storage
+            return false
+        self.awaits_storage = false
+        self.supervise_rest(now_ms)
+        self.number_services()
+        true
+
     fn find(self: @Supervisor, name: StrView) -> Option<i64>
         for i in 0..self.services.len()
             if self.services[i].name().eq(name)
@@ -1385,7 +1440,7 @@ impl Supervisor
         None
 
     # Give each service its number: the one an earlier svcd of this boot
-    # kept in `dir`'s file, or a new one. When that file can't be read no
+    # kept in the directory's file, or a new one. When that file can't be read no
     # service has one, so a right on one service is a right on none.
     fn number_services(self: @&Supervisor)
         let dir: StrView = self.dir.as_view()
@@ -1461,7 +1516,8 @@ impl Supervisor
                         self.graph.note_finished(i)
                     self.log_crash(i)
                 Stopping(_) => self.services[i].look_at_drain(now_ms)
-                _ => pass
+                Failed(_) => self.services[i].try_end_again(now_ms)
+                Inactive | Listening => pass
             self.services[i].look_at_watch(now_ms)
 
     # Set each timer its manifest asks for that is not set: at svcd's start,
@@ -1528,11 +1584,11 @@ impl Supervisor
 
     # Set going what the services about to start require and want: one with a
     # timer of its own does not wait for that.
-    fn start_wanted(self: @&Supervisor)
+    fn start_wanted(self: @&Supervisor, now_ms: i64)
         for i in 0..self.services.len()
             match self.services[i].state
                 Waiting(_) =>
-                    let _ = self.start_inactive(i, 0)
+                    let _ = self.start_inactive(i, now_ms)
                 Inactive | Listening | Starting | Ready | Stopping | Failed => pass
 
     # Have the logs keep a record of service `i`'s crash, if it had one. A
@@ -1579,8 +1635,11 @@ impl Supervisor
                 _ => pass
         going
 
-    # Every service has done its part of the system's start (Service.is_up).
+    # Every service has done its part of the system's start (Service.is_up),
+    # and none is still to come.
     fn all_up(self: @Supervisor) -> bool
+        if self.awaits_storage
+            return false
         for i in 0..self.services.len()
             if not self.services[i].is_up()
                 return false
@@ -1601,7 +1660,8 @@ impl Supervisor
                         _ => due = earliest(due, Some(at_ms))
                 Starting | Ready => due = earliest(due, self.services[i].health_due_ms(now_ms))
                 Stopping(_) => due = earliest(due, Some(now_ms + PAGE_POLL_MS))
-                _ => pass
+                Failed(_) => due = earliest(due, self.services[i].end_again_ms())
+                Inactive | Listening => pass
         due
 
     # The services a change is under way to, which the next change waits for.
@@ -1903,8 +1963,20 @@ fn serve(desk: @&Desk, sup: @&Supervisor, users: @&Users, asked: AdminRequest, n
     match req.service_name()
         Some(name) => serve_named(desk, sup, @req, caller, asked.asker, name, now_ms)
         None =>
-            let lines: String = sup.list(now_ms)
-            answer_with_body(caller, lines.as_view(), "services listed")
+            match req.action
+                StorageSettled => settle(sup, caller, now_ms)
+                _ =>
+                    let lines: String = sup.list(now_ms)
+                    answer_with_body(caller, lines.as_view(), "services listed")
+
+# init's word that storage has settled: start the services that waited for it.
+fn settle(sup: @&Supervisor, caller: CapHandle, now_ms: i64)
+    if not sup.storage_settled(now_ms)
+        answer(@caller, Outcome.Passed, "storage has settled, and nothing waited for it")
+        return
+    var detail: String = string_new()
+    format_into(@&detail, "storage has settled: supervising {sup.services.len()} service(s)")
+    answer(@caller, Outcome.Passed, detail.as_view())
 
 # Carry out `req`, a request its caller may make, on the service `name`.
 fn serve_named(
@@ -1946,8 +2018,18 @@ fn serve_named(
         None =>
             var why: String = string_new()
             format_into(@&why, "svcd supervises no {name}")
+            if sup.awaits_storage
+                why.push_str(": storage has not settled, which all but the root-critical wait for")
             answer(@caller, Outcome.Refused, why.as_view())
             return
+    if sup.services[at].is_root_critical()
+        match refusal_of_critical(req)
+            Some(rule) =>
+                var why: String = string_new()
+                format_into(@&why, "{req.action.word()} {name}: {rule}")
+                answer(@caller, Outcome.Refused, why.as_view())
+                return
+            None => pass
     match req.action
         Restart => restart(sup, at, caller, req.binary_path(), now_ms)
         Start =>
@@ -1984,7 +2066,7 @@ fn serve_named(
                 service: name, number: number, rights: rights, gives: ELEVATED_RIGHTS,
             }
             mint_for(caller, sup.holdings.service, pid, @wanted)
-        Handover | List | Install | Approve => pass
+        Handover | List | Install | Approve | StorageSettled => pass
 
 # Who asks for an install.
 struct Asking
@@ -2051,8 +2133,10 @@ fn proposed(
         Err(why) => Err(string_from(why))
 
 # Ok when no service has the name `name`: a service there is changes by an
-# update.
+# update. Until storage settles svcd does not know every name.
 fn is_free(sup: @Supervisor, name: StrView) -> Result<(), String>
+    if sup.awaits_storage
+        return Err(string_from("storage has not settled: ask again once it has"))
     if not sup.is_known(name) and not InstalledFiles.system().is_taken(name)
         return Ok(())
     var why: String = string_new()
@@ -2339,7 +2423,7 @@ fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now
             format_into(@&why, "swap of {name}: {detail.as_view()}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
-    let copy: BinaryCopy = match sup.services[at].copy_binary(binary)
+    let copy: BinaryCopy = match swap_copy(@sup.services[at], binary)
         Ok(c) => c
         Err(e) =>
             let detail: String = e.describe(binary)
@@ -2364,6 +2448,13 @@ fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now
         Err(failed) =>
             failed.build.discard()
             answer_failed(caller, @failed.error, name, binary)
+
+# svcd's copy of `binary` for a swap of `service`. A root-critical service's
+# is not begun when it does not fit in RAM beside the copies svcd keeps.
+fn swap_copy(service: @Service, binary: StrView) -> Result<BinaryCopy, BinaryError>
+    if service.is_root_critical()
+        room_for_copy(binary)?
+    service.copy_binary(binary)
 
 # Swap service `at` to what the signed package `package` has for it, `how`
 # the request or its manifest says, and answer `caller`. The package's
@@ -2464,6 +2555,9 @@ fn may_run_under(service: @Service, next: @Manifest, what: StrView) -> Result<()
         return Err(why)
     if service.manifest().control and not next.control
         format_into(@&why, "{what} has no control page, which {service.name()}'s swap needs")
+        return Err(why)
+    if service.is_root_critical() and not next.root_critical
+        format_into(@&why, "{what} is not root-critical, which {service.name()} stays")
         return Err(why)
     match service.manifest().growth(next)
         Some(more) =>
@@ -3044,9 +3138,11 @@ fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView
     sup.await_start(at, caller, StartKind.Restart, string_new(), now_ms)
 
 # A service that does not run, enabled as its record in `enables` or its
-# manifest says.
+# manifest says. A root-critical one always is, and no record of it is read.
 fn service_new(manifest: Manifest, enables: @Records) -> Service
-    let enabled: Enabled = enables.read(manifest.name.as_view(), manifest.enabled)
+    var enabled: Enabled = Enabled.by_default(true)
+    if not manifest.root_critical
+        enabled = enables.read(manifest.name.as_view(), manifest.enabled)
     match enabled.fault()
         Some(fault) =>
             print("[svcd] {manifest.name.as_view()}'s enable record is refused: {fault}\n")
@@ -3064,6 +3160,7 @@ fn service_new(manifest: Manifest, enables: @Records) -> Service
         held_by: None,
         finished: false,
         restarts: restarts_new(),
+        tried_ms: None,
         crash_restarts: 0,
         start_error: None,
         copies: 0,
@@ -3442,7 +3539,7 @@ impl Users
             sup: Supervisor {
                 holdings: holdings, logs: logs_none(), graph: graph_new(@none, @none),
                 kernel: vec_new<Manifest>(),
-                dir: string_new(), services: vec_new<Service>(),
+                dir: string_new(), awaits_storage: false, services: vec_new<Service>(),
                 numbers: numbers_new(), enables: enables, starts: vec_new<StartUnderway>(),
                 stops: vec_new<StopUnderway>(), zone: TimeZone.utc(), catching_up: None,
             },
@@ -3934,7 +4031,8 @@ pub fn main(args: Span<StrView>) -> i32
     let dir: StrView = services_dir(args)
     let logs: Logs = logs_new(@holdings.system, holdings.namespace, dir, lines_to(args))
     var sup: Supervisor = supervisor_new(dir, holdings, logs)
-    print("[svcd] supervising {sup.services.len()} service(s)\n")
+    if not sup.awaits_storage
+        print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)
     make_binary_dir()
     sup.number_services()

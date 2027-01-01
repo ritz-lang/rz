@@ -1,0 +1,215 @@
+# critical_probe: the services of the boot test tools/test_svcd_critical_boot.sh,
+# whose svcd supervises a root-critical service (docs/SUPERVISOR.md 23).
+# Its argument is what it does:
+#
+#     serve   be root_probe: say Ready and answer every Ping
+#     check   ask svcd for what it must refuse of root_probe, swap it to
+#             builds on the storage pool and delete them there, and kill it
+#             KILLS times, each time waiting for svcd to start it again
+#
+# svcd starts a rehearsal candidate as `critical_probe --rehearse`, which
+# passes. check prints a line for each thing that went as it should, and
+# ends with "done"; what did not is a FAIL line, and ends it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { copy_file, fs_space, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.process { kill }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.svc_control { Supervised, supervised }
+import ritzlib.sys { O_CREAT, O_WRONLY }
+import ritzlib.time { sleep_ms }
+import svc_critical { MEMORY_FS }
+import run_svc { SvcSaid, run_svc_said }
+
+const SERVICE: StrView = "root_probe"
+const PID_KEY: StrView = "pid = "           # the line of svc status with the process
+# Signed as root_probe, in the image; each is copied to the pool to be
+# swapped to from there.
+const FIRST_BUILD: StrView = "/test/root_build_1"
+const SECOND_BUILD: StrView = "/test/root_build_2"
+const POOL_BUILD: StrView = "/var/root_build"
+const POOL_SIG: StrView = "/var/root_build.sig"
+# A file that fits in no RAM the boot has, though its blocks were never
+# written.
+const HUGE: StrView = "/var/root_huge"
+const HUGE_BYTES: i64 = 0x1_0000_0000
+const HUGE_MODE: i32 = 384                  # 0600
+const BUILD_MODE: i32 = 448                 # 0700
+
+const KILLS: i64 = 10
+const SIGKILL: i32 = 9
+const POLL_MS: i64 = 500
+# A try is at most 8 s after the last; the rest is a loaded host's.
+const BACK_LIMIT_MS: i64 = 30000
+const PROBE_POLL_MS: i64 = 50
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+const SVC_PASSED: i32 = 0
+const SVC_FAILED: i32 = 1
+
+# What did not go as it should, and how.
+struct Fault
+    what: String
+    why: String
+
+impl Fault
+    fn new(what: StrView, why: StrView) -> Fault
+        Fault { what: string_from(what), why: string_from(why) }
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        return EXIT_USAGE
+    match args[1]
+        "--rehearse" => 0
+        "serve" => serve(args)
+        "check" => check()
+        _ => EXIT_USAGE
+
+fn serve(args: Span<StrView>) -> i32
+    let svcd: Supervised = match supervised(args)
+        Some(s) => s
+        None =>
+            print("[critical_probe] FAIL: no control page\n")
+            return EXIT_FAIL
+    svcd.say_ready()
+    loop
+        svcd.answer(0)
+        sleep_ms(PROBE_POLL_MS)
+
+fn check() -> i32
+    match checked()
+        Ok(_) => print("[critical_probe] done\n")
+        Err(f) =>
+            print("[critical_probe] FAIL: {f.what.as_view()}: {f.why.as_view()}\n")
+    loop
+        sleep_ms(POLL_MS)
+
+fn checked() -> Result<(), Fault>
+    expect_pool("/var")?
+    refused("stop root_probe")?
+    refused("disable --now root_probe")?
+    refused("swap root_probe --binary /test/root_build_1 --skip-rehearsal")?
+    refused("restart root_probe --binary /test/root_build_1")?
+    refused("rollback root_probe")?
+    swap_from_pool(FIRST_BUILD)?
+    swap_from_pool(SECOND_BUILD)?
+    # In the second build's watch window: back to the first, whose file on
+    # the pool is gone.
+    for n in 1..KILLS + 1
+        kill_once(n)?
+    refused_for_room()
+
+# An Err unless `dir` is on a pool: what is deleted there must not have been
+# in RAM.
+fn expect_pool(dir: StrView) -> Result<(), Fault>
+    match fs_space(dir)
+        Ok(space) =>
+            if space.fs_type != MEMORY_FS
+                return Ok(())
+            Err(Fault.new(dir, "is in RAM, not on a pool"))
+        Err(e) => Err(Fault.new(dir, e.name()))
+
+# `svc REQUEST` must be refused, and leave the same process running.
+fn refused(request: StrView) -> Result<(), Fault>
+    let before: i32 = running_pid()?
+    let said: SvcSaid = svc(request)?
+    let line: StrView = said.text.as_view().trim_end()
+    if said.code != SVC_FAILED or not line.starts_with("refused")
+        return Err(Fault.new(request, line))
+    if running_pid()? != before
+        return Err(Fault.new(request, "was refused, and the service restarted"))
+    print("[critical_probe] {request}: {line}\n")
+    Ok(())
+
+# Rehearse a copy of `build` on the pool, swap to it, and delete it there.
+fn swap_from_pool(build: StrView) -> Result<(), Fault>
+    var sig: String = string_from(build)
+    sig.push_str(".sig")
+    done(build, copy_file(build, POOL_BUILD, BUILD_MODE))?
+    done(sig.as_view(), copy_file(sig.as_view(), POOL_SIG, BUILD_MODE))?
+    passed("rehearse root_probe --binary /var/root_build")?
+    passed("swap root_probe --binary /var/root_build")?
+    done(POOL_BUILD, unlink(POOL_BUILD))?
+    done(POOL_SIG, unlink(POOL_SIG))?
+    print("[critical_probe] swapped to {build}, and deleted it from the pool\n")
+    Ok(())
+
+fn passed(request: StrView) -> Result<(), Fault>
+    let said: SvcSaid = svc(request)?
+    if said.code == SVC_PASSED
+        return Ok(())
+    Err(Fault.new(request, said.text.as_view().trim_end()))
+
+# Kill the service, the `n`th time, and wait for the process svcd starts in
+# its place.
+fn kill_once(n: i64) -> Result<(), Fault>
+    let old: i32 = running_pid()?
+    done("kill", kill(old, SIGKILL))?
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < BACK_LIMIT_MS
+        match pid_now()?
+            Some(pid) =>
+                if pid != old
+                    let ms: i64 = clock.elapsed().as_millis()
+                    print("[critical_probe] kill {n}: pid {old}, then pid {pid} after {ms} ms\n")
+                    return Ok(())
+            None => pass
+        sleep_ms(POLL_MS)
+    Err(Fault.new(SERVICE, "did not come back from a kill"))
+
+# A swap to a file that fits in no RAM is refused before any of it is copied.
+fn refused_for_room() -> Result<(), Fault>
+    var huge: Fd = match fd_open(HUGE, O_CREAT | O_WRONLY, HUGE_MODE)
+        Ok(f) => f
+        Err(e) => return Err(Fault.new(HUGE, e.name()))
+    let sized: Result<(), Errno> = huge.truncate(HUGE_BYTES)
+    huge.close_quiet()
+    done(HUGE, sized)?
+    refused("swap root_probe --binary /var/root_huge")?
+    done(HUGE, unlink(HUGE))
+
+# The service's process, which runs; an Err when none does.
+fn running_pid() -> Result<i32, Fault>
+    match pid_now()?
+        Some(pid) => Ok(pid)
+        None => Err(Fault.new(SERVICE, "has no process"))
+
+# The service's process as `svc status` gives it.
+fn pid_now() -> Result<Option<i32>, Fault>
+    let said: SvcSaid = svc("status root_probe")?
+    if said.code != SVC_PASSED
+        return Err(Fault.new("status", said.text.as_view().trim_end()))
+    var lines: SplitIter = said.text.as_view().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => return Ok(None)
+        if line.starts_with(PID_KEY)
+            match line.skip(PID_KEY.len).parse_i64()
+                Some(pid) => return Ok(Some(pid as i32))
+                None => return Err(Fault.new("status", line))
+
+# What `svc REQUEST` said; no word of `request` has a space in it.
+fn svc(request: StrView) -> Result<SvcSaid, Fault>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("svc")
+    var words: SplitIter = request.split(' ')
+    while true
+        match words.next()
+            Some(word) => argv.push(word)
+            None => break
+    match run_svc_said(@argv)
+        Ok(said) => Ok(said)
+        Err(why) => Err(Fault.new(request, why))
+
+fn done<T>(what: StrView, result: Result<T, Errno>) -> Result<(), Fault>
+    match result
+        Ok(_) => Ok(())
+        Err(e) => Err(Fault.new(what, e.name()))

@@ -5,6 +5,9 @@
 # made unchecked, since a candidate runs sandboxed. svcd starts the copy, so
 # the bytes it checked or digested are the bytes started whatever happens to
 # the file after.
+# A root-critical service runs from a copy from its first start on, so no
+# start of it reads a pool (docs/SUPERVISOR.md 23.3). The first is made
+# unchecked of the image's own program, as every service's is started.
 #
 # Each copy has a directory of its own, /run/svcd/bin/<n>/<service> for a
 # service's and /run/svcd/bin/rehearsal/<service> for a candidate's, so it
@@ -12,7 +15,10 @@
 # makes are svc_trust's, which test/ runs on the host.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { mkdir, path_dirname, path_join, rmdir, unlink, write_file_bytes_mode }
+import ritzlib.fs {
+    FsSpace, file_size, fs_space, mkdir, path_dirname, path_join, rmdir, unlink,
+    write_file_bytes_mode,
+}
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { span_from_strview }
@@ -20,6 +26,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { now }
 import pkg_installed { Installed }
+import svc_critical { copy_fits }
 import svc_install { Package }
 import svc_installed { InstalledFiles }
 import svc_manifest { Manifest }
@@ -37,7 +44,8 @@ const EXEC_MODE: i32 = 448         # 0700
 # Why svcd has no copy of a binary to start.
 pub enum BinaryError
     Untrusted(TrustError)       # the binary's signature does not let it run
-    Read(TrustError)            # the binary of a rehearsal could not be read
+    Read(TrustError)            # a binary copied unchecked could not be read
+    NoRoom(i64)                 # /run has no room for a copy of this many bytes
     Write(Errno)                # svcd could not write its copy
 
 impl BinaryError
@@ -51,6 +59,9 @@ impl BinaryError
             Read(e) =>
                 let why: String = e.describe()
                 format_into(@&out, "{binary}: {why.as_view()}")
+            NoRoom(bytes) =>
+                format_into(@&out, "{binary}: /run has no room for its {bytes} bytes ")
+                format_into(@&out, "beside the copies svcd keeps")
             Write(e) => format_into(@&out, "could not copy {binary} ({e.name()})")
         out
 
@@ -133,14 +144,42 @@ pub fn installed_package(files: @InstalledFiles, name: StrView) -> Result<Packag
         Ok(_) => Ok(package)
         Err(e) => Err(e.describe())
 
-# `content` written to BINARY_DIR/`subdir`/`service`.
+# svcd's copy number `generation` of `exec`, the image's program for
+# `service`.
+pub fn image_copy(
+    service: StrView, generation: i64, exec: StrView,
+) -> Result<BinaryCopy, BinaryError>
+    let bytes: String = match read_binary(exec)
+        Ok(b) => b
+        Err(e) => return Err(BinaryError.Read(e))
+    var name: String = string_new()
+    format_into(@&name, "{generation}")
+    write_copy(name.as_view(), service, span_from_strview(bytes.as_view()))
+
+# NoRoom when a copy of the binary at `path` does not fit in /run beside
+# what is there. One that can't be looked at is left to the copy to refuse.
+pub fn room_for_copy(path: StrView) -> Result<(), BinaryError>
+    let bytes: i64 = match file_size(path)
+        Ok(n) => n
+        Err(_) => return Ok(())
+    let space: FsSpace = match fs_space(BINARY_DIR)
+        Ok(s) => s
+        Err(e) => return Err(BinaryError.Write(e))
+    if copy_fits(bytes, space.available * space.fragment_size)
+        return Ok(())
+    Err(BinaryError.NoRoom(bytes))
+
+# `content` written to BINARY_DIR/`subdir`/`service`: all of it or, on an
+# Err, no file.
 fn write_copy(subdir: StrView, service: StrView, content: [u8]) -> Result<BinaryCopy, BinaryError>
     let dir: String = path_join(BINARY_DIR, subdir)
     make_dir(dir.as_view(), BINARY_DIR_MODE)
     let path: String = path_join(dir.as_view(), service)
     match write_file_bytes_mode(path.as_view(), content, EXEC_MODE)
         Ok(_) => Ok(BinaryCopy { path: path, digest: sha256_digest(content) })
-        Err(e) => Err(BinaryError.Write(e))
+        Err(e) =>
+            drop_copy(path.as_view())
+            Err(BinaryError.Write(e))
 
 # Remove the copy at `copy` and its directory.
 pub fn drop_copy(copy: StrView)

@@ -51,6 +51,10 @@
 # A rollback swaps the service back to the build it ran before its last
 # swap, which svcd keeps (docs/SUPERVISOR.md 9.2).
 #
+# A storage-settled is init's word that /var and /home are as they will be
+# this boot: svcd then starts what it held back (docs/SUPERVISOR.md 23.2).
+# `svc` has no word for it.
+#
 # svcd's verdict is one line that starts with its outcome word.
 #
 # A binary is known by the SHA-256 of its bytes, so a rebuild at the same
@@ -70,15 +74,15 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import svc_abi.svc_logs { LINES_DEFAULT, LINES_LIMIT, LOGS_DEFAULT, LogsAsk }
 import svc_abi.svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_MINT, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW,
-    is_manifest_name, rights_named, rights_text,
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_MINT, ADMIN_STORAGE, ADMIN_SWAP,
+    ADMIN_USER, ADMIN_VIEW, is_manifest_name, rights_named, rights_text,
 }
 
 # The actions `svc` has, for a refusal.
 const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback or install"
 
 # Any one right will do. Only an approval lets an install take effect.
-const EVERY_RIGHT: u32 = 0xffff
+const EVERY_RIGHT: u32 = 0xffff ^ ADMIN_STORAGE
 
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
@@ -106,6 +110,7 @@ pub enum Action
     Mint(u32)                   # a capability with these rights on the service
     Install                     # a signed service, pending until it is approved
     Approve                     # the pending install, and so installed
+    StorageSettled              # the services that waited for storage may start
 
 impl Action
     # The action's word in a request and on svc's command line.
@@ -127,6 +132,7 @@ impl Action
             Mint(_) => "mint"
             Install => "install"
             Approve => "approve"
+            StorageSettled => "storage-settled"
 
     # Whether it changes what its service runs or whether it is enabled: two
     # such requests about one service are carried out one after the other.
@@ -140,7 +146,7 @@ impl Action
             Logs(_) => false
             Status | List | Handover | Describe => false
             Mint(_) => false
-            Install | Approve => false
+            Install | Approve | StorageSettled => false
 
     fn is_an_approval(self: Action) -> bool
         match self
@@ -164,6 +170,7 @@ impl Action
             Mint(_) => ADMIN_MINT
             Install => EVERY_RIGHT
             Approve => ADMIN_INSTALL
+            StorageSettled => ADMIN_STORAGE
 
 # A signed package on disk: its directory, and the SHA-256 of the signed index
 # the asker read there.
@@ -173,7 +180,7 @@ pub struct PackageRef
 
 pub struct Request
     action: Action
-    service: Option<String>     # None only for a list and an install
+    service: Option<String>     # None only for a list, an install and a storage-settled
     binary: Option<String>      # a rehearsal's, a swap's, or a restart's that names one
     package: Option<PackageRef> # a swap's, in place of its binary and manifest
     stop_start: bool            # a swap that carries no state: connections drop
@@ -271,8 +278,8 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
     request.user = flag(@doc, "user")?
     Ok(request)
 
-# The service a request for `action` names, which a list leaves out, and an
-# install, whose manifest names it.
+# The service a request for `action` names, which a list and a
+# storage-settled leave out, and an install, whose manifest names it.
 fn service_of(doc: @TomlDocument, action: Action) -> Result<Option<StrView>, RequestError>
     if not takes_key(action.word(), "service")
         return Ok(None)
@@ -291,7 +298,7 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Logs(_) => Ok(Action.Logs(logs_ask(doc)?))
         Mint(_) => Ok(Action.Mint(rights_in(doc)?))
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
-        Install | Approve => Ok(action)
+        Install | Approve | StorageSettled => Ok(action)
 
 fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
     let words: StrView = required_text(doc, "rights")?
@@ -375,7 +382,8 @@ fn is_request_key(key: StrView) -> bool
 # REQUEST_KEYS.
 fn takes_key(word: StrView, key: StrView) -> bool
     match key
-        "service" => not word.eq("list") and not word.eq("install")
+        "service" =>
+            not word.eq("list") and not word.eq("install") and not word.eq("storage-settled")
         "binary" =>
             word.eq("rehearse") or word.eq("swap") or word.eq("restart") or word.eq("install")
         "state" => word.eq("rehearse")
@@ -423,7 +431,7 @@ impl Request
                 let words: String = rights_text(rights)
                 format_into(@&out, "rights = \"{words.as_view()}\"\n")
             Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
-            Install | Approve => pass
+            Install | Approve | StorageSettled => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -441,7 +449,7 @@ impl Request
             Restart => if self.binary.is_some() then ADMIN_SWAP else self.action.rights()
             _ => self.action.rights()
 
-    # The service the request names; None for a list.
+    # The service the request names; None for a list and a storage-settled.
     pub fn service_name(self: @Request) -> Option<StrView>
         match self.service
             Some(s) => Some(s.as_view())
@@ -654,11 +662,13 @@ fn action_named(word: StrView) -> Option<Action>
         "mint" => Some(Action.Mint(0))
         "install" => Some(Action.Install)
         "approve" => Some(Action.Approve)
+        "storage-settled" => Some(Action.StorageSettled)
         _ => None
 
-# Whether the action `word` is one a service asks for and `svc` does not.
+# Whether the action `word` is one a service or init asks for and `svc` does
+# not.
 fn is_for_services(word: StrView) -> bool
-    word.eq("describe") or word.eq("mint")
+    word.eq("describe") or word.eq("mint") or word.eq("storage-settled")
 
 # A flag of `svc` and the request key it sets.
 struct FlagKey
@@ -780,7 +790,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         Logs(_) => request.action = Action.Logs(logs)
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         Mint(_) => pass
-        Approve => pass
+        Approve | StorageSettled => pass
         Install =>
             if not request.action.is_an_approval()
                 if request.manifest.is_none()
