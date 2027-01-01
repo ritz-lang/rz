@@ -1,0 +1,356 @@
+# ltpbench: build the Linux Test Project inside `linux`, run its syscalls
+# suite there with kirk, and print two tables beside the same run on plain
+# Linux: how the tests ended, and how long each phase took.
+#
+#   ltpbench [-j N] [--from PHASE] [--skip PHASE]... [--quick]
+#   ltpbench --report
+#
+# (bench/options.ritz says what each does.)
+# Each phase is one `linux --root sh ltpbench.sh PHASE WORK JOBS` in ~/ltpbench,
+# its output in ~/ltpbench/logs/PHASE.log. Around it ltpbench reads the
+# kernel's /sys counters (CPU 0's busy time, the forwards) and lx reports
+# the Linux syscalls the guest made (LX_EXITS). LX_CPUS and LX_MEMORY_MIB
+# size the guest, every vCPU and 2048 MiB unless they are set. The record
+# of the Linux run, and the differences known from it, come with the image
+# in /share/linux/ltpbench.
+import ritzlib.boot_version { BOOT_VERSION_PATH, parse_boot_version }
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fmt.writer { FmtError, Writer, stdout_writer }
+import ritzlib.fs { copy_file, is_file, mkdir_all, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get, env_iter }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import tracetools.counters { CPU_ROOT, cpu_reads }
+import tracetools.forwards { CpuMoved, cpus_moved }
+
+import lib.exitreport { syscalls_reported }
+import lib.linuxcmd { CPUS_VAR, LINUX_PATH, MEMORY_VAR }
+
+import bench.compare { Comparison, Scope, compare, linux_tally }
+import bench.options {
+    Options, Start, Suite, USAGE, WindowCounts, options_of, suite_named, window_counts,
+}
+import bench.outcome { Outcome, ReportError, Tally, kirk_outcomes, tally_of }
+import bench.phase { PHASES, Phase }
+import bench.reference { Known, PhaseTime, Reference, ReferenceError, known_of, reference_of }
+import bench.runs { PhaseRun, latest_runs, runs_of }
+import bench.table { write_correctness, write_speed_heading, write_speed_row }
+
+const SHARE_DIR: StrView = "/share/linux/ltpbench"
+const SCRIPT_NAME: StrView = "ltpbench.sh"
+const LINUX_RECORD: StrView = "/share/linux/ltpbench/ltp_linux.tsv"
+const KNOWN_LIST: StrView = "/share/linux/ltpbench/known.tsv"
+const WORK_NAME: StrView = "ltpbench"
+const RUNS_NAME: StrView = "runs.tsv"
+const REPORT_NAME: StrView = "results.json"
+const SUITE_NAME: StrView = "suite"
+const LOG_DIR: StrView = "logs"
+const LTP_RELEASE: StrView = "20260930"
+const DEFAULT_MEMORY_MIB: StrView = "2048"
+const EXITS_ENTRY: StrView = "LX_EXITS=1"
+const FILE_MODE: i32 = 420      # 0644
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# Why ltpbench stopped.
+enum BenchError
+    Usage(String)               # what the words got wrong
+    NoHome                      # HOME is not set
+    File(String, Errno)         # a path and why it could not be read or written
+    Start(Errno)                # /bin/linux did not start
+    Phase(Phase, i32, String)   # the phase, its exit status and its log
+    Report(String, ReportError) # kirk's report and why it gave no outcomes
+    Record(String, ReferenceError)  # a record's path and its bad row
+    Print(FmtError)             # the tables could not be written
+
+impl BenchError
+    fn describe(self: @BenchError) -> String
+        var out: String = string_new()
+        match *self
+            Usage(why) => format_into(@&out, "{why.as_view()}\n{USAGE}")
+            NoHome => out.push_str("HOME is not set: ltpbench works in ~/ltpbench\n")
+            File(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}\n")
+            Start(e) => format_into(@&out, "{LINUX_PATH} did not start: {e.message()}\n")
+            Phase(p, code, log) =>
+                format_into(@&out, "phase {p.name()} ended with status {code}: see {log.as_view()}")
+                out.push_str("\n")
+                format_into(@&out, "fix it, then: ltpbench --from {p.name()}\n")
+            Report(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}\n")
+            Record(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}\n")
+            Print(e) =>
+                match e
+                    Io(why) => format_into(@&out, "stdout refused the tables: {why.message()}")
+                    BadSpec => out.push_str("a table column's format spec is not one ritzlib takes")
+                out.push_str("\n")
+        out
+
+    fn exit_code(self: @BenchError) -> i32
+        match *self
+            Usage(_) => EXIT_USAGE
+            NoHome | File | Start | Phase | Report | Record | Print => EXIT_FAILED
+
+pub fn main(args: Span<StrView>) -> i32
+    match bench(args)
+        Ok(_) => 0
+        Err(e) =>
+            eprint("ltpbench: {e.describe().as_view()}")
+            e.exit_code()
+
+fn bench(args: Span<StrView>) -> Result<(), BenchError>
+    let opts: Options = match options_of(args, env_get(CPUS_VAR))
+        Ok(o) => o
+        Err(e) => return Err(BenchError.Usage(e.describe()))
+    let home: StrView = match env_get("HOME")
+        Some(h) => h
+        None => return Err(BenchError.NoHome)
+    let work: String = path_join(home, WORK_NAME)
+    let memory: StrView = match env_get(MEMORY_VAR)
+        Some(m) => m
+        None => DEFAULT_MEMORY_MIB
+    match opts.start
+        From(first) => run_from(work.as_view(), @opts, memory, first)?
+        Report => pass
+    report(work.as_view(), @opts, memory)
+
+# Run `first` and every phase after it, each row added to runs.tsv as it ends.
+fn run_from(work: StrView, opts: @Options, memory: StrView, first: Phase) -> Result<(), BenchError>
+    let logs: String = path_join(work, LOG_DIR)
+    made(mkdir_all(logs.as_view()), logs.as_view())?
+    let script: String = path_join(work, SCRIPT_NAME)
+    let shipped: String = path_join(SHARE_DIR, SCRIPT_NAME)
+    match copy_file(shipped.as_view(), script.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(e) => return Err(BenchError.File(shipped, e))
+    var started: bool = false
+    for p in PHASES
+        if p == first
+            started = true
+        if started and opts.runs(p)
+            if p == Phase.Run
+                keep_suite(work, opts.suite)?
+            let run: PhaseRun = run_phase(work, script.as_view(), opts, memory, p)?
+            keep_run(work, @run)?
+    Ok(())
+
+fn made(done: Result<(), Errno>, path: StrView) -> Result<(), BenchError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(BenchError.File(string_from(path), e))
+
+# The guest's environment: this one's, with lx's report asked for and the
+# guest's size set. The entries view `cpus` and `memory`, which outlive it.
+fn guest_env(cpus: @String, memory: @String) -> Vec<StrView>
+    var entries: Vec<StrView> = vec_new()
+    let ours: [3]StrView = [CPUS_VAR, MEMORY_VAR, "LX_EXITS"]
+    for entry in env_iter()
+        var replaced: bool = false
+        for name in ours
+            if entry.starts_with(name) and entry.skip(name.len).starts_with("=")
+                replaced = true
+        if not replaced
+            entries.push(entry)
+    entries.push(EXITS_ENTRY)
+    entries.push(cpus.as_view())
+    entries.push(memory.as_view())
+    entries
+
+fn run_phase(
+    work: StrView, script: StrView, opts: @Options, memory: StrView, p: Phase,
+) -> Result<PhaseRun, BenchError>
+    var log_name: String = string_new()
+    format_into(@&log_name, "{LOG_DIR}/{p.name()}.log")
+    let log: String = path_join(work, log_name.as_view())
+    var out: Fd = match fd_open(log.as_view(), O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)
+        Ok(fd) => fd
+        Err(e) => return Err(BenchError.File(log, e))
+    defer out.close_quiet()
+    var cpus_entry: String = string_new()
+    format_into(@&cpus_entry, "{CPUS_VAR}={opts.cpus}")
+    var memory_entry: String = string_new()
+    format_into(@&memory_entry, "{MEMORY_VAR}={memory}")
+    let env: Vec<StrView> = guest_env(@cpus_entry, @memory_entry)
+    var jobs: String = string_new()
+    format_into(@&jobs, "{opts.jobs}")
+    var cmd: Command = Command.new(LINUX_PATH)
+    # Root, as the container of the Linux record: it installs packages, and
+    # many of the tests need it.
+    cmd.arg("--root")
+    cmd.arg("sh")
+    cmd.arg(script)
+    cmd.arg(p.name())
+    cmd.arg(work)
+    cmd.arg(jobs.as_view())
+    let pattern: String = opts.suite.pattern()
+    if not pattern.is_empty()
+        cmd.arg(pattern.as_view())
+    cmd.environment(span_from_vec<StrView>(@env))
+    cmd.stdout_to(@out)
+    cmd.stderr_to(@out)
+    print("ltpbench: {p.name()} ...\n")
+    let before = cpu_reads(CPU_ROOT)
+    let clock = Instant.now()
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(BenchError.Start(e))
+    let code: i32 = match child.wait()
+        Ok(status) => status
+        Err(e) => return Err(BenchError.Start(e))
+    let ms: i64 = clock.elapsed().as_millis()
+    let after = cpu_reads(CPU_ROOT)
+    # Harland shows a file's writes to other readers once they are committed,
+    # which its last close does.
+    out.close_quiet()
+    let moved: Vec<CpuMoved> = cpus_moved(@before, @after)
+    let counts: WindowCounts = window_counts(@moved)
+    let syscalls: Option<u64> = match read_file(log.as_view())
+        Ok(text) => syscalls_reported(text.as_view())
+        Err(_) => None
+    print("ltpbench: {p.name()} {ms} ms, status {code}\n")
+    if code != 0
+        return Err(BenchError.Phase(p, code, log))
+    Ok(PhaseRun {
+        phase: p, ms: ms, syscalls: syscalls, forwards: counts.forwards,
+        cpu0_busy_tenths: counts.cpu0_busy_tenths,
+    })
+
+# Record which suite the next kirk report holds.
+fn keep_suite(work: StrView, suite: Suite) -> Result<(), BenchError>
+    let path: String = path_join(work, SUITE_NAME)
+    match write_file(path.as_view(), suite.name())
+        Ok(_) => Ok(())
+        Err(e) => Err(BenchError.File(path, e))
+
+# The suite whose report `work` holds; the whole set when no run named one.
+fn kept_suite(work: StrView) -> Suite
+    let path: String = path_join(work, SUITE_NAME)
+    match read_file(path.as_view())
+        Ok(word) => suite_named(word.as_view()).unwrap_or(Suite.Syscalls)
+        Err(_) => Suite.Syscalls
+
+# Add `run` to the work directory's record of runs.
+fn keep_run(work: StrView, run: @PhaseRun) -> Result<(), BenchError>
+    let path: String = path_join(work, RUNS_NAME)
+    var text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => string_new()
+    text.push_string(@run.line())
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(BenchError.File(path, e))
+
+fn read_text(path: StrView) -> Result<String, BenchError>
+    match read_file(path)
+        Ok(t) => Ok(t)
+        Err(e) => Err(BenchError.File(string_from(path), e))
+
+# The Linux record shipped with the image, or None when it has none.
+fn linux_record() -> Result<Option<Reference>, BenchError>
+    if not is_file(LINUX_RECORD)
+        return Ok(None)
+    let text: String = read_text(LINUX_RECORD)?
+    match reference_of(text.as_view())
+        Ok(r) => Ok(Some(r))
+        Err(e) => Err(BenchError.Record(string_from(LINUX_RECORD), e))
+
+fn known_list() -> Result<Vec<Known>, BenchError>
+    if not is_file(KNOWN_LIST)
+        return Ok(vec_new<Known>())
+    let text: String = read_text(KNOWN_LIST)?
+    match known_of(text.as_view())
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(BenchError.Record(string_from(KNOWN_LIST), e))
+
+# Print the header, the correctness table when kirk wrote a report and the
+# speed table of every phase run so far.
+fn report(work: StrView, opts: @Options, memory: StrView) -> Result<(), BenchError>
+    let suite: Suite = kept_suite(work)
+    let record: Option<Reference> = linux_record()?
+    let linux: @Option<Reference> = @record
+    var w: Writer = stdout_writer()
+    printed(write_header(@&w, linux, opts, memory))?
+    let report_path: String = path_join(work, REPORT_NAME)
+    if is_file(report_path.as_view())
+        let text: String = read_text(report_path.as_view())?
+        let lx: Vec<Outcome> = match kirk_outcomes(text.as_view())
+            Ok(found) => found
+            Err(e) => return Err(BenchError.Report(report_path, e))
+        let known: Vec<Known> = known_list()?
+        let none: Vec<Outcome> = vec_new<Outcome>()
+        let scope: Scope = match suite
+            Syscalls => Scope.Whole
+            Quick => Scope.LxRan
+        match *linux
+            Some(r) => printed(write_compared(@&w, @lx, @r.outcomes, @known, scope))?
+            None => printed(write_compared(@&w, @lx, @none, @known, scope))?
+    else
+        print("correctness: no kirk report in {report_path.as_view()} yet\n")
+    print("\n")
+    let runs_path: String = path_join(work, RUNS_NAME)
+    let runs_text: String = match read_file(runs_path.as_view())
+        Ok(t) => t
+        Err(_) => string_new()
+    let runs: Vec<PhaseRun> = match runs_of(runs_text.as_view())
+        Ok(found) => latest_runs(@found)
+        Err(e) => return Err(BenchError.Record(runs_path, e))
+    printed(write_speed_heading(@&w))?
+    for i in 0..runs.len()
+        let theirs: Option<PhaseTime> = match *linux
+            Some(r) =>
+                let phase: Phase = runs[i].phase
+                if suite.is_timed_by_linux(phase) then r.time_of(phase) else None
+            None => None
+        printed(write_speed_row(@&w, @runs[i], theirs))?
+    Ok(())
+
+fn write_compared(
+    w: @&Writer, lx: @Vec<Outcome>, linux: @Vec<Outcome>, known: @Vec<Known>, scope: Scope,
+) -> Result<(), FmtError>
+    let cmp: Comparison = compare(lx, linux, known, scope)
+    let lx_tally: Tally = tally_of(lx)
+    let theirs: Tally = linux_tally(lx, linux, scope)
+    write_correctness(w, @lx_tally, @theirs, @cmp)
+
+fn printed(done: Result<(), FmtError>) -> Result<(), BenchError>
+    match done
+        Ok(_) => Ok(())
+        Err(e) => Err(BenchError.Print(e))
+
+# Which two systems the tables compare.
+fn write_header(
+    w: @&Writer, linux: @Option<Reference>, opts: @Options, memory: StrView,
+) -> Result<(), FmtError>
+    let build: String = match read_file(BOOT_VERSION_PATH)
+        Ok(t) => t
+        Err(_) => string_new()
+    let version: StrView = match parse_boot_version(build.as_view())
+        Some(v) => v.build_id
+        None => "unknown"
+    format_into(w, "LTP {LTP_RELEASE} syscalls\n")?
+    format_into(w, "lx:    Indium build {version}, {opts.cpus} vCPUs, {memory} MiB, ")?
+    format_into(w, "make -j{opts.jobs}\n")?
+    match *linux
+        Some(r) =>
+            let host: StrView = r.meta_of("host").unwrap_or("?")
+            let cpu: StrView = r.meta_of("cpu").unwrap_or("?")
+            let kernel: StrView = r.meta_of("kernel").unwrap_or("?")
+            let date: StrView = r.meta_of("date").unwrap_or("?")
+            let commit: StrView = r.meta_of("commit").unwrap_or("?")
+            let cpus: StrView = r.meta_of("cpus").unwrap_or("?")
+            let mib: StrView = r.meta_of("memory_mib").unwrap_or("?")
+            let jobs: StrView = r.meta_of("jobs").unwrap_or("?")
+            format_into(w, "Linux: {host} ({cpu}), Linux {kernel}, {r.machine_text().as_view()}, ")?
+            format_into(w, "{cpus} CPUs, {mib} MiB, ")?
+            format_into(w, "make -j{jobs}; recorded {date} at {commit}\n")?
+            format_into(w, "       lx runs in a VM of its own: ")?
+            format_into(w, "part of the gap is that VM, not lx\n\n")?
+        None =>
+            format_into(w, "Linux: no record in {LINUX_RECORD}: lx's numbers alone\n\n")?
+    Ok(())

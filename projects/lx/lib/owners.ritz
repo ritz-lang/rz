@@ -26,7 +26,11 @@ pub const OWNERS_NAME: StrView = ".lx-owners"
 pub const OWNERS_GUEST_PATH: StrView = "/.lx-owners"
 pub const OWNERS_TEMP_GUEST_PATH: StrView = "/.lx-owners.new"
 const OWNERS_TEMP_NAME: StrView = ".lx-owners.new"
-pub const OWNER_CAP: i64 = 4096
+# Entries for a source tree or a few whose files belong to someone other
+# than the default user: a tar unpacked by root keeps its packager's ids.
+pub const OWNER_CAP: i64 = 32768
+const BUCKETS: i64 = OWNER_CAP          # a power of two: a key's low bits pick its own
+const NO_ENTRY: i32 = 0                 # a link is an entry's index and one
 pub const OWNERS_MAGIC: StrView = "LXOWNER1"
 pub const OWNER_RECORD_BYTES: i64 = 16
 # The largest table file: the magic and OWNER_CAP records.
@@ -40,6 +44,11 @@ const GID_AT: i64 = 12
 pub struct Owner
     uid: u32
     gid: u32
+
+impl Owner
+    # Whether `other` is the same user and group.
+    pub fn same_as(self: @Owner, other: Owner) -> bool
+        self.uid == other.uid and self.gid == other.gid
 
 # Who owns a file with no entry: the user and group of this id.
 pub struct UnlistedOwners
@@ -71,10 +80,14 @@ pub enum OwnersError
 struct Entry
     key: u64
     owner: Owner
+    next: i32               # the link to the next entry of its bucket
 
 # The table's key for the file at `guest`, an absolute guest path.
 pub fn owner_key(guest: StrView) -> u64
     path_ino(guest.as_bytes(), guest.len)
+
+fn bucket_of(key: u64) -> i64
+    (key & (BUCKETS as u64 - 1)) as i64
 
 # Whether the path `path` ends in a name reserved for the table, which no
 # guest path, link target or image entry may name in any directory: a
@@ -84,14 +97,19 @@ pub fn is_owner_file(path: StrView) -> bool
     let last: StrView = if slash >= path.len then path else path.skip(slash + 1)
     last.eq(OWNERS_NAME) or last.eq(OWNERS_TEMP_NAME)
 
+# Every path the guest opens or stats is looked up here, so entries are
+# chained by bucket. Zeroed memory is an empty table.
 pub struct OwnerTable
     entries: [OWNER_CAP]Entry
+    buckets: [BUCKETS]i32   # the link to each bucket's first entry
     count: i64
     dirty: bool             # changed since it was loaded or written
 
 impl OwnerTable
     # Drop every entry. The table is clean afterwards.
     pub fn clear(self: @&OwnerTable)
+        for i in 0..BUCKETS
+            self.buckets[i] = NO_ENTRY
         self.count = 0
         self.dirty = false
 
@@ -106,10 +124,40 @@ impl OwnerTable
         self.dirty = false
 
     fn index(self: @OwnerTable, key: u64) -> Option<i64>
-        for i in 0..self.count
+        var link: i32 = self.buckets[bucket_of(key)]
+        while link != NO_ENTRY
+            let i: i64 = link as i64 - 1
             if self.entries[i].key == key
                 return Some(i)
+            link = self.entries[i].next
         None
+
+    # Put entry `i`, whose key and owner are set, in its key's bucket.
+    fn link_entry(self: @&OwnerTable, i: i64)
+        let bucket: i64 = bucket_of(self.entries[i].key)
+        self.entries[i].next = self.buckets[bucket]
+        self.buckets[bucket] = (i + 1) as i32
+
+    # Take entry `i` out of its key's bucket.
+    fn unlink_entry(self: @&OwnerTable, i: i64)
+        let bucket: i64 = bucket_of(self.entries[i].key)
+        let after: i32 = self.entries[i].next
+        var link: i32 = self.buckets[bucket]
+        if link as i64 - 1 == i
+            self.buckets[bucket] = after
+            return
+        while link != NO_ENTRY
+            let at: i64 = link as i64 - 1
+            link = self.entries[at].next
+            if link as i64 - 1 == i
+                self.entries[at].next = after
+                return
+
+    # Add an entry for `key`, which has none. The table has room for it.
+    fn append(self: @&OwnerTable, key: u64, owner: Owner)
+        self.entries[self.count] = Entry { key: key, owner: owner, next: NO_ENTRY }
+        self.link_entry(self.count)
+        self.count += 1
 
     # The owner of `key`, or None when it has no entry.
     pub fn get(self: @OwnerTable, key: u64) -> Option<Owner>
@@ -124,17 +172,28 @@ impl OwnerTable
             None =>
                 if self.count >= OWNER_CAP
                     return Err(OwnersError.Full)
-                self.entries[self.count] = Entry { key: key, owner: owner }
-                self.count += 1
+                self.append(key, owner)
         self.dirty = true
         Ok(())
+
+    # Record that `key`, which `was` owned, is now `owner`'s. An owner that
+    # does not change records nothing: a package manager chowns every file
+    # it makes to the root that made it. Errs as `set` does.
+    pub fn change(self: @&OwnerTable, key: u64, was: Owner, owner: Owner) -> Result<(), OwnersError>
+        if owner.same_as(was)
+            return Ok(())
+        self.set(key, owner)
 
     # Drop the entry for `key`, if it has one: its file is gone.
     pub fn forget(self: @&OwnerTable, key: u64)
         match self.index(key)
             Some(i) =>
+                self.unlink_entry(i)
                 self.count -= 1
-                self.entries[i] = self.entries[self.count]
+                if i != self.count
+                    self.unlink_entry(self.count)
+                    self.entries[i] = self.entries[self.count]
+                    self.link_entry(i)
                 self.dirty = true
             None => pass
 
@@ -145,7 +204,9 @@ impl OwnerTable
         self.forget(to)
         match self.index(from)
             Some(i) =>
+                self.unlink_entry(i)
                 self.entries[i].key = to
+                self.link_entry(i)
                 self.dirty = true
             None => pass
 
@@ -215,7 +276,6 @@ impl OwnerTable
             let uid: u32 = endian_read_u32_le(body, at + UID_AT)
             let gid: u32 = endian_read_u32_le(body, at + GID_AT)
             let key: u64 = endian_read_u64_le(body, at + KEY_AT)
-            self.entries[self.count + i] = Entry { key: key, owner: Owner { uid: uid, gid: gid } }
-        self.count += n
+            self.append(key, Owner { uid: uid, gid: gid })
         self.dirty = false
         Ok(())
