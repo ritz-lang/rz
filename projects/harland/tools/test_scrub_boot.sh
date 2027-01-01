@@ -112,7 +112,11 @@ new_disk() {
     qemu-img create -q -f raw "$DISK" "$2" || { echo "FAIL: qemu-img create failed"; exit 1; }
 }
 
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+# No svcstore: the services' logs stay in RAM. Writing them to /var rewrites the
+# node a byte was flipped in, and the scrub then has nothing to repair there.
+cp -r "$INITRAMFS_BIN" "$WORK/bin" && rm "$WORK/bin/svcstore.elf" \
+    || { echo "FAIL: could not stage the image's programs"; exit 1; }
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 
 # esp WORDS: an ESP whose command line is WORDS, then the shell.
