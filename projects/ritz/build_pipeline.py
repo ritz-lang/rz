@@ -3109,6 +3109,21 @@ def link_convenience_binary(pkg_dir: Path, name: str, bin_path: Path) -> None:
               file=sys.stderr)
 
 
+def refuse_generators(config: dict) -> bool:
+    """True, with the reason printed, for a package with a [[generate]].
+
+    Only rz's own build runs those programs (projects/rz/src/generate.ritz);
+    building the rest without the files they make would pass for a build.
+    """
+    generators = config.get("generate", [])
+    if not generators:
+        return False
+    names = ", ".join(g["name"] for g in generators)
+    print(f"  ✗ {config['package']['name']}: build.py does not run [[generate]] "
+          f"programs ({names}): build it with ./rz build", file=sys.stderr)
+    return True
+
+
 def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use_cache: bool = True, profile_name: str = None, compiler: str = "ritz0", invoked_as: Path | None = None, bins: list[str] | None = None, target_os: str | None = None) -> PackageBuildResult:
     """Build all binaries and libraries in a package.
 
@@ -3136,6 +3151,8 @@ def build_package(pkg_dir: Path, config: dict, keep_artifacts: bool = False, use
                      [[lib]]s (`rz build --target-os`, the Indium stager).
     """
     pkg_name = config["package"]["name"]
+    if refuse_generators(config):
+        return PackageBuildResult(built=[], failed=[pkg_name], skipped=[])
     profile = get_build_profile(config, profile_name)
     out_dir = get_output_dir(pkg_dir, profile, invoked_as=invoked_as)
     # Outputs outside the package dir: it is shared with another tree, so

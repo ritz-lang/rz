@@ -106,6 +106,7 @@ CLI_PY = "projects/ritz/build_cli.py"
 RESOLVE = "projects/ritz/resolve.py"
 RZ = "rz0"
 INDIUM = "projects/indium/tools/indium_build.py"
+RZ_MANIFEST = "projects/rz/lib/manifest_extract.ritz"
 
 # A retired `sources` spelling's error (PACKAGE_SCHEMA.moved_from).
 _MOVED_SOURCES = ("`sources` belongs in [package] (AGAST #3894): move it "
@@ -228,6 +229,38 @@ PACKAGE_SCHEMA = Table(
                     (f"{MANIFEST_PY}::plan_binaries",)),
             }),
             (f"{MANIFEST_PY}::plan_binaries",)),
+        "generate": Array(
+            "A program of the package's own that makes files while the package "
+            "builds: shaders, tables, a source another target compiles. "
+            "`rz build` links its `bin` for the system it builds on, runs it "
+            "in the package's directory, then builds the other targets; a "
+            "program that fails, or leaves an output unmade, fails the build. "
+            "They run in manifest order, for the package being built and its "
+            "workspace's packages, never for an installed one "
+            "(projects/rz/README.md). build.py and rz0 refuse a package that "
+            "has one.",
+            Table("One generator.", {
+                "name": Value(STRING, "Its name in the build's output: a file "
+                              "name no other [[generate]] has.",
+                              (f"{RZ_MANIFEST}::extract_generators",
+                               f"{PIPELINE_PY}::refuse_generators"), required=True),
+                "bin": Value(STRING, "The [[bin]] of this package it runs, "
+                             "whichever `target_os` that is for.",
+                             (f"{RZ_MANIFEST}::extract_generators",), required=True),
+                "args": Value(STRING_LIST, "The program's arguments.",
+                              (f"{RZ_MANIFEST}::extract_generators",), default="[]"),
+                "inputs": Value(
+                    STRING_LIST, "Files and directories it reads, relative to "
+                    "the package. It runs again when one changes, or when "
+                    "the program, `args` or an output does. Without `inputs` "
+                    "it runs in every build.",
+                    (f"{RZ_MANIFEST}::extract_generators",)),
+                "outputs": Value(
+                    STRING_LIST, "Files and directories it makes, relative to "
+                    "the package.",
+                    (f"{RZ_MANIFEST}::extract_generators",), required=True),
+            }),
+            (f"{RZ_MANIFEST}::extract_package", f"{PIPELINE_PY}::refuse_generators")),
         "bin": Array(
             "A binary. With neither [[bin]] nor [[lib]] the package builds one "
             "binary named after it, from `main::main` under its sources.",

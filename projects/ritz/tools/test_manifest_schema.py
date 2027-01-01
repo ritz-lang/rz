@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,8 +62,11 @@ def _walk(node, path: tuple[str, ...]):
 
 @cache
 def _functions(rel: str) -> dict[str, str]:
-    """Function name -> source text, for every def in a file."""
+    """Function name -> source text, for every def (or Ritz fn) in a file."""
     src = (REPO / rel).read_text()
+    if rel.endswith(".ritz"):
+        return {m[1]: m[0] for m in re.finditer(
+            r"^(?:pub )?fn (\w+).*\n(?:(?:[ \t].*)?\n)*", src, re.M)}
     out = {}
     for n in ast.walk(ast.parse(src)):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -251,6 +255,23 @@ def test_only_the_two_selectable_profiles_are_accepted():
     # third, so [profile.bench] would be a table nothing reads.
     e = _error(PKG + '[profile.release]\nlto = true\n[profile.bench]\nlto = true\n')
     assert (e.line, "unknown key 'bench' in [profile]" in e.message) == (5, True), str(e)
+
+
+def test_a_generate_table_is_strict_and_build_py_refuses_it(tmp_path, capsys):
+    gen = PKG + '[[generate]]\nname = "g"\nbin = "b"\n'
+    e = _error(gen)
+    assert "[generate] is missing required key 'outputs'" in e.message
+    e = _error(gen + 'outputs = "x"\n')
+    assert "'generate.outputs' must be a string list" in e.message
+    e = _error(gen + 'outputs = []\nrun = "x"\n')
+    assert "unknown key 'run' in [generate]" in e.message
+
+    import build_pipeline
+    config = manifest.loads(gen + 'outputs = []\n', Path("ritz.toml"))
+    result = build_pipeline.build_package(tmp_path, config)
+    assert (result.ok, result.failed) == (False, ["p"])
+    assert "build.py does not run [[generate]] programs (g)" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [], "and builds nothing"
 
 
 def test_toml_syntax_errors_carry_the_line_too():

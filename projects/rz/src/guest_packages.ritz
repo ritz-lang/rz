@@ -18,13 +18,15 @@ import ritzlib.strview { StrView }
 import lib.cache { ArtifactStore }
 import lib.manifest { Manifest, manifest_load }
 import lib.manifest_plan { BinList }
-import lib.manifest_types { Profile }
+import lib.manifest_types { Bin, Package, Profile, span_at }
 import lib.object_cache { ObjectCache }
 import src.args { Args }
 import src.file_digests { FileDigests }
 import src.guest_build {
-    Plan, PlanError, RunError, RunReport, Toolchain, guest_object_cache, plan_bins, plan_build
+    Plan, PlanError, RunError, RunReport, Toolchain, guest_object_cache, is_kernel, plan_bins,
+    plan_build, plan_generator,
 }
+import src.generate { BuiltFor, Program, ProgramBuilder, run_generators }
 import src.guest_progress { Progress }
 import src.jobs { default_jobs, resolve_jobs }
 import src.object_kind { GUEST_OS }
@@ -165,13 +167,87 @@ pub fn step_jobs(args: @Args) -> Option<i64>
             eprint("Error: {e.message()}\n")
             None
 
+# Run the steps of `plan` with `tools`, `jobs` at once, through the machine's
+# object store. False, with the reason printed, when one fails.
+fn run_plan(plan: @Plan, tools: @Toolchain, jobs: i64, progress: @&Progress) -> bool
+    var files: FileDigests = FileDigests.new()
+    let shared: Option<ObjectCache> = guest_object_cache(tools, plan, ArtifactStore.new(), @&files)
+    let ran: Result<RunReport, RunError> = match shared
+        Some(cache) => plan.run_through(jobs, cache, @&files, progress)
+        None => plan.run(jobs, progress)
+    match ran
+        Ok(_) => true
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            false
+
+# What makes the files a package's [[generate]] programs make, before a guest
+# build plans its targets: that takes programs the system rz runs on runs.
+pub trait GeneratedFiles
+    # Bring them up to date for `profile` (profile_named). False, with the
+    # reason printed, when one could not be made.
+    fn make(self: @Self, manifest: @Manifest, tools: @Toolchain, profile: StrView,
+            jobs: i64) -> bool
+
+# On Harland: the programs the guest build links run here.
+pub struct OnGuest
+
+impl GeneratedFiles for OnGuest
+    fn make(self: @OnGuest, manifest: @Manifest, tools: @Toolchain, profile: StrView,
+            jobs: i64) -> bool
+        let pkg: @Package = manifest.package()
+        let chosen: Profile = pkg.build_profile(profile)
+        let build_dir: String = path_join(pkg.dir(), "build")
+        let out_dir: String = path_join(build_dir.as_view(), chosen.name())
+        var programs: GuestPrograms = GuestPrograms {
+            manifest: manifest, tools: tools, profile: @chosen, jobs: jobs,
+        }
+        run_generators<GuestPrograms>(@&programs, pkg, pkg.dir(), out_dir.as_view(),
+                                      BuiltFor.Itself, true, None).is_ok()
+
+# The [[bin]]s a package's generators run, linked with a guest toolchain.
+struct GuestPrograms
+    manifest: @Manifest
+    tools: @Toolchain
+    profile: @Profile
+    jobs: i64
+
+impl ProgramBuilder for GuestPrograms
+    fn program(self: @&GuestPrograms, bin: StrView) -> Program
+        let pkg: @Package = self.manifest.package()
+        let plan: Plan = match plan_generator(self.manifest, self.tools, self.profile, bin)
+            Ok(p) => p
+            Err(e) =>
+                eprint("Error: {pkg.name()}: {e.message().as_view()}\n")
+                return self.unbuilt(bin)
+        var progress: Progress = Progress.start(pkg.name())
+        if not run_plan(@plan, self.tools, self.jobs, @&progress)
+            return self.unbuilt(bin)
+        Program.Built(plan.programs[0].clone())
+
+impl GuestPrograms
+    # What the [[bin]] `bin` that did not build is: the guest's own, or one
+    # for another system.
+    fn unbuilt(self: @GuestPrograms, bin: StrView) -> Program
+        let bins: Span<Bin> = self.manifest.package().bins()
+        for i in 0..bins.len
+            let declared: @Bin = span_at<Bin>(@bins, i)
+            if declared.name().eq(bin)
+                let own: bool = declared.target_os().eq(GUEST_OS) and not is_kernel(declared)
+                return if own then Program.Failed else Program.Unportable
+        Program.Failed
+
 # Build the profile named `profile` (profile_named) of the package
 # `manifest` describes with `tools`, `jobs` steps at once (only the
 # [[bin]]s the list `bin` names, when given), and return its plan, whose
-# programs now exist. None, with the reason printed, when it does not build.
-pub fn build_package(manifest: @Manifest, tools: @Toolchain, profile: StrView, jobs: i64,
-                     bin: Option<BinList>) -> Option<Plan>
+# programs now exist. `generated` makes its generated files first, which the
+# plan then finds. None, with the reason printed, when it does not build.
+pub fn build_package<G: GeneratedFiles>(generated: @G, manifest: @Manifest, tools: @Toolchain,
+                                        profile: StrView, jobs: i64,
+                                        bin: Option<BinList>) -> Option<Plan>
     let name: StrView = manifest.package().name()
+    if not generated.make(manifest, tools, profile, jobs)
+        return None
     let chosen: Profile = manifest.package().build_profile(profile)
     let planned: Result<Plan, PlanError> = match bin
         Some(names) => plan_bins(manifest, tools, @chosen, @names)
@@ -185,30 +261,23 @@ pub fn build_package(manifest: @Manifest, tools: @Toolchain, profile: StrView, j
     progress.building()
     for i in 0..plan.skipped.len
         progress.skipped(plan.skipped[i].name.as_view(), plan.skipped[i].target_os.as_view())
-    var files: FileDigests = FileDigests.new()
-    let shared: Option<ObjectCache> = guest_object_cache(tools, @plan, ArtifactStore.new(), @&files)
-    let ran: Result<RunReport, RunError> = match shared
-        Some(cache) => plan.run_through(jobs, cache, @&files, @&progress)
-        None => plan.run(jobs, @&progress)
-    match ran
-        Ok(_) => pass
-        Err(e) =>
-            eprint("Error: {e.message().as_view()}\n")
-            return None
+    if not run_plan(@plan, tools, jobs, @&progress)
+        return None
     progress.summary()
     Some(plan)
 
 # Build the profile named `profile` of the package at `dir` with `tools`
 # (only the [[bin]]s the list `bin` names, when given). None, with the
 # reason printed, when it does not load or build.
-pub fn load_and_build(dir: StrView, tools: @Toolchain, profile: StrView, jobs: i64,
-                      bin: Option<BinList>) -> Option<Plan>
+pub fn load_and_build<G: GeneratedFiles>(generated: @G, dir: StrView, tools: @Toolchain,
+                                         profile: StrView, jobs: i64,
+                                         bin: Option<BinList>) -> Option<Plan>
     let manifest: Manifest = load(dir)?
-    build_package(@manifest, tools, profile, jobs, bin)
+    build_package<G>(generated, @manifest, tools, profile, jobs, bin)
 
 # Build the profile `args` names of each package it chooses with `tools`: 0
 # when every one builds.
-pub fn build_packages(args: Args, tools: @Toolchain) -> i32
+pub fn build_packages<G: GeneratedFiles>(generated: @G, args: Args, tools: @Toolchain) -> i32
     if not target_os_ok(@args)
         return EXIT_USAGE
     let jobs: i64 = match step_jobs(@args)
@@ -221,7 +290,7 @@ pub fn build_packages(args: Args, tools: @Toolchain) -> i32
         None => return 1
     var status: i32 = 0
     for i in 0..dirs.len
-        if load_and_build(dirs[i].as_view(), tools, profile_named(@args), jobs,
+        if load_and_build<G>(generated, dirs[i].as_view(), tools, profile_named(@args), jobs,
                           args.bin).is_none()
             status = 1
     status

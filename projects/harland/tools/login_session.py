@@ -168,7 +168,7 @@ PACKAGE_MAIN = (
     "    0",
 )
 PACKAGE_PRINTS = "300286872"
-# The workspace of /src/rz the login copies, four files, and the program it
+# The workspace of /src/rz the login copies, five files, and the program it
 # then builds in the copy. The program declares no dependency on
 # /share/ritzlib, so its import search path is not the one `rz new` gives
 # PACKAGE, though both link ritzlib.

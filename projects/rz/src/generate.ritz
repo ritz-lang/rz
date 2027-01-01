@@ -1,0 +1,494 @@
+# generate.ritz - run a package's [[generate]] programs during a build.
+#
+# A [[generate]] names a [[bin]] of the package that makes files: shaders,
+# tables, a source another target compiles. For each, in manifest order, the
+# build links that [[bin]] for the system it runs on (a ProgramBuilder does),
+# and `run_generators` runs it in the package's directory. Only then does the
+# build plan its other targets, so they see what was made.
+#
+# `<out_dir>/<name>.generated` records what the last good run was made from
+# and what it made. A generator runs again when its program, its arguments,
+# a declared input or an output differs from that record. The record goes
+# before a run and is written again only after one that succeeded. It is the
+# only file deleted here.
+#
+# A generator runs with the rights of whoever builds, so only for a package of
+# the workspace it is built in, or one in no workspace that is itself what was
+# asked for. Its inputs and outputs are inside the package.
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    Stat, is_file, is_symlink, leads_to_dir, list_dir, mkdir_all, mode_is_dir, mode_is_file,
+    path_dirname, path_join, read_file, real_path, stat, unlink, write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.path { path_below }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.sort { sorted_views }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import lib.cache { file_sha256 }
+import lib.manifest_types { Generator, Package, span_at }
+import src.clock { stamp, took }
+import src.deps { PACKAGE_MARKER, packages_root }
+import src.new { workspace_root }
+
+const RECORD_SUFFIX: StrView = ".generated"
+
+# =============================================================================
+# Failures
+# =============================================================================
+
+# Why a generator's files were not made. A path is as the manifest gives it,
+# or below one it gives.
+pub enum GenerateError
+    NoWorkspace                     # built for another package, and in no workspace
+    OutsideWorkspace                # a link leads to the package from another tree
+    Installed                       # a package fetched into this tree
+    NoSuchBin(String)               # no [[bin]] of the package has this name
+    NoProgram(String)               # the [[bin]] did not build
+    BadName(String)                 # a name that is no file name, or is another's
+    NotPlain(String)                # absolute, or with a `..`, `.` or empty name
+    HoldsBuild(String)              # the directory the build itself writes in
+    Leaves(String)                  # a symbolic link out of the package
+    LinkedDirectory(String)         # a symbolic link to a directory, below a path given
+    NotAFile(String)                # a socket, a device
+    Missing(String)                 # an input that is not there
+    NotMade(String)                 # an output the program did not make
+    Unreadable(String, Errno)
+    Record(Errno)                   # the record could not be removed or written
+    CannotRun(String, Errno)        # the program
+    Exited(String, i32)             # the [[bin]], and its exit status
+
+impl GenerateError
+    # The failure as one line.
+    pub fn message(self: @GenerateError) -> String
+        var out: String = string_new()
+        match self
+            NoWorkspace =>
+                out.push_str("a [[generate]] runs only for the package being built ")
+                out.push_str("or one of its workspace: no rz.toml is at or above this one")
+            OutsideWorkspace =>
+                out.push_str("a [[generate]] runs only for this workspace's own packages: ")
+                out.push_str("a link leads here from outside it")
+            Installed =>
+                out.push_str("a [[generate]] runs only for this workspace's own packages: ")
+                out.push_str("this one is an installed package")
+            NoSuchBin(bin) => format_into(@&out, "the package has no [[bin]] named {bin.as_view()}")
+            NoProgram(bin) => format_into(@&out, "its [[bin]] {bin.as_view()} did not build here")
+            BadName(name) =>
+                format_into(@&out, "its name '{name.as_view()}' must be a file name ")
+                out.push_str("no other [[generate]] has")
+            NotPlain(path) =>
+                format_into(@&out, "'{path.as_view()}' is not a path inside the package ")
+                out.push_str("(no leading '/', no '.' or '..')")
+            HoldsBuild(path) =>
+                format_into(@&out, "'{path.as_view()}' holds the build's own directory: ")
+                out.push_str("name a path beside it")
+            Leaves(path) => format_into(@&out, "'{path.as_view()}' links out of the package")
+            LinkedDirectory(path) =>
+                format_into(@&out, "'{path.as_view()}' links to a directory: name that directory")
+            NotAFile(path) =>
+                format_into(@&out, "'{path.as_view()}' is neither a file nor a directory")
+            Missing(path) => format_into(@&out, "its input '{path.as_view()}' does not exist")
+            NotMade(path) => format_into(@&out, "it did not make its output '{path.as_view()}'")
+            Unreadable(path, e) =>
+                format_into(@&out, "cannot read '{path.as_view()}': {e.message()}")
+            Record(e) => format_into(@&out, "cannot keep its record: {e.message()}")
+            CannotRun(program, e) =>
+                format_into(@&out, "cannot run {program.as_view()}: {e.message()}")
+            Exited(bin, code) => format_into(@&out, "{bin.as_view()} exited with {code}")
+        out
+
+# =============================================================================
+# Whose package it is
+# =============================================================================
+
+# True when `path` is the directory `dir` or below it.
+fn within(dir: StrView, path: StrView) -> bool
+    path.eq(dir) or path_below(dir, path).is_some()
+
+fn resolved(path: StrView) -> Result<String, GenerateError>
+    match real_path(path)
+        Ok(real) => Ok(real)
+        Err(e) => Err(GenerateError.Unreadable(string_from(path), e))
+
+# Why a package is being built.
+pub enum BuiltFor
+    Itself      # it is the one asked for
+    Another     # a package asked for needs it
+
+# Ok when the package at the absolute `package_dir` may run its generators:
+# it is the workspace's own, really inside the directory of the nearest
+# rz.toml above the path it was named by, or in no workspace and built for
+# itself. Never an installed package: one below `installed_root`, or in a
+# directory with a ritz-package.toml.
+pub fn check_owned(package_dir: StrView, built_for: BuiltFor,
+                   installed_root: Option<StrView>) -> Result<(), GenerateError>
+    let package: String = resolved(package_dir)?
+    match workspace_root(package_dir)
+        Some(workspace) =>
+            let root: String = resolved(workspace.as_view())?
+            if not within(root.as_view(), package.as_view())
+                return Err(GenerateError.OutsideWorkspace)
+        None =>
+            if workspace_root(package.as_view()).is_some()
+                return Err(GenerateError.OutsideWorkspace)
+            match built_for
+                Itself => pass
+                Another => return Err(GenerateError.NoWorkspace)
+    check_not_installed(package.as_view(), installed_root)
+
+# Ok when no package was installed at the real path `package` or above it.
+fn check_not_installed(package: StrView,
+                       installed_root: Option<StrView>) -> Result<(), GenerateError>
+    match installed_root
+        Some(installed) =>
+            match real_path(installed)
+                Ok(real) =>
+                    if within(real.as_view(), package)
+                        return Err(GenerateError.Installed)
+                Err(_) => pass      # no package was ever installed
+        None => pass
+    var dir: StrView = package
+    loop
+        if is_file(path_join(dir, PACKAGE_MARKER).as_view())
+            return Err(GenerateError.Installed)
+        if dir.eq("/")
+            return Ok(())
+        dir = path_dirname(dir)
+
+# =============================================================================
+# The files a path names
+# =============================================================================
+
+# True when `path` is made of plain names, so it can't climb out of the
+# directory it is joined to.
+fn is_plain(path: StrView) -> bool
+    var names: SplitIter = path.split('/')
+    loop
+        match names.next()
+            Some(name) =>
+                if name.is_empty() or name.eq(".") or name.eq("..")
+                    return false
+            None => return true
+
+# True when generator `i` has a name its record can be filed under.
+fn is_well_named(generators: Span<Generator>, i: i64) -> bool
+    let name: StrView = span_at<Generator>(@generators, i).name()
+    for k in 0..i
+        if span_at<Generator>(@generators, k).name().eq(name)
+            return false
+    is_plain(name) and not name.contains("/")
+
+# One package being built: its directory, as it was named and with its links
+# resolved, and the directory the build writes in. All absolute.
+struct Site
+    dir: StrView
+    real: String
+    out_dir: StrView
+
+impl Site
+    fn at(package_dir: StrView, out_dir: StrView) -> Result<Site, GenerateError>
+        Ok(Site { dir: package_dir, real: resolved(package_dir)?, out_dir: out_dir })
+
+    # Ok when each of `paths` is a plain path, clear of the build's directory.
+    fn check_paths(self: @Site, paths: @Vec<String>) -> Result<(), GenerateError>
+        for i in 0..paths.len
+            let path: StrView = paths[i].as_view()
+            if not is_plain(path)
+                return Err(GenerateError.NotPlain(string_from(path)))
+            if within(path_join(self.dir, path).as_view(), self.out_dir)
+                return Err(GenerateError.HoldsBuild(string_from(path)))
+        Ok(())
+
+    # Where `path` really is. Err(Missing) when nothing is there, Err(Leaves)
+    # when that is outside the package.
+    fn locate(self: @Site, path: StrView) -> Result<String, GenerateError>
+        let full: String = path_join(self.dir, path)
+        let real: String = match real_path(full.as_view())
+            Ok(found) => found
+            Err(e) =>
+                match e
+                    NoEnt => return Err(GenerateError.Missing(string_from(path)))
+                    _ => return Err(GenerateError.Unreadable(string_from(path), e))
+        if not within(self.real.as_view(), real.as_view())
+            return Err(GenerateError.Leaves(string_from(path)))
+        Ok(real)
+
+    # Ok when a program that writes the output `path` writes in the package:
+    # no link on the way there, existing or dangling, leads out of it.
+    fn check_output(self: @Site, path: StrView) -> Result<(), GenerateError>
+        var at: StrView = path
+        loop
+            match self.locate(at)
+                Ok(_) => return Ok(())
+                Err(e) =>
+                    match @e
+                        Missing(_) => pass
+                        _ => return Err(e)
+            if is_symlink(path_join(self.dir, at).as_view())
+                return Err(GenerateError.Leaves(string_from(at)))
+            if at.find_byte('/') >= at.len
+                return Ok(())
+            at = path_dirname(at)
+
+    # Append each file `path` is or holds to `listing`, with its digest.
+    fn list(self: @Site, path: StrView, listing: @&String) -> Result<(), GenerateError>
+        let real: String = self.locate(path)?
+        let found: Stat = match stat(real.as_view())
+            Ok(st) => st
+            Err(e) => return Err(GenerateError.Unreadable(string_from(path), e))
+        if mode_is_dir(found.type_mode())
+            return self.list_below(path, real.as_view(), listing)
+        if not mode_is_file(found.type_mode())
+            return Err(GenerateError.NotAFile(string_from(path)))
+        let digest: String = digest_of(real.as_view(), path)?
+        format_into(listing, "{path.len}:{path} {digest.as_view()}\n")
+        Ok(())
+
+    # Append each file below the directory `path`, which is `real`, in the
+    # order of their names.
+    fn list_below(self: @Site, path: StrView, real: StrView,
+                  listing: @&String) -> Result<(), GenerateError>
+        let names: Vec<String> = match list_dir(real)
+            Ok(found) => found
+            Err(e) => return Err(GenerateError.Unreadable(string_from(path), e))
+        for name in sorted_views(@names)
+            let below: String = path_join(path, name)
+            let entry: String = path_join(real, name)
+            if is_symlink(entry.as_view()) and leads_to_dir(entry.as_view())
+                return Err(GenerateError.LinkedDirectory(below))
+            self.list(below.as_view(), listing)?
+        Ok(())
+
+    # Append each file of `paths`, in order.
+    fn list_all(self: @Site, paths: @Vec<String>, listing: @&String) -> Result<(), GenerateError>
+        for i in 0..paths.len
+            self.list(paths[i].as_view(), listing)?
+        Ok(())
+
+# The digest of the file at `real`, which a failure names `shown`.
+fn digest_of(real: StrView, shown: StrView) -> Result<String, GenerateError>
+    match file_sha256(real)
+        Ok(hex) => Ok(hex)
+        Err(e) => Err(GenerateError.Unreadable(string_from(shown), e))
+
+# =============================================================================
+# One generator
+# =============================================================================
+
+# The program a generator runs, as the build's ProgramBuilder left it.
+pub enum Program
+    Built(String)       # its absolute path
+    Failed              # this build's own [[bin]], which did not build
+    Unportable          # a [[bin]] for another system, which does not build for this one
+
+# What links a generator's [[bin]] for the system the build runs on. It prints
+# its own progress, and why a program is Failed or Unportable.
+pub trait ProgramBuilder
+    fn program(self: @&Self, bin: StrView) -> Program
+
+# One generator of the package at `site`.
+struct Generation
+    generator: @Generator
+    site: @Site
+    record: String          # the path of its record
+
+impl Generation
+    fn of(generator: @Generator, site: @Site) -> Generation
+        var file: String = string_from(generator.name())
+        file.push_str(RECORD_SUFFIX)
+        Generation {
+            generator: generator, site: site, record: path_join(site.out_dir, file.as_view()),
+        }
+
+    # Ok when every path it declares is one it may use.
+    fn check(self: @Generation) -> Result<(), GenerateError>
+        match self.generator.inputs()
+            Some(inputs) => self.site.check_paths(inputs)?
+            None => pass
+        let outputs: @Vec<String> = self.generator.outputs()
+        self.site.check_paths(outputs)?
+        for i in 0..outputs.len
+            self.site.check_output(outputs[i].as_view())?
+        Ok(())
+
+    # The digest of its arguments and the files it declares it reads, or None
+    # when it declares none: nothing then says it need not run.
+    fn inputs_digest(self: @Generation) -> Result<Option<String>, GenerateError>
+        var listing: String = string_new()
+        let args: @Vec<String> = self.generator.args()
+        for i in 0..args.len
+            let arg: StrView = args[i].as_view()
+            format_into(@&listing, "arg {arg.len}:{arg}\n")
+        match self.generator.inputs()
+            Some(inputs) =>
+                self.site.list_all(inputs, @&listing)?
+                Ok(Some(sha256_hex(listing.as_view())))
+            None => Ok(None)
+
+    # The digest of every file it made. Err(NotMade) for a missing one.
+    fn outputs_digest(self: @Generation) -> Result<String, GenerateError>
+        var listing: String = string_new()
+        match self.site.list_all(self.generator.outputs(), @&listing)
+            Ok(_) => Ok(sha256_hex(listing.as_view()))
+            Err(e) =>
+                match @e
+                    Missing(path) => Err(GenerateError.NotMade(path.clone()))
+                    _ => Err(e)
+
+    # True when the record says a run on the same inputs made the outputs as
+    # they are, and with the same program when its digest is given.
+    fn is_current(self: @Generation, inputs: @Option<String>, program: Option<StrView>) -> bool
+        let read: StrView = match inputs
+            Some(digest) => digest.as_view()
+            None => return false
+        let text: String = match read_file(self.record.as_view())
+            Ok(t) => t
+            Err(_) => return false
+        let made: String = match self.outputs_digest()
+            Ok(digest) => digest
+            Err(_) => return false
+        var words: SplitIter = text.as_view().trim().split(' ')
+        let same_program: bool = match program
+            Some(digest) => words.next().unwrap_or("").eq(digest)
+            None => words.next().is_some()
+        let same_inputs: bool = words.next().unwrap_or("").eq(read)
+        let same_outputs: bool = words.next().unwrap_or("").eq(made.as_view())
+        same_program and same_inputs and same_outputs
+
+    # Run `program` in the package's directory, with `env` for its
+    # environment, or this process's when None.
+    fn run(self: @Generation, program: StrView,
+           env: Option<Span<StrView>>) -> Result<(), GenerateError>
+        var cmd: Command = Command.new(program)
+        let args: @Vec<String> = self.generator.args()
+        for i in 0..args.len
+            cmd.arg(args[i].as_view())
+        cmd.current_dir(self.site.dir)
+        match env
+            Some(entries) => cmd.environment(entries)
+            None => pass
+        var child: Child = match cmd.spawn()
+            Ok(c) => c
+            Err(e) => return Err(GenerateError.CannotRun(string_from(program), e))
+        match child.wait()
+            Ok(code) =>
+                if code != 0
+                    return Err(GenerateError.Exited(string_from(self.generator.bin()), code))
+                Ok(())
+            Err(e) => Err(GenerateError.CannotRun(string_from(program), e))
+
+    fn forget(self: @Generation) -> Result<(), GenerateError>
+        match unlink(self.record.as_view())
+            Ok(_) => Ok(())
+            Err(e) =>
+                match e
+                    NoEnt => Ok(())
+                    _ => Err(GenerateError.Record(e))
+
+    # Record a run of the program `program` that read `inputs` and made what
+    # is there now.
+    fn remember(self: @Generation, program: StrView, inputs: StrView) -> Result<(), GenerateError>
+        let made: String = self.outputs_digest()?
+        var text: String = string_new()
+        format_into(@&text, "{program} {inputs} {made.as_view()}\n")
+        match mkdir_all(self.site.out_dir)
+            Ok(_) => pass
+            Err(e) => return Err(GenerateError.Record(e))
+        match write_file(self.record.as_view(), text.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(GenerateError.Record(e))
+
+    # Run `program` and keep what it was made from, printing the lines a
+    # built target has.
+    fn make(self: @Generation, program: StrView, digest: StrView, inputs: @Option<String>,
+            env: Option<Span<StrView>>) -> Result<(), GenerateError>
+        let name: StrView = self.generator.name()
+        let began: Instant = Instant.now()
+        print("{stamp().as_view()}  🔨 {name} <- {self.generator.bin()}\n")
+        self.forget()?
+        self.run(program, env)?
+        match inputs
+            Some(read) => self.remember(digest, read.as_view())?
+            None =>
+                let _made: String = self.outputs_digest()?
+        let dt: String = took(began.elapsed())
+        print("{stamp().as_view()}  ✓ {name}{dt.as_view()}\n")
+        Ok(())
+
+    # Bring its outputs up to date with the program `program` names.
+    fn bring_current(self: @Generation, program: Program, use_cache: bool,
+                     env: Option<Span<StrView>>) -> Result<(), GenerateError>
+        let inputs: Option<String> = self.inputs_digest()?
+        let name: StrView = self.generator.name()
+        match program
+            Built(path) =>
+                let digest: String = digest_of(path.as_view(), path.as_view())?
+                if use_cache and self.is_current(@inputs, Some(digest.as_view()))
+                    print("{stamp().as_view()}  = {name} up to date\n")
+                    return Ok(())
+                self.make(path.as_view(), digest.as_view(), @inputs, env)
+            Unportable =>
+                if use_cache and self.is_current(@inputs, None)
+                    print("{stamp().as_view()}  = {name} up to date, made on another system\n")
+                    return Ok(())
+                Err(GenerateError.NoProgram(string_from(self.generator.bin())))
+            Failed => Err(GenerateError.NoProgram(string_from(self.generator.bin())))
+
+# =============================================================================
+# A package's generators
+# =============================================================================
+
+fn generate_one<B: ProgramBuilder>(builder: @&B, pkg: @Package, generator: @Generator,
+                                   site: @Site, use_cache: bool,
+                                   env: Option<Span<StrView>>) -> Result<(), GenerateError>
+    if not pkg.declares_bin(generator.bin())
+        return Err(GenerateError.NoSuchBin(string_from(generator.bin())))
+    let generation: Generation = Generation.of(generator, site)
+    generation.check()?
+    generation.bring_current(builder.program(generator.bin()), use_cache, env)
+
+fn open_site(package_dir: StrView, out_dir: StrView,
+             built_for: BuiltFor) -> Result<Site, GenerateError>
+    let installed: Option<String> = packages_root()
+    match @installed
+        Some(root) => check_owned(package_dir, built_for, Some(root.as_view()))?
+        None => check_owned(package_dir, built_for, None)?
+    Site.at(package_dir, out_dir)
+
+fn report(name: StrView, e: @GenerateError) -> String
+    eprint("  ✗ {name}: {e.message().as_view()}\n")
+    string_from(name)
+
+# Bring the files every generator of `pkg` makes up to date, in manifest
+# order, with the programs `builder` links. `package_dir` and `out_dir`, the
+# profile's build directory, are absolute. `built_for` is why the package is
+# being built. Without `use_cache` each runs,
+# current or not. Err is the name of the first that failed, its reason
+# printed; those after it did not run.
+pub fn run_generators<B: ProgramBuilder>(builder: @&B, pkg: @Package, package_dir: StrView,
+                                         out_dir: StrView, built_for: BuiltFor,
+                                         use_cache: bool,
+                                         env: Option<Span<StrView>>) -> Result<(), String>
+    let generators: Span<Generator> = pkg.generators()
+    if generators.len == 0
+        return Ok(())
+    let site: Site = match open_site(package_dir, out_dir, built_for)
+        Ok(s) => s
+        Err(e) => return Err(report(span_at<Generator>(@generators, 0).name(), @e))
+    for i in 0..generators.len
+        let generator: @Generator = span_at<Generator>(@generators, i)
+        if not is_well_named(generators, i)
+            let refused: GenerateError = GenerateError.BadName(string_from(generator.name()))
+            return Err(report(generator.name(), @refused))
+        match generate_one<B>(builder, pkg, generator, @site, use_cache, env)
+            Ok(_) => pass
+            Err(e) => return Err(report(generator.name(), @e))
+    Ok(())

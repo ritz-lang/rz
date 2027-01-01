@@ -17,22 +17,29 @@
 
 import lib.job_slots { JobShare }
 import lib.manifest { Manifest, Package, manifest_load }
-import lib.manifest_plan { BinList, BinaryPlan, KeepBinsError, plan_binaries }
-import lib.manifest_types { Profile }
+import lib.manifest_plan { BinList, BinaryPlan, BinaryTarget, KeepBinsError, Skipped,
+                           plan_binaries }
+import lib.manifest_types { Profile, span_at }
 import ritzlib.fs { is_file, mkdir_all, path_dirname, path_join, read_link }
-import ritzlib.path { path_absolute }
+import ritzlib.path { path_absolute, path_below }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.build_ctx { BuildContext, BuildSpec }
-import src.build_tally { Tally }
+import src.build_ctx { BuildContext, BuildFailure, BuildSpec, Built, clone_strings }
+import src.build_exec { build_bin }
+import src.build_proc { as_strings }
+import src.build_prov { ProvMemo }
+import src.build_tally { Ended, Tally }
 import src.build_targets { run_targets }
-import src.clock { print_stamped }
+import src.clock { print_stamped, since_origin }
 import src.deps {
     Dependencies, dependency_order, import_namespaces, package_sources, parse_dependencies
 }
+import src.generate { BuiltFor, Program, ProgramBuilder, run_generators }
 
 # =============================================================================
 # The public seam
@@ -72,6 +79,7 @@ pub struct BuildRequest
     use_cache: bool        # false for --no-cache: rebuild every target
     target_os: Option<StrView>   # --target-os: only that OS's [[bin]]s
     bin: Option<BinList>         # --bin: only the [[bin]]s this list names
+    built_for: BuiltFor          # it, or a package that needs it
 
 # Exit code for "every failure was a missing toolchain binary"
 # (build_pipeline.EXIT_SETUP): neither a pass nor the code's fault.
@@ -146,9 +154,22 @@ pub fn build_context(req: BuildRequest, pkg_dir: StrView, manifest: @Manifest, p
     ctx.spare = req.jobs.spare
     Ok(ctx)
 
+# How much of its package a build makes.
+enum Scope
+    Everything
+    GeneratedFiles      # only what its [[generate]] programs make
+
 # Build one package and print its lines. Returns build.py's exit status:
 # 0, 1 on a failure, or EXIT_SETUP when every failure was a missing tool.
 pub fn build_one(req: BuildRequest) -> i32
+    build_scope(req, Scope.Everything)
+
+# Make only the files the package's [[generate]] programs make, with programs
+# built for Linux beside the build's own (HOST_DIR). The status is build_one's.
+pub fn build_generated(req: BuildRequest) -> i32
+    build_scope(req, Scope.GeneratedFiles)
+
+fn build_scope(req: BuildRequest, scope: Scope) -> i32
     let pkg_dir: String = match path_absolute(req.project_dir)
         Ok(p) => p
         Err(_) =>
@@ -195,16 +216,151 @@ pub fn build_one(req: BuildRequest) -> i32
             eprint("Error: {message.as_view()}\n")
             return 1
 
-    var plan: BinaryPlan = plan_binaries(pkg_dir.as_view(), pkg)
+    # Also refuses a bad --bin before any generator runs.
+    var plan: BinaryPlan = match requested_plan(req, pkg_dir.as_view(), pkg)
+        Some(targets) => targets
+        None => return 1
+    var tally: Tally = Tally.new()
+    if pkg.generators().len > 0
+        let apart: bool = scope == Scope.GeneratedFiles
+        let linked: Vec<String> = match make_generated(@&ctx, pkg, req.built_for, apart, @&tally)
+            Some(names) => names
+            None => return report_summary(@&tally, pkg)
+        if apart
+            return 0
+        # What they made can be a source of the targets left.
+        plan = match requested_plan(req, pkg_dir.as_view(), pkg)
+            Some(targets) => targets
+            None => return 1
+        for i in 0..linked.len
+            let _built: Option<BinaryTarget> = plan.take_bin(linked[i].as_view())
+    run_targets(@&ctx, @plan, @&tally)
+    tally.print_times(pkg.name())
+    report_summary(@&tally, pkg)
+
+# The targets `req` asks for of `pkg`, or None with the refusal printed.
+fn requested_plan(req: BuildRequest, pkg_dir: StrView, pkg: @Package) -> Option<BinaryPlan>
+    var plan: BinaryPlan = plan_binaries(pkg_dir, pkg)
     match req.target_os
         Some(os_name) => plan.keep_os(os_name)
         None => pass
     if not keep_requested_bins(@&plan, pkg, req.bin)
-        return 1
-    var tally: Tally = Tally.new()
-    run_targets(@&ctx, @plan, @&tally)
-    tally.print_times(pkg.name())
-    report_summary(@&tally, pkg)
+        return None
+    Some(plan)
+
+# =============================================================================
+# The programs that generate files
+# =============================================================================
+
+# Below the profile's build directory: programs built only to run here, apart
+# from a file of the same name built for another system.
+const HOST_DIR: StrView = "host"
+
+# A generator's [[bin]] that is linked, and where.
+struct Linked
+    bin: String
+    path: String
+
+# The [[bin]]s a package's generators run, each linked for Linux once.
+struct LinuxPrograms
+    ctx: @&BuildContext
+    package: @Package
+    apart: bool             # link every one into HOST_DIR
+    tally: @&Tally          # the package's: what is linked as its own target
+    linked: Vec<Linked>
+    missing_tool: bool      # one did not link for want of a tool
+
+impl ProgramBuilder for LinuxPrograms
+    fn program(self: @&LinuxPrograms, bin: StrView) -> Program
+        for i in 0..self.linked.len
+            if self.linked[i].bin.eq(bin)
+                return Program.Built(self.linked[i].path.clone())
+        var plan: BinaryPlan = plan_binaries(self.ctx.pkg_dir.as_view(), self.package)
+        let target: BinaryTarget = match plan.take_bin(bin)
+            Some(found) => found
+            None =>
+                let unresolved: Span<Skipped> = plan.unresolved()
+                for i in 0..unresolved.len
+                    let skipped: @Skipped = span_at<Skipped>(@unresolved, i)
+                    if skipped.name().eq(bin)
+                        eprint("  ✗ {bin}: {skipped.reason()}\n")
+                return Program.Failed
+        let own: bool = target.runs_on_linux()
+        let path: Option<String> = if own and not self.apart
+            self.link_own(target)
+        else
+            self.link_apart(target.for_linux())
+        match path
+            Some(program) =>
+                self.linked.push(Linked { bin: string_from(bin), path: program.clone() })
+                Program.Built(program)
+            None => if own then Program.Failed else Program.Unportable
+
+impl LinuxPrograms
+    # Build `target` as the package's own target that it is.
+    fn link_own(self: @&LinuxPrograms, target: BinaryTarget) -> Option<String>
+        let path: String = path_join(self.ctx.out_dir.as_view(), target.name())
+        let only: BinaryPlan = BinaryPlan.of_bin(target)
+        run_targets(self.ctx, @only, self.tally)
+        if self.tally.failed.len > 0
+            return None
+        Some(path)
+
+    # Build `target` into HOST_DIR, where it is no target of the package's.
+    fn link_apart(self: @&LinuxPrograms, target: BinaryTarget) -> Option<String>
+        let out_dir: String = self.ctx.out_dir.clone()
+        let host_dir: String = path_join(out_dir.as_view(), HOST_DIR)
+        match mkdir_all(host_dir.as_view())
+            Ok(_) => pass
+            Err(e) =>
+                eprint("  ✗ cannot create {host_dir.as_view()}: {e.message()}\n")
+                return None
+        self.ctx.out_dir = host_dir
+        let began: Instant = Instant.now()
+        var memo: ProvMemo = ProvMemo.new()
+        let result: Result<Built, BuildFailure> = build_bin(self.ctx, @target, @&memo)
+        self.ctx.out_dir = out_dir
+        let ended: Ended = Ended { result: result, took: began.elapsed(), at: since_origin() }
+        var verdict: Tally = Tally.new()
+        verdict.record(target.name(), @ended)
+        match @ended.result
+            Ok(built) => Some(built.path.clone())
+            Err(why) =>
+                self.missing_tool = self.missing_tool or why.setup
+                None
+
+# Bring the files `pkg`'s generators make up to date. Some names the [[bin]]s
+# now built as the package's own targets; None when a generator failed, which
+# `tally` then holds.
+fn make_generated(ctx: @&BuildContext, pkg: @Package, built_for: BuiltFor, apart: bool,
+                  tally: @&Tally) -> Option<Vec<String>>
+    let package_dir: String = ctx.pkg_dir.clone()
+    let out_dir: String = ctx.out_dir.clone()
+    let use_cache: bool = ctx.use_cache
+    let env: Vec<String> = clone_strings(ctx.compile_env())
+    let env_views: Vec<StrView> = as_strings(@env)
+    var programs: LinuxPrograms = LinuxPrograms {
+        ctx: ctx, package: pkg, apart: apart, tally: tally, linked: vec_new<Linked>(),
+        missing_tool: false,
+    }
+    let environment: Span<StrView> = span_from_vec<StrView>(@env_views)
+    match run_generators<LinuxPrograms>(@&programs, pkg, package_dir.as_view(), out_dir.as_view(),
+                                        built_for, use_cache, Some(environment))
+        Ok(_) => pass
+        Err(name) =>
+            # A [[bin]] of the package that did not build is the failure itself.
+            if programs.tally.failed.len == 0
+                if programs.missing_tool
+                    programs.tally.setup_failed.push(name.clone())
+                programs.tally.failed.push(name)
+            return None
+    var own: Vec<String> = vec_new<String>()
+    let host_dir: String = path_join(out_dir.as_view(), HOST_DIR)
+    for i in 0..programs.linked.len
+        let program: @Linked = @programs.linked[i]
+        if path_below(host_dir.as_view(), program.path.as_view()).is_none()
+            own.push(program.bin.clone())
+    Some(own)
 
 # Leave in `plan` only the [[bin]]s of `pkg` that `bin` lists, when given.
 # False, with the refusal printed, when it lists a [[bin]] `pkg` has not.

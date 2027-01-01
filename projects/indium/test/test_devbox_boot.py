@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -142,18 +143,24 @@ def test_hello_fixture_is_self_contained_and_prints():
     assert "import " not in text, text
 
 
-def test_rz_workspace_fixture_has_a_one_file_harland_hello():
+def test_rz_workspace_fixture_hello_prints_a_greeting_its_build_makes():
     """`rz build hello` / `rz run hello` build the staged fixture package
-    with the guest toolchain (AGAST #5110)."""
+    with the guest toolchain: `words`, a Harland program of the package, makes
+    the source that holds the greeting `hello` prints."""
     pkg = REPO / "projects/rz/testdata/fixtures/harland-workspace/projects/hello"
-    manifest = (pkg / "ritz.toml").read_text()
-    assert 'target_os = "harland"' in manifest, manifest
-    assert "freestanding = true" in manifest, manifest
-    assert "link_runtime = true" in manifest, manifest
-    sources = sorted((pkg / "src").glob("*.ritz"))
-    assert [p.name for p in sources] == ["main.ritz"], sources
-    main = sources[0].read_text()
-    assert 'print("Hello, world!\\n")' in main, main
+    manifest = tomllib.loads((pkg / "ritz.toml").read_text())
+    assert [b["name"] for b in manifest["bin"]] == ["hello", "words"], manifest
+    for program in manifest["bin"]:
+        assert program["target_os"] == "harland", program
+        assert program["freestanding"] and program["link_runtime"], program
+    (generator,) = manifest["generate"]
+    assert generator["bin"] == "words", generator
+    assert generator["args"] == ["Hello, world!"], generator
+    assert generator["outputs"] == ["src/greeting.ritz"], generator
+    # The greeting's source is made on the guest, never shipped.
+    shipped = subprocess.run(["git", "ls-files", "src"], cwd=pkg, check=True,
+                             capture_output=True, text=True).stdout.split()
+    assert shipped == ["src/main.ritz", "src/words.ritz"], shipped
 
 
 def test_devbox_package_fixture_is_a_real_ritzlib_package():

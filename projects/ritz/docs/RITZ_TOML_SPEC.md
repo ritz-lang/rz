@@ -106,6 +106,20 @@ Modules that compile for one target OS only (a hosted build is `linux`). `rz pac
 
 Each key is a target_os; each value a string or string list: Module paths, relative to the package. Read by `projects/ritz/manifest.py plan_binaries`.
 
+### `[[generate]]`
+
+A program of the package's own that makes files while the package builds: shaders, tables, a source another target compiles. `rz build` links its `bin` for the system it builds on, runs it in the package's directory, then builds the other targets; a program that fails, or leaves an output unmade, fails the build. They run in manifest order, for the package being built and its workspace's packages, never for an installed one (projects/rz/README.md). build.py and rz0 refuse a package that has one.
+
+One generator.
+
+| Key | Type | Default | Read by | Description |
+|---|---|---|---|---|
+| `name` | string | **required** | `projects/rz/lib/manifest_extract.ritz extract_generators`<br>`projects/ritz/build_pipeline.py refuse_generators` | Its name in the build's output: a file name no other [[generate]] has. |
+| `bin` | string | **required** | `projects/rz/lib/manifest_extract.ritz extract_generators` | The [[bin]] of this package it runs, whichever `target_os` that is for. |
+| `args` | string list | `[]` | `projects/rz/lib/manifest_extract.ritz extract_generators` | The program's arguments. |
+| `inputs` | string list |  | `projects/rz/lib/manifest_extract.ritz extract_generators` | Files and directories it reads, relative to the package. It runs again when one changes, or when the program, `args` or an output does. Without `inputs` it runs in every build. |
+| `outputs` | string list | **required** | `projects/rz/lib/manifest_extract.ritz extract_generators` | Files and directories it makes, relative to the package. |
+
 ### `[[bin]]`
 
 A binary. With neither [[bin]] nor [[lib]] the package builds one binary named after it, from `main::main` under its sources.

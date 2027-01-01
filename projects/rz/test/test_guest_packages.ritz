@@ -5,13 +5,17 @@
 # The image's tools are symlinks to /bin/true and /bin/false in a sandbox, so
 # a test shows whose tools ran by the build's status, with no compiler.
 
-import ritzlib.fs { is_dir, mkdir, mkdir_all, path_join, remove_dir_all, symlink }
-import ritzlib.string { String }
+import ritzlib.fs {
+    chmod, is_dir, is_file, mkdir, mkdir_all, path_join, read_file, remove_dir_all, symlink,
+    unlink, write_file,
+}
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import src.args { Args, parse_args }
 import src.guest_build { Toolchain, image_toolchain }
-import src.guest_packages { EXIT_USAGE, build_packages, chosen_toolchain, target_os_ok }
+import src.guest_packages { EXIT_USAGE, OnGuest, build_packages, chosen_toolchain, target_os_ok }
 import src.new { Host, Kind, Layout, NewRequest }
 
 # A fresh sandbox directory.
@@ -53,7 +57,7 @@ fn test_build_packages_builds_the_release_profile_below_build_release() -> i32
     let image: String = stub_image(root.as_view(), "/bin/true")
     let tools: Toolchain = image_toolchain(image.as_view())
     let argv: [5]StrView = ["rz", "build", "--release", dir.as_view(), "-j1"]
-    let built: i32 = build_packages(parse_args(@argv), @tools)
+    let built: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
     let release: bool = is_dir(path_join(dir.as_view(), "build/release").as_view())
     let debug: bool = is_dir(path_join(dir.as_view(), "build/debug").as_view())
     remove_dir_all(root.as_view())
@@ -66,14 +70,16 @@ fn test_build_packages_builds_the_release_profile_below_build_release() -> i32
 fn test_build_packages_refuses_a_bad_job_count() -> i32
     let argv: [5]StrView = ["rz", "build", "-j", "many", "/nonexistent/pkg"]
     let tools: Toolchain = image_toolchain("/nonexistent/img")
-    assert build_packages(parse_args(@argv), @tools) == EXIT_USAGE, "-j many is a usage error"
+    let argv_status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
+    assert argv_status == EXIT_USAGE, "-j many is a usage error"
     0
 
 [[test]]
 fn test_build_packages_fails_for_a_directory_with_no_manifest() -> i32
     let argv: [3]StrView = ["rz", "build", "/nonexistent/pkg"]
     let tools: Toolchain = image_toolchain("/nonexistent/img")
-    assert build_packages(parse_args(@argv), @tools) == 1, "no ritz.toml there"
+    let argv_status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
+    assert argv_status == 1, "no ritz.toml there"
     0
 
 [[test]]
@@ -83,11 +89,11 @@ fn test_build_packages_runs_the_images_tools() -> i32
     let good: String = stub_image(root.as_view(), "/bin/true")
     let argv: [4]StrView = ["rz", "build", dir.as_view(), "-j1"]
     let good_tools: Toolchain = image_toolchain(good.as_view())
-    let passed: i32 = build_packages(parse_args(@argv), @good_tools)
+    let passed: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @good_tools)
     remove_dir_all(good.as_view())
     let bad: String = stub_image(root.as_view(), "/bin/false")
     let bad_tools: Toolchain = image_toolchain(bad.as_view())
-    let failed: i32 = build_packages(parse_args(@argv), @bad_tools)
+    let failed: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @bad_tools)
     remove_dir_all(root.as_view())
     assert passed == 0, "every step of the image's tools succeeds"
     assert failed == 1, "the image's compiler fails, so the build does"
@@ -102,15 +108,16 @@ fn test_build_packages_builds_the_named_bin_and_refuses_another() -> i32
     let named: [5]StrView = ["rz", "build", dir.as_view(), "--bin", "hello"]
     let unknown: [5]StrView = ["rz", "build", dir.as_view(), "--bin", "netd"]
     let listed: [5]StrView = ["rz", "build", dir.as_view(), "--bin", "hello,netd"]
-    let built: i32 = build_packages(parse_args(@named), @tools)
-    let refused: i32 = build_packages(parse_args(@unknown), @tools)
-    let refused_list: i32 = build_packages(parse_args(@listed), @tools)
+    let built: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@named), @tools)
+    let refused: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@unknown), @tools)
+    let refused_list: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@listed), @tools)
     remove_dir_all(root.as_view())
     assert built == 0, "--bin hello builds hello"
     assert refused == 1, "the package has no netd"
     assert refused_list == 1, "nor does a list naming netd build"
     let all: [5]StrView = ["rz", "build", "--all", "--bin", "netd"]
-    assert build_packages(parse_args(@all), @tools) == EXIT_USAGE, "--bin names one package's bin"
+    let all_status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@all), @tools)
+    assert all_status == EXIT_USAGE, "--bin names one package's bin"
     0
 
 [[test]]
@@ -165,7 +172,7 @@ fn test_build_packages_compiles_with_the_compiler_named() -> i32
     let argv: [6]StrView = ["rz", "build", dir.as_view(), "-j1", "--compiler", "/bin/false"]
     let args: Args = parse_args(@argv)
     let built: i32 = match chosen_toolchain(@args, image_toolchain(image.as_view()))
-        Some(t) => build_packages(args, @t)
+        Some(t) => build_packages<OnGuest>(@OnGuest {}, args, @t)
         None => -1
     remove_dir_all(root.as_view())
     assert built == 1, "the named compiler fails, not the image's that passes"
@@ -176,11 +183,81 @@ fn test_build_packages_refuses_a_target_os_other_than_harland() -> i32
     let linux: [4]StrView = ["rz", "build", "--target-os=linux", "/nonexistent/pkg"]
     let harland: [5]StrView = ["rz", "build", "--target-os", "harland", "/nonexistent/pkg"]
     let tools: Toolchain = image_toolchain("/nonexistent/img")
-    assert build_packages(parse_args(@linux), @tools) == EXIT_USAGE, "the guest builds Harland only"
-    assert build_packages(parse_args(@harland), @tools) == 1, "harland: on to the missing ritz.toml"
+    let linux_status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@linux), @tools)
+    assert linux_status == EXIT_USAGE, "the guest builds Harland only"
+    let harland_status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@harland), @tools)
+    assert harland_status == 1, "harland: on to the missing ritz.toml"
     let none: [3]StrView = ["rz", "build", "/nonexistent/pkg"]
     let plain: Args = parse_args(@none)
     let refused: Args = parse_args(@linux)
     assert target_os_ok(@plain), "no --target-os is the guest's own"
     assert not target_os_ok(@refused), "linux is refused"
+    0
+
+# A linker that leaves a shell script as the program: it makes gen.txt in the
+# directory it runs in, and adds a line to `runs`.
+const SCRIPT_LINKER: StrView = "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\nprintf '#!/bin/sh\\necho x >> runs\\necho made > gen.txt\\n' > \"$2\"\nchmod 755 \"$2\"\n"
+
+# The package at `dir`, in a workspace, with a [[generate]] that runs its
+# [[bin]] `tool`, which has `setting` in its table.
+fn add_generator(root: StrView, dir: StrView, setting: StrView)
+    write_file(path_join(root, "rz.toml").as_view(), "[workspace]\n")
+    let path: String = path_join(dir, "ritz.toml")
+    var text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => string_new()
+    text.push_str("\n[[bin]]\nname = \"tool\"\nentry = \"main::main\"\n")
+    text.push_str(setting)
+    text.push_str("\n[[generate]]\nname = \"gen\"\nbin = \"tool\"\ninputs = [\"ritz.toml\"]\n")
+    text.push_str("outputs = [\"gen.txt\"]\n")
+    write_file(path.as_view(), text.as_view())
+
+# The image's linker replaced by SCRIPT_LINKER.
+fn link_scripts(image: StrView)
+    let rld: String = path_join(image, "bin/rld")
+    unlink(rld.as_view())
+    write_file(rld.as_view(), SCRIPT_LINKER)
+    chmod(rld.as_view(), 493)
+
+fn runs_in(dir: StrView) -> i64
+    match read_file(path_join(dir, "runs").as_view())
+        Ok(text) => text.len() / 2
+        Err(_) => 0
+
+[[test]]
+fn test_build_packages_runs_a_generator_the_guest_linked() -> i32
+    for setting in ["target_os = \"harland\"\n", "target_os = \"linux\"\n"]
+        let root: String = fresh_root("generate")
+        let dir: String = scaffold_bin(root.as_view())
+        add_generator(root.as_view(), dir.as_view(), setting)
+        let image: String = stub_image(root.as_view(), "/bin/true")
+        link_scripts(image.as_view())
+        let tools: Toolchain = image_toolchain(image.as_view())
+        let argv: [5]StrView = ["rz", "build", dir.as_view(), "-j1", "--bin=hello"]
+        let first: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
+        let made: bool = is_file(path_join(dir.as_view(), "gen.txt").as_view())
+        let second: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
+        let runs: i64 = runs_in(dir.as_view())
+        remove_dir_all(root.as_view())
+        assert first == 0, "the build passes"
+        assert made, "having run the program, whatever system it is declared for"
+        assert second == 0, "and again"
+        assert runs == 1, "with nothing to run"
+    0
+
+[[test]]
+fn test_build_packages_fails_when_a_generator_does_not_link_or_make_its_file() -> i32
+    for linker in ["/bin/false", "/bin/true"]
+        let root: String = fresh_root("nogen")
+        let dir: String = scaffold_bin(root.as_view())
+        add_generator(root.as_view(), dir.as_view(), "target_os = \"harland\"\n")
+        let image: String = stub_image(root.as_view(), "/bin/true")
+        let rld: String = path_join(image.as_view(), "bin/rld")
+        unlink(rld.as_view())
+        symlink(linker, rld.as_view())
+        let tools: Toolchain = image_toolchain(image.as_view())
+        let argv: [4]StrView = ["rz", "build", dir.as_view(), "-j1"]
+        let status: i32 = build_packages<OnGuest>(@OnGuest {}, parse_args(@argv), @tools)
+        remove_dir_all(root.as_view())
+        assert status == 1, "the package does not build"
     0

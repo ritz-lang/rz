@@ -86,6 +86,57 @@ rz0 on the fixture packages and on real projects (a binary, a library, one
 with a workspace dependency, a freestanding ELF+UEFI package and an
 assembly fixture).
 
+## Files a package generates
+
+A `[[generate]]` table names a program of the package, one of its `[[bin]]`s,
+that `rz build` runs to make files: shaders, tables, a source another target
+compiles (`src/generate.ritz`; the keys are in
+[`RITZ_TOML_SPEC.md`](../ritz/docs/RITZ_TOML_SPEC.md)).
+
+```toml
+[[bin]]
+name = "shade"
+
+[[generate]]
+name = "shaders"
+bin = "shade"
+args = ["-O"]
+inputs = ["shaders"]
+outputs = ["build/shaders"]
+```
+
+- **Order.** For each table in manifest order, the build links its `bin` and
+  runs it in the package's directory. Only then does it plan and compile the
+  other targets, so they see what was made. The `bin` itself can't import a
+  file it generates.
+- **Failure.** A program that exits with anything but 0, or leaves an output
+  unmade, fails `rz build` before the other targets are built.
+- **When it runs.** Again when the program, `args`, a file in `inputs` or a
+  file in `outputs` differs from the last good run's, which
+  `build/<profile>/<name>.generated` records. That record goes before a run
+  and comes back only after a good one. Without `inputs` the program runs in
+  every build, as it does under `--no-cache`. Two tables that write the same
+  directory run each other again: give each its own.
+- **Which system.** It runs on the system that builds, whatever is built:
+  `--bin` and `--target-os` leave it in. A `bin` for another system is
+  compiled again from the same source for this one, into
+  `build/<profile>/host/`. When that does not build, the build fails and
+  names it, unless the outputs are already current.
+- **Paths** are relative to the package and stay inside it: an absolute path,
+  a `.` or `..`, and a symbolic link that leads out are refused before
+  anything runs. So are a link to a directory below a path given, and a
+  directory that holds the build's own `build/<profile>`. `rz` deletes no
+  output, stale or not.
+- **Whose.** The program has the rights of whoever builds, so a package runs
+  one when it is the workspace's own, or when it is in no workspace (no
+  `rz.toml` at or above it) and is itself what was asked for. Refused are an
+  installed package (`rz install`), one reached by a link from another
+  workspace's tree, and a standalone one that only another package's
+  `[test] needs` names. Building a package does not run its dependencies'
+  generators: build those packages themselves, as `rz build --all` does.
+
+`build.py` and `rz0` refuse to build a package that has one.
+
 ## Dependencies and the child environment
 
 `src/deps.ritz` and `src/env.ritz` (AGAST #5104) are the Ritz port of
@@ -181,11 +232,10 @@ summary line, and applies the known-failures gate to `--all`: an excused
 failure is advisory, an excused package that now passes fails the gate
 (strict xpass), and a malformed entry is refused with exit 2.
 
-Building a package and a test file's harness is the compiler's own build
-pipeline (`src/build_one.ritz`); building the harness through it is not
-exposed in Ritz yet, so `r7_build_package` and `r7_run_test_file` run the
-Python build system, which does the same work and prints the same per-file
-verdicts; everything around those two calls is native. `test --all` with
+A package and its `[test] needs` are built by rz's own pipeline
+(`src/build_one.ritz`), except under `--debug`, whose kept artifacts are
+`build.py`'s. Building a test file's harness is not exposed in Ritz yet, so
+the Python build system does that and prints the per-file verdicts. `test --all` with
 `-j 1` runs the projects serially; with more it plans every package's build
 and test files as units of one worker pool (`src/test_sweep.ritz`), the
 same `PKG` lines in plan order. `test --all --only a,b` sweeps only the
@@ -389,9 +439,9 @@ selected compiler, and `--compiler ritz0` is `python3`. `run` builds through the
 it built with inherited stdio and exits with its status. `clean` reads only
 `rz.toml`'s `[workspace].members`/`[workspace].exclude` and removes
 `projects/<id>/build` itself (`src/workspace.ritz`); `test` discovers, runs
-and summarizes itself (`src/testrun.ritz`), but builds a package's binaries
-and test harnesses through the Python build system: building the harness
-from the compiler's own pipeline is not exposed in Ritz yet.
+and summarizes itself (`src/testrun.ritz`) and builds a package through the
+same pipeline, but builds test harnesses through the Python build system:
+building the harness in Ritz is not exposed yet.
 
 `build --all` is native (AGAST #5106): it discovers the workspace, builds
 the dependency graph, and schedules the packages on `-j N` workers (default
@@ -431,15 +481,15 @@ then bounds each target and how many build at once. The OS image build starts
 its packages this way (`projects/indium/tools/package_pool.py`).
 
 `test` resolves the same count and hands it to every `build.py` run as
-`RITZ_BUILD_JOBS`, the package's `[test] needs` builds included. An exported
-`RITZ_BUILD_JOBS` outranks `-j` there. Under `test --all -j N` with N above 1
+`RITZ_BUILD_JOBS`, and to its own builds of the package and its `[test]
+needs`. An exported `RITZ_BUILD_JOBS` outranks `-j` there. Under `test --all -j N` with N above 1
 each unit gets 1, exported or not.
 
 | rz                                 | runs                                                 |
 |------------------------------------|------------------------------------------------------|
 | `build <p> [-j N] [--release]`     | the native pipeline (`src/build_one.ritz`)           |
 | `build --all [-j N] [--jobs-file F]` | the native scheduler; each package through `build_one`; F as for `test --all` |
-| `test <p> [-j N]` / `test --all`   | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
+| `test <p> [-j N]` / `test --all`   | native: discovery, per-file runs, Σ, known-failures; each file's harness through `projects/ritz/build.py` (the R7 seam) |
 | `test --all [-j N] [--jobs-file F]` | the sweep on `-j N` workers; with `--jobs-file`, the worker count is re-read from F (a decimal, at most once a second), so the gate can widen it as its other jobs exit |
 | `run <p> [--release] [-- ARGS]`    | the native pipeline, then exec the program it built  |
 | `clean <p>` / `clean --all`        | nothing: native (removes `projects/<id>/build`)      |
@@ -457,8 +507,8 @@ So one thing that is easy to assume is not true:
 1. **The command layer is Python-free; the compiler layer is not.** `./rz`
    starts no `rz0` for `build`, `test`, `run` or `clean`. `build` and `run`
    still run the selected compiler, and `--compiler ritz0` is `python3`;
-   `test` drives `projects/ritz/build.py` for package and harness
-   builds (the R7 seam). `clean` needs neither. `build`, `run` and `test`
+   `test` drives `projects/ritz/build.py` for harness builds (the R7
+   seam). `clean` needs neither. `build`, `run` and `test`
    must run from the workspace root: the binary reads `./rz.toml`,
    `./projects` and `./known-failures` from the cwd (`./rz` guarantees it;
    running the binary by hand does not).
@@ -489,7 +539,7 @@ no-fallback and no-Python-for-`rz` commands.
   the tests, the install that takes it; `squeeze` (`../squeeze`), whose tar
   reader the tests read packages back with
 - `python3` while the `ritz0` compiler is selected, and for `test`
-  (it drives `projects/ritz/build.py` for package and harness builds).
+  (it drives `projects/ritz/build.py` for harness builds).
   `rz0` is needed only by the routes that still use it (cache, pack, install,
   uninstall). `clean` needs none of these (see above)
 

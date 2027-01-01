@@ -1,0 +1,396 @@
+# test_generate.ritz - a package's [[generate]] programs (src/generate.ritz):
+# what runs one again, what fails the build, which paths and which packages
+# are refused. The programs are shell scripts a fake ProgramBuilder hands
+# over; building real ones is test.sh's `generate` part.
+
+import ritzlib.fs {
+    chmod, is_file, mkdir_all, path_dirname, path_join, read_file, remove_dir_all, symlink,
+    unlink, write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.manifest { Manifest, manifest_load, manifest_parse }
+import lib.manifest_types { Generator, span_at }
+import src.generate { BuiltFor, Program, ProgramBuilder, check_owned, run_generators }
+
+const SHADERS: StrView = "[package]\nname = \"game\"\n\n[[bin]]\nname = \"shade\"\n\n[[generate]]\nname = \"shaders\"\nbin = \"shade\"\nargs = [\"-v\"]\ninputs = [\"shaders\"]\noutputs = [\"gen/out.spv\"]\n"
+# Counts its runs in `runs`, then makes the output from the input.
+const SHADE: StrView = "echo x >> runs\nmkdir -p gen\ncat shaders/* > gen/out.spv\n"
+
+# Hands over the program at `path`, whatever [[bin]] is asked for.
+struct Ready
+    path: String
+
+impl ProgramBuilder for Ready
+    fn program(self: @&Ready, bin: StrView) -> Program
+        Program.Built(self.path.clone())
+
+# A builder whose [[bin]] is for another system and does not build for this.
+struct Unbuildable
+    asked: i64
+
+impl ProgramBuilder for Unbuildable
+    fn program(self: @&Unbuildable, bin: StrView) -> Program
+        self.asked += 1
+        Program.Unportable
+
+# A workspace holding one package, `game`, in a directory of its own.
+struct Tree
+    root: String
+    dir: String
+
+impl Tree
+    fn write(self: @Tree, rel: StrView, text: StrView)
+        let path: String = path_join(self.dir.as_view(), rel)
+        mkdir_all(path_dirname(path.as_view()))
+        write_file(path.as_view(), text)
+
+    fn link(self: @Tree, target: StrView, rel: StrView)
+        symlink(target, path_join(self.dir.as_view(), rel).as_view())
+
+    # The script `body` as an executable, and a builder that hands it over.
+    fn script(self: @Tree, body: StrView) -> Ready
+        let path: String = path_join(self.root.as_view(), "shade.sh")
+        var text: String = string_from("#!/bin/sh\nset -e\n")
+        text.push_str(body)
+        write_file(path.as_view(), text.as_view())
+        chmod(path.as_view(), 493)
+        Ready { path: path }
+
+    fn text(self: @Tree, rel: StrView) -> String
+        match read_file(path_join(self.dir.as_view(), rel).as_view())
+            Ok(t) => t
+            Err(_) => string_new()
+
+    # How many times SHADE has run here.
+    fn runs(self: @Tree) -> i64
+        self.text("runs").len() / 2
+
+    fn has_record(self: @Tree) -> bool
+        is_file(path_join(self.dir.as_view(), "build/debug/shaders.generated").as_view())
+
+    fn discard(self: @Tree)
+        remove_dir_all(self.root.as_view())
+
+# True when the generators of the package in `tree` all ran or were current.
+fn generates<B: ProgramBuilder>(tree: @Tree, builder: @&B, use_cache: bool) -> bool
+    let manifest: Manifest = match manifest_load(tree.dir.as_view())
+        Ok(m) => m
+        Err(_) => return false
+    let out_dir: String = path_join(tree.dir.as_view(), "build/debug")
+    run_generators<B>(builder, manifest.package(), tree.dir.as_view(), out_dir.as_view(),
+                      BuiltFor.Itself, use_cache, None).is_ok()
+
+fn tree_of(manifest: StrView, suffix: StrView) -> Tree
+    let root: String = sandbox_path("generate", suffix)
+    remove_dir_all(root.as_view())
+    let tree: Tree = Tree { dir: path_join(root.as_view(), "projects/game"), root: root }
+    tree.write("ritz.toml", manifest)
+    tree.write("shaders/a", "one\n")
+    write_file(path_join(tree.root.as_view(), "rz.toml").as_view(), "[workspace]\n")
+    tree
+
+# SHADERS with `from` replaced by `to`.
+fn shaders_with(from: StrView, to: StrView) -> String
+    let at: i64 = SHADERS.find(from)
+    var out: String = string_from(SHADERS.take(at))
+    out.push_str(to)
+    out.push_str(SHADERS.skip(at + from.len))
+    out
+
+[[test]]
+fn test_manifest_reads_a_generate_table() -> i32
+    match manifest_parse("game", SHADERS)
+        Ok(m) =>
+            let all: Span<Generator> = m.package().generators()
+            assert all.len == 1, "one generator"
+            let g: @Generator = span_at<Generator>(@all, 0)
+            assert g.name().eq("shaders"), "name"
+            assert g.bin().eq("shade"), "bin"
+            assert g.args().len == 1, "args"
+            assert g.inputs().is_some(), "inputs declared"
+            let outputs: @Vec<String> = g.outputs()
+            assert outputs.len == 1, "one output"
+            assert outputs[0].as_view().eq("gen/out.spv"), "outputs"
+        Err(_) => assert false, "the manifest parses"
+    0
+
+[[test]]
+fn test_declares_bin_knows_the_binary_a_package_has_by_default() -> i32
+    match manifest_parse("game", "[package]\nname = \"game\"\n")
+        Ok(m) =>
+            assert m.package().declares_bin("game"), "named after the package"
+            assert not m.package().declares_bin("shade"), "and no other"
+        Err(_) => assert false, "the manifest parses"
+    match manifest_parse("game", SHADERS)
+        Ok(m) =>
+            assert m.package().declares_bin("shade"), "a declared one"
+            assert not m.package().declares_bin("game"), "which replaces the default"
+        Err(_) => assert false, "the manifest parses"
+    0
+
+[[test]]
+fn test_manifest_refuses_a_generate_table_it_does_not_know() -> i32
+    let cases: [3]StrView = [
+        "name = \"g\"\nbin = \"b\"\n",
+        "name = \"g\"\nbin = \"b\"\noutputs = \"one\"\n",
+        "name = \"g\"\nbin = \"b\"\noutputs = []\nrun = \"x\"\n",
+    ]
+    let want: [3]StrView = [
+        "[generate] is missing required key 'outputs'",
+        "'generate.outputs' must be a string list, got str 'one'",
+        "unknown key 'run' in [generate] (allowed: args, bin, inputs, name, outputs)",
+    ]
+    for i in 0..3
+        var text: String = string_from("[package]\nname = \"a\"\n[[generate]]\n")
+        text.push_str(cases[i])
+        match manifest_parse("a", text.as_view())
+            Ok(_) => assert false, "refused"
+            Err(e) => assert e.message().eq(want[i]), "the reason"
+    0
+
+[[test]]
+fn test_generator_runs_once_until_something_it_depends_on_changes() -> i32
+    let tree: Tree = tree_of(SHADERS, "stale")
+    defer tree.discard()
+    var shade: Ready = tree.script(SHADE)
+    assert generates<Ready>(@tree, @&shade, true), "the first build runs it"
+    assert tree.text("gen/out.spv").eq("one\n"), "in the package's directory"
+    assert generates<Ready>(@tree, @&shade, true), "nothing changed"
+    assert tree.runs() == 1, "so it did not run again"
+
+    tree.write("shaders/b", "two\n")
+    assert generates<Ready>(@tree, @&shade, true), "a new input"
+    assert tree.runs() == 2, "runs it"
+    assert tree.text("gen/out.spv").eq("one\ntwo\n"), "on both inputs"
+
+    tree.write("gen/out.spv", "edited")
+    assert generates<Ready>(@tree, @&shade, true), "an edited output"
+    assert tree.runs() == 3, "runs it"
+
+    remove_dir_all(path_join(tree.dir.as_view(), "gen").as_view())
+    assert generates<Ready>(@tree, @&shade, true), "a missing output"
+    assert tree.runs() == 4, "runs it"
+
+    shade = tree.script("echo x >> runs\nmkdir -p gen\necho new > gen/out.spv\n")
+    assert generates<Ready>(@tree, @&shade, true), "another program"
+    assert tree.runs() == 5, "runs it"
+
+    tree.write("ritz.toml", shaders_with("\"-v\"", "\"-q\"").as_view())
+    assert generates<Ready>(@tree, @&shade, true), "other arguments"
+    assert tree.runs() == 6, "run it"
+
+    assert generates<Ready>(@tree, @&shade, false), "--no-cache"
+    assert tree.runs() == 7, "runs it"
+    0
+
+[[test]]
+fn test_generator_that_declares_no_inputs_runs_every_build() -> i32
+    let tree: Tree = tree_of(shaders_with("inputs = [\"shaders\"]\n", "").as_view(), "noinputs")
+    defer tree.discard()
+    var shade: Ready = tree.script(SHADE)
+    assert generates<Ready>(@tree, @&shade, true), "the first build"
+    assert generates<Ready>(@tree, @&shade, true), "the second"
+    assert tree.runs() == 2, "each ran it"
+    0
+
+[[test]]
+fn test_generator_gets_its_arguments() -> i32
+    let tree: Tree = tree_of(SHADERS, "args")
+    defer tree.discard()
+    var shade: Ready = tree.script("mkdir -p gen\necho \"$#$1\" > gen/out.spv\n")
+    assert generates<Ready>(@tree, @&shade, true), "it runs"
+    assert tree.text("gen/out.spv").eq("1-v\n"), "with -v alone"
+    0
+
+[[test]]
+fn test_a_failed_run_leaves_no_record_and_the_next_build_runs_it() -> i32
+    let tree: Tree = tree_of(SHADERS, "failed")
+    defer tree.discard()
+    var good: Ready = tree.script(SHADE)
+    assert generates<Ready>(@tree, @&good, true), "a good run"
+    assert tree.has_record(), "is recorded"
+
+    # It fails having made the very output the good run made.
+    tree.write("fail", "")
+    tree.write("shaders/a", "two\n")
+    var body: String = string_from(SHADE)
+    body.push_str("test ! -e fail\n")
+    var flaky: Ready = tree.script(body.as_view())
+    assert not generates<Ready>(@tree, @&flaky, true), "its failure is the build's"
+    assert not tree.has_record(), "and leaves no record"
+    assert not generates<Ready>(@tree, @&flaky, true), "so the next build runs it again"
+    assert tree.runs() == 3, "twice in all"
+    0
+
+[[test]]
+fn test_generator_fails_on_a_missing_input_or_output() -> i32
+    let tree: Tree = tree_of(SHADERS, "missing")
+    defer tree.discard()
+    var lazy: Ready = tree.script("echo x >> runs\n")
+    assert not generates<Ready>(@tree, @&lazy, true), "it made nothing"
+    assert tree.runs() == 1, "though it ran"
+    assert not tree.has_record(), "no record"
+    remove_dir_all(path_join(tree.dir.as_view(), "shaders").as_view())
+    assert not generates<Ready>(@tree, @&lazy, true), "no input"
+    assert tree.runs() == 1, "so it does not run"
+    0
+
+[[test]]
+fn test_paths_that_leave_the_package_are_refused_before_a_run() -> i32
+    let bad: [7]StrView = ["/etc", "../game/shaders", "shaders/../../x", "./shaders", "", "a//b",
+                           "build"]
+    for i in 0..bad.len
+        let path: StrView = bad[i]
+        for key in ["inputs = [\"shaders\"]", "outputs = [\"gen/out.spv\"]"]
+            var line: String = string_from(key.take(key.find_byte('[')))
+            format_into(@&line, "[\"{path}\"]")
+            let tree: Tree = tree_of(shaders_with(key, line.as_view()).as_view(), "plain")
+            var shade: Ready = tree.script(SHADE)
+            let passed: bool = generates<Ready>(@tree, @&shade, true)
+            let runs: i64 = tree.runs()
+            tree.discard()
+            assert not passed, "refused"
+            assert runs == 0, "and nothing ran"
+    0
+
+[[test]]
+fn test_links_that_leave_the_package_are_refused_before_a_run() -> i32
+    let tree: Tree = tree_of(SHADERS, "links")
+    defer tree.discard()
+    let outside: String = path_join(tree.root.as_view(), "outside")
+    mkdir_all(outside.as_view())
+    let secret: String = path_join(outside.as_view(), "secret")
+    write_file(secret.as_view(), "s")
+    var shade: Ready = tree.script(SHADE)
+
+    tree.link(secret.as_view(), "shaders/b")
+    assert not generates<Ready>(@tree, @&shade, true), "an input that is a link out"
+    unlink(path_join(tree.dir.as_view(), "shaders/b").as_view())
+
+    tree.link(outside.as_view(), "gen")
+    assert not generates<Ready>(@tree, @&shade, true), "an output below a link out"
+    unlink(path_join(tree.dir.as_view(), "gen").as_view())
+
+    mkdir_all(path_join(tree.dir.as_view(), "gen").as_view())
+    tree.link(path_join(outside.as_view(), "new").as_view(), "gen/out.spv")
+    assert not generates<Ready>(@tree, @&shade, true), "an output that is a dangling link out"
+    unlink(path_join(tree.dir.as_view(), "gen/out.spv").as_view())
+    assert tree.runs() == 0, "none of them ran it"
+
+    tree.write("more/c", "three\n")
+    tree.link("../more", "shaders/more")
+    assert not generates<Ready>(@tree, @&shade, true), "a linked directory is named itself"
+    assert tree.runs() == 0, "before it runs"
+    unlink(path_join(tree.dir.as_view(), "shaders/more").as_view())
+
+    tree.link("../more/c", "shaders/c")
+    assert generates<Ready>(@tree, @&shade, true), "a link within the package is fine"
+    assert tree.text("gen/out.spv").eq("one\nthree\n"), "and is read through"
+    0
+
+[[test]]
+fn test_a_generator_needs_a_bin_of_the_package_and_a_name_of_its_own() -> i32
+    let twice: StrView = "\n[[generate]]\nname = \"shaders\"\nbin = \"shade\"\noutputs = []\n"
+    var doubled: String = string_from(SHADERS)
+    doubled.push_str(twice)
+    let manifests: [3]String = [
+        shaders_with("bin = \"shade\"", "bin = \"shad\""),
+        shaders_with("name = \"shaders\"", "name = \"../../x\""),
+        doubled,
+    ]
+    let runs: [3]i64 = [0, 0, 1]
+    for i in 0..3
+        let tree: Tree = tree_of(manifests[i].as_view(), "named")
+        var shade: Ready = tree.script(SHADE)
+        let passed: bool = generates<Ready>(@tree, @&shade, true)
+        let ran: i64 = tree.runs()
+        tree.discard()
+        assert not passed, "refused"
+        assert ran == runs[i], "only a well-named one runs"
+    0
+
+[[test]]
+fn test_a_bin_that_does_not_build_here_fails_unless_its_outputs_are_current() -> i32
+    let tree: Tree = tree_of(SHADERS, "foreign")
+    defer tree.discard()
+    var elsewhere: Unbuildable = Unbuildable { asked: 0 }
+    assert not generates<Unbuildable>(@tree, @&elsewhere, true), "nothing made them"
+    var shade: Ready = tree.script(SHADE)
+    assert generates<Ready>(@tree, @&shade, true), "made where it builds"
+    assert generates<Unbuildable>(@tree, @&elsewhere, true), "then they are current"
+    tree.write("shaders/a", "two\n")
+    assert not generates<Unbuildable>(@tree, @&elsewhere, true), "until an input changes"
+    assert elsewhere.asked == 3, "it was asked each time"
+    0
+
+# Why the package at `dir`, asked for by name, may not run its generators.
+fn refusal(dir: StrView, installed: Option<StrView>) -> String
+    match check_owned(dir, BuiltFor.Itself, installed)
+        Ok(_) => string_new()
+        Err(e) => e.message()
+
+[[test]]
+fn test_only_the_workspaces_own_packages_run_a_generator() -> i32
+    let tree: Tree = tree_of(SHADERS, "owned")
+    defer tree.discard()
+    let root: StrView = tree.root.as_view()
+    let dir: StrView = tree.dir.as_view()
+    assert refusal(dir, None).is_empty(), "a package in the workspace"
+    assert refusal(dir, Some("/nonexistent")).is_empty(), "with nothing installed"
+    assert refusal(dir, Some(root)).contains("installed"), "below the installed packages"
+
+    let other: String = path_join(root, "other")
+    mkdir_all(path_join(other.as_view(), "projects").as_view())
+    write_file(path_join(other.as_view(), "rz.toml").as_view(), "[workspace]\n")
+    let linked: String = path_join(other.as_view(), "projects/game")
+    symlink(dir, linked.as_view())
+    assert refusal(linked.as_view(), None).contains("outside"), "another tree's, by a link"
+
+    tree.write("ritz-package.toml", "[package]\nname = \"game\"\n")
+    assert refusal(dir, None).contains("installed"), "an installed package"
+    var shade: Ready = tree.script(SHADE)
+    assert not generates<Ready>(@tree, @&shade, true), "its build fails"
+    assert tree.runs() == 0, "and runs nothing"
+
+    0
+
+[[test]]
+fn test_a_standalone_package_runs_a_generator_only_when_it_is_what_was_asked_for() -> i32
+    let tree: Tree = tree_of(SHADERS, "alone")
+    defer tree.discard()
+    let root: StrView = tree.root.as_view()
+    let dir: StrView = tree.dir.as_view()
+    assert check_owned(dir, BuiltFor.Another, None).is_ok(), "a workspace's own, needed by another"
+    unlink(path_join(root, "rz.toml").as_view())
+    var shade: Ready = tree.script(SHADE)
+    assert generates<Ready>(@tree, @&shade, true), "in no workspace, built for itself"
+    assert tree.runs() == 1, "it runs"
+    match check_owned(dir, BuiltFor.Another, None)
+        Ok(_) => assert false, "needed by another package"
+        Err(e) => assert e.message().contains("rz.toml"), "in no workspace"
+
+    assert refusal(dir, Some(root)).contains("installed"), "below the installed packages"
+    write_file(path_join(root, "ritz-package.toml").as_view(), "")
+    assert refusal(dir, None).contains("installed"), "inside an installed package"
+    unlink(path_join(root, "ritz-package.toml").as_view())
+    tree.write("ritz-package.toml", "")
+    assert refusal(dir, None).contains("installed"), "an installed one"
+    unlink(path_join(dir, "ritz-package.toml").as_view())
+
+    # A link that no workspace is above, to a package of one.
+    let linked: String = sandbox_path("generate", "alone-link")
+    unlink(linked.as_view())
+    symlink(dir, linked.as_view())
+    let alone: String = refusal(linked.as_view(), None)
+    write_file(path_join(root, "rz.toml").as_view(), "[workspace]\n")
+    let anothers: String = refusal(linked.as_view(), None)
+    unlink(linked.as_view())
+    assert alone.is_empty(), "a link to a standalone package is that package"
+    assert anothers.contains("outside"), "but not one to another workspace's"
+    0

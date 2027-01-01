@@ -256,10 +256,10 @@ for mode in check update; do
 done
 
 # --- every build.py run is told how many modules to compile at once ---------
-# A fake build.py logs `<verb> <package> <RITZ_BUILD_JOBS>`. One package's run
+# rz builds a package itself, so build.py is run for its test file alone,
+# unless --debug keeps the build's artifacts. A fake build.py logs `<verb> <package> <RITZ_BUILD_JOBS>`. One package's run
 # takes -j, else rz.toml's max_jobs, and an exported RITZ_BUILD_JOBS outranks
-# both; a unit of the sweep's pool compiles one module at a time, and its
-# builds are rz's own, so build.py is run for its test file alone.
+# both; a unit of the sweep's pool compiles one module at a time.
 JOBSWS=$TMP/jobsws
 mkdir -p "$JOBSWS/projects/ritz" "$JOBSWS/projects/apkg/test" "$JOBSWS/projects/need" "$JOBSWS/tmp"
 cp "$BIN" "$JOBSWS/bin-rz"
@@ -305,12 +305,13 @@ expect_jobs() {
     expect_runs "$name" "$exported" \
         "$(printf '%s\n' "build apkg $want" "build need $want" "test apkg $want")" "$@"
 }
-expect_jobs cli "" 5 apkg -j5
-expect_jobs config "" 3 apkg
-expect_jobs exported 2 2 apkg -j5
+expect_jobs cli "" 5 apkg -j5 --debug
+expect_jobs config "" 3 apkg --debug
+expect_jobs exported 2 2 apkg -j5 --debug
+expect_runs own-build "" "test apkg 5" apkg -j5
 expect_runs pool "" "test apkg 1" --all -j4
 expect_runs pool-exported 2 "test apkg 1" --all -j4
-expect_jobs serial-sweep "" 1 --all -j1
+expect_runs serial-sweep "" "test apkg 1" --all -j1
 expect test-bad-jobs 2 '^rz: -j must be a positive integer$' \
     -- env -C "$JOBSWS" "$JOBSWS/bin-rz" test apkg -j0
 
@@ -369,6 +370,7 @@ sys.exit(0)
 PY
 for p in failpkg passpkg; do
     printf '%s\n' '[package]' "name = \"$p\"" 'version = "0.1.0"' \
+        '[[bin]]' "name = \"$p\"" 'path = "run.sh"' \
         >"$RACE/projects/$p/ritz.toml"
 done
 printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' \
@@ -644,6 +646,198 @@ if ls "$W"/tmp/rz-test/*objects* >/dev/null 2>&1; then
 else
     echo "ok: sweep-reuse-no-leftovers"
 fi
+}
+
+# --- part generate: [[generate]] programs run during `rz build`, built and run for real
+part_generate() {
+G=$TMP/genws
+P=$G/projects/game
+export RITZ_CACHE_DIR=$G/cas
+mkdir -p "$P/src" "$P/assets" "$P/test" "$G/projects/user/src"
+printf '%s\n' '[workspace]' 'name = "genfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$G/rz.toml"
+# `table` makes the source `game` compiles; `shade`, a Harland program, makes
+# a file from assets/. Each adds a line to <name>.runs.
+cat >"$P/ritz.toml" <<'TOML'
+[package]
+name = "game"
+version = "0.1.0"
+sources = ["src"]
+
+[[bin]]
+name = "game"
+entry = "main::main"
+
+[[bin]]
+name = "table"
+entry = "table::main"
+
+[[bin]]
+name = "shade"
+entry = "shade::main"
+target = "x86_64-unknown-none"
+target_os = "harland"
+freestanding = true
+link_runtime = true
+
+[bin.shade.linker]
+script = "HARLAND_LD"
+
+[bin.shade.flags]
+pic = true
+
+[[generate]]
+name = "tables"
+bin = "table"
+args = ["7"]
+inputs = []
+outputs = ["src/made.ritz"]
+
+[[generate]]
+name = "shaders"
+bin = "shade"
+inputs = ["assets"]
+outputs = ["build/shaders"]
+TOML
+sed -i "s|HARLAND_LD|$ROOT/projects/ritz/runtime/harland/linker_pie.ld|" "$P/ritz.toml"
+cat >"$P/src/main.ritz" <<'RITZ'
+import src.made { MADE }
+
+pub fn main() -> i32
+    MADE
+RITZ
+cat >"$P/src/count.ritz" <<'RITZ'
+import ritzlib.fs { read_file, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# Add a line to the file at `path`.
+pub fn count(path: StrView)
+    var text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => string_new()
+    text.push_str("x\n")
+    write_file(path, text.as_view())
+RITZ
+cat >"$P/src/table.ritz" <<'RITZ'
+import ritzlib.fs { write_file }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import src.count { count }
+
+pub fn main(args: Span<StrView>) -> i32
+    count("table.runs")
+    var text: String = string_new()
+    format_into(@&text, "pub const MADE: i32 = {args[1]}\n")
+    write_file("src/made.ritz", text.as_view())
+    0
+RITZ
+cat >"$P/src/shade.ritz" <<'RITZ'
+import ritzlib.fs { mkdir_all, read_file, write_file }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import src.count { count }
+
+pub fn main() -> i32
+    count("shade.runs")
+    let text: String = match read_file("assets/a.frag")
+        Ok(t) => t
+        Err(_) => return 1
+    if text.as_view().contains("bad")
+        eprint("a.frag: bad shader\n")
+        return 3
+    mkdir_all("build/shaders")
+    write_file("build/shaders/a.spv", text.as_view())
+    0
+RITZ
+cat >"$P/test/test_made.ritz" <<'RITZ'
+import src.made { MADE }
+
+[[test]]
+fn test_a_test_sees_the_generated_source() -> i32
+    assert MADE == 9, "made with the manifest's argument"
+    0
+RITZ
+echo one >"$P/assets/a.frag"
+gen() { ( cd "$G" && timeout 300 "$BIN" "$@" ) >"$G/out" 2>&1; }
+runs() { if [ -f "$P/$1.runs" ]; then wc -l <"$P/$1.runs"; else echo 0; fi; }
+# gcheck NAME RC WANT-RC TABLE-RUNS SHADE-RUNS [PATTERN]
+gcheck() {
+    local got="rc=$2 table=$(runs table) shade=$(runs shade)" want="rc=$3 table=$4 shade=$5"
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: generate-$1: $got, want $want: $(cat "$G/out")"; fails=$((fails+1))
+    elif [ -n "${6:-}" ] && ! grep -qE -- "$6" "$G/out"; then
+        echo "FAIL: generate-$1: output lacks /$6/: $(cat "$G/out")"; fails=$((fails+1))
+    else
+        echo "ok: generate-$1"
+    fi
+}
+# The Harland program runs on Linux, apart from the one built for Harland.
+gen build game; gcheck build $? 0 1 1
+"$P/build/debug/game"; rc=$?
+[ "$(cat "$P/build/shaders/a.spv")" = one ] || rc="$rc, no shader"
+[ "$rc" = 7 ] && echo "ok: generate-source-compiled" \
+    || { echo "FAIL: generate-source-compiled: $rc, want 7"; fails=$((fails+1)); }
+if [ -x "$P/build/debug/host/shade" ] && [ -e "$P/build/debug/shade.elf" ]; then
+    echo "ok: generate-host-apart"
+else
+    echo "FAIL: generate-host-apart: $(ls "$P/build/debug" "$P/build/debug/host")"; fails=$((fails+1))
+fi
+gen build game; gcheck current $? 0 1 1 'shaders up to date'
+echo two >"$P/assets/a.frag"
+gen build game --target-os harland; gcheck cross-os $? 0 1 2
+[ "$(cat "$P/build/shaders/a.spv")" = two ] && echo "ok: generate-cross-os-output" \
+    || { echo "FAIL: generate-cross-os-output: $(cat "$G/out")"; fails=$((fails+1)); }
+sed -i 's/args = \["7"\]/args = ["9"]/' "$P/ritz.toml"
+gen build game --bin game; gcheck bin $? 0 2 2
+gen run game; gcheck run $? 9 2 2
+rm "$P/src/made.ritz"
+gen test game -j4; gcheck test $? 0 3 2 '1 passed'
+# A failed run fails the build, each time, and the package's targets wait.
+echo bad >"$P/assets/a.frag"; rm "$P/build/debug/game"
+gen build game; gcheck fails $? 1 3 3 'shade exited with 3'
+gen build game; gcheck fails-again $? 1 3 4 'a.frag: bad shader'
+[ ! -e "$P/build/debug/game" ] && echo "ok: generate-fails-first" \
+    || { echo "FAIL: generate-fails-first: game was built"; fails=$((fails+1)); }
+echo three >"$P/assets/a.frag"
+gen build game; gcheck mended $? 0 3 5
+# An image's tools link Harland programs, so a build with them (stubs here)
+# makes the files with programs built for Linux first.
+mkdir -p "$G/img/bin" "$G/img/lib" "$G/img/share/ritzlib"
+ln -s /bin/true "$G/img/bin/ritz1"; ln -s /bin/true "$G/img/bin/rllvm"; ln -s /bin/true "$G/img/bin/rld"
+echo five >"$P/assets/a.frag"
+gen build game --image-root "$G/img" --bin shade; gcheck image-root $? 0 3 6
+echo bad >"$P/assets/a.frag"
+gen build game --image-root "$G/img" --bin shade; gcheck image-root-fails $? 1 3 7 'shade exited with 3'
+# Depending on a package does not run its generators.
+echo four >"$P/assets/a.frag"
+printf '%s\n' '[package]' 'name = "user"' 'version = "0.1.0"' 'sources = ["src"]' \
+    '[dependencies]' 'game = { path = "../game" }' '[[bin]]' 'name = "user"' \
+    'entry = "main::main"' >"$G/projects/user/ritz.toml"
+printf '%s\n' 'pub fn main() -> i32' '    0' >"$G/projects/user/src/main.ritz"
+gen build user; gcheck dependency $? 0 3 7
+# A package that was fetched does not run one.
+printf '%s\n' '[package]' 'name = "game"' >"$P/ritz-package.toml"
+gen build game; gcheck installed $? 1 3 7 'installed package'
+rm "$P/ritz-package.toml"
+# In no workspace: run when it is what was asked for, not when the tests of
+# another package need it.
+rm -rf "$P/build"; mkdir -p "$TMP/alone/app/src" "$TMP/alone/app/test"; cp -r "$P" "$TMP/alone/game"
+printf '%s\n' '[package]' 'name = "app"' 'version = "0.1.0"' '[test]' 'needs = ["../game"]' \
+    >"$TMP/alone/app/ritz.toml"
+cp "$G/projects/user/src/main.ritz" "$TMP/alone/app/src/main.ritz"
+printf '%s\n' '[[test]]' 'fn test_nothing() -> i32' '    0' >"$TMP/alone/app/test/test_app.ritz"
+P=$TMP/alone/game
+gen test "$TMP/alone/app" -j4; gcheck standalone-needed $? 1 3 7 'no rz.toml'
+echo six >"$P/assets/a.frag"
+gen test "$P" -j4; gcheck standalone $? 0 4 8 '1 passed'
+P=$G/projects/game
+# One whose program does not build here fails by name.
+echo 'pub fn main() -> i32' >"$P/src/shade.ritz"; echo '    nothing()' >>"$P/src/shade.ritz"
+gen build game; gcheck unbuildable $? 1 4 7 'shaders: its \[\[bin\]\] shade did not build here'
 }
 
 # --- part sweep-slots: a sweep's -j is shared: a package compiles on every slot no other needs
@@ -1793,7 +1987,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse sweep-slots run dispatch clean cli)
+ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse sweep-slots generate run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2
