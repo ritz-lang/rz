@@ -4523,6 +4523,51 @@ fn build(a: *Allocator) -> i64
     return consume(v) + top.len()
 """, 2, 5, 5),
 
+    # An element of a Vec in a call's temporary: the call runs once, and both
+    # Strings and both Boxes are freed once, whether the element is read,
+    # the receiver of a method or lent to a call.
+    "vec_element_of_temporary": _vec_case("""\
+struct Box
+    bytes: Vec<u8>
+    n: i64
+
+impl Box
+    fn size(self: @Box) -> i64
+        self.bytes.len() + self.n
+
+struct Shelf
+    names: Vec<String>
+    boxes: Vec<Box>
+
+fn shelf(a: *Allocator) -> Shelf
+    var names: Vec<String> = vec_new<String>()
+    var boxes: Vec<Box> = vec_new<Box>()
+    for i in 1..3
+        var s: String = string_with_cap_in(a, 8)
+        for _ in 0..i
+            s.push_str("x")
+        names.push(s)
+        var bytes: Vec<u8> = vec_with_cap_in<u8>(a, 8)
+        bytes.push(1)
+        boxes.push(Box { bytes: bytes, n: i })
+    Shelf { names: names, boxes: boxes }
+
+fn len_of(s: @String) -> i64
+    s.len()
+
+fn size_of_box(b: @Box) -> i64
+    b.size()
+
+fn build(a: *Allocator) -> i64
+    var total: i64 = 0
+    total += shelf(a).names[1].len()          # 2
+    total += len_of(@shelf(a).names[1])       # 2
+    total += shelf(a).boxes[1].n              # 2
+    total += shelf(a).boxes[1].size()         # 3
+    total += size_of_box(@shelf(a).boxes[1])  # 3
+    total
+""", 12, 20, 20),
+
     # A type that holds a Vec of itself is finite and move-only.  The move
     # leaves one owner: four blocks (each Node's kids and tag), each freed
     # once, the kid's by the root's Vec.

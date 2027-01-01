@@ -12237,13 +12237,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Continue after loop
         self.builder.position_at_end(loop_end)
 
-    def _try_vec_lvalue_base(self, expr: rast.Expr) -> Optional[ir.Value]:
+    def _try_vec_lvalue_base(self, expr: rast.Expr,
+                             rvalue_root: bool = False) -> Optional[ir.Value]:
         """Address of `expr` when it denotes a Vec<T> or Span<T>, else None.
 
         Both keep their element pointer in field 0 (`data`, `ptr`), which the
         callers load.  A Span is a view, so a store through `h.s[i]` lands in
         what it views (AGAST #3707: a Span field fell to the general case and
-        raised "Cannot index type").
+        raised "Cannot index type").  A Vec in a call's temporary owns its
+        elements, so its TempPlace stands; a Span field of one is only read.
+        `rvalue_root` is _emit_lvalue_addr's.
         """
         ritz_type = self._infer_ritz_type(expr)
         while isinstance(ritz_type, (rast.PtrType, rast.RefType)):
@@ -12253,13 +12256,24 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if self._buffer_field_path(ritz_type) not in (('data',), ('ptr',)):
             return None
         try:
-            addr = self._emit_lvalue_addr(expr)
+            addr = self._emit_lvalue_addr(
+                expr, rvalue_root or (isinstance(expr, rast.Field) and self._span_by_value(expr)))
+        except TempPlace:
+            if isinstance(expr, TEMP_ROOTS) and self._span_by_value(expr):
+                return None
+            raise
         except ValueError:
             return None
         if (isinstance(addr.type, ir.PointerType)
                 and isinstance(addr.type.pointee, ir.BaseStructType)):
             return addr
         return None
+
+    def _buffer_by_value(self, expr: rast.Expr) -> bool:
+        """Whether `expr` is a Vec<T> or Span<T> value, not a pointer to one."""
+        ritz_type = self._infer_ritz_type(expr)
+        return (isinstance(ritz_type, rast.NamedType)
+                and self._buffer_field_path(ritz_type) in (('data',), ('ptr',)))
 
     def _span_by_value(self, expr: rast.Expr) -> bool:
         """Whether `expr` is a Span<T> value, not a pointer to one."""
@@ -12321,6 +12335,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return self._emit_expr(place.operand)
             through = self._index_through(expr)
             if through is not None:
+                if not rvalue_root and not self._lending_temp:
+                    self._refuse_part_of_temp(expr)
                 return self._emit_expr(through.operand)
             # `@x[lo..hi]` is no element.  A String, Vec or Span
             # slice is a new value with no place; anything else isn't sliced.
@@ -12370,8 +12386,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Handle struct field that is an array (e.g., buf.data[0] = x)
             # `mk().q[i]`, `q` a pointer, is no element of the temporary: it
             # takes the pointer route below.
-            if isinstance(expr.expr, rast.Field) and (
-                    rvalue_root or not self._through_temp_pointer(expr.expr)):
+            # A Vec or Span field is addressed below, once: emitting it here
+            # as well would run a call at its root twice.
+            if (isinstance(expr.expr, rast.Field) and not self._buffer_by_value(expr.expr)
+                    and (rvalue_root or not self._through_temp_pointer(expr.expr))):
                 field_addr = self._emit_lvalue_addr(expr.expr, rvalue_root)
                 if isinstance(field_addr.type, ir.PointerType):
                     pointee = field_addr.type.pointee
@@ -12393,7 +12411,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # Vec<T> element as an lvalue (`v[i] = x`, `@v[i]`): the element
             # lives in the Vec's heap buffer, so take the address out of the
             # data pointer rather than the { ptr, len, cap } value.
-            vec_addr = self._try_vec_lvalue_base(expr.expr)
+            vec_addr = self._try_vec_lvalue_base(expr.expr, rvalue_root)
             if vec_addr is not None:
                 zero = ir.Constant(self.i32, 0)
                 data_ptr = self.builder.load(
@@ -14565,23 +14583,46 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         field (`mka()[1]`, `mv().a[1].p`, AGAST #3234); one behind a pointer
         (`mq(@p)[1]`, `mwp().pp[1]`) is a place, and so are a name's elements.
         An element of a Span the value is (`ms()[1]`) is read as one too: a
-        method that writes it is refused, as ritz1 refuses it.
+        method that writes it is refused, as ritz1 refuses it. So is an
+        element of a Vec in the value (`mw().v[1]`), which frees it; a Span
+        field's element (`mw().s[1]`) is in what the Span views, a place.
         """
-        if not isinstance(expr, (rast.Field, rast.Index)):
+        part_of = self._value_root(expr)
+        if part_of is None or isinstance(part_of, rast.Ident):
             return False
+        if isinstance(part_of, rast.UnaryOp) and part_of.op == '*':
+            return False
+        root = self._evaluated_once.get(id(part_of))
+        return root is not None and not isinstance(root.type, ir.PointerType)
+
+    def _value_root(self, expr: rast.Expr) -> Optional[rast.Expr]:
+        """The root of the field and element chain `expr` when every step is
+        a part of the one before; None when `expr` is no chain, or a step
+        goes through a pointer or a Span field to a place elsewhere."""
+        if not isinstance(expr, (rast.Field, rast.Index)):
+            return None
         while isinstance(expr, (rast.Field, rast.Index)):
+            base = expr.expr
+            base_is_part = isinstance(base, (rast.Field, rast.Index))
             if isinstance(expr, rast.Index) and (
                     isinstance(expr.index, rast.Range)
-                    or not (isinstance(self._infer_ritz_type(expr.expr), rast.ArrayType)
-                            or self._span_by_value(expr.expr))):
-                return False
-            expr = expr.expr
-        if isinstance(expr, rast.Ident):
-            return False
-        if isinstance(expr, rast.UnaryOp) and expr.op == '*':
-            return False
-        root = self._evaluated_once.get(id(expr))
-        return root is not None and not isinstance(root.type, ir.PointerType)
+                    or not (isinstance(self._infer_ritz_type(base), rast.ArrayType)
+                            or self._buffer_by_value(base))
+                    or (base_is_part and self._span_by_value(base))):
+                return None
+            if base_is_part and isinstance(self._infer_ritz_type(base),
+                                           (rast.PtrType, rast.RefType)):
+                return None
+            expr = base
+        return expr
+
+    def _refuse_part_of_temp(self, expr: rast.Expr) -> None:
+        """TempPlace when `expr`, a store's target or an `@` that outlives
+        its statement, is a part of a call's by-value result."""
+        root = self._value_root(expr)
+        if isinstance(root, TEMP_ROOTS) and not isinstance(
+                self._infer_ritz_type(root), (rast.PtrType, rast.RefType)):
+            raise TempPlace(root)
 
     def _evaluate_place_operands(self, expr: rast.Expr) -> None:
         """Evaluate what a place depends on, left to right.

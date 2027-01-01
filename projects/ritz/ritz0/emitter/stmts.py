@@ -547,6 +547,7 @@ class StmtEmitter:
         # Assignment to indexed location: arr[i] = val
         through = self._index_through(stmt.target)
         if through is not None:
+            self._refuse_part_of_temp(stmt.target)
             ptr = self._emit_expr(through.operand)
             val = self._emit_assign_value(stmt, target_enum, target_slot)
             # `(*p)[i] = b` over an array is `p[i] = b`: element i, not the
@@ -589,8 +590,10 @@ class StmtEmitter:
                     return None
 
         # Special handling for struct field that is an array (e.g., buf.data[0] = val)
-        # `mk().q[i] = v`, `q` a pointer: stored through, below.
+        # `mk().q[i] = v`, `q` a pointer: stored through, below.  So is a Vec
+        # or Span field: addressing it twice would run a call in it twice.
         if (isinstance(stmt.target.expr, rast.Field)
+                and not self._buffer_by_value(stmt.target.expr)
                 and not self._through_temp_pointer(stmt.target.expr)):
             field_addr = self._emit_lvalue_addr(stmt.target.expr)
             if isinstance(field_addr.type, ir.PointerType):

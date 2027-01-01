@@ -1057,7 +1057,8 @@ pub fn ref_same_pointee(a: *RefTy, slot: *RefTy) -> bool
 # The temporary `e` is, or is a field or element of: a call (ExprKind.Call /
 # ExprKind.Method) whose by-value result is a struct, array or scalar, or the
 # payload a `?` unwraps from one (ExprKind.Try); None when `e` is a place.  A
-# step through a pointer (`mkp().x`, a `*T` field, `v[i]` of a Vec) reaches one.
+# step through a pointer (`mkp().x`, a `*T` field) or a Span field reaches one.
+# A Vec or String owns its elements, so they are part of it and freed with it.
 pub fn ref_temp_call(s: @&EmitterState, e: *Expr) -> Option<*Expr>
     var env: RefEnv
     ref_temp_call_in(ref_env_of_emitter(@env, s), e)
@@ -1069,10 +1070,10 @@ pub fn ref_temp_call_in(env: *RefEnv, e: *Expr) -> Option<*Expr>
         if r.kind == ExprKind.Index
             if r.right != null and r.right.kind == ExprKind.Range
                 return None
-            if ref_is_through_in(env, r)
-                return None
-        let t: RefTy = ref_ty_in(env, r.left)?
+        let t: RefTy = ref_part_ty_in(env, r.left)?
         if t.kind != TypeKind.Struct and t.kind != TypeKind.Array
+            return None
+        if r.kind == ExprKind.Index and not ref_owns_elements(t) and ref_is_through_in(env, r)
             return None
         r = r.left
     if r == null or not ref_is_temp_root(r)
@@ -1081,6 +1082,50 @@ pub fn ref_temp_call_in(env: *RefEnv, e: *Expr) -> Option<*Expr>
     if rt.kind != TypeKind.Struct and rt.kind != TypeKind.Array and not type_is_scalar_leaf(rt.kind)
         return None
     Some(r)
+
+# ref_ty_in of a step on a place's path, which also types what is reached through
+# an element of a Vec or String value: `mk().v[1]`, `mk().v[1].n[2]`.
+fn ref_part_ty_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
+    match ref_ty_in(env, e)
+        Some(t) => return Some(t)
+        None => pass
+    match e.kind
+        ExprKind.Member =>
+            let whole: RefTy = ref_part_ty_in(env, e.left)?
+            if whole.kind != TypeKind.Struct
+                return None
+            let st: *StructDef = ref_struct_named_in(env, whole.name)?
+            ref_of_field(env, e, field_named(st, e.ident)?)
+        ExprKind.Index =>
+            if e.right == null or e.right.kind == ExprKind.Range
+                return None
+            let whole: RefTy = ref_part_ty_in(env, e.left)?
+            if ref_owns_elements(whole)
+                return Some(ref_owned_elem(whole))
+            if whole.kind != TypeKind.Array
+                return None
+            if whole.pointee == TypeKind.Array
+                return ref_row(whole)
+            Some(ref_new(whole.pointee, whole.elem_pointee, whole.name))
+        _ => None
+
+fn ref_struct_named_in(env: *RefEnv, name: StrView) -> Option<*StructDef>
+    if env.s != null then env.s.find_struct(name) else sema_find_struct(env.sm, name)
+
+# True when `t` is a Vec or String itself, not a pointer to one.
+fn ref_owns_elements(t: RefTy) -> bool
+    t.kind == TypeKind.Struct and (t.name.starts_with("Vec$") or t.name.eq("String"))
+
+# The element of `owner`, a Vec or String, as far as its name says: a pointer, or
+# a value of that name.
+fn ref_owned_elem(owner: RefTy) -> RefTy
+    if owner.name.eq("String")
+        return ref_new(TypeKind.U8, TypeKind.Void, no_name())
+    let elem: StrView = owner.name.skip(4)
+    let prefix: i32 = mangled_ref_prefix(elem)
+    if prefix > 0
+        return ref_new(TypeKind.Ptr, TypeKind.Struct, elem.skip(prefix as i64))
+    ref_new(TypeKind.Struct, TypeKind.Void, elem)
 
 # A call's result, or the payload a `?` unwraps: a value with no place.
 fn ref_is_temp_root(e: *Expr) -> bool
