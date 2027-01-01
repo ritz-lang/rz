@@ -802,25 +802,30 @@ def test_every_cpu_must_report_the_guards_its_host_has(tree):
     assert_rows(boots, rows)
 
 
+def _assert_each_fails(tree, ok: str, rows) -> None:
+    """Put each row's line in place of *ok* in a passing boot's log: the boot
+    fails and names the row's verdict. A row is (name, (line, verdict)). One
+    test over its rows: tools/tools_budget.toml caps the case count."""
+    def fails(line, verdict):
+        r = _run(tree, PASSED.replace(ok, line))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert verdict in r.stdout, r.stdout
+
+    assert_rows(fails, rows)
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "mbox, verdict",
-    [
-        (MBOX_OK.replace("[mbox] round trip OK: cpu 3 answered 64 pings\n", ""),
-         "2 of 3 APs answered the mailbox round trip"),
-        (MBOX_OK.replace("[mbox] round trip OK: cpu 3 answered 64 pings\n",
-                         "[mbox] round trip FAIL: cpu 3 answered 17 of 64 pings\n"),
-         "an AP did not answer the BSP's pings over its mailbox"),
-        (MBOX_OK.replace("cpu 3", "cpu 2"), "2 of 3 APs answered the mailbox round trip"),
-    ],
-    ids=["missing-ap", "ap-failed", "same-ap-twice"],
-)
-def test_every_ap_must_answer_the_mailbox_round_trip(tree, mbox, verdict):
+def test_every_ap_must_answer_the_mailbox_round_trip(tree):
     """Every AP -smp starts must answer the BSP's pings over its mailbox
     (AGAST #4879): one OK line per distinct AP, and no FAIL line."""
-    r = _run(tree, PASSED.replace(MBOX_OK, mbox))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert verdict in r.stdout
+    _assert_each_fails(tree, MBOX_OK, [
+        ("missing-ap", (MBOX_OK.replace("[mbox] round trip OK: cpu 3 answered 64 pings\n", ""),
+                        "2 of 3 APs answered the mailbox round trip")),
+        ("ap-failed", (MBOX_OK.replace("[mbox] round trip OK: cpu 3 answered 64 pings\n",
+                                       "[mbox] round trip FAIL: cpu 3 answered 17 of 64 pings\n"),
+                       "an AP did not answer the BSP's pings over its mailbox")),
+        ("same-ap-twice", (MBOX_OK.replace("cpu 3", "cpu 2"), "2 of 3 APs answered the mailbox round trip")),
+    ])
 
 
 @pytest.mark.integration
@@ -874,24 +879,17 @@ def test_one_cpu_must_say_it_has_no_ap_to_ping(tree, line, rc):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "line, verdict",
-    [
-        ("", "no concurrent-syscalls verdict for a process on cpu 3 (got: none)"),
-        (SMP_USER_OK.replace("cpu3", "cpu2"), "no concurrent-syscalls verdict for a process on cpu 3"),
-        (SMP_USER_OK.replace("cpu0 100000", "cpu0 99999"), "no concurrent-syscalls verdict for a process on cpu 3"),
-        (SMP_USER_OK + "[smp-user] FAIL: forwarded bumps were lost: two CPUs ran a BSP-owned row at once\n",
-         "the smp-user boot test failed"),
-    ],
-    ids=["silent", "not-the-last-ap", "inexact", "failed"],
-)
-def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree, line, verdict):
+def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree):
     """The smp-user boot test (AGAST #4881): a process pinned to the last AP
     and one on the BSP each made 100000 forwarded and 100000 local syscalls
     at once, every count exact, and no FAIL line."""
-    r = _run(tree, PASSED.replace(SMP_USER_OK, line))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert verdict in r.stdout
+    _assert_each_fails(tree, SMP_USER_OK, [
+        ("silent", ("", "no concurrent-syscalls verdict for a process on cpu 3 (got: none)")),
+        ("not-the-last-ap", (SMP_USER_OK.replace("cpu3", "cpu2"), "no concurrent-syscalls verdict for a process on cpu 3")),
+        ("inexact", (SMP_USER_OK.replace("cpu0 100000", "cpu0 99999"), "no concurrent-syscalls verdict for a process on cpu 3")),
+        ("failed", (SMP_USER_OK + "[smp-user] FAIL: forwarded bumps were lost: two CPUs ran a BSP-owned row at once\n",
+                    "the smp-user boot test failed")),
+    ])
 
 
 # The counters verdict's rows: (the line in its place, the verdict wanted).
@@ -936,42 +934,28 @@ def test_progress_lines_neither_fail_a_boot_nor_hide_its_failure(tree, fail_line
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "line, verdict",
-    [
-        ("", "no cross-CPU wake verdict for a process on cpu 3 (got: none)"),
-        (SMP_WAKE_OK.replace("cpu 3 by", "cpu 2 by"), "no cross-CPU wake verdict for a process on cpu 3"),
-        (SMP_WAKE_OK.replace("by cpu 3", "by cpu 2"), "no cross-CPU wake verdict for a process on cpu 3"),
-        ("[smp-user] FAIL: the BSP waiter was not woken from cpu 3\n", "the smp-user boot test failed"),
-    ],
-    ids=["silent", "woken-elsewhere", "woken-by-another", "failed"],
-)
-def test_a_wake_must_cross_cpus_both_ways(tree, line, verdict):
+def test_a_wake_must_cross_cpus_both_ways(tree):
     """Test (b) of the smp-user boot test (AGAST #4881): a process parked on
     the last AP is woken by one on the BSP and resumes on its AP, and a
     process parked on the BSP is woken from that AP."""
-    r = _run(tree, PASSED.replace(SMP_WAKE_OK, line))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert verdict in r.stdout
+    _assert_each_fails(tree, SMP_WAKE_OK, [
+        ("silent", ("", "no cross-CPU wake verdict for a process on cpu 3 (got: none)")),
+        ("woken-elsewhere", (SMP_WAKE_OK.replace("cpu 3 by", "cpu 2 by"), "no cross-CPU wake verdict for a process on cpu 3")),
+        ("woken-by-another", (SMP_WAKE_OK.replace("by cpu 3", "by cpu 2"), "no cross-CPU wake verdict for a process on cpu 3")),
+        ("failed", ("[smp-user] FAIL: the BSP waiter was not woken from cpu 3\n", "the smp-user boot test failed")),
+    ])
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "line, verdict",
-    [
-        ("", "no busy/idle verdict for cpu 3 (got: none)"),
-        (SMP_CPUTIME_OK.replace("cpu 3 busy", "cpu 2 busy"), "no busy/idle verdict for cpu 3"),
-        ("[smp-user] cpu time OK: cpu 3 busy 100%\n", "no busy/idle verdict for cpu 3"),
-        ("[smp-user] FAIL: a quiet AP did not read idle\n", "the smp-user boot test failed"),
-    ],
-    ids=["silent", "another-cpu", "no-idle-half", "failed"],
-)
-def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
+def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree):
     """Test (d) of the smp-user boot test: the spinner's AP read busy and,
     with a third CPU, a quiet AP read idle."""
-    r = _run(tree, PASSED.replace(SMP_CPUTIME_OK, line))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert verdict in r.stdout
+    _assert_each_fails(tree, SMP_CPUTIME_OK, [
+        ("silent", ("", "no busy/idle verdict for cpu 3 (got: none)")),
+        ("another-cpu", (SMP_CPUTIME_OK.replace("cpu 3 busy", "cpu 2 busy"), "no busy/idle verdict for cpu 3")),
+        ("no-idle-half", ("[smp-user] cpu time OK: cpu 3 busy 100%\n", "no busy/idle verdict for cpu 3")),
+        ("failed", ("[smp-user] FAIL: a quiet AP did not read idle\n", "the smp-user boot test failed")),
+    ])
 
 
 @pytest.mark.integration
