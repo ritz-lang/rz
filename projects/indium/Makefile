@@ -165,18 +165,34 @@ DEVBOX_INITRAMFS = \
 	--file $(SPLASH_XRGB):/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/share/indium/indium-wallpaper.png \
 	--file $(INDIUM_ASSETS)/imgview-sample.png:/share/indium/imgview-sample.png \
-	$(ALPINE_IMAGE_FILE) \
+	$(LINUX_IMAGE_FILES) \
 	--layer $(SRC_LAYER_TAR)
 
 # Alpine's minirootfs, which `linux` (projects/lx) unpacks into its root on
 # the first run, at lx's MINIROOTFS path. Every image carries it: the
 # release and its sha256 are pinned in harland's tools/alpine_tree.py, which
 # fetches it once into ~/.cache/ritz/alpine and refuses any other bytes.
-# ALPINE_IMAGE_FILE is the mkinitramfs argument, one definition that
-# tools/test_linux_boot.sh packs too (`make print-alpine-file`).
+# ALPINE_IMAGE_FILE is its mkinitramfs argument.
 ALPINE_MINIROOTFS = $(BUILD_DIR)/alpine-minirootfs.tar.gz
 ALPINE_TREE = $(HARLAND_DIR)/tools/alpine_tree.py
 ALPINE_IMAGE_FILE = --file $(abspath $(ALPINE_MINIROOTFS)):/share/linux/alpine-minirootfs.tar.gz
+# ltpbench's files beside it (projects/lx/bench): the phase script it runs
+# under `linux`, the recorded Linux run it compares with, and known.tsv, the
+# known-failures/ entries excusing an lx test that ends otherwise. Until a
+# Linux run is recorded (harland's tools/lx_ltp_bench.py linux) the image
+# carries none, and ltpbench has nothing to compare with.
+LTPBENCH_DIR = $(REPO_ROOT)/projects/lx/bench
+LTPBENCH_LINUX = $(wildcard $(LTPBENCH_DIR)/ltp_linux.tsv)
+LTPBENCH_KNOWN = $(BUILD_DIR)/ltpbench-known.tsv
+LTPBENCH_TOOL = $(HARLAND_DIR)/tools/lx_ltp_bench.py
+LTPBENCH_FILES = $(LTPBENCH_DIR)/ltpbench.sh $(LTPBENCH_LINUX) $(LTPBENCH_KNOWN)
+LTPBENCH_IMAGE_FILE = --file $(LTPBENCH_DIR)/ltpbench.sh:/share/linux/ltpbench/ltpbench.sh \
+	$(if $(LTPBENCH_LINUX),--file $(LTPBENCH_LINUX):/share/linux/ltpbench/ltp_linux.tsv) \
+	--file $(abspath $(LTPBENCH_KNOWN)):/share/linux/ltpbench/known.tsv
+# /share/linux whole, the mkinitramfs arguments: one definition that
+# tools/test_linux_boot.sh and tools/test_shell_lx_boot.sh pack too (`make
+# print-alpine-file`), the minirootfs first.
+LINUX_IMAGE_FILES = $(ALPINE_IMAGE_FILE) $(LTPBENCH_IMAGE_FILE)
 
 # The compiler, picked once for everything this Makefile builds: ritz1 when
 # it is built, else ritz0, as tools/build_os.sh builds the image the gate
@@ -652,7 +668,7 @@ $(BOOT_SPLASH_STAMP): $(INDIUM_ASSETS)/indium.png tools/splash_art.py tools/pris
 # replaces nothing. An image holding anything these arguments did not ask for
 # (build output, an untracked source file, a stray tree) is refused.
 # $(1): mkinitramfs.py's arguments beyond /bin and the dev-box layer.
-IMAGE_INPUTS = initramfs-bin $(wildcard services/*.toml) $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS)
+IMAGE_INPUTS = initramfs-bin $(wildcard services/*.toml) $(INDIUM_VERSION_FILE) $(RUNTIME_SHIM) $(DEVBOX_ISR_O) $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_ASSETS)/imgview-sample.png $(STEVEN_HOME_STAMP) $(STEVEN_SHARE_STAMP) $(ALPINE_MINIROOTFS) $(LTPBENCH_FILES)
 define PACK_IMAGE
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
@@ -852,9 +868,16 @@ $(ALPINE_MINIROOTFS): $(ALPINE_TREE)
 	@mkdir -p $(@D)
 	python3 $(ALPINE_TREE) minirootfs $@.$$$$.new >/dev/null && mv -f $@.$$$$.new $@ || { rm -f $@.$$$$.new; exit 1; }
 
-# The minirootfs, fetched and checked, as mkinitramfs arguments.
-print-alpine-file: $(ALPINE_MINIROOTFS)
-	@echo $(ALPINE_IMAGE_FILE)
+# known.tsv from known-failures/ and the recorded Linux run. The directory
+# is a prerequisite so that a ticket's file going remakes it.
+$(LTPBENCH_KNOWN): $(LTPBENCH_TOOL) $(HARLAND_DIR)/tools/lx_gate.py $(REPO_ROOT)/projects/ritz/tools/known_failures.py \
+		$(REPO_ROOT)/known-failures $(wildcard $(REPO_ROOT)/known-failures/*.toml) $(LTPBENCH_LINUX)
+	@mkdir -p $(@D)
+	python3 $(LTPBENCH_TOOL) known $@
+
+# /share/linux, the minirootfs fetched and checked, as mkinitramfs arguments.
+print-alpine-file: $(ALPINE_MINIROOTFS) $(LTPBENCH_KNOWN)
+	@echo $(LINUX_IMAGE_FILES)
 
 # A mode's boot volume (SHELL_BOOT, PRISM_BOOT, UNLOCK_BOOT): a directory
 # holding links to the loader, the kernel and the boot initramfs, and the

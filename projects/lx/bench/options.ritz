@@ -1,0 +1,176 @@
+# options: what ltpbench's words and the environment ask of a run, and the
+# counts one window of /sys gives it.
+#
+#   ltpbench [-j JOBS] [--from PHASE] [--skip PHASE]... [--quick]
+#   ltpbench --report
+# --from starts part way, --skip leaves a phase out, --quick leaves out
+# make-j1 and clean and runs QUICK_CALLS's programs, not the whole set;
+# --report prints the last run's tables again.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { parse_int }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import libvm.machine { VCPU_MAX }
+import tracetools.forwards { CpuMoved }
+
+import bench.phase { Phase, phase_named }
+
+# More make jobs than this is a typo, not a benchmark.
+const MAX_JOBS: i64 = 256
+
+pub const USAGE: StrView = "usage: ltpbench [-j N] [--from P] [--skip P]... [--quick] | --report\n"
+
+# The calls whose programs a quick run gives kirk: files, memory, processes
+# and signals, whose programs take a second or two each.
+const QUICK_CALLS: [26]StrView = [
+    "abort", "access", "alarm", "brk", "chdir", "chmod", "close", "dup", "fchmod", "fcntl",
+    "getpid", "getppid", "kill", "lseek", "mkdir", "mmap", "open", "pipe", "read", "rename",
+    "rmdir", "stat", "umask", "uname", "unlink", "write",
+]
+
+# Which of runtest/syscalls's programs kirk runs.
+pub enum Suite
+    Syscalls                    # every one
+    Quick                       # QUICK_CALLS's
+
+pub const SUITES: [2]Suite = [Suite.Syscalls, Suite.Quick]
+
+impl Suite
+    # The word ltpbench keeps beside a report to say what it holds.
+    pub fn name(self: Suite) -> StrView
+        match self
+            Syscalls => "syscalls"
+            Quick => "quick"
+
+    # Whether a run of it does in `phase` what the Linux record, a run of
+    # every program, was timed at.
+    pub fn is_timed_by_linux(self: Suite, phase: Phase) -> bool
+        match self
+            Syscalls => true
+            Quick => phase != Phase.Run
+
+    # kirk's --run-pattern for it, `^(open|read|...)[0-9]+$`; empty for
+    # every program.
+    pub fn pattern(self: Suite) -> String
+        var out: String = string_new()
+        match self
+            Syscalls => pass
+            Quick =>
+                out.push_str("^(")
+                for i in 0..QUICK_CALLS.len
+                    if i > 0
+                        out.push_str("|")
+                    out.push_str(QUICK_CALLS[i])
+                out.push_str(")[0-9]+$")
+        out
+
+# The suite `word` names, or None.
+pub fn suite_named(word: StrView) -> Option<Suite>
+    for suite in SUITES
+        if suite.name().eq(word)
+            return Some(suite)
+    None
+
+# Where a run starts.
+pub enum Start
+    From(Phase)                 # run this phase and every one after it
+    Report                      # run nothing: print the last run's tables
+
+pub struct Options
+    jobs: i64                   # make's -j for make-jN and install
+    cpus: i64                   # the guest's vCPUs, LX_CPUS
+    start: Start
+    skipped: Vec<Phase>
+    suite: Suite
+
+impl Options
+    # Whether a run from its start runs `phase`.
+    pub fn runs(self: @Options, phase: Phase) -> bool
+        for i in 0..self.skipped.len()
+            if self.skipped[i] == phase
+                return false
+        true
+
+# Why the words are not a run.
+pub enum UsageError
+    BadJobs(StrView)            # -j's value, or "" when it has none
+    BadCpus(StrView)            # LX_CPUS's text
+    BadPhase(StrView)           # --from's value, or "" when it has none
+    Unknown(StrView)            # a word ltpbench does not take
+
+impl UsageError
+    pub fn describe(self: @UsageError) -> String
+        var out: String = string_new()
+        match *self
+            BadJobs(text) => format_into(@&out, "-j takes a count above 0, not `{text}`")
+            BadCpus(text) =>
+                format_into(@&out, "LX_CPUS={text} is not a vCPU count from 1 to {VCPU_MAX}")
+            BadPhase(text) => format_into(@&out, "--from and --skip take a phase, not `{text}`")
+            Unknown(text) => format_into(@&out, "`{text}` is not an option")
+        out
+
+fn count_of(text: StrView, most: i64) -> Option<i64>
+    match parse_int<i64>(text, 10)
+        Ok(n) => if 1 <= n <= most then Some(n) else None
+        Err(_) => None
+
+# The run `args` (the program's name first) and LX_CPUS's value `cpus` ask
+# for. A guest gets every vCPU unless LX_CPUS says otherwise, and make a job
+# for each unless -j says otherwise.
+pub fn options_of(args: [StrView], cpus: Option<StrView>) -> Result<Options, UsageError>
+    let vcpus: i64 = match cpus
+        Some(text) =>
+            match count_of(text, VCPU_MAX)
+                Some(n) => n
+                None => return Err(UsageError.BadCpus(text))
+        None => VCPU_MAX
+    var o = Options {
+        jobs: vcpus, cpus: vcpus, start: Start.From(Phase.Setup), skipped: vec_new<Phase>(),
+        suite: Suite.Syscalls,
+    }
+    var i: i64 = 1
+    while i < args.len
+        let word: StrView = args[i]
+        let value: StrView = if i + 1 < args.len then args[i + 1] else ""
+        match word
+            "-j" =>
+                o.jobs = match count_of(value, MAX_JOBS)
+                    Some(n) => n
+                    None => return Err(UsageError.BadJobs(value))
+                i += 2
+            "--from" =>
+                o.start = match phase_named(value)
+                    Some(p) => Start.From(p)
+                    None => return Err(UsageError.BadPhase(value))
+                i += 2
+            "--skip" =>
+                match phase_named(value)
+                    Some(p) => o.skipped.push(p)
+                    None => return Err(UsageError.BadPhase(value))
+                i += 2
+            "--quick" =>
+                o.suite = Suite.Quick
+                o.skipped.push(Phase.MakeSerial)
+                o.skipped.push(Phase.Clean)
+                i += 1
+            "--report" =>
+                o.start = Start.Report
+                i += 1
+            _ => return Err(UsageError.Unknown(word))
+    Ok(o)
+
+# What the /sys counters say about one phase.
+pub struct WindowCounts
+    forwards: i64               # syscalls moved to CPU 0, every CPU's
+    cpu0_busy_tenths: i64       # CPU 0's busy share of its own time, per mille
+
+pub fn window_counts(cpus: @Vec<CpuMoved>) -> WindowCounts
+    var counts = WindowCounts { forwards: 0, cpu0_busy_tenths: 0 }
+    for i in 0..cpus.len()
+        counts.forwards += cpus[i].forwards
+        if cpus[i].cpu == 0
+            counts.cpu0_busy_tenths = cpus[i].busy_tenths()
+    counts

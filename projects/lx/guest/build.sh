@@ -54,3 +54,6 @@ gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -f
     -o nettest nettest.c
 # speedtest is run by harland's lx_speed.sh, in the guest and on the host.
 musl-gcc -Wall -Wextra -Werror -static -no-pie -march=x86-64 -O2 -s -o speedtest speedtest.c
+# sysloop is raw syscalls too: it times lxk's syscall path.
+gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
+    -o sysloop sysloop.c
