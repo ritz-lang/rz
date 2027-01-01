@@ -31,7 +31,9 @@ ACCOUNTS = {
               "bin:x:2:2:bin:/bin:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n",
     "group": "root:x:0:\ndaemon:x:1:\nbin:x:2:\nusers:x:100:\nnogroup:x:65534:\nnobody:x:65534:\n",
 }
-ENVIRONMENT = {"LTP_COLORIZE_OUTPUT": "n", "LTPROOT": "/"}
+# A program that races for a set time gets a fifth of it: the longest that is
+# not skipped asks for 150 s, and LIMIT ends it before.
+ENVIRONMENT = {"LTP_COLORIZE_OUTPUT": "n", "LTPROOT": "/", "LTP_RUNTIME_MUL": "0.2"}
 
 
 class Cut(NamedTuple):

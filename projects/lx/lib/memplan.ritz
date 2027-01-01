@@ -13,6 +13,7 @@ import ritzlib.result { Result }
 import libvm.machine { LARGE_PAGE, PAGE, PT_GPA, VCPU_MAX, WINDOW_GPA }
 import libvm.memory { GUEST_BYTES_MAX, memory_end, page_slot, pages_for }
 
+import lib.epoll { EpollTable }
 import lib.fcache { FileCache }
 import lib.fdobj { ObjTable }
 import lib.pagecache { PageCache }
@@ -29,6 +30,8 @@ import lib.mqueue { Queue, QUEUE_CAP }
 import lib.names { FileNames }
 import lib.owners { OwnerTable }
 import lib.pipebuf { PipeBuf }
+import lib.pollset { PollSet }
+import lib.execwords { ExecWords }
 import lib.pty { PTY_CAP, Pty }
 import lib.shmnames { ShmNames }
 import lib.netcall { SOCK_CAP, STAGE_BYTES }
@@ -70,12 +73,12 @@ const TASK_MIN: i64 = 2
 
 # Pipes lxk keeps. Their buffers, the message queues, the flock rows, the
 # loopback sockets, the /dev/shm names, the names of hard links, the file
-# owners, the file page cache and the synthesized file text are its largest
-# tables, so they live in the pool, not in lxk's image, which must end below
-# its vCPUs' kernel stacks (libvm.machine's KERNEL_LIMIT). A pipe's bytes
-# are pages of the copy pool, taken as it fills; its slot holds their
-# addresses. Enough for one process at the hard descriptor limit to fill
-# it with pipes.
+# owners, the file page cache, the epoll watches, execve's argument words
+# and the synthesized file text are its largest tables, so they live in the
+# pool, not in lxk's image, which must end below its vCPUs' kernel stacks
+# (libvm.machine's KERNEL_LIMIT). A pipe's bytes are pages of the copy pool,
+# taken as it fills; its slot holds their addresses. Enough for one process
+# at the hard descriptor limit to fill it with pipes.
 pub const PIPE_SLOTS: i64 = 2048
 # The text of a synthesized file (/proc), made afresh for each read. The
 # longest is the smaps of a process with a few hundred mappings.
@@ -134,6 +137,9 @@ pub struct GuestPlan
     fcache_gpa: u64         # the FileCache
     ra_table_gpa: u64       # the ReadAhead that says what the runs at ra_gpa hold
     objs_gpa: u64           # the ObjTable of memfds, timers, rings and other objects
+    epolls_gpa: u64         # the EpollTable
+    polls_gpa: u64          # the PollSet of the call under way
+    words_gpa: u64          # the ExecWords of the execve under way
     runq_gpa: u64           # the RunQueues the scheduler chooses from
     pc_table_gpa: u64       # the PageCache of programs' clean file pages
     synth_gpa: u64          # SYNTH_BYTES of synthesized file text, the kernel lock holder's
@@ -224,7 +230,10 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     let fcache_gpa: u64 = owners_gpa + pages_for(sizeof(OwnerTable) as u64) * PAGE
     let ra_table_gpa: u64 = fcache_gpa + pages_for(sizeof(FileCache) as u64) * PAGE
     let objs_gpa: u64 = ra_table_gpa + pages_for(sizeof(ReadAhead) as u64) * PAGE
-    let runq_gpa: u64 = objs_gpa + pages_for(sizeof(ObjTable) as u64) * PAGE
+    let epolls_gpa: u64 = objs_gpa + pages_for(sizeof(ObjTable) as u64) * PAGE
+    let polls_gpa: u64 = epolls_gpa + pages_for(sizeof(EpollTable) as u64) * PAGE
+    let words_gpa: u64 = polls_gpa + pages_for(sizeof(PollSet) as u64) * PAGE
+    let runq_gpa: u64 = words_gpa + pages_for(sizeof(ExecWords) as u64) * PAGE
     let pc_table_gpa: u64 = runq_gpa + pages_for(sizeof(RunQueues) as u64) * PAGE
     let synth_gpa: u64 = pc_table_gpa + pages_for(sizeof(PageCache) as u64) * PAGE
     let fd_map_gpa: u64 = synth_gpa + pages_for(SYNTH_BYTES as u64) * PAGE
@@ -246,7 +255,9 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
         ptys_gpa: ptys_gpa, sched_gpa: sched_gpa,
         flock_gpa: flock_gpa, loop_gpa: loop_gpa, shm_gpa: shm_gpa,
         names_gpa: names_gpa, owners_gpa: owners_gpa, fcache_gpa: fcache_gpa,
-        ra_table_gpa: ra_table_gpa, objs_gpa: objs_gpa, runq_gpa: runq_gpa,
+        ra_table_gpa: ra_table_gpa, objs_gpa: objs_gpa, epolls_gpa: epolls_gpa,
+        polls_gpa: polls_gpa,
+        words_gpa: words_gpa, runq_gpa: runq_gpa,
         pc_table_gpa: pc_table_gpa,
         synth_gpa: synth_gpa,
         fd_map_gpa: fd_map_gpa,

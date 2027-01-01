@@ -697,7 +697,8 @@ static void test_signalfd(void) {
     u64 mask = 1UL << (10 - 1);
     i64 m = sys4(SYS_rt_sigprocmask, 0, &mask, 0, 8);
     check("sigprocmask block", m == 0, m);
-    i64 fd = sys4(SYS_signalfd4, -1, &mask, 8, 0x800);
+    /* The descriptor is an int: -1 however the high half is. */
+    i64 fd = sys4(SYS_signalfd4, 0xFFFFFFFFL, &mask, 8, 0x800);
     check("signalfd create", fd >= 0, fd);
     char info[128];
     i64 r = sys3(SYS_read, fd, info, 128);
@@ -2851,19 +2852,13 @@ static void test_slash_paths(void) {
     check("chdir to 1 to 4095 slashes reaches /, 4096 is ENAMETOOLONG", wrong == 0, wrong);
 }
 
-/* splice and copy_file_range are declined: ENOSYS, which their callers
-   (Rust cat, GNU and Rust cp) take as "read and write instead". */
+/* copy_file_range is declined: ENOSYS, which its callers (GNU and Rust cp)
+   take as "read and write instead". */
 static void test_declined_copies(void) {
     const char *file = "/tmp/c6-copy";
     i64 fd = sys3(SYS_open, file, 0102, 0644);
-    int fds[2] = {-1, -1};
-    sys1(SYS_pipe, fds);
-    i64 r = sys6(SYS_splice, fd, 0, fds[1], 0, 64, 0);
-    check("splice is declined", r == -ENOSYS, r);
-    r = sys6(SYS_copy_file_range, fd, 0, fd, 0, 64, 0);
+    i64 r = sys6(SYS_copy_file_range, fd, 0, fd, 0, 64, 0);
     check("copy_file_range is declined", r == -ENOSYS, r);
-    sys1(SYS_close, fds[0]);
-    sys1(SYS_close, fds[1]);
     sys1(SYS_close, fd);
     sys1(SYS_unlink, file);
 }
@@ -6496,7 +6491,7 @@ static void test_wide_program(void) {
 #define EMFILE 24
 #define RLIMIT_NOFILE 7
 
-static char pipe_bytes[65536];
+static char pipe_bytes[131072];
 
 /* A pipe holds 64 KiB, as on Linux. F_SETPIPE_SZ rounds up to a power of
  * two pages, and refuses a size below what the pipe holds (EBUSY), past
@@ -6541,6 +6536,299 @@ static void test_pipe_sizes(void) {
     check("F_GETPIPE_SZ of a socket", r == -EBADF, r);
     sys1(SYS_close, pair[0]);
     sys1(SYS_close, pair[1]);
+}
+
+#define SYS_tee 276
+#define SYS_epoll_pwait2 441
+#define SPLICE_F_NONBLOCK 2
+#define O_DIRECT 040000
+#define EPOLLET (1u << 31)
+
+static i64 splice(i64 in, i64 *in_off, i64 out_fd, i64 *out_off, u64 n, u64 flags) {
+    return sys6(SYS_splice, in, (i64)in_off, out_fd, (i64)out_off, (i64)n, (i64)flags);
+}
+
+/* `path` made anew with `n` bytes of pipe_bytes, open for reading and
+   writing. */
+static i64 filled_file(const char *path, i64 n) {
+    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
+    for (i64 i = 0; i < n; i++) {
+        pipe_bytes[i] = (char)('a' + i % 26);
+    }
+    sys3(SYS_write, fd, pipe_bytes, n);
+    sys3(SYS_lseek, fd, 0, 0);
+    return fd;
+}
+
+/* What splice and tee refuse, in Linux's order. */
+static void test_splice_refusals(void) {
+    i64 fd = filled_file("/tmp/c6-splice", 100);
+    i64 app = sys3(SYS_open, "/tmp/c6-splice", 02001, 0);
+    i64 off = 0;
+    i64 below = -1;
+    int p[2];
+    int q[2];
+    sys2(SYS_pipe2, p, 0);
+    sys2(SYS_pipe2, q, 0);
+    sys3(SYS_write, p[1], "x", 1);
+    i64 got[] = {
+        splice(-1, 0, -1, 0, 0, 0),
+        splice(fd, 0, p[1], 0, 1, 0x100),
+        splice(-1, 0, p[1], 0, 1, 0),
+        splice(fd, 0, fd, 0, 1, 0),
+        splice(p[0], &off, fd, 0, 1, 0),
+        splice(fd, 0, p[1], &off, 1, 0),
+        splice(p[1], 0, fd, 0, 1, 0),
+        splice(p[0], 0, app, 0, 1, 0),
+        splice(p[0], 0, p[1], 0, 1, 0),
+        splice(fd, &below, p[1], 0, 1, 0),
+        splice(fd, (i64 *)8, p[1], 0, 1, 0),
+        splice(q[0], 0, fd, 0, 1, SPLICE_F_NONBLOCK),
+        sys4(SYS_tee, fd, p[1], 1, 0),
+        sys4(SYS_tee, p[0], p[1], 1, 0),
+        sys4(SYS_tee, q[0], p[1], 1, SPLICE_F_NONBLOCK),
+    };
+    i64 want[] = {
+        0, -EINVAL, -EBADF, -EINVAL, -ESPIPE, -ESPIPE, -EBADF, -EINVAL,
+        -EINVAL, -EINVAL, -EFAULT, -EAGAIN, -EINVAL, -EINVAL, -EAGAIN,
+    };
+    int wrong = first_wrong("splice", got, want, sizeof(got) / sizeof(got[0]));
+    check("what splice and tee refuse", wrong == 0, wrong);
+    i64 kept = sys3(SYS_read, p[0], buf, 9);
+    check("a refused splice takes nothing", kept == 1, kept);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, app);
+    for (int i = 0; i < 2; i++) {
+        sys1(SYS_close, p[i]);
+        sys1(SYS_close, q[i]);
+    }
+    sys1(SYS_unlink, "/tmp/c6-splice");
+}
+
+/* Bytes from a file through a pipe to a file, at offsets and at positions;
+   from pipe to pipe, and copied by tee. */
+static void test_splice_moves(void) {
+    i64 in = filled_file("/tmp/c6-splice", 20000);
+    i64 to = filled_file("/tmp/c6-spliced", 0);
+    int p[2];
+    int q[2];
+    sys2(SYS_pipe2, p, 0);
+    sys2(SYS_pipe2, q, 0);
+    i64 from_off = 5;
+    i64 to_off = 100;
+    i64 got[12];
+    got[0] = splice(in, &from_off, p[1], 0, 10, 0);
+    got[1] = from_off;
+    got[2] = sys3(SYS_lseek, in, 0, 1);
+    got[3] = splice(p[0], 0, to, &to_off, 4, 0);
+    got[4] = to_off;
+    got[5] = sys3(SYS_lseek, to, 0, 1);
+    got[6] = splice(p[0], 0, to, 0, 100, 0);
+    got[7] = sys3(SYS_lseek, to, 0, 1);
+    got[8] = sys4(SYS_pread64, to, buf, 6, 0) == 6 && has(buf, 6, "jklmno");
+    got[9] = splice(in, 0, p[1], 0, 3, 0);
+    got[10] = sys4(SYS_tee, p[0], q[1], 9, 0);
+    got[11] = splice(p[0], 0, q[1], 0, 2, 0);
+    i64 want[] = {10, 15, 0, 4, 104, 0, 6, 6, 1, 3, 3, 2};
+    int wrong = first_wrong("splice", got, want, 12);
+    check("splices move offsets or positions", wrong == 0, wrong);
+    i64 n = sys3(SYS_read, q[0], buf, 99);
+    check("tee's bytes, then the spliced ones", n == 5 && has(buf, n, "abcab"), n);
+    sys3(SYS_read, p[0], buf, 99);
+
+    sys3(SYS_lseek, in, 0, 0);
+    sys3(SYS_lseek, to, 0, 0);
+    i64 total = 0;
+    for (;;) {
+        n = splice(in, 0, p[1], 0, 65536, 0);
+        if (n <= 0) {
+            break;
+        }
+        while (n > 0) {
+            i64 w = splice(p[0], 0, to, 0, n, 0);
+            if (w <= 0) {
+                total = -1000000;
+                break;
+            }
+            n -= w;
+            total += w;
+        }
+    }
+    i64 same = sys4(SYS_pread64, to, pipe_bytes, 20000, 0);
+    for (i64 i = 0; i < 20000 && same == 20000; i++) {
+        same = pipe_bytes[i] == (char)('a' + i % 26) ? same : i;
+    }
+    check("a file copied through a pipe", total == 20000 && same == 20000, same);
+    sys1(SYS_close, in);
+    sys1(SYS_close, to);
+    for (int i = 0; i < 2; i++) {
+        sys1(SYS_close, p[i]);
+        sys1(SYS_close, q[i]);
+    }
+    sys1(SYS_unlink, "/tmp/c6-splice");
+    sys1(SYS_unlink, "/tmp/c6-spliced");
+}
+
+/* A child writes "late" to `fd` a little later. */
+static void write_late(i64 fd) {
+    if (sys0(SYS_fork) == 0) {
+        sleep_ms(50);
+        sys3(SYS_write, fd, "late", 4);
+        sys1(SYS_exit, 0);
+    }
+}
+
+static void test_splice_waits(void) {
+    int p[2];
+    int q[2];
+    int pair[2];
+    sys2(SYS_pipe2, p, 0);
+    sys2(SYS_pipe2, q, 0);
+    sys4(SYS_socketpair, 1, 1, 0, (i64)pair);
+    write_late(p[1]);
+    i64 r = splice(p[0], 0, q[1], 0, 9, 0);
+    check("a splice waits for a pipe's bytes", r == 4, r);
+    sys4(SYS_wait4, -1, 0, 0, 0);
+    r = splice(q[0], 0, pair[0], 0, 9, 0);
+    check("a pipe spliced to a socket", r == 4, r);
+    r = splice(pair[1], 0, p[1], 0, 9, 0);
+    check("a socket spliced to a pipe", r == 4 && sys3(SYS_read, p[0], buf, 9) == 4, r);
+    write_late(pair[0]);
+    r = splice(pair[1], 0, p[1], 0, 9, 0);
+    check("a splice waits for a socket's bytes", r == 4, r);
+    sys4(SYS_wait4, -1, 0, 0, 0);
+    r = splice(pair[1], 0, p[1], 0, 9, SPLICE_F_NONBLOCK);
+    check("a nonblocking splice does not", r == -EAGAIN, r);
+    sys1(SYS_close, p[1]);
+    sys3(SYS_read, p[0], buf, 9);
+    r = splice(p[0], 0, q[1], 0, 9, 0);
+    check("a splice from an ended pipe", r == 0, r);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, q[0]);
+    sys1(SYS_close, q[1]);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+}
+
+/* O_DIRECT: a read takes one write, and drops what it has no room for. */
+static void test_packet_pipe(void) {
+    int p[2];
+    i64 got[10];
+    got[0] = sys2(SYS_pipe2, p, O_DIRECT | O_NONBLOCK);
+    got[1] = sys3(SYS_fcntl, p[1], F_GETFL_, 0) & O_DIRECT;
+    sys3(SYS_write, p[1], "abc", 3);
+    sys3(SYS_write, p[1], "defg", 4);
+    got[2] = sys3(SYS_read, p[0], buf, 2);
+    got[3] = sys3(SYS_read, p[0], buf, 99);
+    got[4] = sys3(SYS_write, p[1], pipe_bytes, 9000);
+    got[5] = sys3(SYS_read, p[0], pipe_bytes, 9999);
+    got[6] = sys3(SYS_read, p[0], pipe_bytes, 9999);
+    got[7] = sys3(SYS_read, p[0], pipe_bytes, 9999);
+    sys3(SYS_fcntl, p[1], F_SETFL_, O_NONBLOCK);
+    sys3(SYS_write, p[1], "ab", 2);
+    sys3(SYS_write, p[1], "c", 1);
+    got[8] = sys3(SYS_read, p[0], buf, 99);
+    got[9] = sys3(SYS_read, p[0], buf, 99);
+    i64 want[] = {0, O_DIRECT, 2, 4, 9000, 4096, 4096, 808, 3, -EAGAIN};
+    int wrong = first_wrong("packet pipe", got, want, 10);
+    check("an O_DIRECT pipe keeps its writes apart", wrong == 0, wrong);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+}
+
+/* A blocking write larger than the pipe returns once it is all in. */
+static void test_whole_pipe_write(void) {
+    int p[2];
+    sys2(SYS_pipe2, p, 0);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_close, p[0]);
+        i64 n = 0;
+        for (int i = 0; i < 2 && n == i * 131072; i++) {
+            n += sys3(SYS_write, p[1], pipe_bytes, 131072);
+        }
+        sys1(SYS_exit, n == 262144 ? 0 : 1);
+    }
+    sys1(SYS_close, p[1]);
+    i64 total = 0;
+    i64 n;
+    while ((n = sys3(SYS_read, p[0], pipe_bytes, 5000)) > 0) {
+        total += n;
+    }
+    int status = status_of(child);
+    check("a blocking pipe write is whole", status == 0 && total == 262144, total);
+    sys1(SYS_close, p[0]);
+}
+
+static void test_sendfile_arguments(void) {
+    i64 in = filled_file("/tmp/c6-splice", 100);
+    i64 to = sys3(SYS_open, "/tmp/c6-splice", 1, 0);
+    i64 app = sys3(SYS_open, "/tmp/c6-splice", 02001, 0);
+    i64 *fixed = (i64 *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int pair[2];
+    sys4(SYS_socketpair, 1, 2 | O_NONBLOCK, 0, (i64)pair);
+    while (sys3(SYS_write, pair[1], "a", 1) == 1) {
+    }
+    i64 got[] = {
+        sys4(SYS_sendfile, -1, in, 0, 1),  sys4(SYS_sendfile, to, to, 0, 1),
+        sys4(SYS_sendfile, to, -1, 0, 1),  sys4(SYS_sendfile, to, in, fixed, 1),
+        sys4(SYS_sendfile, app, in, 0, 1), sys4(SYS_sendfile, pair[1], in, 0, 1),
+        sys3(SYS_read, in, fixed, 1),
+    };
+    i64 want[] = {-EBADF, -EBADF, -EBADF, -EFAULT, -EINVAL, -EAGAIN, -EFAULT};
+    int wrong = first_wrong("sendfile", got, want, 7);
+    check("what sendfile refuses", wrong == 0, wrong);
+    sys2(SYS_munmap, fixed, 4096);
+    sys1(SYS_close, in);
+    sys1(SYS_close, to);
+    sys1(SYS_close, app);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+    sys1(SYS_unlink, "/tmp/c6-splice");
+}
+
+/* Nesting, its refusals, edges, and epoll_pwait2. */
+static void test_epoll_rules(void) {
+    i64 ep = sys1(SYS_epoll_create1, 0);
+    i64 inner = sys1(SYS_epoll_create1, 0);
+    i64 file = sys3(SYS_open, "/tmp/c6-epoll", O_RDWR_CREAT_TRUNC, 0644);
+    struct epoll_event64 *fixed =
+        (struct epoll_event64 *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct epoll_event64 ev[4];
+    struct timespec64 soon = {0, 1000000};
+    struct timespec64 bad = {0, 1000000000};
+    int p[2];
+    sys2(SYS_pipe2, p, 0);
+    i64 got[14];
+    got[0] = sys1(SYS_epoll_create1, -1);
+    got[1] = epoll_add(ep, 1, file, EPOLLIN, 0);
+    got[2] = epoll_add(ep, 1, ep, EPOLLIN, 0);
+    got[3] = epoll_add(ep, 1, inner, EPOLLIN, 1);
+    got[4] = epoll_add(inner, 1, ep, EPOLLIN, 0);
+    got[5] = epoll_add(inner, 1, p[0], EPOLLIN | EPOLLET, 2);
+    got[6] = sys6(SYS_epoll_pwait2, ep, (i64)ev, 4, (i64)&soon, 0, 8);
+    got[7] = sys6(SYS_epoll_pwait2, ep, (i64)ev, 4, (i64)&bad, 0, 8);
+    sys3(SYS_write, p[1], "a", 1);
+    got[8] = sys4(SYS_epoll_wait, ep, ev, 4, 1000);
+    got[9] = sys4(SYS_epoll_wait, inner, ev, 4, 0);
+    got[10] = sys4(SYS_epoll_wait, inner, ev, 4, 0);
+    sys3(SYS_write, p[1], "b", 1);
+    got[11] = sys4(SYS_epoll_wait, inner, ev, 4, 0);
+    sys3(SYS_write, p[1], "c", 1);
+    got[12] = sys4(SYS_epoll_wait, inner, fixed, 4, 0);
+    got[13] = sys4(SYS_epoll_wait, ep, ev, 0, 0);
+    i64 want[] = {
+        -EINVAL, -EPERM, -EINVAL, 0, -ELOOP, 0, 0, -EINVAL, 1, 1, 0, 1, -EFAULT, -EINVAL,
+    };
+    int wrong = first_wrong("epoll", got, want, 14);
+    check("epoll nests, refuses and reports edges", wrong == 0, wrong);
+    sys2(SYS_munmap, fixed, 4096);
+    sys1(SYS_close, ep);
+    sys1(SYS_close, inner);
+    sys1(SYS_close, file);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+    sys1(SYS_unlink, "/tmp/c6-epoll");
 }
 
 static int pipe_fds[4096];
@@ -8103,9 +8391,13 @@ static void test_mq_signalled(void) {
     check("after an SA_RESTART handler mq_timedreceive waits on to its deadline",
           r == -ETIMEDOUT && mq_handled == 1 && took >= 250, r * 100000 + took);
     set_default(SIGUSR1);
-    int status = mq_receive_stopped();
-    check("a stop and continue leave a waiting mq_timedreceive to its deadline", status == 0,
-          status);
+    /* Eight times: a stop must land as the call is entered on another vCPU. */
+    int ended = 0;
+    for (int i = 0; i < 8; i++) {
+        ended += mq_receive_stopped() != 0;
+    }
+    check("a stop and continue leave a waiting mq_timedreceive to its deadline", ended == 0,
+          ended);
 }
 
 int main(void) {
@@ -8185,6 +8477,13 @@ int main(void) {
     test_unlinked_name_under_renamed_dir();
     test_limits();
     test_pipe_sizes();
+    test_splice_refusals();
+    test_splice_moves();
+    test_splice_waits();
+    test_packet_pipe();
+    test_whole_pipe_write();
+    test_sendfile_arguments();
+    test_epoll_rules();
     test_pipe_count();
     test_startup();
     test_handlers();

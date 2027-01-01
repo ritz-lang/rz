@@ -7,6 +7,7 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.edge { Edges }
 import lib.uring { IoRing }
 import lib.fd { FD_CAP }
 import lib.fifo { FifoOpen }
@@ -38,11 +39,17 @@ const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
 pub struct EventFd
     count: u64
     mode: EventMode
+    adds: u64               # times it was added to
+    takes: u64              # times it was read
 
 impl EventFd
     # A counter starting at `count`.
     pub fn new(count: u64, mode: EventMode) -> EventFd
-        EventFd { count: count, mode: mode }
+        EventFd { count: count, mode: mode, adds: 0, takes: 0 }
+
+    # What has happened to it.
+    pub fn edges(self: @EventFd) -> Edges
+        Edges { input: self.adds, room: self.takes, ended: 0 }
 
     # Whether a read would return now.
     pub fn readable(self: @EventFd) -> bool
@@ -57,6 +64,7 @@ impl EventFd
     pub fn take(self: @&EventFd) -> Result<u64, ObjError>
         if self.count == 0
             return Err(ObjError.WouldBlock)
+        self.takes += 1
         match self.mode
             Semaphore =>
                 self.count -= 1
@@ -74,6 +82,7 @@ impl EventFd
         if n > EVENT_MAX - self.count
             return Err(ObjError.WouldBlock)
         self.count += n
+        self.adds += 1
         Ok(())
 
 # A timer's setting as timerfd_settime and timerfd_gettime carry it: the
@@ -106,6 +115,7 @@ pub struct TimerFd
     deadline_ns: Option<u64>
     interval_ns: u64
     anchored: bool          # armed at a time on the clock, not after an interval
+    past: u64               # expirations before those that `deadline_ns` begins
 
 impl TimerFd
     # A disarmed timer on the monotonic clock.
@@ -114,7 +124,7 @@ impl TimerFd
 
     # A disarmed timer on Linux clock `clock`.
     pub fn on(clock: i64) -> TimerFd
-        TimerFd { clock: clock, deadline_ns: None, interval_ns: 0, anchored: false }
+        TimerFd { clock: clock, deadline_ns: None, interval_ns: 0, anchored: false, past: 0 }
 
     # The setting at `now`: the time left, and the period.
     pub fn current(self: @TimerFd, now: u64) -> TimerSetting
@@ -127,6 +137,7 @@ impl TimerFd
     # A deadline already past is due at once.
     pub fn arm(self: @&TimerFd, now: u64, setting: TimerSetting, how: TimerArm) -> TimerSetting
         let old: TimerSetting = self.current(now)
+        self.past = self.past +% self.ticks(now)
         self.interval_ns = setting.interval_ns
         if setting.value_ns == 0
             self.deadline_ns = None
@@ -174,6 +185,31 @@ impl TimerFd
         let deadline: u64 = self.deadline_ns?
         Some(if now >= deadline then 0 else deadline - now)
 
+    # The expirations up to `now` since the last read.
+    fn ticks(self: @TimerFd, now: u64) -> u64
+        let deadline: u64 = match self.deadline_ns
+            Some(d) => d
+            None => return 0
+        if now < deadline
+            return 0
+        if self.interval_ns == 0
+            return 1
+        (now - deadline) / self.interval_ns + 1
+
+    # What has happened to the timer by `now`: each expiration, read or not.
+    pub fn edges(self: @TimerFd, now: u64) -> Edges
+        Edges { input: self.past +% self.ticks(now), room: 0, ended: 0 }
+
+    # Nanoseconds from `now` to the next expiration still to come, whether
+    # or not one is due. None when there will be none.
+    pub fn next_tick_ns(self: @TimerFd, now: u64) -> Option<u64>
+        if not self.due(now)
+            return self.wait_ns(now)
+        if self.interval_ns == 0
+            return None
+        let into: u64 = (now - self.deadline_ns?) % self.interval_ns
+        Some(self.interval_ns - into)
+
     # The expirations up to `now` since the last read, and the timer moved
     # past them. A one-shot timer disarms; a periodic one moves to its next
     # deadline after `now`.
@@ -181,12 +217,13 @@ impl TimerFd
         let deadline: u64 = match self.deadline_ns
             Some(d) => d
             None => return 0
-        if now < deadline
+        let periods: u64 = self.ticks(now)
+        if periods == 0
             return 0
+        self.past = self.past +% periods
         if self.interval_ns == 0
             self.deadline_ns = None
             return 1
-        let periods: u64 = (now - deadline) / self.interval_ns + 1
         if periods > U64_MAX / self.interval_ns
             self.deadline_ns = None
             return periods
