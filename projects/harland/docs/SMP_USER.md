@@ -405,6 +405,8 @@ Design (#4880, in `kernel/src/mm/tlb.ritz`):
 | BLOCKED → RUNNING | any CPU (a waker) | `lock cmpxchg` on the whole word. A failed CAS means the process was already RUNNING or the slot was reused: nothing to do |
 | RUNNING → ZOMBIE | the process itself, on its home | `xchg` (§2 "Exit") |
 
+**The pick reads the word twice.** A CPU runs a process that is RUNNING and whose `on` is this CPU, and those are two words. Between its reads the process can exit on another CPU, its slot be cleared (`on` rests on the BSP, with no saved stack) and a new child be built there, so RUNNING from before and `on` from after can name a slot with nothing to run: switching to it is a triple fault. `runnable_on` (`proc/table.ritz`) therefore reads the word, `on`, and the word again, and takes the slot only if the word did not change, generation included. From then on the process is this CPU's: only from here can it block, move or exit. `test/test_proc_pick_race.ritz` runs an exit and a reuse at every place between the reads.
+
 **Every wait loops on its condition.** A process that blocks re-checks what it waits for after it is woken, so a spurious wake (two wakers, or a wake meant for an earlier wait) costs one re-check, never correctness.
 
 **Process-level sleep (eventcount).** ShmWait(handle, seen): register as the latch's waiter, `xchg` the state to BLOCKED, then re-read the latch's sequence. If it is no longer `seen`, CAS back to RUNNING and return. Otherwise switch away.

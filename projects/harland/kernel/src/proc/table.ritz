@@ -372,6 +372,35 @@ fn word_of(i: i32) -> u64
 fn holds_process(slot: i32) -> bool
     0 <= slot < MAX_PROCS and atomic_load(@proc_objects[slot]) != 0
 
+# A slot's state word and the CPU it is on, as a pick reads them. Another CPU
+# may end the slot's process, and start the next one in it, between any two
+# reads.
+pub trait SlotWords
+    fn word(self: @&Self) -> u64
+    fn on(self: @&Self) -> i32
+
+struct TableSlot
+    i: i32
+
+impl SlotWords for TableSlot
+    fn word(self: @&TableSlot) -> u64
+        word_of(self.i)
+
+    fn on(self: @&TableSlot) -> i32
+        proc_on(self.i)
+
+# The process in `slot` can run on CPU `cpu`, the caller's. It stays so until
+# this CPU runs it: only from here does a process on this CPU block, move or
+# exit. The word is read on both sides of `on`: unchanged, generation and all,
+# it says `on` was that process's own, not what a cleared or reused slot holds.
+pub fn runnable_on<S: SlotWords>(slot: @&S, cpu: i32) -> bool
+    let word: u64 = slot.word()
+    word_state(word) == PROC_RUNNING and slot.on() == cpu and slot.word() == word
+
+fn slot_runnable_on(i: i32, cpu: i32) -> bool
+    var slot = TableSlot { i: i }
+    runnable_on(@&slot, cpu)
+
 # The state of slot `i` (PROC_*), read atomically.
 pub fn proc_state(i: i32) -> u8
     seen_state(raw_state(i))
@@ -599,7 +628,7 @@ pub fn proc_runnable_on(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
     while i < proc_slots_end()
-        if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+        if slot_runnable_on(i, cpu)
             n = n + 1
         i = i + 1
     n
@@ -1329,7 +1358,7 @@ impl Runnable
         let start: i32 = if after < end then after else 0
         for n in 0..end
             let i: i32 = (start + n) % end
-            if is_slot_used(i) and proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+            if is_slot_used(i) and slot_runnable_on(i, cpu)
                 found.note(i)
         found
 
@@ -1486,7 +1515,7 @@ fn share_crossing(cpu: i32, me: i32) -> Option<u64>
     for i in 0..proc_slots_end()
         if i == me or not is_slot_used(i) or proc_ctx(i).class != proc_ctx(me).class
             continue
-        if proc_state(i) != PROC_RUNNING or proc_on(i) != cpu or share_job(i) == job
+        if not slot_runnable_on(i, cpu) or share_job(i) == job
             continue
         let theirs: u64 = Share.of(cpu, i).charged
         rival = match rival
@@ -1566,7 +1595,7 @@ pub fn proc_pick_next(hz: u64, now: RunStamp) -> i32
     let named: i32 = proc_next_by_cpu[cpu] - 1
     if named < 0 or turn < 0
         return turn
-    if proc_state(named) != PROC_RUNNING or proc_on(named) != cpu
+    if not slot_runnable_on(named, cpu)
         proc_next_by_cpu[cpu] = 0
         return turn
     # Still named when a better class goes first: its turn comes after.
@@ -1651,7 +1680,7 @@ fn runnable_in_class(cpu: i32, class: SchedClass) -> i32
     for i in 0..proc_slots_end()
         if not is_slot_used(i) or proc_ctx(i).class != class
             continue
-        if proc_state(i) == PROC_RUNNING and proc_on(i) == cpu
+        if slot_runnable_on(i, cpu)
             n += 1
     n
 
