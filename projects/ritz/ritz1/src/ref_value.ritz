@@ -97,10 +97,25 @@ fn rv_env(sm: @&Sema, env: *RefEnv) -> *RefEnv
     env.sm = sm
     env
 
-# ref_ty_of, on Sema's scope.
+# ref_ty_of, on Sema's scope, where `@v[i]` of a container's element refers to
+# the element, and `@b` of a local whose image says nothing (a `let b = E.V`)
+# to what Sema's own binding holds.
 fn rv_ty(sm: @&Sema, e: *Expr) -> Option<RefTy>
     var env: RefEnv
-    ref_ty_in(rv_env(sm, @env), e)
+    let t: Option<RefTy> = ref_ty_in(rv_env(sm, @env), e)
+    if e == null or not rv_is_written(e)
+        return t
+    if not rv_is_element_through(sm, e.operand) and not rv_is_unsure_local(sm, e.operand)
+        return t
+    match rv_sema_referent(sm, e.operand)
+        Some(held) => Some(held)
+        None => rv_row_referent(t)
+
+# `t`, the type ref_ty_in gives `@q[i]`, when that is a reference to an array: a
+# row of the plane `q`.  None for any other, which names `q`'s own type.
+fn rv_row_referent(t: Option<RefTy>) -> Option<RefTy>
+    let row: RefTy = t?
+    if row.pointee == TypeKind.Array then Some(row) else None
 
 # The image of the local `x` names (RsNote.loc); None if none, or not a local.
 fn rv_loc(sm: @&Sema, x: *Expr) -> Option<*LocalVar>
@@ -533,11 +548,11 @@ fn rv_judges_value(sm: @&Sema, e: *Expr) -> bool
 # 1 when `e` is pointer arithmetic whose pointer operand is `@x` of an element
 # through a Vec, Span or String: ref_ty_in types that address as the container's
 # (its `[i]` runs through to the element only at the emitter), so the pointee
-# it names is no element (rv_unsure_referent).
+# it names is no element (rv_is_element_through).
 fn rv_unsure_pointer_arith(sm: @&Sema, e: *Expr) -> bool
     if e == null or e.kind != ExprKind.Binary
         return false
-    if rv_unsure_referent(sm, e.left)
+    if e.left != null and rv_is_element_through(sm, e.left.operand)
         return true
     rv_unsure_pointer_arith(sm, e.left)
 
@@ -560,13 +575,8 @@ fn rv_lent_referent(sm: @&Sema, a: *Expr, p: *Param)
         rv_error_other_type(sm, a)
 
 # rv_other_referent for `e`, `@x` of type `a`: a `bool` local is a `bool`,
-# though its slot is kept wider, and an element through a container is the
-# element, though `a` names the container.
+# though its slot is kept wider.
 fn rv_other_written(sm: @&Sema, e: *Expr, a: *RefTy, slot: *RefTy) -> bool
-    if rv_unsure_referent(sm, e)
-        return match rv_element_referent(sm, e.operand)
-            Some(elem) => rv_other_referent(sm, @elem, slot)
-            None => false
     let kept: TypeKind = a.pointee
     let x: *LocalVar = rv_loc(sm, e.operand).unwrap_or(null)
     if x != null and x.is_bool
@@ -575,26 +585,33 @@ fn rv_other_written(sm: @&Sema, e: *Expr, a: *RefTy, slot: *RefTy) -> bool
     a.pointee = kept
     other
 
-# True when `e` is `@x` of what the tables can't vouch for: an element through a
-# pointer to an array, a Vec, Span or String (index_through), where ref_ty_in
-# names the container, not the element. An un-annotated scalar `let` / `var` is typed as its initialiser
-# since (inferred_int_init), so the local table vouches for it.
-fn rv_unsure_referent(sm: @&Sema, e: *Expr) -> bool
-    let x: *Expr = e.operand
+# True when `x` is an element through a pointer to an array, a Vec, Span or
+# String (index_through), where ref_ty_in names the container or nothing.
+fn rv_is_element_through(sm: @&Sema, x: *Expr) -> bool
     if x == null or x.kind != ExprKind.Index
         return false
     var env: RefEnv
     ref_is_through_in(rv_env(sm, @env), x)
 
-# `@x`'s type for an element `x` through a container, from Sema's type of `x`.
-# None for an element that is an array or a pointer, whose referent one kind and
-# a name can't spell, and for one Sema can't type.
-fn rv_element_referent(sm: @&Sema, x: *Expr) -> Option<RefTy>
-    var elem: SemaTy
-    let kind: TypeKind = sema_expr_ty(sm, x, @elem)
+# True when `x` is a local the image (RsNote.loc) can't type.
+fn rv_is_unsure_local(sm: @&Sema, x: *Expr) -> bool
+    match rv_loc(sm, x)
+        Some(loc) => lv_bk_unsure(loc)
+        None => false
+
+# `@x`'s type from Sema's type of `x`.  None for an `x` that is an array or a
+# pointer to a pointer, whose referent one kind and a name can't spell, and for
+# one Sema can't type.
+fn rv_sema_referent(sm: @&Sema, x: *Expr) -> Option<RefTy>
+    var held: SemaTy
+    let kind: TypeKind = sema_expr_ty(sm, x, @held)
+    if kind == TypeKind.Ptr
+        var to_pointer: RefTy = ref_new(TypeKind.Ptr, TypeKind.Ptr, held.name)
+        to_pointer.ptr_pointee = held.pointee
+        return Some(to_pointer)
     if not rv_is_scalar_kind(kind) and kind != TypeKind.Struct
         return None
-    Some(ref_new(TypeKind.Ptr, kind, elem.name))
+    Some(ref_new(TypeKind.Ptr, kind, held.name))
 
 # `a` is `@x` of an `x` known not to be what `slot` refers to: exactly, not by
 # width (Aaron's ruling on), so `@&u32` doesn't fit `@&i32`. ritz0's
@@ -710,8 +727,8 @@ fn rv_shapes_differ(x: *RefTy, y: *RefTy) -> bool
     false
 
 # 1 when `kind`, with `t`'s name, is a referent the tables name: a scalar, an
-# array, or a struct that is one.  A `*i32` return or field, or a generic's
-# `*T`, keeps a name and no kind, so a name that isn't a struct is unjudged.
+# array, or a struct or enum that is one.  A `*i32` return or field, or a generic's
+# `*T`, keeps a name and no kind, so a name that is neither is unjudged.
 fn rv_judged(sm: @&Sema, kind: TypeKind, t: *RefTy) -> bool
     if kind == TypeKind.Void or kind == TypeKind.Unknown or kind == TypeKind.Ptr or kind == TypeKind.PtrPtr
         return false
@@ -719,9 +736,7 @@ fn rv_judged(sm: @&Sema, kind: TypeKind, t: *RefTy) -> bool
         return false
     if kind != TypeKind.Struct
         return true
-    if t.name.len == 0 or sema_find_struct(sm, t.name).is_none()
-        return false
-    true
+    t.name.len > 0 and sema_named_type(sm, t.name)
 
 # True when `e` names a `name:& T` param.
 fn rv_names_lent(sm: @&Sema, e: *Expr) -> bool
