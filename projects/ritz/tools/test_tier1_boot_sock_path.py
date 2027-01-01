@@ -45,7 +45,7 @@ FAKE_QEMU = textwrap.dedent("""\
     # the kernel's banner and boot-test self-tests (\\harland\\boot-test,
     # #1887), then its ring dump repeating both (\\harland\\klog-dump, #1885)
     names = ("boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap "
-             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret cpu-state user-guard nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault umip driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages spawn-share drv-quiesce smp-user isolated-core").split()
+             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret cpu-state user-guard nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init channel-charge proc-pty-stress kfs-reopen driver-enter driver-fault umip driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages spawn-share drv-quiesce smp-user isolated-core").split()
     log = ("\\n========================================\\n    Harland 1.0.0-dev+0123456789ab (0123456789ab)\\n========================================\\n"
            + "\\r  [OK] Entropy source: RDRAND\\n"
            + "".join(f"[boot-test] PASS {n}\\n" for n in names)
@@ -94,6 +94,7 @@ FAKE_QEMU = textwrap.dedent("""\
                 "[smp-user] cpu time OK: cpu 3 busy 100%, idle cpu 1 busy 0%\\n"
                 "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwarded 0\\n"
                 "[smp-user] display OK: cpu 3 FbEpoch, FbPresent, InputPoll and InputRead forwarded 0\\n"
+                "[smp-user] queues OK: cpu 3 and cpu 2 pipe, pty, channel and shm forwarded 0\\n"
                 "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close forwarded 0\\n"
                 "[smp-user] pool fs OK: cpu 3 lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5, close forwarded 0\\n"
                 "[smp-user] home lock OK: an open file's copy wiped\\n"
