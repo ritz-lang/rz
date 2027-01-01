@@ -9,7 +9,6 @@
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fs { read_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
@@ -19,6 +18,7 @@ import login_jobs { LoginJobs }
 import init_caps { INIT_BLOCK_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE }
 import init_modes { prism_mode, seed_starter_files, shell_mode }
 import init_split { prism_v2_mode }
+import init_storage { read_volume_state, tell_storage_settled }
 import unlock_order { DiskSession, UnlockSteps, VolumeHalt, VolumeState, start_on_volume }
 
 const UNLOCK_CLIENT: StrView = "/bin/fde_unlock"
@@ -28,7 +28,6 @@ const UNLOCK_DISPLAY_RIGHTS: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_SEED
 const UNLOCK_INPUT_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_SEED
 # The volume: READ copies its header regions, WRITE installs the key.
 const UNLOCK_BLOCK_RIGHTS: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_SEED
-const STORAGE_STATE: StrView = "/sys/storage/state"
 
 # A narrowed copy of one of init's capabilities, lent to one program: the
 # unlock client or the setup program.
@@ -70,12 +69,6 @@ impl UnlockSteps for HarlandUnlock
     fn volume_state(self: @&HarlandUnlock) -> Option<VolumeState>
         read_volume_state()
 
-# The storage volume's state now; None when the kernel names none.
-pub fn read_volume_state() -> Option<VolumeState>
-    match read_file(STORAGE_STATE)
-        Ok(text) => VolumeState.parse(text.as_view())
-        Err(_) => None
-
 # The modes that run over the storage volume.
 pub enum DiskMode
     Shell
@@ -83,10 +76,17 @@ pub enum DiskMode
     Prism
     PrismV2(Option<LoginJobs>)
 
-impl DiskSession for DiskMode
-    fn start(self: @&DiskMode) -> i32
+# A mode about to run over the volume.
+struct Session
+    mode: DiskMode
+    tells_svcd: bool            # svcd is up, and waits to hear that storage settled
+
+impl DiskSession for Session
+    fn start(self: @&Session) -> i32
+        if self.tells_svcd
+            tell_storage_settled()
         seed_starter_files()
-        match *self
+        match self.mode
             Shell => shell_mode()
             Login(jobs) => login_mode(@jobs)
             Prism => prism_mode()
@@ -94,11 +94,12 @@ impl DiskSession for DiskMode
 
 impl DiskMode
     # Start the mode once the volume is ready for it, unlocking a locked
-    # volume first: the mode's status, or 1 when the boot halts, which powers
+    # volume first, and telling svcd that storage has settled when
+    # `tells_svcd`: the mode's status, or 1 when the boot halts, which powers
     # the machine off.
-    pub fn boot(self: DiskMode) -> i32
+    pub fn boot(self: DiskMode, tells_svcd: bool) -> i32
         var unlock: HarlandUnlock = HarlandUnlock {}
-        var session: DiskMode = self
+        var session: Session = Session { mode: self, tells_svcd: tells_svcd }
         match start_on_volume(@&unlock, @&session)
             Ok(status) => status
             Err(halt) =>

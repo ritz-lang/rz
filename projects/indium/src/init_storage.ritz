@@ -1,0 +1,65 @@
+# init_storage: the storage volume's state, and init's word to svcd that it
+# has settled: /var and /home are then as they will be for this boot, and
+# svcd starts the services it held back for them (harland
+# docs/SUPERVISOR.md 23.2). A svcd that held none back answers the same.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
+import init_caps { STORAGE_WORD_GRANT }
+import init_lent { LentCap }
+import svc_abi.svc_admin { ADMIN_SERVICE, MSG_REQUEST }
+import svc_abi.svc_rehearse { Action, Outcome, outcome_of, request_new }
+import unlock_order { VolumeState }
+
+const STORAGE_STATE: StrView = "/sys/storage/state"
+# How long svcd has to serve its name, and then to answer.
+const SVCD_WAIT_MS: i64 = 5000
+
+# The storage volume's state now; None when the kernel names none.
+pub fn read_volume_state() -> Option<VolumeState>
+    match read_file(STORAGE_STATE)
+        Ok(text) => VolumeState.parse(text.as_view())
+        Err(_) => None
+
+# Whether the volume is as it will stay for this boot.
+pub fn storage_has_settled() -> bool
+    match read_volume_state()
+        Some(state) => state.is_settled()
+        None => false
+
+# Tell the system's svcd that storage has settled. A svcd that can't be told
+# is logged: it goes on without the services that wait.
+pub fn tell_storage_settled()
+    match send_settled()
+        Ok(outcome) =>
+            if outcome.unwrap_or(Outcome.Failed) != Outcome.Passed
+                print("[init] svcd refused the word that storage has settled\n")
+        Err(e) =>
+            print("[init] svcd was not told that storage has settled (errno {e.code()})\n")
+
+# The connection carries the grant of a capability that says this and
+# nothing else, which init holds for as long as it asks.
+fn send_settled() -> Result<Option<Outcome>, Errno>
+    let patience: Duration = duration_ms(SVCD_WAIT_MS)
+    let _word: LentCap = LentCap.granting(ADMIN_SERVICE, CAP_RIGHT_CONNECT, STORAGE_WORD_GRANT)?
+    var svcd: CapHandle = service_connect_within(ADMIN_SERVICE, patience)?
+    var msg: Message = Message.new(MSG_REQUEST)
+    let request: String = request_new(Action.StorageSettled, None).text()
+    var answer: Result<Option<Outcome>, Errno> = Err(Errno.Inval)
+    if msg.set_text(request.as_view())
+        answer = ask(@svcd, @&msg, patience)
+    let _ = svcd.close()
+    answer
+
+fn ask(svcd: @CapHandle, msg: @&Message, patience: Duration) -> Result<Option<Outcome>, Errno>
+    send(svcd, msg)?
+    let _ = recv_within(svcd, msg, patience)?
+    Ok(outcome_of(msg.text().unwrap_or("")))

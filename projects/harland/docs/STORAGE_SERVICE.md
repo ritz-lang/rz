@@ -1951,7 +1951,7 @@ than one CPU.
 | ST8 #7156 | 2 | kernel: memory objects with a pager, by the rules of 4.2: a model first, then mappings, write tracking, reservations, the recovery point, revoke (4.2, 5.4 to 5.8) | |
 | ST9 #7157 | 2 | the page cache: files as memory objects; `read` by mapping; `mmap`; `Spawn` from the object; the ledger; objects across a swap and a crash (5.4 to 5.9, 7) | ST5, ST6, ST8 |
 | ST10 #7158 | 3 | encryption in the service: secret kept memory, sealed datasets, the key requests, the unlock client and authd (8) | ST5, ST6, ST9 |
-| ST11 #7159 | 4 | svcd: the root-critical class (SUPERVISOR.md 23; 6.6) | #7106, #7109 |
+| ST11 #7159 (built) | 4 | svcd: the root-critical class (SUPERVISOR.md 23; 6.6), and of 6.7 only what needs no state of the name: a build that fails in its watch window goes back to the old binary in RAM, tried every 8 s. The rest of 6.7 is ST5 | #7106, #7109 |
 | ST12 #7160 (built) | 4 | `blockdrv`: NVMe and AHCI, their resets, adoption or the reset fallback (9.1, 9.2) | ST2 |
 | ST13 #7161 | 4 | machines without DMA translation: trusted DMA (9.4) | ST1, ST-D2 |
 | ST14 #7162 | 4 | boot from the service: the boot set, the root pool, `/etc`, rescue, every boot mode (3.3, 3.4) | ST9, ST10, ST11, ST12, ST13 |

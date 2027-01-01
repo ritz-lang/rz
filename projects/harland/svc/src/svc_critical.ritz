@@ -1,0 +1,76 @@
+# svc_critical: what sets a root-critical service apart (docs/SUPERVISOR.md
+# section 23), one that holds up what would repair it: where it may run
+# from, when it is tried again, what is refused of it whoever asks, and the
+# room in /run a swap of it needs.
+#
+# Pure: test/test_svc_critical.ritz runs it on the host.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR }
+import svc_abi.svc_rehearse { Request }
+
+# The least time from one try to start the service to the next.
+pub const TRY_EVERY_MS: i64 = 8000
+# What a swap's copy leaves free in /run, which everything on the machine
+# shares.
+pub const RUN_SPARE_BYTES: i64 = 1048576
+# statfs's f_type for a tree in memory (kernel fs/space.ritz).
+pub const MEMORY_FS: i64 = 0x01021994
+
+# Why a manifest may not make its service root-critical.
+pub enum PlaceFault
+    OtherDirectory(StrView)     # svcd reads its manifests here, not in DEFAULT_SERVICES_DIR
+    NotInRam(StrView)           # its program, which could need the service to be read
+
+impl PlaceFault
+    pub fn describe(self: @PlaceFault) -> String
+        var out: String = string_new()
+        match *self
+            OtherDirectory(dir) =>
+                format_into(@&out, "only {DEFAULT_SERVICES_DIR} has root-critical services, ")
+                format_into(@&out, "not {dir}")
+            NotInRam(exec) =>
+                format_into(@&out, "a root-critical service's exec must be in RAM: {exec} is not")
+        out
+
+# Why the service of a manifest in `dir` can't be root-critical. `fs_type` is
+# statfs's f_type for the file system of its program `exec`, None when that
+# can't be told.
+pub fn place_fault(dir: StrView, exec: StrView, fs_type: Option<i64>) -> Option<PlaceFault>
+    if not dir.eq(DEFAULT_SERVICES_DIR)
+        return Some(PlaceFault.OtherDirectory(dir))
+    match fs_type
+        Some(magic) => if magic == MEMORY_FS then None else Some(PlaceFault.NotInRam(exec))
+        None => Some(PlaceFault.NotInRam(exec))
+
+# How long to wait at `now_ms` before the service is tried again, last tried
+# at `tried_ms`: not at all when it ran for TRY_EVERY_MS.
+pub fn wait_before_try(tried_ms: Option<i64>, now_ms: i64) -> i64
+    let next_ms: i64 = match tried_ms
+        Some(at_ms) => at_ms + TRY_EVERY_MS
+        None => return 0
+    if next_ms > now_ms then next_ms - now_ms else 0
+
+# Why `req` is refused of a root-critical service, whatever right its caller
+# has; None when it may go on.
+pub fn refusal_of_critical(req: @Request) -> Option<StrView>
+    match req.action
+        Stop => Some("it is root-critical: nothing stops it")
+        Enable(_) => Some("it is root-critical: it starts at every boot")
+        Disable(_) => Some("it is root-critical: it starts at every boot")
+        Swap(skip) =>
+            if skip then Some("it is root-critical: it runs only a rehearsed binary") else None
+        Rollback => Some("it is root-critical: rehearse its old binary and swap to that")
+        Restart =>
+            if req.binary.is_some()
+                return Some("it is root-critical: it runs another binary only by a swap")
+            None
+        Rehearse | Start | Status | Logs | List | Handover | StorageSettled => None
+        Describe | Mint | Install | Approve => None
+
+# Whether a copy of `binary_bytes` fits in /run, with `free_bytes` free
+# beside the copies svcd must keep.
+pub fn copy_fits(binary_bytes: i64, free_bytes: i64) -> bool
+    binary_bytes <= free_bytes - RUN_SPARE_BYTES

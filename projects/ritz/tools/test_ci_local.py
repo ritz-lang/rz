@@ -1286,6 +1286,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/indium/tools/test_indium_run_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_svcd_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/root-critical" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_svcd_critical_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/job-limits" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_job_limits_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2382,7 +2384,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 85, names
+    assert len(names) == 86, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4146,6 +4148,7 @@ BOOT_STAGE_BOOTS = [
     'Boot indium for the first time and set it up (answer file, a person, EC2)',
     'Boot Indium through indium-run (answer file, reboot, a second run)',
     'Boot harland with svcd supervising a service from its manifest',
+    'Boot harland with svcd keeping a root-critical service up',
     'Boot harland with svcd putting memory, CPU and process limits on jobs',
     'Boot harland and time requests to a marked service',
     'Boot harland with a service name handed over between two builds',

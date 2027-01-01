@@ -36,6 +36,13 @@
 #                                  # of its own where there is one, and run
 #                                  # ahead of what is not marked. Only the
 #                                  # image's own manifests may ask for it.
+#     root_critical = false        # true: it holds up what would repair it
+#                                  # (docs/SUPERVISOR.md section 23): started
+#                                  # before every other service, from a copy
+#                                  # in RAM, and never given up on. Only the
+#                                  # image's own manifests may ask for it,
+#                                  # and not beside enabled, a one-shot,
+#                                  # managed = "kernel" or another restart
 #     memory_mib = 2048            # its job's memory limit, at least 16; none
 #                                  # by default. A page past it ends the
 #                                  # process that asked (docs/SUPERVISOR.md 26.4)
@@ -213,6 +220,7 @@ pub struct Manifest
     swap: SwapMode
     drain_ms: i64               # how long it has to finish once told to drain
     cpu: CpuShare
+    root_critical: bool         # svcd's rules for it are src/svc_critical.ritz's
     limits: JobLimits           # what svcd puts on its job
     log_kib: i64
 
@@ -265,6 +273,8 @@ impl Manifest
                     Any => return Some(string_from("a CPU of its own (cpu = \"service\")"))
                     Service => pass
             Any => pass
+        if next.root_critical and not self.root_critical
+            return Some(string_from("being root-critical (root_critical)"))
         None
 
     # A copy that owns its own text and lists.
@@ -281,8 +291,8 @@ impl Manifest
             enabled: self.enabled, layer: self.layer,
             caps: self.caps.clone(), names: names, spawns: self.spawns, logins: self.logins,
             control: self.control, health_ms: self.health_ms, swap: self.swap,
-            drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits,
-            log_kib: self.log_kib,
+            drain_ms: self.drain_ms, cpu: self.cpu, root_critical: self.root_critical,
+            limits: self.limits, log_kib: self.log_kib,
         }
 
     # Every right this manifest's caps of `kind`'s reach hold, together;
@@ -314,7 +324,7 @@ pub enum ManifestError
     BadName(String)                     # empty, or holds a '/'
     BadPath(String)                     # exec not absolute, or holds ".."
     BadValue(StrView, String)           # restart, managed or cpu: the key, the value
-    NotFromImage                        # cpu = "service" outside the image's own files
+    NotFromImage(StrView)               # a key and its value, outside the image's own files
     UnknownKind(String)                 # a cap kind no service holds
     NeverGrantable(String)              # a cap kind no manifest may hold
     UnknownRight(StrView, String)       # the kind, the right it does not have
@@ -325,6 +335,7 @@ pub enum ManifestError
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
     OverlapWithoutControl               # swap = "overlap" with no control page to drain it on
     OneShotMayNot(StrView)              # a key, or a key and its value, only a service has
+    RootCriticalMayNot(StrView)         # a key, or a key and its value, that could keep it down
     TimerOfAService                     # a [timer] without kind = "oneshot"
     NoSchedule                          # a [timer] that says no time
     TwoSchedules(StrView)               # the key beside `calendar`
@@ -344,8 +355,7 @@ impl ManifestError
             BadPath(p) =>
                 format_into(@&out, "exec `{p.as_view()}` is not an absolute path without ..")
             BadValue(k, v) => format_into(@&out, "`{v.as_view()}` is not a value of `{k}`")
-            NotFromImage =>
-                format_into(@&out, "`cpu = \"service\"` is the image's to give, not an override's")
+            NotFromImage(k) => format_into(@&out, "`{k}` is the image's to give, not an override's")
             UnknownKind(k) => format_into(@&out, "no capability kind `{k.as_view()}`")
             NeverGrantable(k) => format_into(@&out, "kind `{k.as_view()}` is never grantable")
             UnknownRight(k, r) =>
@@ -362,6 +372,8 @@ impl ManifestError
             OverlapWithoutControl =>
                 format_into(@&out, "`swap = \"overlap\"` needs `control = true`")
             OneShotMayNot(k) => format_into(@&out, "a one-shot may not have `{k}`")
+            RootCriticalMayNot(k) =>
+                format_into(@&out, "a root-critical service may not have `{k}`")
             TimerOfAService => format_into(@&out, "a [timer] needs `kind = \"oneshot\"`")
             NoSchedule =>
                 format_into(@&out, "a [timer] needs `every`, `calendar` or `after_boot`")
@@ -584,6 +596,9 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
             if timer.is_some()
                 return Err(ManifestError.TimerOfAService)
     let cpu: CpuShare = cpu_of(@doc, layer)?
+    let root_critical: bool = flag_of(@doc, "root_critical")?
+    if root_critical
+        root_critical_ok(@doc, layer, kind, restart, managed)?
     let limits: JobLimits = limits_of(@doc)?
     let log_kib: Option<i64> = integer_in(@doc, "log_kib", LOG_KIB_MIN, LOG_KIB_MAX)?
 
@@ -596,7 +611,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         after: after,
         wants: wants,
         requires: requires,
-        restart: restart,
+        restart: if root_critical then RestartPolicy.Always else restart,
         managed: managed,
         enabled: enabled,
         layer: layer,
@@ -609,6 +624,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         swap: swap,
         drain_ms: drain_ms,
         cpu: cpu,
+        root_critical: root_critical,
         limits: limits,
         log_kib: log_kib.unwrap_or(LOG_KIB_DEFAULT),
     })
@@ -624,7 +640,7 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
         key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
         key.eq("enabled") or key.eq("kind") or key.eq("timer") or
-        key.eq("log_kib")
+        key.eq("log_kib") or key.eq("root_critical")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 pub fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -711,6 +727,31 @@ fn one_shot_ok(
         return Err(ManifestError.OneShotMayNot("restart = \"always\""))
     if managed == Managed.Kernel
         return Err(ManifestError.OneShotMayNot("managed = \"kernel\""))
+    Ok(())
+
+# The keys that say when a service runs, which a root-critical one always
+# does (docs/SUPERVISOR.md sections 23.1 and 24).
+const WHEN_IT_RUNS_KEYS: [4]StrView = ["enabled", "timer", "start", "modes"]
+
+# RootCriticalMayNot for what could keep a service down that everything else
+# waits for, and NotFromImage for a manifest the image did not bring.
+fn root_critical_ok(
+    doc: @TomlDocument, layer: ConfigLayer, kind: ServiceKind, restart: RestartPolicy,
+    managed: Managed,
+) -> Result<(), ManifestError>
+    match layer
+        Image => pass
+        Temporary | Persistent | Unlayered =>
+            return Err(ManifestError.NotFromImage("root_critical = true"))
+    for key in WHEN_IT_RUNS_KEYS
+        if doc.get(key).is_some()
+            return Err(ManifestError.RootCriticalMayNot(key))
+    if kind == ServiceKind.OneShot
+        return Err(ManifestError.RootCriticalMayNot("kind = \"oneshot\""))
+    if managed == Managed.Kernel
+        return Err(ManifestError.RootCriticalMayNot("managed = \"kernel\""))
+    if doc.get("restart").is_some() and restart != RestartPolicy.Always
+        return Err(ManifestError.RootCriticalMayNot("restart"))
     Ok(())
 
 # The [timer] table; None without one.
@@ -816,7 +857,7 @@ fn cpu_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<CpuShare, ManifestEr
         return Err(ManifestError.BadValue("cpu", string_from(word)))
     match layer
         Image => Ok(CpuShare.Service)
-        Temporary | Persistent | Unlayered => Err(ManifestError.NotFromImage)
+        Temporary | Persistent | Unlayered => Err(ManifestError.NotFromImage("cpu = \"service\""))
 
 # The least memory_mib: a service and its log collector start in less.
 const MEMORY_MIB_MIN: i64 = 16

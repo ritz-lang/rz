@@ -1040,7 +1040,8 @@ CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, INSPECT on the network
 service, SERVICE for any name, DATASET and PAGER, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `after`,
-`wants`, `requires`, `restart`, `serves`, `managed`, `swap` and `drain_ms` keys and the
+`wants`, `requires`, `restart`, `serves`, `managed`, `swap`, `drain_ms` and
+`root_critical` keys and the
 `namespace`, `channel`, `resolver`, `device`, `queue`, `vf`, `network`,
 `dataset`, `pager`, `job` and `connect` kinds; a `job` cap is the `system`
 job, narrowed), starts each service with exact
@@ -1621,7 +1622,10 @@ restarted svcd keeps. A refusal names the right that is missing.
 | 3 | `enable` | 7 | `mint` |
 | | | 8 | `instances` (§26.3) |
 
-A manifest may name any of them for `service = "svcd.admin"`. The kernel
+Bit 9 is `storage`: saying that storage has settled (§23.2). It is init's
+alone, so it has no word in a manifest and `svc` has no verb for it.
+
+A manifest may name any of the others for `service = "svcd.admin"`. The kernel
 takes the first capability a process holds for a name, so a service with two
 lists the one it connects with first.
 
@@ -1873,6 +1877,19 @@ with `root_critical = true` in a manifest, which changes these rules:
 beside it, and so is the key in an installed or user manifest. Every service
 that is not root-critical depends on them all without saying so.
 
+**Built** (`harland/svc/src/svc_critical.ritz`;
+`tools/test_svcd_critical_boot.sh`), but for the order at shutdown, since svcd does
+not stop its services at one. Three rules are more exact than the table:
+
+- A try starts at least 8 s after the last one did, so a service that ran
+  longer than that is started again at once.
+- `svc enable`, `svc rollback` and `svc restart --binary` are refused too:
+  the first says nothing, and the other two run a build without a rehearsal.
+  Going back to an old build is a swap to it.
+- A manifest whose `exec` is not on a file system in RAM is refused, and so
+  is any other manifest that takes a root-critical service's name. Only the
+  svcd of `/etc/services` has the class.
+
 ### 23.2 Two phases of boot
 
 1. init starts svcd, which starts the root-critical services and holds
@@ -1883,8 +1900,22 @@ that is not root-critical depends on them all without saying so.
    writable, reads the manifests with their `/var/etc` layer, and starts the
    boot set.
 
-While storage is in the kernel the first phase is empty, and init may start
-svcd after the unlock, as it does today.
+While storage is in the kernel the image has no root-critical service and the
+first phase is empty: svcd starts everything at once, as if it had been told.
+
+**Built**, without svcstore. init says it with one `svcd.admin` request,
+`action = "storage-settled"`, on a connection that carries the `storage`
+right (§21.3, `indium/src/init_storage.ritz`). It asks as soon as svcd is up
+when `/sys/storage/state` is final, and after the unlock when the volume was
+`locked` or waiting for setup. In `mode=services`, where nothing unlocks a
+volume, it says so to each svcd it starts. Until then svcd answers
+a request about any other service with `storage has not settled`, and refuses
+an install (§21.5), since it can't know yet which names are taken.
+
+On a boot with a locked volume, init still waits for svcd's netd to take the
+NIC before it unlocks. With a root-critical service in the image that netd
+comes after the unlock, so the wait runs out (5 s, logged). The boot that
+first ships one (STORAGE_SERVICE.md ST14) has to move that wait.
 
 ### 23.3 Nothing may need the disk
 
@@ -1900,6 +1931,14 @@ nothing on the path that restarts it may touch the pool:
 `/run` is capped at an eighth of RAM, 16 MiB at least (PERSISTENT_TREE.md
 §4), and shared. svcd refuses to start a swap whose binary would not fit
 beside the copies it must keep.
+
+**Built** for the binaries: a service's first start copies `exec` to
+`/run/svcd/bin`, a swap adds the new build's copy, and the old one goes only
+when the watch window ends. A rollback in it drops the new one. The room is what
+`statfs` gives for `/run`, less 1 MiB svcd leaves for everyone else. The
+kernel does not cap `/run` yet, so that is the RAM left. Its log is in RAM
+too (§20.2), and a collector that will not start does not hold it up. svcd itself and
+the verbs that need the pool are not treated apart yet.
 
 ### 23.4 The swap
 
@@ -1917,6 +1956,11 @@ No step reads a binary from the disk, because there may be no disk to read.
 When the window ends the new copy becomes the one svcd keeps. What the frozen
 state holds, when it goes stale, which device capabilities the manifest
 names, and what callers see meanwhile are #7116's to decide.
+
+**Built**: the last row, for a build that fails in its watch window. svcd
+starts the old binary afresh from its RAM copy, and again every 8 s. The
+rows that hand on a frozen state need the kernel's state of the name
+(STORAGE_SERVICE.md 6.2 and 6.7), which svcd does not read: they are #7153's.
 
 ## 24. The manifest keys
 

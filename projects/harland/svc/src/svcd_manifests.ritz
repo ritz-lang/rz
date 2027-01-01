@@ -1,0 +1,106 @@
+# svcd_manifests: the manifests svcd reads at its start, and again once
+# storage has settled: every one in its directory, each from its highest
+# layer, and the root-critical ones, from the image alone
+# (docs/SUPERVISOR.md 4 and 23). What is refused is named on the console.
+
+import ritzlib.config { ConfigLayer, config_names, config_read_layered }
+import ritzlib.fs { fs_space, list_dir, path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR }
+import svc_critical { place_fault }
+import svc_manifest { Managed, Manifest, parse_manifest }
+
+const MANIFEST_SUFFIX: StrView = ".toml"
+
+# The manifests in `dir`: of the services svcd supervises, and of those the
+# kernel runs. A file that is refused is named
+# and left out.
+pub struct Manifests
+    supervised: Vec<Manifest>
+    kernel: Vec<Manifest>
+
+pub fn load_manifests(dir: StrView) -> Manifests
+    var found = Manifests { supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>() }
+    let names: Vec<String> = match config_names(dir)
+        Ok(n) => n
+        Err(e) =>
+            print("[svcd] no manifests: {dir} (errno {e.errno().code()})\n")
+            return found
+    for i in 0..names.len()
+        let file: StrView = names[i].as_view()
+        if not file.ends_with(MANIFEST_SUFFIX)
+            continue
+        let manifest: Manifest = match load_manifest(dir, file)
+            Some(m) => m
+            None => continue
+        match manifest.managed
+            Kernel =>
+                print("[svcd] {manifest.name.as_view()}: kernel-managed, not started\n")
+                found.kernel.push(manifest)
+            Supervisor => found.supervised.push(manifest)
+    found
+
+# The manifest in `dir`/`file`; None, with the reason on the console, when
+# it can't be read or is refused.
+fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
+    let path: String = path_join(dir, file)
+    let parsed: Manifest = match config_read_layered(path.as_view())
+        Ok(read) =>
+            match parse_manifest(read.text.as_view(), read.layer)
+                Ok(manifest) => manifest
+                Err(e) =>
+                    let why: String = e.describe()
+                    print("[svcd] refused {file}: {why.as_view()}\n")
+                    return None
+        Err(e) =>
+            print("[svcd] refused {file}: unreadable (errno {e.errno().code()})\n")
+            return None
+    match misplaced(dir, @parsed)
+        Some(why) =>
+            print("[svcd] refused {file}: {why.as_view()}\n")
+            None
+        None => Some(parsed)
+
+# Why `manifest`, read in `dir`, may not be root-critical; None when it may,
+# or does not ask to be.
+fn misplaced(dir: StrView, manifest: @Manifest) -> Option<String>
+    if not manifest.root_critical
+        return None
+    let exec: StrView = manifest.exec.as_view()
+    # The directory: a program that is missing is on no file system itself.
+    let fs_type: Option<i64> = match fs_space(path_dirname(exec))
+        Ok(space) => Some(space.fs_type)
+        Err(_) => None
+    match place_fault(dir, exec, fs_type)
+        Some(fault) => Some(fault.describe())
+        None => None
+
+# The root-critical manifests of `dir`, read from the image alone: an
+# override may be on a pool that nothing has mounted. What is wrong with any
+# other is said when every manifest is loaded.
+pub fn root_critical_manifests(dir: StrView) -> Vec<Manifest>
+    var found: Vec<Manifest> = vec_new<Manifest>()
+    if not dir.eq(DEFAULT_SERVICES_DIR)
+        return found
+    var names: Vec<String> = match list_dir(dir)
+        Ok(n) => n
+        Err(_) => return found
+    sort<String>(@&names)
+    for file in names
+        if not file.as_view().ends_with(MANIFEST_SUFFIX)
+            continue
+        let path: String = path_join(dir, file.as_view())
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(_) => continue
+        match parse_manifest(text.as_view(), ConfigLayer.Image)
+            Ok(manifest) =>
+                if manifest.root_critical and misplaced(dir, @manifest).is_none()
+                    found.push(manifest)
+            Err(_) => pass
+    found
