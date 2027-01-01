@@ -10,6 +10,9 @@
 # continue to the exit. It checks rdb's transcript (the stop in main with its
 # hello.ritz line, the source-line step, `exited with code 0`) and that hello
 # printed on the console before rzsh's next prompt; then `exit` powers off.
+# Before that it debugs hello by hand, with a pause between two requests longer
+# than the kernel waits for a debugger's first one, and traces it with nothing
+# but noise on the line, which buys it no time.
 # The image's ritz1-built hello carries .debug_line, so rdb names where each
 # stop is in the source.
 #
@@ -111,8 +114,11 @@ RDB
 echo "--- boot: shell, then rdb over COM2 (timeout ${TIMEOUT}s per prompt)"
 RDB_PIPE="$WORK/com2" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" \
     "$RDB" "$WORK/com2" "$BATCH" "$HELLO_ELF" "$WORK/rdb.out" <<'PY'
+import os
 import subprocess
 import sys
+import threading
+import time
 
 log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
 rdb, pipe, batch, hello, rdb_out = sys.argv[5:10]
@@ -139,7 +145,71 @@ RDB_MARKERS = (
 )
 
 
+# Longer than DEBUGGER_WAIT_US (harland kernel/src/debug/rdb.ritz).
+THINKING_SECS = 8
+
+
+def slow_debugger(con, t):
+    """A debugger that has sent a request may take its time over the next."""
+    con.type_line("trace /test/hello")
+    with open(pipe + ".in", "wb", buffering=0) as to_stub, \
+            open(pipe + ".out", "rb", buffering=0) as from_stub:
+        to_stub.write(b"$?#3f")
+        heard = b""
+        while b"+$S05#b8" not in heard:
+            heard += from_stub.read(1)
+        time.sleep(THINKING_SECS)
+        to_stub.write(b"$c#63")
+        out = con.expect(ss.PROMPT, t)
+        if out is None or b"Hello, Harland!" not in out:
+            print(f"FAIL: a debugger silent for {THINKING_SECS}s after its first request keeps the program")
+            return 1
+        while b"$W00#b7" not in heard:
+            heard += from_stub.read(1)
+    print(f"PASS: a debugger silent for {THINKING_SECS}s after its first request keeps the program")
+    return 0
+
+
+def noisy_line(con, t):
+    """Bytes without end, and the stub's own report echoed back, are no
+    debugger: the program is killed on time."""
+    quiet = threading.Event()
+
+    def noise():
+        fd = os.open(pipe + ".in", os.O_RDWR | os.O_NONBLOCK)
+        while not quiet.is_set():
+            try:
+                os.write(fd, b"x\xff$S05#b8+-")
+            except BlockingIOError:
+                time.sleep(0.001)
+        os.close(fd)
+
+    def listen():
+        fd = os.open(pipe + ".out", os.O_RDONLY | os.O_NONBLOCK)
+        while not quiet.is_set():
+            try:
+                os.read(fd, 4096)
+            except BlockingIOError:
+                time.sleep(0.001)
+        os.close(fd)
+
+    ends = [threading.Thread(target=noise), threading.Thread(target=listen)]
+    for end in ends:
+        end.start()
+    con.type_line("trace /test/hello; echo trace=$?")
+    out = con.expect(ss.PROMPT, t)
+    quiet.set()
+    for end in ends:
+        end.join()
+    if out is None or b"trace=131" not in out:
+        print(f"FAIL: a line with only noise on it: the program is killed (got {out!r})")
+        return 1
+    print("PASS: a line with only noise on it: the program is killed")
+    return 0
+
+
 def rdb_session(con, t):
+    fails = slow_debugger(con, t)
     con.type_line("trace /test/hello")
     try:
         r = subprocess.run([rdb, "--pipe", pipe, "--batch", batch, hello],
@@ -152,7 +222,6 @@ def rdb_session(con, t):
     print("----- rdb -----")
     print(r.stdout + r.stderr, end="")
     print("---------------")
-    fails = 0
     if r.returncode != 0:
         print(f"FAIL: rdb exited {r.returncode}")
         fails += 1
@@ -171,7 +240,7 @@ def rdb_session(con, t):
         fails += 1
     else:
         print("PASS: `trace /test/hello`: hello ran to its end under the debugger")
-    return fails
+    return fails + noisy_line(con, t)
 
 
 ss.SESSION = []

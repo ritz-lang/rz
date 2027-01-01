@@ -47,7 +47,10 @@ into its page table, and only then started. It stops before its first
 instruction and the stub reports the stop on COM2. One program is traced
 at a time; a second `spawn_traced` fails with `EAGAIN` until the first ends
 or is detached. On a machine with no COM2 it fails with `ENODEV` and starts
-nothing. In userspace it is ritzlib's `Command.trace()`, and rzsh's
+nothing. The stub stops the whole machine, so the caller needs `TRACE` on the
+root job (`EPERM` without): init and the `mode=shell` console have it, a login
+session does not. Start rdb first, or within 5 s: a program whose first stop
+gets no request by then is killed, and the kernel logs it. In userspace it is ritzlib's `Command.trace()`, and rzsh's
 `trace PROGRAM [ARGS...]` runs a program that way and waits for it.
 `make -C projects/indium shell RDB_PIPE=BASE` boots with COM2 on the
 FIFOs `BASE.in` and `BASE.out`.
@@ -149,3 +152,8 @@ sequence that starts there.
   attach leaves the UART alone.
 - `harland/tools/shell_session.py`: on a machine with no COM2, `trace` is
   refused and the shell goes on.
+- `harland/tools/session_suite.py`, `net-e1000e/silent-debugger`: a COM2 with
+  nobody on it: the traced program is killed after the wait, twice, and the
+  machine goes on.
+- `harland/tier1/src/spawn_traced_test.ritz`, suite `core` on a machine with a
+  COM2: a program without the right is refused.

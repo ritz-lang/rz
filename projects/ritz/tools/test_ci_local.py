@@ -4123,7 +4123,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with a damaged /var (the scrub repairs it, damage is named by path)',
     'Boot the console suite (rzsh, ritz1, the toolchain, reboot)',
     'Boot the net suite (dig, resolvd, resolve, tempest, grab, rperf, sshd, deckard)',
-    'Boot the net-e1000e suite (link up, dig, resolvd)',
+    'Boot the net-e1000e suite (link up, dig, resolvd, no debugger)',
     'Boot the lan suite (dig and DNS end to end on fakelan)',
     'Boot the lan-e1000e suite (DNS end to end on fakelan)',
     "Boot harland and keep an adele room's session past a killed steven and a killed adele",

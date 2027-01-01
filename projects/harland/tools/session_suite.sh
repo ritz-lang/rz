@@ -7,7 +7,7 @@
 #
 #   console     no network: the shell, svcd, ritz1, the toolchain, reboot
 #   net         virtio-net on QEMU's user network: DNS, HTTP, git, ssh, rperf
-#   net-e1000e  DNS on an e1000e
+#   net-e1000e  DNS on an e1000e, and a traced program no debugger answers for
 #   lan         fakelan, a hermetic LAN with DHCP and DNS
 #   lan-e1000e  the same on an e1000e
 #

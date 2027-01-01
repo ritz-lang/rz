@@ -1,9 +1,11 @@
 # rdb_abi.stub: the engine against a scripted debugger and a fake program.
 #
 # FakeLink plays the debugger's bytes from a script and records what the
-# stub sends; when the script runs out it sends `k`, so a test never waits.
+# stub sends; when the script runs out it sends `k`, so a test never waits,
+# or gives up when it has no patience left.
 # FakeTarget is 256 bytes of program at CODE_BASE and a register set.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -22,14 +24,21 @@ struct FakeLink
     script: String
     at: i64
     sent: String
+    gives_up: bool              # None, not `k`, when the script runs out
+    found: i64                  # how often the stub reported a debugger
 
 impl Link for FakeLink
-    fn read_byte(self: @&FakeLink) -> u8
+    fn read_byte(self: @&FakeLink) -> Option<u8>
         if self.at >= self.script.len()
+            if self.gives_up
+                return None
             push_packet(@&self.script, "k")
         let b: u8 = self.script.get(self.at)
         self.at += 1
-        b
+        Some(b)
+
+    fn debugger_found(self: @&FakeLink)
+        self.found += 1
 
     fn write(self: @&FakeLink, bytes: [u8])
         self.sent.push_bytes(bytes)
@@ -72,14 +81,20 @@ fn push_packet(script: @&String, payload: StrView)
 
 # A debugger that sends each of `payloads`, acking nothing.
 fn debugger(payloads: [StrView]) -> FakeLink
-    var link = FakeLink { script: string_new(), at: 0, sent: string_new() }
+    var link = FakeLink { script: string_new(), at: 0, sent: string_new(), gives_up: false, found: 0 }
     for p in payloads
         push_packet(@&link.script, p)
     link
 
 # A debugger that sends nothing: it waits for a stop reply.
 fn listener() -> FakeLink
-    FakeLink { script: string_new(), at: 0, sent: string_new() }
+    FakeLink { script: string_new(), at: 0, sent: string_new(), gives_up: false, found: 0 }
+
+# A line that carries `payloads` and then nothing, for ever.
+fn silent_after(payloads: [StrView]) -> FakeLink
+    var link = debugger(payloads)
+    link.gives_up = true
+    link
 
 # A program whose code bytes are 0x90 (NOP) and which is stopped at `rip`.
 fn program(rip: u64) -> FakeTarget
@@ -277,7 +292,7 @@ fn test_stub_answers_the_connect_queries_and_refuses_the_rest() -> i32
 
 [[test]]
 fn test_stub_nacks_a_bad_checksum_and_resends_on_a_nack() -> i32
-    var link = FakeLink { script: string_new(), at: 0, sent: string_new() }
+    var link = FakeLink { script: string_new(), at: 0, sent: string_new(), gives_up: false, found: 0 }
     link.script.push_str("$g#00-")
     push_packet(@&link.script, "c")
     var target = program(CODE_BASE)
@@ -317,4 +332,45 @@ fn test_stub_exited_drops_every_breakpoint() -> i32
     stub_insert(@&stub, @&target)
     stub_exited(@&stub, @&link, 0)
     assert stub.breakpoint_count() == 0, "nothing left for the next program"
+    0
+
+[[test]]
+fn test_stub_abandons_a_program_no_debugger_answers_for() -> i32
+    var link = listener()
+    link.gives_up = true
+    var target = program(CODE_BASE + 0x11)
+    var stub = Stub.new()
+    assert stub.add_breakpoint(CODE_BASE + 0x10, true).is_ok(), "the entry stop"
+    assert stub.add_breakpoint(CODE_BASE + 0x20, false).is_ok(), "another"
+    stub_insert(@&stub, @&target)
+    assert stub_trap(@&stub, @&link, @&target, Trap.Breakpoint) == Resume.Abandoned
+    assert transcript(@link).eq("$S05#b8"), "the stop was reported, once"
+    assert stub.breakpoint_count() == 0 and target.code[0x20] == 0x90, "no breakpoint left"
+    assert not stub.has_debugger() and link.found == 0, "nobody was there"
+    0
+
+# The stub's own stop report echoed back, a request nobody serves and one
+# that does not parse: none of them is a debugger.
+[[test]]
+fn test_stub_takes_no_noise_for_a_debugger() -> i32
+    let noise: []StrView = ["S05", "vCont?", "m,", ""]
+    var link = silent_after(@noise)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Abandoned
+    assert link.found == 0, "never reported as found"
+    0
+
+[[test]]
+fn test_stub_reports_the_debugger_at_its_first_request_only() -> i32
+    let script: []StrView = ["vCont?", "?", "g", "s"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Step
+    assert stub.has_debugger() and link.found == 1, "found at `?`"
+    let more: []StrView = ["c"]
+    var again = debugger(@more)
+    assert stub_trap(@&stub, @&again, @&target, Trap.Step) == Resume.Continue
+    assert again.found == 0, "known since the first stop"
     0

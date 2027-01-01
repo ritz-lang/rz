@@ -13,7 +13,7 @@ this page does not name.
 
 | Suite | Machine (`suite_machine.sh`) | Tests (`projects/indium/suites/`) |
 |---|---|---|
-| `smoke`, `core`, `crash` | default: KVM, 2 CPUs | the runner's own, the core tools, a panic and the resume after it |
+| `smoke`, `core`, `crash` | default: KVM, 2 CPUs, a COM2 with nobody on it | the runner's own, the core tools, a panic and the resume after it |
 | `lx` | TCG on a CPU with SVM, 6 CPUs, a storage disk of 50 requests a second, kernel word `vm-test` | the kernel's vm self-tests (`lx/boot`), then a static ELF, BusyBox, a job-controlled shell, threads, file I/O and page faults on the slow disk beside other work, the native file calls under it, container calls, the caps, an island, four vCPUs at once, hosted Ritz tests against Linux's results |
 | `lx-alpine` | the same | Alpine's python, apk and tcc, and Ubuntu's Rust ls and cat and GNU cp. In no gate: its packages and image are fetched |
 | `prismd` | q35, a 1600x900 display, virtio keyboard and tablet, HD Audio to a wav | jamz (an MP3, a WAV + FLAC playlist), jamz-window, imgview, richtext and vidz, each prismd's one client |
@@ -39,7 +39,7 @@ their order. Results, reruns and logs are `boot_suite.py`'s.
 |---|---|---|
 | `console` | no network | the shell session, ritz1 and ritz-lsp, the toolchain, the compiler sources, `reboot` |
 | `net` | virtio-net on QEMU's user network, `sshd=on` | dig, resolvd, resolve, tempest, grab, rperf, sshd, deckard over HTTP(S) and over ssh, `exit` |
-| `net-e1000e` | an e1000e | the link coming up, dig, resolvd |
+| `net-e1000e` | an e1000e, a COM2 with nobody on it | the link coming up, dig, resolvd, a traced program with no debugger |
 | `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end |
 | `lan-e1000e` | an e1000e on fakelan | DNS end to end |
 

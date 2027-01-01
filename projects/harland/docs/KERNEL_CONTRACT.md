@@ -196,11 +196,19 @@ fn sys_spawn_traced(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 
 - As SYS_SPAWN_IO, with the child handed to the kernel's debug stub
   (`projects/rdb/DESIGN.md`). Each time the child stops, the stub serves the
-  debugger with interrupts off until it resumes the child. One program is
-  traced at a time.
-- **Returns**: as SYS_SPAWN_IO, and with nothing started: ENODEV on a machine
-  with no COM2, EAGAIN while another program is traced, EINVAL for
-  SPAWN_SERVICE and SPAWN_STOPPED.
+  debugger with interrupts off until it resumes the child, and the rest of the
+  machine waits. One program is traced at a time.
+- The caller needs TRACE on the root job: what stops is the machine, not
+  one job. init and the `mode=shell` console shell hold it; a login
+  session holds TRACE on its own job only.
+- At the first stop a debugger has 5 s to send a request the stub serves. If
+  none comes the child is killed, the stub is free again and the kernel logs
+  `[rdb] no debugger on COM2`. After that first request there is no limit: a
+  debugger that disappears later still holds the machine, until it is back on
+  the line. Only a holder of TRACE on the root job can bring that about.
+- **Returns**: as SYS_SPAWN_IO, and with nothing started: EPERM without TRACE
+  on the root job, ENODEV on a machine with no COM2, EAGAIN while another
+  program is traced, EINVAL for SPAWN_SERVICE and SPAWN_STOPPED.
 
 #### SYS_SPAWN_START (0x213)
 

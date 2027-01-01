@@ -3,7 +3,8 @@
 # Sourced by boot_suite.sh. One boot is one machine, so every suite of a
 # step has the same one:
 #
-#   default   KVM where it works, 2 CPUs, 2 GiB: any suite not named below
+#   default   KVM where it works, 2 CPUs, 2 GiB, and a COM2 with nobody on
+#             it: any suite not named below
 #   lx        TCG on a CPU with SVM and rdrand, 6 CPUs, 2 GiB, and a
 #             storage disk of 100 requests a second: lx's guests on
 #             harland's SVM backend. Suites lx and lx-alpine. With
@@ -86,7 +87,13 @@ suite_machine_args() {
                 -qmp "unix:$1/keys.qmp,server=on,wait=off"
             )
             ;;
-        *) MACHINE_ARGS=(-smp 2 -m 2G) ;;
+        *)
+            MACHINE_ARGS=(
+                -smp 2 -m 2G
+                -chardev null,id=debugger
+                -device isa-serial,chardev=debugger,iobase=0x2f8,irq=3
+            )
+            ;;
     esac
 }
 

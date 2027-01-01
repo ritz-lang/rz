@@ -43,10 +43,15 @@ const RESEND: StrView = "-"
 
 # The byte channel to the debugger.
 pub trait Link
-    # The next byte from the debugger; waits until one comes.
-    fn read_byte(self: @&Self) -> u8
-    # Send `bytes`, all of them, before returning.
+    # The next byte from the debugger; waits until one comes. None when the
+    # link gives up waiting, which it may only before debugger_found.
+    fn read_byte(self: @&Self) -> Option<u8>
+    # Send `bytes`, all of them, before returning. A link that has given up
+    # drops them.
     fn write(self: @&Self, bytes: [u8])
+    # A debugger has sent its first request: from now on wait for it, however
+    # long it takes.
+    fn debugger_found(self: @&Self)
 
 # Why a memory access failed.
 pub enum MemoryFault
@@ -74,6 +79,7 @@ pub enum Resume
     Step                # run one instruction, trap flag set
     Detach              # run it untraced from now on
     Kill                # end it
+    Abandoned           # no debugger ever answered: end it
 
 # Why a breakpoint could not be added.
 pub enum BreakError
@@ -91,6 +97,7 @@ pub struct Stub
     count: i64
     inserted: bool              # the INT3s are in the program's memory
     stepping_over: bool         # a continue is stepping off a breakpoint first
+    found: bool                 # a debugger has sent a request
     reader: PacketReader
     writer: PacketWriter
     last: [u8]                  # the last packet sent, for a `-`
@@ -99,7 +106,7 @@ pub struct Stub
 impl Stub
     pub fn new() -> Stub
         Stub {
-            count: 0, inserted: false, stepping_over: false,
+            count: 0, inserted: false, stepping_over: false, found: false,
             reader: PacketReader.new(), writer: PacketWriter.new()
         }
 
@@ -121,6 +128,10 @@ impl Stub
                 self.breaks[i] = self.breaks[self.count - 1]
                 self.count -= 1
             None => pass
+
+    # Whether a debugger has sent a request since the program was traced.
+    pub fn has_debugger(self: @Stub) -> bool
+        self.found
 
     # How many breakpoints are set.
     pub fn breakpoint_count(self: @Stub) -> i64
@@ -181,6 +192,7 @@ fn stub_withdraw<T: Target>(stub: @&Stub, target: @&T)
 
 # The program stopped for `trap`. Take the breakpoints out, report the stop
 # and serve the debugger until it resumes the program; what to do next.
+# Abandoned when the link gives up before a debugger has sent a request.
 # A stop on one of the stub's breakpoints moves rip back onto it.
 pub fn stub_trap<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T, trap: Trap) -> Resume
     stub_withdraw(stub, target)
@@ -210,7 +222,12 @@ fn stub_back_onto<T: Target>(stub: @&Stub, target: @&T)
 
 fn stub_serve<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T) -> Resume
     loop
-        match stub.reader.feed(link.read_byte())
+        let byte: u8 = match link.read_byte()
+            Some(b) => b
+            None =>
+                stub.clear()
+                return Resume.Abandoned
+        match stub.reader.feed(byte)
             Some(event) =>
                 match event
                     Inbound.Packet =>
@@ -227,7 +244,11 @@ fn stub_serve<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T) -> Resum
 # program; None when it was answered and the stub keeps serving.
 fn stub_handle<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T) -> Option<Resume>
     var regs: Regs = target.regs()
-    match parse_command(stub.reader.payload())
+    let command: Command = parse_command(stub.reader.payload())
+    if not stub.found and command.is_served()
+        stub.found = true
+        link.debugger_found()
+    match command
         Command.WhyStopped => stub.writer.push_text(STOP_REPLY)
         Command.ReadRegisters => push_regs(@&stub.writer, @regs)
         Command.ReadRegister(r) => stub.writer.push_hex_le(regs.get(r), r.width())

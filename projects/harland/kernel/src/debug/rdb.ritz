@@ -4,8 +4,10 @@
 # instruction, on a temporary breakpoint at its entry. Each later stop (an
 # INT3, a finished single step) comes here from the exception handler, and
 # rdb_abi's engine (stub.ritz) talks to the debugger on COM2, polled, with
-# interrupts off, until the debugger resumes the program. The protocol is
-# GDB's remote protocol; ../../../../rdb/DESIGN.md is the design.
+# interrupts off, until the debugger resumes the program. The whole machine
+# waits meanwhile, so at the first stop a debugger has DEBUGGER_WAIT_US to send
+# a request, or the program is killed. The protocol is GDB's remote protocol;
+# ../../../../rdb/DESIGN.md is the design.
 #
 # One program is traced at a time. The stub's state is a kernel global
 # because a trap arrives with nothing but the frame: the exception handler
@@ -16,7 +18,10 @@ import mm.pmm { PAGE_SIZE }
 import mm.vmm { phys_to_virt, vmm_own_page, vmm_virt_to_phys }
 import arch.x86_64.exceptions { InterruptFrame }
 import boot_abi.portio { outb, inb, cpu_pause }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import klog { klog, klog_udec }
 import serial { uart_probe }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import rdb_abi.regs { Regs }
 import rdb_abi.stub { Link, Target, MemoryFault, Trap, Resume, Stub, stub_trap, stub_insert, stub_exited }
@@ -48,6 +53,9 @@ const RFLAGS_TF: u64 = 0x100
 # the rest stay the kernel's.
 const RFLAGS_USER_MASK: u64 = 0x0DD5
 
+# How long the machine waits for a debugger's first request.
+const DEBUGGER_WAIT_US: u64 = 5_000_000
+
 const IN_PAGE_MASK: u64 = 0xFFF       # an address's offset in its page
 
 # Why a program could not be traced.
@@ -62,6 +70,7 @@ var rdb_traced_bias: u64 = 0        # its image's load offset (qOffsets)
 # A 16550 at `base`, polled.
 struct Uart
     base: u16
+    give_up_at: Option<u64>     # the TSC deadline for a debugger; None once there is one
 
 impl Uart
     # 8N1, FIFOs on, no interrupts: the stub polls.
@@ -74,17 +83,31 @@ impl Uart
         outb(self.base + UART_FCR, FCR_ENABLE_CLEAR)
         outb(self.base + UART_MCR, MCR_DTR_RTS)
 
-impl Link for Uart
-    fn read_byte(self: @&Uart) -> u8
-        while (inb(self.base + UART_LSR) & LSR_DATA_READY) == 0
+    # Wait for `status` in the line status. False once the deadline has
+    # passed, whatever the line says: noise buys no time.
+    fn wait_for(self: @Uart, status: u8) -> bool
+        loop
+            match self.give_up_at
+                Some(deadline) =>
+                    if deadline_passed(deadline)
+                        return false
+                None => pass
+            if (inb(self.base + UART_LSR) & status) != 0
+                return true
             cpu_pause()
-        inb(self.base + UART_DATA)
+
+impl Link for Uart
+    fn read_byte(self: @&Uart) -> Option<u8>
+        if self.wait_for(LSR_DATA_READY) then Some(inb(self.base + UART_DATA)) else None
 
     fn write(self: @&Uart, bytes: [u8])
         for b in bytes
-            while (inb(self.base + UART_LSR) & LSR_THR_EMPTY) == 0
-                cpu_pause()
+            if not self.wait_for(LSR_THR_EMPTY)
+                return
             outb(self.base + UART_DATA, b)
+
+    fn debugger_found(self: @&Uart)
+        self.give_up_at = None
 
 # The traced program, stopped: its registers are the trap frame, its memory
 # the current page table's user half.
@@ -207,7 +230,7 @@ fn copy_frame(page: u64, dir: Copy) -> Result<u64, MemoryFault>
 pub fn rdb_line_init()
     rdb_line_found = uart_probe(COM2_BASE)
     if rdb_line_found
-        let line = Uart { base: COM2_BASE }
+        let line = Uart { base: COM2_BASE, give_up_at: None }
         line.init()
 
 # Whether the machine has the debugger's line. Without it no program may be
@@ -215,6 +238,13 @@ pub fn rdb_line_init()
 # read it with interrupts off and never return.
 pub fn rdb_line_present() -> bool
     rdb_line_found
+
+# The debugger's line for a stop or an exit: patient once a debugger has
+# sent a request.
+fn rdb_line() -> Uart
+    if rdb_stub.has_debugger()
+        return Uart { base: COM2_BASE, give_up_at: None }
+    Uart { base: COM2_BASE, give_up_at: Some(deadline_after_us(DEBUGGER_WAIT_US)) }
 
 # Whether a program is traced now.
 pub fn rdb_tracing() -> bool
@@ -249,34 +279,45 @@ pub fn rdb_forget(pid: u64)
 pub fn rdb_exited(pid: u64, code: i32)
     if pid == 0 or pid != rdb_traced_pid
         return
-    var line = Uart { base: COM2_BASE }
+    var line = rdb_line()
     stub_exited(@&rdb_stub, @&line, code)
     rdb_traced_pid = 0
 
-# A CPU exception at CPL 3 in program `pid`. True when it was a stop of the
-# traced program, served: the frame then holds what the debugger left and
-# the trap flag it asked for. Resume.Kill is the caller's to carry out, so
-# it is reported as false: the handler kills the program as for any fault.
-pub fn rdb_trap(frame: *InterruptFrame, pid: u64) -> bool
+# What rdb_trap made of an exception.
+pub enum Served
+    NotOurs             # no stop of the traced program: the handler's own
+    Resumed             # the frame holds what the debugger left: return to it
+    Ended               # the program is to be killed, and is traced no more
+
+# A CPU exception at CPL 3 in program `pid`. A stop of the traced program is
+# served here, and a resumed program's frame has the trap flag the debugger
+# asked for.
+pub fn rdb_trap(frame: *InterruptFrame, pid: u64) -> Served
     if pid == 0 or pid != rdb_traced_pid
-        return false
+        return Served.NotOurs
     let trap: Trap = match frame.vector
         VECTOR_BREAKPOINT => Trap.Breakpoint
         VECTOR_DEBUG => Trap.Step
-        _ => return false
-    var line = Uart { base: COM2_BASE }
+        _ => return Served.NotOurs
+    var line = rdb_line()
     var target = TrapTarget { frame: frame, bias: rdb_traced_bias }
     match stub_trap(@&rdb_stub, @&line, @&target, trap)
         Resume.Continue =>
             frame.rflags = frame.rflags & ~RFLAGS_TF
-            true
+            Served.Resumed
         Resume.Step =>
             frame.rflags = frame.rflags | RFLAGS_TF
-            true
+            Served.Resumed
         Resume.Detach =>
             frame.rflags = frame.rflags & ~RFLAGS_TF
             rdb_traced_pid = 0
-            true
+            Served.Resumed
         Resume.Kill =>
             rdb_traced_pid = 0
-            false
+            Served.Ended
+        Resume.Abandoned =>
+            rdb_traced_pid = 0
+            klog("[rdb] no debugger on COM2: killing pid ")
+            klog_udec(pid)
+            klog("\n")
+            Served.Ended

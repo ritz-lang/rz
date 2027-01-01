@@ -112,6 +112,31 @@ def play_shell(guest: Guest, _host: Host) -> None:
     guest.failed += fails
 
 
+# The wait the kernel gives a debugger (kernel/src/debug/rdb.ritz), and what a
+# loaded host may add to it.
+DEBUGGER_WAIT_SECS = 5
+DEBUGGER_WAIT_MAX_SECS = 60
+
+
+def play_silent_debugger(guest: Guest, _host: Host) -> None:
+    """COM2 is there and nobody answers on it: the traced program is killed
+    and the machine goes on, as often as it is asked."""
+    killed = re.compile(r"\[rdb\] no debugger on COM2: killing pid \d+")
+    for turn in ("first", "second"):
+        seen = len(guest.con.seen)
+        start = time.monotonic()
+        out = guest.typed("trace /test/hello; echo trace=$?", DEBUGGER_WAIT_MAX_SECS)
+        took = time.monotonic() - start
+        said = guest.con.seen[seen:].decode(errors="replace")
+        guest.verdict("trace=131" in said and "Hello, Harland!" not in said,
+                      f"{turn} trace: the program is killed before it runs", out.decode(errors="replace"))
+        guest.verdict(killed.search(said) is not None, f"{turn} trace: the kernel logs why", said)
+        guest.verdict(took >= DEBUGGER_WAIT_SECS - 1, f"{turn} trace: a debugger had its time",
+                      f"{took:.1f}s")
+    guest.run("/test/hello", "the machine runs programs as before",
+              lambda ls: any("Hello, Harland!" in line for line in ls))
+
+
 def play_reboot(guest: Guest, _host: Host) -> None:
     guest.failed += shell_session.reboot_session(guest.con, guest.proc, guest.timeout)
 
@@ -294,9 +319,11 @@ NICS = {
 @dataclass(frozen=True)
 class Suite:
     """One machine and the tests it runs, in order. No `nic`: a machine
-    whose NIC no driver takes, so no network service runs."""
+    whose NIC no driver takes, so no network service runs. `com2`: a second
+    serial port with nobody on it."""
     tests: tuple[Test, ...]
     nic: str | None = None
+    com2: bool = False
     words: str = "mode=shell services-log=console"
 
 
@@ -323,10 +350,11 @@ SUITES: dict[str, Suite] = {
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),
     )),
-    "net-e1000e": Suite(nic="e1000e", tests=(
+    "net-e1000e": Suite(nic="e1000e", com2=True, tests=(
         Test("link-up", play_link_up),
         Test("dig", play_dig, (fixtures.dns,)),
         Test("resolvd", play_resolvd, (fixtures.dns,)),
+        Test("silent-debugger", play_silent_debugger),
     )),
     # dns-acceptance changes the lease's server, so it is last.
     "lan": Suite(nic="virtio", tests=(
@@ -390,6 +418,9 @@ def machine(image: Image, suite: Suite, host: Host) -> list[str]:
                  "intel-iommu,intremap=on,eim=on"]
         disk += ",disable-legacy=on"
         net = ["-device", NICS[nic], "-netdev", host.netdev]
+    if suite.com2:
+        net += ["-chardev", "null,id=debugger",
+                "-device", "isa-serial,chardev=debugger,iobase=0x2f8,irq=3"]
     argv = [*base, *image.accel, "-smp", "4", "-m", "2G", "-display", "none", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={image.ovmf}"]
     if image.ovmf_vars is not None:
