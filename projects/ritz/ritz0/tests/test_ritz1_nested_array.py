@@ -1513,6 +1513,44 @@ pub fn main() -> i32
         return 2
     return h[1][2] + (b.v[1][2] as i32) + c.v[1][0].a + k[0][1] + 17
 """,
+    # A variant's payload, a struct variant's field, an Option's payload.
+    "enum_tuple_payload": """\
+enum E
+    A([2][3]u8)
+    B(i32)
+
+fn get(e: E) -> i32
+    match e
+        A(g) => g[1][2] as i32
+        B(x) => x
+
+pub fn main() -> i32
+    return get(E.B(36)) + get(E.A([ [1, 2, 3], [4, 5, 6] ]))
+""",
+    "enum_struct_payload": """\
+enum E
+    A
+        g: [2][3]u8
+    B(i32)
+
+pub fn main() -> i32
+    let e: E = E.A { g: [ [1, 2, 3], [4, 5, 42] ] }
+    match e
+        A(g) => g[1][2] as i32
+        B(x) => x
+""",
+    "option_payload": """\
+struct S
+    x: i64
+
+fn mk() -> Option<[2][2]S>
+    Some([ [S { x: 1 }, S { x: 2 }], [S { x: 42 }, S { x: 4 }] ])
+
+pub fn main() -> i32
+    match mk()
+        Some(g) => g[1][0].x as i32
+        None => 1
+""",
 }
 
 
@@ -1609,48 +1647,6 @@ pub fn main() -> i32
     let c = *p
     return c[0][1].x
 """, ":11:", "moves its move-only elements out from behind the pointer"),
-    # Field_new keeps an N-D shape now, but an enum payload
-    # binding has no N-D lowering (`A(g) => g[1][2]` loaded the payload as
-    # an i64 and indexed it as a byte pointer), so both payload forms stay
-    # located errors.
-    "enum_tuple_payload": ("""\
-enum E
-    A([2][3]u8)
-    B(i32)
-
-fn get(e: E) -> i32
-    match e
-        A(g) => return g[1][2] as i32
-        B(x) => return x
-    return 0
-
-pub fn main() -> i32
-    return get(E.B(42))
-""", ":2:", "multi-dimensional array type is not supported as an enum variant payload"),
-    "enum_struct_payload": ("""\
-enum E
-    A
-        g: [2][3]u8
-    B(i32)
-
-pub fn main() -> i32
-    let e: E = E.B(1)
-    return 0
-""", ":2:", "multi-dimensional array type is not supported as an enum variant payload"),
-    # open #7514: nor has an Option's or Result's.  A literal would be stored
-    # as the addresses of its rows, and the drop glue would drop those.
-    "option_payload": ("""\
-struct S
-    x: i64
-
-fn mk() -> Option<[2][2]S>
-    Some([ [S { x: 1 }, S { x: 2 }], [S { x: 3 }, S { x: 4 }] ])
-
-pub fn main() -> i32
-    match mk()
-        Some(_) => 0
-        None => 1
-""", ":5:", "multi-dimensional array type is not supported as an Option or Result payload"),
     # A row of a struct field is no more a value than a row
     # of a local.
     "field_row_as_value": ("""\

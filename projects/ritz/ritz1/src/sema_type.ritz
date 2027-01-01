@@ -434,11 +434,11 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
                 None => sema_arr_ty(@lt, la.elem.kind, la.elem.name, null)
             return sema_arr_elem(@lt, t)
         None => pass
-    # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field `rows: [N]*[M]T`.
-    match sx_field_pointed_array(sm, b)
+    # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field or local `[K]*[N]..T`.
+    match sx_elem_pointed_array(sm, b)
         Some(arr) =>
             var fa: SemaTy
-            sema_arr_ty(@fa, arr.elem.kind, arr.elem.name, null)
+            sema_arr_ty(@fa, arr.elem.kind, arr.elem.name, tr_shape(arr).unwrap_or(null))
             return sema_arr_elem(@fa, t)
         None => pass
     if b.kind == ExprKind.Ident
@@ -547,9 +547,23 @@ fn sx_written_root_tref(sm: @&Sema, root: *Expr, derefs: i32) -> Option<*TypeRef
     sx_held_tref(sm, root)
 
 # The slot of `e`, a full-rank `(*r)[i][j]..` through a local's written
-# `**[N][M]..T` plane: an f32 / f64 leaf its own, an integer the i64 the
-# emitter widens it to, as for any plane.  None for any other index.
+# `**[N][M]..T` plane, or `a[k][i][j]..` of a `[K]*[N][M]..T`: an f32 / f64
+# leaf its own, an integer the i64 the emitter widens it to, as for any plane.
+# None for any other index.
 fn sx_written_plane_leaf(sm: @&Sema, e: *Expr) -> Option<TypeKind>
+    let nd: NdIndex = sx_written_plane(sm, e)?
+    let sh: *ArrayShape = nd.shape
+    if nd.depth != sh.rank
+        return None
+    if sh.leaf_type == TypeKind.F32 or sh.leaf_type == TypeKind.F64
+        return Some(sh.leaf_type)
+    if ty_is_int(sh.leaf_type)
+        return Some(TypeKind.I64)
+    None
+
+# The plane the index chain `e` reads through, and how many of its indices
+# apply to it.
+fn sx_written_plane(sm: @&Sema, e: *Expr) -> Option<NdIndex>
     var root: *Expr = e
     var depth: i32 = 0
     while root.kind == ExprKind.Index and root.left != null
@@ -557,15 +571,10 @@ fn sx_written_plane_leaf(sm: @&Sema, e: *Expr) -> Option<TypeKind>
             return None
         root = root.left
         depth += 1
-    let plane: *TypeRef = sx_local_written_array(sm, root)?
-    let sh: *ArrayShape = tr_shape(plane)?
-    if depth != sh.rank
-        return None
-    if sh.leaf_type == TypeKind.F32 or sh.leaf_type == TypeKind.F64
-        return Some(sh.leaf_type)
-    if ty_is_int(sh.leaf_type)
-        return Some(TypeKind.I64)
-    None
+        match sx_elem_pointed_array(sm, root)
+            Some(plane) => return Some(NdIndex { shape: tr_shape(plane)?, depth: depth })
+            None => pass
+    Some(NdIndex { shape: tr_shape(sx_local_written_array(sm, root)?)?, depth: depth })
 
 # `t` is a pointer or reference with a pointee to read through.
 fn sx_tref_indirects(t: *TypeRef) -> bool
@@ -598,23 +607,25 @@ pub fn cast_ptr_ptr_tref(x: *Expr) -> Option<*TypeRef>
         return None
     nonnull(pa.param_ty)
 
-# The `[M]T` that `b`, `h.rows[i]` or `*h.rows[i]` of a field
-# `rows: [N]*[M]T`, points at, from the field's type as written (the
-# emitter's field_element_array_view).  None for any other base.
-fn sx_field_pointed_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
+# The `[N]..T` that `b`, an element `h.rows[i]` / `*h.rows[i]` of a field or
+# local `rows: [K]*[N]..T`, points at, from that type as written (the
+# emitter's element_array_view and elem_plane_ptr_shape).  None for any other.
+fn sx_elem_pointed_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
     var x: *Expr = b
     if x.kind == ExprKind.Unary and x.op == OpKind.Deref and x.operand != null
         x = x.operand
-    if x.kind != ExprKind.Index or x.left == null or x.left.kind != ExprKind.Member
+    if x.kind != ExprKind.Index or x.left == null
         return None
     if x.right != null and x.right.kind == ExprKind.Range
         return None
-    let f: *StructField = sx_member_field(sm, x.left)?
-    let tr: *TypeRef = f.field_ty
-    if tr == null or tr.kind != TypeKind.Array or tr.elem == null or tr.elem.kind != TypeKind.Ptr
+    let tr: *TypeRef = match x.left.kind
+        ExprKind.Ident => sema_find_local(sm, x.left.ident)?.tref?
+        ExprKind.Member => nonnull(sx_member_field(sm, x.left)?.field_ty)?
+        _ => return None
+    if tr.kind != TypeKind.Array or tr.elem == null or tr.elem.kind != TypeKind.Ptr
         return None
-    let arr: *TypeRef = tr.elem.pointee
-    if arr == null or arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
+    let arr: *TypeRef = nonnull(tr.elem.pointee)?
+    if arr.kind != TypeKind.Array or arr.elem == null
         return None
     Some(arr)
 

@@ -124,6 +124,10 @@ const ND_SHAPE_MISMATCH: StrView = "multi-dimensional array initializer's shape 
 # path stored an ADDRESS into the field.
 fn emit_array_field_copy_from(s: @&EmitterState, field_ptr: i32, field: *StructField, value: *Expr,
                               reach: OwnReach)
+    let branches: bool = value.kind == ExprKind.If or value.kind == ExprKind.Match
+    if field.array_shape != null and (branches or value.kind == ExprKind.Try)
+        emit_nd_array_field_from_arms(s, field_ptr, field, value, reach)
+        return
     var src_ptr: i32 = -1
     var src_size: i32 = -1
     var src_et: TypeKind = TypeKind.Void
@@ -241,6 +245,17 @@ pub fn emit_nd_array_init_copy(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape,
                 emit_call_array_store(s, value, cra, dst_ptr)
                 return true
         None => pass
+    # `x?`, the payload in the carrier's spill.
+    match try_array_payload(s, value)
+        Some(tap) =>
+            if tap.shape == null or not array_shapes_match(tap.shape, sh)
+                s.emit_ir_error_sv(value.span, ND_SHAPE_MISMATCH)
+                return true
+            match emit_try_array_ptr(s, value)
+                Some(pay) => emit_nd_plane_copy(s, sh, 0, dst_ptr, pay)
+                None => pass   # refused, located
+            return true
+        None => pass
     # `*p`, the whole array behind a `*[N][M]..T` (deref_nd_shape).
     match whole_deref_shape(s, value)
         Some(deref_sh) =>
@@ -290,14 +305,20 @@ pub fn emit_nd_array_init_copy(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape,
 # of shape `sh`, for a by-value param or a return; or a nested
 # literal or fill (`sz<[2][2]i64>([ [1, 2], [3, 4] ])`), written straight into
 # the slot as a local's initialiser is (emit_nd_array_init_into checks every
-# dimension's count).  Anything else is no value of that type: a located error.
-pub fn emit_nd_array_value_into(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape, value: *Expr)
+# dimension's count); or an `if` / `match` whose arms are such values.
+# Anything else is no value of that type: a located error.
+pub fn emit_nd_array_value_into_impl(s: @&EmitterState, dst_ptr: i32, sh: *ArrayShape, value: *Expr)
     if emit_nd_array_init_copy(s, dst_ptr, sh, value)
         return
-    if value.kind == ExprKind.ArrayLit or value.kind == ExprKind.ArrayFill
-        emit_nd_array_init_into(s, sh, 0, dst_ptr, value)
-        return
-    s.emit_nd_error_sv(value.span.line, value.span.col, "this value is not a multi-dimensional array of that shape")
+    match value.kind
+        ExprKind.ArrayLit | ExprKind.ArrayFill =>
+            emit_nd_array_init_into(s, sh, 0, dst_ptr, value)
+        ExprKind.If | ExprKind.Match =>
+            var into: ArrayInto = ArrayInto { ptr: dst_ptr, size: sh.dims[0], et: TypeKind.Array,
+                                              name: no_name(), shape: sh }
+            emit_array_arms_into(s, @into, value)
+        _ =>
+            s.emit_nd_error_sv(value.span.line, value.span.col, "this value is not a multi-dimensional array of that shape")
 
 # LARB R39: write the initialiser `e` into the dimension-`d`
 # plane of `sh` at `ptr`, the whole N-D local at d == 0.  Each level is a
@@ -369,10 +390,10 @@ pub fn emit_nd_array_init_into(s: @&EmitterState, sh: *ArrayShape, d: i32, ptr: 
 # be any `[N x T]`: `*p = a`, `G = a` and a by-value argument come here too.
 pub fn emit_array_local_whole_assign_impl(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, value: *Expr)
     match value.kind
-        ExprKind.If =>
-            emit_array_if_into(s, dst_ptr, dst_size, dst_et, dst_name, value)
-        ExprKind.Match =>
-            emit_array_match_into(s, dst_ptr, dst_size, dst_et, dst_name, value.left, value.args as *MatchArm, value.span)
+        ExprKind.If | ExprKind.Match =>
+            var into: ArrayInto = ArrayInto { ptr: dst_ptr, size: dst_size, et: dst_et,
+                                              name: dst_name, shape: null }
+            emit_array_arms_into(s, @into, value)
         ExprKind.ArrayFill =>
             if array_len_matches(s, value, array_literal_len(value), dst_size, "array literal length does not match the local array's length")
                 emit_array_fill_into(s, dst_ptr, dst_size, dst_et, dst_name, value.left)
@@ -461,11 +482,18 @@ fn array_len_matches(s: @&EmitterState, value: *Expr, n: i32, want: i32, msg: St
     s.emit_ir_error_sv(value.span, msg)
     false
 
+# The `if` or `match` `value` of whole arrays stored at `into`.
+fn emit_array_arms_into(s: @&EmitterState, into: *ArrayInto, value: *Expr)
+    if value.kind == ExprKind.If
+        emit_array_if_into(s, into, value)
+    else
+        emit_array_match_into(s, into, value.left, value.args as *MatchArm, value.span)
+
 # `if c then a else b` (or the block form) as a whole `[N]T` value.
 # Each arm stores its own array at `dst_ptr`, held to N and T as any source is,
 # so no `[N x T]` phi is needed.  Before this the arms' i64s met in a phi: 8
 # bytes, or a type clang refused.  An arm that leaves (`return`) stores nothing.
-fn emit_array_if_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, value: *Expr)
+fn emit_array_if_into(s: @&EmitterState, into: *ArrayInto, value: *Expr)
     let then_arm: *MatchArm = value.args as *MatchArm
     let else_arm: *MatchArm = then_arm.next
     # Sema refused a valueless arm (if_arm_value.ritz).
@@ -475,44 +503,39 @@ fn emit_array_if_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: Ty
     let end_label: i32 = s.next_label()
     br_if(s, cond_i1, then_label, else_label)
     s.begin_block(then_label)
-    emit_array_arm_into(s, dst_ptr, dst_size, dst_et, dst_name, then_arm, end_label)
+    emit_array_arm_into(s, into, then_arm, end_label)
     s.begin_block(else_label)
-    emit_array_arm_into(s, dst_ptr, dst_size, dst_et, dst_name, else_arm, end_label)
+    emit_array_arm_into(s, into, else_arm, end_label)
     s.begin_block(end_label)
 
 # a `match` of whole arrays (an ExprKind.Match value or a StmtKind.Match
 # tail) stored at `dst_ptr`: emit_match's own dispatch, each arm storing its
 # array there (emit_match_into).
-pub fn emit_array_match_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan)
-    var into: ArrayInto
-    into.ptr = dst_ptr
-    into.size = dst_size
-    into.et = dst_et
-    into.name = dst_name
-    emit_match_into(s, scrutinee, arms, span, @into)
+pub fn emit_array_match_into(s: @&EmitterState, into: *ArrayInto, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan)
+    emit_match_into(s, scrutinee, arms, span, into)
 
 # an `if` / `else` STATEMENT whose arms end in a whole `[N]T`, the
 # tail of a `-> [N]T` fn: as emit_array_if_into, with each block's last
 # statement its value.  A nested `if` / `else` there is a value too.
-pub fn emit_array_stmt_if_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, st: *Stmt)
+pub fn emit_array_stmt_if_into(s: @&EmitterState, into: *ArrayInto, st: *Stmt)
     let cond_i1: i32 = emit_cond(s, st.if_cond)
     let then_label: i32 = s.next_label()
     let else_label: i32 = s.next_label()
     let end_label: i32 = s.next_label()
     br_if(s, cond_i1, then_label, else_label)
     s.begin_block(then_label)
-    emit_array_block_into(s, dst_ptr, dst_size, dst_et, dst_name, st.if_then, end_label)
+    emit_array_block_into(s, into, st.if_then, end_label)
     s.begin_block(else_label)
-    emit_array_block_into(s, dst_ptr, dst_size, dst_et, dst_name, st.if_else, end_label)
+    emit_array_block_into(s, into, st.if_else, end_label)
     s.begin_block(end_label)
 
 # A block whose last statement is the array: an expression, an `if` / `else`,
 # or a `match`.
 # Any other last statement (a `return`) is emitted as it is.
-fn emit_array_block_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, stmts: *Stmt, end_label: i32)
+fn emit_array_block_into(s: @&EmitterState, into: *ArrayInto, stmts: *Stmt, end_label: i32)
     var st: *Stmt = stmts
     while st != null
-        if st.next != null or not emit_array_tail_into(s, dst_ptr, dst_size, dst_et, dst_name, st)
+        if st.next != null or not emit_array_tail_into(s, into, st)
             emit_stmt(s, st, s.fcx.fn_ret_type)
             if st.kind == StmtKind.Return
                 s.begin_block(s.next_label())
@@ -522,26 +545,27 @@ fn emit_array_block_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et:
 
 # A block's last statement `st` stored at `dst_ptr` as its array value; false,
 # having emitted nothing, when it is no array value.
-fn emit_array_tail_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, st: *Stmt) -> bool
+fn emit_array_tail_into(s: @&EmitterState, into: *ArrayInto, st: *Stmt) -> bool
     match st.kind
         StmtKind.Expr =>
             own_arm_moves(s, st.expr)   # the value moves
-            emit_array_local_whole_assign(s, dst_ptr, dst_size, dst_et, dst_name, st.expr)
+            emit_array_value_into(s, into, st.expr)
         StmtKind.If =>
             if st.if_else == null
                 return false
-            emit_array_stmt_if_into(s, dst_ptr, dst_size, dst_et, dst_name, st)
+            emit_array_stmt_if_into(s, into, st)
         StmtKind.Match =>
-            emit_array_match_into(s, dst_ptr, dst_size, dst_et, dst_name, st.if_cond, st.if_then as *MatchArm, st.span)
+            own_stmt_moves(s, st)
+            emit_array_match_into(s, into, st.if_cond, st.if_then as *MatchArm, st.span)
         _ =>
             return false
     true
 
-fn emit_array_arm_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: TypeKind, dst_name: StrView, arm: *MatchArm, end_label: i32)
+fn emit_array_arm_into(s: @&EmitterState, into: *ArrayInto, arm: *MatchArm, end_label: i32)
     emit_match_arm_stmts(s, arm.body_stmts)
     if not arm.is_pass and arm.body != null
         own_arm_moves(s, arm.body)   # as emit_match_arm_body does
-        emit_array_local_whole_assign(s, dst_ptr, dst_size, dst_et, dst_name, arm.body)
+        emit_array_value_into(s, into, arm.body)
     br_to(s, end_label)
 
 # `x.f = [a, b, ..]` / `x.f = [v; N]` where `f` is an inline
@@ -588,6 +612,21 @@ pub fn emit_array_field_whole_assign(s: @&EmitterState, field_ptr: i32, field: *
     if reach == OwnReach.Ref
         own_drop_old_ref_field(s, field_ptr, field)
     emit_array_field_copy(s, field, tmp, field_ptr)
+
+# `h.g = v` for an N-D field and an `if`, `match` or `x?` `v`: built in a
+# temporary, so an arm that reads `h.g` reads it whole.
+fn emit_nd_array_field_from_arms(s: @&EmitterState, field_ptr: i32, field: *StructField,
+                                 value: *Expr, reach: OwnReach)
+    let sh: *ArrayShape = field.array_shape
+    let tmp: i32 = s.next_reg()
+    s.entry_alloca_reg_begin(tmp)
+    s.emit_array_shape_llvm(sh, 0)
+    format_into(s, "\n")
+    s.entry_alloca_reg_end()
+    emit_nd_array_value_into(s, tmp, sh, value)
+    if reach == OwnReach.Ref
+        own_drop_old_ref_field(s, field_ptr, field)
+    emit_nd_plane_copy(s, sh, 0, field_ptr, tmp)
 
 # `h.g = [ [a, b], .. ]` (or a fill) for an N-D field `g: [N][M]..T`: built
 # in a temporary of the field's type, every dimension's count checked, then
