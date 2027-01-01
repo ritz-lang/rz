@@ -11,7 +11,7 @@ import ritzlib.strview { StrView }
 import backend.scanout { Scanout }
 import session.desk { Session }
 import session.desk_paint { session_paint }
-import term.terminal { OutputSource, TerminalRead }
+import term.terminal { Burst, OutputSource, TerminalRead, read_burst }
 
 # How much one drain call ingests before returning to the caller to paint.
 pub const DRAIN_BUDGET: i64 = 65536
@@ -24,31 +24,26 @@ pub enum Drained
     Idle        # nothing was ready
     Ended       # the terminal closed
 
-# Read what `src` has ready into `s` through `buf`, without waiting, until
-# nothing more is ready or `budget` bytes have been fed. The caller paints
-# once afterwards, or, for Cut, once the rest of the write has come: a buffer
-# as large as the terminal's holds all it had, so a full last read means its
-# writer filled it and waits to write more. Ended only when the close came
+# Read what `src` has ready into `s` through `buf` until nothing more is
+# ready or `budget` bytes have been fed, waiting only as read_burst does, for
+# the rest of a cut write. The caller paints once afterwards, or, for Cut,
+# once the rest of the write has come. Ended only when the close came
 # before any byte, so the last burst is painted before the next call reports
 # it.
 pub fn drain<R: OutputSource>(s: @&Session, src: @&R, buf: Span<u8>, budget: i64) -> Drained
     if buf.len() == 0
         return Drained.Idle
-    var total: i64 = 0
-    var last: i64 = 0
+    var burst: Burst = Burst.new()
     loop
-        match src.read_output(buf)
-            TerminalRead.Bytes(n) =>
-                s.show_stream(StrView { ptr: buf.ptr, len: n })
-                total += n
-                last = n
+        match read_burst(@&burst, src, buf)
+            TerminalRead.Bytes(n) => s.show_stream(StrView { ptr: buf.ptr, len: n })
             TerminalRead.Idle =>
-                if total > 0 and last == buf.len()
-                    return Drained.Cut(total)
-                return fed_or(total, Drained.Idle)
-            TerminalRead.Ended => return fed_or(total, Drained.Ended)
-        if total >= budget
-            return Drained.Fed(total)
+                if burst.is_cut()
+                    return Drained.Cut(burst.total())
+                return fed_or(burst.total(), Drained.Idle)
+            TerminalRead.Ended => return fed_or(burst.total(), Drained.Ended)
+        if burst.total() >= budget
+            return Drained.Fed(burst.total())
 
 # Fed when `total` bytes went in, else `none`.
 fn fed_or(total: i64, none: Drained) -> Drained
@@ -129,7 +124,7 @@ impl BufferedSource
         self.at = 0
 
 impl OutputSource for BufferedSource
-    fn read_output(self: @&BufferedSource, buf: Span<u8>) -> TerminalRead
+    fn read_output(self: @&BufferedSource, buf: Span<u8>, _wait_ms: i32) -> TerminalRead
         let left: i64 = self.data.len() - self.at
         if left <= 0
             return TerminalRead.Idle
