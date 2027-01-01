@@ -5,6 +5,11 @@
 # and no terminal. A candidate is the name after the typed directory; the
 # matcher keeps that directory prefix for the text it returns, and a listing
 # shows the names alone, sorted, in columns that fit the terminal.
+#
+# The word is read as the shell reads it: a quoted or backslashed blank does
+# not end it, and names are matched against its text with the quoting taken
+# off. The text put back on the line is escaped with backslashes, as bash
+# does, so a name with a blank in it stays one word.
 
 import ritzlib.cmp { Ord, Ordering }
 import ritzlib.gvec { Vec, vec_new }
@@ -13,6 +18,8 @@ import ritzlib.sort { sort }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+
+import parse { escapable_in_double }
 
 # A name the word could complete to. `name` views the caller's list, which
 # must outlive the returned Action; every text the Action owns is a copy.
@@ -104,29 +111,125 @@ impl Listing
 pub enum Action
     NoMatch                    # no candidate starts with the stem
     Pending                    # ambiguous and the common prefix adds nothing
-    Replace                    # the word's replacement, with its trailing
-        text: String           # '/' (a directory) or ' ' (a file)
-    Extend                     # the common prefix's extra bytes, to append
-        suffix: String
+    Replace                    # the word's replacement, escaped, with its
+        text: String           # trailing '/' (a directory) or ' ' (a file)
+    Extend                     # the word's replacement, escaped: the names'
+        text: String           # common prefix, longer than the typed stem
     List                       # the matching names, sorted, a directory
         names: Listing         # with its '/'
 
-# The index where the word under `cursor` begins: just past the last space or
-# tab before it. A cursor past the end is the end, one before the start the
-# start.
+# The quoting in force at a byte of a word.
+enum Quoting
+    Bare
+    Single                     # inside '...'
+    Double                     # inside "..."
+
+# The index where the word under `cursor` begins: just past the last blank
+# before it that is neither quoted nor backslashed. A cursor past the end is
+# the end, one before the start the start.
 pub fn word_start(line: StrView, cursor: i64) -> i64
-    var cur: i64 = cursor
-    if cur > line.len
-        cur = line.len
-    if cur < 0
-        cur = 0
-    var i: i64 = cur
-    while i > 0
-        let c: u8 = line.get(i - 1)
-        if c == ' ' or c == '\t'
-            break
-        i = i - 1
-    i
+    var end: i64 = cursor
+    if end > line.len
+        end = line.len
+    var start: i64 = 0
+    var quoting: Quoting = Quoting.Bare
+    var i: i64 = 0
+    while i < end
+        let c: u8 = line.get(i)
+        match quoting
+            Quoting.Bare =>
+                if c == ' ' or c == '\t'
+                    start = i + 1
+                else if c == '\\'
+                    i += 1
+                else if c == '\''
+                    quoting = Quoting.Single
+                else if c == '"'
+                    quoting = Quoting.Double
+            Quoting.Single =>
+                if c == '\''
+                    quoting = Quoting.Bare
+            Quoting.Double =>
+                if c == '"'
+                    quoting = Quoting.Bare
+                else if c == '\\'
+                    i += 1
+        i += 1
+    start
+
+# The text of `raw`, a word as typed, with its quotes and backslashes taken
+# off as the shell takes them. A quote still open at the end is closed there.
+pub fn unquote_word(raw: StrView) -> String
+    var out: String = string_new()
+    var quoting: Quoting = Quoting.Bare
+    var i: i64 = 0
+    while i < raw.len
+        let c: u8 = raw.get(i)
+        let next: u8 = if i + 1 < raw.len then raw.get(i + 1) else 0
+        match quoting
+            Quoting.Bare =>
+                if c == '\\'
+                    if i + 1 < raw.len
+                        out.push(next)
+                    i += 1
+                else if c == '\''
+                    quoting = Quoting.Single
+                else if c == '"'
+                    quoting = Quoting.Double
+                else
+                    out.push(c)
+            Quoting.Single =>
+                if c == '\''
+                    quoting = Quoting.Bare
+                else
+                    out.push(c)
+            Quoting.Double =>
+                if c == '"'
+                    quoting = Quoting.Bare
+                else if c == '\\' and escapable_in_double(next)
+                    out.push(next)
+                    i += 1
+                else
+                    out.push(c)
+        i += 1
+    out
+
+# True for a byte that means something other than itself anywhere in an
+# unquoted word.
+fn needs_escape(c: u8) -> bool
+    match c
+        ' ' | '\t' | '\\' | '\'' | '"' | '$' | '`' | '|' | ';' | '&' | '<' | '>' | '(' | ')' => true
+        _ => false
+
+# How a word's leading '~' is put back on the line.
+pub enum Tilde
+    Expand                     # the word was typed with a bare '~': keep it
+    Literal                    # a '~' here is a name's own byte: escape it
+
+impl Tilde
+    fn escapes(self: Tilde) -> bool
+        match self
+            Tilde.Expand => false
+            Tilde.Literal => true
+
+# `text` as one word the shell reads back as `text`: each special byte
+# backslashed, a leading '#' too (it would start a comment), and a leading
+# '~' as `tilde` says. A newline or CR can't be backslashed (that joins
+# lines), so it is put in single quotes.
+pub fn escape_word(text: StrView, tilde: Tilde) -> String
+    var out: String = string_new()
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        if c == '\n' or c == '\r'
+            out.push('\'')
+            out.push(c)
+            out.push('\'')
+        else
+            let leads: bool = i == 0 and (c == '#' or (c == '~' and tilde.escapes()))
+            if leads or needs_escape(c)
+                out.push('\\')
+            out.push(c)
+    out
 
 # True when the word at `start` is the command: only blanks precede it.
 pub fn first_word(line: StrView, start: i64) -> bool
@@ -153,23 +256,32 @@ fn common_len(a: StrView, b: StrView) -> i64
         i = i + 1
     i
 
-# `dir` + `name` and the byte that starts what follows: '/' for a directory,
-# ' ' for a file or command.
-fn completion_text(dir: StrView, name: StrView, is_dir: bool) -> String
-    var out: String = string_new()
-    out.push_str(dir)
-    out.push_str(name)
+# `dir` + `name`, escaped as one word.
+fn escaped_path(dir: StrView, name: StrView, tilde: Tilde) -> String
+    var path: String = string_new()
+    path.push_str(dir)
+    path.push_str(name)
+    escape_word(path.as_view(), tilde)
+
+# `dir` + `name`, escaped, and the byte that starts what follows: '/' for a
+# directory, ' ' for a file or command.
+fn completion_text(dir: StrView, name: StrView, is_dir: bool, tilde: Tilde) -> String
+    var out: String = escaped_path(dir, name, tilde)
     if is_dir
         out.push('/')
     else
         out.push(' ')
     out
 
-# The Action for completing `word` over `candidates`. `repeat` says the
-# previous TAB left the word ambiguous, so a still-ambiguous word is listed
-# instead of paused on. The returned text is owned; the candidate views are
-# not kept.
-pub fn complete_word(word: StrView, candidates: Span<Candidate>, repeat: bool) -> Action
+# The Action for completing `raw`, the word as typed, over `candidates`,
+# which are matched against its unquoted text. `repeat` says the previous TAB
+# left the word ambiguous, so a still-ambiguous word is listed instead of
+# paused on. The returned text is owned and replaces all of `raw`; the
+# candidate views are not kept.
+pub fn complete_word(raw: StrView, candidates: Span<Candidate>, repeat: bool) -> Action
+    let unquoted: String = unquote_word(raw)
+    let word: StrView = unquoted.as_view()
+    let tilde: Tilde = if raw.starts_with("~") then Tilde.Expand else Tilde.Literal
     let dir_len: i64 = path_prefix_len(word)
     let dir: StrView = word.take(dir_len)
     let stem: StrView = word.skip(dir_len)
@@ -184,7 +296,7 @@ pub fn complete_word(word: StrView, candidates: Span<Candidate>, repeat: bool) -
         return Action.NoMatch
     if matches.len == 1
         let only: Candidate = matches.get(0)
-        return Action.Replace { text: completion_text(dir, only.name, only.is_dir) }
+        return Action.Replace { text: completion_text(dir, only.name, only.is_dir, tilde) }
 
     # More than one: the names' longest common prefix, which may be longer
     # than the typed stem.
@@ -193,9 +305,7 @@ pub fn complete_word(word: StrView, candidates: Span<Candidate>, repeat: bool) -
         let n: i64 = common_len(common, matches.get(i).name)
         common = common.take(n)
     if common.len > stem.len
-        var suffix: String = string_new()
-        suffix.push_str(common.skip(stem.len))
-        return Action.Extend { suffix: suffix }
+        return Action.Extend { text: escaped_path(dir, common, tilde) }
 
     if not repeat
         return Action.Pending
