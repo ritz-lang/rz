@@ -1,0 +1,95 @@
+# woken_read: whether the disk's interrupt ends the sleep of a driver that
+# waits for a read. The interrupt is armed before the disk hears of the
+# read, so the read's end raises one even on a disk that is done before the
+# driver sleeps; Disk.park() would find that read finished and not sleep.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import blockdrv.blk_hw { Wake }
+import blockdrv.disk {
+    Completion, DeviceFault, Disk, DiskQueue, RequestError, Slot, SubmitError, WaitError,
+}
+
+const SLEEP_MS: u64 = 1000
+const SLEEPS_MAX: i64 = 120
+# A disk that was polled can have interrupts on their way. They are over
+# once it is quiet this long.
+const QUIET_MS: u64 = 1
+const QUIET_TRIES: i64 = 100
+
+pub enum WokenError
+    NotIdle                          # a request is in flight, or the disk reports a fault
+    NoSlot
+    NeverQuiet
+    Submit(SubmitError)
+    Missed                           # the read finished, and a whole sleep later still no interrupt
+    Wait(WaitError)
+    Request(RequestError)
+
+impl WokenError
+    pub fn name(self: WokenError) -> StrView
+        match self
+            NotIdle => "the disk is not idle"
+            NoSlot => "an idle disk has no free slot"
+            NeverQuiet => "an idle disk keeps interrupting"
+            Submit(why) => why.name()
+            Missed => "the disk finished a read and no interrupt came"
+            Wait(why) => why.name()
+            Request(why) => why.name()
+
+# Read `bytes` at `sector` of an idle disk and sleep until its interrupt
+# comes. The data is dropped.
+pub fn woken_read<Q: DiskQueue>(d: @&Disk<Q>, sector: u64, bytes: i64) -> Result<(), WokenError>
+    if d.in_flight() > 0
+        return Err(WokenError.NotIdle)
+    let slot: Slot = match d.take()
+        Some(s) => s
+        None => return Err(WokenError.NoSlot)
+    defer d.release(slot)
+    settle<Q>(d)?
+    defer d.disarm()
+    if d.arm()
+        return Err(WokenError.NotIdle)
+    match d.submit_read(slot, sector, bytes)
+        Ok(_) => d.kick()
+        Err(why) => return Err(WokenError.Submit(why))
+    let done: Completion = match sleep_until_woken<Q>(d)?
+        Some(c) => c
+        None =>
+            match d.wait()
+                Ok(c) => c
+                Err(why) => return Err(WokenError.Wait(why))
+    match done.result
+        Ok(_) => Ok(())
+        Err(why) => Err(WokenError.Request(why))
+
+# Sleep out the interrupts of earlier requests.
+fn settle<Q: DiskQueue>(d: @&Disk<Q>) -> Result<(), WokenError>
+    for _ in 0..QUIET_TRIES
+        match slept<Q>(d, QUIET_MS)?
+            Timeout => return Ok(())
+            Interrupt | Finished => pass
+    Err(WokenError.NeverQuiet)
+
+# Sleep until the armed interrupt comes: the read, if it was taken
+# meanwhile. A sleep that runs out is no miss while the read is still the
+# disk's: only one that began with the read finished is.
+fn sleep_until_woken<Q: DiskQueue>(d: @&Disk<Q>) -> Result<Option<Completion>, WokenError>
+    var done: Option<Completion> = None
+    for _ in 0..SLEEPS_MAX
+        match slept<Q>(d, SLEEP_MS)?
+            Interrupt | Finished => return Ok(done)
+            Timeout =>
+                if done.is_some()
+                    return Err(WokenError.Missed)
+        done = match d.reap()
+            Ok(found) => found
+            Err(fault) => return Err(WokenError.Wait(WaitError.Fault(fault)))
+    Err(WokenError.Wait(WaitError.Fault(DeviceFault.Stopped)))
+
+fn slept<Q: DiskQueue>(d: @&Disk<Q>, ms: u64) -> Result<Wake, WokenError>
+    match d.sleep(ms)
+        Ok(wake) => Ok(wake)
+        Err(e) => Err(WokenError.Wait(WaitError.Interrupt(e)))
