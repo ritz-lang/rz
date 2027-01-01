@@ -118,8 +118,12 @@ page a relocation or a breakpoint writes is copied for that process first.
 
 Every user pointer a syscall takes is checked: canonical lower half, no
 wraparound, user (and, for writes, writable) on every page
-([`K/mm/uptr.ritz`](../kernel/src/mm/uptr.ritz)). SMEP and SMAP are not
-enabled; CR0.WP is, so the kernel can't write a read-only user page either.
+([`K/mm/uptr.ritz`](../kernel/src/mm/uptr.ritz)). CR0.WP is set, so the
+kernel can't write a read-only user page either. Every CPU that has them runs
+with CR4.SMEP, so the kernel can't execute a user page, and CR4.UMIP, so a
+process can't read CR0 or where the kernel's GDT, IDT, LDT and TSS are
+([`K/arch/x86_64/user_guard.ritz`](../kernel/src/arch/x86_64/user_guard.ritz)).
+SMAP is not enabled: a kernel bug can still read and write user pages.
 Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 ([`K/mm/pmm.ritz`](../kernel/src/mm/pmm.ritz)).
 

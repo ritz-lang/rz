@@ -96,6 +96,9 @@ import syscall.runtime.memory {
 }
 import arch.x86_64.cpu_smp { sysret_selftest }
 import arch.x86_64.cpu_state_boot { cpu_state_selftest }
+import arch.x86_64.user_guard { user_guards_offered }
+import arch.x86_64.user_guard_selftest { user_guard_selftest }
+import arch.x86_64.cpu_state { CR4_UMIP }
 import syscall.runtime.smp_user { smp_user_selftest, isolated_core_selftest }
 import syscall.runtime.sleep_wake { sleep_wake_selftest }
 import vm.call { vm_boot_test }
@@ -726,8 +729,11 @@ pub fn boot_self_tests(painted: Option<PaintedStack>)
     # SYSRETQ fast path, STAR and GDT order; a non-canonical return RIP
     # leaves through IRETQ and faults safely
     boot_test_result("sysret", sysret_selftest())
-    # Every CPU runs cached, with the BSP's CR0 set-up bits, PAT and MTRRs.
+    # Every CPU runs cached, with the BSP's CR0 set-up bits, CR4 guards, PAT
+    # and MTRRs.
     boot_test_result("cpu-state", cpu_state_selftest())
+    # Ring 0 can't run a user page, on any CPU that has SMEP.
+    boot_test_result("user-guard", user_guard_selftest())
     # An NMI in ring 0 on the user's GS runs on this CPU's area and returns
     # to the user's GS: the paranoid NMI/#MC entry
     boot_test_result("nmi-gs", nmi_gs_selftest(x2apic_mode != 0, lapic_icr_lo_mmio(), lapic_id()))
@@ -1032,6 +1038,26 @@ fn driver_fault_self_test() -> bool
     klog_dec(status)
     klog("\n")
     return status == DRIVER_FAULT_STATUS
+
+# SMSW %eax, which reads CR0, then UD2.
+const SMSW_IMAGE: [5]u8 = [0x0F, 0x01, 0xE0, 0x0F, 0x0B]
+const KILLED_BY_GP: i64 = 128 + 13
+const KILLED_BY_UD: i64 = 128 + 6
+
+# umip: a process that reads CR0 with SMSW dies there on a CPU with UMIP,
+# and gets past it to its UD2 on one without.
+fn umip_self_test() -> bool
+    klog("\nTesting a process that reads CR0...\n")
+    let pid: i64 = process_spawn_image(@SMSW_IMAGE, 0, 0)
+    if pid <= 0
+        klog("  spawn failed\n")
+        return false
+    let status: i64 = process_wait(pid as i32)
+    klog("  status ")
+    klog_dec(status)
+    klog("\n")
+    let refused: bool = (user_guards_offered() & CR4_UMIP) != 0
+    status == (if refused then KILLED_BY_GP else KILLED_BY_UD)
 
 # driver-preempt: with the tick running and pid 1 runnable (it yields until
 # the stub exits), the stub's 50 ms spin at CPL 3 is preempted.
@@ -3083,6 +3109,8 @@ fn driver_process_tests()
     boot_test_result("kfs-reopen", kfs_reopen_self_test())
     boot_test_result("driver-enter", driver_enter_self_test())
     boot_test_result("driver-fault", driver_fault_self_test())
+    # Ring 3 can't read CR0 or the descriptor tables where UMIP exists.
+    boot_test_result("umip", umip_self_test())
     boot_test_result("driver-preempt", driver_preempt_self_test())
     # The timer tick samples the profiled process at its user ip.
     boot_test_result("prof-sample", prof_sample_self_test())
