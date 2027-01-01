@@ -34,9 +34,9 @@ It builds on, and does not repeat:
   built package and a repository one are the same format and differ only in
   who signed them (section 2).
 - **Two kinds of signer.** Distribution packages are signed by a release key
-  certified by the production root; a developer's local builds by their own
-  root, which a machine trusts only after `sudo update trust` on the trusted
-  prompt (section 3).
+  certified by a root in AWS KMS, one for `main` and one for releases; a
+  developer's local builds by their own root, which a machine trusts only
+  after `sudo update trust` on the trusted prompt (section 3).
 - **The repository is static files over HTTPS**: per channel, a signed
   repository index and the packages. `updated` fetches with grab's library
   and checks the signature, a rising generation and an expiry; the server is
@@ -160,7 +160,7 @@ A newer distribution package does not silently replace a local one: see
 
 | Package | Signed by | Certified by | Where the private key is |
 |---|---|---|---|
-| Distribution, `main` channel | the repository release key | the production root | the publisher host only (decision #7362) |
+| Distribution, `main` channel | the repository release key | the repository root (decision #7649) | the publisher host only (decision #7362) |
 | Distribution, release channel (`indium-1.0`) | the Indium release key | the production root | nowhere: made, used and deleted in the release's signing session (RELEASE.md step 5) |
 | A developer image's own packages | the dev release key | the dev root (DEV flag) | `projects/harland/keys/dev/`, never committed (SUPERVISOR.md 10) |
 | A local build | the developer's local release key | the developer's local root | `~/.config/rz/keys/`, on the machine that built it |
@@ -168,16 +168,20 @@ A newer distribution package does not silently replace a local one: see
 Every row is SUPERVISOR.md section 10's chain (`RZPKROOT` → `RZPKRCRT` →
 `RZPKSIDX`) unchanged. Only roots differ.
 
-The production root is a key in AWS KMS. It only certifies the release keys
-of the table's first two rows, and its private half never leaves KMS
-(SUPERVISOR.md section 10).
+**Two roots (#7649).** The repository root certifies the online key that
+signs `main`, and only images that follow `main` carry it. The production
+root certifies release keys, and a release image carries that root alone, so
+a stolen online key signs nothing a release machine accepts. Both are keys
+in AWS KMS whose private halves never leave it (SUPERVISOR.md section 10).
+The publisher finds their records in `projects/indium/keys/` as
+`repository-root.pub` and `production-root.pub` and holds each channel to its
+own; it refuses a `main` certificate longer than 30 days.
 
-**Recommended (#7362): an online repository release key.** `main` publishes
-after every landing, so something must sign without Aaron. A release key
-certified by the production root with `not_after` 30 days out lives on the
-publisher host; Aaron re-issues its cert monthly. A stolen key is bounded by
-its `not_after`, and once a newer cert is installed, by the cert-sequence
-ratchet.
+**An online repository release key (#7362).** `main` publishes after every
+landing, so something must sign without Aaron. A release key certified by the
+repository root with `not_after` 30 days out lives on the publisher host;
+Aaron re-issues its cert monthly. A stolen key is bounded by its `not_after`,
+and once a newer cert is installed, by the cert-sequence ratchet.
 
 The publisher makes its own key, and only the public half travels:
 
@@ -190,20 +194,27 @@ Aaron certifies it, with the normal `aws` login, and sends back `main.cert`,
 which is not a secret:
 
 ```bash
-ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<key id>
-python3 $T rotate-release --root root.pub --root-signer "$ROOT" \
-    --from newest.cert --public-key <the 64 hex digits> --out main.cert --days 30
+ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<the repository root's key id>
+python3 $T rotate-release --root projects/indium/keys/repository-root.pub \
+    --root-signer "$ROOT" --from newest.cert \
+    --public-key <the 64 hex digits> --out main.cert --days 30
 ```
 
 - Check that the fingerprint `rotate-release` prints is the one `gen-key`
   printed: a public key swapped on the way would certify somebody else's.
-- `newest.cert` is the last cert issued under the root, whether for `main`
-  or for a release (RELEASE.md step 5): the ratchet is per root, so they
-  share one sequence. For the root's very first cert, use `issue-release
-  --sequence 1` in place of `rotate-release --from newest.cert`.
-- Make a new key each month. The same public key can be certified again when
-  only the sequence must move, as after a release whose packages are
-  published.
+- `newest.cert` is the last cert issued under the repository root. The
+  ratchet is per root, so releases (RELEASE.md step 5) count separately. For
+  the root's very first cert, use `issue-release --sequence 1` in place of
+  `rotate-release --from newest.cert`.
+- Make a new key each month.
+
+**A renewed certificate signs every current package again** (`indium_repo.py
+renew`, or the next `publish`). A certificate must be valid when a package is
+installed, so a package unchanged for 30 days would otherwise stop
+installing; and the first package a machine installs under the new one makes
+it refuse every package signed under the old. The index inside is the same,
+byte for byte, so a machine that has the package has nothing to do. The file
+is a new one, `<name>-<version>.cert<sequence>.rzpkg`.
 
 ### 3.2 Local keys
 
@@ -233,6 +244,7 @@ prompt). `sudo update untrust <fingerprint>` removes it.
 | Image | Roots it trusts |
 |---|---|
 | a release image | the production root(s) in `/etc/keys/root/`; a DEV chain is refused |
+| an image that follows `main` | the same, plus the repository root |
 | a developer image (`make shell`, `make prism`, IB1's builder image) | the same, plus the dev root in `/etc/keys/dev/` (a DEV chain allowed) |
 | any machine, later | plus each local root added with `update trust` |
 
@@ -263,14 +275,23 @@ Nothing runs there, a publish is an upload, and the signatures make the
 host untrusted, so it needs no more than to serve bytes. Indium releases
 themselves stay on GitHub (RELEASE.md).
 
+A version has a `+` in it, and S3 reads a `+` in a URL's path as a space. A
+client must ask for it as `%2B`.
+
+**One upload login per channel.** The login on the `main` publisher can read,
+write and delete under `<base>/main/` and nowhere else; each release channel
+has its own. `indium_repo.py policy --channel C --store s3://<bucket>/<prefix>`
+prints the IAM policy, and `--aws-profile` names the login to use.
+
 **Channels** (#7366): recommended `main`, which follows main after every
 landing, and one frozen channel per Indium minor release, patched only by
 that release's patch releases. A machine follows the one channel named in
 `/etc/packages/repo.toml`: the developer image `main`, a release image its
 own.
 
-A published `.rzpkg` is never overwritten: a version names one set of
-bytes. The publisher keeps the last five versions of each package.
+A published `.rzpkg` is never overwritten: a file name names one set of
+bytes. The publisher keeps the last five versions of each package, and
+deletes a file only once an index that does not name it is up.
 
 ### 4.2 The repository index
 
@@ -278,22 +299,52 @@ bytes. The publisher keeps the last five versions of each package.
 channel = "main"
 generation = 4127                  # rises with every publish, never reused
 created = 1798329600               # unix seconds
-expires = 1798934400               # created + 7 days
+expires = 1798934400               # 7 days on; 35 on a release channel
 commit = "3ceb9cc744e1f0..."
 toolchain = "…"
 
+[sets]
+base = ["indium", "svc", "rzsh", "coreutils", "ritz1", "…"]
+developer = ["…"]
+
+[[withdrawn]]                      # a bad version someone may have installed
+name = "steven"
+version = "0.1.0+g9a1b2c3d4e5f"
+reason = "loses unsaved drafts"    # for people
+content = "…"                      # its files' digest; absent if it was gone already
+
 [[package]]
 name = "steven"
+units = "…"                        # the digest of its files' paths, modes and unit keys
 version = "0.1.0+g3ceb9cc744e1"
 sequence = 1081081856
 path = "pkgs/steven/steven-0.1.0+g3ceb9cc744e1.rzpkg"
 size = 2412544
 sha256 = "…"                        # of the .rzpkg
 
-[sets]
-base = ["harland", "indium", "svc", "rzsh", "coreutils", "ritz1", "…"]
-developer = ["…"]
+[[package.older]]                  # up to four, newest first
+version = "0.1.0+g1f2e3d4c5b6a"
+sequence = 1080819712
+path = "pkgs/steven/steven-0.1.0+g1f2e3d4c5b6a.rzpkg"
+size = 2412032
+sha256 = "…"
 ```
+
+- **`[sets]`** comes from `ritz.toml`: `base` is the packages with a program
+  of `tier = "base"` (DISTRIBUTION.md 5.5), `developer` every other package
+  that ships. A set names only packages the channel has.
+- **`units`** tells a builder, without fetching the package, whether it would
+  build the same thing again (section 7).
+- **`withdrawn`** is added to by `indium_repo.py withdraw`, which also makes
+  the version before current. The list only grows. The publisher does not
+  publish a withdrawn version again, nor a later one that installs the same
+  bytes. What a machine does about one it has is the client's to say.
+- **An older version** is listed under the certificate it was signed with,
+  so after a renewal a machine may refuse one that is not the current.
+- **A release channel's index lasts 35 days** and is signed again by hand
+  each month. Its release key was deleted after signing (RELEASE.md step 5),
+  so that is `renew` with a new one-off key, certified the same way.
+  `refresh` changes `expires` and nothing else, the generation included.
 
 It is signed in a fourth chain record, **`RZPKREPO`**: the `RZPKSIDX`
 envelope with its own magic, so a package index can never be replayed as a
@@ -478,7 +529,7 @@ exported .rzpkg files on the host
       │
       ▼
 publisher (host): indium_repo.py publish --channel main
-      │   verifies each unsigned index against its files
+      │   works out each index from its own checkout; refuses any other
       │   signs each index and repo.toml with the channel's key
       │   uploads new packages, then repo.signed
       ▼
@@ -491,6 +542,18 @@ publisher (host): indium_repo.py publish --channel main
 - **Only what changed.** Each published index holds its files' `unit`
   keys, so the job computes the keys and builds only the packages whose
   keys moved. A landing that touches one program republishes one package.
+- **The publisher doesn't take the builder's word.** Its checkout is a clean
+  commit of main that follows the channel's. `rz package <name> --describe`
+  prints there, with nothing built, the index the package must have: name,
+  version, sequence, paths, modes, `unit` keys and build record. The
+  builder's index must be that text byte for byte, with the hashes of the
+  files beside it, and the archive must be the one those contents pack to.
+  What is left to trust the builder for is the files' bytes, which section
+  8's comparison checks.
+- **The publisher keeps its own copy** of the last index it published
+  (`--state`), and refuses a store that shows an older one or none: whoever
+  controls the bucket can't make it reuse a generation or forget a
+  withdrawal. Move that directory with the publisher.
 - **The publisher signs**, on the host, never in the guest: the online key
   stays on one machine. `refresh` re-signs `repo.toml` with a new `expires`
   daily, so a healthy job never lets a channel lapse, and a dead one is
@@ -533,7 +596,10 @@ rld, not by post-processing. The known suspects: absolute paths (DWARF
 `rz.toml`), object and archive member order, and anything that reads a
 clock or the host name. Stripping `/bin` files already drops
 `.debug_line`. Until a package passes the test, the publisher takes only
-Indium-built bytes for it.
+Indium-built bytes for it. Once it does, it is listed in
+[`projects/indium/reproducible.toml`](../reproducible.toml), and the
+publisher signs it only when given both builds (`publish --compare DIR`) with
+every file the same.
 
 ## 9. Threats
 
@@ -545,10 +611,12 @@ update that gains authority. What packages and the repository add:
 | A compromised repository host or CDN | every package and the repository index are signed; the host is untrusted | denial of service |
 | A mirror serving an old, genuinely signed repository index | `generation` must not fall; `expires` 7 days | up to 7 days of stale view for a machine that never saw a newer one |
 | A repository index replayed as a package index, or the reverse | distinct magic, `RZPKREPO` | — |
-| A stolen online repository key | 30-day `not_after`; the cert ratchet once a newer cert is installed; the root in KMS | packages signed with it until it expires or is superseded on that machine |
+| A stolen online repository key | trusted only by images that follow `main`; 30-day `not_after`; the cert ratchet once a newer cert is installed; the root in KMS | packages signed with it until it expires or is superseded on that machine |
 | A stolen local key | trusted only on the machines its owner added it to; `update untrust` | those machines, until untrusted |
 | A malicious archive (links, `..`, extra members, index not first) | refused before unpacking; unpacked confined to updated's staging | — |
-| A `.rzpkg` that verifies but was built from other sources than it claims | the build record is signed; section 8's rebuild compares bytes | a builder that lies, until someone rebuilds |
+| A `.rzpkg` that verifies but was built from other sources than it claims | the publisher works out the build record itself; section 8's comparison before signing | a builder that lies about the bytes of a package not yet reproducible |
+| A stolen upload login | it reaches one channel; everything there is signed; the publisher refuses an index older than its own | that channel's files deleted or put back, until republished |
+| A bad version already installed | the signed `withdrawn` list | a machine that does not look |
 
 ## 10. Cards
 
@@ -557,7 +625,7 @@ Decisions for Aaron, each with a recommendation:
 | Card | Question | Recommended |
 |---|---|---|
 | #7361 | where the repository is served from | an S3 bucket in `us-west-2` |
-| #7362 | which key signs distribution packages | an online repository release key, 30 days, from the production root |
+| #7362 | which key signs distribution packages | an online repository release key, 30 days, from the repository root (#7649) |
 | #7363 | what `rz install` means | a system install; library installs become `rz lib install` |
 | #7364 | when packages beyond the base go into an image | at assembly time, the base included |
 | #7365 | cross-built and Indium-built packages: byte-identical? | yes, held by a gate test |

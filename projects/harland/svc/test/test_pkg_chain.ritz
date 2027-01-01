@@ -8,6 +8,8 @@
 #     release.key         that cert's secret key
 #     index.toml          an index: binary_sig's for service netd
 #     index.signed        index.toml signed by release.key, by pkgkeys.py
+#     repo.toml           a repository index, made by indium_repo.py
+#     repo.signed         repo.toml signed by release.key, by pkgkeys.py
 #     prod_root.pub       a production root record
 #     prod_release.cert   its release cert, sequence 5, valid
 #                         1700000000..2100000000
@@ -25,10 +27,11 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.toml { toml_parse }
 import cryptosec.ed25519 { Ed25519SecretKey }
 import pkg_chain {
     CERT_LEN, ChainError, MAX_INDEX_LEN, Policy, Record, TrustedRoots,
-    parse_key_file, sign_index, trusted_roots_new, verify,
+    parse_key_file, sign_index, trusted_roots_new, verify, verify_repo,
 }
 
 const KEYS: StrView = "test/fixtures/keys"
@@ -40,6 +43,8 @@ const DEV_SEQUENCE: u64 = 3
 const PROD_SEQUENCE: u64 = 5
 const KMS_SEQUENCE: u64 = 8
 
+# How long an envelope's magic is.
+const MAGIC_LEN: i64 = 8
 # Where the cert starts in a signed index, and its sequence in the envelope.
 const CERT_AT: i64 = 16
 const CERT_SEQUENCE_AT: i64 = 32
@@ -161,6 +166,61 @@ fn test_chain_from_a_kms_root_verifies() -> i32
     let others: TrustedRoots = both_roots()
     let why: String = refused_as(bytes_of(@signed), @others, policy(false, NOW, 0))
     assert why.eq("untrusted-root")
+    0
+
+[[test]]
+fn test_a_repository_index_verifies_and_reads_as_toml() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let signed: String = fixture("repo.signed")
+    let index: String = fixture("repo.toml")
+    match verify_repo(bytes_of(@signed), @roots, policy(true, NOW, DEV_SEQUENCE))
+        Ok(v) =>
+            assert strview_from_bytes(v.index).eq(index.as_view()), "the index is repo.toml"
+            match toml_parse(strview_from_bytes(v.index))
+                Ok(doc) =>
+                    assert doc.get("generation").is_some(), "its generation"
+                    assert doc.get("package").is_some(), "its packages"
+                    assert doc.get("withdrawn").is_some(), "its withdrawn list"
+                Err(_) =>
+                    assert false, "the publisher's TOML parses here"
+        Err(_) =>
+            assert false, "the repository index verifies"
+    0
+
+[[test]]
+fn test_a_repository_index_and_a_package_index_are_never_each_other() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let repo: String = fixture("repo.signed")
+    let as_index: String = refused_as(bytes_of(@repo), @roots, policy(true, NOW, 0))
+    assert as_index.eq("bad-magic"), "a repository index is no package index"
+    let index: String = fixture("index.signed")
+    match verify_repo(bytes_of(@index), @roots, policy(true, NOW, 0))
+        Ok(_) =>
+            assert false, "a package index is no repository index"
+        Err(e) =>
+            assert e.name().eq("bad-magic")
+    # The magic is signed too, so changing it does not turn one into the other
+    var renamed: String = fixture("repo.signed")
+    for i in 0..MAGIC_LEN
+        renamed.set_char(i, index.get(i))
+    let why: String = refused_as(bytes_of(@renamed), @roots, policy(true, NOW, 0))
+    assert why.eq("index-signature")
+    0
+
+[[test]]
+fn test_a_repository_index_is_held_to_the_cert_sequence_and_window() -> i32
+    let roots: TrustedRoots = dev_roots()
+    let repo: String = fixture("repo.signed")
+    match verify_repo(bytes_of(@repo), @roots, policy(true, NOW, DEV_SEQUENCE + 1))
+        Ok(_) =>
+            assert false, "a cert below the floor is refused"
+        Err(e) =>
+            assert e.name().eq("cert-sequence")
+    match verify_repo(bytes_of(@repo), @roots, policy(true, DEV_NOT_AFTER, 0))
+        Ok(_) =>
+            assert false, "an expired cert is refused"
+        Err(e) =>
+            assert e.name().eq("cert-expired")
     0
 
 [[test]]
@@ -297,7 +357,7 @@ fn test_cert_head_is_checked() -> i32
         BadMagic(r) =>
             match r
                 Cert => pass
-                Root | SignedIndex =>
+                Root | SignedIndex | SignedRepo =>
                     assert false, "the cert's magic"
         _ =>
             assert false, "refused for the cert's magic"

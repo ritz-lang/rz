@@ -5,7 +5,9 @@ harland's packages are signed in two tiers (docs/SUPERVISOR.md §10, "The
 chain's format"): an Ed25519 *root* key signs *release* certificates and
 nothing else, a release key signs a package index, and the verifier walks
 index -> release cert -> a root record it already trusts (`/etc/keys/root/`
-and the install media). This tool makes and checks every piece:
+and the install media). A repository index (projects/indium/docs/PACKAGES.md
+section 4.2) is signed the same way in a record of its own, so neither kind
+of index passes for the other. This tool makes and checks every piece:
 
     gen-root        a self-signed root record, for a new key or a signer's
     gen-key         a release key, made where it will sign; prints its public key
@@ -13,7 +15,7 @@ and the install media). This tool makes and checks every piece:
     rotate-release  the next certificate: the old one's sequence + 1
     sign-index      a package index, wrapped with its release cert
     verify          walk a signed index's chain to a trusted root
-    show            decode any of the three records
+    show            decode any of the four records
     dev-root        the LOCAL, INSECURE development chain, into keys/dev/
 
 Signing goes through a signer named by URI: `file:<path>` is a local secret
@@ -178,6 +180,7 @@ KNOWN_FLAGS = FLAG_DEV
 ROOT_MAGIC = b"RZPKROOT"
 CERT_MAGIC = b"RZPKRCRT"
 INDEX_MAGIC = b"RZPKSIDX"
+REPO_MAGIC = b"RZPKREPO"
 
 _HEAD = struct.Struct("<8sHHI")              # magic, version, flags, u32
 _ROOT_BODY = struct.Struct("<8sHHIQ32s")      # + created, root key
@@ -186,6 +189,8 @@ ROOT_LEN = _ROOT_BODY.size + 64              # 120
 CERT_LEN = _CERT_BODY.size + 64              # 168
 INDEX_HEAD_LEN = _HEAD.size + CERT_LEN        # 184: header, then the cert
 MAX_INDEX_LEN = 1 << 20
+# What an envelope of each magic holds: the two share one layout.
+ENVELOPES = {INDEX_MAGIC: "signed index", REPO_MAGIC: "signed repository index"}
 
 DEV_DIR_REL = "keys/dev"  # under projects/harland; gitignored
 
@@ -438,14 +443,29 @@ def issue_release(root: bytes, root_signer, release_key: bytes, sequence: int,
 
 
 def sign_index(cert: bytes, release_signer, index: bytes, now: int) -> bytes:
-    """`index` wrapped with `cert` and signed by the cert's release key."""
+    """The package index `index` wrapped with `cert` and signed by the cert's
+    release key."""
+    return _sign_envelope(INDEX_MAGIC, cert, release_signer, index, now)
+
+
+def sign_repo(cert: bytes, release_signer, index: bytes, now: int) -> bytes:
+    """`sign_index` for a repository index."""
+    return _sign_envelope(REPO_MAGIC, cert, release_signer, index, now)
+
+
+def _sign_envelope(magic: bytes, cert: bytes, release_signer, index: bytes, now: int) -> bytes:
     fields = decode_cert(cert)
     _require_signer(release_signer, fields.release_key, "release")
     _check_window(fields, now)
     if len(index) > MAX_INDEX_LEN:
         raise ChainError("index-too-large", f"{len(index)} bytes")
-    body = _HEAD.pack(INDEX_MAGIC, VERSION, 0, len(index)) + cert + index
+    body = _HEAD.pack(magic, VERSION, 0, len(index)) + cert + index
     return _signed(release_signer, body)
+
+
+def envelope_cert(signed: bytes) -> bytes:
+    """The release cert an envelope carries. Nothing is checked."""
+    return signed[_HEAD.size:INDEX_HEAD_LEN]
 
 
 # --- checking a chain ------------------------------------------------------------
@@ -468,11 +488,23 @@ def verify_signed_index(signed: bytes, roots: list[bytes], now: int,
     installed, so a rotated-out release key stops working); and last the
     release key's signature over the envelope.
     """
-    _, index_len = _check_head(signed, INDEX_MAGIC, None, "signed index")
+    return _verify_envelope(INDEX_MAGIC, signed, roots, now, min_cert_sequence, allow_dev)
+
+
+def verify_signed_repo(signed: bytes, roots: list[bytes], now: int,
+                       min_cert_sequence: int = 0, allow_dev: bool = False) -> Verified:
+    """`verify_signed_index` for a repository index."""
+    return _verify_envelope(REPO_MAGIC, signed, roots, now, min_cert_sequence, allow_dev)
+
+
+def _verify_envelope(magic: bytes, signed: bytes, roots: list[bytes], now: int,
+                     min_cert_sequence: int, allow_dev: bool) -> Verified:
+    what = ENVELOPES[magic]
+    _, index_len = _check_head(signed, magic, None, what)
     if index_len > MAX_INDEX_LEN:
         raise ChainError("index-too-large", f"{index_len} bytes")
-    _check_head(signed, INDEX_MAGIC, INDEX_HEAD_LEN + index_len + 64, "signed index")
-    cert_bytes = signed[_HEAD.size:INDEX_HEAD_LEN]
+    _check_head(signed, magic, INDEX_HEAD_LEN + index_len + 64, what)
+    cert_bytes = envelope_cert(signed)
     cert = decode_cert(cert_bytes)
 
     trusted = {}
@@ -563,8 +595,9 @@ def cmd_sign_index(args) -> int:
 
 def cmd_verify(args) -> int:
     now = args.now if args.now is not None else int(time.time())
-    got = verify_signed_index(args.signed.read_bytes(), [p.read_bytes() for p in args.root],
-                              now, args.min_cert_sequence, args.allow_dev)
+    verify = verify_signed_repo if args.repo else verify_signed_index
+    got = verify(args.signed.read_bytes(), [p.read_bytes() for p in args.root],
+                 now, args.min_cert_sequence, args.allow_dev)
     print(f"OK: root {key_id(got.root.key)} -> release {key_id(got.cert.release_key)} "
           f"sequence {got.cert.sequence} ({_flags_text(got.cert.flags)}), "
           f"index {len(got.index)} bytes")
@@ -584,9 +617,9 @@ def cmd_show(args) -> int:
         print(f"release cert: key {key_id(c.release_key)} sequence {c.sequence} "
               f"{_flags_text(c.flags)} valid {c.not_before}..{c.not_after} "
               f"root {key_id(c.root_key)}")
-    elif magic == INDEX_MAGIC:
-        c = decode_cert(data[_HEAD.size:INDEX_HEAD_LEN])
-        print(f"signed index: {_HEAD.unpack_from(data)[3]} bytes, release key "
+    elif magic in ENVELOPES:
+        c = decode_cert(envelope_cert(data))
+        print(f"{ENVELOPES[magic]}: {_HEAD.unpack_from(data)[3]} bytes, release key "
               f"{key_id(c.release_key)} sequence {c.sequence} root {key_id(c.root_key)}")
     else:
         raise ChainError("bad-magic", f"{args.file}: {magic!r}")
@@ -667,6 +700,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--root", type=Path, action="append", required=True,
                    help="a trusted root record (repeatable)")
     p.add_argument("--signed", type=Path, required=True)
+    p.add_argument("--repo", action="store_true", help="it is a repository index (repo.signed)")
     p.add_argument("--min-cert-sequence", type=int, default=0)
     p.add_argument("--allow-dev", action="store_true")
     p.add_argument("--now", type=int, help="unix time to check validity at")
