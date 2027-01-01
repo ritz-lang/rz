@@ -123,7 +123,10 @@ kernel can't write a read-only user page either. Every CPU that has them runs
 with CR4.SMEP, so the kernel can't execute a user page, and CR4.UMIP, so a
 process can't read CR0 or where the kernel's GDT, IDT, LDT and TSS are
 ([`K/arch/x86_64/user_guard.ritz`](../kernel/src/arch/x86_64/user_guard.ritz)).
-SMAP is not enabled: a kernel bug can still read and write user pages.
+With CR4.SMAP the kernel faults on a user page too, except inside the copies
+of [`K/mm/user.ritz`](../kernel/src/mm/user.ritz), which every load and store
+to a checked buffer goes through: new kernel code calls `user_load`,
+`user_store` or `user_copy`, and never dereferences a user pointer.
 Physical memory is a 4 KiB bitmap allocator with per-CPU caches
 ([`K/mm/pmm.ritz`](../kernel/src/mm/pmm.ritz)).
 

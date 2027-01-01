@@ -64,6 +64,21 @@ gdt_flush:
 # gives the interrupted code its own DF back.
 
 # ============================================================================
+# CLEAR_AC: no handler runs with ring 0's window on user pages open
+# ============================================================================
+# AC is left as the interrupted code had it: ring 3 may set it, and the
+# kernel has it set inside mm/user.ritz's windows. So every `cld` above is
+# followed by a CLAC, which is #UD on a CPU without SMAP (smap_on is 0
+# there). SYSCALL clears AC through SFMASK. Changes only flags, which the
+# frame holds.
+.macro CLEAR_AC
+    cmpb $0, smap_on(%rip)
+    je 7f
+    clac
+7:
+.endm
+
+# ============================================================================
 # SWAPGS_IF_USER: enter the per-CPU GS state for a frame from ring 3
 # ============================================================================
 # GS_BASE is the user's when the CPU is in ring 3 (swapgs in syscall_entry
@@ -190,6 +205,7 @@ gdt_flush:
 .global isr_stub_\num
 isr_stub_\num:
     cld                          # see "RFLAGS.DF at entry"
+    CLEAR_AC
     PARANOID_BODY \num
     iretq
 .endm
@@ -235,6 +251,7 @@ isr_stub_\num:
 .global isr_stub_2
 isr_stub_2:
     cld
+    CLEAR_AC
     pushq %rdx                        # slot 11; the CPU's frame at 8(%rsp)
     testq $3, 16(%rsp)                # CS: an NMI from ring 3 nests nothing
     jnz .Lnmi_first
@@ -305,6 +322,7 @@ isr_stub_2:
 .global isr_common
 isr_common:
     cld                          # see "RFLAGS.DF at entry"
+    CLEAR_AC
     # Save the interrupted process's SIMD state before any C handler can
     # use the vectors. A kernel-mode trap must not: neither does the kernel
     # keep a saved area for itself, nor may it overwrite the user's.
@@ -361,6 +379,7 @@ isr_common:
 .global irq_common
 irq_common:
     cld                          # see "RFLAGS.DF at entry"
+    CLEAR_AC
     # As isr_common: a user frame's SIMD state is saved before the handler
     # and restored on the way back; a kernel-mode IRQ does neither.
     testq $3, 144(%rsp)

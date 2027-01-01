@@ -848,7 +848,7 @@ STUBS = {
     "fs/pool_glue.ritz": POOL_GLUE_STUB,
     "io.ritz": IO_STUB,
 }
-REAL = ["mm/heap_use.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
+REAL = ["mm/heap_use.ritz", "mm/user.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
         "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz",
         "arch/x86_64/cpu_map.ritz"]
 
@@ -889,7 +889,7 @@ def _run(compiler, tmp_path, src, modules, stubs=None):
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "proc/fwd_kinds.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
+FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "mm/user.ritz", "proc/fwd_kinds.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz",

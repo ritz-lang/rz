@@ -18,8 +18,9 @@
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_strview }
-import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.strview { StrView, strview_from_bytes }
+import mm.user { user_copy, user_load, user_store }
 
 # A spawn's argv budget: room for a link of a few hundred objects (ritz1's
 # is 138 arguments, 7.6 KB) with headroom, and still a small slice of the
@@ -125,30 +126,39 @@ fn capture(
     if check(from as *u8, count as u64 * 8) != 0
         return Err(CaptureError.Fault)
     for i in 0..count
-        copy_string(*(from + i), @&out.bytes, max_bytes, check)?
+        copy_string(user_load(from + i), @&out.bytes, max_bytes, check)?
         if not out.ends.push(out.bytes.len() - 1)
             return Err(CaptureError.NoMem)
     Ok(out)
 
-# Append the string at `at` and its NUL to `out`. A page is checked before
-# its first byte is read: the check at the string's start covers only the
-# rest of that page.
+# The most of a string read at a time.
+const STRING_CHUNK: i64 = 256
+
+# Append the string at `at` and its NUL to `out`, a chunk at a time, none of
+# them past a page's end. A page is checked before its first byte is read:
+# the check at the string's start covers only the rest of that page.
 fn copy_string(
     at: *u8, out: @&Vec<u8>, max_bytes: i64, check: fn(*u8, u64) -> i64
 ) -> Result<(), CaptureError>
+    var chunk: [STRING_CHUNK]u8
     var j: i64 = 0
     loop
         let into_page: u64 = (at + j) as u64 & (PAGE_BYTES - 1)
         if (j == 0 or into_page == 0) and check(at + j, PAGE_BYTES - into_page) != 0
             return Err(CaptureError.Fault)
-        if out.len() >= max_bytes
+        let to_page_end: [u8] = span_from_ptr<u8>(at + j, (PAGE_BYTES - into_page) as i64)
+        let got: i64 = user_copy(@chunk, to_page_end)
+        let text: StrView = strview_from_bytes(span_from_ptr<u8>(@chunk[0], got))
+        # The index of the NUL, or `got` when the string goes on.
+        let end: i64 = text.find_byte(0)
+        let n: i64 = if end < got then end + 1 else got
+        if n > max_bytes - out.len()
             return Err(CaptureError.TooBig)
-        let b: u8 = *(at + j)
-        if not out.push(b)
+        if not out.push_span(span_from_ptr<u8>(@chunk[0], n))
             return Err(CaptureError.NoMem)
-        if b == 0
+        if end < got
             return Ok(())
-        j += 1
+        j += n
 
 # ============================================================================
 # The command line a process keeps (/sys/proc/<pid>/cmdline)
@@ -220,15 +230,13 @@ pub struct ArgsLayout
 
 # Copy `s` and a NUL to `at`: the address past the NUL.
 fn put_cstr(at: u64, s: StrView) -> u64
-    var j: i64 = 0
-    while j < s.len()
-        *((at + j as u64) as *u8) = s.get(j)
-        j = j + 1
-    *((at + j as u64) as *u8) = 0
-    at + j as u64 + 1
+    let nul: u64 = at + s.len as u64
+    user_copy(span_from_ptr<u8>(at as *u8, s.len), span_from_strview(s))
+    user_store(nul as *u8, 0)
+    nul + 1
 
 fn put_word(at: u64, i: i64, v: u64)
-    *((at + (i as u64) * 8) as *u64) = v
+    user_store((at + (i as u64) * 8) as *u64, v)
 
 # Where args_layout puts the strings and vectors of `args` below `top`.
 struct ArgsSpots

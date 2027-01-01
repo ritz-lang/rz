@@ -59,6 +59,7 @@
 # Each handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
 # syscall/runtime/entry.ritz: syscall_table_init.
 
+import mm.user { user_copy, user_store }
 import io { disable_interrupts, enable_interrupts }
 import serial { StrView }
 import klog { klog, klog_dec }
@@ -66,7 +67,8 @@ import mm.uptr { uptr_check_read, uptr_check_write }
 import mm.userlease { user_lease_release }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import fs.kfs { kfs_home_unlock, kfs_homes_lock, kfs_homes_lock_later }
 import fs.home_keys {
     HomeKeyError, Released, HOME_KEY_BYTES, HOME_LEASES_MAX, home_keys_job_at, home_keys_load,
@@ -488,13 +490,13 @@ pub fn sys_job_list_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         room = MAX_PROCS as i64
     if room > 0 and uptr_check_write(rsi as *u8, (room * 8) as u64) != 0
         return Errno.Fault as i64
-    let out: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
+    let out: *u64 = rsi as *u64
     var n: i64 = 0
     for i in 0..MAX_PROCS
         let st: u8 = proc_state(i)
         if st != PROC_FREE and st != PROC_ZOMBIE and slot_authority(i) == job
             if n < room
-                out[n] = proc_at(i).pid
+                user_store(out + n, proc_at(i).pid)
             n += 1
     n
 
@@ -554,7 +556,8 @@ impl Lineage for SessionLineage
 # root of the caller's session: the chain's length, its first `max` pids
 # written to `chain` as u64s. Errno.Srch when no live process has `pid`,
 # Errno.Perm when it is outside the caller's session, Errno.Inval for a
-# negative `max`, Errno.Fault for a buffer the caller cannot write.
+# negative `max`, Errno.Fault for a buffer the caller cannot write,
+# Errno.NoMem when the kernel has no room for the chain.
 pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     var room: i64 = rdx as i64
     if room < 0
@@ -563,10 +566,16 @@ pub fn sys_process_ancestry_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i
         room = MAX_PROCS as i64
     if room > 0 and uptr_check_write(rsi as *u8, (room * 8) as u64) != 0
         return Errno.Fault as i64
-    let out: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
+    let chain: Vec<u64> = vec_zeroed<u64>(room)
+    if chain.len < room
+        return Errno.NoMem as i64
+    let out: Span<u64> = span_from_vec<u64>(@chain)
     let lineage: SessionLineage = SessionLineage { session: slot_authority(proc_current_slot()) }
     match ancestry(@lineage, rdi, out)
-        Ok(n) => n
+        Ok(n) =>
+            let users: Span<u64> = span_from_ptr<u64>(rsi as *u64, room)
+            user_copy(users.as_bytes(), out.to(n).as_bytes())
+            n
         Err(e) =>
             match e
                 AncestryError.NoProcess => Errno.Srch as i64
@@ -596,7 +605,7 @@ pub fn sys_home_key_load_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Err(e) => return e as i64
     var staged: [32]u8 = [0; 32]
     let key: [u8] = @staged
-    key.copy_from(span_from_ptr<u8>(rdx as *u8, HOME_KEY_BYTES))
+    user_copy(key, span_from_ptr<u8>(rdx as *u8, HOME_KEY_BYTES))
     user_lease_release()
     let had: bool = home_keys_has_lease(home, job)
     let loaded: Result<(), HomeKeyError> = home_keys_load(home, job, key)

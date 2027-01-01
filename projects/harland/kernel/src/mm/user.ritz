@@ -1,0 +1,78 @@
+# user: every load and store the kernel makes to a user page.
+#
+# With CR4.SMAP on, ring 0 faults on a user page unless RFLAGS.AC is set, so
+# a stray pointer can't read or write a process's memory. AC is set only
+# inside this module's functions, around their own loads and stores. A caller
+# checks the range first (mm/uptr.ritz): these copy, and don't check.
+#
+# Nothing else runs with AC set: every interrupt and exception entry clears
+# it (isr_stubs.s CLEAR_AC), SYSCALL clears it through SFMASK, and the kernel
+# is never preempted, so a window is never carried to another process.
+
+import ritzlib.span { Span }
+
+# 1 once the CPUs are to run with CR4.SMAP: STAC and CLAC are #UD on a CPU
+# without it, and in a host test. isr_stubs.s reads it.
+pub var smap_on: u8 = 0
+
+# Have the windows below open and close. Before any CPU sets CR4.SMAP.
+pub fn user_windows_enable()
+    smap_on = 1
+
+fn window_open()
+    asm x86_64:
+        cmpb $0, smap_on(%rip)
+        je 1f
+        stac
+        1:
+
+fn window_close()
+    asm x86_64:
+        cmpb $0, smap_on(%rip)
+        je 1f
+        clac
+        1:
+
+# The T at user address `at`.
+pub fn user_load<T>(at: *T) -> T
+    window_open()
+    let value: T = *at
+    window_close()
+    value
+
+# Put `value` at user address `at`.
+pub fn user_store<T>(at: *T, value: T)
+    window_open()
+    *at = value
+    window_close()
+
+# Whether `bytes` lies in the half of the address space processes have.
+fn is_users(bytes: [u8]) -> bool
+    (bytes.as_ptr() as u64 >> 63) == 0
+
+# Copy `src` to `dst`, as many bytes as the shorter holds: how many. Either
+# may be the caller's checked buffer: the window opens only for one that is,
+# so a file, a pipe or a terminal serves the kernel and a process alike.
+pub fn user_copy(dst: [u8], src: [u8]) -> i64
+    if not is_users(dst) and not is_users(src)
+        return dst.copy_from(src)
+    window_open()
+    let n: i64 = dst.copy_from(src)
+    window_close()
+    n
+
+# Zero `dst`, which may be the caller's checked buffer.
+pub fn user_zero(dst: [u8])
+    if not is_users(dst)
+        dst.zero()
+        return
+    window_open()
+    dst.zero()
+    window_close()
+
+# Call `body(at)` with the window open: the boot test's, which takes a fault
+# inside one.
+pub fn with_window_open(at: u64, body: fn(u64))
+    window_open()
+    body(at)
+    window_close()

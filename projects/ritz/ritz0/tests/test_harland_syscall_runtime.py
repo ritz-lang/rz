@@ -59,7 +59,7 @@ AREAS = {
         "sys_boot_progress_handler",
     ],
     "file": [
-        "sys_readdir_impl",
+        "directory_names",
         "sys_close_handler", "sys_fsync_handler", "sys_stat_handler", "sys_fstat_handler",
         "sys_lseek_handler", "sys_mkdir_handler", "sys_unlink_handler",
         "sys_rmdir_handler", "sys_write_handler", "sys_write_now_handler",
@@ -81,7 +81,7 @@ AREAS = {
         "sys_utimensat_handler", "sys_statfs_handler",
         "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
         # Unlinkat (0x11F), Symlinkat (0x120): ritzlib.confined's remove and link
-        "pool_readdir_to_user", "sys_unlinkat_handler", "sys_symlinkat_handler",
+        "readdir_to_user", "sys_unlinkat_handler", "sys_symlinkat_handler",
         "sys_fcntl_handler",  # Fcntl (0x121): an open file's status flags
     ],
     "ipc": [
@@ -223,7 +223,6 @@ CONSTS = {
     "memory": ["PROT_READ", "PROT_WRITE", "PROT_EXEC", "MAP_PRIVATE", "MAP_ANONYMOUS", "MAP_FIXED",
                "USER_MMAP_START", "USER_MMAP_END", "USER_STACK_PAGES", "USER_STACK_GAP_PAGES",
                "USER_STACK_END", "USER_STACK_BASE", "USER_STACK_GAP_BASE"],
-    "framebuffer": ["FBINFO_SIZE"],
 }
 
 # What main.ritz still calls (kernel_main, run_init), by area.

@@ -35,6 +35,7 @@
 import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
+import mm.user { user_copy }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
 import tty.ldisc { Ldisc }
@@ -161,6 +162,10 @@ fn out_put(p: *Pty, c: u8)
     (*p).out[(p.out_head + p.out_len) % PTY_OUT_SIZE] = c
     (*p).out_len = p.out_len + 1
 
+# The bytes of the master's read queue.
+fn out_ring(p: *Pty) -> Span<u8>
+    span_from_ptr<u8>(@(*p).out[0], PTY_OUT_SIZE)
+
 # Move up to dst.len() queued bytes into dst; how many.
 fn out_take(p: *Pty, dst: Span<u8>) -> i64
     var want: i64 = dst.len()
@@ -168,10 +173,10 @@ fn out_take(p: *Pty, dst: Span<u8>) -> i64
         want = p.out_len
     if want == 0
         return 0
-    let ring: Span<u8> = span_from_ptr<u8>(@(*p).out[0], PTY_OUT_SIZE)
-    let first: i64 = dst.copy_from(ring.slice(p.out_head, p.out_head + want))
+    let ring: Span<u8> = out_ring(p)
+    let first: i64 = user_copy(dst, ring.slice(p.out_head, p.out_head + want))
     if first < want
-        dst.from(first).copy_from(ring.slice(0, want - first))
+        user_copy(dst.from(first), ring.slice(0, want - first))
     (*p).out_head = (p.out_head + want) % PTY_OUT_SIZE
     (*p).out_len = p.out_len - want
     if p.out_len == 0
@@ -200,10 +205,13 @@ pub fn pty_master_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
         return Err(Errno.BadF)
     if p.slaves <= 0
         return Err(Errno.Io)
-    var i: i64 = 0
-    while i < src.len()
-        p.ld.input(src.get(i))
-        i = i + 1
+    var chunk: [INPUT_CHUNK]u8
+    var done: i64 = 0
+    while done < src.len()
+        let n: i64 = user_copy(@chunk, src.from(done))
+        for i in 0..n
+            p.ld.input(chunk[i])
+        done += n
     drain_echo(p)
     Ok(src.len())
 
@@ -221,6 +229,22 @@ pub fn pty_master_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
         return Ok(0)
     Err(Errno.Again)
 
+# Typed bytes moved between a process and the discipline at a time: a line at
+# most, so a canonical read never spans two chunks.
+const INPUT_CHUNK: i64 = 256
+
+# One read of `ld` into `dst`: a line in canonical mode, else what is queued.
+# An end of input behind the bytes taken is left for the next read.
+fn read_typed(ld: @&Ldisc, dst: Span<u8>) -> i64
+    var chunk: [INPUT_CHUNK]u8
+    var done: i64 = 0
+    loop
+        let left: i64 = dst.len() - done
+        let n: i64 = ld.read(@chunk[0], if left < INPUT_CHUNK then left else INPUT_CHUNK)
+        done += user_copy(dst.from(done), span_from_ptr<u8>(@chunk[0], n))
+        if n < INPUT_CHUNK or chunk[n - 1] == '\n' or done == dst.len() or ld.q_count == 0
+            return done
+
 # What the slave can read, through its line discipline.
 pub fn pty_slave_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
     if not pty_live(pty)
@@ -229,7 +253,7 @@ pub fn pty_slave_read(pty: i32, dst: Span<u8>) -> Result<i64, Errno>
     if p.slaves <= 0
         return Err(Errno.BadF)
     if p.ld.readable()
-        return Ok(p.ld.read(dst.as_ptr(), dst.len()))
+        return Ok(read_typed(@&p.ld, dst))
     if p.masters <= 0
         return Ok(0)
     Err(Errno.Again)
@@ -249,10 +273,11 @@ pub fn pty_slave_write(pty: i32, src: Span<u8>) -> Result<i64, Errno>
     var n: i64 = src.len()
     if n > room
         n = room
-    var i: i64 = 0
-    while i < n
-        out_put(p, src.get(i))
-        i = i + 1
+    let tail: i64 = (p.out_head + p.out_len) % PTY_OUT_SIZE
+    let first: i64 = user_copy(out_ring(p).from(tail), src.to(n))
+    if first < n
+        user_copy(out_ring(p), src.slice(first, n))
+    p.out_len = p.out_len + n
     Ok(n)
 
 # Whether a read of `end` would return now (bytes, or an end of file). poll's

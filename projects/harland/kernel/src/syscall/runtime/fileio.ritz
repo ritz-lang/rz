@@ -1,16 +1,17 @@
 # fileio: read, write and getdents64 of a file's fd, once the handler has
-# checked the caller's buffer. A pool file parks for the disk; when the
-# buffer is in a file mapping its bytes go through a kernel buffer then
-# (syscall/runtime/bounce.ritz).
+# checked the caller's buffer. A pool file's bytes go through a kernel buffer
+# (syscall/runtime/bounce.ritz): the pool never touches a user page, and the
+# call parks for the disk, when a page of a file mapping can go.
 
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
+import mm.user { user_copy }
 import arch.x86_64.percpu { cpu_index }
 import fs.seek { Whence }
 import fs.syscall {
-    DirPlace, fs_dir_place, fs_dir_put_back, fs_read_is_local, fs_write_local, sys_fs_read,
-    sys_fs_write, sys_getdents64, sys_lseek
+    DirPlace, fs_dir_place, fs_dir_put_back, fs_io_is_pools, fs_read_is_local,
+    fs_write_local, sys_fs_read, sys_fs_write, sys_getdents64, sys_lseek
 }
 import proc.forwards { forwards_caller, forwards_note_late }
 import proc.sched { sched_forward, sched_return_home }
@@ -49,11 +50,21 @@ impl UserPages for CallerPages
     fn release(self: @&CallerPages)
         user_lease_release()
 
-# A kernel buffer for up to `len` bytes, ROOM_BYTES at most.
+# The least it is worth moving at a time when memory is short.
+const ROOM_LEAST: i64 = 4096
+
+# A kernel buffer for up to `len` bytes, ROOM_BYTES at most, and less when
+# the heap has no run that long.
 fn room_for(len: i64) -> Result<Vec<u8>, Errno>
-    let room: Vec<u8> = vec_zeroed<u8>(if len < ROOM_BYTES then len else ROOM_BYTES)
-    if room.len == 0
-        return Err(Errno.NoMem)
+    var want: i64 = if len < ROOM_BYTES then len else ROOM_BYTES
+    var room: Vec<u8> = vec_with_cap<u8>(want)
+    while room.cap < want
+        if want <= ROOM_LEAST
+            return Err(Errno.NoMem)
+        want = want / 2
+        room = vec_with_cap<u8>(want)
+    # Left as the heap had it: only what a file or a listing wrote is copied.
+    room.len = want
     Ok(room)
 
 fn rax_of(r: Bounced) -> i64
@@ -61,15 +72,18 @@ fn rax_of(r: Bounced) -> i64
         Moved(n) => n
         NoPage => Errno.Fault as i64
 
-# Whether the caller's own pages may be handed to the file: nothing parks
-# with them held. An AP is given only calls that need no disk
-# (syscall/runtime/entry.ritz), and a kernel buffer is not its to allocate.
-fn goes_direct(fd: i32) -> bool
+# Whether the caller's own pages may be handed to the file: its bytes are
+# moved by mm/user.ritz's copies, and nothing parks with them held. An AP is
+# given only calls that need no disk (syscall/runtime/entry.ritz), and a
+# kernel buffer is not its to allocate.
+fn goes_direct(fd: i32, writing: bool) -> bool
+    if fs_io_is_pools(fd, writing)
+        return false
     not user_lease_held() or cpu_index() != PROC_BSP_CPU or fs_read_is_local(fd)
 
 # read(fd, out): the bytes read, or -errno.
 pub fn fd_read_to(fd: i32, out: [u8]) -> i64
-    if goes_direct(fd)
+    if out.len == 0 or goes_direct(fd, false)
         return sys_fs_read(fd, out.as_ptr(), out.len as u64)
     let room: Vec<u8> = match room_for(out.len)
         Ok(r) => r
@@ -91,7 +105,7 @@ pub fn fd_write_from(fd: i32, data: [u8]) -> i64
         let n: i64 = fd_write_from(fd, data)
         sched_return_home()
         return n
-    if goes_direct(fd)
+    if data.len == 0 or goes_direct(fd, true)
         return sys_fs_write(fd, data.as_ptr(), data.len as u64)
     let room: Vec<u8> = match room_for(data.len)
         Ok(r) => r
@@ -100,17 +114,18 @@ pub fn fd_write_from(fd: i32, data: [u8]) -> i64
     var caller = CallerPages { }
     rax_of(bounce_write(@&file, @&caller, data, span_from_vec<u8>(@room)))
 
-# A kernel buffer a directory's listing is made in, for a caller's `out` in
-# a file mapping, whose pages are let go: the listing may read the disk.
+# A kernel buffer a directory's listing is made in, for a caller's `out`,
+# whose pages are let go: the listing may read the disk.
 pub fn listing_room(out: [u8]) -> Result<Vec<u8>, Errno>
-    let room: Vec<u8> = room_for(out.len)?
+    # Zeroed: a record's padding goes to the caller.
+    let room: Vec<u8> = vec_zeroed<u8>(if out.len < ROOM_BYTES then out.len else ROOM_BYTES)
+    if room.len == 0 and out.len > 0
+        return Err(Errno.NoMem)
     user_lease_release()
     Ok(room)
 
 # getdents64(fd, out): the bytes of the records written.
 pub fn dir_entries(fd: i32, out: [u8]) -> Result<i64, Errno>
-    if not user_lease_held()
-        return sys_getdents64(fd, out)
     let from: DirPlace = fs_dir_place(fd)?
     let room: Vec<u8> = listing_room(out)?
     let records: [u8] = span_from_vec<u8>(@room)
@@ -118,5 +133,5 @@ pub fn dir_entries(fd: i32, out: [u8]) -> Result<i64, Errno>
     if uptr_check_write(out.as_ptr(), n as u64) != 0
         fs_dir_put_back(fd, from)
         return Err(Errno.Fault)
-    out.to(n).copy_from(records.to(n))
+    user_copy(out.to(n), records.to(n))
     Ok(n)
