@@ -4,7 +4,9 @@
  * then AF_INET6 servers: the pair nginx's stock config listens with, and a
  * dual-stack one that serves an IPv4 client; then the two ICMP sockets
  * `ping` opens, each with an echo to the gateway, and an echo sent as
- * `ping` does, by a SIGALRM handler over a blocked read.
+ * `ping` does, by a SIGALRM handler over a blocked read; then an
+ * edge-triggered epoll watch of a ping socket, told once of each reply, and
+ * one of a datagram socket that hears both the guest itself and netd.
  *
  * No libc: every call is a raw syscall, so the numbers and structs are
  * exactly what musl's ioctl() and open() send. Each check prints
@@ -45,7 +47,10 @@ typedef unsigned char u8;
 #define SYS_wait4 61
 #define SYS_setresuid 117
 #define SYS_clock_gettime 228
+#define SYS_epoll_wait 232
+#define SYS_epoll_ctl 233
 #define SYS_accept4 288
+#define SYS_epoll_create1 291
 
 #define AF_INET 2
 #define AF_INET6 10
@@ -60,6 +65,10 @@ typedef unsigned char u8;
 #define IPPROTO_IPV6 41
 #define IPV6_V6ONLY 26
 #define POLLIN 1
+#define EPOLL_CTL_ADD 1
+#define EPOLLIN 0x1
+#define EPOLLOUT 0x4
+#define EPOLLET 0x80000000u
 #define EPERM 1
 #define EAGAIN 11
 #define EINVAL 22
@@ -75,6 +84,7 @@ typedef unsigned char u8;
 #define ECHO_BYTES (ICMP_HEAD_BYTES + 7)
 #define ECHO_IDENT 0x4321
 #define REPLY_MS 5000
+#define IDLE_MS 50
 #define NOBODY 65534
 
 #define CLOCK_MONOTONIC 1
@@ -652,6 +662,109 @@ static void send_from_handler(i64 sock, const u8 *to) {
     result("a handler's send does not wait", alarm_sent == ECHO_BYTES && alarm_took < SLOW_MS, "ms", alarm_took);
 }
 
+/* The events the one watch of `ep` has within `ms`, or 0. */
+static i64 edge(i64 ep, i64 ms) {
+    struct __attribute__((packed)) {
+        u32 events;
+        u64 data;
+    } e = {0, 0};
+    i64 n = sys6(SYS_epoll_wait, ep, (i64)&e, 1, ms, 0, 0);
+    return n == 1 ? (i64)e.events : n;
+}
+
+/* What Go's netpoller asks of a socket whose readiness the host knows. */
+static void edges(const u8 *to) {
+    struct __attribute__((packed)) {
+        u32 events;
+        u64 data;
+    } e = {EPOLLIN | EPOLLOUT | EPOLLET, 0};
+    static u8 buf[256];
+    i64 sock = sys3(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMP);
+    i64 ep = sys3(SYS_epoll_create1, 0, 0, 0);
+    i64 r = sys6(SYS_epoll_ctl, ep, EPOLL_CTL_ADD, sock, (i64)&e, 0, 0);
+    result("edge watch", r == 0, "ret", r);
+    r = edge(ep, REPLY_MS);
+    result("edge: room", r == EPOLLOUT, "events", r);
+    r = edge(ep, IDLE_MS);
+    result("edge: room is told once", r == 0, "events", r);
+    for (u8 seq = 11; seq <= 12; seq++) {
+        send_icmp(sock, ICMP_ECHO, seq, to);
+        r = edge(ep, REPLY_MS);
+        result("edge: a reply", (r & EPOLLIN) != 0, "events", r);
+        r = edge(ep, IDLE_MS);
+        result("edge: a reply is told once", r == 0, "events", r);
+        r = sys6(SYS_recvfrom, sock, (i64)buf, sizeof buf, 0, 0, 0);
+        result("edge: the reply", r == ECHO_BYTES && buf[7] == seq, "read", r);
+        r = sys6(SYS_recvfrom, sock, (i64)buf, sizeof buf, 0, 0, 0);
+        result("edge: drained", r == -EAGAIN, "read", r);
+    }
+    sys3(SYS_close, ep, 0, 0);
+    sys3(SYS_close, sock, 0, 0);
+}
+
+/* Send `text` to `to` from a socket of its own: what sendto returned. */
+static i64 send_one(const void *to, const char *text) {
+    i64 tx = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    i64 sent = sys6(SYS_sendto, tx, (i64)text, (i64)len(text), 0, (i64)to, sizeof(struct in4));
+    sys3(SYS_close, tx, 0, 0);
+    return sent;
+}
+
+/* An edge-triggered watch of a datagram socket that hears the guest itself
+ * first, and netd too once it has sent outside: a datagram from either side
+ * is told, whatever the watch had told of the other's before. */
+static void edges_from_both_sides(void) {
+    struct __attribute__((packed)) {
+        u32 events;
+        u64 data;
+    } e = {EPOLLIN | EPOLLET, 0};
+    struct in4 any = at4(0, 0, 0);
+    struct in4 name;
+    int n = sizeof name;
+    u8 far[16], own[16];
+    char buf[8] = {0};
+    i64 d = sys3(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    i64 r = sys3(SYS_bind, d, (i64)&any, sizeof any);
+    r = r == 0 ? sys3(SYS_getsockname, d, (i64)&name, (i64)&n) : r;
+    u16 port = be16(name.port);
+    struct in4 lo = at4(port, 127, 1);
+    own_into(own, port);
+    gateway_into(far);
+    far[3] = 9;
+    i64 ep = sys3(SYS_epoll_create1, 0, 0, 0);
+    r = r == 0 ? sys6(SYS_epoll_ctl, ep, EPOLL_CTL_ADD, d, (i64)&e, 0, 0) : r;
+    result("both sides: watch", r == 0, "ret", r);
+
+    send_one(&lo, "a");
+    r = edge(ep, REPLY_MS);
+    result("both sides: 127.0.0.1 is told", r == EPOLLIN, "events", r);
+    r = sys6(SYS_recvfrom, d, (i64)buf, sizeof buf, 0, 0, 0);
+    i64 end = sys6(SYS_recvfrom, d, (i64)buf + 1, sizeof buf - 1, 0, 0, 0);
+    result("both sides: and drained", r == 1 && buf[0] == 'a' && end == -EAGAIN, "ret", r == 1 ? end : r);
+
+    r = sys6(SYS_sendto, d, (i64)"out", 3, 0, (i64)far, sizeof far);
+    result("both sides: a send outside", r == 3, "ret", r);
+    send_one(own, "b");
+    r = edge(ep, REPLY_MS);
+    result("both sides: the first from netd is told", r == EPOLLIN, "events", r);
+    r = sys6(SYS_recvfrom, d, (i64)buf, sizeof buf, 0, 0, 0);
+    end = sys6(SYS_recvfrom, d, (i64)buf + 1, sizeof buf - 1, 0, 0, 0);
+    result("both sides: and drained too", r == 1 && buf[0] == 'b' && end == -EAGAIN, "ret", r == 1 ? end : r);
+
+    /* Take just the one that came: the next is told though no read failed. */
+    send_one(&lo, "c");
+    r = edge(ep, REPLY_MS);
+    result("both sides: 127.0.0.1 is told again", r == EPOLLIN, "events", r);
+    r = sys6(SYS_recvfrom, d, (i64)buf, sizeof buf, 0, 0, 0);
+    end = edge(ep, IDLE_MS);
+    result("both sides: once", r == 1 && buf[0] == 'c' && end == 0, "ret", r == 1 ? end : r);
+    send_one(own, "d");
+    r = edge(ep, REPLY_MS);
+    result("both sides: and netd's after it", r == EPOLLIN, "events", r);
+    sys3(SYS_close, ep, 0, 0);
+    sys3(SYS_close, d, 0, 0);
+}
+
 static void echoes(void) {
     u8 to[16];
     int found = gateway_into(to);
@@ -667,6 +780,7 @@ static void echoes(void) {
     if (ping >= 0) {
         send_from_handler(ping, to);
     }
+    edges(to);
 
     i64 raw = sys3(SYS_socket, AF_INET, SOCK_RAW, IPPROTO_ICMP);
     result("raw socket", raw >= 0, "errno", raw);
@@ -698,6 +812,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     port_picked_at_bind();
     datagrams_from_both_sides();
     loopback_stays_in();
+    edges_from_both_sides();
     /* Last: it gives up root. */
     echoes();
     /* One write, so the verdict reaches a shared log whole. */

@@ -1,13 +1,14 @@
 # epoll: the guest's epoll instances as lxk keeps them. An instance is a
-# set of watched descriptors; epoll_wait polls them the way poll does, so
-# an instance holds only what was asked for. Edge-triggered watches are
-# reported as level-triggered: a caller that drains to EAGAIN, as an
-# EPOLLET caller must, sees the same events.
+# set of watched descriptors; epoll_wait polls them the way poll does. An
+# edge-triggered watch also holds what it has told its caller, and the
+# file's counts (lib.edges) as it told it: the caller hears of that again
+# only once a count has moved.
 
 import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.edges { Edges }
 import lib.filekey { FileKey }
 
 pub const LINUX_EPOLL_CREATE: u64 = 213
@@ -25,6 +26,7 @@ pub const EPOLLOUT: u32 = 0x4
 pub const EPOLLERR: u32 = 0x8
 pub const EPOLLHUP: u32 = 0x10
 pub const EPOLLONESHOT: u32 = 0x40000000
+pub const EPOLLET: u32 = 0x80000000
 pub const EPOLL_CLOEXEC: u64 = 0x80000
 # The bits a watch asks poll for; the rest are flags of the watch.
 const EPOLL_POLL_BITS: u32 = 0xFFFF
@@ -33,9 +35,10 @@ const EPOLL_POLL_BITS: u32 = 0xFFFF
 pub const EPOLL_EVENT_BYTES: i64 = 12
 const EVENT_DATA: i64 = 4
 
-# Instances one guest holds open at once, and descriptors one watches.
-pub const EPOLL_CAP: i64 = 8
-pub const EPOLL_WATCH: i64 = 16
+# Instances one guest holds open at once, and descriptors one watches. A
+# Go process has one instance, and watches every pipe and socket it opens.
+pub const EPOLL_CAP: i64 = 32
+pub const EPOLL_WATCH: i64 = 128
 
 const EEXIST: i64 = -17
 const ENOENT: i64 = -2
@@ -71,8 +74,27 @@ pub struct Watch
     fd: i64
     events: u32
     data: u64
+    told: u32               # of an edge-triggered watch: the bits reported,
+    seen: Edges             # and the file's counts as they were
 
 impl Watch
+    # A watch that has reported nothing yet.
+    pub fn new(file: FileKey, fd: i64, events: u32, data: u64) -> Watch
+        Watch { file: file, fd: fd, events: events, data: data, told: 0, seen: Edges.none() }
+
+    fn is_edge_triggered(self: @Watch) -> bool
+        (self.events & EPOLLET) != 0
+
+    # The bits this watch has reported that are no news while the file's
+    # counts are `now`. A hangup or an error comes with either count.
+    pub fn stale(self: @Watch, now: Edges) -> u32
+        var bits: u32 = self.told
+        if now.input != self.seen.input
+            bits = bits & ~(EPOLLIN | EPOLLHUP | EPOLLERR)
+        if now.output != self.seen.output
+            bits = bits & ~(EPOLLOUT | EPOLLHUP | EPOLLERR)
+        bits
+
     # The poll events this watch asks for. A one-shot watch already
     # reported asks for none.
     pub fn poll_events(self: @Watch) -> u32
@@ -92,14 +114,22 @@ struct Instance
     used: [EPOLL_WATCH]bool
     watches: [EPOLL_WATCH]Watch
 
+# What one poll entry of the epoll_wait under way asks about: its watch's
+# place, and its file's counts from before the poll, so that what comes
+# during it is told next time.
+pub struct Asked
+    place: i64
+    edges: Edges
+
 # Every epoll instance the guest holds, shared by every task: dup and fork
 # copy a descriptor, and the instance goes with its last one.
 pub struct EpollTable
+    asked: [EPOLL_WATCH]Asked
     open: [EPOLL_CAP]bool
     instances: [EPOLL_CAP]Instance
 
 fn no_watch() -> Watch
-    Watch { file: FileKey.Own(-1, -1), fd: -1, events: 0, data: 0 }
+    Watch.new(FileKey.Own(-1, -1), -1, 0, 0)
 
 impl EpollTable
     # A table with no instance open.
@@ -185,13 +215,29 @@ impl EpollTable
             return None
         Some(self.instances[id].watches[n])
 
-    # Watch `n` of instance `id` reported: a one-shot one asks for nothing
-    # until a MOD.
-    pub fn reported(self: @&EpollTable, id: i64, n: i64)
+    # Watch `n` of instance `id` reported `revents`, polled when its file's
+    # counts were `at`: an edge-triggered one is not to repeat them, and a
+    # one-shot one asks for nothing until a MOD.
+    pub fn reported(self: @&EpollTable, id: i64, n: i64, revents: u32, at: Edges)
         if not self.is_open(id) or n < 0 or n >= EPOLL_WATCH or not self.instances[id].used[n]
             return
-        if (self.instances[id].watches[n].events & EPOLLONESHOT) != 0
-            self.instances[id].watches[n].events = EPOLLONESHOT
+        let watch: @&Watch = @&self.instances[id].watches[n]
+        if watch.is_edge_triggered()
+            watch.told = watch.stale(at) | revents
+            watch.seen = at
+        if (watch.events & EPOLLONESHOT) != 0
+            watch.events = EPOLLONESHOT
+
+    # Whether an edge-triggered watch has told of `file`, so that a wait
+    # asks less of it until its counts move.
+    pub fn has_told(self: @EpollTable, file: FileKey) -> bool
+        for id in 0..EPOLL_CAP
+            if self.open[id]
+                for w in 0..EPOLL_WATCH
+                    let watch: @Watch = @self.instances[id].watches[w]
+                    if self.instances[id].used[w] and watch.told != 0 and watch.file.same(file)
+                        return true
+        false
 
     # The last descriptor of `file` was closed: no instance watches it any
     # more, whichever table or number held it.
