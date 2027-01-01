@@ -527,7 +527,8 @@ CHECKS: dict[str, Check] = {
     "lx/calls": _lx_calls,
     "lx/caps": _lx([
         r"cap: start", r"cap: fds 1024 then EMFILE", r"cap: tasks 1024 then EAGAIN",
-        r"cap: memory 762 MiB held", r"cap: done", r"cap: memory refused ENOMEM",
+        r"cap: memory 762 MiB held", r"cap: done", r"cap: zombies hold no memory",
+        r"cap: memory refused ENOMEM",
         r"cap: memory toucher killed", r"lxk: out of memory: killed a task",
         r"cap: copy-on-write breaker killed", r"cap: done", r"cap: all done"], bad=["cap: FAIL"]),
     # A check prints the secret when a path reached it.

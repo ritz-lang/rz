@@ -21,6 +21,7 @@
 #define SYS_FORK 57
 #define SYS_EXIT 60
 #define SYS_WAIT4 61
+#define SYS_WAITID 247
 
 #define EAGAIN 11
 #define ENOMEM 12
@@ -46,6 +47,12 @@
 #define COPIER_WRONG_SIGNAL 1
 #define COPIES_NEVER_RAN_OUT 2
 #define SIGKILL 9
+/* Dead children left unreaped, which together touched twice the guest. */
+#define ZOMBIES 16
+#define ZOMBIE_BYTES (2 * GUEST_BYTES / ZOMBIES)
+#define P_PID 1
+#define WEXITED 4
+#define WNOWAIT 0x01000000
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f) {
     long ret;
@@ -294,9 +301,42 @@ static long spawn(void (*child)(void)) {
     return pid;
 }
 
+static void touch_and_quit(void) {
+    long at = map_anon(ZOMBIE_BYTES);
+    if (at < 0) {
+        quit(1);
+    }
+    for (long off = 0; off < ZOMBIE_BYTES; off += PAGE) {
+        *(volatile long *)(at + off) = off;
+    }
+    quit(0);
+}
+
+/* A process gives its memory back as it exits, not as it is waited for:
+   children that each fit the guest, one after another, all do. */
+static void leave_zombies(void) {
+    static char info[128];
+    long pids[ZOMBIES];
+    for (long i = 0; i < ZOMBIES; i++) {
+        pids[i] = spawn(touch_and_quit);
+        long r = sys6(SYS_WAITID, P_PID, pids[i], (long)info, WEXITED | WNOWAIT, 0, 0);
+        if (r != 0) {
+            fail("waitid", r);
+        }
+    }
+    for (long i = 0; i < ZOMBIES; i++) {
+        int status = wait_for(pids[i]);
+        if (status != 0) {
+            fail("a child short of memory beside zombies, status", status);
+        }
+    }
+    out("cap: zombies hold no memory\n");
+}
+
 /* lx refuses memory before the guest runs out: a map past the address
    space is ENOMEM, and a touch past the pool kills only the toucher. */
 static void fill_memory(void) {
+    leave_zombies();
     int status = wait_for(spawn(map_until_refused));
     if ((status & 0x7f) != 0) {
         fail("mapper killed by signal", status & 0x7f);

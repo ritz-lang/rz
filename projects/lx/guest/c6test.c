@@ -4954,6 +4954,376 @@ static void test_watch_ends_with_its_file(void) {
     watch_ends_with_its_file("watch, child's copy on 1", 1);
 }
 
+/* What `ep` reports within `ms`: the first event's bits, 0 when it times
+ * out, or an errno. */
+static i64 edge_wait(i64 ep, i64 ms) {
+    struct epoll_event64 got[4] = {{0, 0}};
+    i64 n = sys4(SYS_epoll_wait, ep, got, 4, ms);
+    return n > 0 ? (i64)got[0].events : n;
+}
+
+/* Longer than a report takes to come, and the wait of a row that wants none. */
+#define EDGE_SOON 2000
+#define EDGE_NONE 50
+/* What Go's netpoller asks of every socket and pipe. */
+#define EPOLL_GO (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)
+#define EPOLLHUP_ 0x10u
+
+/* A connected, nonblocking TCP pair over 127.0.0.1. */
+static void tcp_pair(int *pair) {
+    unsigned char at[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    int size = sizeof at;
+    i64 l = sys3(SYS_socket, 2, 1 | O_CLOEXEC, 0);
+    sys3(SYS_bind, l, at, sizeof at);
+    sys2(SYS_listen, l, 1);
+    sys3(SYS_getsockname, l, at, &size);
+    pair[0] = (int)sys3(SYS_socket, 2, 1 | O_CLOEXEC, 0);
+    sys3(SYS_connect, pair[0], at, sizeof at);
+    pair[1] = (int)sys4(SYS_accept4, l, 0, 0, O_CLOEXEC | O_NONBLOCK);
+    sys3(SYS_fcntl, pair[0], 4, O_NONBLOCK);
+    sys1(SYS_close, l);
+}
+
+/* An edge-triggered watch of `pair[0]`, connected to `pair[1]`, says each
+ * thing once: that it is writable, that data came, though what came before
+ * is unread, and that the other end closed. Closes both. */
+static void edges_of_a_stream(const char *name, int *pair) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    i64 r = epoll_add(ep, 1, pair[0], EPOLL_GO, 1);
+    check(eof_check(name, "an edge-triggered watch"), r == 0, r);
+    r = edge_wait(ep, EDGE_SOON);
+    check(eof_check(name, "an idle stream is writable"), r > 0 && (r & EPOLLOUT) != 0 && (r & EPOLLIN) == 0, r);
+    r = edge_wait(ep, EDGE_NONE);
+    check(eof_check(name, "and is so once"), r == 0, r);
+    for (int i = 0; i < 2; i++) {
+        sys3(SYS_write, pair[1], "a", 1);
+        r = edge_wait(ep, EDGE_SOON);
+        check(eof_check(name, i == 0 ? "data came" : "more came, the first unread"), r > 0 && (r & EPOLLIN) != 0, r);
+        r = edge_wait(ep, EDGE_NONE);
+        check(eof_check(name, "said once"), r == 0, r);
+    }
+    char into[8];
+    r = sys3(SYS_read, pair[0], into, sizeof into);
+    check(eof_check(name, "both bytes are read"), r == 2, r);
+    sys3(SYS_write, pair[1], "a", 1);
+    r = edge_wait(ep, EDGE_SOON);
+    check(eof_check(name, "data came after the read"), r > 0 && (r & EPOLLIN) != 0, r);
+    sys1(SYS_close, pair[1]);
+    r = edge_wait(ep, EDGE_SOON);
+    check(eof_check(name, "the other end closed"), r > 0 && (r & (EPOLLIN | EPOLLHUP_ | EPOLLRDHUP)) != 0, r);
+    r = edge_wait(ep, EDGE_NONE);
+    check(eof_check(name, "said once too"), r == 0, r);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, ep);
+}
+
+/* A stream whose writer filled it reports room when the reader makes some. */
+static void edge_of_room(const char *name, i64 from, i64 to) {
+    static char block[4096];
+    i64 r = 0;
+    for (int i = 0; i < 4096 && r >= 0; i++) {
+        r = sys3(SYS_write, to, block, sizeof block);
+    }
+    check(eof_check(name, "is full"), r == -EAGAIN, r);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, to, EPOLLOUT | EPOLLET, 1);
+    r = edge_wait(ep, EDGE_NONE);
+    check(eof_check(name, "a full one is not writable"), r == 0, r);
+    do {
+        r = sys3(SYS_read, from, block, sizeof block);
+    } while (r > 0);
+    r = edge_wait(ep, EDGE_SOON);
+    check(eof_check(name, "room after it was full"), r == EPOLLOUT, r);
+    r = edge_wait(ep, EDGE_NONE);
+    check(eof_check(name, "room is said once"), r == 0, r);
+    sys1(SYS_close, ep);
+}
+
+static void test_edges_of_streams(void) {
+    int p[2] = {-1, -1};
+    tcp_pair(p);
+    edges_of_a_stream("edge, tcp", p);
+    sys4(SYS_socketpair, 1, 1 | O_CLOEXEC | O_NONBLOCK, 0, p);
+    edges_of_a_stream("edge, socketpair", p);
+    sys2(SYS_pipe2, p, O_CLOEXEC | O_NONBLOCK);
+    edge_of_room("edge, pipe", p[0], p[1]);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+    sys4(SYS_socketpair, 1, 1 | O_CLOEXEC | O_NONBLOCK, 0, p);
+    edge_of_room("edge, socketpair", p[1], p[0]);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+}
+
+/* A datagram that comes while another waits is news too. */
+static void test_edges_of_datagrams(void) {
+    unsigned char at[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    int size = sizeof at;
+    i64 to = sys3(SYS_socket, 2, 2 | O_CLOEXEC | O_NONBLOCK, 0);
+    i64 from = sys3(SYS_socket, 2, 2 | O_CLOEXEC, 0);
+    sys3(SYS_bind, to, at, sizeof at);
+    sys3(SYS_getsockname, to, at, &size);
+    sys3(SYS_connect, from, at, sizeof at);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, to, EPOLL_GO, 1);
+    edge_wait(ep, EDGE_NONE);
+    for (int i = 0; i < 2; i++) {
+        sys3(SYS_write, from, "a", 1);
+        i64 r = edge_wait(ep, EDGE_SOON);
+        check(eof_check("edge, udp", i == 0 ? "a datagram came" : "another came, the first unread"),
+              r > 0 && (r & EPOLLIN) != 0, r);
+        r = edge_wait(ep, EDGE_NONE);
+        check(eof_check("edge, udp", "said once"), r == 0, r);
+    }
+    sys1(SYS_close, from);
+    sys1(SYS_close, to);
+    sys1(SYS_close, ep);
+}
+
+/* A listener says each connection once, whether or not one still waits. */
+static void test_edges_of_a_listener(void) {
+    unsigned char at[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    int size = sizeof at;
+    i64 l = sys3(SYS_socket, 2, 1 | O_CLOEXEC | O_NONBLOCK, 0);
+    sys3(SYS_bind, l, at, sizeof at);
+    sys2(SYS_listen, l, 4);
+    sys3(SYS_getsockname, l, at, &size);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, l, EPOLLIN | EPOLLET, 1);
+    i64 dialer[2];
+    for (int i = 0; i < 2; i++) {
+        dialer[i] = sys3(SYS_socket, 2, 1 | O_CLOEXEC, 0);
+        sys3(SYS_connect, dialer[i], at, sizeof at);
+        i64 r = edge_wait(ep, EDGE_SOON);
+        check(eof_check("edge, listener", i == 0 ? "a connection came" : "another came, the first waiting"),
+              r == EPOLLIN, r);
+        r = edge_wait(ep, EDGE_NONE);
+        check(eof_check("edge, listener", "said once"), r == 0, r);
+    }
+    sys1(SYS_close, dialer[0]);
+    sys1(SYS_close, dialer[1]);
+    sys1(SYS_close, l);
+    sys1(SYS_close, ep);
+}
+
+/* Each write of an eventfd is news, read or not, as Go's netpollBreak
+ * needs. EPOLL_CTL_MOD, and a DEL and ADD, say again what is ready;
+ * EPOLLONESHOT stops all news until a MOD; a level-triggered watch repeats. */
+static void test_edges_of_an_eventfd(void) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    i64 fd = sys2(SYS_eventfd2, 0, 0x800);
+    u64 one = 1;
+    epoll_add(ep, 1, fd, EPOLLIN | EPOLLET, 1);
+    for (int i = 0; i < 2; i++) {
+        sys3(SYS_write, fd, &one, 8);
+        i64 r = edge_wait(ep, EDGE_SOON);
+        check(i == 0 ? "edge: an eventfd written" : "edge: written again, unread", r == EPOLLIN, r);
+        r = edge_wait(ep, EDGE_NONE);
+        check("edge: said once", r == 0, r);
+    }
+    epoll_add(ep, 3, fd, EPOLLIN | EPOLLET, 1);
+    i64 r = edge_wait(ep, EDGE_SOON);
+    check("edge: EPOLL_CTL_MOD says what is ready", r == EPOLLIN, r);
+    r = edge_wait(ep, EDGE_NONE);
+    check("edge: once", r == 0, r);
+    epoll_add(ep, 2, fd, 0, 0);
+    epoll_add(ep, 1, fd, EPOLLIN | EPOLLET, 1);
+    r = edge_wait(ep, EDGE_SOON);
+    check("edge: a new watch says what is ready", r == EPOLLIN, r);
+    epoll_add(ep, 3, fd, EPOLLIN | EPOLLET | EPOLLONESHOT, 1);
+    r = edge_wait(ep, EDGE_SOON);
+    check("edge: a one-shot watch reports", r == EPOLLIN, r);
+    sys3(SYS_write, fd, &one, 8);
+    r = edge_wait(ep, EDGE_NONE);
+    check("edge: and a write does not rearm it", r == 0, r);
+    epoll_add(ep, 3, fd, EPOLLIN, 1);
+    for (int i = 0; i < 3; i++) {
+        r = edge_wait(ep, EDGE_SOON);
+        check("level: unread is reported each time", r == EPOLLIN, r);
+    }
+    /* Two are ready and the caller takes one: the other is not lost. */
+    i64 other = sys2(SYS_eventfd2, 1, 0x800);
+    epoll_add(ep, 3, fd, EPOLLIN | EPOLLET, 1);
+    epoll_add(ep, 1, other, EPOLLIN | EPOLLET, 2);
+    struct epoll_event64 got[2] = {{0, 0}};
+    i64 n = sys4(SYS_epoll_wait, ep, got, 1, EDGE_SOON);
+    i64 m = sys4(SYS_epoll_wait, ep, got + 1, 1, EDGE_SOON);
+    check("edge: what did not fit is reported next", n == 1 && m == 1 && got[0].data + got[1].data == 3, m);
+    r = edge_wait(ep, EDGE_NONE);
+    check("edge: and then nothing", r == 0, r);
+    sys1(SYS_close, other);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, ep);
+}
+
+/* A periodic timer nobody reads is news once; read, it is again. */
+static void test_edges_of_a_timer(void) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    i64 fd = sys2(SYS_timerfd_create, 1, 0x800);
+    struct itimerspec64 every = {{0, 10000000}, {0, 10000000}};
+    epoll_add(ep, 1, fd, EPOLLIN | EPOLLET, 1);
+    sys4(SYS_timerfd_settime, fd, 0, &every, 0);
+    for (int i = 0; i < 2; i++) {
+        i64 r = edge_wait(ep, EDGE_SOON);
+        check("edge: a timer fired", r == EPOLLIN, r);
+        r = edge_wait(ep, EDGE_NONE);
+        check("edge: said once until it is read", r == 0, r);
+        u64 fired = 0;
+        sys3(SYS_read, fd, &fired, 8);
+    }
+    sys1(SYS_close, fd);
+    sys1(SYS_close, ep);
+}
+
+/* What always answers at once takes no watch, which is how Go learns to
+ * read it without its poller. */
+static void test_epoll_refuses_files(void) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    static const char *const names[] = {"/proc/self/exe", "/tmp", "/dev/null", "/proc/self/status"};
+    for (u64 i = 0; i < sizeof names / sizeof *names; i++) {
+        i64 fd = sys3(SYS_open, names[i], O_CLOEXEC, 0);
+        i64 r = epoll_add(ep, 1, fd, EPOLLIN, 1);
+        check(eof_check("epoll refuses", names[i]), fd >= 0 && r == -EPERM, r);
+        sys1(SYS_close, fd);
+    }
+    i64 fd = sys2(SYS_memfd_create, "c6", 1);
+    i64 r = epoll_add(ep, 1, fd, EPOLLIN, 1);
+    check("epoll refuses a memfd", r == -EPERM, r);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, ep);
+}
+
+/* A Go program that starts plugins watches tens of descriptors. */
+#define MANY_WATCHES 60
+
+static void test_epoll_many_watches(void) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    i64 fds[MANY_WATCHES];
+    i64 bad = 0;
+    for (int i = 0; i < MANY_WATCHES; i++) {
+        fds[i] = sys2(SYS_eventfd2, 0, 0x800);
+        i64 r = epoll_add(ep, 1, fds[i], EPOLLIN | EPOLLET, i);
+        bad = r < 0 ? r : bad;
+    }
+    check("epoll watches sixty descriptors", bad == 0, bad);
+    u64 one = 1;
+    sys3(SYS_write, fds[MANY_WATCHES - 1], &one, 8);
+    struct epoll_event64 got[4] = {{0, 0}};
+    i64 n = sys4(SYS_epoll_wait, ep, got, 4, EDGE_SOON);
+    check("epoll reports the last of them", n == 1 && got[0].data == MANY_WATCHES - 1, n);
+    for (int i = 0; i < MANY_WATCHES; i++) {
+        sys1(SYS_close, fds[i]);
+    }
+    sys1(SYS_close, ep);
+}
+
+/* Go's netpoller with one idle connection: each wait runs to its timeout. */
+static void test_epoll_idle_loop(void) {
+    int p[2] = {-1, -1};
+    tcp_pair(p);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, p[0], EPOLL_GO, 1);
+    i64 calls = 0;
+    struct epoll_event64 got[4];
+    for (i64 end = now_ms() + 1000; now_ms() < end; calls++) {
+        sys6(SYS_epoll_pwait, ep, (i64)got, 4, 100, 0, 8);
+    }
+    out("c6: epoll_pwait calls in 1 s beside an idle connection: ");
+    out_num(calls);
+    out("\n");
+    check("epoll sleeps beside an idle connection", calls <= 12, calls);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+    sys1(SYS_close, ep);
+}
+
+/* The write races the wait: the thread writes as soon as the last round is
+ * answered, while the waiter goes back to epoll_wait. Every write is one
+ * report. The eventfd is never read, so only its edges can wake the wait. */
+#define EDGE_ROUNDS 1000
+
+static int race_fd;
+static int race_go[2];
+static u64 racer_stack[512];
+
+static void racer(void) {
+    u64 one = 1;
+    char c;
+    while (sys3(SYS_read, race_go[0], &c, 1) == 1) {
+        sys3(SYS_write, race_fd, &one, 8);
+    }
+    sys1(SYS_exit, 0);
+}
+
+static void test_epoll_race(void) {
+    race_fd = (int)sys2(SYS_eventfd2, 0, 0x800);
+    sys2(SYS_pipe2, race_go, O_CLOEXEC);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, race_fd, EPOLLIN | EPOLLET, 1);
+    start_thread(&racer_stack[512], racer);
+    i64 rounds = 0;
+    while (rounds < EDGE_ROUNDS) {
+        sys3(SYS_write, race_go[1], "g", 1);
+        if (edge_wait(ep, EDGE_SOON) != EPOLLIN) {
+            break;
+        }
+        rounds++;
+    }
+    check("edge: no write is lost against a wait", rounds == EDGE_ROUNDS, rounds);
+    i64 r = edge_wait(ep, EDGE_NONE);
+    check("edge: nor told twice", r == 0, r);
+    sys1(SYS_close, race_go[1]);
+    sleep_ms(20);
+    sys1(SYS_close, race_go[0]);
+    sys1(SYS_close, race_fd);
+    sys1(SYS_close, ep);
+}
+
+/* A wait under way hears of a watch another thread adds, and of a timer it
+ * arms. Go adds each new connection while a thread sits in epoll_pwait. */
+static int late_ep;
+static int late_fd;
+static int late_timer;
+
+static void late_adder(void) {
+    sleep_ms(50);
+    epoll_add(late_ep, 1, late_fd, EPOLLIN | EPOLLET, 1);
+    sleep_ms(100);
+    struct itimerspec64 soon = {{0, 0}, {0, 1000000}};
+    sys4(SYS_timerfd_settime, late_timer, 0, &soon, 0);
+    sys1(SYS_exit, 0);
+}
+
+static void test_epoll_changed_under_a_wait(void) {
+    late_ep = (int)sys1(SYS_epoll_create1, O_CLOEXEC);
+    late_fd = (int)sys2(SYS_eventfd2, 1, 0x800);
+    late_timer = (int)sys2(SYS_timerfd_create, 1, 0x800);
+    epoll_add(late_ep, 1, late_timer, EPOLLIN | EPOLLET, 2);
+    start_thread(&racer_stack[512], late_adder);
+    struct epoll_event64 got[2] = {{0, 0}};
+    i64 n = sys4(SYS_epoll_wait, late_ep, got, 2, EDGE_SOON);
+    check("epoll: a wait hears of a watch added under it", n == 1 && got[0].data == 1, n);
+    n = sys4(SYS_epoll_wait, late_ep, got, 2, EDGE_SOON);
+    check("epoll: and of a timer armed under it", n == 1 && got[0].data == 2, n);
+    sleep_ms(20);
+    sys1(SYS_close, late_timer);
+    sys1(SYS_close, late_fd);
+    sys1(SYS_close, late_ep);
+}
+
+static void test_epoll_edges(void) {
+    test_edges_of_streams();
+    test_edges_of_datagrams();
+    test_edges_of_a_listener();
+    test_edges_of_an_eventfd();
+    test_edges_of_a_timer();
+    test_epoll_refuses_files();
+    test_epoll_many_watches();
+    test_epoll_idle_loop();
+    test_epoll_race();
+    test_epoll_changed_under_a_wait();
+}
+
 static void test_eof_after_a_child(void) {
     eof_on_a_pipe("exit", "pipe", 0);
     eof_on_a_pipe("exit with a thread", "thread", 0);
@@ -8736,6 +9106,7 @@ static int exec_smp_checks(void) {
     check("a failed execve (ENOEXEC) by the leader leaves every thread running", status == 0,
           status);
     sys1(SYS_unlink, empty);
+    test_epoll_race();
     test_exec_while_the_leader_waits();
     test_mq_signalled();
     int bad = execs_at_once();
@@ -9282,6 +9653,7 @@ int main(void) {
     test_a_threads_fault();
     test_eof_after_a_child();
     test_watch_ends_with_its_file();
+    test_epoll_edges();
     test_fifo_file();
     test_fifo_opens();
     test_nodes();
@@ -9370,6 +9742,10 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "bound")) {
         sys1(SYS_exit, bound_checks());
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "epoll")) {
+        test_epoll_edges();
+        sys1(SYS_exit, tally("epoll "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
         sys1(SYS_exit, exec_smp_checks());

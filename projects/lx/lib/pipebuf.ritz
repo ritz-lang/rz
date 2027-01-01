@@ -18,6 +18,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 
+import lib.edges { Edges }
 import lib.peercred { PeerCred }
 
 pub const PIPE_PAGE: i64 = 4096
@@ -85,6 +86,7 @@ pub struct PipeBuf
     msgs: i64
     maker: Option<PeerCred>     # a socketpair end's: the process that made the pair
     held: i64                   # a stream's last bytes, no reader's yet (write_held)
+    edges: Edges                # when it had bytes, and room, anew
 
 impl PipeBuf
     # Both ends open, and no bytes yet.
@@ -96,6 +98,7 @@ impl PipeBuf
         buf.live = true
         buf.maker = None
         buf.held = 0
+        buf.edges = Edges.none()
         buf
 
     # Neither end open: a FIFO's, whose opens count themselves.
@@ -142,6 +145,8 @@ impl PipeBuf
 
     pub fn add_reader(self: @&PipeBuf, delta: i64)
         self.readers += delta
+        if self.readers <= 0
+            self.edges.drained()
 
     # One writer more or fewer. The last one's going releases the held tail:
     # nothing more will follow it.
@@ -149,6 +154,7 @@ impl PipeBuf
         self.writers += delta
         if self.writers <= 0
             self.held = 0
+            self.edges.arrived()
 
     # What poll reports for `end`: the read end is readable with bytes and
     # hung up with no writer left; the write end is writable with room and in
@@ -228,6 +234,7 @@ impl PipeBuf
         rotate_left(ring[0..self.slots], self.head / PIPE_PAGE)
         self.head = self.head % PIPE_PAGE
         self.slots = slots
+        self.edges.drained()
         Ok(())
 
     # A page the ring does not use, taken out of it: one past its size, or
@@ -271,6 +278,7 @@ impl PipeBuf
     # Consume up to `dest.len` bytes, returning the count or the pipe state.
     pub fn read_into(self: @&PipeBuf, dest: [u8]) -> Xfer
         let result: Xfer = self.peek(dest)
+        let room: i64 = self.room()
         match result
             Moved(n) =>
                 let taken: i64 = if self.datagram then self.msg_lens[self.msg_head] else n
@@ -282,6 +290,10 @@ impl PipeBuf
                 if self.datagram
                     self.msg_head = (self.msg_head + 1) % MSG_CAP
                     self.msgs -= 1
+                # A write of PIPE_BUF bytes goes in whole or is refused; one
+                # of a datagram may be at any room.
+                if self.datagram or (room < PIPE_BUF and self.room() > room)
+                    self.edges.drained()
             Block | End | Bad | TooLong => pass
         result
 
@@ -289,8 +301,12 @@ impl PipeBuf
     # datagram goes in whole or not at all. Held bytes are the reader's from
     # here on, ahead of these.
     pub fn write_from(self: @&PipeBuf, src: [u8]) -> Xfer
+        let ready: i64 = self.ready() + self.msgs
         self.held = 0
-        self.place(src)
+        let result: Xfer = self.place(src)
+        if self.ready() + self.msgs > ready
+            self.edges.arrived()
+        result
 
     # write_from, but on a stream what it places is held back from the
     # reader with the tail before it, until a write_from or the last
@@ -304,6 +320,8 @@ impl PipeBuf
                     self.held += n
                 if self.room() <= 0
                     self.held = 0
+                if self.held == 0
+                    self.edges.arrived()
             Block | End | Bad | TooLong => pass
         result
 
