@@ -40,6 +40,10 @@ struct Both
     held: Option<D>
     e: D
 
+struct Nest
+    b: Both
+    e: D
+
 struct Shut
     a: D
 
@@ -68,6 +72,29 @@ fn h() -> H
 
 fn both() -> Both
     Both { held: Some(d(1)), e: d(2) }
+
+struct Makes
+    n: i64
+
+impl Makes
+    fn both(self: @Makes) -> Both
+        Both { held: Some(d(self.n)), e: d(2) }
+
+fn nest() -> Nest
+    Nest { b: both(), e: d(3) }
+
+fn maybe_both(ok: bool) -> Option<Both>
+    if ok then Some(both()) else None
+
+fn tried(ok: bool) -> Option<D>
+    match maybe_both(ok)?.held
+        Some(x) => Some(x)
+        None => None
+
+fn named_one() -> D
+    match both().held
+        Some(x) => x
+        None => d(7)
 
 fn holds() -> Holds
     Holds { s: Shut { a: d(1) }, e: d(2) }
@@ -211,6 +238,11 @@ SUSPENDED = {
         "    var p = go()\n    let done: bool = future_poll(@&p)\n", 192345),
 }
 
+# A match on `of`, an Option a temporary holds, whose arm gives the payload away.
+def _given(of: str) -> str:
+    return f"    let y: D = match {of}\n        Some(x) => x\n        None => d(7)\n" + _T + "    note(y.id)\n"
+
+
 # A field moved out of a temporary: the rest of it is dropped at the end of
 # the statement, in a plain fn and an async fn alike.
 TEMPORARIES = {
@@ -235,6 +267,17 @@ TEMPORARIES = {
         + "    note(b.e.id)\n", 12),
     "option_of_a_temporary_not_bound": (
         _LOCAL, "    match both().held\n        Some(_) => pass\n        None => pass\n" + _T, 12),
+    "option_of_a_temporary_given_by_an_arm": (_LOCAL, _given("both().held"), 21),
+    "option_of_a_method_result_given_by_an_arm": (
+        _LOCAL, "    let m: Makes = Makes { n: 1 }\n" + _given("m.both().held"), 21),
+    "option_of_an_unwrapped_value_given_by_an_arm": (_LOCAL, _given("maybe_both(true).unwrap().held"), 21),
+    "option_of_a_tried_value_returned_by_an_arm": (_LOCAL, "    eat(tried(true).unwrap())\n" + _T, 21),
+    "option_of_a_part_of_a_temporary_given_by_an_arm": (_LOCAL, _given("nest().b.held"), 231),
+    "option_of_a_temporary_eaten_by_an_arm": (
+        _LOCAL, "    match both().held\n        Some(x) => eat(x)\n        None => pass\n" + _T, 12),
+    "option_of_a_part_of_a_temporary_eaten_by_an_arm": (
+        _LOCAL, "    match nest().b.held\n        Some(x) => eat(x)\n        None => pass\n" + _T, 123),
+    "option_of_a_temporary_returned_by_an_arm": (_LOCAL, "    eat(named_one())\n" + _T, 21),
     "field_of_a_temporary_returned": (_LOCAL, "    eat(last())\n" + _T, 12453),
     "field_moved_out_before_an_exit": (_LOCAL, "    let _ = joined(false)\n" + _T, 12345),
     "field_moved_out_before_an_exit_not_taken": (_LOCAL, "    let _ = joined(true)\n" + _T, 2112345),
@@ -247,6 +290,7 @@ TEMPORARIES = {
 AWAITED = {
     "field_of_an_awaited_value_moved_out": (
         "    let y: D = (await ah()).a\n" + _T + "    note(y.id)\n", 23451),
+    "option_of_an_awaited_value_given_by_an_arm": (_given("(await aboth()).held"), 21),
     "part_of_an_awaited_value_moved_out": ("    eat((await ah()).n.e)\n" + _T, 31245),
 }
 
@@ -267,7 +311,8 @@ def _suspended(fn: str, body: str, log: int) -> str:
 
 
 def _awaited(body: str, log: int) -> str:
-    return (PRELUDE + "async fn ah() -> H\n" + _T + "    h()\n\n" + f"async fn go()\n{body}\n"
+    return (PRELUDE + "async fn ah() -> H\n" + _T + "    h()\n\nasync fn aboth() -> Both\n" + _T + "    both()\n\n"
+            + f"async fn go()\n{body}\n"
             f"pub fn main() -> i32\n    await go()\n    if g_log != {log}\n        return 1\n    0\n")
 
 

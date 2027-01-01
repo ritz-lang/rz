@@ -697,11 +697,6 @@ fn oc_member_root(e: *Expr) -> *Expr
         r = r.left
     r
 
-# Field `idx` of the struct `name`; None when there is no such struct or field.
-fn oc_struct_field(sm: @&Sema, name_sv: StrView, idx: i32) -> Option<*StructField>
-    let st: *StructDef = oc_find_struct(sm, name_sv)?
-    get_field_type(st, idx)
-
 # A member path `x.f1...fn` rooted at a registered single-value binding x:
 # fn's field, with x (*out_b) and the first struct along the path that has
 # its own drop (*out, empty if none); else None.
@@ -773,23 +768,38 @@ fn oc_call_ret_type(sm: @&Sema, e: *Expr) -> StrView
         return strview_empty()
     f.return_type_name
 
-# `call().f` with f a move-only field (ritz0's _is_move_only_field).
+# True when `e` (`mk().f`, `x.m()?.f.g`, `S { .. }.f`) is a move-only field, at
+# any depth, of a temporary: own_temp_field_move_only, on Sema.  The two must
+# agree, or a match drops what its arm moved out (oc_scrutinee_moved).
 fn oc_temp_field_move_only(sm: @&Sema, e: *Expr) -> bool
-    let l: *Expr = e.left
-    if l == null or l.kind != ExprKind.Call
-        return false
-    let name_sv: StrView = oc_call_ret_type(sm, l)
-    if name_sv.ptr == null
-        return false
-    let st: *StructDef = match sema_find_struct(sm, name_sv)
-        Some(found) => found
-        None => return false
-    let idx: i32 = match find_field_index(st, e.ident)
-        Some(i) => i
-        None => return false
-    match oc_struct_field(sm, name_sv, idx)
+    match oc_temp_field(sm, e)
         Some(f) => oc_field_move_only(sm, f)
         None => false
+
+# The field `e` reads of a move-only temporary; None when there's no temporary,
+# or the path to it goes through a pointer.
+fn oc_temp_field(sm: @&Sema, e: *Expr) -> Option<*StructField>
+    if e.left == null
+        return None
+    let owner: StrView = oc_temp_struct(sm, e.left)
+    if owner.is_empty()
+        return None
+    field_named(oc_find_struct(sm, owner)?, e.ident)
+
+# The struct a move-only temporary `e`, or a field of one, is by value; empty
+# when it is none.
+fn oc_temp_struct(sm: @&Sema, e: *Expr) -> StrView
+    let name: StrView = match e.kind
+        ExprKind.Member =>
+            match oc_temp_field(sm, e)
+                Some(f) => if f.field_type == TypeKind.Struct then f.field_type_name else strview_empty()
+                None => strview_empty()
+        ExprKind.StructLit => e.ident
+        ExprKind.Call => oc_call_ret_type(sm, e)
+        ExprKind.Method | ExprKind.Try =>
+            if oc_gives_value(sm, e) then oc_sema_struct(sm, e) else strview_empty()
+        _ => strview_empty()
+    if oc_move_only(sm, name) then name else strview_empty()
 
 # What a `p[i]` reads through, as oc_buffer_value_struct sees it.
 enum OcBufElem
@@ -2431,7 +2441,7 @@ fn oc_scrutinee_moved(sm: @&Sema, e: *Expr) -> bool
             Some(f) =>
                 if dn.ptr == null and oc_field_move_only(sm, f)
                     return true
-            None => pass
+            None => return oc_temp_field_move_only(sm, e)
     false
 
 # does a match on `e` own nothing because something else owns
