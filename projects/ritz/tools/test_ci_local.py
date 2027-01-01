@@ -3301,7 +3301,10 @@ def test_the_handoff_carries_the_runtime_shims_the_native_rz_lowered(tmp_path):
     (tools / "toolchain_tarball.py").write_text(
         "import pathlib, sys\n"
         "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
-        "(out / 'toolchain-k1.json').write_text('{}')\n")
+        "(out / 'toolchain-k1.json').write_text('{}')\n"
+        "rz = pathlib.Path(sys.argv[sys.argv.index('--rz') + 1])\n"
+        "build = rz / 'projects/ritz/ritz1/build'\n"
+        "print(sorted(p.name for p in build.iterdir()), file=sys.stderr)\n")
     (tools / "toolchain_gate.py").write_text("")
     built = {"projects/ritz/ritz1/build/ritz1_bootstrap": "bootstrap",
              "projects/ritz/ritz1/build/ritz1": "ritz1",
@@ -3317,15 +3320,30 @@ def test_the_handoff_carries_the_runtime_shims_the_native_rz_lowered(tmp_path):
     (repo / "projects/ritz/runtime/ritz_start.harland.x86_64.ll").write_text("tracked")
     env = {**{k: v for k, v in os.environ.items() if k != "RUNNER_TEMP"},
            "RZ_TOOLCHAIN_HANDOFF": str(tmp_path / "handoff")}
-    r = subprocess.run(["bash", str(script), "pack"], cwd=repo, env=env,
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
+    # Across filesystems `cp -al` makes the directories and then fails; a
+    # copy into what it left packed build/build, and every job rebuilt ritz1.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "cp").write_text(
+        '#!/bin/sh\n[ "$1" = -al ] && { mkdir -p "$3"; exit 1; }\n'
+        f'exec {shutil.which("cp")} "$@"\n')
+    (bindir / "cp").chmod(0o755)
+    for path in (env["PATH"], f"{bindir}:{env['PATH']}"):
+        r = subprocess.run(["bash", str(script), "pack"], cwd=repo,
+                           env={**env, "PATH": path}, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert r.stderr.strip() == "['ritz1', 'ritz1_bootstrap']"
     for rel in shims:
         (repo / rel).unlink()
     r = subprocess.run(["bash", str(script), "seed"], cwd=repo, env=env,
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert {rel: (repo / rel).read_text() for rel in shims if (repo / rel).exists()} == shims
+    # An artifact that installs no compiler is an error, not a slow job.
+    (repo / "projects/ritz/ritz1/build/ritz1").unlink()
+    r = subprocess.run(["bash", str(script), "seed"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "installed no" in r.stderr, r.stderr
 
 
 @pytest.mark.integration
