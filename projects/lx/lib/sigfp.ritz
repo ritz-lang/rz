@@ -1,0 +1,65 @@
+# sigfp: the x87, SSE and AVX state in a signal frame, as Linux lays it out
+# (struct _xstate, arch/x86/include/uapi/asm/sigcontext.h). The mcontext's
+# fpstate points at an XSAVE image whose software bytes say how long it is
+# and which states it has (struct _fpx_sw_bytes), with a second magic number
+# after it. A handler reads and changes the interrupted registers there, and
+# rt_sigreturn takes them back from it.
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.result { Result }
+
+import lib.layout { XCR0_X87_SSE }
+import lib.regset { RegsError, set_xstate, write_xstate, xstate_bytes, FPREGS_BYTES, XSTATE_BYTES }
+import lib.sigframe { TaskRegs, FRAME_MCONTEXT }
+
+pub const FP_MAGIC1: u32 = 0x46505853
+pub const FP_MAGIC2: u32 = 0x46505845
+const MAGIC2_BYTES: i64 = 4
+# The most a signal frame's state takes, and how Linux aligns it.
+pub const SIGFP_BYTES: i64 = XSTATE_BYTES + MAGIC2_BYTES
+pub const SIGFP_ALIGN: u64 = 64
+
+# Where a frame has uc_flags, whose UC_FP_XSTATE says that fpstate points at
+# an XSAVE image, and the mcontext's fpstate.
+pub const FRAME_UC_FLAGS: i64 = 8
+pub const UC_FP_XSTATE: u64 = 1
+pub const FRAME_FPSTATE: i64 = FRAME_MCONTEXT + 184
+
+# struct _fpx_sw_bytes.
+const SW_MAGIC1: i64 = 464
+const SW_EXTENDED_SIZE: i64 = 468
+const SW_XFEATURES: i64 = 472
+const SW_XSTATE_SIZE: i64 = 480
+
+# The bytes a frame's state takes with the states of `xcr0` kept.
+pub fn sigfp_bytes(xcr0: u64) -> i64
+    xstate_bytes(xcr0) + MAGIC2_BYTES
+
+# `regs`' states of `xcr0` into `out`, sigfp_bytes of it.
+pub fn write_sigfp(out: [u8], regs: @TaskRegs, xcr0: u64)
+    let image: i64 = xstate_bytes(xcr0)
+    let _whole: i64 = write_xstate(out, regs, xcr0)
+    endian_write_u32_le(out, SW_MAGIC1, FP_MAGIC1)
+    endian_write_u32_le(out, SW_EXTENDED_SIZE, sigfp_bytes(xcr0) as u32)
+    endian_write_u64_le(out, SW_XFEATURES, xcr0)
+    endian_write_u32_le(out, SW_XSTATE_SIZE, image as u32)
+    endian_write_u32_le(out, image, FP_MAGIC2)
+
+# Whether `raw`, sigfp_bytes of a frame, still says it is an XSAVE image.
+fn is_extended(raw: [u8], xcr0: u64) -> bool
+    let image: i64 = xstate_bytes(xcr0)
+    let sized: bool = endian_read_u32_le(raw, SW_XSTATE_SIZE) == image as u32
+    let ends: bool = endian_read_u32_le(raw, image) == FP_MAGIC2
+    endian_read_u32_le(raw, SW_MAGIC1) == FP_MAGIC1 and sized and ends
+
+# The state a handler left at fpstate, `raw`, as `regs`'. With the magic
+# numbers gone it is taken as an fxsave image, the upper halves 0, as Linux
+# does. An error for one the CPU would refuse.
+pub fn read_sigfp(regs: @&TaskRegs, raw: [u8], xcr0: u64) -> Result<(), RegsError>
+    let image: i64 = xstate_bytes(xcr0)
+    if is_extended(raw, xcr0)
+        return set_xstate(regs, raw[0..image], xcr0)
+    var plain: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    let whole: [u8] = @plain
+    whole[0..FPREGS_BYTES].copy_from(raw[0..FPREGS_BYTES])
+    endian_write_u64_le(whole, FPREGS_BYTES, XCR0_X87_SSE)
+    set_xstate(regs, whole[0..image], xcr0)

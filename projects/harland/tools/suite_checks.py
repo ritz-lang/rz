@@ -137,6 +137,8 @@ IDLE_EXITS_MAX = 3000
 # list.
 PTRACE_CHECKS_MIN = 53
 GDBTEST_CHECKS_MIN = 66
+# The same for avxtest on a CPU with AVX; without, it has one check.
+AVX_CHECKS_MIN = 23
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
@@ -229,6 +231,16 @@ def _lx_checklist(program: str, tag: str, least: int) -> Check:
             problems.append(f"{program} passed {done[1]} of {done[2]}, of at least {least}")
         return problems
     return check
+
+
+def lx_avx(log: list[str]) -> list[str]:
+    """avxtest's list, as long as the guest's CPU calls for, then the two
+    guests that held different registers at once."""
+    bare = "avx: no AVX, and CPUID says so ok" in log
+    problems = _lx_checklist("avxtest", "avx", 1 if bare else AVX_CHECKS_MIN)(log)
+    return problems + in_order(log, [
+        r"avx: done \d+/\d+", r"smpinit: lx exited 0", r"smpinit: lx exited 0",
+        r"smpinit: the guest beside it exited 0"])
 
 
 # What lx_fixtures.py's GDB_RUN prints on Linux: gdbprog's own run, then
@@ -569,6 +581,7 @@ CHECKS: dict[str, Check] = {
     "lx/smp": lx_smp(host_four_cpus),
     "lx/ptrace": _lx_checklist("ptracetest", "pt", PTRACE_CHECKS_MIN),
     "lx/debug": _lx_checklist("gdbtest", "gt", GDBTEST_CHECKS_MIN),
+    "lx/avx": lx_avx,
     "lx/hosted": lambda log: absent(log, _LX_BAD) + lx_hosted.gate_problems("\n".join(log)),
     "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
                              r"l5-mmap eacces keep", r"l5: python ok"]),

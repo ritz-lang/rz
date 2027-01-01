@@ -49,6 +49,9 @@ gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -f
 # gdbtest is raw syscalls too: suite lx's debug runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o gdbtest gdbtest.c
+# avxtest is raw syscalls too: suite lx's avx runs it.
+gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
+    -o avxtest avxtest.c
 # nettest is raw syscalls too: harland's test_lx_linux_boot.sh runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o nettest nettest.c

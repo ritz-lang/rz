@@ -7,6 +7,7 @@ import ritzlib.endian {
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.layout { SIMD_HELD, SIMD_QWORDS, SIMD_UPPER, XCR0_KEPT, XCR0_X87_SSE }
 import lib.regset {
     Regset, RegsError, RegsView,
     apply_user_words, peek_user, poked_words, read_user_words, regset_bytes, set_fx, set_xstate,
@@ -99,14 +100,14 @@ fn test_write_fx_and_xstate_lay_out_the_state() -> i32
     assert endian_read_u32_le(@fx, 24) == 0x1F80, "MXCSR at 24"
     assert endian_read_u64_le(@fx, 160) == 0x2A, "xmm0 at 160"
     var xs: [600]u8 = [0xEE; 600]
-    assert write_xstate(@xs, @regs) == XSTATE_BYTES, "576"
+    assert write_xstate(@xs, @regs, XCR0_X87_SSE) == 576, "the legacy area and the header"
     assert endian_read_u64_le(@xs, 160) == 0x2A, "the same legacy area"
     assert endian_read_u64_le(@xs, 464) == 3, "XCR0: x87 and SSE"
     assert endian_read_u64_le(@xs, 512) == 3, "XSTATE_BV"
     assert endian_read_u64_le(@xs, 520) == 0, "XCOMP_BV: the standard format"
     assert xs[576] == 0xEE, "nothing past it"
     var short: [8]u8 = [0; 8]
-    assert write_xstate(@short, @regs) == 8, "what fits"
+    assert write_xstate(@short, @regs, XCR0_X87_SSE) == 8, "what fits"
     0
 
 [[test]]
@@ -144,20 +145,58 @@ fn test_set_fx_takes_the_default_mask_when_the_cpu_gives_none() -> i32
 [[test]]
 fn test_set_xstate_takes_the_whole_image() -> i32
     var regs: TaskRegs = fx_regs()
-    var image: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
-    let _n: i64 = write_xstate(@image, @regs)
+    var image: [576]u8 = [0; 576]
+    let _n: i64 = write_xstate(@image, @regs, XCR0_X87_SSE)
     endian_write_u64_le(@image, 160, 42)
-    assert set_xstate(@&regs, @image).is_ok(), "the whole image"
+    assert set_xstate(@&regs, @image, XCR0_X87_SSE).is_ok(), "the whole image"
     assert regs.simd[20] == 42, "xmm0 set"
     let all: [u8] = @image
-    match set_xstate(@&regs, all[0..FPREGS_BYTES])
+    match set_xstate(@&regs, all[0..FPREGS_BYTES], XCR0_X87_SSE)
         Ok(_) => assert false, "the legacy area alone"
         Err(e) =>
             match e
                 RegsError.PartXstate => pass
                 _ => assert false, "EFAULT"
     endian_write_u64_le(@image, 512, 7)         # AVX state lxk does not keep
-    assert set_xstate(@&regs, @image).is_err(), "a header past XCR0"
+    assert set_xstate(@&regs, @image, XCR0_X87_SSE).is_err(), "a header past XCR0"
+    0
+
+[[test]]
+fn test_xstate_has_the_upper_halves_with_avx() -> i32
+    var regs: TaskRegs = fx_regs()
+    regs.simd[SIMD_HELD] = XCR0_KEPT
+    regs.simd[SIMD_UPPER] = 0x77                # ymm0's upper half
+    regs.simd[SIMD_QWORDS - 1] = 0x99           # the end of ymm15's
+    var image: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    assert write_xstate(@image, @regs, XCR0_KEPT) == 832, "the upper halves too"
+    assert endian_read_u64_le(@image, 464) == 7, "XCR0: x87, SSE and AVX"
+    assert endian_read_u64_le(@image, 512) == 7, "XSTATE_BV"
+    assert endian_read_u64_le(@image, 576) == 0x77, "ymm0's upper half"
+    assert endian_read_u64_le(@image, 824) == 0x99, "ymm15's"
+    endian_write_u64_le(@image, 576, 0x78)
+    assert set_xstate(@&regs, @image, XCR0_KEPT).is_ok(), "the image back"
+    assert regs.simd[SIMD_UPPER] == 0x78, "ymm0's upper half set"
+    assert regs.simd[SIMD_QWORDS - 1] == 0x99, "ymm15's kept"
+    0
+
+[[test]]
+fn test_set_xstate_resets_what_the_header_leaves_out() -> i32
+    var regs: TaskRegs = fx_regs()
+    var image: [XSTATE_BYTES]u8 = [0xEE; XSTATE_BYTES]
+    endian_write_u32_le(@image, 24, 0x1F80)
+    endian_write_u64_le(@image, 512, 0)
+    endian_write_u64_le(@image, 520, 0)
+    assert set_xstate(@&regs, @image, XCR0_KEPT).is_ok(), "no state held"
+    assert regs.simd[0] == 0x037F, "the x87 control word at reset"
+    assert regs.simd[20] == 0, "xmm0"
+    assert regs.simd[SIMD_UPPER] == 0, "ymm0's upper half"
+    assert regs.simd[SIMD_QWORDS - 1] == 0, "ymm15's"
+    assert regs.simd[3] == ((0xFFFF << 32) | 0x1F80), "MXCSR is no state's"
+    endian_write_u64_le(@image, 512, 0xE7)      # AVX-512, which lxk does not keep
+    assert set_xstate(@&regs, @image, XCR0_KEPT).is_err(), "a state past XCR0"
+    endian_write_u64_le(@image, 512, 7)
+    endian_write_u64_le(@image, 520, 1)
+    assert set_xstate(@&regs, @image, XCR0_KEPT).is_err(), "xrstor64 would fault on it"
     0
 
 [[test]]
@@ -223,13 +262,15 @@ fn test_poked_words_sets_one_register_or_none() -> i32
 [[test]]
 fn test_regset_from_its_nt_number() -> i32
     match Regset.from(1)
-        Some(r) => assert r.size() == 216, "NT_PRSTATUS: user_regs_struct"
+        Some(r) => assert r.size(XCR0_X87_SSE) == 216, "NT_PRSTATUS: user_regs_struct"
         None => assert false, "NT_PRSTATUS"
     match Regset.from(2)
-        Some(r) => assert r.size() == 512, "NT_PRFPREG: the fxsave image"
+        Some(r) => assert r.size(XCR0_X87_SSE) == 512, "NT_PRFPREG: the fxsave image"
         None => assert false, "NT_PRFPREG"
     match Regset.from(0x202)
-        Some(r) => assert r.size() == 576, "NT_X86_XSTATE: legacy area and header"
+        Some(r) =>
+            assert r.size(XCR0_X87_SSE) == 576, "NT_X86_XSTATE: legacy area and header"
+            assert r.size(XCR0_KEPT) == 832, "and the upper halves with AVX"
         None => assert false, "NT_X86_XSTATE"
     assert Regset.from(0x200).is_none(), "NT_386_TLS is not kept"
     0
