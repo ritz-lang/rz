@@ -1104,13 +1104,14 @@ ask, and the signature what may run.
 Sections 15-25 are the design for milestone O (#7105): what makes svcd a
 complete service manager. They extend sections 3-6 and replace nothing in
 the swap (§7-9). Section 25 lists the decisions and which card builds what.
-None of it is built yet unless a section says so. Built (O1): the state table
+None of it is built yet unless a section says so. Built (O6): section 20,
+but for what §20.3 says is still direct. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
 Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
 service with `serves` and no control page is `ready` as soon as its program
 starts until O4 holds its names; until O4, nothing causes the events of
 `listening` or an idle stop; shutdown is O7's. Built (O2): the verbs of
-§21.2 but `logs`, `install`, `remove` and `instance`, for system services,
+§21.2 but `install`, `remove` and `instance`, for system services,
 with their rights (§21.3); a stop's `Drain`; and the record of §17.2. Not
 built from §17.2: a manifest is read once, when svcd starts, not at each
 start of its service. Built (O5): the one-shots, timers and missed runs of
@@ -1515,37 +1516,51 @@ service ─ stdout+stderr ─ pipe ─ svclog (one per service)
 Each service's stdout and stderr share one pipe, read by its own `svclog`
 process. svcd can't read them itself: a pipe holds 4 KiB, svcd waits seconds
 inside a live swap, and a service whose pipe is full stops at its next
-`print`. The collectors run in one job, `system/logs`, so they outlive an
-svcd crash as the services do. A collector ends when the last writer has
-gone, so a dying service's last lines are kept.
+`print`. The collectors run in one job of their own under `system`, so they outlive an
+svcd crash as the services do. Each run of a service has its own, which ends
+when the last writer has gone, so a dying service's last lines are kept.
 
 A record is one line: the time (UTC, to the ms; `+12.345` since boot while
-the wall clock is unknown), a space, and the text. A line past 4 KiB is
-split. svcd's own `[svcd]` lines are a log of their own, `svcd`.
+the wall clock is unknown), a space, and the text. A line past 4000 bytes is
+split, so a record fits one message. svcd's own `[svcd]` lines are a log of
+their own, `svcd`, whose collector init starts; a svcd of another services
+directory has that in its log's name (`svcd-etc-sshd`).
 
-The collector writes a segment and closes it after 16 KiB or 1 s, since a
-file's bytes are visible at its close. It keeps at most 128 KiB a service in
+The collector adds each line to an open segment (`RUN.SEQ.open`) as it comes,
+so `svc logs` has it at once, and closes the segment after 16 KiB or 1 s, for
+svcstore to move. An open one is its collector's and the readers' only. It keeps at most 128 KiB a service in
 RAM: past that it drops the oldest segment and writes `lost N lines` in its
-place. It never waits for the disk.
+place. Once more than 64 segments wait it joins the oldest, since a file takes a
+page however short it is. It never waits for the disk.
+
+A service's stdout is a pipe, so what it prints is held until it sleeps, exits
+or fills its buffer, and is lost if it is killed first: a service calls
+`stdout_line_buffered()` (`ritzlib.io`) as it starts. The order of lines holds
+within one service only; between two, compare their times. A session authd
+starts is no part of authd's log: it gets authd's stdin, the console, as all
+three of its streams.
 
 `services-log=console` makes every collector copy each line to the console
-as well, which the boot tests read. `/run/svcd.log` goes.
+as well, which the boot tests read.
 
 ### 20.3 On disk
 
 `svcstore` moves closed segments to `/var/log/svc/<name>/`, a state dataset
 (§9.1) under the machine key; until datasets exist it is a directory of the
-pool. It appends every second, syncs every 5 s and at once when a service
-crashes, and removes a segment only once it is synced. A power cut costs at
+pool. It appends every second, syncs every 5 s and as soon as it moves a crash
+record, and removes a segment only once it is synced. A power cut costs at
 most the last 5 s.
 
 `current` rotates to `1`, `2` and `3` at a quarter of the service's
 `log_kib`, 4096 by default (1 MiB a file). The oldest is removed. A line
-`-- boot <id> --` marks where each boot starts.
+`-- boot <n> --` marks where each boot starts; `/var/log/svc-boots` counts
+them.
 
 - **Early boot.** Until the pool is mounted there is no svcstore, and the
   segments stay in RAM under the same bound. When init says the storage has
-  settled (§23.2), svcd starts svcstore, which moves them in order.
+  settled (§23.2), svcd starts svcstore, which moves them in order. Until O7
+  init says nothing: svcd looks at `/sys/storage/state` each second while it
+  says a pool may still be mounted.
 - **No writable pool** (the laptop stick; `/sys/storage/state` is `none`,
   `read-only` or `unusable`). No svcstore starts. The newest 128 KiB of each
   service stay in RAM, `svc logs` works on them, and `svc status` and the
@@ -1553,22 +1568,23 @@ most the last 5 s.
 - **A full pool.** svcstore keeps the segments in RAM and tries again each
   minute; the RAM bound drops the oldest.
 
-svcstore does all of svcd's reads and writes of the pool: logs, `.state`
-files, timer records and overriding manifests. svcd sends it requests and
-never waits for one. svcd must be able to restart the storage service, so it
-can't be stuck in a call to it (§23). Until O6 builds svcstore, O2 and O5
-write through one module, `svc_store.ritz`, that O6 moves behind it.
+svcstore is to do all of svcd's reads and writes of the pool: logs, `.state`
+files, timer records and overriding manifests. svcd must be able to restart
+the storage service, so it can't be stuck in a call to it (§23). Built (O6):
+the logs and crash records. `.state` files and timer records are still
+written by svcd itself, through `svc_store.ritz`.
 
 ### 20.4 Reading it
 
 `svc logs NAME` prints the last 100 lines; `-n N` the last N; `-f` follows;
-`--boot` starts at this boot. svcd checks the right (§21), has svcstore read
-the files, adds the segments still in RAM, and sends the lines. `svc` prints
+`--boot` starts at this boot. svcd checks the right (§21) and starts a
+`svclog read`, which reads the files and the segments still in RAM; svcd passes
+its lines on, for at most four clients at once, and never opens the files. `svc` prints
 bytes that would control the terminal as `?`.
 
 At each crash svcd keeps a record: the time, the exit status or fault, how
 long the service had run, and the last 20 lines. `svc status` shows the
-newest; the last five are kept in the log's directory.
+newest, and `log_on_disk`; the last five are kept in the log's directory.
 
 ## 21. The admin protocol
 
