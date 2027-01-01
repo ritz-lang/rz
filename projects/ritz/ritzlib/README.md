@@ -179,6 +179,7 @@ pub fn main() -> i32
 | `path.ritz` | `ritzlib.path` | lexical path resolution |
 | `path_norm.ritz` | `ritzlib.path_norm` | lexical path normalisation into a caller's buffer |
 | `pcm.ritz` | `ritzlib.pcm` | PCM playback on the HD Audio output, as a Result |
+| `plain_text.ritz` | `ritzlib.plain_text` | text from outside, safe to put on a terminal or in a log. |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `profiler.ritz` | `ritzlib.profiler` | sample a process's CPU time with the kernel's profiler (Harland) |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |

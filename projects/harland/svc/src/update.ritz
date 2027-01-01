@@ -1,0 +1,92 @@
+# update: ask `updated` to install packages or to go back to the system from
+# before the last update (src/update_ask.ritz).
+#
+#     sudo --service updated -- update install netd.rzpkg
+#     sudo --service updated -- update rollback
+#
+# It prints the verdict. Exit 0 when the request was done, 1 when it failed
+# or was refused, which it is without the grant `sudo` gets from the trusted
+# prompt, 2 for a bad command line, 3 when `updated` did not answer.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fs { cwd }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+import svc_rehearse { Outcome, outcome_of }
+import update_ask { Ask, MSG_ASK, UPDATER_SERVICE, ask_from_args }
+
+const USAGE: StrView = "usage: sudo --service updated -- update install PACKAGE...\n       sudo --service updated -- update rollback\n"
+const EXIT_DONE: i32 = 0
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_NO_ANSWER: i32 = 3
+const CONNECT_LIMIT_MS: i64 = 10000
+# An install swaps its services one by one and sees each through its watch
+# window.
+const ANSWER_LIMIT_MS: i64 = 1200000
+
+pub fn main(args: Span<StrView>) -> i32
+    let dir: String = match cwd()
+        Ok(d) => d
+        Err(e) =>
+            eprint("update: no current directory: {e.name()}\n")
+            return EXIT_USAGE
+    let ask: Ask = match ask_from_args(args.from(1), dir.as_view())
+        Ok(a) => a
+        Err(e) =>
+            eprint("update: {e.describe().as_view()}\n{USAGE}")
+            return EXIT_USAGE
+    var msg: Message = Message.new(MSG_ASK)
+    if not msg.set_text(ask.text().as_view())
+        eprint("update: the request is too long\n")
+        return EXIT_USAGE
+    let updated: CapHandle = match service_connect_within(
+        UPDATER_SERVICE, duration_ms(CONNECT_LIMIT_MS),
+    )
+        Ok(channel) => channel
+        Err(e) => return refused_by(e)
+    match put(@updated, @&msg)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("update: {UPDATER_SERVICE} did not answer: {e.name()}\n")
+            return EXIT_NO_ANSWER
+    let line: StrView = msg.text().unwrap_or("")
+    print("{line}")
+    exit_of(outcome_of(line))
+
+fn refused_by(e: Errno) -> i32
+    match e
+        Perm =>
+            eprint("update: refused: only a request approved on the trusted prompt may\n{USAGE}")
+            EXIT_FAILED
+        _ =>
+            eprint("update: cannot reach {UPDATER_SERVICE}: {e.name()}\n")
+            EXIT_NO_ANSWER
+
+# Send `msg` and wait for the verdict, which replaces it. A client refused
+# before its request is read may find nobody to send to and the verdict
+# already here.
+fn put(updated: @CapHandle, msg: @&Message) -> Result<(), Errno>
+    match send(updated, msg)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Pipe => pass
+                _ => return Err(e)
+    let _ = recv_within(updated, msg, duration_ms(ANSWER_LIMIT_MS))?
+    Ok(())
+
+fn exit_of(outcome: Option<Outcome>) -> i32
+    match outcome
+        Some(o) =>
+            match o
+                Passed => EXIT_DONE
+                Failed | Refused => EXIT_FAILED
+        None => EXIT_NO_ANSWER

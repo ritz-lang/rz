@@ -62,7 +62,9 @@
 # is handed the names once healthy, the old build drains and its job ends.
 # Any other swap is a stop-start restart on the copy. A swap may name the
 # new build's manifest; one that grants more than the running one is
-# refused, as only the trusted prompt may approve that.
+# refused, as only the trusted prompt may approve that. A swap may name a
+# signed package instead (src/svc_packaged.ritz), whose signature stands for
+# the rehearsal.
 #
 # svcd keeps the build a swap replaced. For WATCH_MS after the swap a crash
 # or a hang of the new build is not restarted: the old build is
@@ -108,7 +110,7 @@ import ritzlib.command { Child, Command, command }
 import ritzlib.config { LayeredConfig, config_names, config_read_layered }
 import ritzlib.dataset { dataset_ready }
 import ritzlib.errno { Errno }
-import ritzlib.fs { path_join, read_file }
+import ritzlib.fs { path_join, read_file, read_file_capped }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Client, Watch }
@@ -128,9 +130,11 @@ import ritzlib.svc_control {
     ADOPT_FLAG, AnswerError, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS,
     LAPS_MAX, STANDBY_FLAG,
 }
-import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.time { duration_ms, now, sleep_ms }
 import ritzlib.tz { TimeZone }
-import svc_admin { admin_service }
+import pkg_install { Trust }
+import pkg_installed { Installed }
+import svc_admin { MANIFEST_SUFFIX, admin_service }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Managed, Manifest, NameGrant,
     ServiceKind, SwapMode, parse_manifest, services_dir,
@@ -148,14 +152,19 @@ import svc_status {
 }
 import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
 import svc_enabled { Enabled }
-import svc_rehearse { Action, Clearance, EnableAsk, Ledger, Outcome, Request, ledger_new }
 import svc_timer { Clocks, Run }
+import svc_packaged { Packaged, packaged }
+import svc_rehearse {
+    Action, Clearance, EnableAsk, Ledger, Outcome, PackageRef, Request, ledger_new,
+}
+import svc_trust { MAX_BINARY_BYTES, load_installed, load_roots }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
     check_schema, control_new, start_candidate,
 }
 import svcd_binary {
-    BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
+    BinaryCopy, BinaryError, checked_copy, drop_copy, make_binary_dir, rehearsal_copy,
+    verified_copy,
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants {
@@ -163,7 +172,9 @@ import lib.session_grants {
     source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
-import svcd_admin { AdminRequest, Callers, answer, callers_new, refusal_of, send_body }
+import svcd_admin {
+    AdminRequest, Callers, answer, answer_quietly, callers_new, refusal_of, send_body,
+}
 import svc_numbers { Numbers, numbers_new }
 import svc_store {
     EnableStore, Lasting, RecordError, load_numbers, numbers_path, save_numbers, var_is_kept,
@@ -177,7 +188,6 @@ import svcd_overlap {
     finish_overlap, hand_names, kernel_registry, standby_health,
 }
 
-const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
 # it and passing that on to them, never ending or listing it.
 const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DERIVE
@@ -386,6 +396,11 @@ impl Service
     # holds. The copy takes its number when the service is restarted on it.
     fn copy_binary(self: @Service, binary: StrView) -> Result<BinaryCopy, BinaryError>
         verified_copy(self.name(), self.copies + 1, binary)
+
+    # svcd's next copy of `bytes`, a program for this service whose signature
+    # has held.
+    fn copy_bytes(self: @Service, bytes: String) -> Result<BinaryCopy, BinaryError>
+        checked_copy(self.name(), self.copies + 1, bytes)
 
     # Have the service's next start run `copy`, made by copy_binary, and each
     # start after it. The build it runs keeps its file until then.
@@ -1248,11 +1263,11 @@ impl Supervisor
                     self.services[i].poll(now_ms)
                     self.services[i].check_health(now_ms)
                     self.services[i].check_run_limit(now_ms)
-                    self.services[i].look_at_watch(now_ms)
                     if self.services[i].has_finished()
                         self.graph.note_finished(i)
                 Stopping(_) => self.services[i].look_at_drain(now_ms)
                 _ => pass
+            self.services[i].look_at_watch(now_ms)
 
     # Set each timer its manifest asks for that is not set: at svcd's start,
     # and after a swap.
@@ -1566,6 +1581,7 @@ impl Supervisor
             why: self.why(i, now_ms), start_error: start_error, manifest: service.manifest().layer,
             run: run, requires: requires, restarts: service.crash_restarts,
             last_exit: service.last_exit, memory_hits: hits,
+            program: service.program(), watched: service.watch.is_open(),
             schedule: if service.is_one_shot() then Some(service.runs.facts(now_ms)) else None,
         }
 
@@ -1699,9 +1715,13 @@ fn serve_named(
                 None => pass
         Swap(skip) =>
             let mode: SwapMode = sup.services[at].manifest().swap
-            match asked_swap(req, caller, asker, skip, mode)
-                Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
-                None => pass
+            let how: SwapHow = swap_how(req, mode)
+            match @req.package
+                Some(package) => swap_to_package(sup, at, @package, caller, asker, how, now_ms)
+                None =>
+                    match asked_swap(req, caller, asker, skip, how)
+                        Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
+                        None => pass
         Rollback => roll_back(sup, at, caller, asker, now_ms)
         Describe => describe_for(caller, sup.graph.name(at))
         Mint(rights) =>
@@ -1713,7 +1733,7 @@ fn serve_named(
 # Answer `caller` with `body`, whole lines, then a verdict that says `detail`.
 fn answer_with_body(caller: CapHandle, body: StrView, detail: StrView)
     match send_body(@caller, body)
-        Ok(_) => answer(@caller, Outcome.Passed, detail)
+        Ok(_) => answer_quietly(@caller, detail)
         Err(e) =>
             var why: String = string_new()
             format_into(@&why, "the answer was cut short: {e.name()}")
@@ -1911,15 +1931,15 @@ struct AskedSwap
     skip: bool                  # without a passed rehearsal
     how: SwapHow
 
-# The swap `req` asks for, of a service that swaps by `mode`; None, with
-# the caller answered, when it names no binary.
+# The swap to a binary `req` asks for, made as `how` says; None, with the
+# caller answered, when it names none.
 fn asked_swap(
-    req: @Request, caller: CapHandle, asker: Asker, skip: bool, mode: SwapMode,
+    req: @Request, caller: CapHandle, asker: Asker, skip: bool, how: SwapHow,
 ) -> Option<AskedSwap>
     match requested_binary(req, caller)
         Some(b) => Some(AskedSwap {
             caller: caller, asker: asker, binary: b, manifest: req.manifest_path(), skip: skip,
-            how: swap_how(req, mode),
+            how: how,
         })
         None => None
 
@@ -1967,6 +1987,63 @@ fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now
             failed.build.discard()
             answer_failed(caller, @failed.error, name, binary)
 
+# Swap service `at` to what the signed package `package` has for it, `how`
+# the request or its manifest says, and answer `caller`. The package's
+# signature stands for the rehearsal.
+fn swap_to_package(
+    sup: @&Supervisor, at: i64, package: @PackageRef, caller: CapHandle, asker: Asker,
+    how: SwapHow, now_ms: i64,
+)
+    if refuse_unstartable(sup, at, caller) or refuse_unended(sup, at, caller)
+        return
+    let name: StrView = sup.graph.name(at)
+    let dir: StrView = package.dir.as_view()
+    let next: Build = match packaged_build(@sup.services[at], package)
+        Ok(build) => build
+        Err(detail) =>
+            var why: String = string_new()
+            format_into(@&why, "swap of {name} to {dir}: {detail.as_view()}")
+            answer(@caller, Outcome.Refused, why.as_view())
+            return
+    match carry_out(sup, at, next, how, asker, now_ms)
+        Ok(done) =>
+            var said: String = string_new()
+            format_into(@&said, "swap of {name} to {dir}: {done.as_view()}")
+            answer(@caller, Outcome.Passed, said.as_view())
+        Err(failed) =>
+            failed.build.discard()
+            answer_failed(caller, @failed.error, name, dir)
+
+# The build `package` has for `service`, svcd's copy of its program made; or
+# why not, for the verdict.
+fn packaged_build(service: @Service, package: @PackageRef) -> Result<Build, String>
+    let installed: Installed = match load_installed()
+        Ok(record) => record
+        Err(e) => return Err(e.describe())
+    let trust = Trust { roots: load_roots(), installed: installed }
+    let now_s: u64 = now().tv_sec as u64
+    let found: Packaged = match packaged(service.manifest(), package, @trust, now_s)
+        Ok(p) => p
+        Err(e) => return Err(e.describe())
+    let manifest: Manifest = found.manifest
+    may_run_under(service, @manifest, "the package's manifest")?
+    let program: String = match found.binary
+        Some(bytes) => bytes
+        None => running_program(service)?
+    match service.copy_bytes(program)
+        Ok(copy) => Ok(Build { binary: Some(copy.path), manifest: manifest })
+        Err(e) => Err(e.describe(package.dir.as_view()))
+
+# The bytes of what `service` runs now. The build a swap makes owns its copy,
+# so it can't share the running one's.
+fn running_program(service: @Service) -> Result<String, String>
+    match read_file_capped(service.program(), MAX_BINARY_BYTES)
+        Ok(bytes) => Ok(bytes)
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "{service.program()} could not be read ({e.name()})")
+            Err(why)
+
 # Tell `caller` why the swap of `name` to `binary` did not happen.
 fn answer_failed(caller: CapHandle, e: @SwapError, name: StrView, binary: StrView)
     var why: String = string_new()
@@ -1993,19 +2070,26 @@ fn next_manifest(service: @Service, path: Option<StrView>) -> Result<Manifest, S
             let detail: String = e.describe()
             format_into(@&why, "the manifest {at} is refused: {detail.as_view()}")
             return Err(why)
+    format_into(@&why, "the manifest {at}")
+    may_run_under(service, @next, why.as_view())?
+    Ok(next)
+
+# Ok when `service` may be swapped to run under `next`, named `what` in the
+# verdict: it is the same service's, and grants no more.
+fn may_run_under(service: @Service, next: @Manifest, what: StrView) -> Result<(), String>
+    var why: String = string_new()
     if not next.name.as_view().eq(service.name())
-        format_into(@&why, "the manifest {at} is {next.name.as_view()}'s, not {service.name()}'s")
+        format_into(@&why, "{what} is {next.name.as_view()}'s, not {service.name()}'s")
         return Err(why)
     if service.manifest().control and not next.control
-        format_into(@&why, "the manifest {at} has no control page, which {service.name()}'s ")
-        format_into(@&why, "swap needs")
+        format_into(@&why, "{what} has no control page, which {service.name()}'s swap needs")
         return Err(why)
-    match service.manifest().growth(@next)
+    match service.manifest().growth(next)
         Some(more) =>
-            format_into(@&why, "the manifest {at} grants {more.as_view()} that {service.name()} ")
+            format_into(@&why, "{what} grants {more.as_view()} that {service.name()} ")
             format_into(@&why, "does not hold, which only the trusted prompt may approve")
             Err(why)
-        None => Ok(next)
+        None => Ok(())
 
 # A swap that did not happen: why, and the build that did not go in, for
 # the caller to drop or keep.

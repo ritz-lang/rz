@@ -1,0 +1,134 @@
+# Security regressions for what `updated` says of a request and prints of it
+# (src/update_apply.ritz, src/update_ask.ritz). Each test asserts the safe
+# behaviour.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.plain_text { is_plain_text }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import pkg_index { FileMode }
+import svc_manifest { Manifest }
+import svc_rehearse { Request }
+import update_apply { describe }
+import update_ask { Ask, parse_ask }
+import update_swap { Machine }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages { NOW, TestArchive, TestPackage, key_fixture, package_new }
+
+# The C1 control CSI, which an 8-bit terminal reads as ESC '['.
+const CSI_C1: u8 = 0x9B
+# The UTF-8 lead byte of U+0080..U+00BF, the C1 controls among them.
+const C1_LEAD: u8 = 0xC2
+
+# svcd with no service running: describing asks it nothing else.
+struct IdleMachine
+
+impl Machine for IdleMachine
+    fn manifests(self: @&IdleMachine) -> Result<Vec<Manifest>, Errno>
+        Ok(vec_new<Manifest>())
+
+    fn is_overridden(self: @&IdleMachine, service: StrView) -> bool
+        false
+
+    fn ask(self: @&IdleMachine, request: Request) -> Result<String, String>
+        Err(string_new())
+
+    fn pause(self: @&IdleMachine)
+        pass
+
+    fn note(self: @&IdleMachine, notes: StrView) -> Result<(), Errno>
+        Ok(())
+
+    fn noted(self: @&IdleMachine) -> String
+        string_new()
+
+    fn is_settled(self: @&IdleMachine) -> bool
+        false
+
+    fn confirm(self: @&IdleMachine) -> Result<(), Errno>
+        Ok(())
+
+    fn roll_back(self: @&IdleMachine) -> Result<(), Errno>
+        Ok(())
+
+# What the prompt would show for `package`, or why it is refused.
+[[test_helper]]
+fn told(package: @TestPackage) -> String
+    let root: String = key_fixture("root.pub")
+    let files: [3]SystemFile = [
+        SystemFile { path: "/share/readme", text: "old" },
+        SystemFile { path: "/etc/prism/apps.conf", text: "# no apps\n" },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    var sys: KernelSystem = kernel_system(@files)
+    var machine = IdleMachine {}
+    let archive: TestArchive = package.archived()
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(archive.path.clone())
+    let ask: Ask = Ask.Install(paths)
+    match describe<KernelSystem, IdleMachine>(@&sys, @&machine, @ask, NOW)
+        Ok(found) => found.facts.clone()
+        Err(why) => why
+
+# A package that adds an ssh key for an account, which init copies into that
+# account's home at the next boot.
+[[test]]
+fn test_describe_refuses_to_hide_a_new_login_key() -> i32
+    var p: TestPackage = package_new("fonts", 1)
+    p.add("/share/fonts/new.ttf", "glyphs", FileMode.Data)
+    p.add("/etc/sshd/authorized_keys/ana", "ssh-ed25519 AAAA evil", FileMode.Data)
+    p.sign()
+    let said: String = told(@p)
+    assert said.as_view().contains("authorized_keys"), "the prompt names the login key"
+    0
+
+# A package that replaces the registry of what each app may hold and ask for,
+# behind a harmless file.
+[[test]]
+fn test_describe_refuses_to_hide_a_new_app_registry() -> i32
+    var p: TestPackage = package_new("fonts", 1)
+    p.add("/share/readme", "new", FileMode.Data)
+    p.add("/etc/prism/apps.conf", "x | X | /bin/x | | toplevel | direct | power | service\n",
+        FileMode.Data)
+    p.sign()
+    let said: String = told(@p)
+    assert said.as_view().contains("apps.conf"), "the prompt names the app registry"
+    0
+
+# A request's path is printed on the console before anyone has approved it: a
+# C1 control in one must not be spellable, raw or UTF-8 encoded.
+[[test]]
+fn test_parse_ask_refuses_a_c1_control() -> i32
+    var encoded: String = string_new()
+    encoded.push_str("install /a")
+    encoded.push(C1_LEAD)
+    encoded.push(CSI_C1)
+    encoded.push_str("2J")
+    assert parse_ask(encoded.as_view()).is_err(), "a UTF-8 encoded CSI passes"
+    var raw: String = string_new()
+    raw.push_str("install /a")
+    raw.push(CSI_C1)
+    raw.push_str("2J")
+    assert parse_ask(raw.as_view()).is_err(), "a raw 8-bit CSI passes"
+    0
+
+# A refusal is printed too, so it can't hold what it refuses.
+[[test]]
+fn test_a_refused_ask_is_described_in_plain_text() -> i32
+    var word: String = string_new()
+    word.push('a')
+    word.push(C1_LEAD)
+    word.push(CSI_C1)
+    word.push(0x1B)
+    for before in ["", "rollback ", "install /", "install  /"]
+        var line: String = string_new()
+        format_into(@&line, "{before}{word.as_view()}")
+        match parse_ask(line.as_view())
+            Ok(_) =>
+                assert false, "no request"
+            Err(why) =>
+                assert is_plain_text(why.describe().as_view()), "nothing a terminal obeys"
+    0

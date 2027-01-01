@@ -1,0 +1,104 @@
+# broker/updater: a task as `updated` knows it, from the prompt's side
+# (docs/ELEVATION.md §3.4, svc.update_ask).
+#
+# A task is described and approved on a channel of its own to
+# APPROVAL_SERVICE, which prism-session alone may reach. The updater keeps an
+# approval while that channel is open, so the ApprovalLine that owns the
+# channel is the approval: dropping it withdraws what was approved on it.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import protocol.elevate { MAX_DECLINED, shown_line }
+import svc.update_ask { APPROVAL_SERVICE, MSG_APPROVE, MSG_ASK, MSG_FACTS, MSG_VERDICT }
+
+# What a verdict line that refuses starts with (svc.svc_rehearse).
+const REFUSED_WORD: StrView = "refused:"
+
+# How far a service has got with describing a task.
+pub enum Description
+    Waiting
+    Facts(String)       # what it would do: the prompt's lines
+    Declined(String)    # why it can't: one line
+    Failed              # it gives no description
+
+# The channel one task was asked on.
+pub struct ApprovalLine
+    channel: CapHandle
+
+impl Drop for ApprovalLine
+    fn drop(self: @&ApprovalLine)
+        let _ = self.channel.close()
+
+impl ApprovalLine
+    # A line to the updater with `task` asked on it.
+    fn ask(task: StrView) -> Result<ApprovalLine, Errno>
+        var msg: Message = Message.new(MSG_ASK)
+        if not msg.set_text(task)
+            return Err(Errno.Inval)
+        let line = ApprovalLine { channel: service_connect(APPROVAL_SERVICE)? }
+        send(@line.channel, @msg)?
+        Ok(line)
+
+    # What the updater has answered.
+    fn heard(self: @ApprovalLine) -> Description
+        var msg: Message = Message.new(0)
+        match recv(@self.channel, @&msg)
+            Ok(_) => described(@msg)
+            Err(e) =>
+                match e
+                    Again => Description.Waiting
+                    _ => Description.Failed
+
+# A task the updater is to describe.
+pub struct UpdaterTask
+    text: String
+    line: Option<ApprovalLine>      # None until the updater takes one
+
+impl UpdaterTask
+    pub fn new(text: StrView) -> UpdaterTask
+        UpdaterTask { text: string_from(text), line: None }
+
+    # How far the updater has got. Nothing here waits: an updater that is
+    # not up, or is busy, is tried again at the next call.
+    pub fn description(self: @&UpdaterTask) -> Description
+        if self.line.is_none()
+            match ApprovalLine.ask(self.text.as_view())
+                Ok(line) => self.line = Some(line)
+                Err(e) =>
+                    match e
+                        NoDev | Again => return Description.Waiting
+                        _ => return Description.Failed
+        match @self.line
+            Some(line) => line.heard()
+            None => Description.Failed
+
+    # Tell the updater the user agreed. The approval stands until the line
+    # is dropped.
+    pub fn approve(self: UpdaterTask) -> Result<ApprovalLine, Errno>
+        match self.line
+            Some(line) =>
+                send(@line.channel, @Message.new(MSG_APPROVE))?
+                Ok(line)
+            None => Err(Errno.Pipe)
+
+# What the updater's answer `msg` says of a task.
+pub fn described(msg: @Message) -> Description
+    let text: StrView = match msg.text()
+        Some(t) => t
+        None => return Description.Failed
+    match msg.msg_type()
+        MSG_FACTS => Description.Facts(string_from(text))
+        MSG_VERDICT => Description.Declined(shown_line(reason_in(text), MAX_DECLINED))
+        _ => Description.Failed
+
+# The reason a verdict line gives: what follows its outcome's word.
+fn reason_in(line: StrView) -> StrView
+    let text: StrView = line.trim()
+    if text.starts_with(REFUSED_WORD) then text.skip(REFUSED_WORD.len).trim() else text

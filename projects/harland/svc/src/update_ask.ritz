@@ -1,0 +1,159 @@
+# update_ask: what a client may ask `updated`, the service that updates the
+# system (docs/SUPERVISOR.md section 11), and the names and messages it is
+# asked with.
+#
+# A request is one line of text, spelled one way, so that what the user
+# approved on the trusted prompt and what the client then asks can be
+# compared byte for byte:
+#
+#     install /home/a/netd /home/a/authd
+#     rollback
+#
+# `updated` serves two names (ritzlib.service). prism-session alone reaches
+# APPROVAL_SERVICE: it sends a request as MSG_ASK and gets back what the
+# request would do as MSG_FACTS, for the prompt to show, or a MSG_VERDICT
+# saying why it can't be done. It sends MSG_APPROVE on the same channel once
+# the user has agreed, before it grants the command anything. The command run
+# under that grant reaches UPDATER_SERVICE, sends the same line as MSG_ASK
+# and waits for its MSG_VERDICT (Outcome.line of src/svc_rehearse.ritz). A
+# request nobody approved is refused. An approval is good for one request, and
+# for as long as the channel it came on stays open.
+#
+# Pure: test/test_update_ask.ritz runs it on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_resolve }
+import ritzlib.plain_text { is_plain_text, plain_text }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+# The name a command granted an update asks on.
+pub const UPDATER_SERVICE: StrView = "updated"
+# The name prism-session has requests described and approved on.
+pub const APPROVAL_SERVICE: StrView = "updated.approve"
+
+# The grant bit that lets a client of UPDATER_SERVICE ask.
+pub const UPDATE_APPLY: u32 = 1
+
+pub const MSG_ASK: u32 = 1          # the payload is the request's line
+pub const MSG_VERDICT: u32 = 2      # how it ended: one line
+pub const MSG_FACTS: u32 = 3        # what it would do: 1 to FACT_LINES lines for the prompt
+pub const MSG_APPROVE: u32 = 4      # the user agreed to it; no payload
+
+# The most lines of facts, and the longest line in bytes: what the prompt
+# shows whole. A request that takes more is refused.
+pub const FACT_LINES: i64 = 12
+pub const FACT_COLS: i64 = 60
+
+# The longest request, in bytes.
+pub const MAX_ASK: i64 = 1024
+
+# The most packages in one request: the prompt has two lines for each.
+pub const MAX_PACKAGES: i64 = 6
+
+# One request.
+pub enum Ask
+    Install(Vec<String>)        # the packages at these paths, absolute and plain
+    Rollback                    # to the system from before the last update
+
+# Why a command line or a message is no request.
+pub enum AskError
+    Nothing                     # no word at all
+    Unknown(String)             # the first word, which names no request
+    NoPackage
+    TooMany                     # past MAX_PACKAGES
+    Repeated(String)            # a package named twice
+    Extra(String)               # a word the request takes none of
+    BadPath(String, Errno)      # a path that does not resolve
+    Unspellable(String)         # a path a line can't hold: a space, or what is no character
+    NotPlain(String)            # a line `Ask.text` would not write so, of plain text
+    TooLong
+
+impl AskError
+    # One line saying why. It is printed before anyone has approved anything,
+    # so the asker's words are in it as plain text.
+    pub fn describe(self: @AskError) -> String
+        var out: String = string_new()
+        match *self
+            Nothing => format_into(@&out, "nothing asked: install or rollback")
+            Unknown(word) =>
+                let said: String = plain_text(word.as_view())
+                format_into(@&out, "`{said.as_view()}` is not install or rollback")
+            NoPackage => format_into(@&out, "install names no package")
+            TooMany => format_into(@&out, "more than {MAX_PACKAGES} packages at once")
+            Repeated(path) => format_into(@&out, "`{path.as_view()}` is named twice")
+            Extra(word) =>
+                let said: String = plain_text(word.as_view())
+                format_into(@&out, "rollback takes no `{said.as_view()}`")
+            BadPath(path, e) => format_into(@&out, "`{path.as_view()}` is no path ({e.name()})")
+            Unspellable(path) =>
+                let said: String = plain_text(path.as_view())
+                format_into(@&out, "`{said.as_view()}` has a space or a control byte in it")
+            NotPlain(line) => format_into(@&out, "`{line.as_view()}` is not a request's line")
+            TooLong => format_into(@&out, "the request is longer than {MAX_ASK} bytes")
+        out
+
+impl Ask
+    # The request's line.
+    pub fn text(self: @Ask) -> String
+        var out: String = string_new()
+        match *self
+            Install(paths) =>
+                out.push_str("install")
+                for i in 0..paths.len()
+                    format_into(@&out, " {paths[i].as_view()}")
+            Rollback => out.push_str("rollback")
+        out
+
+# The request the words `args` make, run from directory `dir`: what
+# `update`'s command line asks, and what `sudo` has approved for it.
+pub fn ask_from_args(args: [StrView], dir: StrView) -> Result<Ask, AskError>
+    if args.len == 0
+        return Err(AskError.Nothing)
+    let ask: Ask = match args[0]
+        "install" => Ask.Install(paths_of(args.from(1), dir)?)
+        "rollback" =>
+            if args.len > 1
+                return Err(AskError.Extra(string_from(args[1])))
+            Ask.Rollback
+        _ => return Err(AskError.Unknown(string_from(args[0])))
+    if ask.text().len() > MAX_ASK
+        return Err(AskError.TooLong)
+    Ok(ask)
+
+fn paths_of(names: [StrView], dir: StrView) -> Result<Vec<String>, AskError>
+    if names.len == 0
+        return Err(AskError.NoPackage)
+    if names.len > MAX_PACKAGES
+        return Err(AskError.TooMany)
+    var paths: Vec<String> = vec_new<String>()
+    for name in names
+        if name.contains(" ") or not is_plain_text(name)
+            return Err(AskError.Unspellable(string_from(name)))
+        match path_resolve(dir, name)
+            Ok(path) =>
+                for i in 0..paths.len()
+                    if paths[i].eq(path.as_view())
+                        return Err(AskError.Repeated(path))
+                paths.push(path)
+            Err(e) => return Err(AskError.BadPath(string_from(name), e))
+    Ok(paths)
+
+# The request `text` holds: only a line `Ask.text` writes is one.
+pub fn parse_ask(text: StrView) -> Result<Ask, AskError>
+    if text.len > MAX_ASK
+        return Err(AskError.TooLong)
+    var words: Vec<StrView> = vec_new<StrView>()
+    var rest: SplitIter = text.split(' ')
+    loop
+        match rest.next()
+            Some(word) => words.push(word)
+            None => break
+    let ask: Ask = ask_from_args(span_from_vec<StrView>(@words), "/")?
+    if not ask.text().eq(text)
+        return Err(AskError.NotPlain(string_from(text)))
+    Ok(ask)

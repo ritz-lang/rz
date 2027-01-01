@@ -62,6 +62,19 @@ def test_pool_id_is_the_trees_hash_and_an_unchanged_tree_is_not_packed_again(tmp
     assert rp.pack(tool, tree, pool)
 
 
+def test_a_named_dataset_holds_the_tree_and_renaming_it_packs_again(tmp_path):
+    tool = _goliath2(tmp_path)
+    tree, pool = tmp_path / "tree.tar", tmp_path / "system.goliath"
+    tree.write_bytes(b"one")
+    rp.pack(tool, tree, pool)
+    assert "--dataset" not in pool.read_text()
+    assert rp.pack(tool, tree, pool, "base")
+    argv = pool.read_text().split()
+    assert argv[argv.index("--dataset") + 1] == "base" and argv[-1] == str(tree)
+    assert rp.pool_id(pool) == hashlib.sha256(b"one").hexdigest()[:32]
+    assert not rp.pack(tool, tree, pool, "base")
+
+
 def test_a_new_pool_leaves_a_running_guest_the_one_it_booted(tmp_path):
     tree, pool = tmp_path / "tree.tar", tmp_path / "system.goliath"
     tool = _goliath2(tmp_path)
