@@ -1,0 +1,253 @@
+# /test/goliathd_check: the boot test's client of goliathd
+# (tools/test_goliathd_boot.sh).
+#
+#     goliathd_check MOUNT [DISKPERF-ARGS...]
+#
+# It waits for goliathd to serve MOUNT (its /sys/storage/goliathd/mount
+# names it), then works the mount through the kernel's proxy: a file is
+# written, read back, stat'ed, renamed, listed and removed, a directory made
+# and removed, a link made, read and found by FirstLink, the mount made the
+# working directory. A crowd of client processes (goliathd_check --client
+# MOUNT NAME) follows, each making its first call while others wait for a sync.
+# Then it runs /bin/diskperf on MOUNT with the arguments given,
+# /bin/storeprobe, and /test/stdio_file_test on MOUNT, which hands a child
+# served files as its stdio, and prints their exits. A check that fails prints
+# "[goliathd_check] FAIL: <why>" and the exit is 1.
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    chdir, list_dir, mkdir, path_first_link, path_join, read_file, read_link, rename, rmdir, stat,
+    symlink, sync, unlink, write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_secs, sleep_ms }
+
+const SERVED_FILE: StrView = "/sys/storage/goliathd/mount"
+const DISKPERF: StrView = "/bin/diskperf"
+const STOREPROBE: StrView = "/bin/storeprobe"
+const STDIO_TEST: StrView = "/test/stdio_file_test"
+const SERVE_WAIT_MS: i64 = 60000
+const POLL_MS: i64 = 50
+const PAYLOAD: StrView = "goliathd serves this through the kernel's proxy\n"
+const SELF: StrView = "/test/goliathd_check"
+const CLIENT_FLAG: StrView = "--client"
+const CROWD_ROUNDS: i64 = 25
+const CROWD_CLIENTS: i64 = 16
+const CLIENT_LIMIT_S: i64 = 30
+const CLIENTS_FILE: StrView = "/sys/storage/goliathd/clients"
+const CLOSE_WAIT_MS: i64 = 5000
+const LINK_TARGET: StrView = "goliathd_check.txt"
+const DIR_MODE: u32 = 0x1ED                  # rwxr-xr-x
+const EXIT_FAIL: i32 = 1
+
+enum CheckError
+    Usage
+    NotServed                        # goliathd never said it serves the mount
+    Step(StrView, Errno)             # the step, and the errno it failed with
+    Wrong(StrView)                   # the step whose answer was not what was written
+    Exited(StrView, i32)             # a probe exited with this status
+    Stuck(i64)                       # a client of this crowd round never got its answers
+    Kept(i64)                        # exchanges goliathd still has of clients that exited
+
+fn report(e: CheckError)
+    match e
+        Usage => print("[goliathd_check] FAIL: usage: goliathd_check MOUNT [DISKPERF-ARGS...]\n")
+        NotServed => print("[goliathd_check] FAIL: goliathd did not serve the mount in time\n")
+        Step(step, errno) => print("[goliathd_check] FAIL: {step}: {errno.name()}\n")
+        Wrong(step) => print("[goliathd_check] FAIL: {step}: not what was written\n")
+        Exited(name, code) => print("[goliathd_check] FAIL: {name} exited {code}\n")
+        Stuck(round) => print("[goliathd_check] FAIL: crowd round {round}: a client is stuck\n")
+        Kept(n) => print("[goliathd_check] FAIL: goliathd keeps {n} exchanges of exited clients\n")
+
+fn step<T>(name: StrView, r: Result<T, Errno>) -> Result<T, CheckError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(CheckError.Step(name, e))
+
+# Wait until goliathd's /sys file names `mount`.
+fn wait_served(mount: StrView) -> Result<(), CheckError>
+    let started: Instant = Instant.now()
+    while started.elapsed().as_millis() < SERVE_WAIT_MS
+        match read_file(SERVED_FILE)
+            Ok(text) =>
+                if text.as_view().trim().eq(mount)
+                    return Ok(())
+            Err(_) => pass
+        sleep_ms(POLL_MS)
+    Err(CheckError.NotServed)
+
+# Every kind of call a program makes on a pool path, once.
+fn work(mount: StrView) -> Result<(), CheckError>
+    let file: String = path_join(mount, "goliathd_check.txt")
+    let moved: String = path_join(mount, "goliathd_check.moved")
+    let dir: String = path_join(mount, "goliathd_check.d")
+    step("write", write_file(file.as_view(), PAYLOAD))?
+    let back: String = step("read", read_file(file.as_view()))?
+    if not back.as_view().eq(PAYLOAD)
+        return Err(CheckError.Wrong("read"))
+    let st = step("stat", stat(file.as_view()))?
+    if st.size != PAYLOAD.len
+        return Err(CheckError.Wrong("stat"))
+    step("rename", rename(file.as_view(), moved.as_view()))?
+    step("mkdir", mkdir(dir.as_view(), DIR_MODE as i32))?
+    let names: Vec<String> = step("list", list_dir(mount))?
+    var seen: i64 = 0
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if name.eq("goliathd_check.moved") or name.eq("goliathd_check.d")
+            seen += 1
+    if seen != 2
+        return Err(CheckError.Wrong("list"))
+    step("rmdir", rmdir(dir.as_view()))?
+    step("unlink", unlink(moved.as_view()))?
+    print("[goliathd_check] write, read, stat, rename, mkdir, list, rmdir, unlink: ok\n")
+    Ok(())
+
+# A link in the service's pool, and the name FirstLink stops at on a path
+# through it: the service's tree answers, not the kernel's under the mount.
+fn links(mount: StrView) -> Result<(), CheckError>
+    let link: String = path_join(mount, "goliathd_check.link")
+    let below: String = path_join(link.as_view(), "x")
+    let plain: String = path_join(mount, "goliathd_check.none")
+    step("symlink", symlink(LINK_TARGET, link.as_view()))?
+    let target: String = step("readlink", read_link(link.as_view()))?
+    if not target.as_view().eq(LINK_TARGET)
+        return Err(CheckError.Wrong("readlink"))
+    match step("first_link", path_first_link(below.as_view()))?
+        Some(found) =>
+            if found.end != link.len() or not found.target.as_view().eq(LINK_TARGET)
+                return Err(CheckError.Wrong("first_link"))
+        None => return Err(CheckError.Wrong("first_link"))
+    if step("first_link of no link", path_first_link(plain.as_view()))?.is_some()
+        return Err(CheckError.Wrong("first_link of no link"))
+    step("unlink of a link", unlink(link.as_view()))?
+    print("[goliathd_check] symlink, readlink, first_link: ok\n")
+    Ok(())
+
+# A served directory as the working directory: a name in it reaches a file
+# there.
+fn enter(mount: StrView) -> Result<(), CheckError>
+    let file: String = path_join(mount, "goliathd_check.cwd")
+    step("write", write_file(file.as_view(), PAYLOAD))?
+    step("chdir", chdir(mount))?
+    let here: Result<String, Errno> = read_file("goliathd_check.cwd")
+    step("chdir back", chdir("/"))?
+    let back: String = step("read by a relative name", here)?
+    if not back.as_view().eq(PAYLOAD)
+        return Err(CheckError.Wrong("read by a relative name"))
+    match chdir(file.as_view())
+        Ok(_) => return Err(CheckError.Wrong("chdir to a file"))
+        Err(_) => pass
+    step("unlink of the cwd's file", unlink(file.as_view()))?
+    print("[goliathd_check] chdir: ok\n")
+    Ok(())
+
+fn run_probe(name: StrView, cmd: @Command) -> Result<(), CheckError>
+    var child: Child = step(name, cmd.spawn())?
+    let code: i32 = step(name, child.wait())?
+    print("[goliathd_check] {name} exited {code}\n")
+    if code != 0
+        return Err(CheckError.Exited(name, code))
+    Ok(())
+
+# One client of the crowd: a file of its own written, made durable, read
+# back and removed. The sync keeps goliathd waiting on its disk while the
+# others' exchanges arrive.
+fn client(mount: StrView, name: StrView) -> Result<(), CheckError>
+    let file: String = path_join(mount, name)
+    step("client write", write_file(file.as_view(), PAYLOAD))?
+    step("client sync", sync())?
+    let back: String = step("client read", read_file(file.as_view()))?
+    if not back.as_view().eq(PAYLOAD)
+        return Err(CheckError.Wrong("client read"))
+    step("client unlink", unlink(file.as_view()))?
+    Ok(())
+
+fn start_client(mount: StrView, who: i64) -> Result<Child, CheckError>
+    var name: String = string_new()
+    format_into(@&name, "crowd.{who}")
+    var cmd: Command = Command.new(SELF)
+    cmd.arg(CLIENT_FLAG)
+    cmd.arg(mount)
+    cmd.arg(name.as_view())
+    step("client", cmd.spawn())
+
+# CROWD_CLIENTS new processes at once, all ended well.
+fn crowd_round(mount: StrView, round: i64) -> Result<(), CheckError>
+    var clients: Vec<Child> = vec_new<Child>()
+    for who in 0..CROWD_CLIENTS
+        clients.push(start_client(mount, who)?)
+    for who in 0..CROWD_CLIENTS
+        let ended: Option<i32> = step("client", clients[who].wait_timeout(duration_secs(CLIENT_LIMIT_S)))?
+        match ended
+            Some(code) =>
+                if code != 0
+                    return Err(CheckError.Exited("client", code))
+            None => return Err(CheckError.Stuck(round))
+    Ok(())
+
+# The exchanges goliathd has.
+fn clients_now() -> Result<i64, CheckError>
+    let text: String = step("clients", read_file(CLIENTS_FILE))?
+    match text.as_view().trim().parse_i64()
+        Some(n) => Ok(n)
+        None => Err(CheckError.Wrong("clients"))
+
+# Wait until goliathd has no more exchanges than `before`: each client's
+# exit closed its own, whichever CPU it exited on.
+fn wait_closed(before: i64) -> Result<(), CheckError>
+    for look in 0..CLOSE_WAIT_MS / POLL_MS
+        if clients_now()? <= before
+            return Ok(())
+        sleep_ms(POLL_MS)
+    let now: i64 = clients_now()?
+    if now <= before then Ok(()) else Err(CheckError.Kept(now - before))
+
+# Rounds of new client processes, each with an exchange goliathd must not
+# miss however busy it is when it comes.
+fn crowd(mount: StrView) -> Result<(), CheckError>
+    let before: i64 = clients_now()?
+    for round in 0..CROWD_ROUNDS
+        crowd_round(mount, round)?
+    wait_closed(before)?
+    print("[goliathd_check] {CROWD_ROUNDS} rounds of {CROWD_CLIENTS} clients: ok\n")
+    Ok(())
+
+fn run(args: Span<StrView>) -> Result<(), CheckError>
+    if args.len < 2
+        return Err(CheckError.Usage)
+    if args.len == 4 and args[1].eq(CLIENT_FLAG)
+        return client(args[2], args[3])
+    let mount: StrView = args[1]
+    wait_served(mount)?
+    print("[goliathd_check] {mount} is served\n")
+    work(mount)?
+    links(mount)?
+    enter(mount)?
+    crowd(mount)?
+    var perf: Command = Command.new(DISKPERF)
+    perf.arg(mount)
+    for i in 2..args.len
+        perf.arg(args[i])
+    run_probe("diskperf", @perf)?
+    let probe: Command = Command.new(STOREPROBE)
+    run_probe("storeprobe", @probe)?
+    var stdio: Command = Command.new(STDIO_TEST)
+    stdio.arg(mount)
+    run_probe("stdio_file_test", @stdio)?
+    print("[goliathd_check] done\n")
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            EXIT_FAIL

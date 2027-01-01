@@ -4,11 +4,15 @@
 # for the call and for the CPU.
 
 import ritzlib.harland.abi { Syscall }
+import fs.served { served_table }
+import fs.vfs { O_CREAT, O_WRONLY }
 import proc.forwards { forwards_of_cpu, syscall_counts }
 import proc.table { PROC_BSP_CPU }
 import syscall.callsite { callsite_is_forwarded }
 import syscall.dispatch { syscall_leaves_bsp_rows, syscall_mark_leaves_none, syscall_mark_local }
 import vm.backend { Backend }
+
+const SERVICE: u32 = 9
 
 # The caller is an AP. cpu_index is the hook fs/syscall.ritz and
 # proc/table.ritz declare; the kernel's is arch/x86_64/percpu.ritz.
@@ -44,6 +48,10 @@ pub fn lapic_eoi()
 pub fn ap_call_run(kind: u32) -> i32
     -1
 
+# fs/link_rows.ritz's look at the caller's pages. Nothing here copies.
+pub fn uptr_still_mapped(addr: u64, len: u64, writes: bool) -> bool
+    true
+
 # fs/kfs.ritz parks a forward on the BSP. This test never parks.
 pub fn waitq_can_park() -> bool
     false
@@ -59,6 +67,17 @@ pub fn waitq_park_for(_reason: u8, _tag: u64) -> bool
 
 # fs/sysservice.ritz yields while a service answers. Nothing here serves.
 pub fn sched_yield()
+    return
+
+# A served path's proxy (fs/served_fs.ritz, fs/store_link.ritz) moves and
+# parks its caller. Nothing here is served.
+pub fn sched_forward()
+    return
+
+pub fn sched_return_home()
+    return
+
+pub fn sched_block()
     return
 
 # drivers declare the local APIC and the IRQ route (arch/x86_64/apic.ritz)
@@ -156,4 +175,18 @@ fn test_callsite_a_call_leaves_bsp_rows_until_it_is_marked() -> i32
     syscall_mark_leaves_none(Syscall.Mkdir)
     assert not syscall_leaves_bsp_rows(nr), "marked"
     assert syscall_leaves_bsp_rows(Syscall.Rmdir as u64), "its neighbour is not"
+    0
+
+[[test]]
+fn test_callsite_an_open_that_writes_stays_on_an_ap_only_while_a_path_is_served() -> i32
+    let nr: u64 = Syscall.Open as u64
+    let writes: u64 = (O_WRONLY | O_CREAT) as u64
+    assert not callsite_is_forwarded(cpu_index(), nr, 0, 0, None), "one that reads tries the AP"
+    assert callsite_is_forwarded(cpu_index(), nr, 0, writes, None), "nothing is served"
+    assert served_table().add(SERVICE, "/var").is_ok(), "the mount"
+    let before: u64 = forwarded_of(nr)
+    assert not callsite_is_forwarded(cpu_index(), nr, 0, writes, None), "the path may be the service's"
+    assert forwarded_of(nr) == before, "entry forwards nothing"
+    served_table().drop_pid(SERVICE)
+    assert callsite_is_forwarded(cpu_index(), nr, 0, writes, None), "the service left"
     0

@@ -1,0 +1,225 @@
+# The gather pass (docs/STORAGE_SERVICE.md section 5.3): a request that
+# only reads and needs the disk waits for its read, holding its slot and
+# its own copy of the request, while the service answers other clients;
+# it runs again when the read lands. A request that changes the pool never
+# waits, and one that keeps missing runs in place after TRIES_MAX tries.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import blockdrv.blk_labels { Gathering }
+import storage_abi.exchange { StoreDone, SpaceRecord }
+import storage_abi.request { StoreKind, NO_ARGS }
+import goliathd.pool { Pool }
+import goliathd.server { Server, Round, TRIES_MAX }
+import test.support.ram_disk { RamDisk, DiskRef, ram_disk }
+import test.support.served { pool_on, served_wall }
+import test.support.peer { Peer, trusted, attached, next_answer, create_rw, on }
+
+const FILE_BYTES: i64 = 20000
+
+fn file_byte(i: i64) -> u8
+    (i % 251) as u8
+
+# /f written on `disk` and committed by a pool that is then gone, so the
+# next pool on the disk has none of it cached.
+[[test_helper]]
+fn write_file(disk: @&RamDisk)
+    var first: Pool<DiskRef> = pool_on(disk, true)
+    var bytes: Vec<u8> = vec_zeroed<u8>(FILE_BYTES)
+    for i in 0..FILE_BYTES
+        bytes[i] = file_byte(i)
+    match first.volume().write("/f", span_from_vec<u8>(@bytes), None, false, served_wall())
+        Ok(_) => pass
+        Err(_) => assert false, "/f written"
+    match first.commit()
+        Ok(_) => pass
+        Err(_) => assert false, "committed"
+
+# /store/f opened by `p` (an open runs in place): its handle.
+[[test_helper]]
+fn opened_f(p: @&Peer, server: @&Server<DiskRef>) -> u64
+    p.sent(StoreKind.Open, 100, NO_ARGS, "/store/f")
+    server.round()
+    let done: StoreDone = next_answer(p)
+    assert done.status == 0, "/f opens"
+    done.value
+
+# A read of 64 bytes of `handle` at `at`, its data at the arena's front.
+fn read_of(p: @&Peer, tag: u32, handle: u64, at: u64)
+    let none: [0]u8 = []
+    p.send(StoreKind.Read, tag, on(handle, at), "", 64, @none)
+
+# Land every queued read and run a round, until nothing waits or `max`
+# rounds have passed: the rounds it took.
+fn land_until_answered(disk: @&RamDisk, server: @&Server<DiskRef>, max: i64) -> i64
+    var rounds: i64 = 0
+    while server.waiting() > 0 and rounds < max
+        disk.land()
+        server.round()
+        rounds += 1
+    rounds
+
+[[test]]
+fn test_gather_a_cold_read_waits_while_another_client_is_answered() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    var b: Peer = trusted()
+    attached(@&server, @&a, 1)
+    attached(@&server, @&b, 2)
+    let f: u64 = opened_f(@&a, @&server)
+    read_of(@&a, 1, f, 0)
+    let none: [0]u8 = []
+    b.send(StoreKind.Space, 2, NO_ARGS, "", sizeof(SpaceRecord) as i64, @none)
+    let before: i64 = disk.reads
+    let r: Round = server.round()
+    assert disk.reads == before, "no read in place"
+    assert r.answered == 1, "b is answered; a waits"
+    assert next_answer(@&b).tag == 2
+    assert a.answer().is_none(), "a has no answer yet"
+    assert server.waiting() == 1
+    assert disk.reads_in_flight() > 0, "a's read is queued"
+    assert land_until_answered(@&disk, @&server, 64) < 64, "answered once its reads land"
+    let done: StoreDone = next_answer(@&a)
+    assert done.tag == 1 and done.value == 64, "a's read"
+    assert server.pool().stats().waits >= 1
+    0
+
+[[test]]
+fn test_gather_a_cold_read_brings_the_files_bytes() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    a.sent(StoreKind.Open, 1, NO_ARGS, "/store/f")
+    server.round()
+    let opened: StoreDone = next_answer(@&a)
+    assert opened.status == 0, "an open runs in place"
+    let waits: u64 = server.pool().stats().waits
+    let none: [0]u8 = []
+    a.send(StoreKind.Read, 2, on(opened.value, 10000), "", 64, @none)
+    server.round()
+    assert a.answer().is_none(), "the read waits for the disk"
+    land_until_answered(@&disk, @&server, 64)
+    let read: StoreDone = next_answer(@&a)
+    assert read.tag == 2 and read.value == 64
+    assert server.pool().stats().waits > waits
+    let arena: Span<u8> = a.end.arena()
+    for i in 0..64
+        assert arena[i] == file_byte(10000 + i), "the file's bytes"
+    0
+
+[[test]]
+fn test_gather_a_change_never_waits() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    a.sent(StoreKind.Open, 1, create_rw(), "/store/new")
+    assert server.round().answered == 1
+    let opened: StoreDone = next_answer(@&a)
+    assert opened.status == 0
+    let text: StrView = "written in place"
+    a.send(StoreKind.Write, 2, on(opened.value, 0), "", text.len, text.as_bytes())
+    assert server.round().answered == 1, "a write is not gathered"
+    assert next_answer(@&a).value == text.len as u64
+    assert server.waiting() == 0
+    0
+
+[[test]]
+fn test_gather_a_read_that_lands_failed_is_answered_with_its_error() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    disk.fail_landing = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    let f: u64 = opened_f(@&a, @&server)
+    read_of(@&a, 1, f, 0)
+    server.round()
+    assert server.waiting() == 1
+    assert land_until_answered(@&disk, @&server, 64) < 64, "answered, not left waiting"
+    assert next_answer(@&a).status < 0, "the disk's failure"
+    0
+
+[[test]]
+fn test_gather_a_departed_client_takes_its_waiting_request() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    let f: u64 = opened_f(@&a, @&server)
+    read_of(@&a, 1, f, 0)
+    server.round()
+    assert server.waiting() == 1
+    assert server.detach(1)
+    assert server.waiting() == 0, "gone with its exchange"
+    disk.land()
+    assert server.round().answered == 0
+    0
+
+[[test]]
+fn test_gather_a_waiting_request_runs_from_the_services_copy() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    let none: [0]u8 = []
+    a.send(StoreKind.ReadFile, 1, NO_ARGS, "/store/f", 64, @none)
+    server.round()
+    assert server.waiting() == 1
+    # The client rewrites the path in its arena while the request waits.
+    let arena: Span<u8> = a.end.arena()
+    for i in 0..8
+        if arena[i] == 'f'
+            arena[i] = 'x'
+    land_until_answered(@&disk, @&server, 64)
+    let done: StoreDone = next_answer(@&a)
+    assert done.status == 0, "/f, as it was sent, not /x"
+    assert done.aux == FILE_BYTES as u64
+    0
+
+[[test]]
+fn test_gather_retry_is_due_only_once_a_read_lands() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    let f: u64 = opened_f(@&a, @&server)
+    read_of(@&a, 1, f, 0)
+    server.round()
+    assert not server.retry_due(), "nothing has landed"
+    disk.land()
+    assert server.retry_due(), "a read has landed"
+    0
+
+[[test]]
+fn test_gather_a_request_that_keeps_missing_runs_in_place() -> i32
+    var disk: RamDisk = ram_disk()
+    write_file(@&disk)
+    var server: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    disk.slow = true
+    disk.lose_landing = true
+    var a: Peer = trusted()
+    attached(@&server, @&a, 1)
+    let f: u64 = opened_f(@&a, @&server)
+    read_of(@&a, 1, f, 0)
+    server.round()
+    let rounds: i64 = land_until_answered(@&disk, @&server, 64)
+    assert rounds == TRIES_MAX, "each try queues the read again, until the last"
+    assert next_answer(@&a).status == 0, "read in place"
+    0

@@ -1,0 +1,305 @@
+# The service over real exchange rings: clients that behave, and clients
+# that forge handles, name bytes past their arena, break their indexes or
+# never drain their answers, none of which may hurt another client.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange {
+    StoreReq, StoreDone, AuthPage, AuthCap, GrantEntry, STORE_REGION_SIZE, STORE_DEPTH,
+    STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX, STORE_HANDLES_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
+    STORE_RIGHT_READ, STORE_RIGHT_WRITE,
+}
+import storage_abi.request {
+    StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_ARGS, store_req,
+}
+import storage_abi.ring { StoreClient, Submit, store_region }
+import goliathd.grants { Grants, GrantPage }
+import goliathd.handles { Handles }
+import goliathd.server { Server, Round, BATCH_MAX, IDLE_WAIT_MS, wait_ms }
+import test.support.ram_disk { RamDisk }
+import test.support.served { served_pool }
+import test.support.session { auth_cap, ALL_RIGHTS }
+import test.support.peer { Peer, peer, trusted, attached, next_answer, create_rw, on }
+
+# The loop waits every time round, busy or not: busy, the wait only looks
+# (0 ms), so a client's exit and a new client's attach are read however
+# long the load lasts, and an exchange a client left is let go before the
+# kernel's detach timeout. Idle, it sleeps to the commit deadline, or a
+# second with none.
+const PARENT: u64 = 41
+const CHILD: u64 = 42
+
+# A Share's args: the giver's handle and pid.
+fn shared(handle: u64, giver: u64) -> ReqArgs
+    var a: ReqArgs = on(handle, 0)
+    a.arg = giver
+    a
+
+[[test]]
+fn test_server_wait_only_looks_while_busy() -> i32
+    assert wait_ms(true, None, 0) == 0, "busy: a look"
+    assert wait_ms(true, Some(9_000_000_000), 0) == 0, "busy with a commit far off: still a look"
+    assert wait_ms(false, None, 0) == IDLE_WAIT_MS, "idle, nothing to commit"
+    assert wait_ms(false, Some(2_500_000), 1_000_000) == 2, "idle: to the deadline, rounded up"
+    assert wait_ms(false, Some(1_000_000), 3_000_000) == 0, "a deadline passed"
+    0
+
+# A spawn's share: on the child's new exchange the kernel names the
+# parent's pid and handle, and the child gets the same open under the same
+# id. Each holder then writes and closes through its own exchange, and the
+# open outlives the parent's close.
+[[test]]
+fn test_server_shares_a_parents_open_with_its_childs_exchange() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var parent: Peer = trusted()
+    var child: Peer = trusted()
+    attached(@&server, @&parent, PARENT)
+    attached(@&server, @&child, CHILD)
+    parent.sent(StoreKind.Open, 1, create_rw(), "/store/out")
+    server.round()
+    let h: u64 = next_answer(@&parent).value
+    let hello: StrView = "hello "
+    parent.send(StoreKind.Write, 2, on(h, 0), "", hello.len, hello.as_bytes())
+    server.round()
+    assert next_answer(@&parent).status == 0
+    child.sent(StoreKind.Share, 3, shared(h, PARENT), "")
+    server.round()
+    let got: StoreDone = next_answer(@&child)
+    assert got.status == 0 and got.value == h, "the parent's id, on the child's exchange"
+    assert child.grants[Handles.slot_of(h as u32)].handle == h as u32, "the child's grant page names it"
+    parent.sent(StoreKind.Close, 4, on(h, 0), "")
+    server.round()
+    assert next_answer(@&parent).status == 0, "the parent lets its handle go"
+    let word: StrView = "child"
+    child.send(StoreKind.Write, 5, on(h, 6), "", word.len, word.as_bytes())
+    server.round()
+    assert next_answer(@&child).status == 0, "the child's handle outlives the parent's"
+    let none: [0]u8 = []
+    child.send(StoreKind.Read, 6, on(h, 0), "", 64, @none)
+    server.round()
+    assert next_answer(@&child).value == 11
+    let arena: Span<u8> = child.end.arena()
+    assert strview_from_bytes(arena[0..11]).eq("hello child"), "one file, written by both"
+    child.sent(StoreKind.Close, 7, on(h, 0), "")
+    server.round()
+    assert next_answer(@&child).status == 0
+    child.sent(StoreKind.Close, 8, on(h, 0), "")
+    server.round()
+    assert next_answer(@&child).status == 0 - Errno.BadF.code(), "closed once"
+    0
+
+# A share names a handle the giver holds, a giver that is a client, and an
+# id the child's table has free.
+[[test]]
+fn test_server_share_refuses_what_the_giver_does_not_hold() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var parent: Peer = trusted()
+    var child: Peer = trusted()
+    attached(@&server, @&parent, PARENT)
+    attached(@&server, @&child, CHILD)
+    parent.sent(StoreKind.Open, 1, create_rw(), "/store/f")
+    server.round()
+    let h: u64 = next_answer(@&parent).value
+    child.sent(StoreKind.Share, 2, shared(h + 0x100, PARENT), "")
+    server.round()
+    assert next_answer(@&child).status == 0 - Errno.BadF.code(), "a handle the parent does not hold"
+    child.sent(StoreKind.Share, 3, shared(h, 99), "")
+    server.round()
+    assert next_answer(@&child).status == 0 - Errno.BadF.code(), "no client has that pid"
+    child.sent(StoreKind.Share, 4, shared(h, PARENT), "")
+    server.round()
+    assert next_answer(@&child).status == 0
+    child.sent(StoreKind.Share, 5, shared(h, PARENT), "")
+    server.round()
+    assert next_answer(@&child).status == 0 - Errno.Busy.code(), "the id is taken"
+    0
+
+[[test]]
+fn test_server_serves_a_file_over_the_rings() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    p.sent(StoreKind.Open, 10, create_rw(), "/store/ring.txt")
+    assert server.round().answered == 1
+    let opened: StoreDone = next_answer(@&p)
+    assert opened.tag == 10 and opened.status == 0, "opened"
+    let text: StrView = "over the ring"
+    p.send(StoreKind.Write, 11, on(opened.value, 0), "", text.len, text.as_bytes())
+    let none: [0]u8 = []
+    server.round()
+    assert next_answer(@&p).value == text.len as u64, "written"
+    p.send(StoreKind.Read, 12, on(opened.value, 9), "", 64, @none)
+    server.round()
+    let read: StoreDone = next_answer(@&p)
+    assert read.tag == 12 and read.value == 4
+    let arena: Span<u8> = p.end.arena()
+    assert strview_from_bytes(arena[0..4]).eq("ring"), "the bytes came back in the arena"
+    assert p.grants[(opened.value & 0xFF) as i64].handle == opened.value as u32, "the grant page names the open"
+    p.sent(StoreKind.Close, 13, on(opened.value, 0), "")
+    server.round()
+    assert next_answer(@&p).status == 0
+    assert p.grants[(opened.value & 0xFF) as i64].handle == 0, "and forgets it at the close"
+    0
+
+[[test]]
+fn test_server_answers_a_forged_handle_with_ebadf() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    let none: [0]u8 = []
+    p.send(StoreKind.Read, 1, on(0x0000_0105, 0), "", 16, @none)
+    p.sent(StoreKind.Close, 2, on(0xFFFF_FFFF, 0), "")
+    server.round()
+    assert next_answer(@&p).status == 0 - Errno.BadF.code()
+    assert next_answer(@&p).status == 0 - Errno.BadF.code()
+    0
+
+[[test]]
+fn test_server_answers_a_range_past_the_arena_with_efault() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    var a: ReqArgs = on(0x100, 0)
+    a.data = ArenaRange { off: 0x000F_FFF0, len: 0x20 }
+    p.end.submit(store_req(StoreKind.Read, 5, @a)).unwrap()
+    var b: ReqArgs = NO_ARGS
+    b.path = ArenaRange { off: 0xFFFF_FFFF, len: 0xFFFF_FFFF }
+    p.end.submit(store_req(StoreKind.Stat, 6, @b)).unwrap()
+    server.round()
+    assert next_answer(@&p).status == 0 - Errno.Fault.code(), "data past the arena"
+    assert next_answer(@&p).status == 0 - Errno.NameTooLong.code(), "a path longer than any path"
+    assert server.clients() == 1, "the client is still served"
+    0
+
+[[test]]
+fn test_server_answers_a_request_changed_before_it_was_taken() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    p.sent(StoreKind.Mkdir, 1, NO_ARGS, "/store/ok")
+    let arena: Span<u8> = p.end.arena()
+    arena[7] = '.'
+    arena[8] = '.'
+    server.round()
+    assert next_answer(@&p).status == 0 - Errno.Inval.code(), "/store/.. is refused, not walked"
+    0
+
+[[test]]
+fn test_server_skips_a_client_that_never_drains() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var hog: Peer = trusted()
+    var good: Peer = trusted()
+    attached(@&server, @&hog, 1)
+    attached(@&server, @&good, 2)
+    for tag in 0..STORE_DEPTH as i64
+        hog.sent(StoreKind.Mkdir, tag as u32, NO_ARGS, "/store/hog")
+        server.round()
+    hog.sent(StoreKind.Mkdir, 999, NO_ARGS, "/store/hog")
+    good.sent(StoreKind.Mkdir, 7, NO_ARGS, "/store/good")
+    let r: Round = server.round()
+    assert r.answered == 1, "only the client with room for an answer"
+    assert next_answer(@&good).tag == 7
+    var drained: i64 = 0
+    while hog.answer().is_some()
+        drained += 1
+    assert drained == STORE_DEPTH as i64, "the hog's earlier answers were all posted"
+    server.round()
+    assert next_answer(@&hog).tag == 999, "its stalled request is answered once it drains"
+    0
+
+[[test]]
+fn test_server_bounds_each_clients_batch() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var busy: Peer = trusted()
+    var quiet: Peer = trusted()
+    attached(@&server, @&busy, 1)
+    attached(@&server, @&quiet, 2)
+    for tag in 0..100
+        busy.sent(StoreKind.Space, tag as u32, NO_ARGS, "")
+    quiet.sent(StoreKind.Space, 1, NO_ARGS, "")
+    let r: Round = server.round()
+    assert r.answered == BATCH_MAX + 1, "a batch from the busy one, then the quiet one"
+    assert quiet.answer().is_some(), "the quiet client did not wait behind the queue"
+    0
+
+[[test]]
+fn test_server_stops_serving_a_broken_exchange() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var liar: Peer = trusted()
+    var good: Peer = trusted()
+    attached(@&server, @&liar, 1)
+    attached(@&server, @&good, 2)
+    let write_idx: *u64 = liar.region.as_ptr() as *u64
+    *write_idx = STORE_DEPTH * 4
+    good.sent(StoreKind.Space, 3, NO_ARGS, "")
+    let r: Round = server.round()
+    assert r.broken.len() == 1 and r.broken[0] == 1, "the liar is reported"
+    assert next_answer(@&good).tag == 3, "the other client is served"
+    assert server.clients() == 1
+    let ids: Vec<u64> = server.ids()
+    assert ids.len() == 1 and ids[0] == 2, "only the whole one is waited on"
+    assert server.detach(1), "and detached"
+    assert not server.detach(1)
+    0
+
+[[test]]
+fn test_server_notifies_only_a_parked_client() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    var q: Peer = trusted()
+    attached(@&server, @&p, 1)
+    attached(@&server, @&q, 2)
+    p.end.park(true)
+    p.sent(StoreKind.Space, 1, NO_ARGS, "")
+    q.sent(StoreKind.Space, 1, NO_ARGS, "")
+    let r: Round = server.round()
+    assert r.notify.len() == 1 and r.notify[0] == 1, "the parked one"
+    0
+
+[[test]]
+fn test_server_park_looks_once_more() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    assert not server.park(), "nothing waits: sleep"
+    assert p.end.service_parked(), "the client sees the service parked"
+    p.sent(StoreKind.Space, 1, NO_ARGS, "")
+    assert server.park(), "a request arrived: do not sleep"
+    server.unpark()
+    assert not p.end.service_parked()
+    0
+
+[[test]]
+fn test_server_detach_closes_what_the_client_left_open() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    p.sent(StoreKind.Open, 1, create_rw(), "/store/left")
+    server.round()
+    let h: u64 = next_answer(@&p).value
+    assert server.detach(1)
+    var again: Peer = trusted()
+    attached(@&server, @&again, 2)
+    again.sent(StoreKind.Remove, 2, NO_ARGS, "/store/left")
+    server.round()
+    assert next_answer(@&again).status == 0, "the file is free to remove"
+    assert h != 0
+    0
+
+[[test]]
+fn test_server_refuses_a_client_without_authority() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    let caps: [1]AuthCap = [auth_cap("/store/ro", STORE_RIGHT_READ)]
+    var p: Peer = peer(@caps)
+    attached(@&server, @&p, 1)
+    p.sent(StoreKind.Mkdir, 1, NO_ARGS, "/store/ro/x")
+    p.auth.seq = 1
+    p.sent(StoreKind.Space, 2, NO_ARGS, "")
+    server.round()
+    assert next_answer(@&p).status == 0 - Errno.Acces.code(), "a page mid-rewrite grants nothing"
+    assert next_answer(@&p).status == 0 - Errno.Acces.code()
+    0

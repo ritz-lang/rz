@@ -1,0 +1,423 @@
+# The kernel's proxy (fs/store_proxy.ritz) against a scripted service on a
+# host region: what each call sends, how each answer comes back, and what
+# a service that lies or leaves gets.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import serial { StrView }
+import syscall.errno { Errno }
+import storage_abi.exchange {
+    StoreReq, StoreDone, StatRecord, SpaceRecord, STORE_REGION_SIZE, STORE_ARENA_SIZE,
+    STORE_OPEN_WRITE, STORE_OPEN_CREATE, STORE_OPEN_TRUNC, STORE_WRITE_APPEND,
+}
+import storage_abi.request { StoreKind }
+import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
+import storage_abi.client { Waiter, CallError }
+import fs.store_proxy { ProxyEnd, OpenAs, Written, PROXY_PIECE_MAX }
+
+# A service that answers every request with `status` and `value`, writes
+# `fill` into the request's data range, and remembers what it was sent.
+struct Script
+    server: StoreServer
+    status: i32
+    value: u64                    # the value; u64 max: the bytes asked for
+    aux: u64                      # the aux; u64 max: the file's end after an append
+    end: u64                      # the file's end, which each append moves on
+    fill: u8
+    leaves: bool                  # never answers: the wait is cut off
+    requests: i64
+    last: StoreReq
+    path: [64]u8
+    path_len: i64
+    offsets: [8]u64
+    copies_left: i64              # copies to or from the caller before its buffer is gone
+    link_at: i64                  # the request answered as a link, the rest with `status`; -1: none
+
+const ASKED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+impl Waiter for Script
+    fn notify(self: @&Script) -> Result<(), CallError>
+        Ok(())
+
+    fn wait(self: @&Script, client: @StoreClient) -> Result<(), CallError>
+        if self.leaves
+            return Err(CallError.Gone)
+        match self.server.take()
+            Ok(t) =>
+                match t
+                    Request(seq, req) => self.answer(seq, req)
+                    _ => pass
+            Err(_) => pass
+        Ok(())
+
+    fn copy(self: @&Script, to: [u8], from: [u8]) -> Result<(), CallError>
+        if self.copies_left == 0
+            return Err(CallError.Fault)
+        self.copies_left -= 1
+        to.copy_from(from)
+        Ok(())
+
+impl Script
+    fn answer(self: @&Script, seq: u64, req: StoreReq)
+        if self.requests < 8
+            self.offsets[self.requests] = req.offset
+        let status: i32 = if self.requests == self.link_at then 0 else self.status
+        self.requests += 1
+        self.last = req
+        let arena: Span<u8> = self.server.arena()
+        self.path_len = if req.path_len as i64 > 64 then 64 else req.path_len as i64
+        for i in 0..self.path_len
+            self.path[i] = arena[req.path_off as i64 + i]
+        for i in 0..req.data_len as i64
+            arena[req.data_off as i64 + i] = self.fill
+        let value: u64 = if self.value == ASKED then req.data_len as u64 else self.value
+        if (req.flags & STORE_WRITE_APPEND) != 0
+            self.end += req.data_len as u64
+        let aux: u64 = if self.aux == ASKED then self.end else self.aux
+        let done = StoreDone { tag: req.tag, status: status, value: value, aux: aux, _pad: 0 }
+        match self.server.answer(seq, done)
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn path_seen(self: @Script) -> StrView
+        StrView { ptr: @self.path[0], len: self.path_len }
+
+struct Rig
+    mem: Vec<u8>
+
+fn rig() -> Rig
+    Rig { mem: vec_zeroed<u8>(STORE_REGION_SIZE as i64) }
+
+fn proxy(r: @Rig, status: i32, value: u64) -> ProxyEnd<Script>
+    let base: u64 = r.mem.as_ptr() as u64
+    let script = Script {
+        server: StoreServer.new(store_region(base)), status: status, value: value, aux: 0, end: 0,
+        fill: 0x5A, leaves: false, requests: 0, last: zero_req(), path: [0; 64], path_len: 0,
+        offsets: [0; 8], copies_left: 99, link_at: -1,
+    }
+    ProxyEnd.new(StoreClient.new(store_region(base)), script)
+
+fn zero_req() -> StoreReq
+    StoreReq {
+        kind: 0, flags: 0, tag: 0, handle: 0, _pad: 0, offset: 0, arg: 0, path_off: 0,
+        path_len: 0, path2_off: 0, path2_len: 0, data_off: 0, data_len: 0, _rsv: 0,
+    }
+
+[[test]]
+fn test_store_proxy_open_sends_its_path_flags_and_mode() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0x105)
+    let how = OpenAs { write: true, create: true, excl: false, trunc: true, mode: 0x1A4 }
+    match p.open("/srv/pool/f", @how)
+        Ok(h) => assert h == 0x105, "the handle the service gave"
+        Err(_) => assert false, "opened"
+    let s: @&Script = p.waiter()
+    assert s.last.kind == StoreKind.Open as u16
+    assert s.last.flags == (STORE_OPEN_WRITE | STORE_OPEN_CREATE | STORE_OPEN_TRUNC)
+    assert s.last.arg == 0x1A4
+    assert s.path_seen().eq("/srv/pool/f")
+    0
+
+[[test]]
+fn test_store_proxy_passes_the_services_errno_on() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, -2, 0)
+    match p.stat("/srv/pool/missing")
+        Ok(_) => assert false, "refused"
+        Err(e) => assert e == Errno.NoEnt
+    match p.mkdir("/srv/pool/d", 0x1ED)
+        Ok(_) => assert false, "refused"
+        Err(e) => assert e == Errno.NoEnt, "the exchange is still whole"
+    0
+
+[[test]]
+fn test_store_proxy_stat_copies_the_record_out() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    match p.stat("/srv/pool/f")
+        Ok(st) =>
+            assert st.size == 0x5A5A5A5A5A5A5A5A, "the bytes the service wrote"
+        Err(_) => assert false, "a stat"
+    let s: @&Script = p.waiter()
+    assert s.last.data_len as i64 == sizeof(StatRecord) as i64
+    0
+
+[[test]]
+fn test_store_proxy_cuts_a_long_read_into_pieces_at_their_offsets() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    var buf: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX * 2 + 10)
+    let out: Span<u8> = span_from_vec<u8>(@buf)
+    match p.read(7, 100, out)
+        Ok(n) => assert n == out.len, "every byte"
+        Err(_) => assert false, "read"
+    let s: @&Script = p.waiter()
+    assert s.requests == 3
+    assert s.offsets[0] == 100
+    assert s.offsets[1] == 100 + PROXY_PIECE_MAX as u64
+    assert s.offsets[2] == 100 + 2 * PROXY_PIECE_MAX as u64
+    assert s.last.handle == 7
+    assert out[out.len - 1] == 0x5A, "the last piece arrived"
+    0
+
+[[test]]
+fn test_store_proxy_read_stops_at_the_end_of_the_file() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 10)
+    var buf: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX * 2)
+    match p.read(7, 0, span_from_vec<u8>(@buf))
+        Ok(n) => assert n == 10
+        Err(_) => assert false, "read"
+    assert p.waiter().requests == 1, "a short piece is the end"
+    0
+
+[[test]]
+fn test_store_proxy_write_sends_every_byte_in_pieces() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    var buf: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX + 3)
+    match p.write(9, 4096, span_from_vec<u8>(@buf))
+        Ok(n) => assert n == PROXY_PIECE_MAX + 3
+        Err(_) => assert false, "write"
+    let s: @&Script = p.waiter()
+    assert s.requests == 2
+    assert s.offsets[1] == 4096 + PROXY_PIECE_MAX as u64
+    assert s.last.data_len == 3
+    assert s.last.kind == StoreKind.Write as u16
+    0
+
+# An append names no offset: each piece asks the service to write at the
+# file's end, and the fd's position becomes where the last one ended.
+[[test]]
+fn test_store_proxy_append_writes_each_piece_at_the_end() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().aux = ASKED
+    p.waiter().end = 100
+    var buf: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX + 3)
+    match p.append(9, span_from_vec<u8>(@buf))
+        Ok(w) =>
+            assert w.bytes == PROXY_PIECE_MAX + 3, "every byte"
+            assert w.end == 100 + PROXY_PIECE_MAX as u64 + 3, "where the service put the last"
+        Err(_) => assert false, "append"
+    let s: @&Script = p.waiter()
+    assert s.requests == 2
+    assert s.offsets[0] == 0 and s.offsets[1] == 0, "no offset: the service's end"
+    assert s.last.flags == STORE_WRITE_APPEND and s.last.kind == StoreKind.Write as u16
+    0
+
+# A spawn's share names the parent's handle and pid on the child's
+# exchange, and the service must answer with that same id.
+[[test]]
+fn test_store_proxy_share_names_the_giver_and_wants_the_same_id() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0x305)
+    assert p.share(0x305, 17).is_ok(), "installed under the parent's id"
+    let s: @&Script = p.waiter()
+    assert s.last.kind == StoreKind.Share as u16
+    assert s.last.handle == 0x305 and s.last.arg == 17, "the parent's handle and pid"
+    match p.share(0x405, 17)
+        Ok(_) => assert false, "another id is a lie"
+        Err(e) => assert e == Errno.Io
+    match p.space()
+        Ok(_) => assert false, "the exchange is over"
+        Err(e) => assert e == Errno.Io
+    0
+
+# An end before the bytes the service says it wrote is a lie.
+[[test]]
+fn test_store_proxy_append_refuses_an_end_before_its_bytes() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().aux = 2
+    var buf: [16]u8 = [0; 16]
+    match p.append(9, @buf)
+        Ok(_) => assert false, "16 bytes cannot end at 2"
+        Err(e) => assert e == Errno.Io
+    match p.space()
+        Ok(_) => assert false, "the exchange is over"
+        Err(e) => assert e == Errno.Io
+    0
+
+[[test]]
+fn test_store_proxy_ends_the_exchange_when_the_service_lies() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 4096)
+    var buf: [16]u8 = [0; 16]
+    match p.read(7, 0, @buf)
+        Ok(_) => assert false, "more bytes than asked is a lie"
+        Err(e) => assert e == Errno.Io
+    match p.space()
+        Ok(_) => assert false, "the exchange is over"
+        Err(e) => assert e == Errno.Io
+    assert p.waiter().requests == 1, "nothing more was sent"
+    0
+
+[[test]]
+fn test_store_proxy_ends_the_exchange_when_the_service_leaves() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    p.waiter().leaves = true
+    match p.close(3)
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.Io
+    0
+
+[[test]]
+fn test_store_proxy_sync_sends_a_request_with_no_fields() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    match p.sync()
+        Ok(_) => pass
+        Err(_) => assert false, "synced"
+    let s: @&Script = p.waiter()
+    assert s.last.kind == StoreKind.Sync as u16
+    assert s.last.handle == 0
+    assert s.last.path_len == 0
+    assert s.last.data_len == 0
+    0
+
+[[test]]
+fn test_store_proxy_refuses_a_handle_of_zero() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    match p.open_dir("/srv/pool")
+        Ok(_) => assert false, "no handle is 0"
+        Err(e) => assert e == Errno.Io
+    0
+
+[[test]]
+fn test_store_proxy_read_file_says_what_is_left() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().aux = 3 * STORE_ARENA_SIZE
+    var buf: Vec<u8> = vec_zeroed<u8>(2 * STORE_ARENA_SIZE as i64)
+    match p.read_file("/srv/pool/bin/x", span_from_vec<u8>(@buf))
+        Ok(got) =>
+            let (n, size) = got
+            assert n > 0 and n < STORE_ARENA_SIZE as i64, "one arena's worth, less the path"
+            assert size == 3 * STORE_ARENA_SIZE
+        Err(_) => assert false, "read"
+    0
+
+[[test]]
+fn test_store_proxy_read_file_refuses_a_short_read_of_a_longer_file() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 10)
+    p.waiter().aux = 20
+    var buf: [64]u8 = [0; 64]
+    match p.read_file("/srv/pool/f", @buf)
+        Ok(_) => assert false, "10 of 20 bytes when 64 were asked"
+        Err(e) => assert e == Errno.Io
+    0
+
+[[test]]
+fn test_store_proxy_read_file_refuses_a_size_below_the_bytes_sent() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 64)
+    p.waiter().aux = 10
+    var buf: [64]u8 = [0; 64]
+    match p.read_file("/srv/pool/f", @buf)
+        Ok(_) => assert false, "64 bytes of a 10-byte file"
+        Err(e) => assert e == Errno.Io
+    0
+
+# The caller's buffer can go while the call is parked (a revoked mapping):
+# what moved before that stands, and the exchange stays whole.
+[[test]]
+fn test_store_proxy_read_into_a_buffer_that_goes_ends_where_it_went() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().copies_left = 1
+    var out: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX * 2)
+    match p.read(5, 0, span_from_vec<u8>(@out))
+        Ok(n) => assert n == PROXY_PIECE_MAX, "the first piece"
+        Err(_) => assert false, "the first piece was read"
+    match p.read(5, 0, span_from_vec<u8>(@out))
+        Ok(_) => assert false, "no buffer"
+        Err(e) => assert e == Errno.Fault
+    assert p.sync().is_ok(), "the exchange is still whole"
+    0
+
+[[test]]
+fn test_store_proxy_write_from_a_buffer_that_goes_ends_where_it_went() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().copies_left = 1
+    let bytes: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX * 2)
+    match p.write(5, 0, span_from_vec<u8>(@bytes))
+        Ok(n) => assert n == PROXY_PIECE_MAX, "the first piece"
+        Err(_) => assert false, "the first piece was written"
+    assert p.waiter().requests == 1, "the second was not sent"
+    match p.write(5, 0, span_from_vec<u8>(@bytes))
+        Ok(_) => assert false, "no buffer"
+        Err(e) => assert e == Errno.Fault
+    0
+
+[[test]]
+fn test_store_proxy_append_from_a_buffer_that_goes_ends_where_it_went() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, ASKED)
+    p.waiter().aux = ASKED
+    p.waiter().end = 100
+    p.waiter().copies_left = 1
+    let bytes: Vec<u8> = vec_zeroed<u8>(PROXY_PIECE_MAX * 2)
+    match p.append(5, span_from_vec<u8>(@bytes))
+        Ok(w) =>
+            assert w.bytes == PROXY_PIECE_MAX, "the first piece"
+            assert w.end == 100 + PROXY_PIECE_MAX as u64, "and the end it made"
+        Err(_) => assert false, "the first piece was appended"
+    0
+
+const MOUNT: i64 = 4                # "/var"
+
+[[test]]
+fn test_store_proxy_first_link_asks_each_name_below_the_mount() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, Errno.Inval as i32, 3)
+    p.waiter().aux = 3
+    p.waiter().link_at = 1
+    var out: [64]u8 = [0; 64]
+    match p.first_link("/var/a/b/c", MOUNT, @out)
+        Ok(found) =>
+            match found
+                Some(link) =>
+                    assert link.end == 8, "the link is /var/a/b"
+                    assert link.len == 3, "its target's length"
+                    assert out[0] == 0x5A, "its target"
+                None => assert false, "a link"
+        Err(_) => assert false, "answered"
+    let s: @&Script = p.waiter()
+    assert s.requests == 2, "it asks no further"
+    assert s.path_seen().eq("/var/a/b"), "the whole path up to the link"
+    0
+
+[[test_helper]]
+fn no_link(status: Errno, asked: i64)
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, status as i32, 0)
+    var out: [64]u8 = [0; 64]
+    match p.first_link("/var/a/b/c", MOUNT, @out)
+        Ok(found) => assert found.is_none(), "no link"
+        Err(_) => assert false, "answered"
+    assert p.waiter().requests == asked, "the names asked about"
+
+[[test]]
+fn test_store_proxy_first_link_finds_none() -> i32
+    no_link(Errno.Inval, 3)         # files and directories
+    no_link(Errno.Perm, 3)          # names above what the caller may see
+    no_link(Errno.NoEnt, 1)         # nothing is below a name that is not there
+    no_link(Errno.NotDir, 1)
+    0
+
+[[test]]
+fn test_store_proxy_first_link_passes_on_a_failure() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, Errno.Io as i32, 0)
+    var out: [64]u8 = [0; 64]
+    match p.first_link("/var/a", MOUNT, @out)
+        Ok(_) => assert false, "the disk failed"
+        Err(e) => assert e == Errno.Io
+    0

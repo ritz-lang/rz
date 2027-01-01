@@ -1,0 +1,141 @@
+# The kernel's table of paths a service serves (fs/served.ritz): who
+# serves a path, the mount a request is relative to, and every prefix a
+# service may not take.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import serial { StrView }
+import fs.served { ServedTable, ServedBy, ServedMount, ServedRefusal, SERVED_MAX }
+
+const GOLIATHD: u32 = 40
+const OTHER: u32 = 41
+
+[[test_helper]]
+fn added(t: @&ServedTable, pid: u32, prefix: StrView)
+    match t.add(pid, prefix)
+        Ok(_) => pass
+        Err(_) => assert false, "the prefix is free"
+
+[[test_helper]]
+fn refused(t: @&ServedTable, pid: u32, prefix: StrView) -> ServedRefusal
+    match t.add(pid, prefix)
+        Ok(_) =>
+            assert false, "refused"
+            ServedRefusal.Full
+        Err(e) => e
+
+[[test]]
+fn test_served_routes_a_path_at_or_below_its_prefix() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, GOLIATHD, "/srv/pool")
+    match t.at("/srv/pool/a/b")
+        Some(s) =>
+            assert s.pid == GOLIATHD
+            assert s.mount_len == 9, "the mount's length"
+        None => assert false, "below the prefix"
+    assert t.at("/srv/pool").is_some(), "the prefix itself"
+    assert t.at("/srv/poolside").is_none(), "a longer name is not below it"
+    assert t.at("/srv").is_none(), "above it"
+    assert t.at("/var/x").is_none(), "elsewhere"
+    0
+
+[[test]]
+fn test_served_refuses_prefixes_a_service_may_not_take() -> i32
+    var t: ServedTable = ServedTable.new()
+    assert refused(@&t, GOLIATHD, "srv") == ServedRefusal.NotAbsolute
+    assert refused(@&t, GOLIATHD, "") == ServedRefusal.NotAbsolute
+    assert refused(@&t, GOLIATHD, "/") == ServedRefusal.Reserved, "the whole tree"
+    assert refused(@&t, GOLIATHD, "/sys/x") == ServedRefusal.Reserved, "the kernel's view"
+    assert refused(@&t, GOLIATHD, "/boot") == ServedRefusal.Reserved, "the boot set"
+    assert refused(@&t, GOLIATHD, "/srv/") == ServedRefusal.NotNormal, "a trailing slash"
+    assert refused(@&t, GOLIATHD, "/srv//a") == ServedRefusal.NotNormal
+    assert refused(@&t, GOLIATHD, "/srv/../etc") == ServedRefusal.NotNormal
+    assert refused(@&t, GOLIATHD, "/srv/./a") == ServedRefusal.NotNormal
+    let long: StrView = "/a234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"
+    assert refused(@&t, GOLIATHD, long) == ServedRefusal.TooLong
+    assert t.at("/srv").is_none(), "nothing was added"
+    0
+
+[[test]]
+fn test_served_refuses_a_prefix_that_meets_another() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, GOLIATHD, "/srv/pool")
+    assert refused(@&t, OTHER, "/srv/pool") == ServedRefusal.Taken
+    assert refused(@&t, OTHER, "/srv/pool/inner") == ServedRefusal.Taken, "below one"
+    assert refused(@&t, OTHER, "/srv") == ServedRefusal.Taken, "above one"
+    added(@&t, OTHER, "/srv/other")
+    match t.at("/srv/other/f")
+        Some(s) => assert s.pid == OTHER
+        None => assert false, "its own row"
+    0
+
+# Whether any row is live: with none, an open on an AP has nothing to
+# look up before it goes to the BSP.
+[[test]]
+fn test_served_says_whether_anything_is_served() -> i32
+    var t: ServedTable = ServedTable.new()
+    assert not t.serves_any(), "a new table serves nothing"
+    added(@&t, GOLIATHD, "/srv/a")
+    assert t.serves_any()
+    t.drop_pid(GOLIATHD)
+    assert not t.serves_any(), "nothing once its service left"
+    0
+
+[[test]]
+fn test_served_drops_the_row_of_a_service_that_leaves() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, GOLIATHD, "/srv/a")
+    added(@&t, OTHER, "/srv/c")
+    t.drop_pid(GOLIATHD)
+    assert t.at("/srv/a/x").is_none()
+    assert t.mount_of(GOLIATHD).is_none(), "its mount went with it"
+    assert t.at("/srv/c/x").is_some(), "another service's row stays"
+    added(@&t, OTHER + 1, "/srv/a")
+    0
+
+[[test]]
+fn test_served_gives_a_service_one_mount() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, GOLIATHD, "/srv/a")
+    assert refused(@&t, GOLIATHD, "/srv/b") == ServedRefusal.Mounted
+    assert t.at("/srv/b/x").is_none(), "nothing was added"
+    0
+
+[[test]]
+fn test_served_says_where_a_service_is_mounted() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, OTHER, "/srv/other")
+    added(@&t, GOLIATHD, "/srv/pool")
+    match t.mount_of(GOLIATHD)
+        Some(m) => assert m.eq("/srv/pool")
+        None => assert false, "it serves a mount"
+    assert t.mount_of(GOLIATHD + 100).is_none(), "a pid that serves nothing"
+    0
+
+[[test]]
+fn test_served_holds_at_most_its_rows() -> i32
+    var t: ServedTable = ServedTable.new()
+    let names: [4]StrView = ["/m0", "/m1", "/m2", "/m3"]
+    for i in 0..SERVED_MAX
+        added(@&t, GOLIATHD + i as u32, names[i])
+    assert refused(@&t, OTHER + 100, "/m9") == ServedRefusal.Full
+    0
+
+[[test]]
+fn test_served_lists_each_live_mount() -> i32
+    var t: ServedTable = ServedTable.new()
+    added(@&t, GOLIATHD, "/srv/a")
+    added(@&t, OTHER, "/srv/c")
+    t.drop_pid(GOLIATHD)
+    var seen: i64 = 0
+    for i in 0..SERVED_MAX
+        match t.mount_at(i)
+            Some(m) =>
+                seen += 1
+                assert m.pid == OTHER
+                assert m.prefix.eq("/srv/c")
+            None => pass
+    assert seen == 1, "the row that left is not listed"
+    assert t.mount_at(SERVED_MAX).is_none(), "past the table"
+    assert t.mount_at(-1).is_none(), "before it"
+    0
