@@ -518,8 +518,9 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    no process maps, on whichever CPU is short, under the lock: no message
    is needed for a page nobody maps. A mapped clean page is reclaimed by
    rule 3, where a process could be switched away from: at a fault that
-   found no frame, and at the end of a system call when few are left, on
-   any CPU but an isolated one. A dirty page never is.
+   found no frame, in an `mmap` that found none for a page table, and at
+   the end of a system call when few are left, on any CPU but an isolated
+   one. A dirty page never is.
 7. **No heap on the fault path.** The kernel heap is the boot CPU's. An
    object's table and a process's mapping table are built from page frames
    out of the per-CPU caches, as demand-zero pages are, so rule 2 makes no

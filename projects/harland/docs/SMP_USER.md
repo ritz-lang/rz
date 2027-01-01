@@ -108,7 +108,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 | DrvIrqWait | its own cap table and its IRQ latch, owned by its home (MSI-X is aimed there, §5). An ATTACH it hands back for an exchange already retired has its handle revoked before the wait returns, and a drop's follow-up is the BSP's: the wait carries its process to the BSP for those drops and back, as a forwarded call does (`syscall/runtime/stale_attach.ritz`). ShmWait and DrvNotifyWait collect the same way |
 | DrvNotifyWait | ShmNotify's posts (atomic latch bumps and CAS wakes, as ShmNotify), then DrvIrqWait's wait (#4876) |
 | CapInfo, CapCheck, CapDerive | its own cap table |
-| Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3) |
+| Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3). An Mmap with no frame for a page table reclaims files' clean pages by `OBJECT` rounds, as a fault does |
 | DebugPrint | `klog_lock` |
 | Poll (7) | it parks on its own wait set on its home, woken there by the CAS of §4 (a watched pty or pipe change, console input, its deadline on that CPU's tick). Its readiness check reads BSP-owned rows (pipes, ptys, the console's line discipline), so `poll_check` forwards that check alone, once per look, and comes home to park. A change on a pty it does not list wakes nothing (`waitset_pty_changed`) |
 | GetRandom (232) | its CPU's own CSPRNG state and the caller's own buffer (#5121) |

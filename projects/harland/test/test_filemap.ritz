@@ -17,12 +17,18 @@ import mm.object {
     object_round_over, object_supply,
 }
 import mm.page_entry { LEAVES_MAX }
-import mm.pageround { object_reclaim_in_turn, object_reclaim_mapped, object_revoke, object_round }
+import mm.pageround {
+    object_reclaim_in_turn, object_reclaim_mapped, object_revoke, object_round,
+    reserve_pages_in_turn,
+}
 import mm.pagewait { PageAsk, page_wait_state, page_wait_take }
 import mm.pmm {
     PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_get_free_pages,
 }
-import mm.vmm { PTE_ADDR_MASK, PTE_OBJECT, phys_to_virt, vmm_release_pages }
+import mm.vmm {
+    PTE_ADDR_MASK, PTE_OBJECT, PTE_WRITABLE, phys_to_virt, vmm_is_demand_page, vmm_release_pages,
+    vmm_reserve_demand_page,
+}
 import proc.table { MAX_PROCS, proc_set_on }
 import sync.mbox { mbox_drain, mbox_init, mbox_install, mbox_storage_bytes }
 import syscall.errno { Errno }
@@ -513,3 +519,66 @@ fn test_mapped_pages_are_taken_wherever_the_last_look_ended()
     supply(id, 3, 4, false)
     assert loads(A, at(3)), "then one before it"
     assert took(1) == 1 and leaf(A, at(3)) == 0, "is taken too"
+
+# A range whose first page is the last of its page table, in a part of the
+# address space no test maps: it needs a PDPT, a PD and three page tables.
+const TABLE_PAGES: u64 = 512
+const APART: u64 = BASE + 0x80_0000_0000 + (TABLE_PAGES - 1) * PAGE_SIZE
+const APART_PAGES: u64 = 1 + TABLE_PAGES + 1
+const APART_TABLES: u64 = 5
+
+# Take every free frame but `left`.
+[[test_helper]]
+fn use_up_memory(left: u64)
+    while pmm_get_free_pages() > left
+        assert pmm_alloc_page() != 0, "a free frame"
+
+# A maps the `pages` pages of a file, all of them clean.
+[[test_helper]]
+fn maps_clean_pages(pages: u64)
+    let id: u64 = made(pages)
+    supply(id, 0, pages, false)
+    map(A, BASE, id, 0, pages, 0)
+    for page in 0..pages
+        assert loads(A, at(page)), "mapped"
+
+[[test]]
+fn test_a_reservation_takes_clean_pages_for_its_page_tables()
+    fresh()
+    maps_clean_pages(64)
+    use_up_memory(0)
+    assert reserve_pages_in_turn(APART, APART_PAGES, PTE_WRITABLE) == APART_PAGES, "all of it"
+    for i in 0..APART_PAGES
+        assert vmm_is_demand_page(APART + i * PAGE_SIZE), "every page is reserved"
+    assert mapped_among(A, BASE, 64) == 0, "the clean pages went"
+    assert pmm_get_free_pages() == 64 - APART_TABLES, "to the tables, and the rest are free"
+
+[[test]]
+fn test_a_reservation_goes_on_from_the_table_it_had_no_frame_for()
+    fresh()
+    maps_clean_pages(64)
+    use_up_memory(APART_TABLES - 1)
+    assert reserve_pages_in_turn(APART, APART_PAGES, PTE_WRITABLE) == APART_PAGES, "all of it"
+    assert vmm_is_demand_page(APART), "from its first page"
+    assert vmm_is_demand_page(APART + (APART_PAGES - 1) * PAGE_SIZE), "to its last"
+
+[[test]]
+fn test_a_reservation_with_no_clean_page_to_take_says_how_far_it_got()
+    fresh()
+    let id: u64 = made(1)
+    supply(id, 0, 1, true)
+    map(A, BASE, id, 0, 1, MAPPING_WRITE)
+    assert stores(A, at(0)), "the one page mapped is dirty"
+    use_up_memory(APART_TABLES - 1)
+    let got: u64 = reserve_pages_in_turn(APART, APART_PAGES, PTE_WRITABLE)
+    assert got == 1 + TABLE_PAGES, "the pages of the first two tables"
+    assert is_writable(A, at(0)), "the dirty page stays"
+
+[[test]]
+fn test_a_reservation_that_meets_a_page_in_use_takes_nothing_back()
+    fresh()
+    maps_clean_pages(64)
+    assert vmm_reserve_demand_page(APART + PAGE_SIZE, PTE_WRITABLE).is_ok(), "one is in use"
+    use_up_memory(APART_TABLES)
+    assert reserve_pages_in_turn(APART, APART_PAGES, PTE_WRITABLE) == 1, "up to that one"
+    assert mapped_among(A, BASE, 64) == 64, "A keeps its pages"
