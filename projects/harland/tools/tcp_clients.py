@@ -2,8 +2,8 @@
 """The host clients of the TCP passive-open boot test (docs/TCP.md).
 
 The guest runs an echo server on 7004 behind a QEMU user-network hostfwd.
-This process opens --clients real TCP connections at once, each sends
---bytes of a fixed pattern and reads the echo back, checking every byte.
+This process holds --clients real TCP connections open at once, then each
+sends --bytes of a fixed pattern and reads the echo back, checking every byte.
 A final sentinel connection sends `DONE`, the guest's stop signal, so the
 guest can then check netd's connection table is empty and report PASS.
 
@@ -18,6 +18,12 @@ which the client sees as ECONNRESET after connect() succeeded. With
 --ready-log the clients start only once the guest's serial log holds
 --ready-line, its "listening" report.
 
+QEMU's hostfwd socket has a listen backlog of 1. Connections that come faster
+than QEMU accepts them overrun it, and the host's kernel resets some before
+the guest sees a SYN. So each connection is opened only once QEMU has accepted
+the one before, and none sends until all are open. A reset is never retried:
+it fails the run, because it may be the guest's.
+
 One `[tcp-clients] ... ok` line per milestone; exit 0 only when all the
 clients and the sentinel verified.
 """
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+import struct
 import sys
 import threading
 import time
@@ -53,13 +60,9 @@ def wait_ready(log: str, line: str, deadline: float) -> bool:
 
 
 def connect_retry(port: int, deadline: float) -> socket.socket:
-    """A connection to the hostfwd, retried until QEMU accepts it.
-
-    A connection refused means QEMU has not opened the hostfwd yet. A
-    successful connect says nothing about the guest (see the module doc);
-    a dropped SYN after that makes connect() block while the kernel
-    retransmits, so this loop does not spawn a new four-tuple per retry.
-    """
+    """A connection to the hostfwd, retried while it is refused: QEMU has not
+    opened the hostfwd yet. A successful connect says nothing about QEMU or
+    the guest (see the module doc). Any other error is the caller's."""
     while True:
         try:
             return socket.create_connection(("127.0.0.1", port), timeout=60)
@@ -67,18 +70,56 @@ def connect_retry(port: int, deadline: float) -> socket.socket:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.25)
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.25)
 
 
-def run_client(port: int, want: bytes, deadline: float, io_timeout: float) -> str | None:
-    """One echo client; None on success, otherwise why it failed."""
+def proc_net_addr(addr: tuple[str, int]) -> str:
+    """`addr` as /proc/net/tcp writes it: the address as one native-endian
+    word, then the port, in hex."""
+    return f"{struct.unpack('=I', socket.inet_aton(addr[0]))[0]:08X}:{addr[1]:04X}"
+
+
+def is_accepted(s: socket.socket, port: int) -> bool:
+    """Whether the process listening on `port` has accepted `s`: only then
+    does the far end's line in /proc/net/tcp carry a socket inode."""
+    ends = [proc_net_addr(("127.0.0.1", port)), proc_net_addr(s.getsockname())]
+    with open("/proc/net/tcp") as table:
+        next(table)
+        for line in table:
+            field = line.split()
+            if field[1:3] == ends:
+                return field[9] != "0"
+    return False
+
+
+def check_open(s: socket.socket) -> None:
+    """Raise the error the non-blocking `s` was closed with, if it was. Nothing
+    has been sent, so the far end has nothing to say on an open connection."""
     try:
-        s = connect_retry(port, deadline)
-    except OSError as e:
-        return f"connect: {e}"
+        early = s.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return
+    raise ConnectionError("closed before it sent" if early == b"" else "echo before it sent")
+
+
+def open_client(port: int, deadline: float) -> socket.socket:
+    """A non-blocking connection the hostfwd has accepted, so its backlog is
+    free again."""
+    s = connect_retry(port, deadline)
+    s.setblocking(False)
+    try:
+        while not is_accepted(s, port):
+            check_open(s)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the hostfwd never accepted it")
+            time.sleep(0.001)
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def run_client(s: socket.socket, want: bytes, io_timeout: float) -> str | None:
+    """One echo client on the open `s`; None on success, otherwise why it failed."""
     sender_error: list[str] = []
     try:
         s.settimeout(io_timeout)
@@ -158,10 +199,23 @@ def main() -> int:
             return 1
         print("[tcp-clients] guest listening", flush=True)
     deadline = time.monotonic() + args.connect_timeout
+    streams: list[socket.socket] = []
+    index = 0
+    try:
+        for index in range(args.clients):
+            streams.append(open_client(args.port, deadline))
+        for index, s in enumerate(streams):
+            check_open(s)
+    except OSError as e:
+        print(f"[tcp-clients] client {index} FAIL: open: {e}", flush=True)
+        print("[tcp-clients] FAILED", flush=True)
+        return 1
+    print(f"[tcp-clients] {len(streams)} open at once", flush=True)
+
     results: list[str | None] = [None] * args.clients
 
     def run(index: int) -> None:
-        results[index] = run_client(args.port, want, deadline, args.io_timeout)
+        results[index] = run_client(streams[index], want, args.io_timeout)
 
     threads = [
         threading.Thread(target=run, args=(i,), daemon=True)
