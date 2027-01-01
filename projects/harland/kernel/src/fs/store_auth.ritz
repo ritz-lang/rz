@@ -1,0 +1,62 @@
+# The authority page of a storage exchange (docs/STORAGE_SERVICE.md 5.2)
+#
+# The kernel writes, for the service to check every lookup against, the
+# caller's NAMESPACE capabilities that meet the service's mount: a root
+# that holds the mount, or one inside it. A capability elsewhere is no use
+# to the service and is left off. The kernel's own gate has already allowed
+# the call; the page is what the service holds the request to on its own.
+#
+# The write is a seqlock's: the count goes odd, the page is written, the
+# count goes even. goliathd's authority_read copies the page and uses the
+# copy only if the count was even and unchanged across it. NsNarrow and
+# CapRevoke write the page again the same way, so a right taken away is
+# gone at the next request. A capability that does not fit (past
+# STORE_AUTH_CAPS, or a root past STORE_AUTH_ROOT_MAX) is left off: less
+# authority, never more.
+#
+# Pure: test/test_store_auth.ritz writes a page on the host, and
+# fs/store_link.ritz writes the exchange's.
+
+import serial { StrView }
+import fs.route { route_is_dir }
+import storage_abi.exchange {
+    AuthPage, STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX, STORE_RIGHT_READ, STORE_RIGHT_WRITE,
+    STORE_RIGHT_CREATE, STORE_RIGHT_DELETE, STORE_RIGHT_LIST,
+}
+
+const WHOLE_TREE: StrView = "/"
+const AUTH_RIGHTS: u32 = STORE_RIGHT_READ | STORE_RIGHT_WRITE | STORE_RIGHT_CREATE |
+    STORE_RIGHT_DELETE | STORE_RIGHT_LIST
+
+# One NAMESPACE capability: its rights and its root, absolute and normal.
+pub struct NsGrant
+    rights: u32
+    root: StrView
+
+# Whether a capability rooted at `root` reaches anything below `mount`.
+fn meets(root: StrView, mount: StrView) -> bool
+    root.eq(WHOLE_TREE) or route_is_dir(mount, root) or route_is_dir(root, mount)
+
+# Write `caps` that meet `mount`, and `grant`, onto `page`. The caps
+# written.
+pub fn auth_publish(page: @&AuthPage, grant: u32, mount: StrView, caps: [NsGrant]) -> u32
+    let seq: u64 = atomic_load(@page.seq)
+    atomic_store(@page.seq, seq + 1)
+    fence()
+    var n: u64 = 0
+    for i in 0..caps.len
+        let cap: NsGrant = caps[i]
+        if n < STORE_AUTH_CAPS and cap.root.len <= STORE_AUTH_ROOT_MAX as i64 and meets(cap.root, mount)
+            for b in 0..cap.root.len
+                page.caps[n as i64].root[b] = cap.root.get(b)
+            page.caps[n as i64].root_len = cap.root.len as u32
+            page.caps[n as i64].rights = cap.rights & AUTH_RIGHTS
+            n += 1
+    for k in n..STORE_AUTH_CAPS
+        page.caps[k as i64].root_len = 0
+        page.caps[k as i64].rights = 0
+    page.count = n as u32
+    page.grant = grant
+    fence()
+    atomic_store(@page.seq, seq + 2)
+    n as u32

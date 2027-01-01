@@ -1,0 +1,396 @@
+# Every request kind against a pool on a RAM disk, through the real codec:
+# what each answers, what each refuses, and when the pool commits.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange {
+    AuthCap,
+    StatRecord, EntryHead, SpaceRecord, STORE_OPEN_WRITE, STORE_OPEN_CREATE, STORE_OPEN_EXCL,
+    STORE_OPEN_TRUNC, STORE_END_OF_DIR, STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_WRITE_APPEND,
+}
+import storage_abi.request { StoreKind, StoreFileKind, ReqArgs, NO_ARGS }
+import goliathd.pool { Pool, Reply, COMMIT_WINDOW_NS }
+import test.support.ram_disk { RamDisk, DiskRef, RAM_DISK_BYTES }
+import goliath.uberblock_ring { LabelDevice }
+import test.support.served { served_pool, pool_on, advance, served_now, served_wall }
+import test.support.session { Session, session, session_with, auth_cap }
+
+const CREATE_RW: u16 = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+
+[[test_helper]]
+fn ok(r: Result<Reply, Errno>) -> Reply
+    match r
+        Ok(reply) => reply
+        Err(why) =>
+            assert false, "the request succeeds"
+            Reply { value: 0, aux: 0 }
+
+[[test_helper]]
+fn failed(r: Result<Reply, Errno>) -> i32
+    match r
+        Ok(_) =>
+            assert false, "the request fails"
+            0
+        Err(why) => why.code()
+
+fn open_args(flags: u16, mode: u64) -> ReqArgs
+    var a: ReqArgs = NO_ARGS
+    a.flags = flags
+    a.arg = mode
+    a
+
+fn on(handle: u64) -> ReqArgs
+    var a: ReqArgs = NO_ARGS
+    a.handle = handle as u32
+    a
+
+fn at(handle: u64, offset: u64) -> ReqArgs
+    var a: ReqArgs = on(handle)
+    a.offset = offset
+    a
+
+fn with_arg(arg: u64) -> ReqArgs
+    var a: ReqArgs = NO_ARGS
+    a.arg = arg
+    a
+
+# A new file at `path` holding `text`; its open read-write handle.
+[[test_helper]]
+fn written(s: @&Session, pool: @&Pool<RamDisk>, path: StrView, text: StrView) -> u64
+    let h: u64 = ok(s.ask(pool, StoreKind.Open, open_args(CREATE_RW, 0x1A4), path)).value
+    let wrote: Reply = ok(s.ask_with(pool, StoreKind.Write, at(h, 0), "", "", text.len, text.as_bytes()))
+    assert wrote.value == text.len as u64, "every byte written"
+    h
+
+# A file at `path` holding `text`, closed.
+[[test_helper]]
+fn put_file(s: @&Session, pool: @&Pool<RamDisk>, path: StrView, text: StrView)
+    let h: u64 = written(s, pool, path, text)
+    ok(s.ask(pool, StoreKind.Close, on(h), ""))
+
+# The text of `path`, read through ReadFile.
+[[test_helper]]
+fn contents(s: @&Session, pool: @&Pool<RamDisk>, path: StrView) -> Span<u8>
+    let none: [0]u8 = []
+    let r: Reply = ok(s.ask_with(pool, StoreKind.ReadFile, NO_ARGS, path, "", 4096, @none))
+    let all: Span<u8> = s.data()
+    all[0..r.value as i64]
+
+[[test]]
+fn test_pool_open_write_read_close_round_trip() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let h: u64 = written(@&s, @&pool, "/store/a.txt", "hello, pool")
+    let none: [0]u8 = []
+    let r: Reply = ok(s.ask_with(@&pool, StoreKind.Read, at(h, 7), "", "", 64, @none))
+    assert r.value == 4, "a short read at the end"
+    let got: Span<u8> = s.data()
+    assert strview_from_bytes(got[0..4]).eq("pool")
+    ok(s.ask(@&pool, StoreKind.Close, on(h), ""))
+    assert failed(s.ask(@&pool, StoreKind.Close, on(h), "")) == Errno.BadF.code(), "closed once"
+    0
+
+# Two handles appending to one file each write at its end as the service
+# finds it, so neither overwrites the other; each answer says where its
+# bytes end. A plain write's answer says so too.
+[[test]]
+fn test_pool_append_writes_at_the_end_for_every_handle() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let a: u64 = written(@&s, @&pool, "/store/log", "one ")
+    let b: u64 = ok(s.ask(@&pool, StoreKind.Open, open_args(STORE_OPEN_WRITE, 0), "/store/log")).value
+    var append: ReqArgs = on(a)
+    append.flags = STORE_WRITE_APPEND
+    let first: Reply = ok(s.ask_with(@&pool, StoreKind.Write, append, "", "", 4, "two ".as_bytes()))
+    assert first.value == 4 and first.aux == 8, "after the four bytes already there"
+    append.handle = b as u32
+    let second: Reply = ok(s.ask_with(@&pool, StoreKind.Write, append, "", "", 5, "three".as_bytes()))
+    assert second.aux == 13, "the other handle's append follows it"
+    assert strview_from_bytes(contents(@&s, @&pool, "/store/log")).eq("one two three"), "nothing overwritten"
+    let plain: Reply = ok(s.ask_with(@&pool, StoreKind.Write, at(a, 2), "", "", 1, "_".as_bytes()))
+    assert plain.aux == 3, "a plain write ends at its offset and length"
+    append.offset = 1
+    assert failed(s.ask_with(@&pool, StoreKind.Write, append, "", "", 1, "x".as_bytes())) == Errno.Inval.code(), "an append names no offset"
+    ok(s.ask(@&pool, StoreKind.Close, on(a), ""))
+    ok(s.ask(@&pool, StoreKind.Close, on(b), ""))
+    0
+
+[[test]]
+fn test_pool_stat_and_stat_handle_describe_the_file() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let h: u64 = written(@&s, @&pool, "/store/f", "12345")
+    let none: [0]u8 = []
+    ok(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/f", "", 40, @none))
+    let st: StatRecord = s.stat()
+    assert st.size == 5
+    assert st.kind == StoreFileKind.File as u8
+    assert (st.mode & 0x1FF) == 0x1A4
+    ok(s.ask_with(@&pool, StoreKind.StatHandle, on(h), "", "", 40, @none))
+    assert s.stat().ino == st.ino, "the handle's file"
+    assert failed(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/f", "", 39, @none)) == Errno.Inval.code(), "a range too short for the record"
+    assert failed(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/nope", "", 40, @none)) == Errno.NoEnt.code()
+    0
+
+[[test]]
+fn test_pool_open_honours_create_excl_and_trunc() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    assert failed(s.ask(@&pool, StoreKind.Open, NO_ARGS, "/store/x")) == Errno.NoEnt.code(), "no create: must exist"
+    let h: u64 = written(@&s, @&pool, "/store/x", "abc")
+    ok(s.ask(@&pool, StoreKind.Close, on(h), ""))
+    let excl: u16 = CREATE_RW | STORE_OPEN_EXCL
+    assert failed(s.ask(@&pool, StoreKind.Open, open_args(excl, 0x1A4), "/store/x")) == Errno.Exist.code()
+    let t: u64 = ok(s.ask(@&pool, StoreKind.Open, open_args(STORE_OPEN_WRITE | STORE_OPEN_TRUNC, 0), "/store/x")).value
+    ok(s.ask(@&pool, StoreKind.Close, on(t), ""))
+    assert contents(@&s, @&pool, "/store/x").len == 0, "truncated"
+    assert failed(s.ask(@&pool, StoreKind.Open, open_args(STORE_OPEN_TRUNC, 0), "/store/x")) == Errno.Inval.code(), "trunc without write"
+    assert failed(s.ask(@&pool, StoreKind.Open, open_args(CREATE_RW, 0x1000), "/store/y")) == Errno.Inval.code(), "a mode past the mode bits"
+    0
+
+[[test]]
+fn test_pool_read_only_handle_refuses_writes() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    put_file(@&s, @&pool, "/store/r", "x")
+    let h: u64 = ok(s.ask(@&pool, StoreKind.Open, NO_ARGS, "/store/r")).value
+    let bytes: [2]u8 = ['y', 'z']
+    assert failed(s.ask_with(@&pool, StoreKind.Write, at(h, 0), "", "", 2, @bytes)) == Errno.BadF.code()
+    assert failed(s.ask(@&pool, StoreKind.Truncate, at(h, 0), "")) == Errno.BadF.code()
+    0
+
+[[test]]
+fn test_pool_refuses_forged_and_wrong_kind_handles() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let none: [0]u8 = []
+    assert failed(s.ask_with(@&pool, StoreKind.Read, at(0x1234_5600, 0), "", "", 8, @none)) == Errno.BadF.code(), "an id never given"
+    let d: u64 = ok(s.ask(@&pool, StoreKind.OpenDir, NO_ARGS, "/store")).value
+    assert failed(s.ask_with(@&pool, StoreKind.Read, at(d, 0), "", "", 8, @none)) == Errno.IsDir.code(), "a directory's id"
+    let f: u64 = written(@&s, @&pool, "/store/g", "x")
+    assert failed(s.ask_with(@&pool, StoreKind.Entries, at(f, 0), "", "", 4096, @none)) == Errno.NotDir.code(), "a file's id"
+    assert failed(s.ask(@&pool, StoreKind.Fsync, on(0), "")) == Errno.BadF.code()
+    0
+
+[[test]]
+fn test_pool_truncate_cuts_and_grows() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let h: u64 = written(@&s, @&pool, "/store/t", "abcdef")
+    ok(s.ask(@&pool, StoreKind.Truncate, at(h, 2), ""))
+    assert strview_from_bytes(contents(@&s, @&pool, "/store/t")).eq("ab")
+    ok(s.ask(@&pool, StoreKind.Truncate, at(h, 4), ""))
+    let grown: Span<u8> = contents(@&s, @&pool, "/store/t")
+    assert grown.len == 4 and grown[3] == 0, "grown with zeros"
+    0
+
+[[test]]
+fn test_pool_directories_list_and_remove() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    ok(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/store/d"))
+    put_file(@&s, @&pool, "/store/d/one", "1")
+    put_file(@&s, @&pool, "/store/d/two", "22")
+    let d: u64 = ok(s.ask(@&pool, StoreKind.OpenDir, NO_ARGS, "/store/d")).value
+    let none: [0]u8 = []
+    let page: Reply = ok(s.ask_with(@&pool, StoreKind.Entries, at(d, 0), "", "", 4096, @none))
+    assert page.value == 2, "two entries"
+    assert page.aux == STORE_END_OF_DIR, "and no more"
+    let head: EntryHead = *(s.data().ptr as *EntryHead)
+    assert head.name_len == 3, "one or two: three bytes"
+    assert failed(s.ask(@&pool, StoreKind.RemoveDir, NO_ARGS, "/store/d")) == Errno.NotEmpty.code()
+    assert failed(s.ask(@&pool, StoreKind.Remove, NO_ARGS, "/store/d")) == Errno.IsDir.code()
+    ok(s.ask(@&pool, StoreKind.Remove, NO_ARGS, "/store/d/one"))
+    ok(s.ask(@&pool, StoreKind.Remove, NO_ARGS, "/store/d/two"))
+    ok(s.ask(@&pool, StoreKind.RemoveDir, NO_ARGS, "/store/d"))
+    assert failed(s.ask_with(@&pool, StoreKind.Entries, at(d, 0), "", "", 200, @none)) == Errno.Inval.code(), "no room for one entry"
+    0
+
+[[test]]
+fn test_pool_entries_pages_through_a_large_directory() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    ok(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/store/many"))
+    let names: [5]StrView = ["/store/many/a", "/store/many/b", "/store/many/c", "/store/many/d", "/store/many/e"]
+    for i in 0..5
+        put_file(@&s, @&pool, names[i], "x")
+    let d: u64 = ok(s.ask(@&pool, StoreKind.OpenDir, NO_ARGS, "/store/many")).value
+    let none: [0]u8 = []
+    var cookie: u64 = 0
+    var seen: u64 = 0
+    var pages: i64 = 0
+    while cookie != STORE_END_OF_DIR
+        let page: Reply = ok(s.ask_with(@&pool, StoreKind.Entries, at(d, cookie), "", "", 2 * 304, @none))
+        assert page.value <= 2, "a page holds what fits"
+        seen += page.value
+        cookie = page.aux
+        pages += 1
+        assert pages < 10, "the listing ends"
+    assert seen == 5, "every entry once"
+    0
+
+[[test]]
+fn test_pool_rename_link_and_symlink() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    put_file(@&s, @&pool, "/store/a", "A")
+    let none: [0]u8 = []
+    ok(s.ask_with(@&pool, StoreKind.Rename, NO_ARGS, "/store/a", "/store/b", 0, @none))
+    assert failed(s.ask(@&pool, StoreKind.Open, NO_ARGS, "/store/a")) == Errno.NoEnt.code(), "moved"
+    ok(s.ask_with(@&pool, StoreKind.Link, NO_ARGS, "/store/b", "/store/c", 0, @none))
+    assert strview_from_bytes(contents(@&s, @&pool, "/store/c")).eq("A")
+    ok(s.ask_with(@&pool, StoreKind.Symlink, with_arg(5), "/store/l", "b", 0, @none))
+    let r: Reply = ok(s.ask_with(@&pool, StoreKind.ReadLink, NO_ARGS, "/store/l", "", 64, @none))
+    assert r.value == 1 and s.data()[0] == 'b', "the target's text"
+    let short: Reply = ok(s.ask_with(@&pool, StoreKind.ReadLink, NO_ARGS, "/store/l", "", 0, @none))
+    assert short.value == 0 and short.aux == 1, "no room: nothing copied, the length told"
+    0
+
+[[test]]
+fn test_pool_chmod_and_set_modified() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let h: u64 = written(@&s, @&pool, "/store/m", "x")
+    let none: [0]u8 = []
+    ok(s.ask(@&pool, StoreKind.Chmod, with_arg(0x180), "/store/m"))
+    ok(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/m", "", 40, @none))
+    assert (s.stat().mode & 0x1FF) == 0x180
+    var a: ReqArgs = on(h)
+    a.arg = 0x1A0
+    ok(s.ask(@&pool, StoreKind.ChmodHandle, a, ""))
+    ok(s.ask(@&pool, StoreKind.SetModified, with_arg(123_000), "/store/m"))
+    ok(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/m", "", 40, @none))
+    assert (s.stat().mode & 0x1FF) == 0x1A0
+    assert s.stat().mtime_ns == 123_000
+    assert failed(s.ask(@&pool, StoreKind.SetModified, with_arg(0x8000_0000_0000_0000), "/store/m")) == Errno.Inval.code(), "a time past i64"
+    0
+
+[[test]]
+fn test_pool_space_reports_the_pool() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let none: [0]u8 = []
+    ok(s.ask_with(@&pool, StoreKind.Space, NO_ARGS, "", "", 24, @none))
+    let sp: SpaceRecord = *(s.data().ptr as *SpaceRecord)
+    assert sp.total > 0
+    assert sp.free <= sp.total
+    assert sp.writable <= sp.free
+    0
+
+[[test]]
+fn test_pool_read_file_reads_whole_small_files() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    put_file(@&s, @&pool, "/store/src.ritz", "fn main()")
+    let none: [0]u8 = []
+    let r: Reply = ok(s.ask_with(@&pool, StoreKind.ReadFile, NO_ARGS, "/store/src.ritz", "", 4, @none))
+    assert r.value == 4, "what fits"
+    assert r.aux == 9, "and the whole size"
+    assert failed(s.ask_with(@&pool, StoreKind.ReadFile, NO_ARGS, "/store", "", 4, @none)) == Errno.IsDir.code()
+    0
+
+[[test]]
+fn test_pool_refuses_paths_outside_the_authority() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    let caps: [1]AuthCap = [auth_cap("/store/home", STORE_RIGHT_READ)]
+    var s: Session = session_with(@caps)
+    assert failed(s.ask(@&pool, StoreKind.Open, open_args(CREATE_RW, 0x1A4), "/store/home/f")) == Errno.Acces.code(), "read only: no create"
+    assert failed(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/store/x")) == Errno.Acces.code(), "outside its root"
+    assert failed(s.ask(@&pool, StoreKind.Remove, NO_ARGS, "/store/home/f")) == Errno.Acces.code(), "no delete right"
+    let no_caps: [0]AuthCap = []
+    var nobody: Session = session_with(@no_caps)
+    let none: [0]u8 = []
+    assert failed(nobody.ask_with(@&pool, StoreKind.Space, NO_ARGS, "", "", 24, @none)) == Errno.Acces.code(), "no authority at all"
+    0
+
+[[test]]
+fn test_pool_sync_makes_every_change_durable_without_a_handle() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    put_file(@&s, @&pool, "/store/a", "x")
+    ok(s.ask(@&pool, StoreKind.Sync, NO_ARGS, ""))
+    assert pool.stats().syncs == 1
+    var cold: Pool<DiskRef> = pool_on(pool.disk(), false)
+    match cold.volume().read("/a")
+        Ok(bytes) =>
+            let text: StrView = strview_from_bytes(span_from_vec<u8>(@bytes))
+            assert text.eq("x"), "the bytes, from the disk"
+        Err(_) => assert false, "a pool mounted from the disk alone has the file"
+    0
+
+[[test]]
+fn test_pool_sync_needs_no_authority() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    let caps: [1]AuthCap = [auth_cap("/store", STORE_RIGHT_READ)]
+    var reader: Session = session_with(@caps)
+    ok(reader.ask(@&pool, StoreKind.Sync, NO_ARGS, ""))
+    let no_caps: [0]AuthCap = []
+    var nobody: Session = session_with(@no_caps)
+    ok(nobody.ask(@&pool, StoreKind.Sync, NO_ARGS, ""))
+    assert pool.stats().syncs == 2, "a sync changes and shows nothing, so anyone may ask"
+    0
+
+[[test]]
+fn test_pool_paths_outside_the_mount_are_not_found() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    assert failed(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/storex")) == Errno.NoEnt.code(), "a sibling of the mount"
+    assert failed(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/etc")) == Errno.NoEnt.code()
+    0
+
+# A change is stamped with the wall clock, so a file written after a
+# reboot is newer than one written before it; the commit deadline stays
+# on the since-boot clock, which no clock change moves.
+[[test]]
+fn test_pool_stamps_changes_with_the_wall_clock() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let none: [0]u8 = []
+    let h: u64 = written(@&s, @&pool, "/store/w", "x")
+    ok(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/w", "", 40, @none))
+    assert s.stat().mtime_ns == served_wall(), "a create and a write stamp the wall clock"
+    advance(7)
+    ok(s.ask(@&pool, StoreKind.Mkdir, with_arg(0x1ED), "/store/d"))
+    ok(s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, "/store/d", "", 40, @none))
+    assert s.stat().mtime_ns == served_wall(), "so does a mkdir"
+    match pool.commit_deadline()
+        Some(due) => assert due == served_now() - 7 + COMMIT_WINDOW_NS, "the deadline is since boot"
+        None => assert false, "a change owes a commit"
+    ok(s.ask(@&pool, StoreKind.Close, on(h), ""))
+    0
+
+[[test]]
+fn test_pool_commits_at_its_deadline() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    assert pool.commit_deadline().is_none(), "nothing to commit"
+    let h: u64 = written(@&s, @&pool, "/store/c", "x")
+    let due: i64 = match pool.commit_deadline()
+        Some(t) => t
+        None =>
+            assert false, "a change owes a commit"
+            0
+    assert due == served_now() + COMMIT_WINDOW_NS
+    advance(COMMIT_WINDOW_NS - 1)
+    assert pool.commit_if_due(served_now()).is_ok()
+    assert pool.stats().commits == 0, "not yet"
+    advance(1)
+    assert pool.commit_if_due(served_now()).is_ok()
+    assert pool.stats().commits == 1, "at the deadline"
+    assert pool.commit_deadline().is_none()
+    ok(s.ask(@&pool, StoreKind.Fsync, on(h), ""))
+    assert pool.stats().syncs == 1
+    0
+
+[[test]]
+fn test_pool_lends_its_disk_and_says_its_room() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    assert pool.disk().byte_count() == RAM_DISK_BYTES, "the one device"
+    let room: SpaceRecord = pool.space()
+    assert room.total > 0
+    assert room.free <= room.total
+    assert room.writable <= room.free
+    0

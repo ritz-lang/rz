@@ -1,0 +1,200 @@
+# The shapes a file call on a served path passes through
+# (docs/STORAGE_SERVICE.md section 5.5): the caller's open flags as the
+# exchange's, a service's stat record as the kernel's Stat, and a page of a
+# service's directory entries as getdents64 records.
+#
+# A record a service wrote is not trusted: every length in an entries page
+# is checked against the page before a byte of it is read, and a page that
+# does not parse is Io, as a broken exchange is.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_of_bytes }
+import serial { StrView }
+import syscall.errno { Errno }
+import goliath.namespace { NsStat }
+import storage_abi.exchange { StatRecord, SpaceRecord, EntryHead }
+import storage_abi.request { StoreFileKind }
+import fs.vfs { O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND }
+import fs.dirent { DT_DIR, DT_REG, DT_LNK, DT_UNKNOWN, dirent_put }
+import fs.stat { Stat, stat_of_pool_entry }
+import fs.space { KfsSpace, StoreFiles, pool_space }
+import fs.store_proxy { OpenAs }
+import fs.served { ServedTable, ServedMount, SERVED_MAX }
+
+# The longest name an entry may have: Linux's NAME_MAX.
+const SERVED_NAME_MAX: u32 = 255
+
+# How an open with `flags` asks the service: a truncate only on an fd that
+# writes, as an O_RDONLY | O_TRUNC open truncates nothing.
+pub fn open_as(flags: i32, mode: u32) -> OpenAs
+    let write: bool = (flags & (O_WRONLY | O_RDWR | O_APPEND)) != 0
+    OpenAs {
+        write: write,
+        create: (flags & O_CREAT) != 0,
+        excl: (flags & O_EXCL) != 0,
+        trunc: write and (flags & O_TRUNC) != 0,
+        mode: mode,
+    }
+
+# The kernel's Stat of a service's record, as a pool's entry: a time
+# before the epoch is the epoch.
+pub fn stat_of_record(rec: @StatRecord) -> Stat
+    let entry: NsStat = NsStat {
+        is_dir: rec.kind == StoreFileKind.Dir as u8,
+        is_link: rec.kind == StoreFileKind.Symlink as u8,
+        size: rec.size,
+        modified: if rec.mtime_ns < 0 then 0 else rec.mtime_ns as u64,
+        mode: rec.mode,
+        file: rec.ino,
+        links: rec.links,
+    }
+    var st: Stat = stat_of_pool_entry(entry, rec.size)
+    st.ino = rec.ino
+    st
+
+# statfs's space of a service's pool record, counted as the in-kernel pool
+# counts it: a file a writable page. The record's numbers are capped as
+# pool_space caps them, so a service's free past its whole is the whole.
+pub fn space_of_record(rec: @SpaceRecord) -> KfsSpace
+    let space: KfsSpace = pool_space(rec.total, rec.free, rec.writable, StoreFiles { files: 0, free: 0 })
+    KfsSpace {
+        fs_type: space.fs_type,
+        block_size: space.block_size,
+        fragment_size: space.fragment_size,
+        blocks: space.blocks,
+        free: space.free,
+        available: space.available,
+        files: space.available,
+        files_free: space.available,
+    }
+
+fn dirent_kind(kind: u8) -> u8
+    if kind == StoreFileKind.File as u8
+        return DT_REG
+    if kind == StoreFileKind.Dir as u8
+        return DT_DIR
+    if kind == StoreFileKind.Symlink as u8 then DT_LNK else DT_UNKNOWN
+
+# Whether `name` is one name: no `/`, no NUL.
+fn plain_name(name: StrView) -> bool
+    for i in 0..name.len
+        let b: u8 = name.get(i)
+        if b == '/' as u8 or b == 0
+            return false
+    true
+
+# One entry of a service's page, and where the next starts.
+struct PageEntry
+    head: EntryHead
+    name: StrView               # a view of the page
+    after: i64
+
+# The entry of `page` at `at`: Io when the page does not hold it whole, or
+# its name is no plain one.
+fn entry_at(page: [u8], at: i64) -> Result<PageEntry, Errno>
+    let head_len: i64 = sizeof(EntryHead) as i64
+    if head_len > page.len - at
+        return Err(Errno.Io)
+    var head: EntryHead
+    span_of_bytes<EntryHead>(@&head).copy_from(page[at..at + head_len])
+    if head.name_len == 0 or head.name_len > SERVED_NAME_MAX
+        return Err(Errno.Io)
+    let name_len: i64 = head.name_len as i64
+    let name_at: i64 = at + head_len
+    if name_len > page.len - name_at
+        return Err(Errno.Io)
+    let name: StrView = StrView { ptr: @page[name_at], len: name_len }
+    if not plain_name(name)
+        return Err(Errno.Io)
+    Ok(PageEntry { head: head, name: name, after: name_at + (name_len + 7) / 8 * 8 })
+
+# What of a page's names went into readdir's buffer.
+pub struct NamesPut
+    bytes: i64
+    full: bool                  # the next name did not fit
+
+# The names of the `count` entries of a service's `page` into `out`, each
+# NUL-terminated, as many whole names as fit. Io as for served_dirents.
+pub fn served_names(page: [u8], count: u64, out: [u8]) -> Result<NamesPut, Errno>
+    var at: i64 = 0
+    var bytes: i64 = 0
+    var done: u64 = 0
+    while done < count
+        let e: PageEntry = entry_at(page, at)?
+        let end: i64 = bytes + e.name.len
+        if end >= out.len
+            return Ok(NamesPut { bytes: bytes, full: true })
+        out[bytes..end].copy_from(e.name.as_bytes())
+        out[end] = 0
+        bytes = end + 1
+        at = e.after
+        done += 1
+    Ok(NamesPut { bytes: bytes, full: false })
+
+# The `count` entries of a service's `page` as getdents64 records in `out`,
+# each resuming at `next`: the bytes written. Io when the page does not
+# hold `count` whole entries of plain names; Inval when `out` cannot hold
+# the first record, as Linux's getdents64 is for a buffer too small.
+pub fn served_dirents(page: [u8], count: u64, next: u64, out: [u8]) -> Result<i64, Errno>
+    var at: i64 = 0
+    var bytes: i64 = 0
+    var done: u64 = 0
+    while done < count
+        let e: PageEntry = entry_at(page, at)?
+        let kind: u8 = dirent_kind(e.head.stat.kind)
+        match dirent_put(out, bytes, e.head.stat.ino, next as i64, kind, e.name)
+            Some(n) =>
+                bytes += n
+            None => return Err(if bytes == 0 then Errno.Inval else Errno.Io)
+        at = e.after
+        done += 1
+    Ok(bytes)
+
+# What sync(2) found on the served mounts.
+pub struct ServedSyncs
+    mounts: i64                 # served mounts, the caller's own among them
+    failed: Option<Errno>       # the first service's failure
+
+impl ServedSyncs
+    pub fn new() -> ServedSyncs
+        ServedSyncs { mounts: 0, failed: None }
+
+    # One mount's answer; the first failure is the one kept.
+    fn note(self: @&ServedSyncs, answer: Result<(), Errno>)
+        match answer
+            Ok(_) => pass
+            Err(e) => self.failed = Some(self.failed.unwrap_or(e))
+
+# The function that asks one mount to sync.
+pub type SyncOne = fn(@ServedMount) -> Result<(), Errno>
+
+# Ask every mount in `table` to sync with `sync_one`, the next after one
+# fails. The mount `caller` serves is not asked: the service would wait on
+# itself, and its own changes are its own to sync.
+pub fn sync_mounts(table: @ServedTable, caller: u32, sync_one: SyncOne) -> ServedSyncs
+    var syncs: ServedSyncs = ServedSyncs.new()
+    for i in 0..SERVED_MAX
+        match table.mount_at(i)
+            Some(m) =>
+                syncs.mounts += 1
+                if m.pid != caller
+                    syncs.note(sync_one(@m))
+            None => pass
+    syncs
+
+# sync(2)'s answer, once the kernel's disk and every served mount have
+# been asked: `disk` is the save's answer, None without a disk. The disk's
+# failure first, then the first service's; NoDev only when there was
+# nothing to sync.
+pub fn sync_answer(disk: Option<i32>, served: @ServedSyncs) -> i32
+    match disk
+        Some(rc) =>
+            if rc != 0
+                return rc
+        None =>
+            if served.mounts == 0
+                return Errno.NoDev as i32
+    match served.failed
+        Some(e) => e as i32
+        None => 0

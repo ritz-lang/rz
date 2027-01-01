@@ -45,6 +45,8 @@
 #     live here, not in a wait call.
 #   * An inbox per process slot: up to INBOX_CAP {handle, bits} records the
 #     kernel queues (ATTACH), scanned by every wait, sources listed or not.
+#     A process waiting to have one queued parks on BLOCK_INBOX, tagged with
+#     the inbox's pid, and is woken when records are taken or the pid goes.
 #   * Channel endpoints and the input device. A listed endpoint is read, not
 #     latched: it is DATA while it holds a message and PEER_CLOSE once its
 #     peer has closed (cap/table.ritz channel_handle_bits). The input
@@ -80,7 +82,8 @@
 # is lost (test/test_smp_proto.ritz checks the protocol under TSO).
 
 import proc.table {
-    MAX_PROCS, BLOCK_WAIT, proc_at, proc_slot_of, proc_slots_end, proc_wake_kernel, proc_wake_pid
+    MAX_PROCS, BLOCK_INBOX, BLOCK_SERVICE, BLOCK_WAIT, proc_at, proc_slot_of, proc_slots_end,
+    proc_wake_kernel, proc_wake_pid, proc_wake_tagged,
 }
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import driver_abi.wait {
@@ -570,7 +573,11 @@ fn latch_free(i: i32, seen: u64)
 # it go.
 pub fn shm_latch_drop(object_id: u64, pid: u64)
     match latch_of(object_id, pid)
-        Some(l) => latch_free(l.index, l.word)
+        Some(l) =>
+            latch_free(l.index, l.word)
+            # A storage call parked on the object looks again: this may be its
+            # service letting the exchange go (fs/link_rows.ritz).
+            proc_wake_tagged(BLOCK_SERVICE, object_id)
         None => pass
 
 # `pid` has a latch for `object_id` (it holds a handle).
@@ -599,12 +606,15 @@ pub fn notify_bits_ok(bits: u32) -> bool
 
 # ShmNotify from `from_pid`: OR `bits` into the latch of every other
 # process that holds `object_id`, mapped or not, and wake each one parked
-# on its wait set. Userspace may post only DATA and SPACE. IF=0.
+# on its wait set. Userspace may post only DATA and SPACE. An object no
+# other process holds may be a storage exchange whose client is the
+# kernel (fs/store_link.ritz): the caller parked on it is woken too. IF=0.
 pub fn shm_notify(object_id: u64, from_pid: u64, bits: u32) -> Notify
     if not notify_bits_ok(bits)
         return Notify.BadBits
     if shm_latch_post_peers(object_id, from_pid, bits)
         return Notify.Posted
+    proc_wake_tagged(BLOCK_SERVICE, object_id)
     Notify.NoPeer
 
 # The kernel's post of `bits` from `from_pid` onto every other holder's
@@ -641,7 +651,7 @@ fn inbox_held(slot: i32, pid: u64) -> u32
 
 # A kernel post of `{handle, bits}` (ATTACH) on `pid`'s inbox, waking it if
 # parked on its wait set. False, and nothing queued, for an unknown pid or
-# a full inbox (INBOX_CAP records not yet copied out). IF=0.
+# a full inbox (INBOX_CAP records not yet copied out). The BSP's. IF=0.
 pub fn waitset_inbox_post(pid: u64, handle: u64, bits: u32) -> bool
     waitset_inbox_post_grant(pid, handle, bits, 0)
 
@@ -672,7 +682,7 @@ pub fn waitset_inbox_len(pid: u64) -> u32
     if slot < 0 then 0 else inbox_held(slot, pid)
 
 # Process `pid` is going away (its capability table is freed): its latches
-# and its inbox go with it.
+# and its inbox go with it, and whoever waits for room there looks again.
 pub fn waitset_forget_pid(pid: u64)
     for i in 0..SHM_LATCH_MAX
         match latch_at(i)
@@ -686,6 +696,7 @@ pub fn waitset_forget_pid(pid: u64)
             atomic_store(@inbox_len[slot], 0)
             atomic_store(@inbox_pid[slot], 0)
     spin_unlock(@inbox_lock, guard)
+    proc_wake_tagged(BLOCK_INBOX, pid)
 
 # ============================================================================
 # Collecting a wait
@@ -936,6 +947,8 @@ fn take_records(slot: i32, pid: u64, got: @&Collected, cap: u32)
     if take > 0
         atomic_store(@inbox_len[slot], held - take)
     spin_unlock(@inbox_lock, guard)
+    if take > 0
+        proc_wake_tagged(BLOCK_INBOX, pid)
 
 # Collect what is hot for process `pid` under `plan`, at most `out_cap`
 # records (1..=WAIT_OUT_CAP): the IRQ while `pid` owns it ({irq_handle, DATA}, and seen =

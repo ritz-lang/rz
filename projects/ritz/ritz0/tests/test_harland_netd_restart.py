@@ -91,7 +91,8 @@ def test_the_kernel_starts_no_netd_after_the_boot_one():
 def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
     """A kernel spawn runs as whichever process is current, so it must not
     hand the child that process's fds 0-2. kernel_plan, every kernel spawn's,
-    has no map; spawn_child_begin hands over stdio only for Some(map)."""
+    has no map; spawn_child_begin hands over stdio only for Some(map). The child's slot goes
+    along: a served stdio file is shared onto the child's own exchange."""
     src = _code(PROCESS)
     plan = _fn_body(src, "kernel_plan")
     assert "stdio: None, caps: spawn_caps_empty()" in plan and "job: ChildJob.Inherited" in plan
@@ -105,7 +106,7 @@ def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
     assert "spawn_stdio_inherit()" not in _fn_body(src, "gift_stdio")
     begin = _fn_body(_code(PROCESS), "spawn_child_begin")
     assert "stdio: Option<SpawnStdio>" in begin
-    _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, map)")
+    _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, slot, map)")
 
 
 @pytest.mark.unit

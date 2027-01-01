@@ -1,0 +1,299 @@
+# /bin/goliathd: Goliath 2 in a process, serving one pool through the
+# kernel's proxy (docs/STORAGE_SERVICE.md sections 3.1 and 5).
+#
+#     goliathd [--format] MOUNT
+#
+# It takes the disk `service-disk=` leaves for a service (a CAP_TYPE_DEVICE
+# capability svcd gives it), mounts the pool on it (formatting a blank disk
+# with --format), serves the name `storage`, and asks the kernel to send it
+# every file call on a path at or below MOUNT. /sys/storage/goliathd is its
+# counters.
+#
+# The loop: a round over every exchange, the notifies it owes, the commit
+# if the open group is due, then one wait on the exchanges, the disk's
+# interrupt and the inbox (a new client's exchange, a client's exit, a /sys
+# read), until the next commit deadline. Before it sleeps it says on every
+# exchange that it is parked and looks once more, so a request published in
+# between is served, not slept on. With work already waiting the wait only
+# looks: the inbox is read every time round, however long the load lasts.
+
+import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
+import ritzlib.driver { device_assign, drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.instant { Instant }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.service { service_mount, service_serve }
+import ritzlib.shm { shm_map_handle, shm_notify }
+import ritzlib.span { Span, span_of_bytes }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ns }
+import blockdrv.arena { ARENA_RUNS_DEFAULT }
+import blockdrv.blk_bringup { blk_up }
+import blockdrv.blk_labels { BlkLabels }
+import blockdrv.blk_pci { PciDisk, PciDiskError }
+import blockdrv.disk { Disk }
+import blockdrv.takeover { UpError }
+import blockdrv.virtio_blk { VirtioQueue }
+import driver_abi.boot { DriverBoot, driver_boot_at }
+import driver_abi.wait {
+    WaitEvent, WaitRequest, WaitSource, EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE,
+    EVENT_PEER_CLOSE, EVENT_SYS, WAIT_OUT_CAP, WAIT_SOURCE_CAP,
+}
+import sys_abi.serve { SysAnswer, sys_reply, sys_reply_region, sys_request }
+import sys_abi.sys { SYS_E_INVAL }
+import storage_abi.exchange { AuthPage, STORE_AUTH_OFF, STORE_GRANT_OFF }
+import storage_abi.ring { store_region }
+import goliathd.bringup { Format, PoolUpError, pool_up }
+import goliathd.grants { GrantPage, Grants }
+import goliathd.pool { Pool, Clocks }
+import goliathd.server { Round, Server, wait_ms }
+import goliathd.sys_storage { Snapshot, SYS_STORAGE_PREFIX, sys_answer }
+
+const STORAGE_NAME: StrView = "storage"
+const FORMAT_FLAG: StrView = "--format"
+# DrvNotifyWait's notes per call (ritzlib.driver); the rest go one by one.
+const NOTES_MAX: i64 = 8
+const EXIT_FAIL: i32 = 1
+
+type PoolDisk = BlkLabels<VirtioQueue<PciDisk>>
+
+enum MainError
+    Usage
+    NoDevice                         # no CAP_TYPE_DEVICE capability
+    Assign(Errno)
+    Map(PciDiskError)
+    Up(UpError)
+    Random(Errno)
+    Pool(PoolUpError)
+    Serve(Errno)
+    Mount(Errno)
+    Sysfs(Errno)
+    Wait(Errno)
+
+fn report(e: MainError)
+    match e
+        Usage => print("[goliathd] FAIL: usage: goliathd [--format] MOUNT\n")
+        NoDevice => print("[goliathd] FAIL: no device capability\n")
+        Assign(errno) => print("[goliathd] FAIL: device_assign: {errno.name()}\n")
+        Map(why) => print("[goliathd] FAIL: {why.name()}\n")
+        Up(why) => print("[goliathd] FAIL: {why.name()}\n")
+        Random(errno) => print("[goliathd] FAIL: a pool id: {errno.name()}\n")
+        Pool(why) =>
+            match why
+                Format(f) =>
+                    let text = f.message()
+                    print("[goliathd] FAIL: format: {text.as_view()}\n")
+                Mount(m) =>
+                    let text = m.message()
+                    print("[goliathd] FAIL: mount: {text.as_view()}\n")
+                Open(v) => print("[goliathd] FAIL: open: {v.phrase()}\n")
+        Serve(errno) => print("[goliathd] FAIL: serve storage: {errno.name()}\n")
+        Mount(errno) => print("[goliathd] FAIL: ServiceMount: {errno.name()}\n")
+        Sysfs(errno) => print("[goliathd] FAIL: SysfsRegister: {errno.name()}\n")
+        Wait(errno) => print("[goliathd] FAIL: the wait: {errno.name()}\n")
+
+fn clock_ns() -> i64
+    Instant.now().nanos
+
+
+# What the command line asks for: the mount, and whether to format.
+struct Asked
+    mount: StrView
+    format: bool
+
+fn asked_of(args: Span<StrView>) -> Result<Asked, MainError>
+    if args.len == 2
+        return Ok(Asked { mount: args[1], format: false })
+    if args.len == 3 and args[1].eq(FORMAT_FLAG)
+        return Ok(Asked { mount: args[2], format: true })
+    Err(MainError.Usage)
+
+# The disk, up, and its interrupt's handle.
+struct OpenedDisk
+    disk: Disk<VirtioQueue<PciDisk>>
+    irq: u64
+
+fn open_disk() -> Result<OpenedDisk, MainError>
+    let device: CapHandle = match seed_of_type(CAP_TYPE_DEVICE)
+        Some(h) => h
+        None => return Err(MainError.NoDevice)
+    let at: u64 = match device_assign(@device, DeviceScope.Class(DeviceClass.Block))
+        Ok(va) => va
+        Err(e) => return Err(MainError.Assign(e))
+    let boot: DriverBoot = *driver_boot_at(at)
+    let hw: PciDisk = match PciDisk.map(@boot)
+        Ok(mapped) => mapped
+        Err(why) => return Err(MainError.Map(why))
+    match blk_up<PciDisk>(hw, ARENA_RUNS_DEFAULT)
+        Ok(d) => Ok(OpenedDisk { disk: d, irq: boot.irq })
+        Err(why) => Err(MainError.Up(why))
+
+fn format_of(asked: @Asked) -> Result<Format, MainError>
+    if not asked.format
+        return Ok(Format.Never)
+    var id: [16]u8 = [0; 16]
+    match random_fill(@id)
+        Ok(_) => Ok(Format.IfBlank(id))
+        Err(e) => Err(MainError.Random(e))
+
+# The loop's state beside the server: the irq, and what one wait gives.
+struct Looper
+    irq: u64
+    mount: StrView
+    sources: [WAIT_SOURCE_CAP]WaitSource
+    events: [WAIT_OUT_CAP]WaitEvent
+
+impl Looper
+    # Serve until the wait fails.
+    fn run(self: @&Looper, server: @&Server<PoolDisk>) -> Result<(), MainError>
+        loop
+            let r: Round = server.round()
+            for i in 0..r.broken.len()
+                drop_exchange(server, r.broken[i])
+            match server.pool().commit_if_due(clock_ns())
+                Ok(_) => pass
+                Err(e) => print("[goliathd] commit: {e.name()}\n")
+            # A read in flight interrupts the sleep when it lands; one that
+            # has landed already, or a request that can run again, keeps it
+            # from beginning: the wait then only reads the inbox.
+            let reading: bool = server.pool().disk().reads_in_flight() > 0
+            let landed: bool = reading and server.pool().disk().arm()
+            let busy: bool = server.park() or server.retry_due() or landed
+            if busy
+                server.unpark()
+                server.pool().disk().disarm()
+            let ms: u64 = wait_ms(busy, server.pool().commit_deadline(), clock_ns())
+            let waited: Result<i64, Errno> = self.wait(server, @r.notify, ms)
+            if not busy
+                server.unpark()
+                if reading
+                    server.pool().disk().disarm()
+            match waited
+                Ok(n) => self.take(server, n)
+                Err(e) =>
+                    match e
+                        Errno.Again => pass
+                        _ => return Err(MainError.Wait(e))
+
+    # One DrvNotifyWait: post the first notifies, then sleep on the
+    # exchanges, the interrupt and the inbox for `ms` (0 looks once).
+    fn wait(
+        self: @&Looper, server: @&Server<PoolDisk>, notify: @Vec<u64>, ms: u64,
+    ) -> Result<i64, Errno>
+        let ids: Vec<u64> = server.ids()
+        var count: i64 = 0
+        for i in 0..ids.len()
+            if count < WAIT_SOURCE_CAP as i64
+                self.sources[count] = WaitSource.of(ids[i], EVENT_DATA)
+                count += 1
+        var notes: [8]WaitEvent = [WaitEvent { handle: 0, bits: 0, grant: 0 }; 8]
+        var posted: i64 = 0
+        for i in 0..notify.len()
+            if posted < NOTES_MAX
+                notes[posted] = WaitEvent { handle: notify[i], bits: EVENT_DATA, grant: 0 }
+                posted += 1
+        notify_each(notify, posted)
+        var req = WaitRequest {
+            sources: @self.sources[0], source_count: count as u32, out_cap: WAIT_OUT_CAP,
+            out: @self.events[0], deadline: ms, out_count: 0, flags: 0,
+        }
+        let all: [WaitEvent] = @notes
+        drv_notify_wait<WaitEvent>(self.irq, span_of_bytes<WaitRequest>(@&req), all[0..posted])?
+        Ok(req.out_count as i64)
+
+    # The first `n` events the wait copied.
+    fn take(self: @&Looper, server: @&Server<PoolDisk>, n: i64)
+        for i in 0..n
+            let ev: WaitEvent = self.events[i]
+            if (ev.bits & EVENT_ATTACH) != 0
+                attach(server, ev.handle, ev.grant as u32)
+            else if (ev.bits & EVENT_SYS) != 0
+                serve_sys(server, ev.handle, self.mount)
+            else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+                drop_exchange(server, ev.handle)
+
+# Post a notify to each exchange in `notify` from the `from`th on.
+fn notify_each(notify: @Vec<u64>, from: i64)
+    for i in from..notify.len()
+        match shm_notify(notify[i], EVENT_DATA)
+            Ok(_) => pass
+            # The kernel's client has no latch: it is woken, and says nothing.
+            Err(_) => pass
+
+# Process `client`'s new exchange: map it and serve it, or let it go.
+fn attach(server: @&Server<PoolDisk>, handle: u64, client: u32)
+    match shm_map_handle(handle)
+        Ok(va) =>
+            let auth: *AuthPage = (va + STORE_AUTH_OFF) as *AuthPage
+            let grants: Grants = Grants.at((va + STORE_GRANT_OFF) as *GrantPage)
+            server.attach(handle, client, store_region(va), auth, grants)
+        Err(_) => revoke(handle)
+
+# A client left, or broke its exchange: close what it held and let it go.
+fn drop_exchange(server: @&Server<PoolDisk>, handle: u64)
+    server.detach(handle)
+    revoke(handle)
+
+fn revoke(handle: u64)
+    match CapHandle.from_packed(handle).revoke()
+        Ok(_) => pass
+        # Already gone with the client's exit.
+        Err(_) => pass
+
+# One /sys/storage/goliathd read: answer it from the counters as they are.
+fn serve_sys(server: @&Server<PoolDisk>, handle: u64, mount: StrView)
+    let page: u64 = match shm_map_handle(handle)
+        Ok(va) => va
+        Err(_) => return
+    let pool: @&Pool<PoolDisk> = server.pool()
+    let snap = Snapshot {
+        io: pool.disk().io(), pool: pool.stats(), clients: server.clients(), space: pool.space(),
+        mount: mount,
+    }
+    match sys_request(page)
+        Request(req) => sys_reply(page, sys_answer(req.op, req.path, @snap, sys_reply_region(page)))
+        Malformed => sys_reply(page, SysAnswer.failed(SYS_E_INVAL))
+        Idle => pass
+
+fn run(args: Span<StrView>) -> Result<(), MainError>
+    let asked: Asked = asked_of(args)?
+    let format: Format = format_of(@asked)?
+    var opened: OpenedDisk = open_disk()?
+    let irq: u64 = opened.irq
+    opened.disk.activate()
+    # Changes are stamped with the kernel's real-time clock, as the kernel's
+    # own pool stamps them.
+    let clocks = Clocks { since_boot: clock_ns, wall: now_unix_ns }
+    let disk: PoolDisk = BlkLabels.new(opened.disk)
+    let pool: Pool<PoolDisk> = match pool_up<PoolDisk>(disk, asked.mount, clocks, format)
+        Ok(p) => p
+        Err(why) => return Err(MainError.Pool(why))
+    var server: Server<PoolDisk> = Server.new(pool)
+    match service_serve(STORAGE_NAME)
+        Ok(_) => pass
+        Err(e) => return Err(MainError.Serve(e))
+    match sysfs_register(SYS_STORAGE_PREFIX)
+        Ok(_) => pass
+        Err(e) => return Err(MainError.Sysfs(e))
+    match service_mount(STORAGE_NAME, asked.mount)
+        Ok(_) => pass
+        Err(e) => return Err(MainError.Mount(e))
+    print("[goliathd] serving {asked.mount}\n")
+    var looper = Looper {
+        irq: irq, mount: asked.mount,
+        sources: [WaitSource.of(0, 0); WAIT_SOURCE_CAP],
+        events: [WaitEvent { handle: 0, bits: 0, grant: 0 }; WAIT_OUT_CAP],
+    }
+    looper.run(@&server)
+
+pub fn main(args: Span<StrView>) -> i32
+    stdout_line_buffered()          # its log has a line as soon as it is printed
+    match run(args)
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            EXIT_FAIL

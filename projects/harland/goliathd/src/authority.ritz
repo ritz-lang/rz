@@ -1,0 +1,86 @@
+# goliathd.authority: what a client may do, as the kernel says
+#
+# The kernel writes each exchange's authority page (storage_abi.exchange,
+# AuthPage): the NAMESPACE capabilities of the client that reach the
+# service's mount, and its grant word. The service never takes authority
+# from anything the client wrote. Each batch reads the page once, under its
+# sequence counter, into an Authority it checks every path against. A page
+# that will not read steady, or that says more than it can hold, grants
+# nothing.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange { AuthPage, AuthCap, STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX }
+
+# Times a read retries a page the kernel is rewriting before it gives up:
+# a rewrite is a few hundred bytes, so this is far past any honest one.
+const AUTH_READ_TRIES: i64 = 64
+
+# A steady copy of an authority page, the service's own.
+pub struct Authority
+    page: AuthPage
+
+impl Authority
+    # The authority that grants nothing.
+    pub fn none() -> Authority
+        Authority { page: zero_page() }
+
+    # The client's grant word.
+    pub fn grant(self: @Authority) -> u32
+        self.page.grant
+
+    # True when one capability reaches `path` (resolved, absolute) with
+    # every one of `rights`.
+    pub fn allows(self: @Authority, path: StrView, rights: u32) -> bool
+        if self.page.count as u64 > STORE_AUTH_CAPS
+            return false
+        for i in 0..self.page.count as i64
+            if cap_allows(@self.page.caps[i], path, rights)
+                return true
+        false
+
+    # True when some capability carries every one of `rights`, wherever it
+    # is rooted: for a request that names no path (the pool's space).
+    pub fn holds(self: @Authority, rights: u32) -> bool
+        if self.page.count as u64 > STORE_AUTH_CAPS
+            return false
+        for i in 0..self.page.count as i64
+            if (self.page.caps[i].rights & rights) == rights
+                return true
+        false
+
+fn zero_page() -> AuthPage
+    AuthPage { seq: 0, grant: 0, count: 0, caps: [AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }; STORE_AUTH_CAPS] }
+
+fn cap_allows(cap: @AuthCap, path: StrView, rights: u32) -> bool
+    if (cap.rights & rights) != rights or cap.root_len as u64 > STORE_AUTH_ROOT_MAX
+        return false
+    let all: Span<u8> = @cap.root
+    root_holds(strview_from_bytes(all[0..cap.root_len as i64]), path)
+
+# True when `path` is `root` or below it. Both are resolved, so this is a
+# comparison of text at a component boundary; "/" holds every path.
+pub fn root_holds(root: StrView, path: StrView) -> bool
+    if root.len == 0 or not path.starts_with(root)
+        return false
+    if root.len == 1
+        return true
+    path.len == root.len or path.get(root.len) == '/'
+
+# The page at `page` as it stood between two equal, even reads of its
+# sequence counter: the kernel writes the counter odd, then the page, then
+# the counter even, with a fence between each. None when no such read came
+# in AUTH_READ_TRIES: the caller treats that as no authority.
+#
+# standard-exempt: raw-ptr-param: the kernel-written page, mapped into the service
+pub fn authority_read(page: *AuthPage) -> Option<Authority>
+    for _ in 0..AUTH_READ_TRIES
+        let before: u64 = atomic_load(@page.seq)
+        if (before & 1) == 0
+            fence()
+            let copy: AuthPage = *page
+            fence()
+            if atomic_load(@page.seq) == before
+                return Some(Authority { page: copy })
+    None

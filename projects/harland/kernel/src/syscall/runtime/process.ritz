@@ -53,7 +53,7 @@ import fs.syscall {
     SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX,
     spawn_stdio_inherit,
     spawn_caps_empty,
-    fs_open_image, fs_settle_parked,
+    fs_open_image, fs_open_only_reads, fs_open_served_here, fs_settle_parked,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
     fs_process_give_stdio, fs_ends_here, fs_gives_stdio_here,
     fs_procs_irqsave, fs_current_table,
@@ -72,6 +72,9 @@ import syscall.errno { Errno, errno_result }
 import syscall.numbers { Syscall }
 import syscall.runtime.memory { USER_STACK_END, alloc_user_stack, user_stack_reserve }
 import syscall.runtime.net { net_service_exited }
+import fs.served { served_table }
+import fs.served_fs { served_path, served_exec_image }
+import fs.store_link { store_link_process_end, store_link_service_exited }
 import syscall.runtime.trace { trace_process_exited }
 import syscall.runtime.queue { queue_target_exited }
 import syscall.runtime.vf { vf_target_exited }
@@ -229,6 +232,9 @@ fn spawn_undo(slot: i32, parent_pid: u64)
     fs_process_select(c.pid)
     let held_ptys: u64 = fs_process_ptys()
     fs_process_end()
+    # The exchange a served stdio file made it (served_give): the service
+    # lets its handles go.
+    store_link_process_end(slot)
     fs_process_select(parent_pid)
     pipe_changed()
     ptys_changed(held_ptys)
@@ -432,7 +438,7 @@ fn spawn_child_begin(
     # console fds its new table starts with.
     match stdio
         Some(map) =>
-            match fs_process_give_stdio(child_pid, map)
+            match fs_process_give_stdio(child_pid, slot, map)
                 Ok(_) => pass
                 Err(e) =>
                     spawn_undo(slot, parent_pid)
@@ -497,8 +503,12 @@ fn spawn_where_it_can(path: StrView, args: @SpawnArgs, plan: @ChildPlan) -> i64
     if plan.kind != ChildCaps.Kernel and not reaches
         return Errno.Perm as i64
     # The program's bytes (using the kernel's page table): the runtime
-    # tree's blob, or a program in the pool read whole (fs/kfs.ritz).
-    let image: ExecImage = match kfs_exec_image(program)
+    # tree's blob, or a program in the pool or a service's read whole
+    # (fs/kfs.ritz, fs/served_fs.ritz).
+    let read: Result<ExecImage, Errno> = match served_path(program)
+        Some(sp) => served_exec_image(@sp)
+        None => kfs_exec_image(program)
+    let image: ExecImage = match read
         Ok(found) => found
         Err(e) =>
             if args.argv.count() > 0 and e == Errno.NoEnt
@@ -1066,6 +1076,12 @@ fn exit_bsp_rows(me: *Proc, pml4: u64, code: i32)
     fs_process_end()
     pipe_changed()
     ptys_changed(held_ptys)
+    # Its storage exchange closes: the service lets its handles go. If it
+    # served storage, its mounts go and every caller parked on it wakes to
+    # Io (fs/store_link.ritz).
+    store_link_process_end(proc_current_slot())
+    served_table().drop_pid(me.pid as u32)
+    store_link_service_exited(me.pid as u32)
     # Each shm object it held is retired: the other holders'
     # latches get PEER_CLOSE (DRIVER_GONE when it owned a device IRQ),
     # and the pages stay the object's until their mappings detach or
@@ -1203,9 +1219,19 @@ pub fn sys_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     if cpu_index() == PROC_BSP_CPU
         return open_path(rdi, rsi, flags, r10 as u32)
-    match open_image_here(pid, rdi, rsi, flags)
-        Some(fd) => fd
+    match open_here(pid, rdi, rsi, flags, r10 as u32)
+        Some(r) => r
         None => open_forward(rdi, rsi, flags, r10 as u32)
+
+# An open made on this AP: of a path a service serves, or, for flags that
+# only read, of a file of the shipped image. None when the BSP must make it.
+fn open_here(pid: u32, ptr: u64, len: u64, flags: i32, mode: u32) -> Option<i64>
+    match open_served_off_bsp(ptr, len, flags, mode)
+        Some(r) => return Some(r)
+        None => pass
+    if not fs_open_only_reads(flags)
+        return None
+    open_image_here(pid, ptr, len, flags)
 
 # An open on the BSP: the path, resolved against this process's cwd.
 # sys_open follows its last link in the same buffer and uses it before
@@ -1248,6 +1274,24 @@ fn open_forward(ptr: u64, len: u64, flags: i32, mode: u32) -> i64
     fwd_kinds_note_open(cpu_index(), proc_current_slot())
     sched_return_home()
     result
+
+# An open on an AP of a path a service serves, made here: the request
+# parks this CPU's caller, not the BSP. None when the BSP must make it: no
+# service serves anything (the path is not resolved at all then), the path
+# does not resolve here, or fs_open_served_here declines. The path is on the
+# stack: nothing allocates during the read of the tree, which is over before
+# the service is asked. Links past the service's mount are the service's, so
+# only the parents are followed.
+fn open_served_off_bsp(rdi: u64, rsi: u64, flags: i32, mode: u32) -> Option<i64>
+    if not served_table().serves_any()
+        return None
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let read: EpochGuard = kfs_read_enter()
+    let resolved: Result<StrView, Errno> = user_path_following(rdi, rsi, Follow.Parents, @path_buf)
+    kfs_read_leave(read)
+    match resolved
+        Ok(path) => fs_open_served_here(path, flags, mode)
+        Err(_) => None
 
 # spawn(path)
 pub fn sys_spawn_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

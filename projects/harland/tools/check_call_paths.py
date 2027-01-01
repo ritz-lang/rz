@@ -65,7 +65,7 @@ RULES = (
 
 # What walks the runtime tree on an AP, and the calls that keep what it finds.
 READERS = ("stat_path", "sys_readlink_handler", "sys_first_link_handler", "open_image_here",
-           "image_program")
+           "image_program", "open_served_off_bsp")
 BRACKET = ("kfs_read_enter", "kfs_read_leave")
 
 _FN = re.compile(r"^[0-9a-f]+ <(.+)>:$")
