@@ -7,6 +7,15 @@
 #   accel_tcg REASON        TCG on purpose, REASON saying why
 #   accel_vmx               KVM on a host CPU with VMX, for a guest of
 #                           harland's VMX backend; else SKIP and exit 0
+#   accel_svm               KVM on a host CPU with SVM, for a guest of
+#                           harland's SVM backend; else SKIP and exit 0
+#   accel_lx BACKEND [FLAGS]
+#                           what a boot whose guest runs in a VM of harland's
+#                           needs for BACKEND, which it takes from LX_BACKEND:
+#                             svm      the SVM backend under TCG, on
+#                                      HARLAND_SVM_CPU with FLAGS (+rdrand)
+#                             svm-kvm  accel_svm
+#                             vmx      accel_vmx
 #
 # Each sets ACCEL (kvm|tcg) and ACCEL_ARGS (the QEMU arguments: `-accel kvm
 # -cpu host`, or `-accel tcg -cpu TCG_CPU`, default Haswell-v1) and prints
@@ -21,8 +30,7 @@
 # every feature of the x86-64-v2 baseline harland binaries compile for
 # (build_pipeline.HARLAND_MARCH). TCG raises #UD on an instruction whose
 # CPUID bit the vCPU lacks, so a CPU short of the baseline stops the guest
-# at its first SSE4.1 instruction. Pass it as `accel_tcg REASON
-# "$HARLAND_SVM_CPU"`, with `,+extra` flags after it when a test needs more.
+# at its first SSE4.1 instruction. accel_lx passes it.
 #
 # tools/test_harland_accel_probe.py (projects/ritz/tools) holds every boot
 # script to this.
@@ -89,22 +97,43 @@ accel_tcg() {
 }
 
 # accel_vmx: KVM with the host CPU, so harland finds VMX and runs its
-# guests on its VMX backend. TCG implements no VMX, so without KVM or a
-# host CPU with VMX (CPUINFO stands in for /proc/cpuinfo in tests) the
-# boot is skipped.
+# guests on its VMX backend. TCG implements no VMX.
 accel_vmx() {
+    accel_nested "the vmx backend" vmx
+}
+
+# accel_svm: KVM with the host CPU, so harland finds SVM and runs its guests
+# on its SVM backend, on the hardware instead of TCG's model of it.
+accel_svm() {
+    accel_nested "the svm backend on KVM" svm
+}
+
+# accel_nested WHO FLAG: KVM on a host CPU with FLAG in its cpuinfo flags
+# (CPUINFO stands in for /proc/cpuinfo in tests), or WHO's boot is skipped.
+accel_nested() {
     if [ -z "${ACCEL:-}" ]; then
         detect_accel
     fi
     if [ "$ACCEL" != kvm ]; then
-        echo "SKIP: the vmx backend needs KVM (${ACCEL_WHY:-ACCEL=$ACCEL})"
+        echo "SKIP: $1 needs KVM (${ACCEL_WHY:-ACCEL=$ACCEL})"
         exit 0
     fi
-    if ! grep -qw vmx "${CPUINFO:-/proc/cpuinfo}"; then
-        echo "SKIP: the vmx backend needs a host CPU with VMX"
+    if ! grep -qw "$2" "${CPUINFO:-/proc/cpuinfo}"; then
+        echo "SKIP: $1 needs a host CPU with ${2^^}"
         exit 0
     fi
     accel_setup
+}
+
+# accel_lx BACKEND [FLAGS]: the accelerator of a guest on harland's BACKEND.
+accel_lx() {
+    case "$1" in
+        svm) accel_tcg "the svm backend is emulated; svm-kvm runs it on a host CPU with SVM" \
+                 "$HARLAND_SVM_CPU${2:+,$2}" ;;
+        svm-kvm) accel_svm ;;
+        vmx) accel_vmx ;;
+        *) echo "FAIL: the lx backend is svm, svm-kvm or vmx, not '$1'" >&2; exit 1 ;;
+    esac
 }
 
 # accel_timeout SECONDS: the boot cap for the chosen ACCEL.  A gate sizes

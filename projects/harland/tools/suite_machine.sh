@@ -7,8 +7,8 @@
 #   lx        TCG on a CPU with SVM and rdrand, 6 CPUs, 2 GiB, and a
 #             storage disk of 100 requests a second: lx's guests on
 #             harland's SVM backend. Suites lx and lx-alpine. With
-#             LX_BACKEND=vmx: KVM on the host's CPU, so the guests run on
-#             the VMX backend; SKIP without KVM or VMX
+#             LX_BACKEND=svm-kvm or vmx: KVM on the host's CPU, so the
+#             guests run on real SVM or VMX; SKIP without KVM or that
 #   prismd    q35 with the desktop's devices (VGA, virtio keyboard and
 #             tablet, HD Audio), 4 CPUs, 2 GiB, and the QMP socket,
 #             sound file and trace suite_drivers.py works by. Suite prismd
@@ -52,11 +52,7 @@ suite_machine_setup() {
     MACHINE_WORDS=""
     case "$MACHINE" in
         lx)
-            case "${LX_BACKEND:-svm}" in
-                svm) accel_tcg "the svm backend: no host CPU here has SVM" "$HARLAND_SVM_CPU,+rdrand" ;;
-                vmx) accel_vmx ;;
-                *) echo "FAIL: LX_BACKEND is svm or vmx, not '$LX_BACKEND'" >&2; exit 1 ;;
-            esac
+            accel_lx "${LX_BACKEND:-svm}" +rdrand
             MACHINE_WORDS=vm-test
             ;;
         *) accel_setup ;;

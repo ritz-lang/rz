@@ -1,5 +1,5 @@
 #!/bin/bash
-# V1 guest on the VMX backend with EPT (POSIX_PERSONALITY.md §3), under KVM.
+# V1 guest on harland's VMX or SVM backend (POSIX_PERSONALITY.md §3), under KVM.
 #
 # The kernel's boot-test mode runs a one-page guest: it prints through a
 # Write hypercall, sleeps on the one-shot timer, halts, tries a hypercall
@@ -11,13 +11,14 @@
 # executes RDTSCP when its CPUID reports it: on a host CPU with RDTSCP it
 # must run it, not take #UD, as Go's runtime.cputicks does on a spin.
 #
-# KVM, since TCG does not implement VMX, and a host CPU with VMX (nested,
-# when this host is itself a VM); without them it prints SKIP and exits 0.
-# The SVM backend's guests, these and the multi-CPU ones, run under TCG in
-# the lx suite's boot (tools/boot_suite.sh lx, judged by suite_checks.py).
+# LX_BACKEND picks the backend (accel.sh): vmx (the default) and svm-kvm need
+# KVM and that host CPU, nested when this host is itself a VM, and print SKIP
+# and exit 0 without them. The multi-CPU guests, which only SVM runs, are
+# judged by the lx suite's boot (tools/boot_suite.sh lx, suite_checks.py).
 #
 # Usage: tools/test_vm_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B   vmx (the default), svm-kvm or svm (TCG)
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
@@ -47,7 +48,8 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-accel_vmx
+LX_BACKEND="${LX_BACKEND:-vmx}"
+accel_lx "$LX_BACKEND"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -58,7 +60,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI"; do
 done
 
 WORK="$(mktemp -d)"
-LOG_NAME=vm_boot_vmx.log
+LOG_NAME="vm_boot_$LX_BACKEND.log"
 LOG="$WORK/$LOG_NAME"
 cleanup() {
     if [ -n "${qpid:-}" ] && kill -0 "$qpid" 2>/dev/null; then
@@ -91,7 +93,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-echo "--- boot: vm guest on VMX (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
+echo "--- boot: vm guest on $LX_BACKEND (timeout ${TIMEOUT}s, ${ACCEL_ARGS[*]})"
 qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
     -display none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
@@ -161,9 +163,9 @@ if ! grep -aqF "[boot-test] PASS vm-rdtscp" "$LOG"; then
 fi
 # -cpu host gives the guest the host's RDTSCP, so a CPUID that hides it is a
 # regression too, not a pass.
-if grep -qw rdtscp /proc/cpuinfo \
+if [ "$ACCEL" = kvm ] && grep -qw rdtscp /proc/cpuinfo \
     && ! grep -aqF "[vm-rdtscp] the guest ran the RDTSCP its CPUID reports" "$LOG"; then
-    fail "the host CPU has RDTSCP but the VMX guest did not run it: $(grep -aF -m1 '[vm-rdtscp]' "$LOG")"
+    fail "the host CPU has RDTSCP but the guest did not run it: $(grep -aF -m1 '[vm-rdtscp]' "$LOG")"
 fi
 if grep -aqF "[boot-test] FAIL vm" "$LOG"; then
     fail "a vm boot test failed"
@@ -172,6 +174,6 @@ if grep -aqF "KERNEL PANIC" "$LOG"; then
     fail "kernel panic on the serial console"
 fi
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: the VMX guest printed, woke, the owner survived, VM caps, grant and exit held, and RDTSCP ran"
+    echo "PASS: the $LX_BACKEND guest printed, woke, the owner survived, VM caps, grant and exit held, and RDTSCP ran"
 fi
 exit "$rc"

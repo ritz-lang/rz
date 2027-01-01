@@ -10,12 +10,12 @@
 # a hostfwd, so accept and receive are checked too
 # (tools/lx_net2g_session.py). The numbers land in RESULTS.
 #
-# lx runs on SVM only, so an Intel host runs this under TCG's qemu64 with
-# svm and npt: a correctness check, and the exit counts compare the tiers.
+# The default is the SVM backend under TCG's qemu64 with svm and npt: a correctness check, and the exit counts compare the tiers.
 # The tier-1 list does not name this boot.
 #
 # Usage: tools/test_lx_net2g_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B   svm (TCG, the default), svm-kvm or vmx (accel.sh)
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        BYTES=N        bytes each tier sends (default 268435456)
 #        RESULTS=F      where the JSON goes (default: the work directory)
@@ -51,7 +51,7 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 . "$SCRIPT_DIR/accel.sh"
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+accel_lx "${LX_BACKEND:-svm}" +rdrand
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 BYTES="${BYTES:-268435456}"
 
