@@ -189,6 +189,9 @@ SWAP_STEPS = {
 MADE = "its own dataset now"
 OPENED = "unlocked"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# The kernel's note that the disk under the guest is slow (virtio/blk.ritz).
+# It goes on waiting; a request that never completes logs another line.
+DISK_SLOW = re.compile(r"(?:\[ *\d+\.\d+\] )?\[virtio-blk\] device \d+: request still pending after \d+ s")
 # Processes of the machine, which the login did not start.
 OTHERS = {"init", "resolvd", "svcd", "authd", "login"}
 PS_ROW = re.compile(r"\d+\t\d+\t[A-Z]+\t(\S+)")
@@ -248,7 +251,9 @@ def _printed(out: bytes | None) -> list[str] | None:
     if lines and is_prompt_line(lines[-1]):
         lines = lines[:-1]
     # The logins' svcd shares the console: it says when a swap's watch passed.
-    return [ln for ln in lines if ln and not ln.startswith("[svcd] ")]
+    # So does the kernel, which notes a slow disk in the middle of a command.
+    return [ln for ln in lines
+            if ln and not ln.startswith("[svcd] ") and not DISK_SLOW.fullmatch(ln)]
 
 
 def dash_screen(out: bytes | None) -> list[str]:

@@ -1137,13 +1137,19 @@ def test_watch_serial_ends_on_power_off_panic_silence_and_timeout(tmp_path):
     assert boot_suite.ended(3, boot_suite.BootLog(text, "off")) == ["--- boot 3 ended: off"]
 
     # Stopped by SIGTERM (the gate's step cap) mid-boot: the same report, then exit 143.
-    serial = tmp_path / "stopped.log"
+    serial, booting = tmp_path / "stopped.log", tmp_path / "booting"
     serial.write_text("SUITE lx BOOT secs=1.000\nTEST disk4 START\nl4: disk step fill at 7 ms\n")
     script = (f"import sys, time; sys.path.insert(0, {str(Path(boot_suite.__file__).parent)!r})\n"
               "import boot_suite\n"
-              f"boot_suite.until_stopped(4, boot_suite.Path({str(serial)!r}), lambda: time.sleep(30))\n")
+              "def boot():\n"
+              f"    open({str(booting)!r}, 'w').close()\n"
+              "    time.sleep(30)\n"
+              f"boot_suite.until_stopped(4, boot_suite.Path({str(serial)!r}), boot)\n")
     child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
-    time.sleep(1.5)
+    # A loaded host takes seconds to start python: stop the boot once it runs
+    deadline = time.monotonic() + 60
+    while not booting.exists() and child.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
     child.terminate()
     out, _ = child.communicate(timeout=20)
     assert child.returncode == 143, out
