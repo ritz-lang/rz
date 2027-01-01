@@ -1,0 +1,201 @@
+# What a guest kernel gets for each instruction that would reach the host:
+# the permission maps, the intercepts and the answers both backends give.
+
+import ritzlib.option { Option }
+
+import vm.contain {
+    HeldMsr, PortMove, PrivAnswer, PrivOp, PrivRegs, SVM_CONTAIN_1, SVM_CONTAIN_2, SVM_PASS_MSRS,
+    guest_efer, guest_efer_write, pat_valid, svm_held_msr, svm_msr_bit, svm_msr_map_fill,
+    svm_priv_op, vmx_priv_op,
+}
+import vm.inject { GuestFault }
+import vm.vmx_ctl { VMX_CONTAIN_PROC, VMX_WANT_PROC, VMX_WANT_PROC2, vmx_proc_contains }
+
+const XCR0: u64 = 7
+const MSR_TSC_AUX: u32 = 0xC000_0103
+const MSR_VM_HSAVE: u32 = 0xC001_0117
+const MSR_LSTAR: u32 = 0xC000_0082
+const MSR_EFER: u32 = 0xC000_0080
+
+[[test_helper]]
+fn regs(rax: u64, rcx: u64, rdx: u64) -> PrivRegs
+    PrivRegs { rax: rax, rcx: rcx, rdx: rdx }
+
+# The contained instruction an SVM exit names. Fails the test for none.
+[[test_helper]]
+fn svm_op(code: u32, info1: u64) -> PrivOp
+    match svm_priv_op(code, info1)
+        Some(op) => op
+        None =>
+            assert false, "a contained SVM exit"
+            PrivOp.Rdpmc
+
+[[test_helper]]
+fn vmx_op(reason: u32, qualification: u64) -> PrivOp
+    match vmx_priv_op(reason, qualification)
+        Some(op) => op
+        None =>
+            assert false, "a contained VMX exit"
+            PrivOp.Rdpmc
+
+# The event `op` raises in the guest, 0 when it completes.
+[[test_helper]]
+fn fault_of(op: PrivOp) -> u32
+    let r: PrivRegs = regs(0, 0, 0)
+    match op.answer(@r, XCR0)
+        Refuse(fault) => fault.event()
+        Skip | Rax | RdxRax => 0
+
+[[test_helper]]
+fn skips(op: PrivOp) -> bool
+    let r: PrivRegs = regs(0, 0, 0)
+    match op.answer(@r, XCR0)
+        Skip => true
+        Rax | RdxRax | Refuse => false
+
+# rax after `op`, for a guest whose rax was all fives. Fails for no rax.
+[[test_helper]]
+fn rax_after(op: PrivOp) -> u64
+    let r: PrivRegs = regs(0x5555_5555_5555_5555, 0, 0)
+    match op.answer(@r, XCR0)
+        Rax(value) => value
+        Skip | RdxRax | Refuse =>
+            assert false, "an in gives rax"
+            0
+
+const GP: u32 = 0x80000B0D     # valid, error code present, exception, vector 13
+const UD: u32 = 0x80000306     # valid, exception, vector 6
+
+[[test]]
+fn test_svm_intercepts_every_instruction_that_reaches_the_host() -> i32
+    for bit in [15 as u32, 22, 26, 27, 28]
+        assert (SVM_CONTAIN_1 & (1 << bit)) != 0, "RDPMC, INVD, INVLPGA, IOIO_PROT, MSR_PROT"
+    for bit in [0 as u32, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13]
+        assert (SVM_CONTAIN_2 & (1 << bit)) != 0, "VMRUN to SKINIT, WBINVD, MONITOR, MWAIT, XSETBV"
+    0
+
+[[test]]
+fn test_svm_msr_map_lets_through_only_what_vmload_switches() -> i32
+    var map: [8192]u8 = [0; 8192]
+    svm_msr_map_fill(@&map)
+    var clear: i64 = 0
+    for b in map
+        for bit in 0..8
+            if (b & ((1 << bit) as u8)) == 0
+                clear += 1
+    assert clear == SVM_PASS_MSRS.len * 2, "a read and a write bit each, and no more"
+    # C0000080h to C0000083h share the second range's byte 20h.
+    assert map[0x820] == 0b0000_0011, "EFER exits; STAR, LSTAR and CSTAR pass"
+    0
+
+[[test]]
+fn test_svm_msr_bit_follows_the_maps_three_ranges() -> i32
+    assert svm_msr_bit(0).unwrap_or(-1) == 0, "the first MSR"
+    assert svm_msr_bit(0x1FFF).unwrap_or(-1) == 0x3FFE, "the first range's last"
+    assert svm_msr_bit(0x2000).is_none(), "past it"
+    assert svm_msr_bit(0xC000_0000).unwrap_or(-1) == 0x4000, "the second range"
+    assert svm_msr_bit(0xC001_0000).unwrap_or(-1) == 0x8000, "the third"
+    assert svm_msr_bit(0xC001_2000).is_none(), "past the map"
+    for msr in [MSR_TSC_AUX, MSR_VM_HSAVE, MSR_EFER]
+        for passed in SVM_PASS_MSRS
+            assert msr != passed, "TSC_AUX, VM_HSAVE_PA and EFER are not the guest's"
+    0
+
+[[test]]
+fn test_svm_exits_name_the_instruction() -> i32
+    assert fault_of(svm_op(0x7C, 0)) == GP, "rdmsr"
+    assert fault_of(svm_op(0x7C, 1)) == GP, "wrmsr"
+    for code in [0x7A as u32, 0x80, 0x82, 0x83, 0x84, 0x85, 0x86]
+        assert fault_of(svm_op(code, 0)) == UD, "INVLPGA, VMRUN, VMLOAD, VMSAVE, STGI, CLGI, SKINIT"
+    for code in [0x76 as u32, 0x89, 0x8A, 0x8B, 0x8C]
+        assert skips(svm_op(code, 0)), "INVD, WBINVD, MONITOR and MWAIT change nothing"
+    assert fault_of(svm_op(0x6F, 0)) == GP, "rdpmc"
+    assert svm_priv_op(0x81, 0).is_none(), "VMMCALL is a hypercall"
+    assert svm_priv_op(0x400, 0).is_none(), "a nested fault is none"
+    0
+
+[[test]]
+fn test_vmx_exits_name_the_instruction() -> i32
+    for reason in [31 as u32, 32, 15]
+        assert fault_of(vmx_op(reason, 0)) == GP, "rdmsr, wrmsr, rdpmc"
+    for reason in [19 as u32, 20, 21, 22, 23, 24, 25, 26, 27, 50, 53]
+        assert fault_of(vmx_op(reason, 0)) == UD, "the VMX instructions"
+    for reason in [13 as u32, 36, 39, 54]
+        assert skips(vmx_op(reason, 0)), "invd, mwait, monitor, wbinvd"
+    assert fault_of(vmx_op(28, 8)) == GP, "mov to or from CR8"
+    assert vmx_priv_op(28, 3).is_none(), "a CR3 access is not one"
+    assert vmx_priv_op(18, 0).is_none(), "VMCALL is a hypercall"
+    0
+
+# SVM: SZ8/16/32 in bits 4 to 6, TYPE in 0, STR in 2. VMX: bytes less one in
+# 2:0, in at 3, string at 4. Both: the port in 31:16.
+[[test]]
+fn test_a_guest_finds_no_device_on_any_port() -> i32
+    for byte_in in [svm_op(0x7B, 0xCF8_0011), vmx_op(30, 0xCF8_0008)]
+        assert rax_after(byte_in) == 0x5555_5555_5555_55FF, "in al"
+    for word_in in [svm_op(0x7B, 0xCF8_0021), vmx_op(30, 0xCF8_0009)]
+        assert rax_after(word_in) == 0x5555_5555_5555_FFFF, "in ax"
+    for long_in in [svm_op(0x7B, 0xCF8_0041), vmx_op(30, 0xCF8_000B)]
+        assert rax_after(long_in) == 0xFFFF_FFFF, "in eax clears the high half"
+    for out in [svm_op(0x7B, 0xCF8_0040), vmx_op(30, 0xCF8_0003)]
+        assert skips(out), "an out goes nowhere"
+    for block in [svm_op(0x7B, 0xCF8_0015), vmx_op(30, 0xCF8_0018)]
+        assert fault_of(block) == GP, "ins"
+    0
+
+[[test]]
+fn test_xsetbv_takes_only_the_hosts_xcr0() -> i32
+    let same: PrivRegs = regs(XCR0, 0, 0)
+    let less: PrivRegs = regs(3, 0, 0)
+    let high: PrivRegs = regs(XCR0, 0, 1)
+    let other: PrivRegs = regs(XCR0, 1, 0)
+    for r in [less, high, other]
+        match PrivOp.Xsetbv.answer(@r, XCR0)
+            Refuse(fault) => assert fault.event() == GP, "#GP"
+            Skip | Rax | RdxRax => assert false, "another value, or another register"
+    match PrivOp.Xsetbv.answer(@same, XCR0)
+        Skip => pass
+        Rax | RdxRax | Refuse => assert false, "the value the guest already runs on"
+    0
+
+[[test]]
+fn test_guest_efer_hides_and_keeps_svme() -> i32
+    assert guest_efer(0x1D00) == 0xD00, "no SVME"
+    assert guest_efer_write(0x1000, 0x900, 0).unwrap_or(0) == 0x1900, "LME and NXE, SVME kept"
+    assert guest_efer_write(0x1D00, 0x901, 0x8000_0000).unwrap_or(0) == 0x1D01, "LMA is the CPU's"
+    assert guest_efer_write(0x1000, 0x1000, 0).is_none(), "SVME is not the guest's to set"
+    assert guest_efer_write(0x1000, 0x4000, 0).is_none(), "nor FFXSR"
+    assert guest_efer_write(0x1D00, 0x800, 0x8000_0000).is_none(), "LME holds while paging is on"
+    0
+
+[[test]]
+fn test_held_msrs_are_efer_and_pat() -> i32
+    assert svm_held_msr(MSR_EFER).is_some(), "EFER"
+    assert svm_held_msr(0x277).is_some(), "PAT"
+    assert svm_held_msr(MSR_LSTAR).is_none(), "LSTAR passes, so it never asks"
+    assert svm_held_msr(MSR_TSC_AUX).is_none(), "TSC_AUX is the host's"
+    assert pat_valid(0x0007_0406_0007_0406), "the reset PAT"
+    assert not pat_valid(0x0007_0406_0007_0206), "type 2 is reserved"
+    assert not pat_valid(0x0800_0000_0000_0000), "type 8 is none"
+    0
+
+[[test]]
+fn test_svm_bytes_are_the_opcodes() -> i32
+    assert PrivOp.MsrWrite.svm_bytes() == 2, "0F 30"
+    assert PrivOp.CacheFlush.svm_bytes() == 2, "0F 08, 0F 09"
+    assert PrivOp.Rdpmc.svm_bytes() == 2, "0F 33"
+    assert PrivOp.Xsetbv.svm_bytes() == 3, "0F 01 D1"
+    assert PrivOp.Wait.svm_bytes() == 3, "0F 01 C8, 0F 01 C9"
+    let wide: PrivRegs = regs(0xAAAA_0000_0001, 0, 0xBBBB_0000_0002)
+    assert wide.edx_eax() == 0x2_0000_0001, "the low halves only"
+    0
+
+[[test]]
+fn test_vmx_controls_exit_on_what_reaches_the_host() -> i32
+    for bit in [10 as u32, 11, 19, 20, 24, 29]
+        assert (VMX_WANT_PROC & (1 << bit)) != 0, "MWAIT, RDPMC, CR8 load and store, I/O, MONITOR"
+        let without: u32 = VMX_WANT_PROC & ~(1 << bit)
+        assert not vmx_proc_contains(without), "a CPU short of one runs no guest"
+    assert vmx_proc_contains(VMX_CONTAIN_PROC), "all of them"
+    assert (VMX_WANT_PROC2 & 0x40) != 0, "WBINVD"
+    0

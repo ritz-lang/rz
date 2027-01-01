@@ -573,7 +573,7 @@ CHECKS |= {
 
 # The vm boot self-tests the kernel runs on both backends
 # (postinit.ritz's vm_process_tests), then those it runs on SVM only.
-_VM_TESTS_BOTH = ("vm", "vm-grant", "vm-exit", "vm-rdtscp")
+_VM_TESTS_BOTH = ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-contain")
 _VM_TESTS_SVM = ("vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr", "vm-ap-timer", "vm-runner-stop",
                  "vm-runner-wake", "vm-runner")
 _VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM

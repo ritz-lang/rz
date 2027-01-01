@@ -1,0 +1,302 @@
+# contain: what becomes of an instruction a guest kernel may not run on the
+# host's CPU. Both backends make each one exit, name it here as a PrivOp and
+# do what its PrivAnswer says.
+#
+# A guest has no devices on ports, no performance counters and no
+# virtualization of its own. It owns the MSRs each entry and exit switches;
+# XCR0 and every other MSR are the host's.
+
+import ritzlib.option { Option }
+import ritzlib.span
+
+import vm.inject { GuestFault }
+import vm.vmx_ctl {
+    VMX_MSR_FS_BASE, VMX_MSR_GS_BASE, VMX_MSR_KERNEL_GS_BASE, VMX_MSR_STAR, VMX_MSR_LSTAR,
+    VMX_MSR_CSTAR, VMX_MSR_SFMASK, VMX_MSR_SYSENTER_CS, VMX_MSR_SYSENTER_ESP, VMX_MSR_SYSENTER_EIP,
+    VMX_MSR_EFER,
+}
+
+# Which way an I/O instruction moves data.
+pub enum PortMove
+    In
+    Out
+    Block           # ins or outs: guest memory too
+
+pub struct PortAccess
+    move: PortMove
+    bytes: u32      # 1, 2 or 4
+
+# An instruction that exits so that the CPU does not run it for the guest.
+pub enum PrivOp
+    MsrRead
+    MsrWrite
+    Port(PortAccess)
+    Xsetbv
+    CacheFlush      # invd, wbinvd
+    Wait            # monitor, mwait
+    Rdpmc
+    Cr8             # the host's interrupt priority, on VMX
+    Virtualize      # either vendor's own virtualization instructions
+
+# The registers an answer reads.
+pub struct PrivRegs
+    rax: u64
+    rcx: u64
+    rdx: u64
+
+# What the guest sees of the instruction.
+pub enum PrivAnswer
+    Skip                # it completed and changed nothing
+    Rax(u64)            # it completed with this rax
+    RdxRax(u64)         # it completed with this value in edx:eax
+    Refuse(GuestFault)  # it raised this, at the instruction
+
+const LOW_32: u64 = 0xFFFF_FFFF
+
+impl PrivRegs
+    # edx:eax as one value: what wrmsr and xsetbv write.
+    pub fn edx_eax(self: @PrivRegs) -> u64
+        ((self.rdx & LOW_32) << 32) | (self.rax & LOW_32)
+
+# An IN from an empty bus reads all ones: into al or ax with the rest of rax
+# kept, or into eax, which clears the high half as any 32-bit write does.
+fn empty_bus(rax: u64, bytes: u32) -> u64
+    match bytes
+        1 => rax | 0xFF
+        2 => rax | 0xFFFF
+        _ => LOW_32
+
+impl PrivOp
+    # The answer to this on a host whose XCR0 is `xcr0`. Any MSR that exits is
+    # refused: a backend that holds one for its guest answers it first.
+    pub fn answer(self, regs: @PrivRegs, xcr0: u64) -> PrivAnswer
+        match self
+            MsrRead | MsrWrite | Rdpmc | Cr8 => PrivAnswer.Refuse(GuestFault.Protection)
+            Port(access) =>
+                match access.move
+                    PortMove.In => PrivAnswer.Rax(empty_bus(regs.rax, access.bytes))
+                    PortMove.Out => PrivAnswer.Skip
+                    PortMove.Block => PrivAnswer.Refuse(GuestFault.Protection)
+            Xsetbv =>
+                # The guest runs on the host's XCR0, so that value alone is true.
+                if (regs.rcx & LOW_32) == 0 and regs.edx_eax() == xcr0
+                    return PrivAnswer.Skip
+                PrivAnswer.Refuse(GuestFault.Protection)
+            # The caches are the host's and stay coherent without the flush; an
+            # mwait may end at once.
+            CacheFlush | Wait => PrivAnswer.Skip
+            Virtualize => PrivAnswer.Refuse(GuestFault.Undefined)
+
+    # Its bytes without prefixes, for an SVM CPU that saves no next RIP. A
+    # port access's length is its exit's own (EXITINFO2 is the next RIP).
+    pub fn svm_bytes(self) -> u64
+        match self
+            MsrRead | MsrWrite | CacheFlush | Rdpmc => 2
+            Xsetbv | Wait | Virtualize | Cr8 => 3
+            Port(_) => 1
+
+# ---------------------------------------------------------------------------
+# SVM (AMD APM vol. 2, 15.9-15.11 and appendices B and C).
+
+# The containment bits of the first intercept word (VMCB 00Ch): RDPMC (15),
+# INVD (22), INVLPGA (26), IOIO_PROT (27) and MSR_PROT (28).
+pub const SVM_CONTAIN_1: u32 = 0x1C40_8000
+# Those of the second (VMCB 010h): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI
+# and SKINIT (6:0), WBINVD (9), MONITOR (10), MWAIT (11), MWAIT with the
+# monitor armed (12) and XSETBV (13).
+pub const SVM_CONTAIN_2: u32 = 0x3E7F
+
+# The exit codes those intercepts give.
+enum SvmPriv: u32
+    Rdpmc = 0x6F
+    Invd = 0x76
+    Invlpga = 0x7A
+    Ioio = 0x7B
+    Msr = 0x7C
+    Vmrun = 0x80
+    Vmload = 0x82
+    Vmsave = 0x83
+    Stgi = 0x84
+    Clgi = 0x85
+    Skinit = 0x86
+    Wbinvd = 0x89
+    Monitor = 0x8A
+    Mwait = 0x8B
+    MwaitArmed = 0x8C
+    Xsetbv = 0x8D
+
+# EXITINFO1 of an MSR exit: 1 for a wrmsr.
+const SVM_MSR_WRITE: u64 = 1
+# EXITINFO1 of an IOIO exit: TYPE (0), 1 for an in; STR (2); SZ8, SZ16 and
+# SZ32 (6:4), one of them set, so the field is the operand's bytes.
+const SVM_IO_IN: u64 = 1
+const SVM_IO_STRING: u64 = 4
+const SVM_IO_SIZE_SHIFT: u64 = 4
+const SVM_IO_SIZE: u64 = 7
+
+# The contained instruction SVM exit `code` reports, None for another exit.
+pub fn svm_priv_op(code: u32, info1: u64) -> Option<PrivOp>
+    let exit: SvmPriv = SvmPriv.from(code)?
+    let op: PrivOp = match exit
+        Msr => if info1 == SVM_MSR_WRITE then PrivOp.MsrWrite else PrivOp.MsrRead
+        Ioio => PrivOp.Port(svm_port(info1))
+        Xsetbv => PrivOp.Xsetbv
+        Invd | Wbinvd => PrivOp.CacheFlush
+        Monitor | Mwait | MwaitArmed => PrivOp.Wait
+        Rdpmc => PrivOp.Rdpmc
+        Invlpga | Vmrun | Vmload | Vmsave | Stgi | Clgi | Skinit => PrivOp.Virtualize
+    Some(op)
+
+fn svm_port(info1: u64) -> PortAccess
+    let bytes: u32 = ((info1 >> SVM_IO_SIZE_SHIFT) & SVM_IO_SIZE) as u32
+    if (info1 & SVM_IO_STRING) != 0
+        return PortAccess { move: PortMove.Block, bytes: bytes }
+    let into: bool = (info1 & SVM_IO_IN) != 0
+    PortAccess { move: if into then PortMove.In else PortMove.Out, bytes: bytes }
+
+# The MSRs an SVM guest reads and writes without an exit: the ones VMLOAD and
+# VMSAVE switch around every run.
+pub const SVM_PASS_MSRS: [10]u32 = [
+    VMX_MSR_FS_BASE, VMX_MSR_GS_BASE, VMX_MSR_KERNEL_GS_BASE, VMX_MSR_STAR, VMX_MSR_LSTAR,
+    VMX_MSR_CSTAR, VMX_MSR_SFMASK, VMX_MSR_SYSENTER_CS, VMX_MSR_SYSENTER_ESP, VMX_MSR_SYSENTER_EIP,
+]
+
+const ALL_EXIT: u8 = 0xFF
+const BYTE_BITS: i64 = 8
+const MSRPM_BITS_PER_MSR: i64 = 2
+# The map's three ranges, MSRPM_RANGE_MSRS each, one after another.
+const MSRPM_RANGE_MSRS: u32 = 0x2000
+const MSRPM_RANGES: [3]u32 = [0x0, 0xC000_0000, 0xC001_0000]
+
+# The bit of the 8 KiB MSR permission map that makes a rdmsr of `msr` exit;
+# the next bit is its wrmsr's. None outside the map's ranges, where every
+# access exits.
+pub fn svm_msr_bit(msr: u32) -> Option<i64>
+    var first_bit: i64 = 0
+    for first in MSRPM_RANGES
+        if msr >= first and msr - first < MSRPM_RANGE_MSRS
+            return Some(first_bit + (msr - first) as i64 * MSRPM_BITS_PER_MSR)
+        first_bit += MSRPM_RANGE_MSRS as i64 * MSRPM_BITS_PER_MSR
+    None
+
+fn clear_bit(map: [u8], bit: i64)
+    let mask: u8 = (1 << (bit % BYTE_BITS)) as u8
+    map[bit / BYTE_BITS] = map[bit / BYTE_BITS] & (mask ^ ALL_EXIT)
+
+# Fill an MSR permission map: every MSR exits but SVM_PASS_MSRS. `map` is the
+# whole 8 KiB.
+pub fn svm_msr_map_fill(map: [u8])
+    map.fill(ALL_EXIT)
+    for msr in SVM_PASS_MSRS
+        match svm_msr_bit(msr)
+            Some(bit) =>
+                clear_bit(map, bit)
+                clear_bit(map, bit + 1)
+            None => pass
+
+# An MSR the VMCB holds for its guest, whose every access exits.
+pub enum HeldMsr
+    Efer
+    Pat
+
+const MSR_PAT: u32 = 0x277
+
+pub fn svm_held_msr(msr: u32) -> Option<HeldMsr>
+    if msr == VMX_MSR_EFER
+        return Some(HeldMsr.Efer)
+    if msr == MSR_PAT
+        return Some(HeldMsr.Pat)
+    None
+
+const EFER_SCE: u64 = 0x1
+const EFER_LME: u64 = 0x100
+const EFER_LMA: u64 = 0x400
+const EFER_NXE: u64 = 0x800
+const EFER_SVME_BIT: u64 = 0x1000
+const CR0_PG: u64 = 0x8000_0000
+
+# The EFER a guest whose VMCB holds `held` reads: no SVME, which VMRUN needs
+# set there and the guest does not have.
+pub fn guest_efer(held: u64) -> u64
+    held & ~EFER_SVME_BIT
+
+# The EFER the VMCB holds after the guest writes `want` over `held` with
+# `cr0`: the guest's SCE, LME and NXE, the CPU's LMA and the host's SVME.
+# None, a #GP, for another bit, or for an LME changed while paging is on.
+pub fn guest_efer_write(held: u64, want: u64, cr0: u64) -> Option<u64>
+    if (want & ~(EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE)) != 0
+        return None
+    if (cr0 & CR0_PG) != 0 and ((held ^ want) & EFER_LME) != 0
+        return None
+    Some((want & ~EFER_LMA) | (held & EFER_LMA) | EFER_SVME_BIT)
+
+const PAT_ENTRIES: u64 = 8
+const PAT_TYPE_MAX: u64 = 7
+
+# True when each byte of `pat` is a memory type: 0, 1 or 4 to 7.
+pub fn pat_valid(pat: u64) -> bool
+    for entry in 0..PAT_ENTRIES
+        let kind: u64 = (pat >> (entry * 8)) & 0xFF
+        if kind > PAT_TYPE_MAX or kind == 2 or kind == 3
+            return false
+    true
+
+# ---------------------------------------------------------------------------
+# VMX (Intel SDM vol. 3C, 26.1, 28.2.1 and appendix C).
+
+# The basic exit reasons of the contained instructions.
+enum VmxPriv: u32
+    Invd = 13
+    Rdpmc = 15
+    Vmclear = 19
+    Vmlaunch = 20
+    Vmptrld = 21
+    Vmptrst = 22
+    Vmread = 23
+    Vmresume = 24
+    Vmwrite = 25
+    Vmxoff = 26
+    Vmxon = 27
+    CrAccess = 28
+    Io = 30
+    Rdmsr = 31
+    Wrmsr = 32
+    Mwait = 36
+    Monitor = 39
+    Invept = 50
+    Invvpid = 53
+    Wbinvd = 54
+    Xsetbv = 55
+
+# The qualification of an I/O exit: the operand's bytes less one (2:0), in
+# (3) and string (4). Of a control-register exit: the register (3:0).
+const VMX_IO_SIZE: u64 = 7
+const VMX_IO_IN: u64 = 8
+const VMX_IO_STRING: u64 = 0x10
+const VMX_CR_NUMBER: u64 = 0xF
+const CR8_NUMBER: u64 = 8
+
+# The contained instruction basic exit reason `reason` reports, None for
+# another exit.
+pub fn vmx_priv_op(reason: u32, qualification: u64) -> Option<PrivOp>
+    let exit: VmxPriv = VmxPriv.from(reason)?
+    match exit
+        Rdmsr => Some(PrivOp.MsrRead)
+        Wrmsr => Some(PrivOp.MsrWrite)
+        Io => Some(PrivOp.Port(vmx_port(qualification)))
+        Xsetbv => Some(PrivOp.Xsetbv)
+        Invd | Wbinvd => Some(PrivOp.CacheFlush)
+        Monitor | Mwait => Some(PrivOp.Wait)
+        Rdpmc => Some(PrivOp.Rdpmc)
+        CrAccess =>
+            if (qualification & VMX_CR_NUMBER) == CR8_NUMBER then Some(PrivOp.Cr8) else None
+        Vmclear | Vmlaunch | Vmptrld | Vmptrst | Vmread | Vmresume | Vmwrite | Vmxoff | Vmxon =>
+            Some(PrivOp.Virtualize)
+        Invept | Invvpid => Some(PrivOp.Virtualize)
+
+fn vmx_port(qualification: u64) -> PortAccess
+    let bytes: u32 = (qualification & VMX_IO_SIZE) as u32 + 1
+    if (qualification & VMX_IO_STRING) != 0
+        return PortAccess { move: PortMove.Block, bytes: bytes }
+    let into: bool = (qualification & VMX_IO_IN) != 0
+    PortAccess { move: if into then PortMove.In else PortMove.Out, bytes: bytes }

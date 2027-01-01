@@ -24,11 +24,11 @@ import ritzlib.span { span_from_ptr }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.pat { PAT_RESET }
 import arch.x86_64.percpu { cpu_index }
-import arch.x86_64.simd { SimdArea, simd_state_bytes }
+import arch.x86_64.simd { CR4_OSXSAVE, SimdArea, simd_state_bytes }
 import ritzlib.cpu { CpuidRegs, cpuid }
 import io {
     rdmsr, wrmsr, rdtsc, disable_interrupts, enable_interrupts, interrupts_enabled,
-    interrupt_window, compiler_barrier, cpu_pause,
+    interrupt_window, compiler_barrier, cpu_pause, read_cr4, xgetbv,
 }
 import cap.table { cap_irq_owner }
 import klog { klog, klog_dec, klog_hex, klog_serial_drain }
@@ -58,10 +58,14 @@ import syscall.errno { Errno }
 import syscall.numbers { Syscall }
 import vm.backend { Backend }
 import vm.error { VmError }
-import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
+import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
 import vm.vtimer { GuestIrq, redelivery, timer_fires }
-import vm.inject { ExternalEntry, ExternalVectors, external_entry, svm_irq }
+import vm.inject { ExternalEntry, ExternalVectors, GuestFault, external_entry, svm_irq }
+import vm.contain {
+    HeldMsr, PrivAnswer, PrivOp, PrivRegs, SVM_CONTAIN_1, SVM_CONTAIN_2, guest_efer,
+    guest_efer_write, pat_valid, svm_held_msr, svm_msr_map_fill, svm_priv_op, vmx_priv_op,
+}
 import vm.pending { PendingVectors, sent_vector }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
 import vm.limits {
@@ -81,7 +85,7 @@ import vm.vmx {
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
     vmx_guest_irq, vmx_redeliver, vmx_guest_cr4_now, vmx_proc2_now, vmx_free_vmcs, EptFault,
-    vmx_ept_fault,
+    vmx_ept_fault, vmx_exit_qualification,
 }
 import vm.vmx_msr { vmx_release }
 import vm.vmx_program { GuestPlace, ProgramStep, finish_call, program_guest }
@@ -116,6 +120,7 @@ const EXIT_CAP: i64 = 100000
 const TIMER_CAP: u64 = 10000000
 const SPIN_CAP: i64 = 10000000
 const U64_MAX: u64 = 18446744073709551615
+const LOW_32: u64 = 0xFFFF_FFFF
 
 const CPUID_EXT_MAX: u32 = 0x80000000
 const CPUID_EXT_FEAT: u32 = 0x80000001
@@ -146,17 +151,18 @@ const VMCB_EXITINFO2: i64 = 0x80
 const VMCB_NESTED: i64 = 0x90
 const VMCB_EVENT: i64 = 0xA8
 const VMCB_EXITINTINFO: i64 = 0x88
+const VMCB_IOPM: i64 = 0x40
 const VMCB_MSRPM: i64 = 0x48
 const VMCB_NCR3: i64 = 0xB0
 const VMCB_CLEAN: i64 = 0xC0
 const VMCB_NRIP: i64 = 0xC8
 
-# The first intercept word: INTR (bit 0), NMI (bit 1), HLT (bit 24) and
-# SHUTDOWN (bit 31). VMRUN and VMMCALL are the low two bits of the second.
+# The first intercept word: INTR (bit 0), NMI (bit 1), HLT (bit 24),
+# SHUTDOWN (bit 31) and vm/contain.ritz's SVM_CONTAIN_1. The second is
+# SVM_CONTAIN_2, VMMCALL with it.
 const SVM_INTERCEPT_INTR: u32 = 0x1
 const SVM_INTERCEPT_NMI: u32 = 0x2
 const SVM_INTERCEPT_HALT: u32 = 0x81000000
-const SVM_INTERCEPT_HV: u32 = 3
 # VINTR (bit 4 of the first word): exit when the guest could take the
 # virtual interrupt V_IRQ asks for, i.e. at its interrupt window.
 const SVM_INTERCEPT_VINTR: u32 = 0x10
@@ -258,7 +264,7 @@ struct VcpuObj
     timer_deadline: u64
     inject: bool
     inject_vector: u32
-    raise_ud: bool                  # a #UD goes in before any pending interrupt
+    fault: Option<GuestFault>       # goes in before any pending interrupt
     launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
     running: bool                   # inside vcpu_run: its slot and VM stay, no one else writes it
     shares_cpu: bool                # its owner's run yields its CPU (RunShare.Share)
@@ -303,6 +309,11 @@ var g_vmload_host: [MAX_CPUS]u64
 # Per CPU: the vCPU slot plus one that last entered there, 0 for none.
 var g_last_vcpu: [MAX_CPUS]i64
 var g_write_bytes: i64 = 0
+# The I/O permission map every SVM guest runs on, physical: every port
+# exits. Made with the first VM, under g_vm_lock, and kept.
+var g_iopm: u64 = 0
+const IOPM_PAGES: u64 = 3
+const ALL_PORTS_EXIT: u8 = 0xFF
 
 const NO_CALLER: u64 = 0
 # A hypercall made with no process (a boot test) is the CPU's.
@@ -448,6 +459,10 @@ fn set_seg(base: u64, off: i64, sel: u16, attr: u16)
 # Zero `pages` pages from kernel address `virt`.
 fn zero_pages(virt: u64, pages: u64)
     span_from_ptr<u8>(virt as *u8, (pages * VM_PAGE) as i64).zero()
+
+# The `pages` pages from physical `first`, through their kernel addresses.
+fn kernel_bytes(first: u64, pages: u64) -> [u8]
+    span_from_ptr<u8>(phys_to_virt(first) as *u8, (pages * VM_PAGE) as i64)
 
 # SVME and the host save pages, on this CPU.
 fn svm_host_on() -> bool
@@ -606,8 +621,10 @@ fn program_vcpu(vi: i64)
 fn fill_vmcb(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
     zero_pages(base, 1)
-    st32(base, VMCB_MISC1, SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_HALT)
-    st32(base, VMCB_MISC2, SVM_INTERCEPT_HV)
+    let events: u32 = SVM_INTERCEPT_INTR | SVM_INTERCEPT_NMI | SVM_INTERCEPT_HALT
+    st32(base, VMCB_MISC1, events | SVM_CONTAIN_1)
+    st32(base, VMCB_MISC2, SVM_CONTAIN_2)
+    st64(base, VMCB_IOPM, g_iopm)
     st32(base, VMCB_VINTR, SVM_V_INTR_MASKING)
     st32(base, VMCB_ASID, 1)
     st64(base, VMCB_NESTED, 1)
@@ -649,12 +666,25 @@ pub fn vm_alloc(owner: u64) -> Result<i64, VmError>
     spin_unlock(@g_vm_lock, g)
     made
 
+# Make g_iopm if it is not there yet. False when pmm has no room for it.
+fn iopm_ready() -> bool
+    if g_iopm != 0
+        return true
+    let map: u64 = pmm_alloc_contig(IOPM_PAGES)
+    if map == 0
+        return false
+    kernel_bytes(map, IOPM_PAGES).fill(ALL_PORTS_EXIT)
+    g_iopm = map
+    true
+
 fn vm_alloc_locked(owner: u64) -> Result<i64, VmError>
     if owned_by(owner) >= VM_PER_OWNER
         return Err(VmError.OwnerQuota)
     let i: i64 = match free_vm_slot()
         Some(n) => n
         None => return Err(VmError.NoVmSlot)
+    if not on_vmx() and not iopm_ready()
+        return Err(VmError.OutOfPages)
     let msrpm: u64 = pmm_alloc_contig(MSRPM_PAGES)
     if msrpm == 0
         return Err(VmError.OutOfPages)
@@ -662,7 +692,7 @@ fn vm_alloc_locked(owner: u64) -> Result<i64, VmError>
     if index == 0
         free_run(msrpm, MSRPM_PAGES)
         return Err(VmError.OutOfPages)
-    zero_pages(phys_to_virt(msrpm), MSRPM_PAGES)
+    svm_msr_map_fill(kernel_bytes(msrpm, MSRPM_PAGES))
     g_vm[i].used = true
     g_vm[i].owner = owner
     g_vm[i].dead = false
@@ -968,7 +998,7 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     g_vcpu[i].rip_pinned = false
     g_vcpu[i].timer_armed = false
     g_vcpu[i].inject = false
-    g_vcpu[i].raise_ud = false
+    g_vcpu[i].fault = None
     g_vcpu[i].launched = false
     g_vcpu[i].running = false
     g_vcpu[i].last_cpu = -1
@@ -1231,18 +1261,21 @@ fn vmrun_guest(vmcb: u64, regs: *u64, host_save: u64)
         popq %rbx
         popq %rdx
 
-# Step the guest past the VMMCALL it exited on (NRIP, else its 3 bytes).
-# The call completed, so an sti or mov ss shadow over it is over too.
-fn advance_rip(base: u64) -> bool
+const VMMCALL_BYTES: u64 = 3
+const HLT_BYTES: u64 = 1
+
+# Step the guest past the instruction it exited on (NRIP, else its `bytes`).
+# It completed, so an sti or mov ss shadow over it is over too.
+fn step_past(base: u64, bytes: u64) -> bool
     st64(base, VMCB_SHADOW, 0)
     let rip: u64 = ld64(base, VMCB_RIP)
     let nrip: u64 = ld64(base, VMCB_NRIP)
     if nrip > rip
         st64(base, VMCB_RIP, nrip)
         return true
-    if rip > U64_MAX - 3
+    if rip > U64_MAX - bytes
         return false
-    st64(base, VMCB_RIP, rip + 3)
+    st64(base, VMCB_RIP, rip + bytes)
     true
 
 fn store_rax(vi: i64, value: i64)
@@ -1508,9 +1541,9 @@ fn arm_tlb(vi: i64, cpu: i32)
     g_last_vcpu[cpu] = vi + 1
 
 # The event the next entry injects: one the last exit cut short goes in
-# again first (an interrupt exit can land mid-delivery), then a #UD for an
-# undefined hypercall, then a vector take_vector gives. Those two go in
-# whatever the guest's state. An external vector goes in only when the guest
+# again first (an interrupt exit can land mid-delivery), then the fault of
+# an instruction the host refused, then a vector take_vector gives. The first
+# two go in whatever the guest's state. An external vector goes in only when the guest
 # can take an interrupt (vm/inject.ritz external_entry). While one still
 # waits after this entry's event, the entry asks for the window exit
 # (SVM_EXIT_VINTR), whose next entry injects it. The guest's interrupt
@@ -1522,22 +1555,32 @@ fn arm_inject(vi: i64)
     st32(base, VMCB_CLEAN, 0)
     st64(base, VMCB_EVENT, 0)
     var window: bool = waiting.any()
-    let cut_short: Option<u64> = redelivery(ld64(base, VMCB_EXITINTINFO))
-    match cut_short
+    match guest_own_event(vi, base)
         Some(event) => st64(base, VMCB_EVENT, event)
         None =>
-            if g_vcpu[vi].raise_ud
-                st32(base, VMCB_EVENT, ud_event())
-                g_vcpu[vi].raise_ud = false
-            else
-                let entry: ExternalEntry = external_entry(@&waiting, guest)
-                if entry.vector != 0
-                    st32(base, VMCB_EVENT, entry.vector | SVM_EVENT_VALID)
-                window = entry.window
+            let entry: ExternalEntry = external_entry(@&waiting, guest)
+            if entry.vector != 0
+                st32(base, VMCB_EVENT, entry.vector | SVM_EVENT_VALID)
+            window = entry.window
     svm_window(base, window)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm >= 0
         st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
+
+# The event the guest's own run left for its next entry: one its last exit
+# cut short, else the fault waiting for it.
+fn guest_own_event(vi: i64, base: u64) -> Option<u64>
+    match redelivery(ld64(base, VMCB_EXITINTINFO))
+        Some(event) => return Some(event)
+        None => pass
+    let fault: GuestFault = take_fault(vi)?
+    Some(fault.event() as u64)
+
+# Take the fault waiting for vCPU `vi`, if one is.
+fn take_fault(vi: i64) -> Option<GuestFault>
+    let fault: Option<GuestFault> = g_vcpu[vi].fault
+    g_vcpu[vi].fault = None
+    fault
 
 # Every external vector waiting for vCPU `vi`, as an entry into a guest in
 # state `guest` takes them.
@@ -1687,15 +1730,15 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
     if code == SVM_EXIT_VMMCALL
         match guest_call(vi, ld8(base, VMCB_CPL))
             CallStep.Done(result) =>
-                if not advance_rip(base)
+                if not step_past(base, VMMCALL_BYTES)
                     return ExitStep.End(end_vm(vi, vm, code))
                 store_rax(vi, result)
-            CallStep.Undefined => g_vcpu[vi].raise_ud = true
+            CallStep.Undefined => g_vcpu[vi].fault = Some(GuestFault.Undefined)
             CallStep.Park =>
                 g_vcpu[vi].owner_call = true
                 return ExitStep.Leave(RunnerEvent.Park)
             CallStep.Sleep =>
-                if not advance_rip(base)
+                if not step_past(base, VMMCALL_BYTES)
                     return ExitStep.End(end_vm(vi, vm, code))
                 store_rax(vi, 0)
                 return ExitStep.Leave(RunnerEvent.Sleep)
@@ -1705,7 +1748,7 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
             ExitStep.Guest =>
                 # The timer ended the halt: the guest goes on after the
                 # hlt, where its vector arrives once it can take it.
-                if not step_past_hlt(base)
+                if not step_past(base, HLT_BYTES)
                     return ExitStep.End(end_vm(vi, vm, code))
                 return ExitStep.Guest
             ExitStep.Host => return ExitStep.Host
@@ -1720,20 +1763,86 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
             Backing.Backed => return ExitStep.Host
             Backing.NoMemory(why) => return ExitStep.End(guest_out_of_memory(vm, gpa, why))
             Backing.Stray => pass
+    match svm_priv_op(code, ld64(base, VMCB_EXITINFO1))
+        Some(op) =>
+            if svm_contain(vi, base, op)
+                return ExitStep.Guest
+        None => pass
     ExitStep.End(end_vm(vi, vm, code))
 
-# Step the guest past the hlt it exited on (NRIP, else its one byte). The
-# hlt completed, so an sti shadow over it is over too.
-fn step_past_hlt(base: u64) -> bool
-    st64(base, VMCB_SHADOW, 0)
-    let rip: u64 = ld64(base, VMCB_RIP)
-    let nrip: u64 = ld64(base, VMCB_NRIP)
-    if nrip > rip
-        st64(base, VMCB_RIP, nrip)
+# The registers a contained instruction of `vi`'s reads.
+fn priv_regs(vi: i64) -> PrivRegs
+    PrivRegs {
+        rax: g_vcpu[vi].gpr[GPR_RAX],
+        rcx: g_vcpu[vi].gpr[GPR_RCX],
+        rdx: g_vcpu[vi].gpr[GPR_RDX],
+    }
+
+# This CPU's XCR0: x87 alone where the kernel has no XSAVE, and a guest's
+# xsetbv raises #UD without an exit.
+fn host_xcr0() -> u64
+    if (read_cr4() & CR4_OSXSAVE) == 0 then XCR0_RESET else xgetbv(0)
+
+const XCR0_RESET: u64 = 1
+
+# What SVM vCPU `vi`'s rdmsr or wrmsr (`op`) gives, or None when the MSR is
+# not one its VMCB holds.
+fn held_msr_answer(vi: i64, base: u64, op: PrivOp, regs: @PrivRegs) -> Option<PrivAnswer>
+    let writes: bool = match op
+        PrivOp.MsrWrite => true
+        PrivOp.MsrRead => false
+        _ => return None
+    let held: HeldMsr = svm_held_msr(regs.rcx as u32)?
+    if writes
+        return Some(write_held_msr(vi, base, held, regs.edx_eax()))
+    Some(read_held_msr(base, held))
+
+fn read_held_msr(base: u64, held: HeldMsr) -> PrivAnswer
+    match held
+        Efer => PrivAnswer.RdxRax(guest_efer(ld64(base, VMCB_EFER)))
+        Pat => PrivAnswer.RdxRax(ld64(base, VMCB_G_PAT))
+
+fn write_held_msr(vi: i64, base: u64, held: HeldMsr, value: u64) -> PrivAnswer
+    match held
+        Efer =>
+            match guest_efer_write(ld64(base, VMCB_EFER), value, ld64(base, VMCB_CR0))
+                Some(efer) => st64(base, VMCB_EFER, efer)
+                None => return PrivAnswer.Refuse(GuestFault.Protection)
+        Pat =>
+            if not pat_valid(value)
+                return PrivAnswer.Refuse(GuestFault.Protection)
+            st64(base, VMCB_G_PAT, value)
+    # Cached translations were made under the old NXE or memory types.
+    g_last_vcpu[g_vcpu[vi].last_cpu] = 0
+    PrivAnswer.Skip
+
+# Give SVM vCPU `vi` the answer to the contained instruction it exited on.
+# False when RIP cannot step past it.
+fn svm_contain(vi: i64, base: u64, op: PrivOp) -> bool
+    let regs: PrivRegs = priv_regs(vi)
+    let answer: PrivAnswer = match held_msr_answer(vi, base, op, @regs)
+        Some(a) => a
+        None => op.answer(@regs, host_xcr0())
+    if not give_answer(vi, answer)
         return true
-    if rip == U64_MAX
-        return false
-    st64(base, VMCB_RIP, rip + 1)
+    st64(base, VMCB_RAX, g_vcpu[vi].gpr[GPR_RAX])
+    let bytes: u64 = match op
+        PrivOp.Port(_) => ld64(base, VMCB_EXITINFO2) -% ld64(base, VMCB_RIP)
+        _ => op.svm_bytes()
+    step_past(base, bytes)
+
+# Put `answer` into `vi`'s registers, or its fault before its next entry.
+# True when the instruction completed, and RIP has to step past it.
+fn give_answer(vi: i64, answer: PrivAnswer) -> bool
+    match answer
+        Skip => pass
+        Rax(value) => g_vcpu[vi].gpr[GPR_RAX] = value
+        RdxRax(value) =>
+            g_vcpu[vi].gpr[GPR_RAX] = value & LOW_32
+            g_vcpu[vi].gpr[GPR_RDX] = value >> 32
+        Refuse(fault) =>
+            g_vcpu[vi].fault = Some(fault)
+            return false
     true
 
 # A halt: the run is over unless the vCPU's timer is armed and the guest's
@@ -1824,7 +1933,7 @@ fn vmx_call(vi: i64, length: u32) -> bool
                     log_unprogrammed(vi, step)
                     return false
             remember_rax(vi, result)
-        CallStep.Undefined => g_vcpu[vi].raise_ud = true
+        CallStep.Undefined => g_vcpu[vi].fault = Some(GuestFault.Undefined)
         CallStep.Park | CallStep.Sleep => unreachable("a VMX vCPU never runs from a runner")
     true
 
@@ -1864,7 +1973,7 @@ fn vmx_run_loop(vi: i64) -> i64
     Errno.Again as i64
 
 # The event VMX vCPU `vi` enters with, as arm_inject does for SVM: one an
-# exit cut short again, then a #UD, both whatever the guest's state; an
+# exit cut short again, then a fault, both whatever the guest's state; an
 # external vector only when the guest can take it, and the interrupt-window
 # exit (VMX_EXIT_INTR_WINDOW) asked for while one still waits. False when a
 # VMCS write fails.
@@ -1872,9 +1981,9 @@ fn vmx_arm_inject(vi: i64) -> bool
     let held: bool = vector_pending(vi)
     if g_vcpu[vi].launched and vmx_redeliver()
         return vmx_window(held)
-    if g_vcpu[vi].raise_ud
-        g_vcpu[vi].raise_ud = false
-        return vmx_set_event(ud_event()) and vmx_window(held)
+    match take_fault(vi)
+        Some(fault) => return vmx_set_event(fault.event()) and vmx_window(held)
+        None => pass
     if not held
         return vmx_set_entry(0, false)
     var waiting = VcpuVectors { vi: vi, guest: vmx_guest_irq() }
@@ -1924,7 +2033,7 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
                     return ExitStep.End(vmx_end(vm, step.reason, false))
             VmxTrap.Undefined =>
                 count_exit(vi)
-                g_vcpu[vi].raise_ud = true
+                g_vcpu[vi].fault = Some(GuestFault.Undefined)
             VmxTrap.HostNmi =>
                 vmx_host_nmi()
                 return ExitStep.Host
@@ -1947,6 +2056,13 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
             Backing.Backed => return ExitStep.Host
             Backing.NoMemory(why) => return ExitStep.End(guest_out_of_memory(vm, fault.gpa, why))
             Backing.Stray => pass
+    match vmx_priv_op(basic, vmx_exit_qualification())
+        Some(op) =>
+            let regs: PrivRegs = priv_regs(vi)
+            if give_answer(vi, op.answer(@regs, host_xcr0())) and not vmx_skip(step.length)
+                return ExitStep.End(vmx_end(vm, step.reason, false))
+            return ExitStep.Guest
+        None => pass
     ExitStep.End(vmx_end(vm, step.reason, basic == VMX_EXIT_EPT))
 
 # Run until the guest halts with no timer armed. 0 on that halt. Fault
@@ -2355,13 +2471,13 @@ fn serve_owner_call(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
     match guest_call(vi, ld8(base, VMCB_CPL))
         CallStep.Done(result) =>
-            if advance_rip(base)
+            if step_past(base, VMMCALL_BYTES)
                 store_rax(vi, result)
             else
                 let vm: i64 = vm_index(g_vcpu[vi].vm)
                 if vm >= 0
                     end_vm(vi, vm, SVM_EXIT_VMMCALL)
-        CallStep.Undefined => g_vcpu[vi].raise_ud = true
+        CallStep.Undefined => g_vcpu[vi].fault = Some(GuestFault.Undefined)
         CallStep.Park | CallStep.Sleep => unreachable("a parked vCPU's call is its owner's")
 
 # What runner_wait found among a VM's vCPUs.
