@@ -244,9 +244,16 @@ static void touch_until_killed(void) {
 static long g_held_at[OOM_SPACE_CAP / OOM_CHUNK];
 static long g_held;
 
-/* Write every page the mapper holds: each write breaks a copy-on-write
-   share and takes a page of the copy pool. */
+/* The pipe a copier waits on until its mapper lets it copy. */
+static int g_turn[2];
+
+/* Once let go, write every page the mapper holds: each write breaks a
+   copy-on-write share and takes a page of the copy pool. */
 static void copy_all(void) {
+    char go;
+    if (sys3(SYS_READ, g_turn[0], (long)&go, 1) != 1) {
+        quit(1);
+    }
     for (long c = 0; c < g_held; c++) {
         for (long off = 0; off < OOM_CHUNK; off += PAGE) {
             *(volatile long *)(g_held_at[c] + off) = off + 1;
@@ -258,10 +265,26 @@ static void copy_all(void) {
 static int wait_for(long pid);
 static long spawn(void (*child)(void));
 
+/* A fork shares the caller's stack too, so its next write there takes a page.
+   Write every stack page the caller and what it calls use, to have them
+   already when none is left. */
+static __attribute__((noinline)) void own_stack(void) {
+    volatile char below[2 * PAGE];
+    for (long off = 0; off < 2 * PAGE; off += PAGE) {
+        below[off] = 1;
+    }
+    (void)below[0];
+}
+
 /* Touch one more chunk each round, then fork a copier that writes them
-   all. A copier needs twice the pages the mapper holds, so a copier runs
-   out before the mapper does. */
+   all. The two need twice the pages the mapper holds, and the mapper needs
+   none of its own while the copier runs, so a copier runs out before the
+   mapper does. */
 static void hold_and_copy(void) {
+    long rc = sys3(SYS_PIPE, (long)g_turn, 0, 0);
+    if (rc != 0) {
+        fail("copier's pipe", rc);
+    }
     for (long n = 0; n < OOM_SPACE_CAP / OOM_CHUNK; n++) {
         long at = map_anon(OOM_CHUNK);
         if (at < 0) {
@@ -271,7 +294,13 @@ static void hold_and_copy(void) {
             *(volatile long *)(at + off) = off;
         }
         g_held_at[g_held++] = at;
-        int status = wait_for(spawn(copy_all));
+        long copier = spawn(copy_all);
+        own_stack();
+        long told = sys3(SYS_WRITE, g_turn[1], (long)"g", 1);
+        if (told != 1) {
+            fail("telling the copier to copy", told);
+        }
+        int status = wait_for(copier);
         if ((status & 0x7f) == SIGKILL) {
             quit(COPIER_KILLED);
         }
