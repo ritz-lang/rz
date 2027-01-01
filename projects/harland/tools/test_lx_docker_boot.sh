@@ -12,11 +12,12 @@
 # once the caches hold them. The registry's log must show the tag asked for
 # twice, by `docker run`'s pull and by `docker pull`.
 #
-# KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt.
+# The guest runs on harland's SVM backend under TCG, or on the host's own SVM
+# or VMX with LX_BACKEND.
 #
 # Usage: tools/test_lx_docker_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B   svm (TCG, the default), svm-kvm or vmx (accel.sh)
 #        BOOT_TIMEOUT=N seconds the boot may take (default 1500; TCG: x4)
 #        KEEP_WORK=DIR  qemu writes the serial log there as it runs
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
@@ -59,7 +60,7 @@ print(s.getsockname()[1])')"
 [ -n "$REGISTRY_PORT" ] || setup_error "no free port on 127.0.0.1"
 
 . "$SCRIPT_DIR/accel.sh"
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+accel_lx "${LX_BACKEND:-svm}" +rdrand
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1500}")
 
 . "$HARLAND_DIR/tools/os_out.sh"

@@ -281,6 +281,10 @@ def _svm(log):
     return suite_checks.vm_self_tests(log, "svm")
 
 
+def _svm_kvm(log):
+    return suite_checks.vm_self_tests(log, "svm-kvm")
+
+
 def _vmx(log):
     return suite_checks.vm_self_tests(log, "vmx")
 
@@ -317,6 +321,10 @@ THREADS_VMX_LOG = [THREADS_TURNS.get(i, line) for i, line in enumerate(THREADS_L
 
 def _threads_svm(log):
     return suite_checks.lx_threads(log, "svm")
+
+
+def _threads_svm_kvm(log):
+    return suite_checks.lx_threads(log, "svm-kvm")
 
 
 def _threads_vmx(log):
@@ -520,6 +528,9 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("the owner died", (_svm, VM_LOG[:-1], "owner survived")),
         ("a self-test failed", (_svm, [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
         ("svm still runs its own vm tests", (_svm, VMX_LOG, "PASS vm-masked")),
+        ("svm under kvm runs every vm test", (_svm_kvm, VM_LOG, "")),
+        ("svm under kvm skipped its own tests", (_svm_kvm, VMX_LOG, "PASS vm-smp")),
+        ("threads on svm under kvm", (_threads_svm_kvm, THREADS_LOG, "")),
         ("vmx runs the vm tests both backends have", (_vmx, VMX_LOG, "")),
         ("vmx still runs vm-rdtscp", (_vmx, _without(VMX_LOG, 3), "PASS vm-rdtscp")),
         ("the owner died on vmx", (_vmx, VMX_LOG[:-1], "owner survived")),

@@ -7,12 +7,14 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/sendfile.h>
@@ -469,9 +471,23 @@ static void disk_set_paused(int pause) {
     pthread_mutex_unlock(&disk_mu);
 }
 
+/* This run's noise, odd. The host keeps file records by their hash, so the
+ * blocks of a run before this one in the boot would be in its cache. A program
+ * this one runs inherits it. */
+static unsigned long noise;
+static int noise_start(void) {
+    const char *given = getenv("L4_NOISE");
+    char text[24];
+    if (given) noise = strtoul(given, 0, 10);
+    else if (getrandom(&noise, sizeof noise, 0) != sizeof noise) return 0;
+    noise |= 1;
+    snprintf(text, sizeof text, "%lu", noise);
+    return !setenv("L4_NOISE", text, 1);
+}
+
 /* Block `n`: noise, which the host cannot compress and so cache whole. */
 static void disk_fill(char *block, long n) {
-    unsigned long x = n + 1;
+    unsigned long x = noise + 2 * (unsigned long)n;         /* odd, so never 0 */
     for (int i = 0; i < DISK_BLOCK; i += sizeof x) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         memcpy(block + i, &x, sizeof x);
@@ -1916,6 +1932,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "ends")) return ends_beside_threads();
     if (argc > 1 && !strcmp(argv[1], "stall")) return stall();
+    if (!noise_start()) return 48;
     if (argc > 2 && !strcmp(argv[1], "disk")) return disk(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "bigfaults")) return bigfaults(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "faults")) return faults();

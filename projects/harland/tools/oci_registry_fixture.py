@@ -66,15 +66,21 @@ def fetch(name):
     path = cache_root() / "sha256" / digest
     if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(url + "/" + asset, timeout=120) as resp:
         body = resp.read()
     if hashlib.sha256(body).hexdigest() != digest:
         raise SystemExit("%s: the download is not sha256 %s" % (asset, digest))
-    tmp = path.with_suffix(".part")
-    tmp.write_bytes(body)
-    tmp.replace(path)
+    store(path, body)
     return path
+
+
+def store(path, body):
+    """Put `body` at `path` whole. The name it is written under is this
+    process's own: boots started together fetch the same blob."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name("%s.%d.part" % (path.name, os.getpid()))
+    part.write_bytes(body)
+    part.replace(path)
 
 
 def split_image(ref):
@@ -125,11 +131,7 @@ class DockerHub:
             body = resp.read()
         if "sha256:" + hashlib.sha256(body).hexdigest() != digest:
             raise SystemExit("%s: the download is not %s" % (self.name, digest))
-        path = blob_path(digest)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".part")
-        tmp.write_bytes(body)
-        tmp.replace(path)
+        store(blob_path(digest), body)
         return body
 
 
