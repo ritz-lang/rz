@@ -1,0 +1,74 @@
+# Harland - the "user-guard" boot test: on every CPU, ring 0 is refused the
+# user page that arch/x86_64/user_guard.ritz's probes reach for.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import klog { klog, klog_dec, klog_hex_prefix }
+import arch.x86_64.apcall { AP_CALL_USER_GUARD, ap_call_status, is_other_ap }
+import arch.x86_64.cpu_map { MAX_CPUS, num_cpus }
+import arch.x86_64.percpu { cpu_index }
+import arch.x86_64.user_guard { GuardCheck, user_guard_check, user_guards_offered }
+import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.tlb { tlb_kernel_flush_everywhere }
+import mm.vmm { PTE_USER, PTE_WRITABLE, phys_to_virt, vmm_map_page, vmm_unmap_page, vmm_zero_frame }
+
+# Below the kernel half, clear of every address a process uses: PML4[129].
+const PROBE_PAGE: u64 = 0x408000000000
+const OP_RET: u8 = 0xC3
+
+# The AP's half (arch/x86_64/apcall.ritz's AP_CALL_USER_GUARD).
+pub fn user_guard_ap_check() -> i32
+    user_guard_check(PROBE_PAGE) as i32
+
+fn held(cpu: i32, check: Option<GuardCheck>) -> bool
+    let why: StrView = match check
+        Some(c) =>
+            match c
+                GuardCheck.Held => return true
+                _ => c.name()
+        None => "did not answer"
+    klog("[user-guard] FAIL: cpu ")
+    klog_dec(cpu as i64)
+    klog(": ")
+    klog(why)
+    klog("\n")
+    false
+
+# Check this CPU and then every started AP, with the probe page mapped.
+fn every_cpu_holds() -> bool
+    var ok: bool = held(cpu_index(), Some(user_guard_check(PROBE_PAGE)))
+    var checked: i64 = 1
+    for i in 0..(num_cpus as i32)
+        if i >= MAX_CPUS or not is_other_ap(i)
+            continue
+        let check: Option<GuardCheck> = match ap_call_status(i, AP_CALL_USER_GUARD)
+            Some(status) => GuardCheck.from(status as i32)
+            None => None
+        ok = held(i, check) and ok
+        checked += 1
+    if ok
+        klog("[user-guard] ")
+        klog_dec(checked)
+        klog(" CPUs answered as their guards should: CPUID offers ")
+        klog_hex_prefix(user_guards_offered())
+        klog("\n")
+    ok
+
+# True when every CPU's guards answer as its CPUID says they must. Runs on
+# the BSP with the kernel's PML4 loaded on every CPU, before any process.
+pub fn user_guard_selftest() -> bool
+    let frame: u64 = pmm_alloc_page()
+    if frame == 0
+        klog("[user-guard] FAIL: no page to probe\n")
+        return false
+    vmm_zero_frame(frame)
+    *(phys_to_virt(frame) as *u8) = OP_RET
+    if vmm_map_page(PROBE_PAGE, frame, PTE_USER | PTE_WRITABLE) != 0
+        pmm_free_page(frame)
+        klog("[user-guard] FAIL: cannot map the page to probe\n")
+        return false
+    let ok: bool = every_cpu_holds()
+    vmm_unmap_page(PROBE_PAGE)
+    tlb_kernel_flush_everywhere(PROBE_PAGE, 1)
+    pmm_free_page(frame)
+    ok

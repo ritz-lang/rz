@@ -1,0 +1,90 @@
+# Harland - CR4's guards against ring 0 reaching user memory by accident and
+# ring 3 reading the kernel's tables: turning them on, and proving it.
+#
+# The proof is a probe: ring 0 makes the access a guard refuses, on a page
+# mapped for the purpose, and exception_handler hands the #PF back here. The
+# probes never run on two CPUs at once.
+
+import ritzlib.cpu { cpuid }
+import ritzlib.option
+import ritzlib.strview { StrView }
+import io { read_cr4, write_cr4 }
+import arch.x86_64.cpu_state { CPUID_LEAF_EXTENDED, CR4_SMEP, cr4_guards }
+
+const CPUID_MAX_LEAF: u32 = 0
+
+const PF_VECTOR: u64 = 14
+const CPL_MASK: u64 = 3
+const PF_PRESENT: u64 = 1                  # #PF error code: the page was mapped
+const PF_FETCH: u64 = 1 << 4               # the access was an instruction fetch
+
+# The guards this CPU offers, as CR4 bits.
+pub fn user_guards_offered() -> u64
+    # A leaf past the last answers as the last one does, so ask first.
+    if cpuid(CPUID_MAX_LEAF, 0).eax < CPUID_LEAF_EXTENDED
+        return 0
+    cr4_guards(cpuid(CPUID_LEAF_EXTENDED, 0))
+
+# Turn on every guard this CPU offers. Each CPU calls it as it comes up,
+# before it can hold a user page.
+pub fn user_guard_cpu_init()
+    write_cr4(read_cr4() | user_guards_offered())
+
+# What a probe's access came to.
+enum Access
+    Completed
+    Faulted(u64)                           # the #PF's error code
+
+# No probe is under way: a non-canonical address, which no fault's RIP is.
+# 0 would be one, a call through a null pointer.
+const NO_PROBE: u64 = 1 << 63
+
+# The RIP the probe under way may fault at, or NO_PROBE; and the error code
+# of the fault caught there.
+var probe_rip: u64 = NO_PROBE
+var probe_error: u64 = 0
+
+# A ring-0 #PF at the instruction a probe armed: recorded, and true, when the
+# handler must return to the probe's caller, whose return address is on top
+# of the interrupted stack. False for every other exception.
+pub fn user_guard_catch(vector: u64, error_code: u64, rip: u64, cs: u64) -> bool
+    if vector != PF_VECTOR or (cs & CPL_MASK) != 0 or rip != atomic_load(@probe_rip)
+        return false
+    atomic_store(@probe_error, error_code)
+    atomic_store(@probe_rip, NO_PROBE)
+    true
+
+# Call the code at `at` from ring 0.
+fn probe_fetch(at: u64) -> Access
+    let code: fn() = at as fn()
+    atomic_store(@probe_rip, at)
+    code()
+    if atomic_xchg(@probe_rip, NO_PROBE) != NO_PROBE
+        return Access.Completed
+    Access.Faulted(atomic_load(@probe_error))
+
+# How one CPU's guards answered their probes.
+pub enum GuardCheck: i32
+    Held = 0
+    FetchRan = 1                           # ring 0 ran a user page under SMEP
+    FetchFault = 2                         # the fetch faulted for another reason
+
+impl GuardCheck
+    # The words the boot test logs.
+    pub fn name(self: @GuardCheck) -> StrView
+        match *self
+            GuardCheck.Held => "held"
+            GuardCheck.FetchRan => "ring 0 ran a user page"
+            GuardCheck.FetchFault => "ring 0's fetch faulted without SMEP, or for another reason"
+
+# Check this CPU's guards against what its CPUID offers. `page` is a mapped,
+# executable user page whose first instruction is a RET. Without SMEP the
+# fetch must complete, which shows that it is SMEP that stops it elsewhere.
+pub fn user_guard_check(page: u64) -> GuardCheck
+    let smep: bool = (user_guards_offered() & CR4_SMEP) != 0
+    match probe_fetch(page)
+        Access.Completed => if smep then GuardCheck.FetchRan else GuardCheck.Held
+        Access.Faulted(error) =>
+            if smep and error == (PF_PRESENT | PF_FETCH)
+                return GuardCheck.Held
+            GuardCheck.FetchFault
