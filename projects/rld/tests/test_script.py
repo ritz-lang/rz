@@ -479,6 +479,29 @@ def test_a_false_assert_fails_with_its_message(rld, tmp_path, cond):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("cond, missed", [
+    ("BASE + 5 <= BASE", 5), ("BASE + 5 < BASE", 6), ("BASE < BASE", 1),
+    ("BASE >= BASE + 7", 7), ("BASE > BASE + 7", 8),
+    # Unsigned: the distance between a higher-half address and a low one.
+    ("0xFFFFFFFF80000000 <= 0x1000", 0xFFFFFFFF80000000 - 0x1000),
+])
+def test_a_false_bound_says_how_far_it_was_missed(rld, tmp_path, cond, missed):
+    script = tmp_path / "bad.ld"
+    script.write_text(ASSERT_SCRIPT % (cond, "bound"))
+    r = run_tool([rld, "-T", script, "-o", tmp_path / "out", *program(tmp_path)])
+    assert r.returncode == 1, r
+    assert r.stderr.rstrip().endswith(f"the image is too big: bound (missed by {missed} bytes)"), r.stderr
+
+
+@pytest.mark.parametrize("cond", ["BASE == 0x20000", "BASE != 0x10000", "BASE - BASE"])
+def test_a_false_assert_with_no_bound_gives_no_distance(rld, tmp_path, cond):
+    script = tmp_path / "bad.ld"
+    script.write_text(ASSERT_SCRIPT % (cond, "no bound"))
+    r = run_tool([rld, "-T", script, "-o", tmp_path / "out", *program(tmp_path)])
+    assert r.returncode == 1, r
+    assert r.stderr.rstrip().endswith("the image is too big: no bound"), r.stderr
+
+
 @pytest.mark.parametrize("text, message", [
     ('SECTIONS { .text : { *(.text) } }\nASSERT(1 <= 2)', "line 2: expected ,"),
     ('SECTIONS { .text : { *(.text) } }\nASSERT(1, never closed)', 'line 2: expected "'),
