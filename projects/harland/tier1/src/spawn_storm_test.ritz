@@ -6,13 +6,15 @@
 # it there and wakes its parent there, so the calls that do it are forwarded
 # to the first CPU no more often than a fixed few times per spawner, however
 # many children they start; and when all are done /sys/proc lists as many
-# processes as before.
+# processes as before. Then a shorter storm of a copy of it in /tmp, which
+# the kernel holds while it loads, and which must still run at the end.
 #
 # `spawn_storm_test N` runs N children in all, CHILDREN without. Prints
 # "[spawn_storm_test] PASS: ..." and exits 0, or a FAIL line and exits 1.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
+import ritzlib.fs { copy_file, unlink }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.abi { Syscall }
 import ritzlib.option { Option }
@@ -27,6 +29,9 @@ const PROGRAM: StrView = "/test/spawn_storm_test"
 const LEAF: StrView = "/bin/true"
 const PROC_ROOT: StrView = "/sys/proc"
 const SPAWNER: StrView = "spawner"
+const COPY: StrView = "/tmp/spawn_storm_leaf"
+const COPY_MODE: i32 = 493          # 0755
+const COPY_CHILDREN: i64 = 50       # per spawner
 
 const SPAWNERS_MAX: i64 = 16
 const CHILDREN: i64 = 1600
@@ -63,17 +68,17 @@ fn started_cpus() -> i64
             n += 1
     n
 
-# One LEAF, run to its end.
-fn run_leaf() -> Result<i32, Errno>
-    let args: []StrView = [LEAF]
-    let leaf: Command = command(LEAF, @args)
+# One `program`, run to its end.
+fn run_leaf(program: StrView) -> Result<i32, Errno>
+    let args: []StrView = [program]
+    let leaf: Command = command(program, @args)
     var child: Child = leaf.spawn()?
     child.wait()
 
-# A spawner's `count` children: each exits 0.
-fn spawn_all(count: i64) -> i32
+# A spawner's `count` children, each `program`: each exits 0.
+fn spawn_all(count: i64, program: StrView) -> i32
     for i in 0..count
-        match run_leaf()
+        match run_leaf(program)
             Ok(code) =>
                 if code != 0
                     print("[spawn_storm_test] FAIL: child {i} exited {code}\n")
@@ -83,21 +88,29 @@ fn spawn_all(count: i64) -> i32
                 return EXIT_FAILED
     0
 
-fn start_spawner(count: i64) -> Result<Child, Errno>
+fn start_spawner(count: i64, program: StrView) -> Result<Child, Errno>
     let number: String = string_from_i64(count)
-    let args: []StrView = [PROGRAM, SPAWNER, number.as_view()]
+    let args: []StrView = [PROGRAM, SPAWNER, number.as_view(), program]
     let spawner: Command = command(PROGRAM, @args)
     spawner.spawn()
 
-# `spawners` of them at once, `each` children apiece: how many failed.
-fn storm(spawners: i64, each: i64) -> Result<i64, Errno>
+# `spawners` of them at once, `each` children of `program` apiece: how many
+# failed.
+fn storm(spawners: i64, each: i64, program: StrView) -> Result<i64, Errno>
     var running: Vec<Child> = vec_new<Child>()
     for i in 0..spawners
-        running.push(start_spawner(each)?)
+        running.push(start_spawner(each, program)?)
     var failed: i64 = 0
     for i in 0..spawners
         if running[i].wait()? != 0
             failed += 1
+    Ok(failed)
+
+# A storm of COPY, a copy of LEAF. How many spawners failed.
+fn storm_of_copy(spawners: i64) -> Result<i64, Errno>
+    copy_file(LEAF, COPY, COPY_MODE)?
+    let failed: i64 = storm(spawners, COPY_CHILDREN, COPY)?
+    unlink(COPY)?
     Ok(failed)
 
 fn run_test(children: i64) -> i32
@@ -111,7 +124,7 @@ fn run_test(children: i64) -> i32
         Some(n) => n
         None => return fail("a forwarded count under /sys/syscall did not read")
     let began: i64 = now_nanos()
-    match storm(spawners, each)
+    match storm(spawners, each, LEAF)
         Ok(failed) =>
             if failed != 0
                 print("[spawn_storm_test] FAIL: {failed} of {spawners} spawners\n")
@@ -128,14 +141,21 @@ fn run_test(children: i64) -> i32
     if forwards > spawners * FORWARDS_PER_SPAWNER
         print("[spawn_storm_test] FAIL: {forwards} forwards for {each} children on each of {spawners} CPUs\n")
         return EXIT_FAILED
+    match storm_of_copy(spawners)
+        Ok(failed) =>
+            if failed != 0
+                return fail("a spawner of a program in /tmp")
+        Err(e) =>
+            print("[spawn_storm_test] FAIL: a program in /tmp: {e.name()}\n")
+            return EXIT_FAILED
     print("[spawn_storm_test] PASS: {spawners} spawners, {each} children each in {ms} ms, {forwards} forwards\n")
     0
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 2
         return run_test(CHILDREN)
-    if args.len == 3 and args[1].eq(SPAWNER)
-        return spawn_all(positive(args[2]).unwrap_or(0))
+    if args.len == 4 and args[1].eq(SPAWNER)
+        return spawn_all(positive(args[2]).unwrap_or(0), args[3])
     match positive(args[1])
         Some(children) => run_test(children)
         None => fail("usage: spawn_storm_test [CHILDREN]")

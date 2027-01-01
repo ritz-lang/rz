@@ -19,6 +19,9 @@
 #     wait, the idle hlt) only counts: the kernel is not preemptible, so its
 #     globals need no locks.
 #   * sched_yield: sys_yield.
+#   * sched_switch_point: between two pieces of a long kernel path
+#     (proc/switch_point.ritz), once the path has held the CPU for its share
+#     of the stretch budget.
 #   * sched_block: wait / blocking spawn (BLOCK_CHILD), read(0) (BLOCK_TTY).
 #     With nothing runnable the CPU switches to its idle context.
 #   * sched_exit: an exiting or killed process leaves for good, always onto
@@ -71,7 +74,8 @@ import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
 import proc.tick { ap_tick_wanted, shot_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
-import proc.stretch { stretch_switch }
+import proc.stretch { stretch_point, stretch_point_due, stretch_switch }
+import proc.switch_point { kernel_switch_points_call }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox {
     MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain,
@@ -91,12 +95,12 @@ import proc.table {
     proc_exit_finish,
     proc_current_slot, proc_pick_next, proc_set_current, proc_wake,
     proc_homed_count, proc_home, proc_set_on, proc_take_repick, proc_repick_asked,
-    proc_tick, proc_contended, proc_defer_pick,
+    proc_tick, proc_contended, proc_defer_pick, proc_outranked,
     proc_run_start, proc_run_stop, proc_share_arm, proc_share_due, proc_share_fired
 }
 import arch.x86_64.simd { simd_reset_slot }
 import proc.idlepoll { IdlePoll, HOST_BUSY_US }
-import arch.x86_64.steal { steal_ns }
+import arch.x86_64.steal { run_stamp_now, steal_ns }
 import proc.runclock { RunStamp }
 import proc.waitset { waitset_tick, waitset_any_armed, waitset_deadlines }
 import mm.shm { shm_detach_expired, shm_detach_wake_due }
@@ -198,10 +202,6 @@ fn sched_use_kstack(ctx: @ExecContext)
     gdt_set_kernel_stack_cpu(cpu_index(), top)
     kstack_set_current(top)
 
-# This CPU's clocks now, `cpu` its index.
-fn stamp_now(cpu: i32) -> RunStamp
-    RunStamp { tsc: rdtsc(), steal_ns: steal_ns(cpu) }
-
 # Switch to the runnable process in `next`, or to this CPU's idle context
 # (next < 0). IF=0. Returns when something switches back to the caller
 # (never, for an exiting caller). From the idle context (current slot -1)
@@ -214,7 +214,7 @@ fn sched_switch_to(next: i32)
     let prev: i32 = proc_current_slot()
     if next == prev
         return
-    let stamp: RunStamp = stamp_now(cpu)
+    let stamp: RunStamp = run_stamp_now()
     let now: u64 = stamp.tsc
     var save_at: *u64 = @sched_idle_ksp[cpu]
     if prev >= 0
@@ -222,7 +222,7 @@ fn sched_switch_to(next: i32)
         proc_run_stop(prev, tsc_hz(), stamp)
     if next < 0
         proc_set_current(-1)
-        stretch_switch(cpu, now, -1, 0)
+        stretch_switch(cpu, stamp, -1, 0)
         cputime_enter_idle(cpu, now)
         sched_switch(save_at, sched_idle_ksp[cpu])
         return
@@ -231,7 +231,7 @@ fn sched_switch_to(next: i32)
     let p: *Proc = proc_at(next)
     proc_set_current(next)
     proc_run_start(next, stamp)
-    stretch_switch(cpu, now, next, p.pid)
+    stretch_switch(cpu, stamp, next, p.pid)
     # One that left its space, on its way out, runs on the kernel's.
     let own: u64 = proc_pml4(next)
     let pml4: u64 = if own == 0 then vmm_kernel_pml4() else own
@@ -360,7 +360,7 @@ fn sched_finish_exit(cpu: i32)
 # timer is aimed at it; with no new shot the timer is not touched (under a
 # hypervisor each access is an exit). IF=0.
 fn sched_pick(cpu: i32) -> i32
-    let now: RunStamp = stamp_now(cpu)
+    let now: RunStamp = run_stamp_now()
     let next: i32 = proc_pick_next(tsc_hz(), now)
     if proc_share_arm(now.tsc, next)
         sched_deadline_arm(cpu)
@@ -425,7 +425,7 @@ pub fn sched_ap_enter()
     let cpu: i32 = cpu_index()
     let now: u64 = rdtsc()
     sched_make_idle(cpu)
-    stretch_switch(cpu, now, -1, 0)
+    stretch_switch(cpu, RunStamp { tsc: now, steal_ns: steal_ns(cpu) }, -1, 0)
     cputime_enter_idle(cpu, now)
     var left: u64 = 0
     sched_switch(@left, sched_idle_ksp[cpu])
@@ -533,6 +533,7 @@ pub fn sched_start(slot: i32)
     let cpu: i32 = cpu_index()
     if sched_running[cpu]
         return
+    kernel_switch_points_call(Some(sched_switch_point))
     sched_make_idle(cpu)
     sched_use_kstack(proc_ctx(slot))
     lapic_timer_start(SCHED_HZ)
@@ -589,6 +590,35 @@ pub fn sched_yield()
     if was
         enable_interrupts()
 
+# A switch point (proc/switch_point.ritz): the caller's long path has
+# finished one piece. Once it has used its share of the stretch budget
+# (stretch_point_due), its stretch ends here and another process may run, by
+# the rule for user code: when a tick or a wake asked for a pick, or the
+# mailbox brought a process of a better class. Its equals wait for the tick:
+# to take turns among them here costs a switch each time and ends every call
+# later. Nothing with interrupts off, where the caller counts on running
+# alone, and with no process to come back to. A path that works in another
+# address space (a spawn loading its child) has it loaded again when it goes on.
+fn sched_switch_point()
+    let cpu: i32 = cpu_index()
+    if not stretch_point_due(cpu, rdtsc())
+        return
+    if not interrupts_enabled() or proc_current_slot() < 0
+        return
+    disable_interrupts()
+    stretch_point(cpu, run_stamp_now())
+    let space: u64 = vmm_get_current_pml4()
+    let served: bool = mbox_has_work(cpu)
+    if served
+        mbox_drain()
+    if proc_take_repick(cpu) or (served and proc_outranked())
+        sched_yield()
+    else if served
+        sched_tell_resumed()
+    if vmm_get_current_pml4() != space
+        vmm_switch_pml4(space)
+    enable_interrupts()
+
 # The caller has marked itself blocked (proc_block): run others until
 # something makes it runnable again. With nothing runnable the CPU sleeps
 # in sti;hlt; the IRQ that ends the wait (COM1's, the timer's) runs, and the
@@ -637,7 +667,7 @@ pub fn sched_exit()
     # it takes no slot before the switch below.
     proc_exit_finish(proc_current_slot())
     while true
-        let next: i32 = proc_pick_next(tsc_hz(), stamp_now(cpu))
+        let next: i32 = proc_pick_next(tsc_hz(), run_stamp_now())
         if next < 0
             sti_hlt()
             disable_interrupts()
@@ -646,11 +676,11 @@ pub fn sched_exit()
 
 # The timer IRQ (vector 32), after its EOI. from_user: it interrupted a
 # process (any non-zero CPL), the only place a process is preempted; over
-# kernel code the pick waits for the return to user.
+# kernel code the pick waits for a switch point or the return to user.
 pub fn sched_tick(from_user: bool)
     let cpu: i32 = cpu_index()
     sched_counts[cpu].ticks = sched_counts[cpu].ticks + 1
-    proc_tick(tsc_hz(), stamp_now(cpu))
+    proc_tick(tsc_hz(), run_stamp_now())
     if sched_running[cpu] and proc_contended()
         sched_counts[cpu].contended = sched_counts[cpu].contended + 1
     # A DrvIrqWait deadline lives on its own process's wait set slot, not on
@@ -673,7 +703,7 @@ pub fn sched_tick(from_user: bool)
     if not from_user
         proc_defer_pick()
         return
-    let next: i32 = proc_pick_next(tsc_hz(), stamp_now(cpu))
+    let next: i32 = proc_pick_next(tsc_hz(), run_stamp_now())
     if next >= 0 and next != proc_current_slot()
         sched_counts[cpu].preemptions = sched_counts[cpu].preemptions + 1
         sched_switch_to(next)

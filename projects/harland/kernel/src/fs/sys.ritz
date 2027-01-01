@@ -76,6 +76,7 @@ pub enum SysFormat
     CpuKicks            # the kick IPIs it took, and their delivery time, by where each landed
     CpuStretch          # its longest non-preemptible stretch and what it was for
     CpuStretches        # its stretches by duration bucket, each with its last site
+    CpuOverBudget       # its stretches over budget by site
     CpuForwardKinds     # its forwarded fd calls by fd kind, and forwarded opens by branch
     CpuTime             # where its time went, and on the BSP its forwarded calls' time by number
     MemFreePages        # pages free now (bitmap pool + per-CPU caches)
@@ -139,7 +140,7 @@ pub struct SysEntry
     doc: StrView
 
 # The row count.
-pub const SYS_TABLE_LEN: i64 = 99
+pub const SYS_TABLE_LEN: i64 = 100
 
 pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
@@ -166,7 +167,7 @@ pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count and table" },
     SysEntry { path: "/sys/cpu/count", kind: SysKind.File, format: SysFormat.CpuCount, doc: "the CPUs the MADT recorded" },
     SysEntry { path: "/sys/cpu/table", kind: SysKind.File, format: SysFormat.CpuTable, doc: "one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated" },
-    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch, stretches, forward_kinds, time" },
+    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch, stretches, over_budget, forward_kinds, time" },
     SysEntry { path: "/sys/cpu/<n>/apic_id", kind: SysKind.File, format: SysFormat.CpuApicId, doc: "that CPU's Local APIC ID" },
     SysEntry { path: "/sys/cpu/<n>/started", kind: SysKind.File, format: SysFormat.CpuStarted, doc: "1 once the CPU has started, else 0" },
     SysEntry { path: "/sys/cpu/<n>/busy_ns", kind: SysKind.File, format: SysFormat.CpuBusyNs, doc: "ns busy since the CPU joined the scheduler" },
@@ -176,8 +177,9 @@ pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys/cpu/<n>/forwards", kind: SysKind.File, format: SysFormat.CpuForwards, doc: "syscalls made on it that were forwarded to the BSP; 0 on the BSP" },
     SysEntry { path: "/sys/cpu/<n>/wakes", kind: SysKind.File, format: SysFormat.CpuWakes, doc: "`switch=N kick=N wait=N`: the wakes of processes on it since boot, by path: run next on a CPU the waker lent, a kick to pick again at once, or none until its next pick" },
     SysEntry { path: "/sys/cpu/<n>/kicks", kind: SysKind.File, format: SysFormat.CpuKicks, doc: "`user=N user_ns=N idle=N idle_ns=N kernel=N kernel_ns=N`: kick IPIs taken since boot and their summed time from the sender's ICR write to the handler, by where each landed; kernel ones may include time with interrupts off" },
-    SysEntry { path: "/sys/cpu/<n>/stretch", kind: SysKind.File, format: SysFormat.CpuStretch, doc: "`ns=N site=S`: the longest stretch since boot the CPU ran kernel code without a switch point, from an entry from user mode or a switch onto a process until its return to user mode, its next switch or idle, and what it was for: `syscall:<nr>`, `forward:<nr>` (a forwarded call, on the CPU it came from or the BSP serving it), `vector:<n>` (an interrupt or exception from user mode) or `kernel`; a resumed process's stretch carries the site of the call it resumes, and time in a guest counts; `ns=0 site=kernel` before the first" },
+    SysEntry { path: "/sys/cpu/<n>/stretch", kind: SysKind.File, format: SysFormat.CpuStretch, doc: "`ns=N site=S`: the longest stretch since boot the CPU ran kernel code without a switch point, from an entry from user mode or a switch onto a process until its return to user mode, its next switch, a point where it could have switched, or idle, less the time the hypervisor kept the CPU, and what it was for: `syscall:<nr>`, `forward:<nr>` (a forwarded call, on the CPU it came from or the BSP serving it), `vector:<n>` (an interrupt or exception from user mode, or the longest interrupt handler when handlers took more than half of the stretch) or `kernel`; a resumed process's stretch carries the site of the call it resumes, and time in a guest counts; `ns=0 site=kernel` before the first" },
     SysEntry { path: "/sys/cpu/<n>/stretches", kind: SysKind.File, format: SysFormat.CpuStretches, doc: "one line a duration bucket, `from_ns=F count=N site=S`: the stretches (as in stretch) since boot whose length is at least F ns and under the next line's F, the last line's unbounded; S is the site of the last one counted, `kernel` while N is 0. The second line's F is the 100 us budget and each line after doubles it, so the lines from the second count the stretches over budget; counts only rise, and a window's are the difference of two reads" },
+    SysEntry { path: "/sys/cpu/<n>/over_budget", kind: SysKind.File, format: SysFormat.CpuOverBudget, doc: "one line a site over budget, `site=S count=N longest_ns=N`: the stretches (as in stretch) of at least the 100 us budget since boot, by what they were for, and the longest of them, in the order the sites first went over; the last of 64 lines also counts every site past the table, under the site of its longest. Counts only rise; `site=kernel count=0 longest_ns=0` before the first" },
     SysEntry { path: "/sys/cpu/<n>/forward_kinds", kind: SysKind.File, format: SysFormat.CpuForwardKinds, doc: "one line a count, `<call> <kind> N`: the Reads, Writes and Closes made on the CPU and forwarded to the BSP, by the kind of fd each named (`console`, `pipe`, `pty`, `null`, `pool_op`, `pool_file`, `pool_dir`, `sys`, `runtime_file`, `closed`), then `open <branch> N` on the BSP's file only: the forwarded Opens and Openats by the branch of the open they took (`refused`, `passage`, `null`, `sys`, `pool`, `runtime_dir`, `runtime_create`, `runtime_file`); counts only rise" },
     SysEntry { path: "/sys/cpu/<n>/time", kind: SysKind.File, format: SysFormat.CpuTime, doc: "`user=N syscall=N forward=N vector=N kernel=N irq=N idle_irq=N`, in ns since boot: time in user mode, then in stretches (as in stretch) for its own processes' system calls, for forwarded ones, for exceptions and interrupts from user mode and for no user cause, each less the interrupt handlers inside it, which are irq; idle_irq is handlers on the idle context, which idle_ns includes. Only finished spans count. On the BSP's file, then one `call=<nr> ns=N` line per syscall with forwarded time: the part of forward serving that call; counts only rise" },
     SysEntry { path: "/sys/mem", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the memory counters" },
@@ -378,6 +380,7 @@ pub enum CpuField
     Kicks
     Stretch
     Stretches
+    OverBudget
     ForwardKinds
     Time
 
@@ -530,6 +533,7 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 CpuField.Kicks => Some(SysFormat.CpuKicks)
                 CpuField.Stretch => Some(SysFormat.CpuStretch)
                 CpuField.Stretches => Some(SysFormat.CpuStretches)
+                CpuField.OverBudget => Some(SysFormat.CpuOverBudget)
                 CpuField.ForwardKinds => Some(SysFormat.CpuForwardKinds)
                 CpuField.Time => Some(SysFormat.CpuTime)
         MemRoot => Some(SysFormat.Dir)
@@ -667,6 +671,8 @@ pub fn cpu_field_of(name: StrView) -> Option<CpuField>
         return Some(CpuField.Stretch)
     if name.eq("stretches")
         return Some(CpuField.Stretches)
+    if name.eq("over_budget")
+        return Some(CpuField.OverBudget)
     if name.eq("forward_kinds")
         return Some(CpuField.ForwardKinds)
     if name.eq("time")
@@ -1265,11 +1271,11 @@ pub fn fmt_named_counts(counts: [NamedCount], out: Span<u8>) -> Option<i64>
 # the kind when it has one, and its newline. None if `out` is too small.
 pub fn fmt_stretch_line(ns: u64, kind: StrView, code: Option<u64>, out: Span<u8>) -> Option<i64>
     let at: i64 = put_u64(out, put(out, 0, "ns="), ns)
-    line_end(out, put_site(out, at, kind, code))
+    line_end(out, put_site(out, put(out, at, " site="), kind, code))
 
-# ` site=<kind>`, with `:<code>` when it has one, at `at`.
+# `<kind>`, with `:<code>` when it has one, at `at`.
 fn put_site(out: Span<u8>, at: i64, kind: StrView, code: Option<u64>) -> i64
-    let named: i64 = put(out, put(out, at, " site="), kind)
+    let named: i64 = put(out, at, kind)
     match code
         Some(n) => put_u64(out, put_byte(out, named, COLON), n)
         None => named
@@ -1290,7 +1296,27 @@ pub fn fmt_stretch_buckets(lines: [BucketLine], out: Span<u8>) -> Option<i64>
         let b: @BucketLine = @lines[i]
         at = put_u64(out, put(out, at, "from_ns="), b.from_ns)
         at = put_u64(out, put(out, at, " count="), b.count)
-        at = put_newline(out, put_site(out, at, b.kind, b.code))
+        at = put_newline(out, put_site(out, put(out, at, " site="), b.kind, b.code))
+    if at <= 0 then None else Some(at)
+
+# One /sys/cpu/<n>/over_budget line: a site, its stretches over budget and
+# the longest of them.
+pub struct OverLine
+    kind: StrView
+    code: Option<u64>
+    count: u64
+    longest_ns: u64
+
+# A /sys/cpu/<n>/over_budget file: `site=<kind>[:<code>] count=N
+# longest_ns=N` and a newline a site, in order. None if `out` is too small
+# or there is no line.
+pub fn fmt_over_budget(lines: [OverLine], out: Span<u8>) -> Option<i64>
+    var at: i64 = 0
+    for i in 0..lines.len
+        let o: @OverLine = @lines[i]
+        at = put_site(out, put(out, at, "site="), o.kind, o.code)
+        at = put_u64(out, put(out, at, " count="), o.count)
+        at = put_newline(out, put_u64(out, put(out, at, " longest_ns="), o.longest_ns))
     if at <= 0 then None else Some(at)
 
 # One /sys/cpu/<n>/forward_kinds line: a call, a kind and its count.

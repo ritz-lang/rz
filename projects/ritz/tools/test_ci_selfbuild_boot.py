@@ -290,9 +290,20 @@ def test_copyout_accepts_only_the_guests_elf(goliath2):
 
 
 @pytest.mark.integration
-def test_cli_names_the_file_the_guest_saved(tmp_path, goliath2):
-    """--name netd reads /var/netd off the disk and the guest's netd lines;
-    a log that saved ritz1.harland instead is refused."""
+def test_cli_writes_the_elf_the_guest_saved(tmp_path, goliath2):
+    """ritz1.harland by default. --name netd reads /var/netd off the disk and
+    the guest's netd lines; a log that saved ritz1.harland instead is refused."""
+    log = tmp_path / "selfbuild.log"
+    log.write_bytes(transcript(ELF_BYTES))
+    raw = tmp_path / "ritz1.img"
+    raw.write_bytes(pool("/var/ritz1.harland", ELF_BYTES))
+    out = tmp_path / "ritz1.harland"
+    r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(raw), str(out),
+                        "--goliath2", goliath2], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert out.read_bytes() == ELF_BYTES
+    assert "guest build 123456 ms" in r.stdout and f"{len(ELF_BYTES)} bytes" in r.stdout
+
     raw = tmp_path / "data.img"
     raw.write_bytes(pool("/var/netd", ELF_BYTES))
     netd_log = transcript(ELF_BYTES).replace(b"/var/ritz1.harland", b"/var/netd")
@@ -309,17 +320,3 @@ def test_cli_names_the_file_the_guest_saved(tmp_path, goliath2):
     assert out.read_bytes() == ELF_BYTES and f"netd {len(ELF_BYTES)} bytes" in ok.stdout
     refused = run(transcript(ELF_BYTES))
     assert refused.returncode == 1 and "did not save" in refused.stdout
-
-
-@pytest.mark.integration
-def test_cli_writes_the_elf(tmp_path, goliath2):
-    log = tmp_path / "selfbuild.log"
-    log.write_bytes(transcript(ELF_BYTES))
-    raw = tmp_path / "data.img"
-    raw.write_bytes(pool("/var/ritz1.harland", ELF_BYTES))
-    out = tmp_path / "ritz1.harland"
-    r = subprocess.run([sys.executable, str(COPYOUT), str(log), str(raw), str(out),
-                        "--goliath2", goliath2], capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert out.read_bytes() == ELF_BYTES
-    assert "guest build 123456 ms" in r.stdout and f"{len(ELF_BYTES)} bytes" in r.stdout

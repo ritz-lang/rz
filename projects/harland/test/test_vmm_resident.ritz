@@ -17,8 +17,9 @@ import mm.vmm {
     vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page,
     vmm_reserve_demand_pages, vmm_fault_in, vmm_first_in_use, vmm_release_pages,
     vmm_map_page, vmm_clear_leaf_in, vmm_resident_track, vmm_resident_untrack,
-    vmm_resident_pages
+    vmm_resident_pages, vmm_free_user_pages
 }
+import proc.switch_point { kernel_switch_points_call }
 
 # The kernel's is arch/x86_64/percpu.ritz cpu_index.
 pub fn cpu_index() -> i32
@@ -207,4 +208,66 @@ fn test_releasing_a_partly_mapped_range_stops_at_both_its_ends() -> i32
     assert vmm_first_in_use(first - PAGE_SIZE, 1).is_some(), "the page before stays"
     assert vmm_first_in_use(past, 1).is_some(), "the page after stays"
     assert resident(pml4) == 2, "and both are still counted"
+    0
+
+# What a switch point finds: another process may run there and allocate, so
+# each frame is either free or counted to the space.
+var g_points: i64 = 0
+var g_point_pml4: u64 = 0
+var g_accounted: u64 = 0
+var g_point_faults: i64 = 0
+
+fn check_point()
+    g_points += 1
+    if pmm_get_free_pages() + resident(g_point_pml4) != g_accounted
+        g_point_faults += 1
+
+# Check every switch point of what is done to `pml4` from here on.
+fn watch_points(pml4: u64)
+    g_points = 0
+    g_point_faults = 0
+    g_point_pml4 = pml4
+    g_accounted = pmm_get_free_pages() + resident(pml4)
+    kernel_switch_points_call(Some(check_point))
+
+fn count_point()
+    g_points += 1
+
+fn points_seen() -> i64
+    kernel_switch_points_call(None)
+    g_points
+
+[[test]]
+fn test_releasing_a_run_has_a_switch_point_after_each_batch() -> i32
+    let pml4: u64 = fresh(true)
+    assert vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS) == RUN_PAGES, "reserve"
+    for i in 0..TOUCHED
+        assert touch(RUN_VA + i * PAGE_SIZE), "touch"
+    watch_points(pml4)
+    vmm_release_pages(RUN_VA, RUN_PAGES)
+    # 3 pages, a whole table and 2 pages, at most 32 to a batch.
+    assert points_seen() == 1 + 512 / 32 + 1
+    assert g_point_faults == 0, "every frame free or counted at each point"
+    0
+
+[[test]]
+fn test_reserving_a_run_has_a_switch_point_after_each_table() -> i32
+    let pml4: u64 = fresh(true)
+    watch_points(pml4)
+    assert vmm_reserve_demand_pages(RUN_VA, RUN_PAGES, FLAGS) == RUN_PAGES, "reserve"
+    assert points_seen() == 3
+    0
+
+[[test]]
+fn test_freeing_a_space_has_a_switch_point_after_each_table() -> i32
+    let pml4: u64 = fresh(false)
+    for i in 0..4
+        assert map(VA + i * TABLE_BYTES, FLAGS), "map"
+    let free: u64 = pmm_get_free_pages()
+    g_points = 0
+    kernel_switch_points_call(Some(count_point))
+    vmm_free_user_pages(pml4)
+    assert points_seen() == 4
+    # Four frames, their four page tables, the PD and the PDPT.
+    assert pmm_get_free_pages() == free + 10
     0

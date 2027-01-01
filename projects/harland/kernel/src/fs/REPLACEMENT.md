@@ -101,17 +101,19 @@ plain commit (`persist_remove`), owed a save like a close's.
 
 ### 2. The save gate: one writer of the persistent subtree
 
-A kernel flag, `g_kfs_gate`. It is held across every persistent-subtree
-change and every image save: `kfs_commit` and `kfs_persist_mkdir` under
-`/var`, `kfs_save`, `kfs_save_later`, and the power-off save. A caller that
-finds the gate held parks on the interrupt wait queue (`waitq_park`) and
-re-checks when woken; the release wakes it (`waitq_wake_irq`). That only
-happens on a storage driver that parks; virtio-blk holds the CPU, so it
-never contends. A caller that can't park (boot, an AP) and finds the gate
-held gets EAGAIN rather than spin on a holder that can't run. The kernel is
-not preemptible and the BSP owns this state (SMP_USER.md §2), so the flag
-needs no atomic. This closes the concurrent-save gap. A plain commit sets
-`pending`; only a save that succeeds clears it.
+Each pool's `Persist` has one, a flag (`SaveGate`, `persist.ritz`). It is
+held across every persistent-subtree change and every image save:
+`kfs_commit` and `kfs_persist_mkdir` under `/var`, `kfs_save`,
+`kfs_save_later`, and the power-off save. A caller that finds the gate held
+parks for that gate (`waitq_park_for`) and re-checks when woken; a release
+wakes one waiter (`proc_wake_first`), and no second until that one has
+looked. The gate is contended when its holder parks in a storage driver or
+lets others run at a switch point (SMP_SCALE.md 4.7). A caller that can't
+park (boot, an AP) and finds the gate held gets EAGAIN rather than spin on a
+holder that can't run. The kernel is not preemptible and the BSP owns this
+state (SMP_USER.md §2), so the flag needs no atomic. This closes the
+concurrent-save gap. A plain commit sets `pending`; only a save that
+succeeds clears it.
 
 ### 3. Durable commit: `O_SYNC` (Linux's 04010000)
 
