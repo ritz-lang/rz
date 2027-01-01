@@ -62,8 +62,12 @@ pack)
     trap 'rm -rf "$stage"' EXIT
     mkdir -p "$stage/rz/projects/ritz/ritz1" "$stage/toolchain"
     # Hard links where the hand-off directory shares this checkout's
-    # filesystem; a copy where it does not.
-    cp -al "$BUILD" "$stage/rz/$BUILD" 2>/dev/null || cp -a "$BUILD" "$stage/rz/$BUILD"
+    # filesystem; a copy where it does not, over nothing: a refused `cp -al`
+    # has already made the directories, and the copy would land inside them.
+    cp -al "$BUILD" "$stage/rz/$BUILD" 2>/dev/null || {
+        rm -rf "${stage:?}/rz/$BUILD"
+        cp -a "$BUILD" "$stage/rz/$BUILD"
+    }
     python3 projects/ritz/tools/toolchain_tarball.py pack \
         --rz "$stage/rz" --toolchain "$stage/toolchain" --key "$KEY" --out "$DIR" >/dev/null
     # With it, the runtime shim objects it lowered and their records: a
@@ -85,6 +89,10 @@ seed)
     KEY="${KEY#toolchain-}"
     python3 projects/ritz/tools/toolchain_gate.py seed HEAD --key "$KEY" \
         --publish-dir "$DIR" --cache "$DIR/.cache" --checkout "$ROOT" >/dev/null
+    if [[ ! -x "$BUILD/ritz1" ]]; then
+        echo "error: toolchain-$KEY in $DIR installed no $BUILD/ritz1" >&2
+        exit 1
+    fi
     if [[ ! -f "$DIR/rz-$KEY.tar" ]]; then
         echo "error: no rz-$KEY.tar in $DIR; did the toolchain job build the native rz?" >&2
         exit 1
