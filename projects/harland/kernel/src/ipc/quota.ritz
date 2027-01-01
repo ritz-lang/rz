@@ -1,0 +1,86 @@
+# Harland IPC - how many channels one process may have open
+#
+# A channel is kernel heap, up to 2 * CHANNEL_QUEUE_MAX queued messages of
+# it, so what bounds a process is a quota, not a table's size. The process
+# that makes a channel pays for it until the channel is freed, whoever holds
+# its ends by then; its exit ends the account (quota_forget), and what it
+# made is no longer counted to anyone.
+#
+# Any CPU. A payer's account is one word, changed by compare-and-swap: a
+# channel may be freed on one CPU while its payer makes another on its own.
+# Only the payer's own calls add to an account, so two adds for one process
+# never race.
+
+import proc.table { MAX_PROCS }
+
+# Channels one process may have open that it made.
+pub const CHANNEL_QUOTA: u32 = 256
+
+const PID_SHIFT: u64 = 32
+const COUNT_MASK: u64 = 0xFFFF_FFFF
+
+# A payer's pid above its count; 0 is a free row. A process with a
+# capability table has a row at most, and quota_forget frees it with the
+# table, so MAX_PROCS rows are enough.
+var accounts: [MAX_PROCS]u64
+
+fn account_pid(word: u64) -> u32
+    (word >> PID_SHIFT) as u32
+
+fn account_count(word: u64) -> u32
+    (word & COUNT_MASK) as u32
+
+fn account_word(pid: u32, count: u32) -> u64
+    ((pid as u64) << PID_SHIFT) | count as u64
+
+# One more channel for `pid`: false at its quota. Pid 0, the kernel, has no
+# account and no quota.
+pub fn quota_charge(pid: u32) -> bool
+    if pid == 0
+        return true
+    for i in 0..MAX_PROCS
+        while true
+            let seen: u64 = atomic_load(@accounts[i])
+            if account_pid(seen) != pid
+                break
+            let count: u32 = account_count(seen)
+            if count >= CHANNEL_QUOTA
+                return false
+            if atomic_cmpxchg(@accounts[i], seen, account_word(pid, count + 1)) == seen
+                return true
+    for i in 0..MAX_PROCS
+        if atomic_cmpxchg(@accounts[i], 0, account_word(pid, 1)) == 0
+            return true
+    false
+
+# One of `pid`'s channels is freed. Nothing to do once its account ended.
+pub fn quota_refund(pid: u32)
+    if pid == 0
+        return
+    for i in 0..MAX_PROCS
+        while true
+            let seen: u64 = atomic_load(@accounts[i])
+            if account_pid(seen) != pid or account_count(seen) == 0
+                break
+            let less: u64 = account_word(pid, account_count(seen) - 1)
+            if atomic_cmpxchg(@accounts[i], seen, less) == seen
+                return
+
+# Process `pid` has exited: its account ends. A pid is never reused, so a
+# later refund for it finds no row.
+pub fn quota_forget(pid: u32)
+    for i in 0..MAX_PROCS
+        while true
+            let seen: u64 = atomic_load(@accounts[i])
+            if pid == 0 or account_pid(seen) != pid
+                break
+            if atomic_cmpxchg(@accounts[i], seen, 0) == seen
+                return
+
+# Channels counted to `pid` now.
+pub fn quota_used(pid: u32) -> u32
+    for i in 0..MAX_PROCS
+        let seen: u64 = atomic_load(@accounts[i])
+        if pid != 0 and account_pid(seen) == pid
+            return account_count(seen)
+    0
