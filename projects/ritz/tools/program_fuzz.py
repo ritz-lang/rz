@@ -42,7 +42,7 @@ COMPILERS = {
 }
 START = RITZ / "runtime" / "ritz_start.x86_64.o"
 COMPILE_SECONDS = 60
-RUN_SECONDS = 10
+RUN_SECONDS = 3
 
 # Prints a u64 and a newline with no import.
 PRELUDE = """\
