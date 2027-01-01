@@ -1,0 +1,200 @@
+# kill_park_test: a process killed while it goes to sleep in a system call
+# still exits. A kill from another CPU that lands after the call's last look
+# at it and before its sleep must not be lost.
+#
+#   wait    ShmWait, on a pipe nobody writes
+#   sleep   nanosleep
+#   read    a console read
+#   vcpu    VcpuWait, on a machine with no vCPU started
+#
+# For each, KILLS children say they are about to park, spin for LEAD_NS and
+# do, and each is killed a little later after its word than the one before.
+#
+# init seeds the HYPERVISOR handle (index 0) for `vcpu`. The kills come from
+# `kill_park_test kill`, a batch spawn and so on an AP: the BSP serves the
+# sleeps and the console reads, and a kill from there cannot land inside one.
+# `kill_park_test NAME` is a child.
+#
+# Exit 0 only if every kill ended its child; each failure has its own code.
+
+import ritzlib.cap { CAP_TYPE_HYPERVISOR, CapHandle, seed_of_type }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_stdin, fd_stdout, pipe }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Watch }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.vm { vcpu_wait, vm_create }
+
+const THIS_PROGRAM: StrView = "/test/kill_park_test"
+const KILLER: StrView = "kill"
+# The sweep crosses a child's whole way into its park: a lost kill needs one
+# that lands in the last microsecond or so of it.
+const KILLS: i64 = 1600
+const KILL_STEP_NS: i64 = 20
+# The word has to wake the killer, which takes longer than the way into a park
+# its own CPU serves (ShmWait, VcpuWait). Without this head start the first
+# kill already finds such a child asleep.
+const LEAD_NS: i64 = 10_000
+# Far longer than a killed child takes to exit.
+const EXIT_MS: i64 = 5000
+# Past EXIT_MS, so a park's own end never passes for the kill's.
+const PARK_MS: i64 = 60_000
+const KILLED: i32 = 137
+
+const EXIT_NOT_KILLED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_SETUP: i32 = 3
+const EXIT_LOST: i32 = 4
+
+# Where a child parks.
+enum Park
+    Wait
+    Sleep
+    Read
+    Vcpu
+
+impl Park
+    fn name(self: Park) -> StrView
+        match self
+            Wait => "wait"
+            Sleep => "sleep"
+            Read => "read"
+            Vcpu => "vcpu"
+
+fn park_named(name: StrView) -> Option<Park>
+    match name
+        "wait" => Some(Park.Wait)
+        "sleep" => Some(Park.Sleep)
+        "read" => Some(Park.Read)
+        "vcpu" => Some(Park.Vcpu)
+        _ => None
+
+fn spin_ns(ns: i64)
+    let start: Instant = Instant.now()
+    while start.elapsed().as_nanos() < ns
+        pass
+
+# Tell the parent that the park is next, and give it its head start.
+fn say_parking() -> Result<(), Errno>
+    fd_stdout().write_all("p".as_bytes())?
+    spin_ns(LEAD_NS)
+    Ok(())
+
+# The child: park in `place`. Only a kill ends it in time.
+fn park_in(place: Park) -> Result<(), Errno>
+    match place
+        Wait =>
+            let stdin: Fd = fd_stdin()
+            var watch: Watch = Watch.new()
+            if not watch.add_fd(@stdin)
+                return Err(Errno.Inval)
+            say_parking()?
+            let _ = watch.wait(duration_ms(PARK_MS))?
+        Sleep =>
+            say_parking()?
+            sleep_ms(PARK_MS)
+        Read =>
+            var byte: [1]u8
+            say_parking()?
+            let _ = fd_stdin().read(@byte)?
+        Vcpu =>
+            let machine: i64 = vm_create()?
+            say_parking()?
+            let _ = vcpu_wait(machine)?
+    Ok(())
+
+# What the children are given: a stdin nobody writes, a stdout to say they
+# park on, and the right to make a machine.
+struct Stage
+    quiet: Pipe
+    said: Pipe
+    hypervisor: CapHandle
+
+fn set_stage() -> Result<Stage, Errno>
+    let hypervisor: CapHandle = match seed_of_type(CAP_TYPE_HYPERVISOR)
+        Some(handle) => handle
+        None => return Err(Errno.Perm)
+    Ok(Stage { quiet: pipe()?, said: pipe()?, hypervisor: hypervisor })
+
+impl Stage
+    fn start_child(self: @Stage, place: Park) -> Result<Child, Errno>
+        let argv: []StrView = [THIS_PROGRAM, place.name()]
+        var cmd: Command = command(THIS_PROGRAM, @argv)
+        cmd.stdout_to(@self.said.write)
+        match place
+            Wait => cmd.stdin_from(@self.quiet.read)
+            Vcpu => cmd.seed_cap(@self.hypervisor)?
+            Sleep | Read => pass
+        cmd.spawn()
+
+    # Kill a child `delay_ns` after it says it parks in `place`: whether it
+    # exits, killed, within EXIT_MS.
+    fn kill_ends(self: @Stage, place: Park, delay_ns: i64) -> Result<bool, Errno>
+        var child: Child = self.start_child(place)?
+        var byte: [1]u8
+        self.said.read.read_exact(@byte)?
+        spin_ns(delay_ns)
+        child.kill()?
+        match child.wait_timeout(duration_ms(EXIT_MS))?
+            Some(code) => Ok(code == KILLED)
+            None =>
+                # Not stop(), which waits for a child that may never exit.
+                let _ = child.kill()
+                Ok(false)
+
+    # Kill KILLS children parking in `place`: an exit code, 0 when each ended.
+    fn sweep(self: @Stage, place: Park) -> i32
+        for i in 0..KILLS
+            match self.kill_ends(place, i * KILL_STEP_NS)
+                Ok(ended) =>
+                    if not ended
+                        print("[kill_park_test] FAIL: {place.name()}: kill {i} was lost\n")
+                        return EXIT_LOST
+                Err(e) =>
+                    print("[kill_park_test] FAIL: {place.name()}: child {i}: {e.name()}\n")
+                    return EXIT_SETUP
+        print("[kill_park_test] {place.name()}: {KILLS} kills, none lost\n")
+        0
+
+fn kill_all() -> i32
+    let stage: Stage = match set_stage()
+        Ok(s) => s
+        Err(e) =>
+            print("[kill_park_test] FAIL: set up: {e.name()}\n")
+            return EXIT_SETUP
+    var status: i32 = 0
+    let places: [4]Park = [Park.Wait, Park.Sleep, Park.Read, Park.Vcpu]
+    for place in places
+        let swept: i32 = stage.sweep(place)
+        if swept != 0
+            status = swept
+    status
+
+# Run `kill_all` on an AP: its exit code.
+fn run_killer() -> Result<i32, Errno>
+    let hypervisor: CapHandle = match seed_of_type(CAP_TYPE_HYPERVISOR)
+        Some(handle) => handle
+        None => return Err(Errno.Perm)
+    let argv: []StrView = [THIS_PROGRAM, KILLER]
+    var cmd: Command = command(THIS_PROGRAM, @argv)
+    cmd.seed_cap(@hypervisor)?
+    cmd.batch()
+    var killer: Child = cmd.spawn()?
+    killer.wait()
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        return match run_killer()
+            Ok(code) => code
+            Err(e) =>
+                print("[kill_park_test] FAIL: start the killer: {e.name()}\n")
+                EXIT_SETUP
+    if args[1].eq(KILLER)
+        return kill_all()
+    match park_named(args[1])
+        Some(place) =>
+            let _ = park_in(place)
+            EXIT_NOT_KILLED
+        None => EXIT_USAGE

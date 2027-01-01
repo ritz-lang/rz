@@ -409,6 +409,8 @@ Design (#4880, in `kernel/src/mm/tlb.ritz`):
 
 **Process-level sleep (eventcount).** ShmWait(handle, seen): register as the latch's waiter, `xchg` the state to BLOCKED, then re-read the latch's sequence. If it is no longer `seen`, CAS back to RUNNING and return. Otherwise switch away.
 
+**A kill is one of the things waited for.** `proc_mark_exit_as` sets `PROC_REAP`, fences, then reads the state word, and wakes the process only if it is BLOCKED. So every sleep a kill should end re-reads the mark after the `xchg`, beside its own condition: a look at the top of the wait's loop is not enough. `/test/kill_park_test` kills children on their way into such sleeps.
+
 **The notifier.** ShmNotify is a locked RMW on the latch (`lock xadd` on a sequence; today's shm latches OR event bits in with `lock or`, the same kind of op), then a CAS of the registered waiter BLOCKED → RUNNING, then a kick if the waiter's CPU (its `on`) is idle, or runs a process of a lesser class than the waiter's (both below). The IRQ latches (`irq_objects`) follow the same pattern, with MSI-X dispatch as the notifier. On TSO both sides do a locked RMW between their store and their load, so at least one side sees the other's store: the sleeper sees the new sequence, or the notifier sees BLOCKED. No wake-up is lost. With a plain store for the sleeper's announce (or the idle CPU's, below), x86's store buffer lets both miss. The notifier's bump needs no lock for this: its `notify.wake` CAS is a locked op that drains the bump before it reads the state, so the model finds no lost wake with a plain bump. It stays locked so two notifiers' bumps both count.
 
 **CPU-level sleep.** Each CPU's idle loop does the same handshake against its own work:
