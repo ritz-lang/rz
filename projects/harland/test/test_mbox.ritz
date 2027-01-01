@@ -9,7 +9,7 @@ import ritzlib.strview { StrView }
 import ritzlib.testlib { capture }
 import klog { klog_serial, klog_console }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_apic_ids }
-import sync.mbox { MboxMsg, KICK_VECTOR, MBOX_SLOTS, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_install, mbox_storage_bytes, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_wait_reply }
+import sync.mbox { MboxMsg, KICK_VECTOR, mbox_ring_slots, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_install, mbox_storage_bytes, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_wait_reply }
 import sync.mbox { mbox_wait }
 import sync.mbox { mbox_kick_self, mbox_kicks_taken }
 import sync.mbox { MBOX_CREDIT, mbox_owed }
@@ -193,14 +193,13 @@ fn covers(ticket: u64) -> bool
         g_nested = Some(mbox_wait_drain(ticket, covers, g_clock + 5))
     0 <= g_covered_after < g_cover_looks
 
-# What the kernel takes from the heap: the rings (64 CPUs, 512 slots, 64
-# bytes) and a kept edit for every pair of CPUs.
-var g_mbox_mem: [2359296]u8
+# The mailboxes of as many CPUs as the kernel takes (mbox_storage_bytes).
+var g_mbox_mem: [38010880]u8
 
 fn fresh()
     # A hosted test has no COM1: the drop's log line goes to the ring only.
     klog_serial(false)
-    mbox_install(@g_mbox_mem[0])
+    mbox_install(@g_mbox_mem[0], MAX_CPUS)
     mbox_init()
     g_me = 0
     g_ipis = 0
@@ -235,11 +234,34 @@ fn fresh()
         cpu_apic_ids[i] = 10 + (i as u32)
         i = i + 1
 
+# Eight slots, a kept edit and a credit count for each pair of CPUs: a small
+# machine does not pay for a large one's rings.
 [[test]]
-fn test_mbox_storage_is_one_cache_line_per_slot() -> i32
-    let kept_edits: u64 = 64 * 64 * 64
-    let rings: u64 = 64 * 512 * 64
-    assert mbox_storage_bytes() == rings + kept_edits, "64 cpus of 512 slots, 64 x 64 kept edits"
+fn test_mbox_storage_goes_by_the_machine_s_cpus() -> i32
+    let pair: u64 = 8 * 64 + 64 + 4
+    assert mbox_storage_bytes(1) == pair, "one CPU"
+    assert mbox_storage_bytes(4) == 16 * pair, "four"
+    assert mbox_storage_bytes(192) == 192 * 192 * pair, "a count that is no power of two"
+    assert mbox_storage_bytes(MAX_CPUS) == g_mbox_mem.len as u64, "the most"
+    0
+
+# Three CPUs: a ring of 24 slots wraps with every body whole and in order,
+# and a CPU past them has no mailbox.
+[[test]]
+fn test_rings_of_a_cpu_count_that_is_no_power_of_two() -> i32
+    fresh()
+    mbox_install(@g_mbox_mem[0], 3)
+    mbox_init()
+    assert mbox_ring_slots() == 24, "every sender's credit"
+    for lap in 0..10
+        for n in 0..24
+            g_me = (n % 3) as i32
+            mbox_post(2, ping(lap * 24 + n))
+        for n in 0..24
+            assert take(2).arg[0] == lap * 24 + n, "first in, first out"
+    g_me = 0
+    mbox_post(3, ping(1))
+    assert not mbox_has_work(3), "no such CPU"
     0
 
 fn ping(n: u64) -> MboxMsg
@@ -307,11 +329,11 @@ fn post_round_robin(n: u64)
 fn test_ring_is_fifo_across_wraps() -> i32
     fresh()
     var n: u64 = 0
-    while n < MBOX_SLOTS
+    while n < mbox_ring_slots()
         post_round_robin(n)
         n = n + 1
     var want: u64 = 0
-    while want < MBOX_SLOTS
+    while want < mbox_ring_slots()
         if take(1).arg[0] != want
             return 1
         want = want + 1
@@ -1097,7 +1119,8 @@ fn test_kick_self_goes_to_this_cpu() -> i32
 # cannot fill while every sender keeps to its credit.
 [[test]]
 fn test_ring_is_sized_by_credit() -> i32
-    assert MBOX_SLOTS == MBOX_CREDIT * MAX_CPUS as u64
+    fresh()
+    assert mbox_ring_slots() == MBOX_CREDIT * MAX_CPUS as u64
     0
 
 # Every CPU, CPU 0 itself included, posts its whole credit to CPU 0 before
@@ -1112,7 +1135,7 @@ fn test_ring_holds_every_senders_credit() -> i32
             mbox_post(0, ping(k))
     assert mbox_owed(0, 5) == MBOX_CREDIT, "CPU 5 holds its whole credit"
     g_me = 0
-    for taken in 0..MBOX_SLOTS
+    for taken in 0..mbox_ring_slots()
         let m: MboxMsg = take(0)
         assert m.kind == MBOX_PING
         assert m.from as u64 == taken / MBOX_CREDIT
@@ -1174,11 +1197,11 @@ fn test_post_past_credit_stops_naming_the_sender() -> i32
 fn test_moves_from_one_cpu_share_one_wake() -> i32
     fresh()
     g_me = 1
-    for moved in 0..MBOX_SLOTS
+    for moved in 0..mbox_ring_slots()
         var fwd: MboxMsg = mbox_msg(MBOX_FORWARD)
         fwd.pid = moved + 1
         mbox_post(0, fwd)
-    assert mbox_moves_in_count(0) == MBOX_SLOTS, "every move counted"
+    assert mbox_moves_in_count(0) == mbox_ring_slots(), "every move counted"
     g_me = 0
     assert take(0).kind == MBOX_FORWARD, "the one wake"
     assert take(0).kind == 0, "nothing behind it"
@@ -1187,6 +1210,28 @@ fn test_moves_from_one_cpu_share_one_wake() -> i32
     mbox_post(0, mbox_msg(MBOX_RETURN))
     g_me = 0
     assert take(0).kind == MBOX_RETURN, "a fresh wake after the take"
+    0
+
+# Every CPU wakes CPU 0 once and is woken once, by its own APIC ID: a wake
+# one CPU has in flight never stands for another's.
+[[test]]
+fn test_every_cpu_wakes_and_is_woken() -> i32
+    fresh()
+    for cpu in 0..MAX_CPUS
+        cpu_apic_ids[cpu] = 1000 + cpu as u32
+    for cpu in 1..MAX_CPUS
+        g_me = cpu
+        mbox_post(0, mbox_msg(MBOX_FORWARD))
+        mbox_post(0, mbox_msg(MBOX_FORWARD))
+    g_me = 0
+    for cpu in 1..MAX_CPUS
+        let m: MboxMsg = take(0)
+        assert m.kind == MBOX_FORWARD and m.from as i32 == cpu, "one wake from each"
+    assert take(0).kind == 0, "and no more"
+    for cpu in 1..MAX_CPUS
+        mbox_post(cpu, mbox_msg(MBOX_RETURN))
+        assert g_ipi_dest == 1000 + cpu as u32, "its own kick"
+        assert take(cpu).kind == MBOX_RETURN, "in its own ring"
     0
 
 # An AP's drain request is a safe point's work: a wait keeps it, and the

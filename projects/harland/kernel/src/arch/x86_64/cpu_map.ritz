@@ -11,21 +11,18 @@
 # No imports, no hardware access: the host tests compile this module as is
 # (projects/ritz/ritz0/test_harland_cpu_map.py).
 
-pub const MAX_CPUS: i32 = 64
+pub const MAX_CPUS: i32 = 256
 
 # CPUs recorded from the MADT, and each one's Local APIC ID.
-# The array sizes are MAX_CPUS (array lengths must be literals); so is
-# every other per-CPU array (sched's cpu_sched, apic's ap_stack_tops), and
-# test_harland_cpu_map.py checks they agree.
 pub var num_cpus: u32 = 0
-pub var cpu_apic_ids: [64]u32
+pub var cpu_apic_ids: [MAX_CPUS]u32
 
 # A CPU was refused: the machine has more than MAX_CPUS.
 var cpus_refused: bool = false
 
 # Per-CPU "has started" flags, each set by its own CPU: an AP in ap_entry,
 # the BSP when it starts the scheduler (sched_start).
-var cpu_started: [64]u8
+var cpu_started: [MAX_CPUS]u8
 
 # Per-CPU AP boot handshake. The BSP opens a CPU's boot before
 # INIT (BOOT_OPEN); the AP claims it first thing in ap_entry (OPEN ->
@@ -36,46 +33,81 @@ const BOOT_CLOSED: u8 = 0
 const BOOT_OPEN: u8 = 1
 const BOOT_CLAIMED: u8 = 2
 const BOOT_ABANDONED: u8 = 3
-var cpu_boot_state: [64]u8
+var cpu_boot_state: [MAX_CPUS]u8
+
+const WORD_CPUS: i32 = 64
+const CPU_SET_WORDS: i32 = (MAX_CPUS + WORD_CPUS - 1) / WORD_CPUS
+
+# The word of a CpuSet that CPU `cpu` is in, and its bit there.
+fn word_of(cpu: i32) -> i32
+    cpu / WORD_CPUS
+
+fn bit_of(cpu: i32) -> u64
+    1 << (cpu % WORD_CPUS) as u64
 
 # A set of CPU indices, below MAX_CPUS.
 pub struct CpuSet
-    bits: u64
+    words: [CPU_SET_WORDS]u64
 
 impl CpuSet
     pub fn empty() -> CpuSet
-        CpuSet { bits: 0 }
+        CpuSet { words: [0; CPU_SET_WORDS] }
 
     # This set with CPU `cpu` added; an index outside 0..MAX_CPUS adds nothing.
     pub fn with(self: CpuSet, cpu: i32) -> CpuSet
         if cpu < 0 or cpu >= MAX_CPUS
             return self
-        CpuSet { bits: self.bits | ((1 as u64) << (cpu as u64)) }
+        var set: CpuSet = self
+        set.words[word_of(cpu)] = set.words[word_of(cpu)] | bit_of(cpu)
+        set
 
     # This set with CPU `cpu` taken out.
     pub fn without(self: CpuSet, cpu: i32) -> CpuSet
         if cpu < 0 or cpu >= MAX_CPUS
             return self
-        CpuSet { bits: self.bits & ~((1 as u64) << (cpu as u64)) }
+        var set: CpuSet = self
+        set.words[word_of(cpu)] = set.words[word_of(cpu)] & ~bit_of(cpu)
+        set
 
     pub fn has(self: CpuSet, cpu: i32) -> bool
-        cpu >= 0 and cpu < MAX_CPUS and (self.bits & ((1 as u64) << (cpu as u64))) != 0
+        0 <= cpu < MAX_CPUS and (self.words[word_of(cpu)] & bit_of(cpu)) != 0
 
     pub fn is_empty(self: CpuSet) -> bool
-        self.bits == 0
+        for word in self.words
+            if word != 0
+                return false
+        true
+
+    # Add CPU `cpu` to a set other CPUs change too, a locked instruction:
+    # true when it was not in the set. An index outside 0..MAX_CPUS adds
+    # nothing.
+    pub fn add_shared(self: @&CpuSet, cpu: i32) -> bool
+        if not (0 <= cpu < MAX_CPUS)
+            return false
+        (atomic_fetch_or(@self.words[word_of(cpu)], bit_of(cpu)) & bit_of(cpu)) == 0
+
+    # Take CPU `cpu` out of a set other CPUs change too, a locked instruction.
+    pub fn remove_shared(self: @&CpuSet, cpu: i32)
+        if 0 <= cpu < MAX_CPUS
+            atomic_fetch_and(@self.words[word_of(cpu)], ~bit_of(cpu))
 
 # The isolated CPUs (the `isolate=` boot word, docs/NETWORK_FASTPATH.md F5):
 # each is reserved for the threads pinned to it by name. Nothing is placed
 # there otherwise, no device interrupt is routed there, and its tick runs
 # only to preempt between two threads pinned to it. Never the BSP. Set
 # from the boot line before the MADT is read, so cpu_map_reset keeps it.
-var cpu_isolated: CpuSet = CpuSet { bits: 0 }
+var cpu_isolated: CpuSet
 
 # MADT entry types that describe a CPU (ACPI 6.5, 5.2.12.2 and 5.2.12.12).
 const MADT_TYPE_LOCAL_APIC: u8 = 0      # 8 bytes: type, len, uid, apic_id(u8), flags(u32)
 const MADT_TYPE_LOCAL_X2APIC: u8 = 9    # 16 bytes: type, len, rsvd(2), x2apic_id(u32), flags(u32), uid(u32)
 # Flags: bit 0 Enabled, bit 1 Online Capable (either means the CPU can run).
 const MADT_CPU_USABLE: u32 = 3
+
+# The CPUs to walk for a sum or a search over the machine: those the MADT
+# lists, or the BSP alone before it is read.
+pub fn cpus_present() -> i32
+    if num_cpus == 0 then 1 else num_cpus as i32
 
 # Forget every CPU (before the MADT is parsed).
 pub fn cpu_map_reset()

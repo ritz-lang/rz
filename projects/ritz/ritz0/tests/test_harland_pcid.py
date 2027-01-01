@@ -41,14 +41,14 @@ import mm.vmm { PCID_LIVE_MAX, vmm_pcid_enabled, vmm_set_pcid_seen, vmm_pcid_ass
 fn fake(i: u64) -> u64
     0x10000000000 + i * 4096
 
-# pc_seen's storage, the megabyte vmm_set_pcid_seen takes from the kernel
+# pc_seen's storage for 64 CPUs, which vmm_set_pcid_seen takes from the kernel
 # heap at boot; the host program holds it as a global.
 var g_pc_seen: [1048576]u8
 
 fn main() -> i32
     # Nothing is recorded until pc_seen is installed, when every PCID reads
     # stale; install it so the generations have somewhere to live.
-    vmm_set_pcid_seen(@g_pc_seen[0])
+    vmm_set_pcid_seen(@g_pc_seen[0], 64)
     # Off until vmm_init finds the features: the host program takes the
     # plain path.
     if vmm_pcid_enabled()

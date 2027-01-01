@@ -143,9 +143,9 @@ The GDT does not change. Fixed descriptors stay where they are (`gdt.ritz`):
 | 2 | `GDT_KERNEL_DATA` 0x10 | Ring 0 data |
 | 3 | `GDT_USER_DATA` 0x1B | Ring 3 data, RPL 3 (`0x18 \| 3`). SYSRETQ's SS (`GDT_SYSRET_BASE + 8`). |
 | 4 | `GDT_USER_CODE` 0x23 | Ring 3 code, long mode, RPL 3 (`0x20 \| 3`). SYSRETQ's CS (`GDT_SYSRET_BASE + 16`). |
-| 5 .. 132 | CPU 0 selector `GDT_TSS` 0x28 | 64 TSS pairs. `GDT_TSS_FIRST = 5`. `tss_selector(cpu) = (5 + cpu * 2) * 8`. `MAX_CPUS` is 64. |
+| 5 .. 516 | CPU 0 selector `GDT_TSS` 0x28 | 256 TSS pairs, one per CPU of `MAX_CPUS`. `GDT_TSS_FIRST = 5`. `tss_selector(cpu) = (5 + cpu * 2) * 8`. |
 
-The driver and netd run on `GDT_USER_CODE` and `GDT_USER_DATA`, like every other process. No descriptor is appended, `GDT_ENTRIES` stays 133, and `test_harland_percpu.py` keeps its equality. `STAR` stays `(GDT_SYSRET_BASE << 48) | (KERNEL_CS << 32)`, `GDT_SYSRET_BASE` = `0x13`, in both `syscall_init` and per-CPU `syscall_msr_init` (#4610). `tss_fill` still sets `iopb_offset = 104` (no I/O bitmap) and writes neither `rsp1` nor `rsp2`.
+The driver and netd run on `GDT_USER_CODE` and `GDT_USER_DATA`, like every other process. No descriptor is appended, `GDT_ENTRIES` is 517, and `test_harland_percpu.py` keeps its equality. `STAR` stays `(GDT_SYSRET_BASE << 48) | (KERNEL_CS << 32)`, `GDT_SYSRET_BASE` = `0x13`, in both `syscall_init` and per-CPU `syscall_msr_init` (#4610). `tss_fill` still sets `iopb_offset = 104` (no I/O bitmap) and writes neither `rsp1` nor `rsp2`.
 
 Who loads `rsp0`: `sched_use_kstack` calls `gdt_set_kernel_stack_cpu(cpu_index(), kstack_top(slot))` on `sched_start` and on every switch. That is the CPL-0 stack for an IST-0 privilege change, and it is `PC_KSTACK_TOP`, which `irq_stub_timer` copies a CPL-3 tick onto. Nothing in this design writes `rsp1` or `rsp2`.
 

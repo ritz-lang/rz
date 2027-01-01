@@ -77,6 +77,7 @@
 # it, after it is off the process's stack and out of its address space
 # (proc/sched.ritz sched_move).
 
+import arch.x86_64.cpu_map { MAX_CPUS }
 import syscall.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
@@ -106,9 +107,6 @@ pub const MAX_PROCS: i32 = 512
 # The BSP's CPU index: every process's home unless the kernel placed it
 # elsewhere, and the CPU a forwarded syscall runs on.
 pub const PROC_BSP_CPU: i32 = 0
-
-# MAX_CPUS (arch/x86_64/cpu_map.ritz): the per-CPU arrays' literal length.
-const PROC_MAX_CPUS: i32 = 64
 
 pub const PROC_FREE: u8 = 0
 pub const PROC_RUNNING: u8 = 1
@@ -269,27 +267,27 @@ var proc_slots_lock: SpinLock
 var proc_irqsave: bool = false
 # This CPU's current slot plus one, by CPU index: 0 is none (before init, or
 # on the CPU's idle context), so the zeroed BSS means "nothing running".
-var proc_cur_by_cpu: [64]i32
+var proc_cur_by_cpu: [MAX_CPUS]i32
 # Where this CPU's round robin last switched to: the pick starts after it.
-var proc_last_by_cpu: [64]i32
+var proc_last_by_cpu: [MAX_CPUS]i32
 var proc_pids: PidSource
 var proc_by_pid: PidMap
 # A process this CPU should run before its current one was started or woken
 # (u32: an atomic word). Its next safe point picks again
 # (proc_take_repick): a CPU busy in user mode with no tick would otherwise
 # never look.
-var proc_repick: [64]u32
+var proc_repick: [MAX_CPUS]u32
 # The rank a woken process must beat to take this CPU before its next pick (an
 # atomic word): proc_pick_next announces the best runnable class's, wakers
 # read it.
-var proc_rank_to_beat: [64]u32
+var proc_rank_to_beat: [MAX_CPUS]u32
 # The slot, plus one, this CPU runs next if its class may run: the service
 # its process woke, then the process that lent it the CPU. 0: round robin.
-var proc_next_by_cpu: [64]i32
+var proc_next_by_cpu: [MAX_CPUS]i32
 # Ticks in a row this CPU's processes have waited.
-var proc_waited: [64]Waits
+var proc_waited: [MAX_CPUS]Waits
 # How the wakes of the processes on each CPU were served (/sys/cpu/<n>/wakes).
-var proc_wake_paths_by_cpu: [64]WakePaths
+var proc_wake_paths_by_cpu: [MAX_CPUS]WakePaths
 
 # The wakes of processes on one CPU since boot, by how each reached the CPU.
 # Any CPU wakes, so each count is an atomic word.
@@ -321,7 +319,8 @@ const NS_PER_US: u64 = 1000
 # and the product with SHARE_SCALE stays far from overflow.
 const SHARE_CYCLES_MAX: u64 = 1 << 40
 const SHARE_CLASSES: i64 = 3
-const SHARE_SLOTS: i64 = 64 * MAX_JOBS
+const SHARE_SLOTS: i64 = MAX_CPUS as i64 * MAX_JOBS
+const SHARE_FLOORS: i64 = MAX_CPUS as i64 * SHARE_CLASSES
 var share_charged: [SHARE_SLOTS]u64
 # The job each charge is for: a job slot reused by a new job starts afresh.
 var share_owner: [SHARE_SLOTS]u64
@@ -329,16 +328,16 @@ var share_owner: [SHARE_SLOTS]u64
 # robin starts after it. One slot for all classes would start every batch turn
 # after the interactive process that ran before it: at the same batch process.
 var share_last: [SHARE_SLOTS * SHARE_CLASSES]i32
-var share_floor: [64 * SHARE_CLASSES]u64
+var share_floor: [SHARE_FLOORS]u64
 # A process that arrives on a CPU (a forwarded call, a wake, a start) and
 # finds a job of its class there that was just picked, and so is charged
 # less, would wait for the tick: each CPU's share shot is the TSC where the
 # running job's charge passes the arrival's, and its timer fires for it
 # there (proc_share_arm, proc/tick.ritz shot_next). 0: none aimed.
-var share_due: [64]u64
+var share_due: [MAX_CPUS]u64
 # Something arrived on the CPU since its last aim (an atomic word): only an
 # arrival aims a shot, so two busy jobs still take turns at the tick.
-var share_arrived: [64]u32
+var share_arrived: [MAX_CPUS]u32
 # The least a running job runs before a share shot takes the CPU from it,
 # in TSC cycles (20 us at 2.5 GHz, a few short syscalls): two jobs that both
 # keep arriving, charged alike, do not hand the CPU back and forth at each
@@ -432,7 +431,7 @@ fn note_wake_path(cpu: i32, path: WakePath)
 # The wakes of processes on CPU `cpu` since boot; none for a CPU outside the
 # table.
 pub fn proc_wake_paths(cpu: i32) -> WakePaths
-    if not (0 <= cpu < PROC_MAX_CPUS)
+    if not (0 <= cpu < MAX_CPUS)
         return WakePaths { switch: 0, kick: 0, wait: 0 }
     let counts: @WakePaths = @proc_wake_paths_by_cpu[cpu]
     WakePaths {
@@ -520,7 +519,7 @@ pub fn proc_table_reset()
             proc_clear(i)
     proc_pids.reset()
     var c: i32 = 0
-    while c < PROC_MAX_CPUS
+    while c < MAX_CPUS
         proc_cur_by_cpu[c] = 0
         proc_last_by_cpu[c] = 0
         atomic_store(@proc_repick[c], 0)
@@ -536,7 +535,7 @@ pub fn proc_table_reset()
         share_owner[k] = 0
     for k in 0..SHARE_SLOTS * SHARE_CLASSES
         share_last[k] = -1
-    for k in 0..64 * SHARE_CLASSES
+    for k in 0..SHARE_FLOORS
         share_floor[k] = 0
 
 # The running process, or null before init.
@@ -644,7 +643,7 @@ pub fn proc_set_on(slot: i32, cpu: i32)
 # A process became runnable on CPU `cpu`: its next safe point aims the share
 # shot (proc_share_arm).
 fn share_arrival(cpu: i32)
-    if 0 <= cpu < PROC_MAX_CPUS
+    if 0 <= cpu < MAX_CPUS
         atomic_store(@share_arrived[cpu], 1)
 
 # Place NEW slot `slot` on CPU `cpu`, before proc_start: the kernel's
@@ -880,7 +879,7 @@ pub fn proc_held_child(pid: u64) -> Option<i32>
 # its ticks.
 pub fn proc_defer_pick()
     let cpu: i32 = cpu_index()
-    if 0 <= cpu < PROC_MAX_CPUS and proc_contended()
+    if 0 <= cpu < MAX_CPUS and proc_contended()
         atomic_store(@proc_repick[cpu], 1)
 
 # Start the running process's held child `pid` on CPU `home`. False when it
@@ -1461,7 +1460,7 @@ fn share_charge_run(cpu: i32, i: i32, hz: u64, now: RunStamp)
 # one: only then does the CPU's timer need programming.
 pub fn proc_share_arm(now: u64, runner: i32) -> bool
     let cpu: i32 = cpu_index()
-    if not (0 <= cpu < PROC_MAX_CPUS) or atomic_load(@share_arrived[cpu]) == 0
+    if not (0 <= cpu < MAX_CPUS) or atomic_load(@share_arrived[cpu]) == 0
         return false
     # Cleared before the scan: an arrival publishes its process first, so
     # one after this store is in the scan or leaves the word set.
@@ -1504,7 +1503,7 @@ fn share_crossing(cpu: i32, me: i32) -> Option<u64>
 
 # This CPU's share shot, if one is aimed.
 pub fn proc_share_due(cpu: i32) -> Option<u64>
-    if not (0 <= cpu < PROC_MAX_CPUS) or share_due[cpu] == 0
+    if not (0 <= cpu < MAX_CPUS) or share_due[cpu] == 0
         return None
     Some(share_due[cpu])
 
@@ -1512,7 +1511,7 @@ pub fn proc_share_due(cpu: i32) -> Option<u64>
 # and the CPU picks again at its next safe point.
 pub fn proc_share_fired(now: u64)
     let cpu: i32 = cpu_index()
-    if not (0 <= cpu < PROC_MAX_CPUS)
+    if not (0 <= cpu < MAX_CPUS)
         return
     let due: u64 = share_due[cpu]
     if due == 0 or now < due
@@ -1531,7 +1530,7 @@ fn share_alone(cpu: i32, i: i32)
 # What slot `slot`'s job has been charged on CPU `cpu`: 0 for a slot outside
 # the table, or a job not charged there since its share slot was last taken.
 pub fn proc_share_charged(cpu: i32, slot: i32) -> u64
-    if slot < 0 or slot >= MAX_PROCS or cpu < 0 or cpu >= PROC_MAX_CPUS
+    if slot < 0 or slot >= MAX_PROCS or cpu < 0 or cpu >= MAX_CPUS
         return 0
     share_charge_of(share_at(cpu, share_job(slot)), slot)
 

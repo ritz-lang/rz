@@ -37,7 +37,7 @@
 # layout mirrors them, and ritz0/test_harland_percpu.py pins every site to
 # the same table.
 .set PERCPU_SIZE, 64
-.set PERCPU_SLOTS, 64               # arch/x86_64/cpu_map.ritz MAX_CPUS
+.set PERCPU_SLOTS, 256              # arch/x86_64/cpu_map.ritz MAX_CPUS
 .global PC_SELF
 .set PC_SELF, 0                      # u64: address of this area
 .global PC_CPU_INDEX

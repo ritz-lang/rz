@@ -29,11 +29,12 @@ import loader.shared_selftest { spawn_share_self_test }
 import mm.heap_bench { heap_pair_bench }
 import mm.heap {
     kalloc, kfree, heap_get_free, heap_free_block_bytes, heap_get_used, heap_check,
-    heap_large_pages, heap_trim, heap_drain_all
+    heap_large_pages, heap_trim, heap_drain_all, heap_limit_slab_slots
 }
 import mm.heap_pages { heap_grown_pages }
 import mm.heap_layout {
-    KERNEL_VIRT_BASE, HEAP_START, HEAP_END, HEAP_ARENA_BASE, HEAP_LARGE_BASE, HEAP_LARGE_MIN
+    KERNEL_VIRT_BASE, HEAP_START, HEAP_END, HEAP_ARENA_BASE, HEAP_LARGE_BASE, HEAP_LARGE_MIN,
+    HeapBand, heap_band_at
 }
 import mm.slab { SLAB_MAX_OBJECT }
 import ipc.message { Message, MSG_FLAG_NONE }
@@ -213,6 +214,10 @@ const HEAP_SMALL_TEST_BYTES: u64 = HEAP_LARGE_MIN - 1
 # so the arena serves them, and all of them under a large block.
 const HEAP_MERGE_TEST_PIECES: i64 = 24
 const HEAP_MERGE_TEST_PIECE_BYTES: u64 = SLAB_MAX_OBJECT + 0x1000
+# More of the slabs' largest objects than the free ones a CPU keeps, so a
+# full sub-window refuses some.
+const HEAP_FULL_SLABS_BLOCKS: i64 = 64
+const HEAP_FULL_SLABS_BYTES: u64 = SLAB_MAX_OBJECT
 # Large blocks allocated and freed in turn: the PMM gets every page back.
 const HEAP_RECLAIM_TEST_ROUNDS: i64 = 20
 const HEAP_RECLAIM_TEST_BYTES: u64 = 0x800000
@@ -418,6 +423,39 @@ fn heap_short_growth_self_test() -> bool
     let refused: bool = taken < HEAP_SMALL_TEST_BLOCKS
     refused and window.heap_grew() > 0 and window.kept() == 0 and freed == moved
 
+fn in_band(p: *u8, band: HeapBand) -> bool
+    match heap_band_at(p as u64)
+        Some(b) => b == band
+        None => false
+
+# A CPU whose slab sub-window is full still gets its small blocks, from the
+# arena, and their frees go back there; with room again the slabs serve.
+fn heap_full_slabs_self_test() -> bool
+    var blocks: [HEAP_FULL_SLABS_BLOCKS]*u8 = [null; HEAP_FULL_SLABS_BLOCKS]
+    var taken: i64 = 0
+    var in_arena: i64 = 0
+    heap_limit_slab_slots(Some(0))
+    for i in 0..HEAP_FULL_SLABS_BLOCKS
+        let p: *u8 = kalloc(HEAP_FULL_SLABS_BYTES)
+        if p == null
+            break
+        blocks[i] = p
+        taken += 1
+        if in_band(p, HeapBand.Arena)
+            in_arena += 1
+    for i in 0..taken
+        kfree(blocks[i])
+    heap_limit_slab_slots(None)
+    let after: *u8 = kalloc(HEAP_FULL_SLABS_BYTES)
+    let served: bool = after != null and in_band(after, HeapBand.Slab)
+    kfree(after)
+    klog("  full slabs: ")
+    klog_dec(in_arena)
+    klog(" of ")
+    klog_dec(taken)
+    klog(" blocks from the arena\n")
+    taken == HEAP_FULL_SLABS_BLOCKS and in_arena > 0 and served
+
 # Small blocks freed one by one merge: pieces carved from one freed carrier
 # block, freed every other one first so each later free joins two free
 # neighbours, make one block again, and a request as large as the carrier
@@ -495,11 +533,12 @@ fn heap_self_test() -> bool
     let ceiling: bool = heap_ceiling_self_test()
     let short_large: bool = heap_short_large_self_test()
     let short_growth: bool = heap_short_growth_self_test()
+    let full_slabs: bool = heap_full_slabs_self_test()
     let merged: bool = heap_merge_self_test()
     let reclaimed: bool = heap_reclaim_self_test()
     heap_pair_bench()
     let intact: bool = alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check()
-    let shrinks: bool = short_large and short_growth
+    let shrinks: bool = short_large and short_growth and full_slabs
     intact and window and grown and ceiling and shrinks and merged and reclaimed
 
 # One message from endpoint A to endpoint B: type, sender and payload arrive.

@@ -169,7 +169,7 @@ def test_build_laptop_image_assembles_the_esp(tmp_path):
     assert files["harland/kernel.elf"] == b"\x7fELF-kernel"
     assert "README.TXT" not in files, "the laptop stick carries no inventory README"
     # The kernel's log: the marker that asks for it, and a file that holds the
-    # whole ring, since the kernel never grows it.
+    # whole ring of a laptop: only a machine with many CPUs grows it.
     ring = re.search(r"^pub const RING_BUFFER_SIZE: u64 = (\d+)$",
                      (HARLAND / "kernel/src/klog.ritz").read_text(), re.M)
     assert "harland/kernel-log" in files

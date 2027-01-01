@@ -8,10 +8,11 @@
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import arch.x86_64.cpu_map { MAX_CPUS }
 import mm.slab { Slab, SLAB_BYTES, SLAB_MAX_OBJECT, SLAB_CLASSES, slab_capacity, slab_class_of }
 import mm.slab_heap {
-    SlabHeap, SlabPages, SlabWindow, LockIrq, SlabInitError, SlabAllocError, SlabFreeError,
-    SlabReclaimError, SlabsReturned, SLAB_MAX_CPUS, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP,
+    SlabHeap, CpuSlabs, SlabAddError, SlabPages, SlabWindow, LockIrq, SlabInitError, SlabAllocError, SlabFreeError,
+    SlabReclaimError, SlabsReturned, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP,
     SLAB_PARTIAL_KEEP, SLAB_RETURN_BATCH, SLAB_CACHE_MAX, SLAB_CACHE_BYTES, slab_cache_cap
 }
 
@@ -32,6 +33,7 @@ const POISON: u8 = 0xDD
 const BIGGEST: u64 = 32768
 
 var g_heap: SlabHeap
+var g_cpu_slabs: [CPUS]CpuSlabs
 
 # The fake's view of the window's slots, and how often each call came.
 var g_base: u64 = 0
@@ -137,6 +139,10 @@ fn fresh()
     match g_heap.init(window(g_base, CPUS, SPAN), fake_pages(), LockIrq.LeaveAlone)
         Ok(_) => pass
         Err(_) => g_bad_range = true
+    for cpu in 0..CPUS
+        match g_heap.add_cpu(cpu, @g_cpu_slabs[cpu])
+            Ok(_) => pass
+            Err(_) => g_bad_range = true
 
 fn committed_slots() -> i64
     var n: i64 = 0
@@ -212,13 +218,55 @@ fn init_refused(w: SlabWindow) -> SlabInitError
             SlabInitError.BadBase
         Err(e) => e
 
+[[test_helper]]
+fn add_refused(cpu: i32) -> SlabAddError
+    match g_heap.add_cpu(cpu, @g_cpu_slabs[0])
+        Ok(_) =>
+            assert false, "the CPU is refused"
+            SlabAddError.NoSuchCpu
+        Err(e) => e
+
+# A machine pays for the slabs of the CPUs it has: one not added yet is no
+# CPU to the heap, and nothing is in its sub-window.
+[[test]]
+fn test_a_cpu_has_slabs_once_it_is_added()
+    match g_heap.init(window(window_base(), CPUS, SPAN), fake_pages(), LockIrq.LeaveAlone)
+        Ok(_) => pass
+        Err(_) => assert false, "the window is taken"
+    match g_heap.alloc(1, 64)
+        Ok(_) => assert false, "CPU 1 has no slabs"
+        Err(e) => assert e == SlabAllocError.NoSuchCpu, "no such CPU yet"
+    match g_heap.add_cpu(0, @g_cpu_slabs[0])
+        Ok(_) => pass
+        Err(_) => assert false, "CPU 0 is added"
+    assert free_refused(0, window_base() + SPAN) == SlabFreeError.NoSlab, "in CPU 1's sub-window"
+    assert add_refused(0) == SlabAddError.AlreadyAdded, "once"
+    assert add_refused(CPUS) == SlabAddError.NoSuchCpu, "outside the window"
+
+# A limit stands in for a full sub-window: an allocation that needs a new
+# slab is refused, the frees still work, and lifted, it is served again.
+[[test]]
+fn test_a_limited_sub_window_fills_and_opens_again()
+    fresh()
+    let first: u64 = got(0, BIGGEST)
+    g_heap.limit_slots(Some(1))
+    for _ in 1..slab_capacity(BIGGEST).unwrap_or(0)
+        let _ = got(0, BIGGEST)
+    match g_heap.alloc(0, BIGGEST)
+        Ok(_) => assert false, "the one slab is used up"
+        Err(e) => assert e == SlabAllocError.WindowFull, "no free slot"
+    freed(0, first)
+    assert got(0, BIGGEST) == first, "what it frees it can have again"
+    g_heap.limit_slots(None)
+    let _ = got(0, BIGGEST)
+
 [[test]]
 fn test_slab_init_refuses_a_bad_window() -> i32
     let base: u64 = window_base()
     let off_boundary: u64 = base + 8
     assert init_refused(window(off_boundary, CPUS, SPAN)) == SlabInitError.BadBase, "off a boundary"
     assert init_refused(window(base, 0, SPAN)) == SlabInitError.BadCpuCount, "no CPUs"
-    assert init_refused(window(base, SLAB_MAX_CPUS + 1, SPAN)) == SlabInitError.BadCpuCount
+    assert init_refused(window(base, MAX_CPUS + 1, SPAN)) == SlabInitError.BadCpuCount
     let ragged: u64 = SPAN + 4096
     assert init_refused(window(base, CPUS, ragged)) == SlabInitError.BadSpan, "not whole slabs"
     let three_slabs: u64 = 3 * SLAB_BYTES

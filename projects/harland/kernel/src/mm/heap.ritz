@@ -53,6 +53,7 @@
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import arch.x86_64.cpu_map { MAX_CPUS }
 import klog { klog, klog_hex }
 import serial { StrView }
 import sync.spin {
@@ -81,8 +82,8 @@ import mm.heap_runs { PageRuns, PageRun, RunKind, RunOps }
 import mm.heap_use { HeapUse, HeapUses }
 import mm.slab { SLAB_BYTES }
 import mm.slab_heap {
-    SlabHeap, SlabsReturned, LockIrq, SlabAllocError, SlabFreeError,
-    SLAB_MAX_CPUS, SLAB_RETURN_BATCH
+    SlabHeap, CpuSlabs, SlabsReturned, LockIrq, SlabAllocError, SlabFreeError,
+    SLAB_RETURN_BATCH
 }
 
 # ============================================================================
@@ -115,8 +116,10 @@ extern fn cpu_index() -> i32
 
 var heap_initialized: bool = false
 var g_slabs: SlabHeap
+# The BSP's slabs: it allocates before there is a heap to take them from.
+var g_bsp_slabs: CpuSlabs
 # Each CPU's slab frees since it last looked at the returning list.
-var g_slab_frees: [64]u64       # SLAB_MAX_CPUS
+var g_slab_frees: [MAX_CPUS]u64
 
 # Under g_lock: the arena, the large band, the runs and the freed blocks.
 var g_lock: SpinLock
@@ -184,6 +187,9 @@ pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
     match g_slabs.init(heap_slab_window(), heap_slab_pages(), LockIrq.SaveAndClear)
         Ok(_) => pass
         Err(_) => return Err(HeapInitError.NoSlabs)
+    match g_slabs.add_cpu(BSP_CPU, @g_bsp_slabs)
+        Ok(_) => pass
+        Err(_) => return Err(HeapInitError.NoSlabs)
     g_uses.clear()
     g_return = ReturnSeq.new()
     heap_initialized = true
@@ -192,6 +198,23 @@ pub fn kheap_init(initial_pages: u64) -> Result<(), HeapInitError>
 # ============================================================================
 # The SMP layer's hooks
 # ============================================================================
+
+# CPU `cpu`'s slabs, from the heap: the BSP asks before it starts an AP.
+# False without memory for them; the AP must then stay off.
+pub fn heap_add_cpu(cpu: i32) -> bool
+    let mem = kalloc(sizeof(CpuSlabs) as u64) as *CpuSlabs
+    if mem == null
+        return false
+    match g_slabs.add_cpu(cpu, mem)
+        Ok(_) => true
+        Err(_) =>
+            kfree(mem as *u8)
+            false
+
+# Let each CPU's slabs take `slots` more slots at most, None for all its
+# sub-window has: for the boot's self-test of a full one.
+pub fn heap_limit_slab_slots(slots: Option<i64>)
+    g_slabs.limit_slots(slots)
 
 # Post a drain request to the BSP with `post` (from an AP; it never waits),
 # and wait for a ticket's drain with `wait` (false when it gave up).
@@ -415,7 +438,7 @@ fn slab_free(ptr: *u8) -> Result<(), HeapFreeError>
     match freed
         Ok(_) => pass
         Err(why) => return Err(HeapFreeError.Slab(why))
-    if 0 <= cpu < SLAB_MAX_CPUS
+    if 0 <= cpu < MAX_CPUS
         g_slab_frees[cpu] += 1
         if g_slab_frees[cpu] >= SLAB_RETURN_LOOK
             g_slab_frees[cpu] = 0

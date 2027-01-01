@@ -120,8 +120,8 @@ word `kernel-log`) makes the kernel save its log to the stick by itself.
 
 - **The file** is `\harland\kernel.log`, reserved with the image as the crash
   file is, and overwritten in place under the same rules. `make laptop-img`
-  and `laptop-prism-img` put the marker and 48 KiB, the whole ring, on the
-  stick. It holds the newest log bytes, oldest first, then zeros.
+  and `laptop-prism-img` put the marker and 48 KiB on the
+  stick, the whole ring of a machine with up to 16 CPUs. It holds the newest log bytes, oldest first, then zeros.
 - **When** (`drivers/usb/log_save_timer.ritz`, host-tested): once a process
   sleeps in a console read, which is the shell at its prompt; 30 s after init
   starts, if no shell is up by then (a desktop boot has none), and again when
