@@ -152,7 +152,7 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     # the account setup=ec2 makes.
     assert "--init" not in _recipe(text, "$(RELEASE_TAR)")
     assert "--cmdline '$(CMDLINE_ec2)'" in ec2
-    assert "CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on setup=ec2" in text
+    assert "CMDLINE_ec2 ?= -- mode=login sshd=on setup=ec2" in text
 
 
 @pytest.mark.integration

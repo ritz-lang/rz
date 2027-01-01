@@ -19,6 +19,11 @@
 # gets them back, from unlock, and only with its account's password. A new
 # password, by passwd or by the recovery code, seals the same keys again.
 #
+# An account made for an ssh key alone has a password and a recovery code
+# nobody knows, and so a plain home no session holds a key for. It is given
+# its first password by set_first_password, once: with that it gets new keys,
+# since nobody can open the old ones, and its home stays plain.
+#
 # A swap hands authd's name to a successor (projects/harland/docs/
 # SUPERVISOR.md section 7.1). What only the running service knows, the
 # sessions, the throttle and the request ids it has applied, it hands on as
@@ -52,7 +57,7 @@ import cryptosec.argon2 { Argon2Error, Argon2Params }
 import cryptosec.fde_recovery { RECOVERY_SECRET_BYTES, RecoveryCode, RecoveryError }
 import cryptosec.x25519 { X25519PublicKey }
 
-import lib.account { Account, AccountId, Bundle, Grant, NameError, check_display_name }
+import lib.account { Account, AccountId, Bundle, Grant, HomeKind, NameError, check_display_name }
 import lib.account { check_name, check_phrase }
 import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNonces, SealedKeys }
 import lib.keys { UserKeys }
@@ -159,6 +164,12 @@ pub struct Added
     recovery: RecoveryCode
     saved: Saved
 
+# An account's first password just set: the recovery code its user is shown
+# once, and whether it is sure to stay.
+pub struct FirstPassword
+    recovery: RecoveryCode
+    saved: Saved
+
 # The answer to a password.
 pub enum Verdict
     Accepted(AccountId)
@@ -174,7 +185,8 @@ pub enum AuthError
     NameTaken
     EmptyPassword
     NotPermitted                # only an administrator adds an account or grants
-    NoAccount                   # a grant to a name no account has
+    NoAccount                   # a grant or a first password for a name no account has
+    PasswordKnown               # a first password for an account whose user has one
     NoSession                   # only a session a login created unlocks keys
     BadRecoveryCode(RecoveryError)  # mistyped; no secret was tried
     Rejected
@@ -199,6 +211,7 @@ impl AuthError
             EmptyPassword => out.push_str("the password is empty")
             NotPermitted => out.push_str("only an administrator may do that")
             NoAccount => out.push_str("no account has that name")
+            PasswordKnown => out.push_str("the account has a password already")
             NoSession => out.push_str("only a session authd started may unlock keys")
             BadRecoveryCode(e) => format_into(@&out, "recovery code: {e.message()}")
             Rejected => out.push_str("wrong name or password")
@@ -216,6 +229,11 @@ struct Session
     job: JobId
     account: AccountId
     pid: u32
+
+# What a password opens of an account: its hash, and the sealed keys.
+struct Secrets
+    hash: PasswordHash
+    keys: KeyRecord
 
 # The service: the store, the cost new hashes are made at, and what it
 # remembers between requests.
@@ -435,12 +453,13 @@ impl<H: Host> Authd<H>
     # one needs the credentials of an administrator, checked as a login is.
     pub fn add_user(self: @&Authd<H>, admin: Option<Credentials>,
                     account: NewAccount) -> Result<Added, AuthError>
-        self.add_account(admin, account, true)
+        self.add_account(admin, account, HomeKind.Encrypted)
 
-    # add_user, for an account whose user knows its password (`has_password`)
-    # or one whose password is about to be forgotten.
+    # add_user, for an account whose user knows its password, whose home is
+    # Encrypted, or one whose password is about to be forgotten, whose home
+    # is Plain.
     fn add_account(self: @&Authd<H>, admin: Option<Credentials>, account: NewAccount,
-                   has_password: bool) -> Result<Added, AuthError>
+                   home_kind: HomeKind) -> Result<Added, AuthError>
         self.authorise_add(admin)?
         let name: StrView = account.name
         let display: StrView = account.display
@@ -459,15 +478,8 @@ impl<H: Host> Authd<H>
         let id = match self.store.take_id()
             Ok(i) => i
             Err(e) => return Err(AuthError.Store(e))
-        var keys = UserKeys.zeroed()
-        self.fill(keys.private_bytes())?
-        self.fill(keys.home_bytes())?
         let recovery: RecoveryCode = self.new_recovery_code()?
-        let record = KeyRecord {
-            public: keys.public(),
-            by_password: self.seal(@keys, account.password.as_bytes(), KeySlot.Password, id)?,
-            by_recovery: self.seal(@keys, recovery.secret(), KeySlot.Recovery, id)?,
-        }
+        let record: KeyRecord = self.new_keys(id, account.password, @recovery)?
         self.store.insert(Account {
             id: id,
             name: string_from(name),
@@ -477,7 +489,8 @@ impl<H: Host> Authd<H>
             hash: hash,
             keys: record,
             phrase: phrase,
-            has_password: has_password,
+            has_password: home_kind == HomeKind.Encrypted,
+            home_kind: home_kind,
         })
         match self.save()
             Ok(saved) => Ok(Added { id: id, recovery: recovery, saved: saved })
@@ -487,8 +500,8 @@ impl<H: Host> Authd<H>
 
     # Add an account no password opens, for a user who logs in only with an
     # ssh key: a password and a recovery code are drawn at random and
-    # forgotten here. Its home must stay a plain directory, since nobody can
-    # open its keys. Asked and refused as add_user is.
+    # forgotten here, and its home stays a plain directory. Asked and refused
+    # as add_user is.
     pub fn add_keyed_user(self: @&Authd<H>, admin: Option<Credentials>, name: StrView,
                           display: StrView, bundle: Bundle) -> Result<AccountId, AuthError>
         var drawn: [UNKNOWN_PASSWORD_BYTES]u8 = [0; UNKNOWN_PASSWORD_BYTES]
@@ -504,7 +517,7 @@ impl<H: Host> Authd<H>
         let account = NewAccount {
             name: name, display: display, password: text.as_strview(), phrase: None, bundle: bundle,
         }
-        let added: Added = self.add_account(admin, account, false)?
+        let added: Added = self.add_account(admin, account, HomeKind.Plain)?
         Ok(added.id)
 
     # Make the machine's first account, for the person who sets it up with a
@@ -643,6 +656,26 @@ impl<H: Host> Authd<H>
                 self.host.sleep_ms(REJECT_DELAY_MS)
                 Err(AuthError.Rejected)
 
+    # Give `name` the password `new`, its first: PasswordKnown, and nothing
+    # changes, once its user has one. It takes no old password, so its caller
+    # says who may ask. The account gets new keys, sealed under `new` and a
+    # new recovery code; the old ones opened with secrets nobody has, and its
+    # plain home needs none.
+    pub fn set_first_password(self: @&Authd<H>, name: StrView,
+                              new: StrView) -> Result<FirstPassword, AuthError>
+        let id: AccountId = match self.store.find(name)
+            Some(a) =>
+                if a.has_password
+                    return Err(AuthError.PasswordKnown)
+                a.id
+            None => return Err(AuthError.NoAccount)
+        let hash = self.new_hash(new)?
+        let recovery: RecoveryCode = self.new_recovery_code()?
+        let keys: KeyRecord = self.new_keys(id, new, @recovery)?
+        let saved: Saved = self.replace_secrets(name, Secrets { hash: hash, keys: keys })?
+        self.throttle.forget(name)
+        Ok(FirstPassword { recovery: recovery, saved: saved })
+
     # Whether `admin` may add an account: anyone while there are none, then
     # only an administrator whose password checks out.
     fn authorise_add(self: @&Authd<H>, admin: Option<Credentials>) -> Result<(), AuthError>
@@ -727,25 +760,48 @@ impl<H: Host> Authd<H>
             Some(a) => a.id
             None => return Err(AuthError.Rejected)
         let sealed: SealedKeys = self.seal(keys, new.as_bytes(), KeySlot.Password, id)?
+        let record: KeyRecord = match self.store.by_id(id)
+            Some(a) =>
+                KeyRecord {
+                    public: a.keys.public, by_password: sealed, by_recovery: a.keys.by_recovery,
+                }
+            None => return Err(AuthError.Rejected)
+        self.replace_secrets(name, Secrets { hash: hash, keys: record })
+
+    # Make `new` the password hash and the keys of `name`, whose user then
+    # knows its password, and save the store; on a failed save the account is
+    # as it was.
+    fn replace_secrets(self: @&Authd<H>, name: StrView, new: Secrets) -> Result<Saved, AuthError>
         let account: @&Account = match self.store.find_mut(name)
             Some(a) => a
             None => return Err(AuthError.Rejected)
-        let previous_hash: PasswordHash = account.hash
-        let previous_keys: SealedKeys = account.keys.by_password
+        let previous = Secrets { hash: account.hash, keys: account.keys }
         let had_password: bool = account.has_password
-        account.hash = hash
+        account.hash = new.hash
+        account.keys = new.keys
         account.has_password = true
-        account.keys.by_password = sealed
         match self.save()
             Ok(saved) => Ok(saved)
             Err(e) =>
                 match self.store.find_mut(name)
                     Some(a) =>
-                        a.hash = previous_hash
-                        a.keys.by_password = previous_keys
+                        a.hash = previous.hash
+                        a.keys = previous.keys
                         a.has_password = had_password
                     None => pass
                 Err(AuthError.Store(e))
+
+    # Fresh keys for `account`, sealed under `password` and `recovery`.
+    fn new_keys(self: @&Authd<H>, account: AccountId, password: StrView,
+                recovery: @RecoveryCode) -> Result<KeyRecord, AuthError>
+        var keys = UserKeys.zeroed()
+        self.fill(keys.private_bytes())?
+        self.fill(keys.home_bytes())?
+        Ok(KeyRecord {
+            public: keys.public(),
+            by_password: self.seal(@keys, password.as_bytes(), KeySlot.Password, account)?,
+            by_recovery: self.seal(@keys, recovery.secret(), KeySlot.Recovery, account)?,
+        })
 
     # `keys` sealed under `secret` as `slot` of `account`'s copies, with a
     # fresh salt and nonce.

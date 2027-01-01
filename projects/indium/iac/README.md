@@ -30,13 +30,14 @@ offline only.
 on Nitro and keep the evidence:
 
 1. checks `aws sts get-caller-identity` is account 412381736149, else exits 3;
-2. `make ec2-disk`: rootless (`tools/mkec2disk.py`), with `-- mode=shell`
-   on its command line, so the instance ends at an rzsh prompt on the serial console;
+2. `make ec2-disk`: rootless (`tools/mkec2disk.py`), with `-- mode=login
+   sshd=on setup=ec2` on its command line, so the instance ends at a login prompt on
+   the serial console;
 3. uploads the image straight to an EBS snapshot with the EBS direct APIs
    (`tools/ebs_snapshot.py`): no builder instance;
 4. `terraform apply` in `boot-run/`: an AMI, a no-ingress security group and
    one t3.micro (the only type `variables.tf` accepts; standard credits);
-5. polls `aws ec2 get-console-output --latest` for rzsh's prompt, a line that starts with its directory and `> ` (exit 0), and
+5. polls `aws ec2 get-console-output --latest` for the console's `login: ` (exit 0), and
    stops at once on `KERNEL PANIC` (exit 4);
 6. saves the console to `projects/indium/boot-logs/<date>-<sha>.txt`
    (`--latest` returns the last 64 KiB of serial output);
@@ -62,7 +63,7 @@ termination is requested before `terraform destroy`: a halted guest took
 1. checks the disk against `SHA256SUMS`: the `.img`, or for a downloaded
    release the `.img.zst` and the disk it decompresses to; and
    `SHA256SUMS.sig` against `--root` when the directory has one;
-2. writes `CMDLINE_ec2` (`-- mode=shell sshd=on setup=ec2`) into a copy of
+2. writes `CMDLINE_ec2` (`-- mode=login sshd=on setup=ec2`) into a copy of
    the disk as `harland/cmdline`. The release's own line asks for
    `first-boot`, which would hold the blank data volume for a passphrase
    nobody can type on EC2;
@@ -76,7 +77,7 @@ termination is requested before `terraform destroy`: a halted guest took
    directory's `ec2.json`;
 4. `run.sh --ami <id>`: no build, no snapshot, no peer. It makes a throwaway
    ed25519 key pair and an SSH rule for this host's address alone, waits for
-   `rzsh> ` on the serial console, then retries `ssh indium@<public ip> uname
+   `login: ` on the serial console, then retries `ssh indium@<public ip> uname
    -a` (`--ssh-timeout`, default 300 s) until it answers. The answer must name
    the AMI's `Version` tag, else exit 6. Then it runs the walkthrough below
    (exit 7 when a step fails) and puts its lines at the head of the boot log.

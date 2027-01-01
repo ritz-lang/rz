@@ -477,7 +477,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release builder-release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test tpm-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
+.PHONY: all clean release builder-release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test tpm-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help print-ec2-cmdline
 
 all: iso
 
@@ -540,12 +540,12 @@ EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 #
 # The disk packs the shipped image, RELEASE_TAR: never the test layer.
 #
-# The EC2 disk's command line is `make shell`'s, CMDLINE_shell, with the
-# boot word sshd=on: init boots the instance to an rzsh prompt on the serial
-# console instead of running its test suite and powering off, and starts
+# The EC2 disk's command line: init asks for a login on the serial console,
+# which anybody the AWS account lets connect to it reaches, and starts
 # /bin/sshd beside it (projects/ssh/etc/sshd.toml). setup=ec2 makes the
-# instance's account from its metadata, once (docs/FIRST_BOOT.md, "EC2").
-CMDLINE_ec2 ?= $(CMDLINE_shell) sshd=on setup=ec2
+# instance's account from its metadata, once; nobody can log in on the console
+# until that account is given a password over ssh (docs/FIRST_BOOT.md, "EC2").
+CMDLINE_ec2 ?= -- mode=login sshd=on setup=ec2
 #
 # tools/mkec2disk.py builds the disk without root: no sudo, losetup, sgdisk
 # or mkfs.vfat, none of which a task room has.
@@ -1344,6 +1344,10 @@ print-prism-video:
 
 print-unlock-cmdline:
 	@echo '$(CMDLINE_unlock)'
+
+# The EC2 disk's.
+print-ec2-cmdline:
+	@echo '$(CMDLINE_ec2)'
 
 print-shell-cmdline:
 	@echo '$(CMDLINE_shell)'

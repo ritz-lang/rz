@@ -8,19 +8,23 @@
 # `accounts` is a version line, the next id to hand out, and one line
 # per account, its fields separated by tabs:
 #
-#     authd-accounts 4
+#     authd-accounts 5
 #     next-id 1002
 #     <name> <id> <home> <bundle> <password hash> <public key> <keys sealed
 #         by the password> <keys sealed by the recovery code> <display name>
 #         <personal phrase> <password: `known` or `unknown`>
+#         <home: `encrypted` or `plain`>
 #
 # in lib/password.ritz's and lib/keys.ritz's stored forms. No field holds a
 # tab, so the display name and the phrase may hold spaces; the phrase is
 # empty until its user chooses one. The password is `unknown` when it was
-# drawn at random for an account only an ssh key opens. A version 2 store,
-# whose lines end at the display name, is read with every phrase empty, a
-# version 3 store, whose lines end at the phrase, with every password known;
-# both are saved as version 4.
+# drawn at random for an account only an ssh key opens. The home of such an
+# account is `plain`, and stays so once it has a password: sshd reads the
+# allowed keys there with nobody logged in. An older store is read and saved
+# as version 5: a version 2 line ends at the display name, so its phrase is
+# empty; a version 3 line ends at the phrase, so its password is known; a
+# version 4 line ends at the password, so its home is plain when that is
+# unknown.
 # Ids are never reused: the next id is stored, not derived from the
 # accounts that are left. A save writes `accounts.new`, makes it readable
 # by its owner only and renames it over `accounts`, so a crash leaves the
@@ -38,7 +42,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY }
 
-import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID, NameError }
+import lib.account { Account, AccountId, Bundle, FIRST_ACCOUNT_ID, HomeKind, NameError }
 import lib.account { check_display_name, check_name, check_phrase, parse_bundle }
 import lib.keys { KeyRecord, encode_public_key, parse_public_key, parse_sealed_keys }
 import lib.password { parse_password_hash }
@@ -50,11 +54,14 @@ pub const DEFAULTS_DIR: StrView = "/etc/authd"
 
 const STORE_FILE: StrView = "accounts"
 const STORE_TEMP: StrView = "accounts.new"
-const VERSION_LINE: StrView = "authd-accounts 4"
+const VERSION_LINE: StrView = "authd-accounts 5"
+const VERSION_4_LINE: StrView = "authd-accounts 4"
 const VERSION_3_LINE: StrView = "authd-accounts 3"
 const VERSION_2_LINE: StrView = "authd-accounts 2"
 const PASSWORD_KNOWN: StrView = "known"
 const PASSWORD_UNKNOWN: StrView = "unknown"
+const HOME_ENCRYPTED: StrView = "encrypted"
+const HOME_PLAIN: StrView = "plain"
 const NEXT_ID_KEY: StrView = "next-id "
 const OWNER_READ_WRITE: i32 = 384        # 0600
 
@@ -73,6 +80,7 @@ pub enum Corruption
     BadDisplayName
     BadPhrase
     BadPasswordField            # neither `known` nor `unknown`
+    BadHomeField                # neither `encrypted` nor `plain`, or encrypted for nobody
 
 impl Corruption
     pub fn message(self: Corruption) -> StrView
@@ -90,6 +98,7 @@ impl Corruption
             BadDisplayName => "a bad display name"
             BadPhrase => "a bad personal phrase"
             BadPasswordField => "a password field that is not known or unknown"
+            BadHomeField => "a home that is not encrypted or plain, or whose key nobody can open"
 
 # Why the store could not be read or written.
 pub enum StoreError
@@ -243,7 +252,8 @@ impl AccountStore
             format_into(@&out, "{by_password.as_view()}\t{by_recovery.as_view()}\t")
             let phrase: StrView = a.phrase().unwrap_or("")
             let password: StrView = if a.has_password then PASSWORD_KNOWN else PASSWORD_UNKNOWN
-            format_into(@&out, "{a.display.as_view()}\t{phrase}\t{password}\n")
+            let home: StrView = home_word(a.home_kind)
+            format_into(@&out, "{a.display.as_view()}\t{phrase}\t{password}\t{home}\n")
         out
 
     # Write the store to its directory, made if missing, replacing the
@@ -310,7 +320,7 @@ pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreErr
     var rest: StrView = text
     var line_no: i64 = 0
     var have_next_id: bool = false
-    var version: StoreVersion = StoreVersion.Four
+    var version: StoreVersion = StoreVersion.Five
     while not rest.is_empty()
         line_no += 1
         let line: StrView = match rest.split_once('\n')
@@ -342,11 +352,14 @@ enum StoreVersion
     Two                         # ends at the display name: no phrase
     Three                       # the display name, then the phrase
     Four                        # and then whether the password is known
+    Five                        # and then how the home is kept
 
 # The version a store's first line names; None for one this store cannot
 # read.
 fn store_version(line: StrView) -> Option<StoreVersion>
     if line.eq(VERSION_LINE)
+        return Some(StoreVersion.Five)
+    if line.eq(VERSION_4_LINE)
         return Some(StoreVersion.Four)
     if line.eq(VERSION_3_LINE)
         return Some(StoreVersion.Three)
@@ -398,6 +411,7 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
     var display: StrView = fields.rest
     var phrase: StrView = ""
     var password: StrView = PASSWORD_KNOWN
+    var home_field: Option<StrView> = None
     match version
         Two => pass
         Three =>
@@ -407,6 +421,11 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
             display = fields.next()?
             phrase = fields.next()?
             password = fields.rest
+        Five =>
+            display = fields.next()?
+            phrase = fields.next()?
+            password = fields.next()?
+            home_field = Some(fields.rest)
     match check_name(name)
         Ok(_) => pass
         Err(_) => return corrupt(line_no, Corruption.BadName)
@@ -442,6 +461,9 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
     let known: bool = password.eq(PASSWORD_KNOWN)
     if not known and not password.eq(PASSWORD_UNKNOWN)
         return corrupt(line_no, Corruption.BadPasswordField)
+    let home_kind: HomeKind = match home_kind_of(home_field, known)
+        Some(kind) => kind
+        None => return corrupt(line_no, Corruption.BadHomeField)
     Ok(Account {
         id: id,
         name: string_from(name),
@@ -452,7 +474,24 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
         keys: KeyRecord { public: public, by_password: by_password, by_recovery: by_recovery },
         phrase: chosen,
         has_password: known,
+        home_kind: home_kind,
     })
+
+fn home_word(kind: HomeKind) -> StrView
+    match kind
+        Encrypted => HOME_ENCRYPTED
+        Plain => HOME_PLAIN
+
+# How the home is kept of an account whose line says `field`, or nothing,
+# and whose password is `known`. None for another word, and for an encrypted
+# home nobody knows a password to.
+fn home_kind_of(field: Option<StrView>, known: bool) -> Option<HomeKind>
+    let word: StrView = match field
+        Some(text) => text
+        None => return Some(if known then HomeKind.Encrypted else HomeKind.Plain)
+    if word.eq(HOME_PLAIN)
+        return Some(HomeKind.Plain)
+    if known and word.eq(HOME_ENCRYPTED) then Some(HomeKind.Encrypted) else None
 
 # The phrase a store field holds: None for an empty field.
 fn stored_phrase(field: StrView) -> Result<Option<String>, NameError>
