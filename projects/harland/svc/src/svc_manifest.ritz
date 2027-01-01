@@ -87,6 +87,7 @@ import ritzlib.cap {
     CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_INSPECT, CAP_RIGHT_BOOT, CAP_RIGHT_DERIVE,
     CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_CONNECT, SPAWN_SEEDS_MAX,
 }
+import ritzlib.hex { hex_encode }
 import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_MAX_CPU_WEIGHT, JobLimits }
 import ritzlib.config { ConfigLayer }
@@ -103,6 +104,7 @@ import lib.session_grants { SESSION_DEVICES }
 import svc_admin {
     ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
 }
+import update_ask { APPROVAL_SERVICE }
 pub import svc_restart { RestartPolicy }
 import svc_schedule {
     EVERY_MIN_MS, MissedRun, Schedule, When, parse_calendar, parse_duration_ms,
@@ -221,45 +223,94 @@ impl CapKind
                     _ => false
             _ => self.word().eq(other.word())
 
+    # What a capability of this kind covers and the words of `rights`, as the
+    # trusted prompt shows it: `block devices (assign)`.
+    fn with_rights(self: CapKind, rights: u32) -> String
+        var out: String = string_new()
+        match self
+            Device(scope) =>
+                match scope
+                    All => out.push_str("every device")
+                    Class(class) => format_into(@&out, "{class.word()} devices")
+                    Function(sid) =>
+                        let bus_slot: [2]u8 = [(sid >> 8) as u8, ((sid >> 3) & 0x1f) as u8]
+                        let hex: String = hex_encode(@bus_slot)
+                        let place: StrView = hex.as_view()
+                        format_into(@&out, "device {place.take(2)}:{place.skip(2)}.{sid & 7}")
+            _ => out.push_str(self.word())
+        add_words(@&out, rights_table(self), rights)
+        out
+
+impl NameGrant
+    # What the service may do with the name, its connections carrying `grant`.
+    fn with_grant(self: @NameGrant, grant: u32) -> String
+        var out: String = string_new()
+        let serves: bool = (self.rights & CAP_RIGHT_SERVE) != 0
+        let does: StrView = if serves then "serving" else "connecting to"
+        format_into(@&out, "{does} {self.name.as_view()}")
+        if grant != 0
+            add_words(@&out, @ADMIN_RIGHTS, grant)
+        out
+
+# Add the words `table` has for `bits`, in brackets.
+fn add_words(out: @&String, table: [RightWord], bits: u32)
+    var open: StrView = " ("
+    for r in table
+        if (bits & r.bit) != 0
+            format_into(out, "{open}{r.word}")
+            open = ", "
+    out.push(')')
+
 impl Manifest
     # The first thing `next`, a new build's manifest, grants the service
-    # that this one does not, for the trusted prompt to ask about
-    # (docs/SUPERVISOR.md 7.1 step 1); None when it asks for nothing more.
-    # Its exec, arguments, order, limits, swap and schedule may change freely.
+    # that this one does not; None when it asks for nothing more.
     pub fn growth(self: @Manifest, next: @Manifest) -> Option<String>
-        var out: String = string_new()
+        let more: Vec<String> = self.additions(next)
+        if more.len() == 0
+            return None
+        Some(more[0].clone())
+
+    # Each thing `next`, a new build's manifest, grants the service that this
+    # one does not, for the trusted prompt to ask about (docs/SUPERVISOR.md
+    # 7.1 step 1). Its exec, arguments, order, limits, swap and schedule may
+    # change freely.
+    pub fn additions(self: @Manifest, next: @Manifest) -> Vec<String>
+        var more: Vec<String> = vec_new<String>()
         for i in 0..next.caps.len()
             let want: CapGrant = next.caps.get(i)
-            match self.held_rights(want.kind)
-                Some(rights) =>
-                    if (want.rights & rights) != want.rights
-                        format_into(@&out, "a {want.kind.word()} capability with more rights")
-                        return Some(out)
-                None =>
-                    format_into(@&out, "a {want.kind.word()} capability")
-                    return Some(out)
+            let gained: u32 = want.rights & ~self.held_rights(want.kind)
+            if gained != 0
+                more.push(want.kind.with_rights(gained))
         for i in 0..next.names.len()
             let want: @NameGrant = @next.names[i]
-            let name: StrView = want.name.as_view()
-            match self.name_grant(name, want.rights)
+            match self.name_grant(want.name.as_view(), want.rights)
                 Some(grant) =>
-                    if (want.grant & grant) != want.grant
-                        format_into(@&out, "the name {name} with more rights")
-                        return Some(out)
-                None =>
-                    format_into(@&out, "the name {name}")
-                    return Some(out)
+                    let gained: u32 = want.grant & ~grant
+                    if gained != 0
+                        more.push(want.with_grant(gained))
+                None => more.push(want.with_grant(want.grant))
         if next.spawns and not self.spawns
-            return Some(string_from("starting programs in its job (spawns)"))
+            more.push(string_from("starting programs in its job (spawns)"))
         if next.logins.is_some() and self.logins.is_none()
-            return Some(string_from("starting login sessions (logins)"))
+            more.push(string_from("starting login sessions (logins)"))
         match next.cpu
             Service =>
                 match self.cpu
-                    Any => return Some(string_from("a CPU of its own (cpu = \"service\")"))
+                    Any => more.push(string_from("a CPU of its own (cpu = \"service\")"))
                     Service => pass
             Any => pass
-        None
+        more
+
+    # This manifest with nothing granted: what a service that is not there
+    # yet is compared with.
+    pub fn bare(self: @Manifest) -> Manifest
+        var none: Manifest = self.clone()
+        none.caps = vec_new<CapGrant>()
+        none.names = vec_new<NameGrant>()
+        none.spawns = false
+        none.logins = None
+        none.cpu = CpuShare.Any
+        none
 
     # A copy that owns its own text and lists.
     pub fn clone(self: @Manifest) -> Manifest
@@ -278,14 +329,13 @@ impl Manifest
             drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits,
         }
 
-    # Every right this manifest's caps of `kind`'s reach hold, together;
-    # None when it has none of them.
-    fn held_rights(self: @Manifest, kind: CapKind) -> Option<u32>
-        var rights: Option<u32> = None
+    # Every right this manifest's caps of `kind`'s reach hold, together.
+    fn held_rights(self: @Manifest, kind: CapKind) -> u32
+        var rights: u32 = 0
         for i in 0..self.caps.len()
             let have: CapGrant = self.caps.get(i)
             if have.kind.same_reach(kind)
-                rights = Some(rights.unwrap_or(0) | have.rights)
+                rights = rights | have.rights
         rights
 
     # The grant word this manifest's grants of `name` with `rights` carry,
@@ -887,10 +937,14 @@ fn only_keys(table: @TomlValue, keys: [StrView]) -> Result<(), ManifestError>
             return Err(ManifestError.UnknownKey(string_from(key)))
     Ok(())
 
-# One `[[cap]]` table of kind connect.
+# One `[[cap]]` table of kind connect. The name updates are approved on is
+# prism-session's alone, which has it from init: a service that could connect
+# to it would approve its own.
 fn connect_of(table: @TomlValue) -> Result<NameGrant, ManifestError>
     only_keys(table, @CONNECT_KEYS)?
     let name: String = service_named(text_field(table, "service")?)?
+    if name.eq(APPROVAL_SERVICE)
+        return Err(ManifestError.BadValue("service", name))
     let words: Vec<StrView> = right_words(table)?
     var grant: u32 = 0
     for i in 0..words.len()
@@ -1004,17 +1058,20 @@ fn rights_of(table: @TomlValue, kind: CapKind) -> Result<u32, ManifestError>
         rights = rights | right_bit(kind, words.get(i))?
     Ok(rights)
 
+# The rights a cap of `kind` may name.
+fn rights_table(kind: CapKind) -> [RightWord]
+    match kind
+        Namespace => return @NAMESPACE_RIGHTS
+        Channel => return @CHANNEL_RIGHTS
+        Resolver => return @RESOLVER_RIGHTS
+        Device | Queue | Vf | Pager => return @ASSIGN_RIGHTS
+        Wifi => return @WIFI_RIGHTS
+        Dataset => return @DATASET_RIGHTS
+        Job => return @JOB_RIGHTS
+        Network => return @NETWORK_RIGHTS
+
 fn right_bit(kind: CapKind, word: StrView) -> Result<u32, ManifestError>
-    let found: Option<u32> = match kind
-        Namespace => bit_named(@NAMESPACE_RIGHTS, word)
-        Channel => bit_named(@CHANNEL_RIGHTS, word)
-        Resolver => bit_named(@RESOLVER_RIGHTS, word)
-        Device | Queue | Vf | Pager => bit_named(@ASSIGN_RIGHTS, word)
-        Wifi => bit_named(@WIFI_RIGHTS, word)
-        Dataset => bit_named(@DATASET_RIGHTS, word)
-        Job => bit_named(@JOB_RIGHTS, word)
-        Network => bit_named(@NETWORK_RIGHTS, word)
-    match found
+    match bit_named(rights_table(kind), word)
         Some(bit) => Ok(bit)
         None => Err(ManifestError.UnknownRight(kind.word(), string_from(word)))
 

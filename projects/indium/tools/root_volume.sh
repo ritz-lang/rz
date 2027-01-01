@@ -16,14 +16,15 @@ ROOT_POOL_PY="$PROJECTS_DIR/indium/tools/root_pool.py"
 # The host tool that packs a pool, built with the OS by build_os.sh.
 ROOT_GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 
-# root_volume DIR WORDS TREE.tar: DIR and DIR.goliath, whose tree is
-# TREE.tar's, booted with the command line WORDS.
+# root_volume DIR WORDS TREE.tar [DATASET]: DIR and DIR.goliath, whose tree is
+# TREE.tar's, booted with the command line WORDS. In a DATASET of the pool the
+# system can be updated.
 root_volume() {
     [ -x "$ROOT_GOLIATH2" ] || { echo "FAIL: not built: $ROOT_GOLIATH2 (indium/tools/build_os.sh builds it)" >&2; return 1; }
     mkdir -p "$1/EFI/BOOT" "$1/harland" \
         && cp "$LOADER_EFI" "$1/EFI/BOOT/BOOTX64.EFI" \
         && cp "$KERNEL_ELF" "$1/harland/kernel.elf" \
-        && python3 "$ROOT_POOL_PY" pack --goliath2 "$ROOT_GOLIATH2" "$3" "$1.goliath" >/dev/null \
+        && python3 "$ROOT_POOL_PY" pack --goliath2 "$ROOT_GOLIATH2" ${4:+--dataset "$4"} "$3" "$1.goliath" >/dev/null \
         && python3 "$ROOT_POOL_PY" rescue --shell "$INITRAMFS_BIN/rzsh.elf" "$1/harland/initramfs.tar" >/dev/null \
         && root_volume_cmdline "$1" "$2" \
         || { echo "FAIL: building the boot volume $1 failed" >&2; return 1; }

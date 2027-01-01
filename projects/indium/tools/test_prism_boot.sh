@@ -190,6 +190,12 @@
 # opens a surface over the whole screen stays under the scrim. The last
 # elevated command powers the machine off.
 #
+# The update stage boots the split session with a test service and packages
+# of it (prism_m1.py update). `update` without the prompt is refused; so is a
+# tampered package, before any prompt. Approved there, a package's build of
+# the service replaces the running one, a second install is refused until
+# the reboot, and the next boot runs the updated system.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -320,7 +326,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -399,6 +405,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
          "$INITRAMFS_BIN/elevate-probe.elf" "$INITRAMFS_BIN/sudo.elf" "$INITRAMFS_BIN/prism-prompt.elf" \
+         "$INITRAMFS_BIN/updated.elf" "$INITRAMFS_BIN/update.elf" "$INITRAMFS_TEST/name_echo_a.elf" "$INITRAMFS_TEST/name_echo_b.elf" \
          "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/prism-open.elf" "$INITRAMFS_BIN/calc.elf" \
          "$INITRAMFS_BIN/richtext.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -410,7 +417,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -436,6 +443,10 @@ cleanup() {
         fi
         if [ -e "$WORK/elevate-serial.log" ]; then
             cp "$WORK/elevate-serial.log" "$KEEP_WORK/prism-elevate-serial.log"
+        fi
+        if [ -e "$WORK/update-serial.log" ]; then
+            cp "$WORK/update-serial.log" "$KEEP_WORK/prism-update-serial.log"
+            cp "$WORK/update/prompt.ppm" "$KEEP_WORK/prism-update-prompt.ppm" 2>/dev/null
         fi
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
@@ -734,6 +745,14 @@ ELEVATE_ESP="$WORK/elevate-esp"
 on_volume "$ELEVATE_ESP" "${qemu_machine[@]}"
 qemu_elevate=("${ON_VOLUME[@]}")
 
+# The update boot: its root disk takes writes, and the machine may reboot.
+UPDATE_ESP="$WORK/update-esp"
+on_volume "$UPDATE_ESP" "${qemu_machine[@]}"
+qemu_update=()
+for word in "${ON_VOLUME[@]}"; do
+    [ "$word" = "-no-reboot" ] || qemu_update+=("${word/id=root,readonly=on/id=root}")
+done
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
 # wordmark` when the login is up, `WALLPAPER behind the terminal` with the
@@ -904,6 +923,31 @@ boot_elevate() {
     python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
         --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
+}
+
+# The split session to its first prompt, then a package installed through
+# the trusted prompt (prism_m1.py update). The services log to the console.
+boot_update() {
+    local dir="$WORK/update" pkgs="$WORK/update/packages" keys="$WORK/update/keys" release
+    mkdir -p "$pkgs"
+    for release in 2 3; do
+        python3 "$PROJECTS_DIR/harland/tools/make_rzpkg.py" --keys "$keys" \
+            --name echo --version "$release.0" --sequence "$release" \
+            --file "$INITRAMFS_TEST/name_echo_b.elf:/test/name_echo_a" -o "$pkgs/echo-$release.rzpkg" \
+            || { echo "FAIL: packing echo release $release failed"; return 1; }
+    done
+    # Another release number in the signed index
+    sed 's/^sequence = 2$/sequence = 9/' "$pkgs/echo-2.rzpkg" > "$pkgs/bad.rzpkg"
+    pack_image "$UPDATE_ESP.tar" --dev-keys "$keys" \
+        --file "$INDIUM_DIR/test/fixtures/update/echo.toml:/etc/services/echo.toml" \
+        --dir "$pkgs:/share/update" \
+        && root_volume "$UPDATE_ESP" "-- mode=prism-v2 services-log=console" "$UPDATE_ESP.tar" base \
+        && root_volume_image "$UPDATE_ESP" \
+        || { echo "FAIL: building the update boot's volume failed"; return 1; }
+    rm -f "$UPDATE_ESP.tar"
+    python3 "$SCRIPT_DIR/prism_m1.py" update --qmp "$dir/qmp.sock" \
+        --serial "$WORK/update-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
+        qemu-system-x86_64 -audio none "${qemu_update[@]}" -display none
 }
 
 # The split session to its first prompt, then the parts PRISM_APPS names, in
@@ -1793,6 +1837,26 @@ stage_elevate() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys"
+}
+
+stage_update() {
+    local rc=0 out marker
+    out="$(boot_update)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "UNASKED " "TAMPERED " "CANCEL " "SWAP " "INSTALL " "SECOND " "BOOT "; do
+            if ! printf '%s\n' "$out" | grep -q "^$marker"; then
+                echo "FAIL: the update boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/update-serial.log" ]; then
+        echo "----- update boot serial log (tail) -----" >&2
+        tail -60 "$WORK/update-serial.log" | sed 's/^/  update: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: a package approved on the trusted prompt was installed and swapped in, and outlived the reboot"
 }
 
 stage_prismd() {

@@ -1,0 +1,86 @@
+# svc_packaged: what a signed package holds for one service: the manifest it
+# would run under and the program it would run, for svcd to swap it to
+# (docs/SUPERVISOR.md section 9.3).
+#
+# The package's chain must hold against the running system's keys, and its
+# signed index be the one the asker read, so what was approved on the trusted
+# prompt is what starts. Only bytes whose hash the index holds come back.
+
+import ritzlib.errno { Errno }
+import ritzlib.config { ConfigLayer }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import pkg_index { PackageIndex }
+import pkg_install { INDEX_NAME, InstallError, PackageDir, Trust }
+import svc_admin { manifest_path }
+import svc_manifest { Manifest, ManifestError, parse_manifest }
+import svc_rehearse { PackageRef }
+import svc_trust { MAX_SIGNATURE_BYTES }
+
+# What a package has for a service.
+pub struct Packaged
+    manifest: Manifest          # the package's own, or the running one when it has none
+    binary: Option<String>      # the bytes of the manifest's `exec`; None to keep the
+                                # program that runs, which the package leaves alone
+
+# Why a service can't be swapped to a package.
+pub enum PackagedError
+    Unreadable(Errno)           # the package's directory
+    Package(InstallError)       # its index or a file of it
+    OtherIndex                  # its index is not the one the asker read
+    Manifest(ManifestError)     # its manifest for the service is refused
+    NoProgram(String)           # the `exec` the package has no file for
+
+impl PackagedError
+    pub fn describe(self: @PackagedError) -> String
+        var out: String = string_new()
+        match *self
+            Unreadable(e) => format_into(@&out, "the package could not be opened ({e.name()})")
+            Package(e) => format_into(@&out, "{e.describe().as_view()}")
+            OtherIndex => format_into(@&out, "the package is not the one that was asked for")
+            Manifest(e) => format_into(@&out, "its manifest is refused: {e.describe().as_view()}")
+            NoProgram(exec) => format_into(@&out, "it holds no {exec.as_view()}")
+        out
+
+# What the package `asked` names has for the service that runs under
+# `running`, its chain holding against `trust` at unix second `now_s`.
+pub fn packaged(
+    running: @Manifest, asked: @PackageRef, trust: @Trust, now_s: u64,
+) -> Result<Packaged, PackagedError>
+    let dir: PackageDir = match PackageDir.open(asked.dir.as_view())
+        Ok(found) => found
+        Err(e) => return Err(PackagedError.Unreadable(e))
+    let signed: String = match dir.read(INDEX_NAME, MAX_SIGNATURE_BYTES)
+        Ok(bytes) => bytes
+        Err(e) => return Err(PackagedError.Package(InstallError.NoIndex(e)))
+    let digest: [32]u8 = sha256_digest(signed.as_view().as_bytes())
+    let got: [u8] = @digest
+    let want: [u8] = @asked.index
+    if not got.eq(@want)
+        return Err(PackagedError.OtherIndex)
+    let index: PackageIndex = read(trust.verified(signed.as_view().as_bytes(), now_s))?.index
+    let path: String = manifest_path(running.name.as_view())
+    let manifest: Manifest = match index.file_at(path.as_view())
+        Some(file) => parsed(read(dir.signed_file(file))?.as_view())?
+        None => running.clone()
+    let binary: Option<String> = match index.file_at(manifest.exec.as_view())
+        Some(file) => Some(read(dir.signed_file(file))?)
+        None =>
+            if not manifest.exec.eq(running.exec.as_view())
+                return Err(PackagedError.NoProgram(manifest.exec.clone()))
+            None
+    Ok(Packaged { manifest: manifest, binary: binary })
+
+fn read<T>(got: Result<T, InstallError>) -> Result<T, PackagedError>
+    match got
+        Ok(value) => Ok(value)
+        Err(e) => Err(PackagedError.Package(e))
+
+# A manifest a package installs is the image's from then on.
+fn parsed(text: StrView) -> Result<Manifest, PackagedError>
+    match parse_manifest(text, ConfigLayer.Image)
+        Ok(manifest) => Ok(manifest)
+        Err(e) => Err(PackagedError.Manifest(e))
