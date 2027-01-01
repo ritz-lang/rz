@@ -9748,9 +9748,13 @@ static void test_mq_signalled(void) {
     check("after an SA_RESTART handler mq_timedreceive waits on to its deadline",
           r == -ETIMEDOUT && mq_handled == 1 && took >= 250, r * 100000 + took);
     set_default(SIGUSR1);
-    int status = mq_receive_stopped();
-    check("a stop and continue leave a waiting mq_timedreceive to its deadline", status == 0,
-          status);
+    /* Eight times: a stop must land as the call is entered on another vCPU. */
+    int ended = 0;
+    for (int i = 0; i < 8; i++) {
+        ended += mq_receive_stopped() != 0;
+    }
+    check("a stop and continue leave a waiting mq_timedreceive to its deadline", ended == 0,
+          ended);
 }
 
 #define EXDEV 18
