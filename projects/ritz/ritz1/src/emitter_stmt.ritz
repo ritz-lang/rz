@@ -488,7 +488,7 @@ fn emit_nd_stmt_row_store(s: @&EmitterState, stmt: *Stmt, place: *Expr)
 # would be invalid IR.
 fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
     let sh: *ArrayShape = dst.shape
-    if sh.leaf_type == TypeKind.Struct and (sh.leaf_name.len <= 0 or s.find_struct(sh.leaf_name).is_none())
+    if sh.leaf_type == TypeKind.Struct and not s.is_elem_aggregate_name(sh.leaf_name)
         s.emit_nd_error_sv(stmt.span.line, stmt.span.col, "assigning a row or a whole struct element of a multi-dimensional array is not supported in ritz1 (assign each element or field)")
         return
     if dst.depth < sh.rank
@@ -498,10 +498,15 @@ fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
         let sval: i32 = emit_store_into_slot(s, stmt.assign_value, TypeKind.Struct, sh.leaf_name)
         # LARB R39: the old element drops after v, before the
         # store, when a binding owns the array (`g`, `h.m`).
-        var arr: *Expr = stmt.if_cond as *Expr
-        while arr != null and arr.kind == ExprKind.Index
-            arr = arr.left
-        own_drop_old_elem(s, arr, dst.reg, sh.leaf_name)
+        let place: *Expr = stmt.if_cond as *Expr
+        let held: *Expr = nd_chain_base(s, place).base
+        if container_rows_shape(s, held).is_some()
+            own_drop_old_container_elem(s, held, dst.reg, sh.leaf_name)
+        else
+            var arr: *Expr = place
+            while arr != null and arr.kind == ExprKind.Index
+                arr = arr.left
+            own_drop_old_elem(s, arr, dst.reg, sh.leaf_name)
         emit_struct_store_or_copy(s, TypeKind.Struct, sh.leaf_name, sval, dst.reg)
         return
     let ty: StrView = s.elem_mem_llvm(sh.leaf_type)
@@ -862,7 +867,8 @@ fn assign_to_deref(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr) -> bool
         # `*q = v` through a plane pointer `q = @&x[i]`
         # stores a whole `[M][N]..T`; array_ptr_shape sees only its flat
         # `[M*N..]T` and held a nested literal to M*N.
-        match plane_ptr_shape(s, target_expr.operand)
+        # `*(q + k) = v` too, the plane k on.
+        match deref_nd_shape(s, target_expr.operand)
             Some(plane) =>
                 emit_nd_plane_store(s, emit_array_ptr_value(s, target_expr.operand), plane, stmt.assign_value)
                 return true
@@ -1673,6 +1679,19 @@ fn for_pointed_array(s: @&EmitterState, pa: *Param, src: *ForIterSrc) -> bool
     src.bind = s.elem_recorded_pointee(src.elem_type, pa.param_pointee_array_elem_pointee, src.elem_name)
     true
 
+# What a walk of dimension `depth` of `shape` binds, into `src`: a row, a plane
+# or, past the last one, an element.
+fn for_bind_row(s: @&EmitterState, src: *ForIterSrc, shape: *ArrayShape, depth: i32)
+    let left: i32 = shape.rank - depth
+    src.arr_size = shape.dims[depth]
+    if left == 2
+        src.row_size = shape.dims[depth + 1]
+    else if left > 2
+        src.plane = nd_shape_from(shape, depth + 1)
+    src.elem_type = shape.leaf_type
+    src.elem_name = shape.leaf_name
+    src.bind = s.elem_recorded_pointee(src.elem_type, shape.leaf_pointee, src.elem_name)
+
 # True when the field `h.r` is a `*[N]T` or a reference to one, which `src` then
 # describes.  Emits nothing.
 fn for_field_points_at_array(s: @&EmitterState, member: *Expr, src: *ForIterSrc) -> bool
@@ -1740,12 +1759,15 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
     # a local or by-value `[N]T`, `a:& [N]T` (whose slot is the array behind the
     # borrow) or a global.  `@K` of a const array walks its read-only data
     # (LARB R48); `@&K` doesn't.  And `@h.a`
-    # walks the field `h.a`, as `h.a` does.
+    # walks the field `h.a`, as `h.a` does; `@g[i]` a row, as `g[i]` does.
     var arr_ident: *Expr = iter
     var via_addr: bool = false
-    if iter != null and iter.kind == ExprKind.Unary and (iter.op == OpKind.Addr or iter.op == OpKind.AddrMut) and iter.operand != null and (iter.operand.kind == ExprKind.Ident or iter.operand.kind == ExprKind.Member)
-        arr_ident = iter.operand
-        via_addr = true
+    if iter != null and iter.kind == ExprKind.Unary and (iter.op == OpKind.Addr or iter.op == OpKind.AddrMut) and iter.operand != null
+        match iter.operand.kind
+            ExprKind.Ident | ExprKind.Member | ExprKind.Index =>
+                arr_ident = iter.operand
+                via_addr = true
+            _ => pass
     if iter != null
         match arr_ident.kind
             ExprKind.Ident =>
@@ -1784,14 +1806,14 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
                             if src.data_reg != 0
                                 src.iter_kind = ForIterKind.ArrayReg
                 else
-                    match iter.kind
+                    match arr_ident.kind
                         ExprKind.Index =>
                             # a row `m[i]` of a `[N][M]T`, where it is.
                             # `mkp().m[i]` too, a row of what a call points at.
-                            match nd_index_shape(s, iter)
+                            match nd_index_shape(s, arr_ident)
                                 Some(row) =>
-                                    if row.depth < row.shape.rank and (iter.right == null or iter.right.kind != ExprKind.Range)
-                                        match emit_nd_index_ptr(s, iter)
+                                    if row.depth < row.shape.rank and (arr_ident.right == null or arr_ident.right.kind != ExprKind.Range)
+                                        match emit_nd_index_ptr(s, arr_ident)
                                             Some(ndp) =>
                                                 nd_shape = row.shape
                                                 nd_depth = row.depth
@@ -1829,20 +1851,20 @@ fn for_iter_resolve(s: @&EmitterState, stmt: *Stmt, src: *ForIterSrc) -> bool
         # Rows of a `[N][M]T`, or the elements of a row.  LARB
         # R40: rank 3 and up binds planes, each the `[M][N]..T` local that
         # `let p: [M][N]T = g[i]` declares, walked in turn.
-        let left: i32 = nd_shape.rank - nd_depth
-        src.arr_size = nd_shape.dims[nd_depth]
-        if left == 2
-            src.row_size = nd_shape.dims[nd_depth + 1]
-        else if left > 2
-            src.plane = nd_shape_from(nd_shape, nd_depth + 1)
-        src.elem_type = nd_shape.leaf_type
-        src.elem_name = nd_shape.leaf_name
-        src.bind = s.elem_recorded_pointee(src.elem_type, nd_shape.leaf_pointee, src.elem_name)
+        for_bind_row(s, src, nd_shape, nd_depth)
 
     if src.iter_kind == ForIterKind.Unsupported and iter != null
         match emit_for_header(s, iter, @mr)
             Some(hdr) =>
                 src.data_reg = hdr.reg
+                match container_rows_named(s, hdr.st.name)
+                    Some(rows) =>
+                        # A Vec or Span of arrays binds each, as a `[N][M]T` its rows.
+                        src.iter_kind = ForIterKind.HeaderReg
+                        src.type_name = hdr.st.name
+                        for_bind_row(s, src, rows, 0)
+                        return true
+                    None => pass
                 let fe: ForElem = match for_header_elem(s, hdr.st)
                     Some(found) => found
                     None =>
@@ -3151,14 +3173,14 @@ fn emit_global_scalar_elem_store(s: @&EmitterState, stmt: *Stmt, get: TypeKind, 
 
 # `a[i] = v`.
 fn emit_index_assign_stmt(s: @&EmitterState, stmt: *Stmt)
+    var rg_var: Expr = Expr { kind: ExprKind.Ident, span: stmt.span, ident: stmt.assign_target}
     if emit_through_index_assign(s, stmt)
         # `p[i] = v` through a reference or pointer.
         return
-    else if s.nd_array_name_shape(stmt.assign_target).is_some()
-        # `g[i] = v` with g multi-dimensional assigns a whole
-        # row (`g[i][j] = v` is an expression assignment, see emit_assign).
-        # copied over it (emit_nd_sub_store).
-        var rg_var: Expr = Expr { kind: ExprKind.Ident, span: stmt.span, ident: stmt.assign_target}
+    else if s.nd_array_name_shape(stmt.assign_target).is_some() or container_rows_shape(s, @rg_var).is_some()
+        # `g[i] = v` with g multi-dimensional, or a container of arrays,
+        # assigns a whole row (`g[i][j] = v` is an expression assignment, see
+        # emit_assign), copied over it.
         var rg_place: Expr = Expr { kind: ExprKind.Index, span: stmt.span, left: @rg_var, right: stmt.while_cond }
         emit_nd_stmt_row_store(s, stmt, @rg_place)
     else if s.array_ptr_named(stmt.assign_target).is_some()

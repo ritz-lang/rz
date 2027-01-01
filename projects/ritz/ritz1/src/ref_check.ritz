@@ -76,6 +76,21 @@ pub fn ref_row(a: RefTy) -> Option<RefTy>
         return Some(ref_new_array(TypeKind.Array, sh.leaf_pointee, sh.leaf_name, row.shape, 0))
     Some(ref_new_array(sh.leaf_type, sh.leaf_pointee, sh.leaf_name, null, sh.dims[sh.rank - 1]))
 
+# The `[N]..T` that an element of `b`, a Vec or Span of arrays or a pointer or
+# reference to one, is; None for any other `b`.
+fn ref_container_row(env: *RefEnv, b: RefTy) -> Option<RefTy>
+    let holds: bool = b.kind == TypeKind.Struct or (ref_is_pointer(b.kind) and b.pointee == TypeKind.Struct)
+    if not holds or not name_is_indexable(b.name)
+        return None
+    let st: *StructDef = if env.s != null then env.s.find_struct(b.name)? else sema_find_struct(env.sm, b.name)?
+    let row: *Param = nonnull(find_buffer_field(st)?.ptr_array)?
+    let shape: *ArrayShape = row.param_pointee_array_shape
+    let pointee: TypeKind = row.param_pointee_array_elem_pointee
+    if shape != null
+        return Some(ref_new_array(TypeKind.Array, pointee, row.param_type_name, shape, 0))
+    Some(ref_new_array(row.param_pointee_array_elem_type, pointee, row.param_type_name, null,
+                       row.param_pointee_array_size))
+
 pub fn ref_is_pointer(kind: TypeKind) -> bool
     if kind == TypeKind.Ptr or kind == TypeKind.Ref or kind == TypeKind.MutRef
         return true
@@ -376,6 +391,9 @@ pub fn ref_ty_in(env: *RefEnv, e: *Expr) -> Option<RefTy>
                 Some(held) => return Some(held)
                 None => pass
             var b: RefTy = ref_ty_in(env, e.left)?
+            match ref_container_row(env, b)
+                Some(row) => return Some(row)
+                None => pass
             if b.kind != TypeKind.Array and not ref_is_pointer(b.kind)
                 return None
             if e.left.kind == ExprKind.Index and ref_is_pointer(b.kind) and name_is_indexable(b.name)
@@ -826,12 +844,16 @@ pub fn rs_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
     None
 
 # The element of the instantiated `Vec$T` `v`, from its `data: *T` field: a
-# struct, or an integer its name spells.  None otherwise.
+# struct, an array, or an integer its name spells.  None otherwise.
 pub fn rs_vec_elem(sm: @&Sema, v: SemaTy) -> Option<SemaTy>
     if v.name.len <= 4 or not v.name.starts_with("Vec$")
         return None
     let vec_st: *StructDef = sema_find_struct(sm, v.name)?
     let data: *StructField = field_named(vec_st, "data")?
+    if data.ptr_array != null
+        let row: *Param = data.ptr_array
+        return Some(rs_arr(row.param_pointee_array_elem_type, row.param_type_name,
+                           row.param_pointee_array_shape))
     if data.field_type != TypeKind.Ptr or data.field_type_name.len <= 0
         return None
     if sema_find_struct(sm, data.field_type_name).is_some()
@@ -847,7 +869,10 @@ pub fn rs_loan_ty(sm: @&Sema, e: *Expr) -> Option<SemaTy>
     if e.kind == ExprKind.Index or e.kind == ExprKind.Member
         match rs_loan_ty(sm, e.left)
             Some(b) =>
-                if b.kind == TypeKind.Struct
+                if b.kind == TypeKind.Array and e.kind == ExprKind.Index
+                    if e.right == null or e.right.kind != ExprKind.Range
+                        return rs_arr_elem(b)
+                else if b.kind == TypeKind.Struct
                     if e.kind == ExprKind.Index
                         match rs_vec_elem(sm, b)
                             Some(el) => return Some(el)

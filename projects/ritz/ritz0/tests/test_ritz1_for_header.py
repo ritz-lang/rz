@@ -1165,11 +1165,6 @@ ELEMENT = "this `for` element type is not supported in ritz1"
 # Refused, not guessed at.  ritz0 runs these.  An element Vec has no struct for
 # is refused as an iterable, and one that it can't name as an element.
 REFUSED_ELEMENTS = {
-    # `Vec<[2]i32>` is `Vec$arr2_i32` (not a bare `Vec$`): its element is what's refused.
-    "array": (GVEC + MAIN + "    var v: Vec<[2]i32> = vec_new<[2]i32>()\n" + _T.format(it="v"),
-              ELEMENT),
-    "pointer_to_an_array": ("struct Vec<T>\n    data: *[2]i32\n    len: i64\n\n" + MAIN
-                            + "    var v: Vec<i32> = Vec<i32> {}\n" + _T.format(it="v"), ELEMENT),
     "pointer_to_void": ("struct Vec<T>\n    data: *void\n    len: i64\n\n" + MAIN
                         + "    var v: Vec<i32> = Vec<i32> {}\n" + _T.format(it="v"), ELEMENT),
     "pointer_to_a_pointer": (GVEC + MAIN + "    var v: Vec<**i32> = vec_new<**i32>()\n"

@@ -1048,14 +1048,91 @@ pub struct NdChain
     depth: i32
 
 # The base an index chain `e` indexes: the innermost non-index operand, or
-# an element `a[k]` of a `[K]*[N][M]T`, a plane pointer `a[k][i][j]` indexes.
+# an element `a[k]` of a `[K]*[N][M]T`, a plane pointer `a[k][i][j]` indexes,
+# or an element that is a container of arrays, `vs[k][i][j]`.
 pub fn nd_chain_base(s: @&EmitterState, e: *Expr) -> NdChain
     var depth: i32 = 0
     var base: *Expr = e
     while base.kind == ExprKind.Index and elem_plane_ptr_shape(s, base).is_none()
+        if depth > 0 and container_rows_shape(s, base).is_some()
+            break
         depth += 1
         base = base.left
     NdChain { base: base, depth: depth }
+
+# The `Vec<[N]..T>` or `Span<[N]..T>` that `e` is or points at, as the plane
+# its buffer points at: `v[i]` is a row of it and `v[i][j]` an element.  The
+# outer dimension is 0, for the count is the container's own.  None for any
+# other expression.
+pub fn container_rows_shape(s: @&EmitterState, e: *Expr) -> Option<*ArrayShape>
+    container_rows_named(s, indexed_container_name(s, e))
+
+# container_rows_shape of the Vec or Span instance `name`.
+pub fn container_rows_named(s: @&EmitterState, name: StrView) -> Option<*ArrayShape>
+    if unnamed(name) or name.eq("String")
+        return None
+    let buffer: *StructField = find_buffer_field(s.find_struct(name)?)?
+    let row: *Param = nonnull(buffer.ptr_array)?
+    let plane: *ArrayShape = emit_new<ArrayShape>(s.ir.arena)
+    plane.dims[0] = 0
+    let inner: *ArrayShape = row.param_pointee_array_shape
+    if inner == null
+        plane.rank = 2
+        plane.dims[1] = row.param_pointee_array_size
+        plane.leaf_type = row.param_pointee_array_elem_type
+        plane.leaf_pointee = row.param_pointee_array_elem_pointee
+        plane.leaf_name = row.param_type_name
+        return Some(plane)
+    if inner.rank >= MAX_ARRAY_RANK
+        return None
+    plane.rank = inner.rank + 1
+    for d in 0..inner.rank
+        plane.dims[d + 1] = inner.dims[d]
+    plane.leaf_type = inner.leaf_type
+    plane.leaf_pointee = inner.leaf_pointee
+    plane.leaf_name = inner.leaf_name
+    Some(plane)
+
+# The Vec, Span or String that `[]` on `e` indexes: what `e` is, or what it
+# points or refers to.  no_name() for anything else.
+fn indexed_container_name(s: @&EmitterState, e: *Expr) -> StrView
+    let root: *Expr = through_root(e)
+    var name: StrView = no_name()
+    match root.kind
+        ExprKind.Ident =>
+            match s.find_local_struct_name(root.ident)
+                Some(loc) =>
+                    if sees_through(loc) or (root == e and indexes_itself(loc)) or (root != e and sees_through_deref(loc))
+                        name = lv_name(loc)
+                None =>
+                    match s.find_global(root.ident)
+                        Some(g) => name = if g.var_type == TypeKind.Struct then g.type_name else g.pointee_type_name
+                        None => pass
+        ExprKind.Member =>
+            match member_field_def(s, root)
+                Some(f) =>
+                    if field_holds_indexable(f)
+                        name = f.field_type_name
+                None => pass
+        ExprKind.Call | ExprKind.Method =>
+            name = call_result_struct_name(s, root)
+            if unnamed(name)
+                match call_result_ptr_struct(s, root)
+                    Some(st) => name = st.name
+                    None => pass
+        ExprKind.Index => name = index_elem_struct_name(s, root)
+        _ => pass
+    if unnamed(name) or not name_is_indexable(name)
+        return no_name()
+    name
+
+# The buffer of `e`, a container_rows_shape base: `e.data`, or a Span's `e.ptr`.
+pub fn container_rows_field(s: @&EmitterState, e: *Expr) -> *Expr
+    let field: *Expr = emit_new<Expr>(s.ir.arena)
+    let held: StrView = if is_span_name(indexed_container_name(s, e)) then "ptr" else "data"
+    through_member(field, e, through_root(e), held)
+    expr_note_sema_ty(field, TypeKind.Ptr)
+    field
 
 # The N-D array an index chain `e` indexes; None when `e` is not such a
 # chain (base is not a local / global N-D array, or the chain is deeper than
@@ -1073,21 +1150,26 @@ pub fn nd_index_shape(s: @&EmitterState, e: *Expr) -> Option<NdIndex>
     Some(NdIndex { shape: sh, depth: chain.depth })
 
 # The shape an index chain's `base` indexes: the N-D array it names, else
-# the plane it points at (`q[i][j]`, q a plane pointer); None for neither.
+# the plane it points at (`q[i][j]`, q a plane pointer), or the one a container
+# of arrays holds (`v[i][j]`); None for none of them.
 fn nd_chain_shape(s: @&EmitterState, base: *Expr) -> Option<*ArrayShape>
     match nd_array_base_shape(s, base)
+        Some(sh) => return Some(sh)
+        None => pass
+    match plane_ptr_shape(s, base)
         Some(sh) => Some(sh)
-        None => plane_ptr_shape(s, base)
+        None => container_rows_shape(s, base)
 
-# the struct S when `e` is a full-depth index chain over an N-D
-# `[..]S` (`g[i][j]`, `s.m[i][j]`, `q[i][j]`), whose element is a `%S`
-# place; None for a row, a scalar leaf, a leaf naming no struct or
+# the struct or enum S (an Option or Result too) when `e` is a full-depth index
+# chain over an N-D `[..]S` (`g[i][j]`, `s.m[i][j]`, `q[i][j]`), whose element
+# is a `%S` place; None for a row, a scalar leaf, a leaf naming no such type or
 # anything else.
-pub fn nd_struct_leaf(s: @&EmitterState, e: *Expr) -> Option<*StructDef>
+pub fn nd_aggregate_leaf(s: @&EmitterState, e: *Expr) -> Option<StrView>
     let nd: NdIndex = nd_index_shape(s, e)?
-    if nd.depth != nd.shape.rank or nd.shape.leaf_type != TypeKind.Struct or nd.shape.leaf_name.len <= 0
+    if nd.depth != nd.shape.rank or nd.shape.leaf_type != TypeKind.Struct
         return None
-    s.find_struct(nd.shape.leaf_name)
+    let leaf: StrView = nd.shape.leaf_name
+    if s.is_elem_aggregate_name(leaf) then Some(leaf) else None
 
 # the plane `[M][N]..T` that the local `e` points at, when `e`
 # is a plane pointer (LocalVar.pointee_array_shape); None otherwise.  Not in
@@ -3304,6 +3386,14 @@ pub fn index_through(s: @&EmitterState, e: *Expr) -> Option<*LocalVar>
         chain_base = chain_base.left
     if plane_ptr_shape(s, chain_base).is_some()
         return None
+    # and so is a container of arrays.
+    let chain: NdChain = nd_chain_base(s, e)
+    if chain.depth > 0
+        match container_rows_shape(s, chain.base)
+            Some(rows) =>
+                if chain.depth <= rows.rank
+                    return None
+            None => pass
     if e.left != null and e.left.kind == ExprKind.Index
         return index_through_element(s, e.left)
     let root: *Expr = through_root(e.left)
