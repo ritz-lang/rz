@@ -77,7 +77,7 @@ AREAS = {
         # Ftruncate (77), Link (86), Utimensat (280) and Statfs (137): the
         # coreutils truncate/touch/ln/df syscalls.
         "sys_ftruncate_handler", "sys_link_handler", "sys_symlink_handler",
-        "sys_readlink_handler", "sys_lstat_handler",
+        "sys_readlink_handler", "sys_first_link_handler", "sys_lstat_handler",
         "sys_utimensat_handler", "sys_statfs_handler",
         "sys_chmod_handler", "sys_fchmod_handler",  # Chmod (0x11D), Fchmod (0x11E)
         # Unlinkat (0x11F), Symlinkat (0x120): ritzlib.confined's remove and link
@@ -434,8 +434,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
     # job); 183 with TreeMake, TreeSeal, TreeClone and TreeRemove
-    # (0xD07-0xD0A, a directory sealed, cloned and removed whole).
-    assert len(regs) == 183, regs
+    # (0xD07-0xD0A, a directory sealed, cloned and removed whole); 184 with
+    # FirstLink (0x125, the first symbolic link on a path).
+    assert len(regs) == 184, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

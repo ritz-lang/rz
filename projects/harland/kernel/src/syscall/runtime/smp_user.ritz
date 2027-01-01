@@ -94,15 +94,19 @@
 #     only for the other three opens, and Lseek's, Fcntl's and Getcwd's not
 #     at all.
 #   [smp-user] pool fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1
-#   of 5, fstat forwarded 1 of 5, close forwarded 0
+#   of 5, fstat forwarded 1 of 5, close forwarded 0, first_link forwarded
+#   4 of 10
 #     the stub's MODE_POOL_READ and MODE_POOL_WRITE. The kernel plants
 #     /home/smp-fs in the storage pool. A process on AP K Lstats it four
 #     times and a missing name beside it four times: each path's first
 #     forwards, and the BSP keeps its answer. It opens the file, Reads it
-#     four times and Fstats it four times, none forwarded, and lets a
-#     process on the BSP append to it. Its next Read forwards and returns
-#     the appended bytes, and its next Fstat forwards and has the new size.
-#     Its Close parks. Once it has exited the copy its fd held is freed.
+#     four times and Fstats it four times, none forwarded, and asks FirstLink
+#     of two missing names four times each, the first of each forwarded. A
+#     process on the BSP then appends to the file, makes a link at one name
+#     and renames a link to the other. Its next Read forwards and returns
+#     the appended bytes, its next Fstat forwards and has the new size, and
+#     its next FirstLink of each name forwards and finds the link. Its Close
+#     parks. Once it has exited the copy its fd held is freed.
 #   [smp-user] pool fs skipped: no storage pool
 #
 # isolated_core_selftest, its own boot test, runs after it
@@ -141,8 +145,8 @@ import sync.idle { cpu_is_idle }
 import mm.shm { shm_create, shm_destroy, shm_exists }
 import cap.table { cap_kernel_grant, cap_inserts_served_count }
 import cap.types {
-    CapHandle, CAP_TYPE_CHANNEL, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_RECV, CAP_RIGHT_SEND,
-    CAP_RIGHT_WRITE,
+    CapHandle, CAP_TYPE_CHANNEL, CAP_TYPE_SHM, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
+    CAP_RIGHT_READ, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_WRITE,
 }
 import proc.sched { sched_start, sched_stop, sched_moves_out_count, sched_tick_count, SCHED_HZ }
 import proc.waitset { waitset_arm, waitset_disarm }
@@ -1190,6 +1194,9 @@ const POOL_FILE: StrView = "/home/smp-fs"
 const POOL_TEXT: StrView = "sixteen bytes..."
 # The name the reader finds missing.
 const POOL_MISSING: StrView = "/home/smp-no"
+# Where the writer makes a link, and renames one to.
+const POOL_LINK: StrView = "/home/smp-ln"
+const POOL_MOVED_LINK: StrView = "/home/smp-mv"
 
 # The forwarded counts the pool test's calls may move.
 struct PoolForwards
@@ -1197,17 +1204,19 @@ struct PoolForwards
     read: u64
     fstat: u64
     close: u64
+    first_link: u64
 
 fn pool_forwards() -> Option<PoolForwards>
     Some(PoolForwards {
         lstat: fs_forwarded(Syscall.Lstat)?, read: fs_forwarded(Syscall.Read)?,
-        fstat: fs_forwarded(Syscall.Fstat)?, close: fs_forwarded(Syscall.Close)?
+        fstat: fs_forwarded(Syscall.Fstat)?, close: fs_forwarded(Syscall.Close)?,
+        first_link: fs_forwarded(Syscall.FirstLink)?
     })
 
 # The reader on AP `ap` and the writer on the BSP, run to their exits:
 # whether both saw what they should.
 fn run_pool_pair(ap: i32) -> bool
-    let whole: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let whole: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE | CAP_RIGHT_DELETE
     sched_start(proc_current_slot())
     defer sched_stop()
     let reader: u64 = match process_spawn_image_ns(stub(), MODE_POOL_READ, 0, ap, CAP_RIGHT_READ)
@@ -1249,7 +1258,8 @@ fn pool_local(ap: i32) -> bool
     let ran: bool = run_pool_pair(ap)
     reset_roles()
     let seen: bool = made_name_is_seen()
-    let removed: bool = kfs_unlink(POOL_FILE).is_ok()
+    let links_removed: bool = kfs_unlink(POOL_LINK).is_ok() and kfs_unlink(POOL_MOVED_LINK).is_ok()
+    let removed: bool = kfs_unlink(POOL_FILE).is_ok() and links_removed
     let after: PoolForwards = match pool_forwards()
         Some(counts) => counts
         None => return fail("a forwarded count did not read")
@@ -1265,14 +1275,16 @@ fn pool_local(ap: i32) -> bool
         return fail("an AP's Fstats of a pool file did not forward once, after the write")
     if after.close != before.close
         return fail("an AP's Close of a pool file was forwarded")
+    if after.first_link - before.first_link != 4
+        return fail("an AP's FirstLinks did not forward once a name, before and after the links")
     if kfs_held_bytes() != held_before
         return fail("the pool-test process left a copy of its file")
     if not removed
-        return fail("the pool test's file was not removed")
+        return fail("the pool test's file and links were not removed")
     klog("[smp-user] pool fs OK: cpu ")
     klog_dec(ap as i64)
     klog(" lstat forwarded 2 of 8, read forwarded 1 of 5, ")
-    klog("fstat forwarded 1 of 5, close forwarded 0\n")
+    klog("fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10\n")
     true
 
 # A home of its own for the lock check, and a file in it.

@@ -25,6 +25,9 @@
 #   14  what a build reads outside /bin and /share, /lib, /src and
 #       /sys/cpu/count, is in her view and takes no change
 #   15  the counters dash draws read, and take no change
+#   16  FirstLink answers inside her view alone, and is no promise: a link to
+#       bob's file swapped in after it found none is refused at the open, and
+#       its next answer has the link
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
@@ -33,15 +36,15 @@ import ritzlib.config { config_read }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_WRONLY, fd_open }
 import ritzlib.fs { chdir, is_dir, list_dir, mkdir, path_join, read_file, rename, rmdir, stat }
-import ritzlib.fs { symlink, write_file }
+import ritzlib.fs { symlink, unlink, write_file }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.harland.abi { FileKind }
+import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Bytes, Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.sys { sys_readdir }
+import ritzlib.sys { syscall4, sys_readdir }
 
 const ETC_MOUNT: u32 = 1
 const HOME_MOUNT: u32 = 4
@@ -355,6 +358,65 @@ fn check_counters() -> i32
             return 15
     0
 
+# FirstLink of `path`: 0 for no link, else the end of its name above its
+# target's length, or an errno.
+fn first_link(path: StrView) -> i64
+    var target: [256]u8
+    first_link_into(path, @target)
+
+fn first_link_into(path: StrView, out: Span<u8>) -> i64
+    syscall4(Syscall.FirstLink as i64, path.ptr as i64, path.len, out.ptr as i64, out.len)
+
+fn check_first_link() -> i32
+    for path in ["/home/bob/secret", "/home/bob", "/etc/authd/accounts"]
+        let got: i64 = first_link(path)
+        if got != -(Errno.Perm.code() as i64)
+            eprint("ns_view_child: first_link {path} answered {got}, not Perm\n")
+            return 16
+    for path in ["/home/alice/../bob/secret", "notes"]
+        let got: i64 = first_link(path)
+        if got != -(Errno.Inval.code() as i64)
+            eprint("ns_view_child: first_link {path} answered {got}, not Inval\n")
+            return 16
+    let step: i32 = check_swapped_link("/home/alice/swapped", "/home/bob/secret")
+    let _ = unlink("/home/alice/swapped")
+    let _ = unlink("/home/alice/swap_in")
+    step
+
+# The plain file `path` turns into a link to `target` between a FirstLink of
+# it and the open.
+fn check_swapped_link(path: StrView, target: StrView) -> i32
+    if writes(path, "plain", 16) != 0
+        return 16
+    let before: i64 = first_link(path)
+    if before != 0
+        eprint("ns_view_child: first_link of a plain file answered {before}\n")
+        return 16
+    match swap_in(target, path)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("ns_view_child: swap a link in: {e.message()}\n")
+            return 16
+    if refused(path, 16) != 0
+        return 16
+    let after: i64 = first_link(path)
+    if after != ((path.len << 32) | target.len)
+        eprint("ns_view_child: first_link of the swapped link answered {after}\n")
+        return 16
+    var short: [4]u8 = ['-'; 4]
+    let room: Span<u8> = @short
+    let cut: i64 = first_link_into(path, room)
+    let untouched: bool = room.as_strview().eq("----")
+    if cut != -(Errno.NameTooLong.code() as i64) or not untouched
+        eprint("ns_view_child: first_link into four bytes answered {cut}\n")
+        return 16
+    0
+
+# A link to `target` renamed over `path`.
+fn swap_in(target: StrView, path: StrView) -> Result<(), Errno>
+    symlink(target, "/home/alice/swap_in")?
+    rename("/home/alice/swap_in", path)
+
 pub fn main() -> i32
     var step: i32 = check_reads_and_writes()
     if step == 0
@@ -373,6 +435,8 @@ pub fn main() -> i32
         step = check_build_inputs()
     if step == 0
         step = check_counters()
+    if step == 0
+        step = check_first_link()
     if step != 0
         return step
     print("[ns_view_child] PASS: the session sees only its view\n")

@@ -43,13 +43,16 @@
 #
 # MODE_POOL_READ: Lstats /home/smp-fs and then /home/smp-no, which is not
 # there, four times each, opens the first, and Reads four bytes of it and
-# Fstats it four times. Then it is done (OP_DONE as role 0) and waits for
-# the writer. Its next Read must return 9 bytes, what the writer appended,
-# and its next Fstat a size of 25. It Closes the file and exits 0, or 1 at
+# Fstats it four times. It FirstLinks the missing /home/smp-ln and
+# /home/smp-mv four times each, for no link. Then it is done (OP_DONE as
+# role 0) and waits for the writer. Its next Read must return 9 bytes, what the writer appended,
+# and its next Fstat a size of 25, and FirstLink must find a link of two
+# bytes at each of the two names. It Closes the file and exits 0, or 1 at
 # the first call that did otherwise.
 #
 # MODE_POOL_WRITE: waits for the reader, appends 9 bytes to /home/smp-fs,
-# closes it, and is done (role 1). Exits 0 when the calls succeeded.
+# closes it, makes a link at /home/smp-ln and renames another to
+# /home/smp-mv, and is done (role 1). Exits 0 when the calls succeeded.
 #
 # MODE_DISPLAY: the display session's pointer path once each: FbEpoch,
 # InputPoll, InputRead into a buffer on the stack and FbPresent of one
@@ -87,7 +90,10 @@
 .equ SYS_LSEEK,           0x107
 .equ SYS_GETCWD,          0x117
 .equ SYS_FCNTL,           0x121
+.equ SYS_RENAME,          0x10C
+.equ SYS_SYMLINK,         0x119
 .equ SYS_LSTAT,           0x11B
+.equ SYS_FIRST_LINK,      0x125
 .equ SYS_CLOCK_GETTIME,   0x502
 .equ SYS_IPC_SEND,        0x301
 .equ SYS_IPC_RECV,        0x302
@@ -151,6 +157,7 @@
 .equ POOL_READ,           4
 .equ POOL_APPEND,         9
 .equ POOL_SIZE_AFTER,     25
+.equ POOL_LINK_TARGET,    2
 .equ STAT_BYTES,          128
 .equ STAT_SIZE,           8
 .equ E_NOENT,             -2
@@ -649,6 +656,12 @@ smp_user_stub_start:
     jnz .Lsmp_fs_bad
     decq %r13
     jnz .Lsmp_pool_four
+    movl $FS_N, %r13d
+.Lsmp_pool_no_link:
+    xorl %ebx, %ebx              # what each FirstLink must answer
+    call .Lsmp_pool_first_links
+    decq %r13
+    jnz .Lsmp_pool_no_link
     xorl %r13d, %r13d            # role 0
     call .Lsmp_pool_done
     call .Lsmp_pool_wait_peer
@@ -661,6 +674,8 @@ smp_user_stub_start:
     jnz .Lsmp_fs_bad
     cmpq $POOL_SIZE_AFTER, STAT_SIZE(%rbp)
     jne .Lsmp_fs_bad
+    movabsq $((POOL_PATH_LEN << 32) | POOL_LINK_TARGET), %rbx
+    call .Lsmp_pool_first_links
     call .Lsmp_pool_close
     testq %rax, %rax
     jnz .Lsmp_fs_bad
@@ -689,6 +704,23 @@ smp_user_stub_start:
     call .Lsmp_pool_close
     testq %rax, %rax
     jnz .Lsmp_pool_written
+    call .Lsmp_pool_ln
+    call .Lsmp_pool_symlink
+    testq %rax, %rax
+    jnz .Lsmp_pool_written
+    call .Lsmp_pool_tm
+    call .Lsmp_pool_symlink
+    testq %rax, %rax
+    jnz .Lsmp_pool_written
+    movq %r15, %rdi
+    movl $POOL_PATH_LEN, %esi
+    call .Lsmp_pool_mv
+    movl $SYS_RENAME, %eax
+    movq %r15, %rdx
+    movl $POOL_PATH_LEN, %r10d
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_pool_written
     xorl %r14d, %r14d
 .Lsmp_pool_written:
     call .Lsmp_pool_done
@@ -699,6 +731,51 @@ smp_user_stub_start:
     .ascii "/home/smp-fs"
 .Lsmp_pool_path_after:
     popq %r15
+    ret
+
+.Lsmp_pool_ln:                   # r15: the name a link is made at
+    call .Lsmp_pool_ln_after
+    .ascii "/home/smp-ln"
+.Lsmp_pool_ln_after:
+    popq %r15
+    ret
+
+.Lsmp_pool_mv:                   # r15: the name a link is renamed to
+    call .Lsmp_pool_mv_after
+    .ascii "/home/smp-mv"
+.Lsmp_pool_mv_after:
+    popq %r15
+    ret
+
+.Lsmp_pool_tm:                   # r15: the name that link is made at
+    call .Lsmp_pool_tm_after
+    .ascii "/home/smp-tm"
+.Lsmp_pool_tm_after:
+    popq %r15
+    ret
+
+.Lsmp_pool_first_links:          # FirstLink of both names must answer rbx
+    call .Lsmp_pool_ln
+    call .Lsmp_pool_first_link
+    call .Lsmp_pool_mv
+.Lsmp_pool_first_link:           # FirstLink of r15 must; its target at rbp
+    movl $SYS_FIRST_LINK, %eax
+    movq %r15, %rdi
+    movl $POOL_PATH_LEN, %esi
+    movq %rbp, %rdx
+    movl $STAT_BYTES, %r10d
+    syscall
+    cmpq %rbx, %rax
+    jne .Lsmp_fs_bad
+    ret
+
+.Lsmp_pool_symlink:              # a link at r15 to the first two bytes of it
+    movl $SYS_SYMLINK, %eax
+    movq %r15, %rdi
+    movl $POOL_LINK_TARGET, %esi
+    movq %r15, %rdx
+    movl $POOL_PATH_LEN, %r10d
+    syscall
     ret
 
 .Lsmp_pool_lstat:                # the path at r15, into rbp
