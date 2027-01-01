@@ -6,19 +6,23 @@
 # freshness tests date every file with set_times, so none depends on how far
 # the clock moves between two writes.
 
+import ritzlib.errno { Errno }
 import ritzlib.fmt
 import ritzlib.fs {
-    FileTime, chmod, cwd, is_dir, is_file, mkdir, mkdir_all, path_basename, path_dirname, path_join,
-    read_file, remove_dir_all, set_times, unlink, write_file
+    FileTime, chmod, cwd, discard_file, is_dir, is_file, mkdir, mkdir_all, path_basename,
+    path_dirname, path_join, read_file, remove_dir_all, set_times, unlink, write_file
 }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { json_parse }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, duration_secs, sleep_ms }
 import ritzlib.testlib { sandbox_path }
-import lib.cache { ArtifactStore }
+import lib.cache { ArtifactStore, file_sha256 }
 import lib.manifest { manifest_load }
 import lib.manifest_plan { BinList }
 import lib.manifest_types { Profile, string_at }
@@ -31,6 +35,7 @@ import src.guest_build {
 }
 import src.guest_progress { Progress, Stamps }
 import src.new { Host, Kind, Layout, NewRequest }
+import src.program_record { manifest_path }
 
 # The argv of `step` as one space-separated line.
 fn argv_line(step: @Step) -> String
@@ -1890,6 +1895,91 @@ fn test_plan_run_through_rebuilds_a_package_from_the_store() -> i32
     assert third.steps_run() == 0, "an object the store matches is not taken for new"
     assert compiles == 5, "each module compiled once"
     assert links == 2, "linked by the first two builds"
+    0
+
+# The text of the record beside a one-[[bin]] package's program, built twice
+# under `root` with fake tools: `between` gets the program's path after the
+# first build.
+[[test_helper]]
+fn record_after(root: StrView, between: fn(StrView)) -> String
+    let share: String = stub_ritzlib(root)
+    let dir: String = scaffold(root, "hello", Kind.Bin)
+    let bin: String = path_join(root, "bin")
+    let store: String = path_join(root, "cas")
+    let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    let program: StrView = plan.programs[0].as_view()
+    run_cached(@plan, @tools, store.as_view())
+    between(program)
+    run_cached(@plan, @tools, store.as_view())
+    match read_file(manifest_path(program).as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+fn leave_alone(program: StrView)
+    pass
+
+fn drop_record(program: StrView)
+    discard_file(manifest_path(program).as_view())
+
+# Remove the program, leaving the record of an earlier one.
+fn drop_program(program: StrView)
+    discard_file(program)
+    write_file(manifest_path(program).as_view(), "an earlier program's")
+
+# The record says what the program was linked from, so a tool that has only
+# the program can tell what is in it.
+[[test]]
+fn test_plan_run_through_records_each_program_beside_it() -> i32
+    let root: String = fresh_root("program_record")
+    let text: String = record_after(root.as_view(), leave_alone)
+    let linked: String = sha256_hex("linked\n")
+    let compiler: String = path_join(root.as_view(), "bin/compile")
+    let compiler_sha: Result<String, Errno> = file_sha256(compiler.as_view())
+    let main: String = path_join(root.as_view(), "hello/src/main.ritz")
+    let main_sha: Result<String, Errno> = file_sha256(main.as_view())
+    remove_dir_all(root.as_view())
+
+    match json_parse(text.as_view())
+        Ok(record) =>
+            assert record.string_field("binary_sha256").unwrap_or("").eq(linked.as_view())
+            assert record.string_field("compiler").unwrap_or("").eq("compile"), "its file name"
+            match compiler_sha
+                Ok(sha) =>
+                    assert record.string_field("compiler_hash").unwrap_or("").eq(sha.as_view())
+                Err(_) =>
+                    assert false, "the compiler reads"
+            match record.get_field("sources")
+                Some(sources) =>
+                    assert sources.array_len() == 5, "the entry's import closure"
+                    let first: String = match sources.get_index(0)
+                        Some(pair) => pair.to_string()
+                        None => string_new()
+                    var want: String = string_new()
+                    let sha: String = main_sha.unwrap_or(string_new())
+                    format_into(@&want, "[\"{main.as_view()}\", \"{sha.as_view()}\"]")
+                    assert first.eq(want.as_view()), "a source and its digest"
+                None =>
+                    assert false, "it lists sources"
+        Err(_) =>
+            assert false, "the record is JSON"
+    0
+
+# A program an earlier rz linked has none.
+[[test]]
+fn test_plan_run_through_records_a_current_program_that_has_no_record() -> i32
+    let root: String = fresh_root("program_record_missing")
+    let text: String = record_after(root.as_view(), drop_record)
+    remove_dir_all(root.as_view())
+    assert text.contains("binary_sha256"), "written by the build that relinked nothing"
+    0
+
+[[test]]
+fn test_plan_run_through_records_a_relinked_program_again() -> i32
+    let root: String = fresh_root("program_record_relinked")
+    let text: String = record_after(root.as_view(), drop_program)
+    remove_dir_all(root.as_view())
+    assert text.contains("binary_sha256"), "the earlier program's record is replaced"
     0
 
 # A second package importing the same ritzlib modules compiles only its own.

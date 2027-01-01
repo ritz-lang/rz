@@ -913,7 +913,7 @@ BUILDER_FILES = \
 	--dir $(BUILDER_AUTH):/etc/authd \
 	--layer $(SRC_LAYER_TAR)
 
-.PHONY: builder-bin builder-kernel builder-image builder print-builder-qemu
+.PHONY: builder-bin builder-kernel builder-image builder print-builder-qemu native-build
 
 builder-bin: compiler
 	COMPILER=$(COMPILER) python3 ./tools/indium_build.py stage --tier base \
@@ -958,13 +958,16 @@ $(BUILDER_STORAGE):
 
 builder-image: $(BUILDER_BOOT) $(BUILDER_STORAGE)
 
-BUILDER_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m $(BUILDER_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
+# builder_machine VOLUME,STORAGE,FORMAT,CPUS,RAM
+builder_machine = $(QEMU) $(QEMU_ACCEL) -smp $(4) -m $(5) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	$(call volume_disks,$(BUILDER_BOOT)) \
-	-drive file=$(BUILDER_STORAGE),format=qcow2,if=none,id=storage \
+	$(call volume_disks,$(1)) \
+	-drive file=$(2),format=$(3),if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
 	-device $(NET_DEV) \
 	-netdev $(NETDEV)
+BUILDER_QEMU = $(call builder_machine,$(BUILDER_BOOT),$(BUILDER_STORAGE),qcow2,4,$(BUILDER_RAM))
+NATIVE_QEMU = $(call builder_machine,$(NATIVE_BOOT),$(NATIVE_STORAGE),raw,$(NATIVE_SMP),$(NATIVE_RAM))
 
 # Boot it to the console login on this terminal (Ctrl-A x quits QEMU).
 builder: builder-image $(LIBSLIRP_SO)
@@ -975,6 +978,23 @@ builder: builder-image $(LIBSLIRP_SO)
 # it, BUILDER_STORAGE being its own copy of the disk.
 print-builder-qemu:
 	@for a in $(BUILDER_QEMU); do echo "$$a"; done
+
+# Build the rest of Indium on the builder image (docs/DISTRIBUTION.md section
+# 5.6): the guest's rz builds every package outside the base tier, and
+# NATIVE_OUT gets the whole image's programs, base and guest-built, for the
+# boot tests (OS_PROFILE=native SKIP_BUILD=1). NATIVE_STORAGE keeps the
+# guest's object cache between runs; NATIVE_ARGS=--fresh drops it.
+NATIVE_BOOT = $(BOOT_VOLUMES)/native
+NATIVE_STORAGE ?= $(BUILD_DIR)/native-storage.img
+NATIVE_OUT ?= $(REPO_ROOT)/out/ritz1/native
+NATIVE_SMP ?= $(shell n=$$(nproc); echo $$((n > 32 ? 32 : n)))
+NATIVE_RAM ?= 16G
+NATIVE_ARGS ?=
+native-build: builder-image
+	python3 ./tools/native_build.py run --storage $(NATIVE_STORAGE) --volume $(NATIVE_BOOT) \
+		--bin-dir $(BUILDER_BIN) --boot-tar $(BUILDER_BOOT_TAR) --pool $(BUILDER_POOL) \
+		--kernel $(KERNEL_ELF) --loader-dir $(dir $(BOOTLOADER)) --goliath2 $(GOLIATH2) \
+		--out $(NATIVE_OUT) $(NATIVE_ARGS) -- $(NATIVE_QEMU)
 
 # `make fde`: the encrypted data volume, with the passphrase supplied out of
 # band. FDE_PASSPHRASE_FILE must name a file outside git; tools/fde_image.py
@@ -1322,6 +1342,7 @@ help:
 	@echo "  unlock-image - Build the image and the FDE boot order's volume (-- mode=unlock)"
 	@echo "  builder-image - Build the thin builder image: the base tier's programs, the toolchain and /src/rz, booting to the login (-- mode=login)"
 	@echo "  builder     - Boot the builder image to the console login on this terminal"
+	@echo "  native-build - Build every other package on the builder image, and collect the programs in out/ritz1/native (needs KVM)"
 	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
 	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"

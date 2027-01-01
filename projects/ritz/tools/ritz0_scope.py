@@ -557,11 +557,18 @@ def _packages(repo: Path) -> list[str]:
     return sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != "ritz")
 
 
+# A manifest's path to one of its own package's modules: `lib/lonely.ritz`
+# is not the package lonely. A path that climbs out may be another's.
+_OWN_MODULE = re.compile(r'"(?![^"]*\.\.)(?!/|projects/)[^"\n]*\.ritz"')
+
+
 def _package_manifests(repo: Path, pkg: str) -> str:
+    """The text of `pkg`'s manifests that can name another package."""
     texts = []
     for p in (repo / "projects" / pkg).rglob("*.toml"):
         if p.name in MANIFESTS and "build" not in p.parts:
-            texts.append(_HASH_LINE.sub("", p.read_text(errors="replace")))
+            text = _HASH_LINE.sub("", p.read_text(errors="replace"))
+            texts.append(_OWN_MODULE.sub('""', text))
     return "\n".join(texts)
 
 
