@@ -91,9 +91,10 @@ def _deckards_checkout_check_types_long_paths_in_lines_that_fit():
     assert sorted(named) == sorted(f"/tmp/scplike/{p}" for p in want)
 
 
-# A logout as login_session.py's log_out reads it: job 3's key, the home's
-# lock and authd's end of the session, then the next prompt.
-WIPED = b"[   18.807292] [keys] job 3 ended: 1 home key(s) wiped of 1 held\r\n"
+# A logout as login_session.py's log_out reads it: job 3's key and that of
+# job 4, its account's services, the home's lock and authd's end of the session, then the next prompt.
+WIPED = (b"[   18.807292] [keys] job 3 ended: 0 home key(s) wiped of 1 held\r\n"
+         b"[   18.811430] [keys] job 4 ended: 1 home key(s) wiped of 1 held\r\n")
 ENDED = b"authd: session job 3 ended\r\n"
 LOCKED = b"[   18.900331] kfs: 1 home(s) locked\r\n"
 PROMPT_BACK = b"login: "
@@ -124,8 +125,8 @@ def _the_end_before_the_lock_passes():
 def _a_missing_lock_fails_by_its_name_and_reports_the_rest():
     back, printed = _log_out(WIPED + ENDED + PROMPT_BACK)
     assert not back, printed
-    assert "FAIL: the home locks with the last session's key" in printed, printed
-    assert "PASS: the logout wipes the home key" in printed, printed
+    assert "FAIL: the home locks with it" in printed, printed
+    assert "PASS: the key is wiped with the job of the account's services" in printed, printed
     assert "PASS: `exit` ends the session" in printed, printed
 
 
