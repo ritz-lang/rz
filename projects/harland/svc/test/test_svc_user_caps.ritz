@@ -1,0 +1,140 @@
+# Host tests for what a user service may hold (src/svc_user_caps.ritz): each
+# kind at the edge of what its account's session holds, and one step past it.
+
+import ritzlib.cap {
+    CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_DERIVE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
+    CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_RIGHT_SEND, CAP_RIGHT_WRITE,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.grants { Bundle, Grant }
+import svc_user_caps { CutFrom, SessionReach, TooWide, check_cap, check_caps }
+import svc_user_manifest { Subtree, UserCap, UserStart }
+
+const HOME_RIGHTS: u32 = (
+    CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_DERIVE | CAP_RIGHT_WRITE | CAP_RIGHT_CREATE |
+        CAP_RIGHT_DELETE
+)
+
+# aaron's reach, on a machine with a GPU and no sound.
+[[test_helper]]
+fn aarons(bundle: Bundle, start: UserStart) -> SessionReach
+    match SessionReach.of("aaron", bundle, start, true, false)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "aaron is an account name"
+            SessionReach {}
+
+fn tree(path: StrView, rights: u32) -> UserCap
+    UserCap.Namespace(Subtree { path: string_from(path), rights: rights })
+
+# Why aaron's session does not hold `cap`; empty when it does.
+[[test_helper]]
+fn refused(cap: UserCap, start: UserStart) -> String
+    let reach: SessionReach = aarons(Bundle.none(), start)
+    match check_cap(@cap, @reach)
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+# The mount of aaron's view `cap` is cut from.
+[[test_helper]]
+fn mount_root(cap: UserCap) -> String
+    let reach: SessionReach = aarons(Bundle.none(), UserStart.Login)
+    match check_cap(@cap, @reach)
+        Ok(cut) =>
+            match cut
+                Mount(i) => string_from(reach.mounts[i].root.as_view())
+                Own => string_new()
+        Err(_) => string_new()
+
+[[test]]
+fn test_the_account_store_is_never_had() -> i32
+    for path in ["/etc/authd", "/etc/authd/accounts", "/etc/skel"]
+        let at_login: String = refused(tree(path, CAP_RIGHT_READ), UserStart.Login)
+        assert at_login.as_view().contains("not in the session's view"), "hidden"
+        assert refused(tree(path, CAP_RIGHT_READ), UserStart.Boot).len() > 0, "at boot too"
+    assert mount_root(tree("/etc/authdx", CAP_RIGHT_READ)).as_view().eq("/etc"), "its neighbour is not"
+    0
+
+[[test]]
+fn test_namespace_is_cut_from_the_mount_it_is_in() -> i32
+    assert mount_root(tree("/home/aaron/web", HOME_RIGHTS)).as_view().eq("/home/aaron"), "below"
+    assert mount_root(tree("/home/aaron", HOME_RIGHTS)).as_view().eq("/home/aaron"), "the home itself"
+    assert mount_root(tree("/etc/hostname", CAP_RIGHT_READ)).as_view().eq("/etc"), "a system file"
+    0
+
+[[test]]
+fn test_namespace_outside_the_view_is_refused_by_name() -> i32
+    for path in ["/", "/home", "/home/jimmy", "/home/aaronson", "/var/lib/authd", "/run/svcd", "/sys", "/tmp"]
+        var want: String = string_new()
+        format_into(@&want, "the namespace {path}, which is not in the session's view")
+        assert refused(tree(path, CAP_RIGHT_READ), UserStart.Login).as_view().eq(want.as_view()), "outside"
+    0
+
+[[test]]
+fn test_namespace_right_the_mount_lacks_is_refused_by_name() -> i32
+    let want: StrView = "the namespace /etc with `write`, which the session does not have there"
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    assert refused(tree("/etc", rights), UserStart.Login).as_view().eq(want), "a read-only mount"
+    for right in [CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_EXECUTE]
+        assert refused(tree("/bin", right), UserStart.Login).len() > 0, "each right is checked"
+    0
+
+[[test]]
+fn test_boot_service_has_tmp_and_no_home() -> i32
+    assert refused(tree("/tmp", HOME_RIGHTS), UserStart.Boot).len() == 0, "the shared /tmp"
+    assert refused(tree("/home/aaron", CAP_RIGHT_READ), UserStart.Boot).len() > 0, "a locked home"
+    assert refused(tree("/bin", CAP_RIGHT_READ), UserStart.Boot).len() == 0, "the system"
+    0
+
+[[test]]
+fn test_channel_and_resolver_rights_are_a_sessions() -> i32
+    assert refused(UserCap.Channel(CAP_RIGHT_SEND), UserStart.Login).len() == 0, "a channel"
+    assert refused(UserCap.Resolver(CAP_RIGHT_READ), UserStart.Login).len() == 0, "a lookup"
+    assert refused(UserCap.Resolver(CAP_RIGHT_READ | CAP_RIGHT_GRANT), UserStart.Login).as_view().eq("the resolver with `serve`, which no session has"), "serving"
+    0
+
+[[test]]
+fn test_hypervisor_needs_the_accounts_grant() -> i32
+    let vm = UserCap.Hypervisor(CAP_RIGHT_CREATE)
+    let admin: SessionReach = aarons(Bundle.admin(), UserStart.Login)
+    match check_cap(@vm, @admin)
+        Ok(_) =>
+            assert false, "an administrator's bundle has no hypervisor"
+        Err(e) =>
+            assert e.describe().as_view().eq("the hypervisor capability, which the account is not granted"), "named"
+    let granted: SessionReach = aarons(Bundle.none().with(Grant.Hypervisor), UserStart.Login)
+    assert check_cap(@vm, @granted).is_ok(), "granted"
+    0
+
+[[test]]
+fn test_device_is_held_where_the_machine_has_one() -> i32
+    assert refused(UserCap.Gpu(CAP_RIGHT_WRITE), UserStart.Login).len() == 0, "it has a gpu"
+    assert refused(UserCap.Audio(CAP_RIGHT_WRITE), UserStart.Login).as_view().eq("the audio capability, which this machine does not have"), "no sound"
+    0
+
+[[test]]
+fn test_check_caps_names_the_first_too_wide() -> i32
+    var caps: Vec<UserCap> = vec_new<UserCap>()
+    caps.push(UserCap.Channel(CAP_RIGHT_SEND))
+    caps.push(tree("/home/aaron", HOME_RIGHTS))
+    let reach: SessionReach = aarons(Bundle.none(), UserStart.Login)
+    match check_caps(@caps, @reach)
+        Ok(cuts) =>
+            assert cuts.len() == 2, "one cut a cap"
+        Err(_) =>
+            assert false, "a session holds both"
+    caps.push(tree("/home/jimmy", CAP_RIGHT_READ))
+    caps.push(UserCap.Audio(CAP_RIGHT_WRITE))
+    match check_caps(@caps, @reach)
+        Ok(_) =>
+            assert false, "two are too wide"
+        Err(e) =>
+            assert e.describe().as_view().contains("/home/jimmy"), "the first"
+    0
+
+[[test]]
+fn test_reach_needs_an_account_name() -> i32
+    assert SessionReach.of("../etc", Bundle.none(), UserStart.Login, true, true).is_err(), "a path"
+    0

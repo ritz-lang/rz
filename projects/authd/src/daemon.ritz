@@ -26,7 +26,7 @@
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.cap {
     CAP_TYPE_AUDIO, CAP_TYPE_CHANNEL, CAP_TYPE_GPU, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER,
-    CAP_TYPE_WIFI, CapHandle, nth_seed_of_type, seed_of_type,
+    CAP_TYPE_WIFI, CapHandle, seed_of_type,
 }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -55,6 +55,9 @@ import lib.serve { end_undelivered, serve }
 import lib.service_life { Obeyed, Phase, TakenUp, keep_state, obey, take_up }
 import lib.session_host { DisplaySeat, SessionDevices, SessionHost }
 import lib.store { AccountStore, StoreDirs }
+import lib.roll_call { RollCall, roll_call_new }
+import lib.session_grants { LoginJob, login_job_seed }
+import lib.svcd_line { user_services_seeds }
 
 # How often a quiet service looks for sessions that have ended.
 const REAP_POLL_MS: i64 = 100
@@ -88,8 +91,8 @@ fn parse_options(args: Span<StrView>) -> Option<Options>
         i += 1
     Some(Options { store: store, run: run })
 
-# What authd starts sessions with, each found among its seeds by kind. The
-# first job is `users`; a second is the one a display's seat runs in.
+# What authd starts sessions with, each found among its seeds by kind, and
+# the jobs by what it holds on them (LoginJob).
 # What an account's bundle grants is found as each session is seeded
 # (lib/session_grants.ritz).
 struct Seeds
@@ -102,11 +105,11 @@ struct Seeds
 # authd's seeds, or the word for the one it cannot do without.
 fn find_seeds() -> Result<Seeds, StrView>
     Ok(Seeds {
-        users: held(seed_of_type(CAP_TYPE_JOB), "users job")?,
+        users: held(login_job_seed(LoginJob.Users, 0), "users job")?,
         namespace: held(seed_of_type(CAP_TYPE_NAMESPACE), "namespace")?,
         channel: held(seed_of_type(CAP_TYPE_CHANNEL), "channel")?,
         resolver: held(seed_of_type(CAP_TYPE_RESOLVER), "resolver")?,
-        seat: nth_seed_of_type(CAP_TYPE_JOB, 1),
+        seat: login_job_seed(LoginJob.Seat, 0),
     })
 
 fn held(seed: Option<CapHandle>, word: StrView) -> Result<CapHandle, StrView>
@@ -142,9 +145,12 @@ pub fn main(args: Span<StrView>) -> i32
             wifi: seed_of_type(CAP_TYPE_WIFI),
         },
         seat,
+        user_services_seeds(),
     )
     var authd: Authd<SessionHost> = authd_new<SessionHost>(host, store, Argon2Params.new())
-    var life = Life { phase: Phase.Active, run: RunDir.at(options.run), failing: false }
+    var life = Life {
+        phase: Phase.Active, run: RunDir.at(options.run), failing: false, roll: roll_call_new(),
+    }
     let start: Start = if standing_by(args) then Start.Standby else Start.Serve
     let names: ServedNames = match claim_names(start)
         Ok(n) => n
@@ -197,6 +203,7 @@ struct Life
     phase: Phase
     run: RunDir
     failing: bool               # the last keep failed: logged once, until one works
+    roll: RollCall
 
 impl Life
     # Keep `authd`'s run state, while this authd is its writer.
@@ -304,6 +311,8 @@ fn serve_forever(
             serve_clients(authd, @&clients, @&msg, life)
             reap_sessions(authd)
             life.keep(authd)
+            if authd.host().has_user_services()
+                life.roll.go_on(authd.store())
         match svcd
             Some(page) => serve_svcd(authd, @page, life)
             None => pass

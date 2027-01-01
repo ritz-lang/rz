@@ -1,0 +1,77 @@
+# svcd_propose: the package a `svc install` proposes, read from the paths it
+# names (docs/SUPERVISOR.md 21.5).
+#
+# svcd reads files its caller may not, and says what is wrong with them, so
+# it reads a caller's as a session of its account would: below a mount of
+# that session's view. One in no session that may approve an install is
+# trusted with the whole tree.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file_capped }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import binary_sig { sig_path }
+import svc_install { Package, installable }
+import svc_trust { MAX_BINARY_BYTES, MAX_SIGNATURE_BYTES }
+import svc_user_caps { SessionReach, program_mount }
+import svc_user_files { read_below }
+import svc_user_manifest { is_plain_path }
+import svcd_binary { check_package }
+
+const MANIFEST_BYTES_MAX: i64 = 65536
+
+# What of the tree a caller's files are read from.
+pub enum Reader
+    Session(SessionReach)
+    Whole
+
+# A file of a proposal that is no use, and why.
+pub struct BadFile
+    path: String
+    why: String
+
+impl BadFile
+    fn new(path: StrView, why: StrView) -> BadFile
+        BadFile { path: string_from(path), why: string_from(why) }
+
+    pub fn describe(self: @BadFile) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.path.as_view()}: {self.why.as_view()}")
+        out
+
+# The package at `manifest` and `binary`, its signature beside the binary,
+# once it is signed and can be installed. The file at fault, otherwise.
+pub fn read_package(
+    reader: @Reader, manifest: StrView, binary: StrView,
+) -> Result<Package, BadFile>
+    let text: String = reader.read(manifest, MANIFEST_BYTES_MAX)?
+    let parsed = match installable(text.as_view())
+        Ok(m) => m
+        Err(e) => return Err(BadFile.new(manifest, e.describe().as_view()))
+    let bytes: String = reader.read(binary, MAX_BINARY_BYTES)?
+    let signed: String = reader.read(sig_path(binary).as_view(), MAX_SIGNATURE_BYTES)?
+    let package = Package { manifest: parsed, text: text, binary: bytes, signed: signed }
+    match check_package(@package)
+        Ok(_) => Ok(package)
+        Err(e) => Err(BadFile.new(binary, e.describe().as_view()))
+
+impl Reader
+    fn read(self: @Reader, path: StrView, max: i64) -> Result<String, BadFile>
+        if not is_plain_path(path)
+            return Err(BadFile.new(path, "not a plain absolute path"))
+        match self
+            Session(reach) =>
+                let root: StrView = match program_mount(@reach, path)
+                    Ok(mount) => mount
+                    Err(_) => return Err(BadFile.new(path, "not in the session's view"))
+                match read_below(root, path, max)
+                    Ok(bytes) => Ok(string_from(strview_from_bytes(span_from_vec(@bytes))))
+                    Err(e) => Err(BadFile.new(path, e.describe().as_view()))
+            Whole =>
+                match read_file_capped(path, max)
+                    Ok(text) => Ok(text)
+                    Err(e) => Err(BadFile.new(path, e.message()))
