@@ -162,17 +162,23 @@ fail() { echo "FAIL: $*"; rc=1; }
 # The console carries the shell's prompt too, so a service's line may not
 # start its line.
 count() { tr -d '\r' <"$LOG" 2>/dev/null | grep -acE "$1"; }
+# count, of what the services wrote: a kernel line that landed inside one of
+# their lines is taken out of it.
+service_count() {
+    tr -d '\r' <"$LOG" 2>/dev/null \
+        | sed -zE 's/([^\n])\[ *[0-9]+\.[0-9]{6}\] [^\n]*\n/\1/g' | grep -acE "$1"
+}
 
 [ "$(count 'KERNEL PANIC|!!! EXCEPTION !!!')" -eq 0 ] || fail "kernel exception or panic"
 [ "$(count '\[fault\]')" -eq 0 ] || fail "a process faulted: $(grep -aF "[fault]" "$LOG" | head -1)"
 bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
 # Once, again up to twice when svcd left a blackout unjudged, and once more
 # when the ssh gap around a swap at speed was over (netd_edit_session.py).
-swaps=$(count '\[svcd\] passed: swap of netd to .*/build/release/netd \(rehearsed\): live from /run/svcd/bin/[0-9]+/netd, blackout')
+swaps=$(service_count '\[svcd\] passed: swap of netd to .*/build/release/netd \(rehearsed\): live from /run/svcd/bin/[0-9]+/netd, blackout')
 [ "$swaps" -ge 1 ] && [ "$swaps" -le 4 ] \
     || fail "svcd did not swap netd live, once or up to three times again, to its copy of the rehearsed build"
-[ "$(count '\[svcd\] started netd pid')" -eq 1 ] || fail "svcd did not start netd exactly once"
-[ "$(count '\[svcd\] (restarting netd|netd exited)|\[netd\] (not adopted|adopt failed)')" -eq 0 ] \
+[ "$(service_count '\[svcd\] started netd pid')" -eq 1 ] || fail "svcd did not start netd exactly once"
+[ "$(service_count '\[svcd\] (restarting netd|netd exited)|\[netd\] (not adopted|adopt failed)')" -eq 0 ] \
     || fail "netd was restarted, or did not adopt its predecessor's state"
 blackout=$(tr -d '\r' <"$LOG" 2>/dev/null | sed -nE 's/.*\[svcd\] swapped netd .*: blackout ([0-9]+) us.*/\1/p' | head -1)
 # The budget: met, missed, or not judged when no swap's CPUs ran at speed.
