@@ -1,0 +1,90 @@
+# mm.uptr uptr_still_mapped: what a parked call asks before it touches its
+# buffer again. The page tables are in g_ram,
+# reached through vmm_set_physmap_offset.
+import mm.pmm { PAGE_SIZE }
+import mm.uptr { USER_SPACE_END, uptr_still_mapped }
+import mm.vmm {
+    PTE_HUGE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, vmm_set_physmap_offset, vmm_set_walk_pml4,
+}
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+# mm/joblimit.ritz's hook mm.uptr declares: no job here has a limit.
+pub fn job_limit_end_current(at: u64)
+    pass
+
+# The four tables, a frame each, and room to align.
+const RAM_BYTES: i64 = 24576
+var g_ram: [RAM_BYTES]u8
+const PML4: u64 = 0x1000
+const PDPT: u64 = 0x2000
+const PD: u64 = 0x3000
+const PT: u64 = 0x4000
+const FRAME: u64 = 0x10_0000            # what the leaves name: never touched
+const BUF: u64 = 0x4000_0000            # PML4 entry 0, PDPT entry 1, PD entry 0
+const TABLE: u64 = PTE_PRESENT | PTE_WRITABLE | PTE_USER
+const HUGE_BYTES: u64 = 0x20_0000
+
+var g_base: u64 = 0
+
+[[test_helper]]
+fn set_entry(table: u64, index: u64, entry: u64)
+    *((g_base + table + index * 8) as *u64) = entry
+
+# Fresh tables, and two pages mapped at BUF with `flags`. The entries are
+# written here: vmm_map_page flushes a user leaf with invlpg, which faults in
+# a hosted test.
+[[test_helper]]
+fn two_pages(flags: u64)
+    g_base = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    for i in 0..RAM_BYTES
+        g_ram[i] = 0
+    vmm_set_physmap_offset(g_base)
+    vmm_set_walk_pml4(PML4)
+    set_entry(PML4, 0, PDPT | TABLE)
+    set_entry(PDPT, 1, PD | TABLE)
+    set_entry(PD, 0, PT | TABLE)
+    set_entry(PT, 0, FRAME | PTE_PRESENT | flags)
+    set_entry(PT, 1, (FRAME + PAGE_SIZE) | PTE_PRESENT | flags)
+
+[[test]]
+fn test_a_mapped_buffer_is_still_mapped() -> i32
+    two_pages(PTE_USER | PTE_WRITABLE)
+    assert uptr_still_mapped(BUF, 2 * PAGE_SIZE, true), "both pages"
+    assert uptr_still_mapped(BUF + 1, 2 * PAGE_SIZE - 1, true), "from inside the first"
+    assert uptr_still_mapped(0, 0, true), "no bytes"
+    0
+
+[[test]]
+fn test_a_buffer_with_a_page_unmapped_is_not() -> i32
+    two_pages(PTE_USER | PTE_WRITABLE)
+    set_entry(PT, 1, 0)
+    assert uptr_still_mapped(BUF, PAGE_SIZE, true), "the page that stayed"
+    assert not uptr_still_mapped(BUF, PAGE_SIZE + 1, true), "one byte in the lost page"
+    assert not uptr_still_mapped(BUF, 2 * PAGE_SIZE, false), "nor for a read of it"
+    0
+
+[[test]]
+fn test_a_read_only_buffer_is_mapped_for_reading_only() -> i32
+    two_pages(PTE_USER)
+    assert uptr_still_mapped(BUF, PAGE_SIZE, false), "to read"
+    assert not uptr_still_mapped(BUF, PAGE_SIZE, true), "to write"
+    0
+
+[[test]]
+fn test_kernel_memory_is_never_the_callers_buffer() -> i32
+    two_pages(PTE_WRITABLE)
+    assert not uptr_still_mapped(BUF, 8, false), "a kernel-only leaf"
+    assert not uptr_still_mapped(USER_SPACE_END, 2, false), "past the user half"
+    assert not uptr_still_mapped(0, 8, false), "null"
+    0
+
+[[test]]
+fn test_a_huge_page_counts_as_mapped() -> i32
+    two_pages(PTE_USER)
+    set_entry(PD, 0, FRAME | PTE_HUGE | TABLE)
+    assert uptr_still_mapped(BUF, HUGE_BYTES, true), "all of the 2 MiB page"
+    assert not uptr_still_mapped(BUF, HUGE_BYTES + 1, true), "one byte past it"
+    0

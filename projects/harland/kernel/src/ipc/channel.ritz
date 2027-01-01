@@ -1,167 +1,129 @@
 # Harland IPC - Channel Implementation
 #
-# Channels are bidirectional communication endpoints between processes.
-# Each channel has a send queue and receive queue.
+# A channel is a pair of endpoints. A message sent on one is queued on the
+# other, which receives in order. Send and receive never block: a receiver
+# parks in ShmWait with its handle listed (proc/waitset.ritz), which every
+# send and close wakes.
 #
-# Design:
-# - Channels are created in pairs (two endpoints)
-# - Each endpoint has its own queue
-# - Sending on endpoint A delivers to endpoint B's queue, and vice versa
-# - Send and receive never block; a receiver parks in ShmWait with its
-#   endpoint listed (proc/waitset.ritz), which every send and close wakes.
-#   Both run from syscalls, which enter with IF=0 (SFMASK), as the wake
-#   needs
+# Each channel is one heap allocation, reached only through a capability
+# entry that names one of its endpoints. An endpoint is open while an entry
+# names it (`refs`), and the channel is freed when both have closed; the
+# process that made it pays for it until then (ipc/quota.ritz).
+#
+# Any CPU may call it (docs/SMP_USER.md §2). An entry the caller holds keeps
+# its endpoint open, so finding a channel takes no lock; the queues and both
+# `open` flags are under the channel's leaf lock. Messages are allocated,
+# filled, copied out and freed outside it: a hold only links or unlinks. The
+# wake runs with IF=0, and IF goes back to what the caller had.
+#
+# A queued message is kernel heap, so its pages count to its sender's job
+# until it is received or dropped: a job at its memory limit can't hold more
+# by sending (proc/job.ritz).
 
-import ritzlib.span { span_from_ptr }
+import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import klog { klog, klog_dec }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno }
 import mm.heap { kalloc, kfree }
-import ipc.message { MSG_MAX_PAYLOAD, Message, MsgHeader, QueuedMessage }
+import mm.pmm { PAGE_SIZE }
+import ipc.message { Message, MSG_MAX_PAYLOAD, MsgHeader, QueuedMessage }
+import ipc.quota { quota_charge, quota_refund }
 import driver_abi.wait { EVENT_DATA, EVENT_PEER_CLOSE }
+import proc.job { JobAccount, g_jobs }
 import proc.waitset { waitset_channels_changed }
 import sync.count { HolderCount }
-
-# ============================================================================
-# Channel Constants
-# ============================================================================
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_new, spin_set_irqsave, spin_unlock }
 
 # Maximum messages that can be queued per endpoint
 pub const CHANNEL_QUEUE_MAX: u32 = 16
 
-# Maximum number of channels in the system
-pub const MAX_CHANNELS: i32 = 256
-
-# Channel states
-pub const CHAN_STATE_FREE: u8 = 0
-pub const CHAN_STATE_OPEN: u8 = 1
-pub const CHAN_STATE_CLOSED: u8 = 2
-
-# ============================================================================
-# Channel Endpoint
-# ============================================================================
-#
-# One side of a channel. Messages sent here go to the peer's queue.
-
+# One side of a channel: the messages its peer sent it, oldest first.
 pub struct ChannelEndpoint
-    # Queue of messages waiting to be received
+    channel: *Channel
+    peer: *ChannelEndpoint
     queue_head: *QueuedMessage
     queue_tail: *QueuedMessage
     queue_count: u32
-
-    # Peer endpoint (the other side of this channel)
-    peer: *ChannelEndpoint
-
-    # Capability handles naming this endpoint, across every table. The last
+    # Capability entries naming this endpoint, across every table. The last
     # one dropped closes it (channel_unref).
     refs: HolderCount
-
-    # State
-    state: u8
-    _padding: [3]u8
-
-# ============================================================================
-# Channel (pair of endpoints)
-# ============================================================================
+    open: bool
+    _padding: [7]u8
 
 pub struct Channel
-    id: u32
+    lock: SpinLock      # both endpoints' queues and `open`
+    id: u32             # 0 while no channel lives here
+    payer: u32          # who it counts to (ipc/quota.ritz)
     endpoint_a: ChannelEndpoint
     endpoint_b: ChannelEndpoint
-
-# ============================================================================
-# Channel Table
-# ============================================================================
-
-var channels: [256]Channel
-var channel_count: i32 = 0
-var next_channel_id: u32 = 1
-
-# ============================================================================
-# Channel Initialization
-# ============================================================================
-
-pub fn channel_init()
-    klog("Initializing IPC channels... ")
-
-    var i: i32 = 0
-    while i < MAX_CHANNELS
-        channels[i].id = 0
-        channels[i].endpoint_a.state = CHAN_STATE_FREE
-        channels[i].endpoint_a.queue_head = 0 as *QueuedMessage
-        channels[i].endpoint_a.queue_tail = 0 as *QueuedMessage
-        channels[i].endpoint_a.queue_count = 0
-        channels[i].endpoint_a.peer = 0 as *ChannelEndpoint
-        channels[i].endpoint_a.refs = HolderCount.none()
-
-        channels[i].endpoint_b.state = CHAN_STATE_FREE
-        channels[i].endpoint_b.queue_head = 0 as *QueuedMessage
-        channels[i].endpoint_b.queue_tail = 0 as *QueuedMessage
-        channels[i].endpoint_b.queue_count = 0
-        channels[i].endpoint_b.peer = 0 as *ChannelEndpoint
-        channels[i].endpoint_b.refs = HolderCount.none()
-        i = i + 1
-
-    channel_count = 0
-    next_channel_id = 1
-
-    klog("OK\n")
-
-# ============================================================================
-# Channel Creation
-# ============================================================================
-#
-# Creates a new channel with two endpoints.
-# Returns pointers to both endpoints. The caller gives each endpoint a
-# capability handle; the channel closes when both are dropped (channel_unref).
 
 pub struct ChannelPair
     endpoint_a: *ChannelEndpoint
     endpoint_b: *ChannelEndpoint
     channel_id: u32
 
-pub fn channel_create() -> ChannelPair
-    var result: ChannelPair
-    result.endpoint_a = 0 as *ChannelEndpoint
-    result.endpoint_b = 0 as *ChannelEndpoint
-    result.channel_id = 0
+var channel_count: i32 = 0
+var last_channel_id: u32 = 0
 
-    # Find a free channel slot
-    var i: i32 = 0
-    while i < MAX_CHANNELS
-        if channels[i].endpoint_a.state == CHAN_STATE_FREE
-            # Found a free slot
-            let chan: *Channel = @channels[i]
+# Whether a channel's lock clears IF. Off until channel_init: a hosted test
+# runs in ring 3, where cli faults.
+var g_channel_irqsave: bool = false
 
-            (*chan).id = next_channel_id
-            next_channel_id = next_channel_id + 1
+# Storage channel_install gave, used instead of the heap; empty without it.
+var g_installed: [Channel]
 
-            # Initialize endpoint A
-            (*chan).endpoint_a.state = CHAN_STATE_OPEN
-            (*chan).endpoint_a.queue_head = 0 as *QueuedMessage
-            (*chan).endpoint_a.queue_tail = 0 as *QueuedMessage
-            (*chan).endpoint_a.queue_count = 0
-            chan.endpoint_a.refs = HolderCount.none()
-            (*chan).endpoint_a.peer = @(*chan).endpoint_b
+# The kernel's channels start here: their locks clear IF from now on.
+pub fn channel_init()
+    g_channel_irqsave = true
 
-            # Initialize endpoint B
-            (*chan).endpoint_b.state = CHAN_STATE_OPEN
-            (*chan).endpoint_b.queue_head = 0 as *QueuedMessage
-            (*chan).endpoint_b.queue_tail = 0 as *QueuedMessage
-            (*chan).endpoint_b.queue_count = 0
-            chan.endpoint_b.refs = HolderCount.none()
-            (*chan).endpoint_b.peer = @(*chan).endpoint_a
+# Keep every channel in `storage` instead of the heap, a free one's id 0: a
+# host test has no kernel heap.
+pub fn channel_install(storage: [Channel])
+    g_installed = storage
 
-            channel_count = channel_count + 1
+fn channel_memory() -> *Channel
+    if g_installed.len == 0
+        return kalloc(sizeof(Channel) as u64) as *Channel
+    for i in 0..g_installed.len
+        if g_installed[i].id == 0
+            return @g_installed[i]
+    null
 
-            result.endpoint_a = @(*chan).endpoint_a
-            result.endpoint_b = @(*chan).endpoint_b
-            result.channel_id = (*chan).id
+# Give a channel's memory back. Nobody can reach it: both endpoints closed.
+fn channel_give_back(chan: *Channel)
+    chan.id = 0
+    if g_installed.len == 0
+        kfree(chan as *u8)
 
-            return result
-        i = i + 1
+fn endpoint_new(chan: *Channel, peer: *ChannelEndpoint) -> ChannelEndpoint
+    ChannelEndpoint {
+        channel: chan, peer: peer, queue_head: null, queue_tail: null, queue_count: 0,
+        refs: HolderCount.none(), open: true, _padding: [0; 7],
+    }
 
-    # No free slots
-    return result
+# A new channel that counts to process `payer` (0: the kernel), both
+# endpoints open. The caller gives each endpoint a capability entry; the
+# channel is freed once both are closed. Null endpoints when `payer` is at
+# its quota or there is no memory.
+pub fn channel_create(payer: u32) -> ChannelPair
+    let none = ChannelPair { endpoint_a: null, endpoint_b: null, channel_id: 0 }
+    if not quota_charge(payer)
+        return none
+    let chan: *Channel = channel_memory()
+    if chan == null
+        quota_refund(payer)
+        return none
+    chan.lock = spin_new()
+    spin_set_irqsave(@chan.lock, g_channel_irqsave)
+    chan.id = atomic_fetch_add(@last_channel_id, 1) +% 1
+    chan.payer = payer
+    chan.endpoint_a = endpoint_new(chan, @chan.endpoint_b)
+    chan.endpoint_b = endpoint_new(chan, @chan.endpoint_a)
+    atomic_fetch_add(@channel_count, 1)
+    ChannelPair {
+        endpoint_a: @chan.endpoint_a, endpoint_b: @chan.endpoint_b, channel_id: chan.id,
+    }
 
 # ============================================================================
 # Endpoint References
@@ -191,7 +153,7 @@ pub fn channel_open_peer(object_id: u64) -> Option<u64>
 
 # Take a reference on behalf of a capability entry that now names `endpoint`.
 pub fn channel_ref(endpoint: *ChannelEndpoint)
-    if endpoint == 0 as *ChannelEndpoint
+    if endpoint == null
         return
     endpoint.refs.up()
 
@@ -199,225 +161,243 @@ pub fn channel_ref(endpoint: *ChannelEndpoint)
 # last entry has gone (HolderCount), so a closed endpoint is never named
 # again. False then, and for no endpoint.
 pub fn channel_ref_copy(endpoint: *ChannelEndpoint) -> bool
-    endpoint != 0 as *ChannelEndpoint and endpoint.refs.up_from_held()
+    endpoint != null and endpoint.refs.up_from_held()
 
 # Drop a capability entry's reference: true for the last one, whose dropper
 # closes the endpoint (cap/table.ritz unref_endpoint). False for no
 # endpoint.
 pub fn channel_unref(endpoint: *ChannelEndpoint) -> bool
-    endpoint != 0 as *ChannelEndpoint and endpoint.refs.down()
+    endpoint != null and endpoint.refs.down()
 
 # ============================================================================
-# Queue Entries
+# Send and Receive
 # ============================================================================
 
-# Give a dequeued `entry` back to the heap with its message wiped: a message
-# can be a key or a passphrase. channel_send writes the header and
-# payload_len bytes after it, so that is all there is to wipe.
-fn queued_message_free(entry: *QueuedMessage)
+# Why a message sent on `endpoint` would not be taken now. Its lock held.
+fn send_refusal(endpoint: *ChannelEndpoint) -> Option<Errno>
+    if not endpoint.open
+        return Some(Errno.BadF)
+    if not endpoint.peer.open
+        return Some(Errno.Pipe)
+    if endpoint.peer.queue_count >= CHANNEL_QUEUE_MAX
+        return Some(Errno.Again)
+    None
+
+# A channel's queue grew or an end closed: every wait with a channel listed
+# looks again. A post under cli, as every wake is.
+fn wake_waiters()
+    let irqs_on: bool = g_channel_irqsave and interrupts_enabled()
+    if irqs_on
+        disable_interrupts()
+    waitset_channels_changed()
+    if irqs_on
+        enable_interrupts()
+
+# Pages of heap one queued message holds: a whole QueuedMessage, the 4 KiB
+# Message and its link.
+fn queued_pages() -> u64
+    (sizeof(QueuedMessage) as u64 + PAGE_SIZE - 1) / PAGE_SIZE
+
+# What one queued message counts to its sender's job, in bytes.
+pub fn channel_message_bytes() -> u64
+    queued_pages() * PAGE_SIZE
+
+# A queue entry holding `header` and the payload of `msg`, counted to
+# `account`; null when its job is at its memory limit or the heap can't hold
+# it.
+fn queued_copy(
+    header: MsgHeader, msg: *Message, sender_pid: u32, account: JobAccount,
+) -> *QueuedMessage
+    match g_jobs.charge_pages(account, queued_pages())
+        Ok(_) => pass
+        Err(_) => return null
+    let entry: *QueuedMessage = kalloc(sizeof(QueuedMessage) as u64) as *QueuedMessage
+    if entry == null
+        g_jobs.uncharge_pages(account, queued_pages())
+        return null
+    entry.account = account
+    entry.msg.header = header
+    copy_payload(@entry.msg, msg, header.payload_len)
+    entry.sender_pid = sender_pid
+    entry.next = null
+    entry
+
+# Free a queue entry nothing links any more, its message wiped, and end its
+# charge. Every entry goes this way, received, dropped or refused: a message
+# can be a key or a passphrase. queued_copy writes the header and payload_len
+# bytes after it, so that is all there is to wipe.
+fn queued_free(entry: *QueuedMessage)
+    let account: JobAccount = entry.account
     let written: i64 = sizeof(MsgHeader) + entry.msg.header.payload_len as i64
     span_from_ptr<u8>(entry as *u8, written).secure_zero()
     kfree(entry as *u8)
+    g_jobs.uncharge_pages(account, queued_pages())
 
-# ============================================================================
-# Channel Send
-# ============================================================================
-#
-# Send a message through a channel endpoint.
-# The message is queued on the peer's receive queue.
-# Returns 0 on success, negative on error: Errno.Inval for a length past
-# MSG_MAX_PAYLOAD. Nothing fails once the queue entry is allocated.
+fn copy_payload(to: *Message, from: *Message, len: u32)
+    let dst: Span<u8> = span_from_ptr<u8>(@to.payload[0], len as i64)
+    dst.copy_from(span_from_ptr<u8>(@from.payload[0], len as i64))
 
-pub fn channel_send(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32) -> i32
-    if endpoint == 0 as *ChannelEndpoint
+# Queue a copy of `msg` on `endpoint`'s peer: 0, or Inval for no endpoint or
+# a payload longer than a message holds, BadF on a closed endpoint, Pipe once
+# the peer has closed, Again while its queue is full, NoMem with no memory or
+# the sender's job (`account`) at its limit.
+pub fn channel_send(
+    endpoint: *ChannelEndpoint, msg: *Message, sender_pid: u32, account: JobAccount,
+) -> i32
+    if endpoint == null
         return Errno.Inval as i32
-
-    if (*endpoint).state != CHAN_STATE_OPEN
-        return Errno.BadF as i32
-
-    let peer: *ChannelEndpoint = (*endpoint).peer
-    if peer == 0 as *ChannelEndpoint
-        return Errno.Pipe as i32
-
-    if (*peer).state != CHAN_STATE_OPEN
-        return Errno.Pipe as i32
-
-    if (*peer).queue_count >= CHANNEL_QUEUE_MAX
-        return Errno.Again as i32
-
-    # `msg` is the sender's memory, which another process can share: the
-    # length checked here is the one copied and stored.
-    let payload_len: u32 = volatile_load(@msg.header.payload_len)
-    if payload_len as u64 > MSG_MAX_PAYLOAD
+    # `msg` is the sender's memory, which another process can share: the length
+    # checked here is the one copied, stored and later wiped (queued_free).
+    var header: MsgHeader = msg.header
+    header.payload_len = volatile_load(@msg.header.payload_len)
+    if header.payload_len as u64 > MSG_MAX_PAYLOAD
         return Errno.Inval as i32
-
-    # Allocate a queue entry: a whole QueuedMessage, the 4 KiB Message and
-    # its link. kalloc(4096) would leave next/sender_pid 16 bytes past the
-    # block, over the next heap block's header.
-    let entry: *QueuedMessage = kalloc(sizeof(QueuedMessage) as u64) as *QueuedMessage
-    if entry == 0 as *QueuedMessage
+    let chan: *Channel = endpoint.channel
+    # A sender spinning on a full queue costs no allocation.
+    let glance: SpinGuard = spin_lock(@chan.lock)
+    let refused: Option<Errno> = send_refusal(endpoint)
+    spin_unlock(@chan.lock, glance)
+    match refused
+        Some(e) => return e as i32
+        None => pass
+    let entry: *QueuedMessage = queued_copy(header, msg, sender_pid, account)
+    if entry == null
         return Errno.NoMem as i32
+    let guard: SpinGuard = spin_lock(@chan.lock)
+    let late: Option<Errno> = send_refusal(endpoint)
+    if late.is_none()
+        enqueue(endpoint.peer, entry)
+    spin_unlock(@chan.lock, guard)
+    match late
+        Some(e) =>
+            queued_free(entry)
+            return e as i32
+        None => pass
+    wake_waiters()
+    0
 
-    # Copy the message
-    (*entry).msg.header.msg_type = (*msg).header.msg_type
-    (*entry).msg.header.flags = (*msg).header.flags
-    (*entry).msg.header.seq = (*msg).header.seq
-    entry.msg.header.payload_len = payload_len
-
-    for i in 0..payload_len as i64
-        entry.msg.payload[i] = msg.payload[i]
-
-    (*entry).sender_pid = sender_pid
-    (*entry).next = 0 as *QueuedMessage
-
-    # Add to peer's queue
-    if (*peer).queue_tail == 0 as *QueuedMessage
-        (*peer).queue_head = entry
-        (*peer).queue_tail = entry
+# `entry` at the end of `to`'s queue. The channel's lock held.
+fn enqueue(to: *ChannelEndpoint, entry: *QueuedMessage)
+    if to.queue_tail == null
+        to.queue_head = entry
     else
-        (*(*peer).queue_tail).next = entry
-        (*peer).queue_tail = entry
+        to.queue_tail.next = entry
+    to.queue_tail = entry
+    to.queue_count += 1
 
-    (*peer).queue_count = (*peer).queue_count + 1
-    waitset_channels_changed()
+# The oldest message queued on `from`, unlinked, or null. The channel's lock
+# held.
+fn dequeue(from: *ChannelEndpoint) -> *QueuedMessage
+    let entry: *QueuedMessage = from.queue_head
+    if entry == null
+        return null
+    from.queue_head = entry.next
+    if from.queue_head == null
+        from.queue_tail = null
+    from.queue_count -= 1
+    entry
 
-    return 0
-
-# ============================================================================
-# Channel Receive
-# ============================================================================
-#
-# Receive a message from a channel endpoint.
-# Non-blocking: returns Errno.Again if no messages available, and
-# Errno.Pipe once the queue is empty and the peer has closed, so a server
-# polling its end sees a client leave without sending to it.
-# Returns message size on success, negative on error.
-
-# Why an endpoint with nothing queued has nothing to read: Again while the
-# peer can still send, Pipe once it has closed.
-fn empty_queue_errno(endpoint: *ChannelEndpoint) -> Errno
-    let peer: *ChannelEndpoint = (*endpoint).peer
-    if peer == 0 as *ChannelEndpoint or (*peer).state != CHAN_STATE_OPEN
-        return Errno.Pipe
-    Errno.Again
-
+# The oldest message queued on `endpoint`, copied to `msg`, and who sent it
+# to `sender_pid` (null: not asked): its payload's length. Inval for no
+# endpoint, BadF on a closed one. With nothing queued, Again while the peer
+# can still send and Pipe once it has closed, so a server polling its end
+# sees a client leave without sending to it.
 pub fn channel_recv(endpoint: *ChannelEndpoint, msg: *Message, sender_pid: *u32) -> i32
-    if endpoint == 0 as *ChannelEndpoint
+    if endpoint == null
         return Errno.Inval as i32
-
-    if (*endpoint).state != CHAN_STATE_OPEN
+    let chan: *Channel = endpoint.channel
+    let guard: SpinGuard = spin_lock(@chan.lock)
+    let open: bool = endpoint.open
+    let peer_open: bool = endpoint.peer.open
+    let entry: *QueuedMessage = if open then dequeue(endpoint) else null
+    spin_unlock(@chan.lock, guard)
+    if not open
         return Errno.BadF as i32
-
-    if (*endpoint).queue_count == 0
-        return empty_queue_errno(endpoint) as i32
-
-    # Dequeue the first message
-    let entry: *QueuedMessage = (*endpoint).queue_head
-    if entry == 0 as *QueuedMessage
-        return Errno.Again as i32
-
-    (*endpoint).queue_head = (*entry).next
-    if (*endpoint).queue_head == 0 as *QueuedMessage
-        (*endpoint).queue_tail = 0 as *QueuedMessage
-    (*endpoint).queue_count = (*endpoint).queue_count - 1
-
-    # Copy to output
-    (*msg).header.msg_type = (*entry).msg.header.msg_type
-    (*msg).header.flags = (*entry).msg.header.flags
-    (*msg).header.seq = (*entry).msg.header.seq
-    let payload_len: u32 = entry.msg.header.payload_len
-    msg.header.payload_len = payload_len
-
-    for i in 0..payload_len as i64
-        msg.payload[i] = entry.msg.payload[i]
-
-    if sender_pid != 0 as *u32
-        *sender_pid = (*entry).sender_pid
-
-    queued_message_free(entry)
-
-    return payload_len as i32
+    if entry == null
+        return if peer_open then Errno.Again as i32 else Errno.Pipe as i32
+    let len: u32 = entry.msg.header.payload_len
+    msg.header = entry.msg.header
+    copy_payload(msg, @entry.msg, len)
+    if sender_pid != null
+        *sender_pid = entry.sender_pid
+    queued_free(entry)
+    len as i32
 
 # ============================================================================
-# Channel Close
+# Close
 # ============================================================================
-#
-# Close a channel endpoint. The peer will get EPIPE on send.
 
+# Close an open endpoint: what is queued on it is dropped, the peer's next
+# send is Pipe, and the second of the two closes frees the channel, so its
+# endpoints are not to be used again. Inval for no endpoint, BadF for one
+# already closed whose peer is still open.
 pub fn channel_close(endpoint: *ChannelEndpoint) -> i32
-    if endpoint == 0 as *ChannelEndpoint
+    if endpoint == null
         return Errno.Inval as i32
-
-    if (*endpoint).state == CHAN_STATE_FREE
+    let chan: *Channel = endpoint.channel
+    let guard: SpinGuard = spin_lock(@chan.lock)
+    let was_open: bool = endpoint.open
+    endpoint.open = false
+    var entry: *QueuedMessage = endpoint.queue_head
+    endpoint.queue_head = null
+    endpoint.queue_tail = null
+    endpoint.queue_count = 0
+    let last: bool = was_open and not endpoint.peer.open
+    spin_unlock(@chan.lock, guard)
+    # Unless this was the last close, the channel is the peer's from here on.
+    if not was_open
         return Errno.BadF as i32
-
-    (*endpoint).state = CHAN_STATE_CLOSED
-
-    # Free all queued messages
-    var entry: *QueuedMessage = (*endpoint).queue_head
-    while entry != 0 as *QueuedMessage
-        let next: *QueuedMessage = (*entry).next
-        queued_message_free(entry)
+    while entry != null
+        let next: *QueuedMessage = entry.next
+        queued_free(entry)
         entry = next
-
-    (*endpoint).queue_head = 0 as *QueuedMessage
-    (*endpoint).queue_tail = 0 as *QueuedMessage
-    (*endpoint).queue_count = 0
+    if last
+        let payer: u32 = chan.payer
+        channel_give_back(chan)
+        atomic_fetch_sub(@channel_count, 1)
+        quota_refund(payer)
+        return 0
     # The peer's waiter learns the channel is closed.
-    waitset_channels_changed()
-
-    # Check if both endpoints are closed, then free the channel
-    let peer: *ChannelEndpoint = (*endpoint).peer
-    if peer != 0 as *ChannelEndpoint and (*peer).state == CHAN_STATE_CLOSED
-        # Both closed, mark as free
-        (*endpoint).state = CHAN_STATE_FREE
-        (*peer).state = CHAN_STATE_FREE
-        channel_count = channel_count - 1
-
-    return 0
+    wake_waiters()
+    0
 
 # ============================================================================
 # Channel Query
 # ============================================================================
 
-# What a wait listing endpoint object `object_id` sees (proc/waitset.ritz
-# declares it extern): EVENT_DATA while a message is queued, EVENT_PEER_CLOSE
-# once the peer has closed, 0 when quiet. A closed or freed endpoint reports
-# PEER_CLOSE: nothing more will arrive.
+# What a wait listing a handle for endpoint object `object_id` sees:
+# EVENT_DATA while a message is queued, EVENT_PEER_CLOSE once the peer has
+# closed, 0 when quiet. The caller holds an entry naming it; for no endpoint
+# (0), PEER_CLOSE: nothing more will arrive.
 pub fn channel_object_bits(object_id: u64) -> u32
     let endpoint: *ChannelEndpoint = channel_from_object(object_id)
-    if endpoint == 0 as *ChannelEndpoint or endpoint.state != CHAN_STATE_OPEN
+    if endpoint == null
         return EVENT_PEER_CLOSE
-    let data: u32 = if endpoint.queue_count > 0 then EVENT_DATA else 0
-    let peer: *ChannelEndpoint = endpoint.peer
-    if peer == 0 as *ChannelEndpoint or peer.state != CHAN_STATE_OPEN
-        return data | EVENT_PEER_CLOSE
-    data
+    let guard: SpinGuard = spin_lock(@endpoint.channel.lock)
+    let queued: bool = endpoint.queue_count > 0
+    let live: bool = endpoint.open and endpoint.peer.open
+    spin_unlock(@endpoint.channel.lock, guard)
+    let data: u32 = if queued then EVENT_DATA else 0
+    if live then data else data | EVENT_PEER_CLOSE
 
 pub fn channel_has_messages(endpoint: *ChannelEndpoint) -> bool
-    if endpoint == 0 as *ChannelEndpoint
-        return false
-    return (*endpoint).queue_count > 0
+    endpoint != null and (channel_object_bits(channel_object(endpoint)) & EVENT_DATA) != 0
 
-pub fn channel_get_queue_count(endpoint: *ChannelEndpoint) -> u32
-    if endpoint == 0 as *ChannelEndpoint
-        return 0
-    return (*endpoint).queue_count
-
+# Whether `endpoint` is open: only for one whose channel is not freed, so an
+# end somebody holds or the closed peer of one.
 pub fn channel_is_open(endpoint: *ChannelEndpoint) -> bool
-    if endpoint == 0 as *ChannelEndpoint
+    if endpoint == null
         return false
-    return (*endpoint).state == CHAN_STATE_OPEN
+    let guard: SpinGuard = spin_lock(@endpoint.channel.lock)
+    let open: bool = endpoint.open
+    spin_unlock(@endpoint.channel.lock, guard)
+    open
 
 # Channels created and not yet freed (/sys/pool/channels).
 pub fn channels_open() -> i32
-    channel_count
-
-# ============================================================================
-# Debug
-# ============================================================================
+    atomic_load(@channel_count)
 
 pub fn channel_debug_print()
     klog("IPC Channels: ")
-    klog_dec(channel_count as i64)
+    klog_dec(channels_open() as i64)
     klog(" active\n")

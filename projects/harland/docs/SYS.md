@@ -70,7 +70,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/pool/jobs` | File | PoolJobs | jobs live or ending, the root job included, and the most there can be |
 | `/sys/pool/exchanges` | File | PoolExchanges | app exchanges whose app still holds its handle, and the most there can be |
 | `/sys/pool/shm` | File | PoolShm | shared memory objects in use, and the most there can be |
-| `/sys/pool/channels` | File | PoolChannels | IPC channels open, and the most there can be |
+| `/sys/pool/channels` | File | PoolChannels | IPC channels open, and every process's quota of them together |
 | `/sys/pci` | Dir | Dir | one directory per device, named by PCI address |
 | `/sys/pci/<addr>` | Dir | Dir | a device's files: vendor, device, class, driver, irq |
 | `/sys/pci/<addr>/vendor` | File | PciVendor | the vendor ID, hexadecimal |
