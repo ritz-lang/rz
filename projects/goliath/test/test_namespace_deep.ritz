@@ -1,0 +1,200 @@
+# A tree as deep as a path can name, on a stack four times a kernel call's:
+# every operation that walks the tree, frees it or names it by content does so
+# in stack that does not grow with the tree's depth.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.process { RlimitKind }
+import ritzlib.result
+import ritzlib.option
+import goliath.blob_id { BlobId }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_put, memory_store_count, memory_store_free
+}
+import goliath.dir_entry { NsEntry, dir_entry_dir, dir_entry_file }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, NsStat, namespace_new, namespace_put_dir, namespace_replace_root,
+    namespace_unhold, namespace_hold, namespace_root, namespace_stat, namespace_link,
+    namespace_delete, namespace_write_at, namespace_read, namespace_name_of, NameOfError,
+    namespace_recount, namespace_max_modified, namespace_seal
+}
+import goliath.error { ErrorCode }
+
+const STACK_BYTES: i64 = 262144
+
+# The directories above "/d/d/.../g": its path is 4094 bytes, and a path may
+# be 4096.
+const DEEPEST: i64 = 2046
+const DEEP_PATH_LEN: i64 = 2 * DEEPEST + 2
+const PATH_ROOM: i64 = 4096
+
+const FILE: u64 = 7
+const BOTTOM_MODIFIED: u64 = 900
+
+# Directory blob `entries`; the caller's references to what it names go to it.
+fn put_taking(ns: @&Namespace, entries: [NsEntry]) -> BlobId
+    let id: BlobId = namespace_put_dir(ns, entries)
+    for i in 0..entries.len
+        namespace_unhold(ns, @entries[i].blob_id)
+    id
+
+fn linked_entry(ns: @&Namespace, name: StrView, modified: u64) -> NsEntry
+    let text: StrView = "one"
+    let blob: BlobId = memory_store_put(ns.store, text.ptr, text.len as u64)
+    var entry: NsEntry = dir_entry_file(name, @blob, text.len as u64)
+    entry.metadata.file = FILE
+    entry.metadata.links = 2
+    entry.metadata.modified = modified
+    entry
+
+# Make `ns` a chain of DEEPEST directories "d" with the file "g" in the last,
+# which "/f" names too, and hold every later call to STACK_BYTES of stack.
+[[test_helper]]
+fn deepen(ns: @&Namespace)
+    let bottom: [1]NsEntry = [linked_entry(ns, "g", BOTTOM_MODIFIED)]
+    var child: BlobId = put_taking(ns, @bottom)
+    for _ in 1..DEEPEST
+        let above: [1]NsEntry = [dir_entry_dir("d", @child)]
+        child = put_taking(ns, @above)
+    let top: [2]NsEntry = [dir_entry_dir("d", @child), linked_entry(ns, "f", 1)]
+    namespace_replace_root(ns, put_taking(ns, @top))
+    assert RlimitKind.Stack.set_both(STACK_BYTES).is_ok(), "the stack is limited"
+
+# The stat of `path`; fails the calling test when it is missing.
+[[test_helper]]
+fn stat_of(ns: *Namespace, path: StrView) -> NsStat
+    match namespace_stat(ns, path)
+        Ok(st) => st
+        Err(_) =>
+            assert false, "the path is there"
+            unreachable("the assert stops the test")
+
+# The path of "g", "/d/d/.../g", in `room`.
+fn deep_path(room: @&Vec<u8>) -> StrView
+    for i in 0..DEEPEST
+        room[2 * i] = '/'
+        room[2 * i + 1] = 'd'
+    room[DEEP_PATH_LEN - 2] = '/'
+    room[DEEP_PATH_LEN - 1] = 'g'
+    room.as_view().take(DEEP_PATH_LEN)
+
+[[test]]
+fn test_stat_of_a_linked_file_beside_a_deep_chain() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    assert stat_of(@ns, "/f").links == 2, "both names are counted"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_write_reaches_the_name_at_the_bottom() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    var room: Vec<u8> = vec_zeroed<u8>(PATH_ROOM)
+    let bottom: StrView = deep_path(@&room)
+    let data: Span<u8> = span_from_strview("two!")
+    assert namespace_write_at(@ns, "/f", @data, 5) == ErrorCode.Ok
+    assert namespace_read(@ns, bottom).as_strview().eq("two!"), "the other name reads the write"
+    assert stat_of(@ns, bottom).links == 2, "a write adds no name"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_link_and_unlink_count_the_name_at_the_bottom() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    var room: Vec<u8> = vec_zeroed<u8>(PATH_ROOM)
+    let bottom: StrView = deep_path(@&room)
+    assert namespace_link(@ns, "/f", "/h").is_ok()
+    assert stat_of(@ns, bottom).links == 3, "a link adds one"
+    assert namespace_delete(@ns, "/f") == ErrorCode.Ok
+    assert stat_of(@ns, bottom).links == 2, "an unlink drops one"
+    memory_store_free(@store)
+    0
+
+# The first identity a tree hands out is past every one already in it.
+[[test]]
+fn test_a_new_identity_is_past_the_deep_ones() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    let data: Span<u8> = span_from_strview("x")
+    assert namespace_write_at(@ns, "/x", @data, 1) == ErrorCode.Ok
+    match namespace_link(@ns, "/x", "/y")
+        Ok(file) => assert file == FILE + 1
+        Err(_) => assert false, "the link is made"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_name_of_gives_the_deep_name() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    assert namespace_delete(@ns, "/f") == ErrorCode.Ok
+    var expected: Vec<u8> = vec_zeroed<u8>(PATH_ROOM)
+    var room: Vec<u8> = vec_zeroed<u8>(PATH_ROOM)
+    match namespace_name_of(@ns, FILE, span_from_vec<u8>(@room))
+        Ok(name) => assert name.eq(deep_path(@&expected)), "the name at the bottom"
+        Err(_) => assert false, "the file has a name that fits"
+    match namespace_name_of(@ns, FILE, span_from_vec<u8>(@room).slice(0, DEEP_PATH_LEN - 1))
+        Ok(_) => assert false, "one byte short does not fit"
+        Err(why) => assert why == NameOfError.TooLong
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_max_modified_sees_the_bottom() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    assert namespace_max_modified(@ns) == BOTTOM_MODIFIED
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_recount_marks_the_bottom() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    let stored: i32 = memory_store_count(@store)
+    assert namespace_recount(@ns) == 0, "the tree is whole"
+    assert memory_store_count(@store) == stored, "and all of it is reached"
+    memory_store_free(@store)
+    0
+
+# A held directory outlives the edits below it, so the last hold frees a
+# chain of copies as deep as the edit was.
+[[test]]
+fn test_the_last_hold_frees_a_deep_chain() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    var room: Vec<u8> = vec_zeroed<u8>(PATH_ROOM)
+    let bottom: StrView = deep_path(@&room)
+    let stored: i32 = memory_store_count(@store)
+    var held: BlobId = namespace_root(@ns)
+    assert namespace_hold(@ns, @held)
+    assert namespace_delete(@ns, bottom) == ErrorCode.Ok
+    assert memory_store_count(@store) > stored + DEEPEST as i32, "every directory was copied"
+    namespace_unhold(@ns, @held)
+    assert memory_store_count(@store) == stored, "and every old one freed"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_seal_names_the_bottom_by_its_content() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    deepen(@&ns)
+    assert namespace_seal(@&ns) == ErrorCode.Ok
+    for slot in 0..store.capacity
+        assert not store.slot_draft(slot), "no draft is left"
+    assert stat_of(@ns, "/f").links == 2
+    memory_store_free(@store)
+    0

@@ -1,0 +1,88 @@
+# deep_tree_test: a chain of 600 directories in /tmp,
+# with a file linked at the top and the bottom. Every call that walks the RAM
+# tree or frees part of it does so on a kernel stack far smaller than the
+# chain would need at a frame a level: if one overruns it, the kernel dies
+# and this program never prints.
+#
+# Steps, each exit code naming the one that failed:
+#   1     make the chain
+#   2-3   link a file to its bottom; both names count two links
+#   4     a write through one name reads through the other
+#   5     a directory fd at the top, a file made at the bottom, the fd closed:
+#         the close frees the copies the create left the fd
+#   6     unlink the top name; the bottom one counts one link
+#   7     remove the chain
+
+import ritzlib.fd { Fd, fd_open, O_RDONLY }
+import ritzlib.fs { hard_link, mkdir, read_file, rmdir, stat, unlink, write_file }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+const DIR_MODE: i32 = 493
+const TOP: StrView = "/tmp/deep"
+const FILE: StrView = "/tmp/deep_file"
+# At a 100-byte frame a level, near the whole of a 64 KiB kernel stack.
+const LEVELS: i64 = 600
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[deep_tree_test] FAIL step {step}: {what}\n")
+    step
+
+# Whether `path` is there with `links` names.
+fn has_links(path: StrView, links: u64) -> bool
+    match stat(path)
+        Ok(st) => st.links == links
+        Err(_) => false
+
+fn write(path: StrView, text: StrView) -> bool
+    write_file(path, text).is_ok()
+
+fn reads(path: StrView, text: StrView) -> bool
+    match read_file(path)
+        Ok(held) => held.eq(text)
+        Err(_) => false
+
+pub fn main() -> i32
+    var path: String = string_from(TOP)
+    if mkdir(path.as_view(), DIR_MODE).is_err()
+        return fail(1, "mkdir of the top")
+    for _ in 0..LEVELS
+        path.push_str("/d")
+        if mkdir(path.as_view(), DIR_MODE).is_err()
+            return fail(1, "mkdir in the chain")
+
+    var bottom: String = path.clone()
+    bottom.push_str("/f")
+    if not write(FILE, "one") or hard_link(FILE, bottom.as_view()).is_err()
+        return fail(2, "link to the bottom")
+    if not has_links(FILE, 2) or not has_links(bottom.as_view(), 2)
+        return fail(3, "a linked file does not count two names")
+
+    if not write(FILE, "two") or not reads(bottom.as_view(), "two")
+        return fail(4, "the bottom name does not read the write")
+
+    var held: Fd = match fd_open(TOP, O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return fail(5, "open of the top directory")
+    var made: String = path.clone()
+    made.push_str("/g")
+    let wrote: bool = write(made.as_view(), "x")
+    held.close_quiet()
+    if not wrote or unlink(made.as_view()).is_err()
+        return fail(5, "a file made at the bottom under a held directory")
+
+    if unlink(FILE).is_err() or not has_links(bottom.as_view(), 1)
+        return fail(6, "the bottom name does not count one link")
+
+    if unlink(bottom.as_view()).is_err()
+        return fail(7, "unlink of the bottom name")
+    for _ in 0..LEVELS
+        if rmdir(path.as_view()).is_err()
+            return fail(7, "rmdir in the chain")
+        path.remove_range(path.len() - 2, path.len())
+    if rmdir(TOP).is_err()
+        return fail(7, "rmdir of the top")
+    print("[deep_tree_test] PASS: {LEVELS} directories deep\n")
+    0

@@ -72,8 +72,9 @@ struct BlobEntry
     draft: bool
     # Bytes allocated for `bytes`: a draft keeps room to grow
     room: i64
-    # For a free slot, the next free one (NO_SLOT ends the list)
-    next_free: i32
+    # For a free slot, the next free one; for a blob set aside, the next one
+    # set aside (NO_SLOT ends either list)
+    next: i32
     disk: DiskState
     # The index of a directory blob's names, freed with the blob
     names: Option<DirIndex>
@@ -103,6 +104,8 @@ pub struct MemoryBlobStore
     draft_next: u64
     # The first free slot, or NO_SLOT
     free_head: i32
+    # The blob set aside last (set_aside), or NO_SLOT
+    aside_head: i32
     # Bytes memory_store_put has hashed
     hashed: u64
     # Which copy on disk the Saved blobs are in: a tag the saver chooses
@@ -247,7 +250,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).borrowed = false
         (*entry).draft = false
         (*entry).room = 0
-        (*entry).next_free = NO_SLOT
+        (*entry).next = NO_SLOT
         (*entry).disk = DiskState.Unsaved
         (*entry).names = None
         i = i + 1
@@ -255,7 +258,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
 
 # Put slot `slot` on the free list.
 fn free_slot(store: *MemoryBlobStore, slot: i32)
-    (*(store.entries + slot)).next_free = store.free_head
+    (*(store.entries + slot)).next = store.free_head
     store.free_head = slot
 
 # Put the unused slots `first`..`end` on the free list, the lowest first off it.
@@ -271,7 +274,7 @@ fn take_slot(store: *MemoryBlobStore) -> i32
     if store.free_head == NO_SLOT and store_grow(store) == null
         return NO_SLOT
     let slot: i32 = store.free_head
-    store.free_head = (*(store.entries + slot)).next_free
+    store.free_head = (*(store.entries + slot)).next
     slot
 
 # Double the entry array (and its index). The first new (free) slot, or null
@@ -321,6 +324,7 @@ pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
         synced: 0,
         draft_next: 0,
         free_head: NO_SLOT,
+        aside_head: NO_SLOT,
         hashed: 0
     }
     let entries: *BlobEntry = entries_alloc(@store.alloc, STORE_INITIAL_CAPACITY)
@@ -583,6 +587,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
     (*store).capacity = 0
     (*store).index_capacity = 0
     (*store).free_head = NO_SLOT
+    store.aside_head = NO_SLOT
     (*store).count = 0
     (*store).total_size = 0
     store.borrowed_size = 0
@@ -653,6 +658,38 @@ pub fn memory_store_slot_data(store: *MemoryBlobStore, slot: i32) -> *u8
 
 pub fn memory_store_slot_size(store: *MemoryBlobStore, slot: i32) -> u64
     (*((*store).entries + slot)).bytes.len as u64
+
+impl MemoryBlobStore
+    # Whether slot `slot` holds a directory blob (memory_store_hold_children)
+    pub fn slot_directory(self: @MemoryBlobStore, slot: i32) -> bool
+        let entry: *BlobEntry = self.entries + slot
+        entry.refs > 0 and entry.holds_children
+
+# ============================================================================
+# Blobs set aside
+# ============================================================================
+#
+# A list of blobs still to be dealt with, threaded through the blobs
+# themselves: a walk that frees or marks a tree keeps its place here, so it
+# needs no memory and can't fail, however deep the tree is.
+
+impl MemoryBlobStore
+    # Set the stored blob `id` aside until take_aside gives it back. It must
+    # not be set aside already, nor freed meanwhile.
+    pub fn set_aside(self: @&MemoryBlobStore, id: @BlobId)
+        let slot: i32 = index_lookup(self, id, null)
+        if slot == NO_SLOT
+            return
+        (self.entries + slot).next = self.aside_head
+        self.aside_head = slot
+
+    # The blob set aside last, no longer so: None when there is none.
+    pub fn take_aside(self: @&MemoryBlobStore) -> Option<BlobId>
+        if self.aside_head == NO_SLOT
+            return None
+        let entry: *BlobEntry = self.entries + self.aside_head
+        self.aside_head = entry.next
+        Some(blob_id_copy(@entry.id))
 
 # ============================================================================
 # Disk state (goliath.block_store's saves)

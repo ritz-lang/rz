@@ -6615,8 +6615,8 @@ polls), `None` has no deadline, `Ok(Some(signal))` when one is pending,
 first. `s.signalfd(flags) -> Result<Fd, Errno>` (`SIGNALFD_NONBLOCK`,
 `SIGNALFD_CLOEXEC`) reads the blocked signals as an Fd. Linux.
 
-**RlimitKind** is one resource: `Cpu` (seconds), `Core` and `AddressSpace`
-(bytes).
+**RlimitKind** is one resource: `Cpu` (seconds), `Stack` (the main
+thread's), `Core` and `AddressSpace` (bytes).
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

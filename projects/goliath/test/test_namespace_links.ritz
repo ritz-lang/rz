@@ -6,18 +6,27 @@ import ritzlib.strview { StrView }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.result
 import ritzlib.option
-import goliath.blob_store { MemoryBlobStore, memory_store_free }
-import goliath.hosted { memory_store_new }
+import ritzlib.memory { Allocator }
+import ritzlib.gvec { Vec, vec_with_cap }
+import goliath.alloc { allocator_alloc, allocator_free }
+import goliath.blob_id { BlobId, blob_id_eq }
+import goliath.dir_entry { NsEntry, dir_entry_file }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_count, memory_store_free, memory_store_new_in, memory_store_put
+}
+import goliath.hosted { hosted_allocator, memory_store_new }
 import goliath.namespace {
     Namespace, NsStat, namespace_new, namespace_read, namespace_write_at, namespace_write_mode,
     namespace_mkdir, namespace_chmod, namespace_link, namespace_copy_entry, namespace_delete,
     namespace_stat, namespace_name_of, NameOfError, namespace_fork, namespace_adopt,
-    namespace_symlink
+    namespace_symlink, namespace_drop, namespace_exists, namespace_put_dir, namespace_replace_root,
+    namespace_unhold, namespace_seal, namespace_root, MAX_LINKS
 }
 import goliath.error { ErrorCode }
 
 const UNNAMED: StrView = "<unnamed>"
 const TOO_LONG: StrView = "<too long>"
+const NO_MEMORY: StrView = "<no memory>"
 
 # The name namespace_name_of gives `file` in `out`, or a word for why it
 # gives none.
@@ -28,6 +37,7 @@ fn name_or_why(ns: *Namespace, file: u64, out: [u8]) -> StrView
             match why
                 Unnamed => UNNAMED
                 TooLong => TOO_LONG
+                NoMemory => NO_MEMORY
 
 const MODE_0644: u32 = 420
 const MODE_0600: u32 = 384
@@ -181,6 +191,8 @@ fn test_rename_keeps_the_file() -> i32
     assert stat_of(@ns, "/c").file == file
     assert write(@ns, "/c", "moved", 20) == ErrorCode.Ok
     assert reads(@ns, "/a", "moved"), "the renamed name is still the file"
+    assert stat_of(@ns, "/a").links == 2, "a rename adds and drops one name"
+    assert stat_of(@ns, "/c").links == 2
     memory_store_free(@store)
     0
 
@@ -282,5 +294,236 @@ fn test_link_refusals_are_unchanged() -> i32
             assert e == ErrorCode.NotFound
     assert stat_of(@ns, "/a").links == 1, "a refused link adds no name"
     assert stat_of(@ns, "/a").file == 0, "and gives no identity"
+    memory_store_free(@store)
+    0
+
+# A name of one linked file put over a name of another moves the count of
+# both, and over a name of its own file the count of neither.
+[[test]]
+fn test_rename_over_another_linked_file_counts_both() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "a", 10) == ErrorCode.Ok
+    assert write(@ns, "/x", "x", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/b")
+    linked(@ns, "/x", "/y")
+    assert namespace_copy_entry(@ns, "/a", "/y").is_ok()
+    assert stat_of(@ns, "/b").links == 3, "the file that gained a name"
+    assert stat_of(@ns, "/y").links == 3
+    assert stat_of(@ns, "/x").links == 1, "the file that lost one"
+    assert namespace_copy_entry(@ns, "/a", "/b").is_ok()
+    assert stat_of(@ns, "/b").links == 3, "a name over its own file's"
+    assert stat_of(@ns, "/y").links == 3
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_write_over_a_linked_symbolic_link_drops_its_name() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_symlink(@ns, "/s", "target", 10) == ErrorCode.Ok
+    linked(@ns, "/s", "/t")
+    assert write(@ns, "/t", "a file", 20) == ErrorCode.Ok
+    assert stat_of(@ns, "/s").links == 1
+    assert stat_of(@ns, "/t").links == 1
+    assert stat_of(@ns, "/t").file == 0, "the new file is no link of it"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_fork_counts_its_own_names() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/d/b")
+    let stored: i32 = memory_store_count(@store)
+    var fork: Namespace = namespace_fork(@ns)
+    linked(@fork, "/a", "/c")
+    assert stat_of(@fork, "/d/b").links == 3
+    assert stat_of(@ns, "/d/b").links == 2, "the live tree is untouched"
+    namespace_drop(@fork)
+    assert memory_store_count(@store) == stored, "the fork's directories are freed"
+    memory_store_free(@store)
+    0
+
+# A change refused after the counts were raised puts them back.
+[[test]]
+fn test_a_refused_link_leaves_the_count() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/b")
+    match namespace_link(@ns, "/a", "/gone/c")
+        Ok(_) => assert false, "a missing directory is refused"
+        Err(e) => assert e == ErrorCode.NotFound
+    assert stat_of(@ns, "/a").links == 2
+    assert stat_of(@ns, "/b").links == 2
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_file_with_the_most_names_takes_no_more() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let text: StrView = "x"
+    var blob: BlobId = memory_store_put(@store, text.ptr, text.len as u64)
+    var entries: Vec<NsEntry> = vec_with_cap<NsEntry>(MAX_LINKS as i64)
+    for i in 0..MAX_LINKS
+        var digits: [5]u8 = [0; 5]
+        var rest: u32 = i
+        for d in 0..5
+            digits[d] = '0' + (rest % 10) as u8
+            rest = rest / 10
+        let name: [u8] = @digits
+        var entry: NsEntry = dir_entry_file(name.as_strview(), @blob, 1)
+        entry.metadata.file = 1
+        entry.metadata.links = MAX_LINKS as u16
+        entries.push(entry)
+    let full: BlobId = namespace_put_dir(@&ns, @entries)
+    namespace_replace_root(@&ns, full)
+    namespace_unhold(@ns, @blob)
+    match namespace_link(@ns, "/00000", "/more")
+        Ok(_) => assert false, "one name too many"
+        Err(e) => assert e == ErrorCode.TooManyLinks
+    assert not namespace_exists(@ns, "/more")
+    assert stat_of(@ns, "/00000").links == MAX_LINKS
+    assert namespace_delete(@ns, "/00000") == ErrorCode.Ok
+    assert namespace_link(@ns, "/10000", "/more").is_ok(), "one went, so one may come"
+    memory_store_free(@store)
+    0
+
+var g_calls_left: i64 = 0
+var g_heap: Allocator
+
+fn rationed_alloc(ctx: *u8, len: i64) -> *u8
+    if g_calls_left == 0
+        return null
+    g_calls_left -= 1
+    allocator_alloc(@g_heap, len)
+
+fn rationed_free(ctx: *u8, p: *u8, len: i64) -> i32
+    allocator_free(@g_heap, p, len)
+    0
+
+const PLENTY: i64 = 1 << 30
+
+# A store whose allocator refuses once g_calls_left runs out: PLENTY now.
+fn rationed_store() -> MemoryBlobStore
+    g_heap = hosted_allocator()
+    g_calls_left = PLENTY
+    memory_store_new_in(Allocator { ctx: null, alloc: rationed_alloc, free: rationed_free })
+
+const ALLOCATIONS_TRIED: i64 = 40
+
+enum LinkedOp
+    Link
+    Unlink
+    Write
+    FirstLink
+
+fn run_op(ns: *Namespace, op: LinkedOp) -> ErrorCode
+    match op
+        Link => code_of(namespace_link(ns, "/a", "/d/e/c"))
+        Unlink => namespace_delete(ns, "/d/e/b")
+        Write => write(ns, "/a", "two", 20)
+        FirstLink => code_of(namespace_link(ns, "/lone", "/d/e/c"))
+
+fn code_of(r: Result<u64, ErrorCode>) -> ErrorCode
+    match r
+        Ok(_) => ErrorCode.Ok
+        Err(e) => e
+
+# Each change to a linked file, run with its every allocation failing in
+# turn: refused as OutOfMemory, with each name's bytes and count as they
+# were, or done. `ns` shares its directories with a fork, so each is copied.
+[[test]]
+fn test_a_linked_change_is_all_or_nothing_out_of_memory() -> i32
+    let ops: [4]LinkedOp = [LinkedOp.Link, LinkedOp.Unlink, LinkedOp.Write, LinkedOp.FirstLink]
+    for op in ops
+        var refused: i64 = 0
+        for allowed in 0..ALLOCATIONS_TRIED
+            var store: MemoryBlobStore = rationed_store()
+            var ns: Namespace = namespace_new(@store)
+            assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+            assert namespace_mkdir(@ns, "/d/e") == ErrorCode.Ok
+            assert write(@ns, "/lone", "alone", 10) == ErrorCode.Ok
+            assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+            linked(@ns, "/a", "/d/e/b")
+            var fork: Namespace = namespace_fork(@ns)
+            g_calls_left = allowed
+            let code: ErrorCode = run_op(@ns, op)
+            g_calls_left = PLENTY
+            if code != ErrorCode.Ok
+                refused += 1
+                assert code == ErrorCode.OutOfMemory
+                assert reads(@ns, "/a", "one"), "the bytes are as they were"
+                assert reads(@ns, "/d/e/b", "one")
+                assert stat_of(@ns, "/a").links == 2, "and the counts"
+                assert stat_of(@ns, "/d/e/b").links == 2
+                assert stat_of(@ns, "/lone").links == 1
+                assert not namespace_exists(@ns, "/d/e/c"), "no name was added"
+            assert stat_of(@fork, "/d/e/b").links == 2, "the fork is untouched"
+            assert reads(@fork, "/a", "one")
+            memory_store_free(@store)
+        assert 0 < refused < ALLOCATIONS_TRIED, "some runs fail and some succeed"
+    0
+
+# A seal that runs out of memory part way leaves every path reading as it
+# did, and the next one names the tree as if the first had not been.
+[[test]]
+fn test_a_seal_cut_short_is_finished_by_the_next() -> i32
+    var refused: i64 = 0
+    var whole: Option<BlobId> = None
+    for tried in 0..ALLOCATIONS_TRIED
+        var store: MemoryBlobStore = rationed_store()
+        var ns: Namespace = namespace_new(@store)
+        assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+        assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+        linked(@ns, "/a", "/d/b")
+        g_calls_left = ALLOCATIONS_TRIED - 1 - tried
+        let code: ErrorCode = namespace_seal(@&ns)
+        g_calls_left = PLENTY
+        if code != ErrorCode.Ok
+            refused += 1
+            assert code == ErrorCode.OutOfMemory
+        assert reads(@ns, "/d/b", "one")
+        assert stat_of(@ns, "/d/b").links == 2
+        assert namespace_seal(@&ns) == ErrorCode.Ok
+        let root: BlobId = namespace_root(@ns)
+        match whole
+            Some(first) => assert blob_id_eq(@first, @root), "the same tree, the same root"
+            None => whole = Some(root)
+        assert memory_store_count(@store) == 3, "two directories and one file"
+        memory_store_free(@store)
+    assert 0 < refused < ALLOCATIONS_TRIED, "some runs fail and some succeed"
+    0
+
+# Directories side by side, each shared with a fork and each holding a name:
+# every one is copied before it is changed.
+[[test]]
+fn test_a_change_reaches_names_in_sibling_directories() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/e") == ErrorCode.Ok
+    assert write(@ns, "/d/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/d/a", "/e/b")
+    var fork: Namespace = namespace_fork(@ns)
+    assert write(@ns, "/d/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/d/a", "two")
+    assert reads(@ns, "/e/b", "two")
+    assert reads(@fork, "/d/a", "one"), "the fork is untouched"
+    assert reads(@fork, "/e/b", "one")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_refused_first_link_gives_no_identity() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    assert namespace_link(@ns, "/a", "/gone/b").is_err()
+    assert stat_of(@ns, "/a").file == 0
     memory_store_free(@store)
     0

@@ -339,6 +339,7 @@ pub fn ns_stub_link(to: StrView) -> u64
 pub enum NameOfError
     Unnamed     # no entry has the identity
     TooLong     # an entry has it, but no path to one fits the buffer
+    NoMemory    # no room to keep the search's place
 
 # Paths here are 16 bytes, so no name can outgrow a real buffer: burying
 # stands for a move of a directory above every name of STUB_FILE that took

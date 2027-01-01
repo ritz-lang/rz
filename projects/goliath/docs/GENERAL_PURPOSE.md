@@ -75,11 +75,13 @@ Directories are one flat blob of at most `MAX_DIR_ENTRIES` (65536) records
 (`namespace.ritz:66`, `:400`). Each record is `DiskDirEntry`, 320 bytes,
 mostly a 256-byte name (`dir_entry.ritz`). A write descends in a loop and
 keeps the ancestors it relinks in a heap vector (`commit`,
-`namespace.ritz:635`). Reclamation, load, and the mtime scan recurse
-(`mark_tree` at `:123`, `release` at `:233`, `max_modified_below` at
-`:1329`), one stack frame per level. The boot stack is 512 KiB
-(`boot.s`, `KERNEL_STACK_SIZE`). The syscall stack is 64 KiB
-(`syscall_entry.s`, `SYSCALL_STACK_SIZE`). Nothing in the format caps depth.
+`namespace.ritz:635`). Nothing in the format caps depth, and the syscall
+stack is 64 KiB (`syscall_entry.s`, `SYSCALL_STACK_SIZE`), so no walk spends
+a stack frame per level: reclamation and load thread the directories still to
+do through the store (`MemoryBlobStore.set_aside`), the searches and rewrites
+of a linked file's names and the seal keep their path in allocator memory
+(`TreeWalk`), and the mtime scan reads the store's slots. An entry carries
+how many names its file has, so a stat walks nothing.
 
 Identity is the content hash. `namespace_resolve` (`namespace.ritz:691`)
 returns a zero `BlobId` for a bad path, a missing component, and a walk
@@ -559,8 +561,7 @@ pub fn lookup(vol: @Volume, root: InodeId, path: StrView) -> Result<InodeId, FsE
 ```
 
 The array is the only memory of the walk. A directory component loads at
-most one leaf node at a time. Nothing recursive remains of `mark_tree`,
-`release`, `rewrite`, or `max_modified_below`.
+most one leaf node at a time. Nothing recurses.
 
 Rules:
 
