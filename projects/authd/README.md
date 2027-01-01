@@ -17,9 +17,10 @@ login's session, sshd's included, out of `/var/lib/authd/` and the image's
 | `lib/throttle.ritz` | failures per name, and the lockout |
 | `lib/wire.ritz` | requests and replies as bytes on authd's channel |
 | `lib/serve.ritz`, `lib/client.ritz` | the two ends of the channel |
+| `lib/callers.ritz` | the names authd serves, and what a client of each may ask |
 | `lib/local.ritz` | a channel served in-process, for the tools and the tests |
 | `lib/system_host.ritz` | the clock, entropy and jobs authd runs on |
-| `src/` | `adduser`, `passwd` and `grant` on a store directory |
+| `src/` | `adduser`, `passwd` and `grant` on a store directory; the service, `login` and `phrase` on Harland |
 
 ## Logins
 
@@ -47,8 +48,29 @@ out, and starts nothing; the greeter asks for one and sends it with the
 password again, and authd saves it before the session starts. A phrase is
 1 to 64 bytes with no control byte, and once chosen it is not replaced by
 a later `SeatLogin`. authd hands it only to the seat, in the seat line's
-`SessionStarted`; no reply on the login channel carries it. The text
+`SessionStarted`; no reply to any other client carries it. The text
 console's `Login` needs none: it has no trusted prompt to show one.
+
+`phrase`, run in a login, changes it. It asks for the account's password and
+then the new phrase, both on standard input:
+
+```
+$ phrase
+password:
+Every trusted prompt shows your personal phrase, so you can tell it is real.
+It is on the screen for anyone to read: do not use a password.
+new phrase: green door by the sea
+phrase: changed; trusted prompts show it from your next login
+```
+
+It sends `ChangePhrase`, the one request authd takes on `authd.account`, the
+name it lends every session it starts. The password is checked and throttled
+as a login's is. The request names no account: the one it changes is the one
+whose session it came from, so nobody can lock another user out with it. A
+save that fails keeps the old phrase. The prompts of a session that is
+running keep the phrase it started with. On Prism only the terminal and what
+it runs are given the name (`account` in an app's `caps`, `prism`
+`broker/registry.ritz`); a login over ssh is not.
 
 ## Keys
 

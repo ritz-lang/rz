@@ -34,9 +34,10 @@
 #
 # A login at a seat (seat_login) also needs the account's personal phrase,
 # which the seat's trusted prompt shows (projects/prism/docs/ELEVATION.md
-# §5). An account that has none chooses it at that login, once: authd keeps
-# it and hands it only to the seat, with the session it starts, never on
-# the login channel.
+# §5). An account that has none chooses it at that login: authd keeps it and
+# hands it only to the seat, with the session it starts, never on the login
+# channel. Only a program of a session may replace it (change_phrase), with
+# the account's password.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
@@ -284,7 +285,10 @@ impl<H: Host> Authd<H>
             None => return Err(AuthError.Rejected)
         if not chosen
             match phrase
-                Some(p) => self.set_phrase(name, p)?
+                # Unflushed needs no warning: if it is lost, the next seat
+                # login asks for a phrase again.
+                Some(p) =>
+                    let _ = self.set_phrase(name, p)?
                 None => return Err(AuthError.NeedPhrase)
         self.start(account, password)
 
@@ -571,6 +575,19 @@ impl<H: Host> Authd<H>
                 self.host.sleep_ms(REJECT_DELAY_MS)
                 Verdict.Rejected
 
+    # Replace the personal phrase of the account whose login created `job`
+    # with `phrase`, and save the store. Its `password` is checked first, as
+    # a login's is, throttle and delay included; Err(NoSession) for a job no
+    # login created or whose session has ended. The seat is told of a phrase
+    # only as a session starts, so prompts show it from the next login.
+    pub fn change_phrase(self: @&Authd<H>, job: JobId, password: StrView,
+                         phrase: StrView) -> Result<Saved, AuthError>
+        let name: String = match self.session_name(job)
+            Some(n) => n
+            None => return Err(AuthError.NoSession)
+        self.accepted(name.as_view(), password)?
+        self.set_phrase(name.as_view(), phrase)
+
     # Change `name`'s password from `old` to `new`, under a fresh salt, seal
     # the same keys under `new`, and save the store. `old` is checked as a
     # login is, throttle and delay included.
@@ -672,19 +689,22 @@ impl<H: Host> Authd<H>
             Ok(_) => Ok(Saved.Durable)
             Err(_) => Ok(Saved.Unflushed)     # however it failed, the store is replaced
 
-    # Give `name`, which has no phrase, `phrase`, and save the store; on a
-    # failed save the account is left with none. An Unflushed one needs no
-    # warning: if it is lost, the next seat login asks for a phrase again.
-    fn set_phrase(self: @&Authd<H>, name: StrView, phrase: StrView) -> Result<(), AuthError>
+    # Make `phrase` `name`'s, and save the store; on a failed save the
+    # account keeps the phrase it had, or none.
+    fn set_phrase(self: @&Authd<H>, name: StrView, phrase: StrView) -> Result<Saved, AuthError>
         let chosen: String = checked_phrase(phrase)?
-        match self.store.find_mut(name)
-            Some(a) => a.phrase = Some(chosen)
+        let account: @&Account = match self.store.find_mut(name)
+            Some(a) => a
             None => return Err(AuthError.Rejected)
+        let previous: Option<String> = match account.phrase()
+            Some(p) => Some(string_from(p))
+            None => None
+        account.phrase = Some(chosen)
         match self.save()
-            Ok(_) => Ok(())
+            Ok(saved) => Ok(saved)
             Err(e) =>
                 match self.store.find_mut(name)
-                    Some(a) => a.phrase = None
+                    Some(a) => a.phrase = previous
                     None => pass
                 Err(AuthError.Store(e))
 

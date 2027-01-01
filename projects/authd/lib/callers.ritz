@@ -1,13 +1,19 @@
-# callers: who reaches authd, by which of its two names, and what each may
-# send.
+# callers: who reaches authd, by which of its names, and what each may send.
 #
-# authd serves two names (ritzlib.service): `authd` for logins, and
-# `authd.seat` for the seat. login and each greeter hold CONNECT on `authd`
+# authd serves three names (ritzlib.service): `authd` for logins,
+# `authd.seat` for the seat, and `authd.account` for the programs of a
+# session, which may ask only for a change to their own account
+# (lib/serve.ritz Reach). login and each greeter hold CONNECT on `authd`
 # alone; prism-session holds it on `authd.seat` and grants greeters only
-# its `authd` capability. The kernel tells authd which name each client
-# connected to (Client.service), and refuses a client without CONNECT on a
-# name before authd hears of it. authd serves each caller only its own
-# messages: a login client is refused every seat message.
+# its `authd` capability; each session holds it on `authd.account`. The
+# kernel tells authd which name each client connected to (Client.service),
+# and refuses a client without CONNECT on a name before authd hears of it.
+# authd serves each caller only its own messages: a login client is refused
+# every seat message.
+#
+# authd answers one request at a time, and a session's programs are the
+# user's own and anyone's they run. So they hold few connections, close
+# nobody else's by connecting, and are read a message at a time.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.option { Option }
@@ -20,10 +26,17 @@ pub const AUTHD_SERVICE: StrView = "authd"
 # The name the seat connects to.
 pub const AUTHD_SEAT_SERVICE: StrView = "authd.seat"
 
+# The name a session's programs connect to.
+pub const AUTHD_ACCOUNT_SERVICE: StrView = "authd.account"
+
+# The most connections the programs of every session hold between them.
+pub const MAX_SESSION_CONNS: i64 = 2
+
 # Who a connection is from: the name it connected to.
 pub enum Caller
     Login               # requests on MSG_AUTHD: logins, password checks, account changes
     Seat                # the seat's messages on MSG_SEAT: Hello, Unlock and EndSession
+    Session             # a session's program: its account's change, on MSG_AUTHD
 
 impl Caller
     # Whether a message of `msg_type` is this caller's to send.
@@ -31,22 +44,26 @@ impl Caller
         match self
             Login => msg_type == MSG_AUTHD
             Seat => msg_type == MSG_SEAT
+            Session => msg_type == MSG_AUTHD
 
-# The ids the kernel gave the names authd serves: `authd`'s and
-# `authd.seat`'s. It serves both on the console too, where no one holds
-# CONNECT on the second: a swap hands over every name of its manifest.
+# The ids the kernel gave the names authd serves: `authd`'s, `authd.seat`'s
+# and `authd.account`'s. It serves the seat's on the console too, where no
+# one holds CONNECT on it: a swap hands over every name of its manifest.
 pub struct ServedNames
     login: u32
     seat: u32
+    account: u32
 
 impl ServedNames
     # The caller of a client that connected to the service `service`; None
-    # for a service authd does not serve as either name, which it closes
+    # for a service authd does not serve as one of them, which it closes
     # before reading anything the client sent.
     pub fn caller_of(self: @ServedNames, service: u32) -> Option<Caller>
         if service == self.login
             return Some(Caller.Login)
-        if service == self.seat then Some(Caller.Seat) else None
+        if service == self.seat
+            return Some(Caller.Seat)
+        if service == self.account then Some(Caller.Session) else None
 
 # A connection authd watches: authd's end, and who is on the other.
 pub struct Conn
@@ -59,18 +76,39 @@ pub enum Room
     Close(i64)          # close the connection at this index first
     Full                # refuse the newcomer
 
-# Room for one more connection beside `held`, those authd watches in the
-# order they connected, when it can watch at most `max`.
-# When full, the oldest login client gives way: a client that holds its
-# connection open cannot keep the greeter or a new login out. The seat
-# never does.
-pub fn make_room(held: [Conn], max: i64) -> Room
-    if held.len < max
+# Room for one more connection, `newcomer`'s, beside `held`, those authd
+# watches in the order they connected, when it can watch at most `max`.
+# When full, the oldest session's gives way, or else the oldest login
+# client's: a client that holds its connection open cannot keep the greeter
+# or a new login out. The seat never does, and a session's newcomer closes
+# only another session's, as it does past MAX_SESSION_CONNS.
+pub fn make_room(held: [Conn], max: i64, newcomer: Caller) -> Room
+    let from_session: bool = newcomer == Caller.Session
+    let crowded: bool = from_session and count_of(held, Caller.Session) >= MAX_SESSION_CONNS
+    if held.len < max and not crowded
         return Room.Room
+    match oldest(held, Caller.Session)
+        Some(i) => return Room.Close(i)
+        None => pass
+    if from_session
+        return Room.Full
+    match oldest(held, Caller.Login)
+        Some(i) => Room.Close(i)
+        None => Room.Full
+
+fn count_of(held: [Conn], caller: Caller) -> i64
+    var n: i64 = 0
     for i in 0..held.len
-        if held[i].caller == Caller.Login
-            return Room.Close(i)
-    Room.Full
+        if held[i].caller == caller
+            n += 1
+    n
+
+# The index of `caller`'s first connection.
+fn oldest(held: [Conn], caller: Caller) -> Option<i64>
+    for i in 0..held.len
+        if held[i].caller == caller
+            return Some(i)
+    None
 
 # What a Hello on the seat's name means beside the last one, which authd
 # keeps in its run state (lib/run_state.ritz) for the authd after it.

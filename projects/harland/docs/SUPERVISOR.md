@@ -192,15 +192,18 @@ creates jobs under `users`, and no other authd is alive at activation (§7.1
 step 6), so an empty job there is never one that is about to be spawned
 into.
 
-authd serves two names (`authd/lib/callers.ritz`): `authd`, for logins
-(`login` on the console, the greeter on a display), and `authd.seat`, for
-the display's seat, prism-session. A client's name decides what it may
-ask: a request of the other kind is refused, so a login client can't
+authd serves three names (`authd/lib/callers.ritz`): `authd`, for logins
+(`login` on the console, the greeter on a display), `authd.seat`, for
+the display's seat, prism-session, and `authd.account`, for the programs of
+a session. A client's name decides what it may
+ask: a request of another kind is refused, so a login client can't
 unlock, end or list a session, and the greeter holds CONNECT on `authd`
-alone. Each reply goes on the connection the request came on, numbered as
+alone. A session's program may ask only to change its own account's
+personal phrase, with the account's password; authd holds CONNECT on that
+name to lend each session a copy. Each reply goes on the connection the request came on, numbered as
 its request was, and a client drops a reply whose number is not its
 request's: one that came too late is never taken for the next. authd takes
-both names before it says it is ready, and a failure to take either fails
+every name before it says it is ready, and a failure to take one fails
 the start. When authd goes, prism-session connects to whichever authd
 serves `authd.seat` next and says Hello; authd answers with the jobs of the
 sessions it runs (`Running`), and the seat ends any session it holds that
@@ -277,7 +280,7 @@ control = true               # it answers on the control channel (§5.1)
 swap = "overlap"             # live | overlap | stop-start (§8)
 health_ms = 5000             # how long it has to become ready
 drain_ms = 2000              # how long the old one has to finish (1..600000)
-serves = ["authd", "authd.seat"]  # the names it may take (§6): logins, the seat
+serves = ["authd", "authd.seat", "authd.account"]  # the names it may take (§6)
 
 [[cap]]
 kind = "namespace"
@@ -291,6 +294,10 @@ rights = ["send", "recv", "derive"]
 [[cap]]
 kind = "resolver"
 rights = ["read", "derive"]
+
+[[cap]]
+kind = "connect"             # a name it may connect to, here to lend it (§6.1)
+service = "authd.account"
 ```
 
 This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
@@ -336,7 +343,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins) and `authd.seat` (the display's seat, §3.2) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2) and `authd.account` (a session's programs), and connects to the last to lend it to each session | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
@@ -484,7 +491,10 @@ never by itself: whoever holds HANDOVER decides.
 SERVE comes from the manifest's `serves`, CONNECT from `kind = "connect"`,
 and HANDOVER only svcd holds: init starts with SERVICE for any name and
 seeds svcd alone with it, and svcd narrows one capability a name into each
-service. A process can't serve a name it wasn't given.
+service. A process can't serve a name it wasn't given. A service with
+`logins = true` may narrow its CONNECT for each session it starts, and the
+session's programs inherit the copy; any other service's CONNECT reaches
+only what it seeds.
 
 Why not a userspace name service: the name service would itself be a
 service that needs swapping, and nothing could find it while it swapped.

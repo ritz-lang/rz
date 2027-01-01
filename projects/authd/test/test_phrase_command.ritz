@@ -1,0 +1,127 @@
+# test/test_phrase_command.ritz - the phrase command (src/phrase_command.ritz)
+# against a fake terminal and a real authd served in-process: what it asks,
+# echo off for the password alone, and what it says of each refusal.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.authd { Authd, JobId }
+import lib.client { AuthChannel, AuthClient, auth_client }
+import lib.serve { Reach, serve_within }
+import lib.store { Saved }
+import lib.throttle { MAX_FAILURES }
+import lib.wire { MAX_TEXT }
+
+import phrase_command { PhraseError, change_phrase }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+import support.fake_terminal { FakeTerminal, terminal }
+
+const OLD: StrView = "purple elephant at noon"
+
+# authd in-process, as a program of `job`'s session reaches it.
+struct SessionLine
+    authd: Authd<FakeHost>
+    job: Option<JobId>
+
+impl AuthChannel for SessionLine
+    fn call(self: @&SessionLine, request: [u8]) -> Result<Vec<u8>, Errno>
+        Ok(serve_within(@&self.authd, Reach.OwnAccount, request, self.job))
+
+    fn request_id(self: @&SessionLine) -> u64
+        0
+
+# A client in the session of aaron (password hunter2, phrase OLD).
+fn in_session(dir: @TempDir) -> AuthClient<SessionLine>
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let job: JobId = authd.seat_login("aaron", "hunter2", Some(OLD)).unwrap()
+    auth_client<SessionLine>(SessionLine { authd: authd, job: Some(job) })
+
+fn held_phrase(client: @AuthClient<SessionLine>) -> String
+    match client.channel.authd.store().find("aaron")
+        Some(a) => string_from(a.phrase().unwrap_or(""))
+        None => string_new()
+
+# What the command says when it fails, having changed nothing.
+[[test_helper]]
+fn failure(client: @&AuthClient<SessionLine>, term: @&FakeTerminal) -> StrView
+    let said: StrView = match change_phrase(client, term)
+        Ok(_) =>
+            assert false, "expected a failure"
+            ""
+        Err(e) => e.message()
+    assert held_phrase(client).as_view().eq(OLD), "the old phrase stays"
+    assert term.echoing, "echo is on again"
+    said
+
+[[test]]
+fn test_phrase_command_changes_the_phrase() -> i32
+    var dir = TempDir.new().unwrap()
+    var client = in_session(@dir)
+    var term = terminal("hunter2\ngreen door by the sea\n")
+    match change_phrase(@&client, @&term)
+        Ok(saved) => assert saved.warning().is_none(), "saved for good"
+        Err(_) => assert false, "the change is made"
+    assert held_phrase(@client).as_view().eq("green door by the sea"), "the new phrase"
+    0
+
+[[test]]
+fn test_phrase_command_hides_the_password_alone() -> i32
+    var dir = TempDir.new().unwrap()
+    var client = in_session(@dir)
+    var term = terminal("hunter2\ngreen door by the sea\n")
+    change_phrase(@&client, @&term).unwrap()
+    assert term.hidden.as_view().eq("hunter2\n"), "echo is off for the password only"
+    assert term.shown_unechoed.as_view().eq("password: "), "off before its prompt shows"
+    assert term.echoing, "and on again after"
+    let out: StrView = term.out.as_view()
+    assert out.contains("do not use a password"), "it says who can read a phrase"
+    assert not out.contains("hunter2"), "the password is never shown"
+    assert not out.contains(OLD), "nor the old phrase"
+    0
+
+[[test]]
+fn test_phrase_command_says_why_it_was_refused() -> i32
+    var dir = TempDir.new().unwrap()
+    var client = in_session(@dir)
+    var wrong = terminal("hunter3\ngreen door\n")
+    assert failure(@&client, @&wrong).eq("wrong password"), "the password is wrong"
+    var empty = terminal("hunter2\n\n")
+    assert failure(@&client, @&empty).contains("1 to 64 bytes"), "no phrase"
+    for _ in 0..MAX_FAILURES
+        var again = terminal("hunter3\ngreen door\n")
+        let _ = failure(@&client, @&again)
+    var late = terminal("hunter2\ngreen door\n")
+    assert failure(@&client, @&late).contains("too many failures"), "throttled"
+    0
+
+[[test]]
+fn test_phrase_command_outside_a_login_is_refused() -> i32
+    var dir = TempDir.new().unwrap()
+    var client = in_session(@dir)
+    client.channel.job = None
+    var term = terminal("hunter2\ngreen door\n")
+    assert failure(@&client, @&term).contains("login on this machine"), "no session"
+    0
+
+[[test]]
+fn test_phrase_command_needs_both_lines() -> i32
+    var dir = TempDir.new().unwrap()
+    var client = in_session(@dir)
+    var no_password = terminal("hunter2")
+    assert failure(@&client, @&no_password).contains("input ended"), "in the password"
+    var no_phrase = terminal("hunter2\ngreen door")
+    assert failure(@&client, @&no_phrase).contains("input ended"), "in the phrase"
+    var long: String = string_from("hunter2\n")
+    for _ in 0..MAX_TEXT + 1
+        long.push('x')
+    long.push('\n')
+    var too_long = terminal(long.as_view())
+    assert failure(@&client, @&too_long).eq("that is too long"), "a phrase past the buffer"
+    0

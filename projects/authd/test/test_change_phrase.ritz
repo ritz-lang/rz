@@ -1,0 +1,289 @@
+# test/test_change_phrase.ritz - a session replaces its account's personal
+# phrase: with the account's password, checked and throttled as a login is,
+# and never told either phrase.
+
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.authd { AuthError, Authd, JobId, REJECT_DELAY_MS }
+import lib.serve { Reach, serve, serve_within }
+import lib.store { AccountStore, Saved }
+import lib.throttle { MAX_FAILURES }
+import lib.wire { MAX_TEXT, Refusal, Reply, Request, decode_reply, decode_request }
+
+import support.fake_host { FakeHost, as_admin, block_saves, plain_account, reopened_authd }
+import support.fake_host { staffed_authd }
+
+const PASSWORD: StrView = "hunter2"
+const OLD: StrView = "purple elephant at noon"
+const NEW: StrView = "green door by the sea"
+
+# A service and the job of `aaron`'s session, whose phrase is OLD.
+struct Seated
+    authd: Authd<FakeHost>
+    job: JobId
+
+fn seated(dir: @TempDir) -> Seated
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", PASSWORD)).unwrap()
+    let job: JobId = authd.seat_login("aaron", PASSWORD, Some(OLD)).unwrap()
+    Seated { authd: authd, job: job }
+
+# aaron's phrase as the store saved in `dir` holds it, empty for none.
+[[test_helper]]
+fn saved_phrase(dir: @TempDir) -> String
+    match AccountStore.open(dir.path())
+        Ok(store) =>
+            match store.find("aaron")
+                Some(a) => string_from(a.phrase().unwrap_or(""))
+                None =>
+                    assert false, "the account is saved"
+                    string_new()
+        Err(_) =>
+            assert false, "the store reopens"
+            string_new()
+
+# aaron's phrase as the running service holds it, empty for none.
+fn held_phrase(authd: @Authd<FakeHost>) -> String
+    match authd.store().find("aaron")
+        Some(a) => string_from(a.phrase().unwrap_or(""))
+        None => string_new()
+
+[[test_helper]]
+fn refusal(r: Result<Saved, AuthError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_new()
+        Err(e) => e.describe()
+
+# What a session client in `caller` is answered, encoded.
+[[test_helper]]
+fn asked(authd: @&Authd<FakeHost>, request: Request, caller: Option<JobId>) -> Vec<u8>
+    match request.encode()
+        Ok(bytes) => serve_within(authd, Reach.OwnAccount, @bytes, caller)
+        Err(_) =>
+            assert false, "the request encodes"
+            vec_new<u8>()
+
+# The refusal `reply` carries.
+[[test_helper]]
+fn refused_in(reply: @Vec<u8>) -> Refusal
+    match decode_reply(reply)
+        Ok(r) =>
+            match r
+                Refused(why) => why
+                _ =>
+                    assert false, "a Refused"
+                    Refusal.Unavailable
+        Err(_) =>
+            assert false, "the reply decodes"
+            Refusal.Unavailable
+
+[[test]]
+fn test_change_phrase_replaces_it_and_survives_a_reload() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    match s.authd.change_phrase(s.job, PASSWORD, NEW)
+        Ok(saved) =>
+            match saved
+                Durable => pass
+                Unflushed => assert false, "the save was flushed"
+        Err(_) => assert false, "the right password changes it"
+    assert saved_phrase(@dir).eq(NEW), "saved"
+    var next: Authd<FakeHost> = reopened_authd(dir.path())
+    assert next.seat_login("aaron", PASSWORD, None).is_ok(), "the next login asks for no phrase"
+    match next.host().last_phrase
+        Some(p) => assert p.eq(NEW), "and its session is handed the new one"
+        None => assert false, "a phrase is handed over"
+    0
+
+[[test]]
+fn test_change_phrase_warns_of_a_save_storage_did_not_confirm() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    s.authd.host().refuse_flush = true
+    match s.authd.change_phrase(s.job, PASSWORD, NEW)
+        Ok(saved) =>
+            match saved
+                Durable => assert false, "nothing was flushed"
+                Unflushed => pass
+        Err(_) => assert false, "the change took effect"
+    assert held_phrase(@s.authd).eq(NEW), "it is the phrase now"
+    0
+
+[[test]]
+fn test_change_phrase_with_a_wrong_password_changes_nothing() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let before: i64 = s.authd.host().slept_ms
+    let why: String = refusal(s.authd.change_phrase(s.job, "wrong", NEW))
+    assert why.eq("wrong name or password"), "refused as a login is"
+    assert s.authd.host().slept_ms == before + REJECT_DELAY_MS, "after a login's delay"
+    assert saved_phrase(@dir).eq(OLD), "the saved phrase stays"
+    assert held_phrase(@s.authd).eq(OLD), "and the one in use"
+    0
+
+[[test]]
+fn test_change_phrase_failures_throttle_the_account() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    for _ in 0..MAX_FAILURES
+        refusal(s.authd.change_phrase(s.job, "wrong", NEW))
+    let locked: String = refusal(s.authd.change_phrase(s.job, PASSWORD, NEW))
+    assert locked.eq("too many failures; try again later"), "the right password is not tried"
+    match s.authd.verify("aaron", PASSWORD)
+        Throttled => pass
+        _ => assert false, "a login is throttled by them too"
+    assert saved_phrase(@dir).eq(OLD), "the phrase stays"
+    0
+
+[[test]]
+fn test_change_phrase_refuses_a_bad_phrase_by_name() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    for bad in ["", "line\nbreak", "two\tfields"]
+        match s.authd.change_phrase(s.job, PASSWORD, bad)
+            Ok(_) => assert false, "no phrase a prompt could not show"
+            Err(e) =>
+                match e
+                    BadPhrase(_) => pass
+                    _ => assert false, "BadPhrase"
+    assert saved_phrase(@dir).eq(OLD), "the phrase stays"
+    0
+
+[[test]]
+fn test_change_phrase_checks_the_password_before_the_phrase() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let why: String = refusal(s.authd.change_phrase(s.job, "wrong", ""))
+    assert why.eq("wrong name or password"), "nothing said of the phrase"
+    0
+
+[[test]]
+fn test_change_phrase_keeps_the_old_one_when_the_save_fails() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    block_saves(dir.path())
+    match s.authd.change_phrase(s.job, PASSWORD, NEW)
+        Ok(_) => assert false, "the save fails"
+        Err(e) =>
+            match e
+                Store(_) => pass
+                _ => assert false, "a Store error"
+    assert held_phrase(@s.authd).eq(OLD), "the service goes on with the old phrase"
+    assert saved_phrase(@dir).eq(OLD), "as the store has it"
+    0
+
+[[test]]
+fn test_change_phrase_is_refused_outside_a_session() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let stranger = JobId { value: s.job.value + 1 }
+    match s.authd.change_phrase(stranger, PASSWORD, NEW)
+        Ok(_) => assert false, "a job no login created"
+        Err(e) =>
+            match e
+                NoSession => pass
+                _ => assert false, "NoSession"
+    s.authd.end_session(s.job)
+    assert s.authd.change_phrase(s.job, PASSWORD, NEW).is_err(), "nor once the session has ended"
+    assert saved_phrase(@dir).eq(OLD), "the phrase stays"
+    0
+
+[[test]]
+fn test_wire_carries_a_phrase_change() -> i32
+    let bytes: Vec<u8> = Request.ChangePhrase("pw", NEW, 9).encode().unwrap()
+    match decode_request(@bytes)
+        Ok(r) =>
+            match r
+                ChangePhrase(password, phrase, id) =>
+                    assert password.eq("pw"), "the password"
+                    assert phrase.eq(NEW), "the phrase"
+                    assert id == 9, "its id"
+                _ => assert false, "a ChangePhrase"
+        Err(_) => assert false, "ChangePhrase decodes"
+    for cut in 1..bytes.len()
+        let short: Vec<u8> = bytes.slice(0, cut)
+        match decode_request(@short)
+            Ok(r) => assert cut == bytes.len() - 8, "only the id may be left out"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_serve_changes_the_phrase_of_the_callers_own_session() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let reply: Vec<u8> = asked(@&s.authd, Request.ChangePhrase(PASSWORD, NEW, 0), Some(s.job))
+    match decode_reply(@reply)
+        Ok(r) =>
+            match r
+                Changed(_) => pass
+                _ => assert false, "Changed"
+        Err(_) => assert false, "the reply decodes"
+    assert reply.len() == 2, "a header alone: neither phrase is in it"
+    assert saved_phrase(@dir).eq(NEW), "changed"
+    0
+
+[[test]]
+fn test_serve_refuses_a_phrase_change_from_no_session() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let change = Request.ChangePhrase(PASSWORD, NEW, 0)
+    let unstamped: Vec<u8> = asked(@&s.authd, change, None)
+    assert refused_in(@unstamped) == Refusal.NotPermitted, "a caller the kernel names no job for"
+    let other = JobId { value: s.job.value + 1 }
+    let stranger: Vec<u8> = asked(@&s.authd, change, Some(other))
+    assert refused_in(@stranger) == Refusal.NotPermitted, "a job that is no session"
+    assert saved_phrase(@dir).eq(OLD), "the phrase stays"
+    0
+
+# A change whose answer was lost is sent again under its id, and is not
+# refused for a throttle or made twice.
+[[test]]
+fn test_serve_answers_a_resent_phrase_change_applied() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    asked(@&s.authd, Request.ChangePhrase(PASSWORD, NEW, 77), Some(s.job))
+    let again: Vec<u8> = asked(@&s.authd, Request.ChangePhrase(PASSWORD, NEW, 77), Some(s.job))
+    match decode_reply(@again)
+        Ok(r) =>
+            match r
+                Applied => pass
+                _ => assert false, "Applied"
+        Err(_) => assert false, "the reply decodes"
+    0
+
+# A program in a session guesses at every other request of the login name.
+[[test]]
+fn test_serve_gives_a_session_nothing_but_its_phrase_change() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let requests: []Request = [
+        Request.Verify("aaron", PASSWORD), Request.Login("aaron", PASSWORD),
+        Request.SeatLogin("aaron", PASSWORD, None), Request.OwnerOf(s.job),
+        Request.AddUser(as_admin(), plain_account("mallory", "m"), 0),
+        Request.Passwd("aaron", PASSWORD, "owned", 0), Request.PublicKey("aaron"),
+        Request.Recover("aaron", "ABCD", "owned", 0), Request.CheckSession(s.job, PASSWORD),
+    ]
+    for request in requests
+        let reply: Vec<u8> = asked(@&s.authd, request, Some(s.job))
+        assert refused_in(@reply) == Refusal.NotPermitted, "not a session's to ask"
+    assert s.authd.store().find("mallory").is_none(), "no account added"
+    match s.authd.verify("aaron", PASSWORD)
+        Accepted(_) => pass
+        _ => assert false, "the password stays"
+    0
+
+[[test]]
+fn test_serve_refuses_a_session_bytes_that_are_no_request() -> i32
+    let dir = TempDir.new().unwrap()
+    var s: Seated = seated(@dir)
+    let junk: [3]u8 = [1, 10, 0xff]
+    let reply: Vec<u8> = serve_within(@&s.authd, Reach.OwnAccount, @junk, Some(s.job))
+    assert refused_in(@reply) == Refusal.Malformed, "answered, never a stop"
+    0

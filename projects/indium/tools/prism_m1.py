@@ -331,6 +331,9 @@ The part `gpu`:
           request, and then the same surface fills the screen and gets the
           next key.
   LOG     the account's own elevation log holds these events.
+  PHRASE  `phrase` in the terminal refuses a wrong password, and with the
+          right one replaces the personal phrase; after a logout and a login
+          the prompt shows the new one in place of the account's first.
   POWEROFF `sudo --power -- elevate-probe poweroff` ends the machine.
 
 `vkcube-gpu` boots the split session on the Venus machine, its screen read
@@ -1744,6 +1747,19 @@ PROMPT_MIN_AREA = 40_000
 # The most of the screen the prompt and its frame may take.
 PROMPT_MAX_SHARE = 0.5
 THEME_SRC = ROOT / "projects" / "prism" / "src" / "prismd" / "theme.ritz"
+# The phrase the boot's account is made with (test_prism_boot.sh LOGIN_PHRASE),
+# and what the phrase command changes it to.
+FIRST_PHRASE = "harland was here"
+NEW_PHRASE = "green door by the sea"
+PHRASE_LABEL = "your phrase: "
+PHRASE_REFUSED = "phrase: wrong password"
+PHRASE_CHANGED = "phrase: changed; trusted prompts show it from your next login"
+# The prompt's panel (prism src/prompt/core.ritz): its colour, its size in
+# cells and the space round them.
+PROMPT_PANEL = bytes((0x14, 0x1C, 0x24))
+PROMPT_COLS = 60
+PROMPT_ROWS = 9
+PROMPT_PAD = 16
 ELEVATION_LOG_COMMAND = "clear; cat $HOME/.local/state/prism/elevation.log"
 
 
@@ -1803,6 +1819,33 @@ def cover_verdict(frame: "Frame") -> tuple[bool, str]:
     line = f"{bare} pixels bare, {dimmed} under the scrim, {prompt} of the prompt"
     ok = bare == 0 and PROMPT_MIN_AREA <= prompt <= total * PROMPT_MAX_SHARE
     return ok, line
+
+
+def panel_origin(frame: "Frame", width: int) -> tuple[int, int] | None:
+    """The top left of the prompt's panel, `width` wide: the first whole run
+    of its colour in one row."""
+    run = PROMPT_PANEL * width
+    at = frame.rgb.find(run)
+    while at >= 0:
+        y, x = divmod(at, frame.width * 3)
+        if x % 3 == 0 and x // 3 + width <= frame.width:
+            return x // 3, y
+        at = frame.rgb.find(run, at + 1)
+    return None
+
+
+def prompt_phrase(frame: "Frame") -> str | None:
+    """The personal phrase the trusted prompt on screen shows; None when no
+    prompt is up or it shows none. The prompt draws in the small face
+    whatever the screen's size."""
+    face = _faces()[1]["SMALL"]
+    origin = panel_origin(frame, PROMPT_COLS * face[0] + 2 * PROMPT_PAD)
+    if origin is None:
+        return None
+    lines = prism_session.decode(
+        frame.width, frame.height, frame.rgb, face,
+        origin=(origin[0] + PROMPT_PAD, origin[1] + PROMPT_PAD), cols=PROMPT_COLS, rows=PROMPT_ROWS)
+    return next((line.removeprefix(PHRASE_LABEL) for line in lines if line.startswith(PHRASE_LABEL)), None)
 
 
 # Typing for commands the high-level key strings do not spell out: the
@@ -3851,11 +3894,64 @@ def _elevate_log(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+def _prompt_shows(state: Watch, qmp: fbcon_screen.Qmp, phrase: str) -> bool:
+    """Whether the trusted prompt on screen shows `phrase`."""
+    shown = state.wait_frame(qmp, "the phrase on the trusted prompt", prompt_phrase)
+    if shown is None:
+        return False
+    if prompt_phrase(shown) != phrase:
+        print(f"FAIL: the prompt shows the phrase {prompt_phrase(shown)!r}, not {phrase!r}")
+        return False
+    return True
+
+
+def _run_phrase(state: Watch, qmp: fbcon_screen.Qmp, password: str, want: str) -> bool:
+    """`phrase` at the shell, `password` and NEW_PHRASE typed at what it
+    asks, to the line `want`."""
+    state.send(qmp, type_keys("clear; phrase") + " ret")
+    if state.wait_screen(qmp, "phrase to ask for the password", lambda s: s.has("password:")) is None:
+        return False
+    state.send(qmp, password)
+    asked = state.wait_screen(qmp, "phrase to ask for the new phrase", lambda s: s.has("new phrase:"))
+    if asked is None:
+        return False
+    if not asked.has("password:"):
+        print("FAIL: the password typed at phrase shows on the screen")
+        return False
+    state.send(qmp, type_keys(NEW_PHRASE) + " ret")
+    return state.wait_screen(qmp, f"phrase to print {want!r}",
+                             lambda s: s.has(want) and s.prompt_ready()) is not None
+
+
+def _elevate_phrase(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """PHRASE, up to the next login; _elevate_poweroff's prompt shows the
+    change."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; sudo --power -- {HOLDS_COMMAND}") + " ret")
+    if _raise_prompt(state, qmp, since) is None or not _prompt_shows(state, qmp, FIRST_PHRASE):
+        return False
+    state.send(qmp, "esc")
+    if _wait_elevation(state, qmp, since, "cancel") is None:
+        return False
+    if state.wait_screen(qmp, "the shell's prompt after the refusal", lambda s: s.prompt_ready()) is None:
+        return False
+    if not _run_phrase(state, qmp, prism_session.WRONG, PHRASE_REFUSED):
+        return False
+    if not _run_phrase(state, qmp, prism_session.PASSWORD, PHRASE_CHANGED):
+        return False
+    job = session_jobs(_serial(state.serial_path))[0]
+    since = len(_serial(state.serial_path))
+    state.send(qmp, QUIT_CHORD)
+    return _wait_line(state, qmp, LOG_OUT_ASKED, since) and _logged_out(state, qmp, job)
+
+
 def _elevate_poweroff(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     since = len(_serial(state.serial_path))
     state.send(qmp, type_keys(f"clear; sudo --power -- {POWEROFF_COMMAND}") + " ret")
-    if _raise_prompt(state, qmp, since) is None:
+    if _raise_prompt(state, qmp, since) is None or not _prompt_shows(state, qmp, NEW_PHRASE):
         return False
+    print(f"PHRASE after the next login the prompt shows {NEW_PHRASE!r}, as `phrase` set it, "
+          f"not {FIRST_PHRASE!r}")
     state.send(qmp, prism_session.PASSWORD)
     try:
         status = state.qemu.wait(timeout=max(state.deadline - time.monotonic(), 1))
@@ -3877,7 +3973,7 @@ def elevate(args: argparse.Namespace) -> int:
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
         for leg in (_to_prompt, _elevate_plain, _elevate_once, _elevate_lease, _elevate_refused,
-                    _elevate_cover, _elevate_log, _elevate_poweroff):
+                    _elevate_cover, _elevate_log, _elevate_phrase, _elevate_poweroff):
             if not leg(state, qmp):
                 return EXIT_FAIL
         print("PASS: sudo in the terminal ran a command with a capability the user granted at the "

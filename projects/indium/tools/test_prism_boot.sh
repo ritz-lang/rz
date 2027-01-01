@@ -187,8 +187,9 @@
 # command starts has none, and the grant is revoked when the command exits
 # or its lease runs out. A wrong password grants nothing, no key typed at
 # the prompt reaches the terminal, a DISPLAY is refused, and a client that
-# opens a surface over the whole screen stays under the scrim. The last
-# elevated command powers the machine off.
+# opens a surface over the whole screen stays under the scrim. `phrase`
+# changes the account's personal phrase, and the prompt shows the new one
+# after the next login. The last elevated command powers the machine off.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -895,14 +896,15 @@ boot_split() {
 }
 
 # The split session to its first prompt, then commands elevated with `sudo`
-# (prism_m1.py elevate).
+# (prism_m1.py elevate), with a second login in it, so it has half another
+# boot's time more.
 boot_elevate() {
     local dir="$WORK/elevate"
     mkdir -p "$dir"
     image_volume "$ELEVATE_ESP" "-- mode=prism-v2" \
         --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
-        --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 3 / 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
 }
 
@@ -1780,7 +1782,7 @@ stage_elevate() {
     boot_times elevate "$WORK/elevate-serial.log"
     if [ "$rc" -eq 0 ]; then
         for marker in "PLAIN " "PROMPT " "WRONG " "GRANT " "NOPASS " "REVOKE " "NOLEAK " \
-                "EXPIRE " "REFUSE " "COVER " "LOG " "POWEROFF "; do
+                "EXPIRE " "REFUSE " "COVER " "LOG " "RELOGIN " "PHRASE " "POWEROFF "; do
             if ! printf '%s\n' "$out" | grep -q "^$marker"; then
                 echo "FAIL: the elevate boot did not report '$marker'" >&2
                 rc=1
@@ -1792,7 +1794,7 @@ stage_elevate() {
         tail -60 "$WORK/elevate-serial.log" | sed 's/^/  elevate: /' >&2
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys"
+    echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys; a phrase changed in the session shows on it after the next login"
 }
 
 stage_prismd() {

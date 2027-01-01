@@ -25,6 +25,8 @@
 #   - the shell starts in the home, and has the account's HOME, USER,
 #     LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
+#   - `phrase` refuses a wrong password and changes the account's personal
+#     phrase with the right one;
 #   - the session reads its owner record in /run/authd/owners, sees no other
 #     and cannot write it;
 #   - `ls` of `/`, /home, /sys, /sys/net, /run and /var lists only the names

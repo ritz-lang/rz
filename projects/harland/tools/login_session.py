@@ -31,7 +31,10 @@ shell_session.py does (its Console types a line at once). The session:
      $SHELL` prints `/home/USER USER USER /bin/rzsh`.
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
-     second `cat /dev/null` still prints nothing.
+     second `cat /dev/null` still prints nothing. `phrase`, which reaches
+     authd by a capability the session was lent and the shell inherits,
+     refuses a wrong password and changes the account's phrase with the right
+     one.
   7. The session reads the record of its owner, the one in OWNERS, and can
      write neither it nor another. The directories above the session's
      mounts: `ls` of `/`, /home, /sys, /sys/net, /run, /run/authd, OWNERS and
@@ -103,6 +106,9 @@ from shell_session import Console, NETD_CONFIGURED, PROMPT, is_prompt_line
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
+PHRASE_PROMPT = b"new phrase: "
+PHRASE_REFUSED = b"phrase: wrong password"
+PHRASE_CHANGED = b"phrase: changed; trusted prompts show it from your next login"
 REFUSAL = b"Login incorrect"
 # authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
 REJECT_DELAY = 1.0
@@ -335,6 +341,20 @@ class Session:
         self.con.type_bytes(b"\r")
         return time.monotonic()
 
+    def check_phrase(self, password: str, want: bytes, what: str) -> None:
+        """`phrase` at the shell, answered with `password`, prints `want`."""
+        self.con.type_line("phrase")
+        out = self.expect(PASSWORD_PROMPT)
+        if out is not None:
+            self.con.type_bytes(password.encode() + b"\r")
+            out = self.expect(PHRASE_PROMPT)
+        if not self.check(out is not None, "`phrase` asks for the password, then the phrase", self.con.buf):
+            return
+        self.check(password.encode() not in out, "`phrase` does not echo the password", out)
+        self.con.type_bytes(b"green door by the sea\r")
+        out = self.expect(PROMPT)
+        self.check(out is not None and want in out, what, out)
+
     def check_owner(self) -> None:
         """The session sees one owner record, its user's, and cannot write it."""
         self.con.type_line(f"ls {OWNERS}")
@@ -535,6 +555,8 @@ class Session:
                       "accepted, and prints nothing")
         self.run_line("cat /dev/null", lambda p: p == [],
                       "/dev/null kept nothing of the write")
+        self.check_phrase("wrong-password", PHRASE_REFUSED, "`phrase` refuses a wrong password")
+        self.check_phrase(self.password, PHRASE_CHANGED, "`phrase` changes the phrase with the right one")
         if self.node is not None:
             self.run_line("uname -n", lambda p: p == [self.node],
                           f"the /var/etc/hostname override outlived the reboot ({self.node})")

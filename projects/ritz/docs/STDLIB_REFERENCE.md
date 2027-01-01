@@ -4424,6 +4424,7 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 | `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's restart |
 | `service_narrow` | `fn(any: @CapHandle, name: StrView, rights: u32, grant: u32) -> Result<CapHandle, Errno>` | A capability for one name, from the one for every name: `rights` as far as `any` holds them, and the grant word its connections carry. `Err(Perm)` when `any` is another capability or lacks DERIVE, `Err(NoMem)` without room |
 | `service_seed` | `fn() -> Option<CapHandle>` | The registry capability among the program's seeds, for one name or for every name: what a supervisor passes on to a child it starts. `None` on Linux |
+| `service_seed_for` | `fn(service: u32, rights: u32) -> Option<CapHandle>` | The first seed for the one service with that id (`Seat.id`) that holds every one of `rights`: the capability a server lends its clients. `None` on Linux |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

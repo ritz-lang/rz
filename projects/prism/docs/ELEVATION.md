@@ -69,8 +69,8 @@ Prism:
   greeter asks for it at an account's first login (authd's `SeatLogin`
   answers `NeedPhrase` until one is chosen), authd keeps it in its store
   and hands it to prism-session alone, in the seat line's
-  `SessionStarted`. Both prompts show it. No reply on the login
-  channel carries it, and a session never holds the seat line.
+  `SessionStarted`. Both prompts show it. No reply to any other client
+  carries it, and a session never holds the seat line.
 - `fde_unlock.ritz` is the pre-Prism precedent: a process that owns the
   frame and keyboard outright, prompts, wipes the secret and exits.
 - `ritzlib` has `secure_zero` (`memory.ritz`, `Span.secure_zero`).
@@ -278,7 +278,9 @@ Any client can draw something that looks like a password box. Two defences:
 2. **A personal phrase** (D-E5): a short phrase the user chooses at first
    login, stored by `authd` with the account (U2). The prompt shows it; no client can read
    it. It catches the user who does not press the chord. It is an addition
-   to the chord, not a replacement for it.
+   to the chord, not a replacement for it. `phrase`, in the terminal,
+   changes it with the login's password; prompts show the new one from the
+   next login (`projects/authd/README.md`, "The personal phrase").
 
 The scrim and frame from §4.2 make the real prompt look different, but a
 client can imitate how a scrim looks. Only the chord proves the prompt is
@@ -436,6 +438,7 @@ follows no link on the way to it, since it can write where they cannot.
 | Threat | Defence | Residual |
 |---|---|---|
 | **Fake prompt**: an app draws a lookalike password box | The Secure Attention chord (§5) replaces it with the real prompt or the "no request" notice; the personal phrase; the frame only prismd can draw | A user who neither presses the chord nor checks the phrase |
+| **Phrase changed or guessed at**: an app asks authd for a new phrase | authd wants the login's password, throttled as a login's, and only an app with `account` in its `caps` reaches it: the terminal. No reply says what the phrase is | `phrase` reads the password in the terminal, so a compromised terminal sees it there. A program run in the terminal can use up the throttle, which shuts its own user out for a minute at a time |
 | **Keylogging client**: an app reads keys meant for the prompt | INPUT is held by prismd alone and never inherited; with the secure layer open, prismd hands keys only to the prompt surface | A compromised prismd, which is the trusted base anyway |
 | **Input injection**: an app types or clicks into the prompt | Harland has no synthetic-input call. Rule for any future one (virtual keyboard, remote desktop, test harness): refused while the secure layer is open. The arm delay drops input in the first ~300 ms | — |
 | **Compromised terminal** | It never sees the password: the keys go to prismd and the prompt, and the pty gets nothing. It can lie in the reason text, which the prompt marks as the requester's own. The scope, rights and app shown come from the request and the kernel. It cannot take the grant: the grant goes to `sudo`'s pid and is seed-only (P2). Harland has no debugger or memory-peek call into `sudo` | A terminal that runs its own `sudo` with a misleading reason gets what the user approves, no more |

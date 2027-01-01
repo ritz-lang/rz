@@ -226,7 +226,8 @@ On the text console, init runs a `login` program in place of rzsh, and it
 uses the same flow.
 
 On a display, the seat is prism-session (`authd/lib/seat.ritz`). authd
-serves the seat's name, `authd.seat`, beside `authd`; init gives
+serves the seat's name, `authd.seat`, beside `authd` (and `authd.account`,
+where a session's programs may change their account's personal phrase); init gives
 prism-session CONNECT on each (it grants the greeter the first), and authd,
 through the svcd it runs under, GRANT on prism-session's job. prism-session's connection to `authd.seat` is
 the seat line, made again when authd restarts. With each session it starts, authd grants
