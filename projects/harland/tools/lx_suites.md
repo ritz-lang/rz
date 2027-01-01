@@ -81,11 +81,14 @@ the release by sha256, `./configure`, `make -j1`, `make clean`, `make -jN`,
 `make install`), runs kirk's `syscalls` suite there, and prints two tables
 beside the same phases run on plain Linux. *Correctness* counts the tests
 that passed, failed, broke, skipped and warned on each side, then names each
-test that ends differently under lx and no known entry covers (`new`), and
-each known entry that no longer holds (`stale`). *Speed* gives each phase's
-wall time on both sides and their ratio, the guest's Linux syscalls a second
-(lx counts them per vCPU and reports them at exit), the Harland syscalls
-forwarded to CPU 0 meanwhile and CPU 0's busy share.
+test that ends worse under lx and no known entry covers (`new`), and each
+known entry that no longer holds (`stale`). A test lx passes, or skips where
+Linux did not pass it, is not worse. After `--quick` both sides count only
+the tests lx ran, and `run`, which Linux timed over every test, has no
+ratio. *Speed* gives each phase's wall time on both sides and their ratio,
+the guest's Linux syscalls a second (lx counts them per vCPU and reports them
+at exit), the Harland syscalls forwarded to CPU 0 meanwhile and CPU 0's busy
+share.
 
 - `ltpbench -j N` sets make's jobs; the default is one per vCPU.
   `LX_CPUS` (1 to 4, default all 4 here) and `LX_MEMORY_MIB` (default
@@ -95,9 +98,9 @@ forwarded to CPU 0 meanwhile and CPU 0's busy share.
   `~/ltpbench/runs.tsv`. A failed phase stops the run: fix it, then
   `ltpbench --from PHASE`. `ltpbench --report` prints the tables again.
 - The Linux side is `/share/linux/ltpbench/ltp_linux.tsv`, recorded on a
-  Linux host (it names the VM, if any), by the same script in the same Alpine release, in
-  a container of the same CPU count and memory as the guest (default
-  capabilities and seccomp, so the tests cannot change the host):
+  Linux host (it names the VM, if any), by the same script in the same Alpine
+  release, in a container of the same CPU count and memory as the guest
+  (default capabilities and seccomp, so the tests cannot change the host):
 
   ```sh
   python3 "$tools/lx_ltp_bench.py" linux "$work/linux" --cpus 4 --memory-mib 2048 \
@@ -116,27 +119,70 @@ No gate runs it. The numbers are below, newest first.
 
 ### Results
 
-**2026-12-31, bc-skronk, `ltpbench --quick`, stopped in `make-jN`.** No test
-has run under lx yet, so there is no correctness table.
+**2026-12-31 to 2027-01-01, bc-skronk-amd** (c8a.metal-48xl, EPYC 9R45, bare
+metal, SVM), the commit that added `ltpbench`, on 5b51c75982b1. The build is
+from `ltpbench --quick`, the suite from `ltpbench --from run`. 4 vCPUs, 2048
+MiB, `make -j4`; Linux on the same host with the same CPU count and memory.
+Other work shared the host: load about 100 to 230 on 192 CPUs.
 
-| phase | lx s | Linux s | lx/Linux | forwards | CPU 0 busy |
-|---|---|---|---|---|---|
-| setup | 4091.2 | 4.3 | 951x | 1475144 | 91.0% |
-| configure | 2909.3 | 9.7 | 300x | 1612272 | 88.9% |
+| correctness | lx | Linux |
+|---|---|---|
+| tests | 1552 | 1552 |
+| passed | 726 | 926 |
+| failed | 153 | 98 |
+| broken | 371 | 387 |
+| skipped | 302 | 139 |
+| warnings | 0 | 2 |
 
-These are not lx's cost on a real machine. bc-skronk is an EC2 virtual
-machine (c8i.48xlarge), so lx runs as a third-level guest, where probes put
-an exit at 0.6 to 0.8 ms of wall time. Other work shared the host (load 110 to
-240), and `setup` includes two downloads. At configure's ratio `make-jN`
-would take about 16 hours there: take the full run on bare metal.
+lx does worse than Linux at 251 tests, each an entry in
+`known-failures/7312.toml` with the first thing it says. Another 133 end
+differently but no worse: lx passes, or skips what Linux did not pass.
+Of Linux's own 485 failed or broken, 182 found no test device, 140 name a
+refused permission and 110 no kernel `.config`: the container's limits.
 
-What the exits are spent on: every path call asks the host about each
-directory on the way. Unpacking small files with `tar` took about 85 exits a
-file one directory down and about 270 nine down.
+| speed | lx s | Linux s | lx/Linux | lx syscalls/s | forwards | CPU 0 busy |
+|---|---|---|---|---|---|---|
+| setup | 360.5 | 4.0 | 90x | 2379 | 3214270 | 25.2% |
+| configure | 152.2 | 5.6 | 27x | 7584 | 1584329 | 14.7% |
+| make -j4 | 7196.2 | 150.8 | 48x | 9809 | 77703168 | 16.5% |
+| install | 777.9 | 25.8 | 30x | 3984 | 9442689 | 17.9% |
+| run | 3117.7 | 1338.3 | 2.3x | 22394 | 3909819 | 2.0% |
+
+`make -j1` (267.6 s on Linux) and `clean` have not run under lx. `setup`
+includes two downloads. Linux has no syscall count: `perf` was not allowed.
+Everything was on the host's shared disk but lx's `run`, which had its home
+disk on tmpfs. Much of `run` is tests that sleep, and under lx five end at
+324 s, 27 minutes together (`mq_notify03`, `sendfile07`, `sendfile07_64`,
+`sendmmsg01`, `splice02`).
+
+The disk is a small part of the gap. 129 programs (the `fcntl`, `open`,
+`mmap`, `read` and `fork` directories, `make -j4`; lx once, Linux three
+times):
+
+| files on | lx s | Linux s |
+|---|---|---|
+| the host's disk | 247.1 | 3.1 to 3.2 |
+| tmpfs | 213.6 | 3.2 to 3.3 |
+
+Where the vCPUs' time goes, from cycle counters in a profiling build of lxk
+(not in the tree), 240 s of `make -j4` in LTP's syscalls directory: 37%
+waiting for lxk's kernel lock, 27% idle, 25% in host calls, 1% in user code,
+the rest in lxk. Compiling one program at a time, where the lock is hardly
+waited for, about 70% of the busy time is host calls, led by `readlink` (one
+for each directory of a path) and `lseek`.
 
 The syscall counter's own cost is within the noise: `sysloop 2000000`, 30
-paired rounds, a median of 12 ns a call more with the counter than without
-(quartiles -80 and +168) on calls of about 2000 ns.
+paired rounds on bc-skronk, a median of 12 ns a call more with the counter
+than without (quartiles -80 and +168) on calls of about 2000 ns.
+
+**What a nightly run would cost.** From nothing, without `make -j1`, about
+3.2 hours of one 5-CPU, 5 GB machine: 2.4 to build, 0.9 to run. `make -j1`
+would add about 3.5 hours at `make -j4`'s ratio. The suite alone, on a kept
+home disk that has LTP installed (`ltpbench --from run`), is 52 minutes:
+run that nightly, and the build weekly or after a change to lx's file calls.
+
+**bc-skronk** (c8i.48xlarge, itself a VM, so lx was a third-level guest) took
+4091 s for `setup` and 2909 s for `configure`. Take numbers on bare metal.
 
 ## Open POSIX and Alpine utilities
 
