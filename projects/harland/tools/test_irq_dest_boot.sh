@@ -62,6 +62,10 @@
 #     256", W and I > 0): the 32-bit destination end to end. And a level-
 #     triggered I/O APIC pin: under AMD-Vi its entry's vector field is the
 #     IRTE handle, so it needs a directed EOI; under VT-d the broadcast does;
+#   - every virtio-blk request that waited for its interrupt got one
+#     ("[msix] virtio-blk interrupts: N, requests waited: W", N >= W > 0). The
+#     disk's vector is set before remapping is on, and AMD-Vi blocks a vector
+#     left in the plain format: each wait then ends at its watchdog;
 #   - amdvi boot: the kernel read I/O APIC ID 33 from the MADT ("I/O APIC at:
 #     A, ID 33") and the PS/2 keyboard got its interrupt ("[i8042] keyboard
 #     on IRQ 1");
@@ -225,6 +229,16 @@ check() {
     else
         grep -aE "Boot APs|TIMEOUT|skipped" "$SERIAL" | head -5
         echo "FAIL: $P the AP with APIC ID $AP_APIC_ID did not start: no \"(1 APs started)\""
+        rc=1
+    fi
+    local vio vio_n vio_w
+    vio=$(grep -aoE "\[msix\] virtio-blk interrupts: [0-9]+, requests waited: [0-9]+" "$SERIAL" | tail -1)
+    vio_n=$(echo "$vio" | sed -nE 's/.*interrupts: ([0-9]+),.*/\1/p')
+    vio_w=$(echo "$vio" | sed -nE 's/.*waited: ([0-9]+)$/\1/p')
+    if [ "${vio_w:-0}" -gt 0 ] && [ "$vio_n" -ge "$vio_w" ]; then
+        echo "PASS: $P virtio-blk's interrupts arrive ($vio_n for $vio_w requests that waited)"
+    else
+        echo "FAIL: $P virtio-blk lost interrupts: ${vio:-no \"[msix] virtio-blk interrupts: N, requests waited: W\"}"
         rc=1
     fi
     local bsp route irq1 irq4 want want_addr nirq n_count n_missed

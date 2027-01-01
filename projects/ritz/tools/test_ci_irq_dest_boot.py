@@ -72,6 +72,8 @@ REROUTE_256 = (r"    [irq] APIC ID 256: device interrupts -> APIC ID 0 (MSI addr
                r"beyond the 8-bit MSI/I/O APIC destination; no interrupt remapping or extended destination ID\n")
 NVME = (r"[msix] nvme harland-irq: MSI-X on, vectors admin=64 io=65\n"
         r"[msix] nvme interrupts: 3, commands waited: 2, completions without one: 0\n")
+# the virtio disk: an interrupt for each request that waited for one
+VIO = r"[msix] virtio-blk interrupts: 17, requests waited: 8, halted: 0, data: same\n"
 SUITE = r"  ALL TESTS PASSED\n"
 # q35 has an MCFG; config access moves to ECAM once segment 0 matches
 MCFG_0 = r"[pci] MCFG segment 0000 buses 00-ff ECAM B0000000\n"
@@ -81,7 +83,7 @@ PCI_ECAM = MCFG_0 + ECAM_OK
 # the plain boot's pxb-pcie root bus, found by the root-bus scan
 PXB_ROOT = r"[pci] root bus 0000:40: 2 functions\n"
 
-PASSED = X2APIC + DEST_8BIT + ioapic(0, 0) + bsp(0) + APS + REROUTE_256 + PCI_ECAM + PXB_ROOT + NVME + SUITE
+PASSED = X2APIC + DEST_8BIT + ioapic(0, 0) + bsp(0) + APS + REROUTE_256 + PCI_ECAM + PXB_ROOT + NVME + VIO + SUITE
 
 IR_ON = r"      Interrupt remapping: VT-d on, 1 unit(s), table at 3DE000, 32-bit x2APIC destinations (EIM)\n"
 DEST_IR = r"      Device interrupt destinations: interrupt remapping (32-bit APIC IDs)\n"
@@ -94,7 +96,7 @@ AP_IR = (r"[msix] nvme AP 256: nsid 1: LBA 32568-32767 fnv1a=2166136261, waited=
 # LAPIC's EOI broadcast clears it; AMD-Vi puts the IRTE handle there.
 LEVEL_VTD = r"      I/O APIC: level pin 23: entry vector 55 for vector 55, broadcast EOI\n"
 LEVEL_AMD = r"      I/O APIC: level pin 23: entry vector 23 for vector 55, directed EOI\n"
-VTD_PASSED = X2APIC + IR_ON + DEST_IR + IOAPIC_IR + LEVEL_VTD + bsp(0) + APS + PCI_ECAM + NVME_IR + AP_IR + SUITE
+VTD_PASSED = X2APIC + IR_ON + DEST_IR + IOAPIC_IR + LEVEL_VTD + bsp(0) + APS + PCI_ECAM + NVME_IR + AP_IR + VIO + SUITE
 
 AMD_ON = r"      Interrupt remapping: AMD-Vi on, 1 unit(s), device table at 3DB000, 32-bit x2APIC destinations (GA, XT)\n"
 # the amdvi guest's I/O APIC is renumbered to 33: past 4 bits
@@ -263,6 +265,8 @@ def test_the_vtd_line_does_not_pass_an_amdvi_boot(tree):
     (AMDVI_PASSED.replace("-> APIC ID 0, 0)", "-> APIC ID 0, 256)"), "want \"(IRTE 192, 193 -> APIC ID 0, 0)\""),
     # the AP's IRTE, and an interrupt delivered through it
     (AMDVI_PASSED.replace(AP_IR, ""), "no NVMe read on APIC ID 256"),
+    (AMDVI_PASSED.replace("interrupts: 17", "interrupts: 1"), "virtio-blk lost interrupts"),
+    (AMDVI_PASSED.replace(VIO, ""), "virtio-blk lost interrupts"),
     (AMDVI_PASSED.replace("IRTE 194 -> APIC ID 256", "IRTE 194 -> APIC ID 0"), "IRTE aimed at APIC ID 0, want 256"),
     (AMDVI_PASSED.replace(", IRTE 194 -> APIC ID 256", ""), "not set up through an IRTE"),
     (AMDVI_PASSED.replace("waited=1, interrupted=1", "waited=1, interrupted=0"), "interrupted=0"),
@@ -359,4 +363,3 @@ def _plant_image(root: Path) -> None:
         "version": 1, "compiler": "ritz1", "profile": "debug",
         "source_tree": "", "files": files,
     }))
-
