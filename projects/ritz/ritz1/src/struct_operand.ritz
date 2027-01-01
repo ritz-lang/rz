@@ -1,4 +1,5 @@
-# ritz1/src/struct_operand.ritz - a struct is no operand of an integer operator
+# ritz1/src/struct_operand.ritz - a struct or enum is no operand of an integer
+# operator
 #
 #     struct S
 #         x: i32
@@ -6,21 +7,26 @@
 #     var s: S
 #     let n: i64 = s + 1      # error: `+` on struct `S`: a struct is not an integer
 #     let m: i64 = s.y + 1    # fine: read one of its fields
+#     let b: bool = e < E.B   # error: `<` on enum `E`: an enum is not an integer
+#     let c: bool = @e == E.B # error: cannot compare @E with E
 #
 # An arithmetic, bitwise, shift or ordering operator, and a unary `-` or `~`,
-# refuse an operand Sema types as a struct by value, whatever spells it (a
-# local, a param, a `[N]S` element, a `*q`), at that operand, in ritz0's words
-# (_reject_struct_value).  So does `==` / `!=`, at the whole comparison; one of
-# a StrView, a String or an enum is refuse_aggregate_eq's, which says what to
-# write instead.  `+%` is wrapping_check's.  An operand Sema can't name as a
-# struct (an enum, a generic it has not resolved) is let through: a gap is a
-# missed refusal, never a refused program ritz0 accepts.
+# refuse an operand Sema types as a struct or enum by value, whatever spells it
+# (a local, a param, a `[N]S` element, a `*q`), at that operand, in ritz0's
+# words (_reject_struct_value).  So does `==` / `!=` of a struct, at the whole
+# comparison, and of a fieldless enum beside anything but one of its own; one of
+# a StrView, a String or an enum with a payload is refuse_aggregate_eq's, which
+# says what to write instead.  `+%` is wrapping_check's.  An operand Sema can't
+# name (a generic it has not resolved) is let through: a gap is a missed
+# refusal, never a refused program ritz0 accepts.
 
 import ritzlib.io { eprints }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_from }
 
 import ast
+import ast_helpers    # is_enum_type, enum_has_payload
+import enum_as_int    # eai_enum_of
 import sema
 import written_type   # struct_value
 
@@ -33,32 +39,61 @@ fn takes_numbers(op: OpKind) -> bool
         OpKind.Neg | OpKind.BitNot => true
         _ => op_is_bitwise(op)
 
-# A struct operand and the struct it is.
-struct StructOperand
+# An operand that is a struct, or an enum when `is_enum`, and its name.
+struct NamedOperand
     at: *Expr
     name: StrView
+    is_enum: bool
 
-# `side`, when Sema types it as a struct by value.
-fn as_struct_operand(sm: @&Sema, side: *Expr) -> Option<StructOperand>
+# The enum `x` is a value of.  None for anything else, a reference to one too.
+fn enum_value(sm: @&Sema, x: *Expr) -> Option<StrView>
+    if x == null
+        return None
+    match sema_expr_tref(sm, x)
+        Some(tr) =>
+            if tr.kind != TypeKind.Struct
+                return None
+            if is_enum_type(sm.pctx, tr.name)
+                return Some(tr.name)
+        None => pass
+    if x.kind == ExprKind.If
+        return if_enum_value(sm, x)
+    eai_enum_of(sm, x)
+
+# The enum the `if` value `x`, a `then` / `else` inside parentheses, is: its
+# first arm's that says.
+fn if_enum_value(sm: @&Sema, x: *Expr) -> Option<StrView>
+    var arm: *MatchArm = x.args as *MatchArm
+    while arm != null
+        let found: Option<StrView> = enum_value(sm, arm.body)
+        if found.is_some()
+            return found
+        arm = arm.next
+    None
+
+# `side`, when Sema types it as a struct or enum by value.
+fn as_named_operand(sm: @&Sema, side: *Expr) -> Option<NamedOperand>
     if side == null
         return None
-    Some(StructOperand { at: side, name: struct_value(sm, side)? })
+    match struct_value(sm, side)
+        Some(name) => Some(NamedOperand { at: side, name: name, is_enum: false })
+        None => Some(NamedOperand { at: side, name: enum_value(sm, side)?, is_enum: true })
 
-# The first operand of `e` that is a struct, the left one first.
-fn struct_operand_of(sm: @&Sema, e: *Expr) -> Option<StructOperand>
+# The first operand of `e` that is a struct or enum, the left one first.
+fn named_operand_of(sm: @&Sema, e: *Expr) -> Option<NamedOperand>
     match e.kind
         ExprKind.Binary =>
             # A chain's shared operand was the link before's to refuse.
             let left: *Expr = if e.shares_left then null else e.left
-            match as_struct_operand(sm, left)
+            match as_named_operand(sm, left)
                 Some(found) => Some(found)
-                None => as_struct_operand(sm, e.right)
-        ExprKind.Unary => as_struct_operand(sm, e.operand)
+                None => as_named_operand(sm, e.right)
+        ExprKind.Unary => as_named_operand(sm, e.operand)
         _ => None
 
 # The plain struct the operand `e` is.  A StrView's comparison has its own words.
 fn compared_struct(sm: @&Sema, e: *Expr) -> Option<StrView>
-    let name: StrView = as_struct_operand(sm, e)?.name
+    let name: StrView = struct_value(sm, e)?
     if name.eq("StrView") or name.eq("Span$u8") or name.eq("String")
         return None
     Some(name)
@@ -99,18 +134,59 @@ fn struct_compare_check(sm: @&Sema, e: *Expr)
                 None => pass
         None => pass
 
+# The type of `e`, beside an enum in a comparison, as ritz0 names it.  None for
+# a bool or an array, which is refused as one, and one Sema can't type.
+fn beside_enum_type(sm: @&Sema, e: *Expr) -> Option<String>
+    if e.kind == ExprKind.StringLit
+        return Some(string_from("StrView"))
+    match as_named_operand(sm, e)
+        Some(found) => Some(string_from(found.name))
+        None => compared_type(sm, e)
+
+fn is_fieldless_enum(sm: @&Sema, name: StrView) -> bool
+    match enum_find(sm.pctx, name)
+        Some(ei) => not enum_has_payload(sm.pctx, ei)
+        None => false
+
+# `==` / `!=` of a fieldless enum and a value of another type: the two are
+# refused as what they are, and not their tags compared.
+fn enum_compare_check(sm: @&Sema, e: *Expr)
+    let left: Option<StrView> = enum_value(sm, e.left)
+    let right: Option<StrView> = enum_value(sm, e.right)
+    match left
+        Some(name) =>
+            if not is_fieldless_enum(sm, name) or name.eq(right.unwrap_or(""))
+                return
+        None =>
+            # A struct or a StrView on the left has its own words.
+            if right.is_none() or struct_value(sm, e.left).is_some()
+                return
+    match beside_enum_type(sm, e.left)
+        Some(l) =>
+            match beside_enum_type(sm, e.right)
+                Some(r) =>
+                    sema_error_at(sm, e.span.line, e.span.col)
+                    eprint("cannot compare {l.as_view()} with {r.as_view()}\n")
+                None => pass
+        None => pass
+
 # Every binary and unary expression, before its operands.
 pub fn struct_operand_check(sm: @&Sema, e: *Expr)
     if e == null or e.wrapping
         return
     if e.kind == ExprKind.Binary and (e.op == OpKind.Eq or e.op == OpKind.Ne)
         struct_compare_check(sm, e)
+        enum_compare_check(sm, e)
         return
     if not takes_numbers(e.op)
         return
-    match struct_operand_of(sm, e)
+    match named_operand_of(sm, e)
         Some(found) =>
             sema_error_at(sm, found.at.span.line, found.at.span.col)
+            if found.is_enum
+                eprint("`{op_spelling(e.op)}` on enum `{found.name}`: ")
+                eprints("an enum is not an integer (convert it with `as`)\n")
+                return
             eprint("`{op_spelling(e.op)}` on struct `{found.name}`: ")
             eprints("a struct is not an integer (read one of its fields)\n")
         None => pass

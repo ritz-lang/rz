@@ -6010,7 +6010,9 @@ The rules:
   that integer type, holding its discriminant (§10.1). It is still no
   integer: convert explicitly to pass one as an integer. An enum value where
   an integer is expected (a return, an argument, an annotated `let` / `var`,
-  an assignment) is an error.
+  an assignment) is an error, and so is one in arithmetic or an ordering
+  (`e + 1`, `e < E.B`). `==` and `!=` compare a fieldless enum's value with
+  another value of that enum only: read through a reference first, `*r == E.B`.
 
 ```ritz expect-error="expected i64, found enum 'St'; convert with `as`"
 enum St

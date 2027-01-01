@@ -9,12 +9,16 @@ when the payload was the struct itself, so `self.at(k)?.inner.n` was
 method 'm' on unknown type". z8's `feedback_at(s, i)?.callee(pc, c)` is
 that shape.
 
+The same payload held in an untyped `let`, or read through a written `*`, had
+no field in ritz1 either: HELD's rows.
+
 Each program's exit code is checked on all three compilers (ritz0 the oracle).
 """
 
 import pytest
 
 import test_ritz1_for_header as for_header
+from test_table_rows import assert_runs
 
 pytestmark = pytest.mark.batched
 
@@ -167,3 +171,114 @@ PROGRAMS = {
 def test_field_of_a_try_through_a_ref_payload(run_with, name, compiler):
     program, expected = PROGRAMS[name]
     assert run_with(compiler, name, program) == expected
+
+
+# ---- the payload in an untyped `let`, or behind a `*` ----------------------
+
+_P = """\
+enum E
+    A
+    B
+
+struct Q
+    z: i16
+    w: f64
+
+struct P
+    x: i32
+    y: i32
+    e: E
+    q: Q
+    a: [3]i32
+
+impl P
+    fn sum(self: @P) -> i32
+        self.x + self.y
+
+    fn bump(self: @&P)
+        self.y += 1
+
+fn pick(p: @P, k: i32) -> Result<@P, i32>
+    if k == 0
+        return Err(3)
+    Ok(p)
+
+fn pick_mut(p: @&P, k: i32) -> Result<@&P, i32>
+    if k == 0
+        return Err(3)
+    Ok(p)
+
+fn maybe(p: @P, k: i32) -> Option<@P>
+    if k == 0
+        return None
+    Some(p)
+
+fn byte(b: @&u8) -> Result<@&u8, i32>
+    Ok(b)
+
+"""
+
+
+def _seven(*lines) -> tuple:
+    """`g(p, k)` ends with `lines`, which give 7 at k == 1 and `?`'s Err at 0."""
+    return (_P + "fn g(p: @&P, k: i32) -> Result<i32, i32>\n    " + "\n    ".join(lines) + """
+
+fn digit(p: @&P, k: i32) -> i32
+    match g(p, k)
+        Ok(v) => v
+        Err(e) => e * 10
+
+fn main() -> i32
+    var p: P = P { x: 1, y: 7, e: E.B, q: Q { z: 7, w: 7.0 }, a: [5, 6, 7] }
+    digit(@&p, 0) + digit(@&p, 1)
+""", 37)
+
+
+_LET = "let r = pick(p, k)?"
+_STAR = "(*(pick(p, k)?))"
+_UNWRAPPED = "(*(pick(p, k).unwrap()))"
+HELD = {
+    "let": _seven(_LET, "Ok(r.y)"),
+    "let_deref": _seven(_LET, "Ok((*r).y)"),
+    "let_copy": _seven(_LET, "let c: P = *r", "Ok(c.y)"),
+    "let_nested": _seven(_LET, "Ok(r.q.z as i32)"),
+    "let_float": _seven(_LET, "Ok((r.q.w + 0.0) as i32)"),
+    "let_array": _seven(_LET, "Ok(r.a[2])"),
+    "let_enum": _seven(_LET, "Ok(if r.e == E.B then 7 else 0)"),
+    "let_field_address": _seven(_LET, "let y: @i32 = @r.y", "Ok(*y)"),
+    "let_method": _seven(_LET, "Ok(r.sum() - 1)"),
+    "let_passed_on": _seven(_LET, "let s = pick(r, 1)?", "Ok(s.y)"),
+    "let_of_an_option": _seven("let o: Option<i32> = h(p, k)", "if o.is_none()", "    return Err(3)", "Ok(o.unwrap())"),
+    "let_mut_store": _seven("let r = pick_mut(p, k)?", "r.y += 2", "Ok(p.y - 2)"),
+    "let_mut_method": _seven("let r = pick_mut(p, k)?", "r.bump()", "Ok(p.y - 1)"),
+    "let_mut_byte": _seven(_LET, "var b: [2]u8 = [3, 9]", "let c = byte(@&b[0])?", "*c = 6",
+                           "Ok(b[0] as i32 + b[1] as i32 - 8)"),
+    "star": _seven(f"Ok({_STAR}.y)"),
+    "star_nested": _seven(f"Ok({_STAR}.q.z as i32)"),
+    "star_float": _seven(f"Ok(({_STAR}.q.w + 0.0) as i32)"),
+    "star_array": _seven(f"Ok({_STAR}.a[2])"),
+    "star_enum": _seven(f"Ok(if {_STAR}.e == E.B then 7 else 0)"),
+    "star_match": _seven(f"let v: i32 = match {_STAR}.e", "    E.B => 7", "    E.A => 0", "Ok(v)"),
+    "star_into_a_let": _seven(f"let q = {_STAR}.q", "Ok(q.z as i32)"),
+    "star_method": _seven(f"Ok({_STAR}.sum() - 1)"),
+    "star_mut": _seven("Ok((*(pick_mut(p, k)?)).y)"),
+    "star_mut_store": _seven("(*(pick_mut(p, k)?)).y += 2", "Ok(p.y - 2)"),
+    "star_unwrap": _seven(_LET, f"Ok({_UNWRAPPED}.y)"),
+    "star_unwrap_array": _seven(_LET, f"Ok({_UNWRAPPED}.a[2])"),
+    "star_unwrap_enum": _seven(_LET, f"Ok(if {_UNWRAPPED}.e == E.B then 7 else 0)"),
+    "star_unwrap_store": _seven(_LET, "(*(pick_mut(p, k).unwrap())).y = 9", "Ok(p.y - 2)"),
+}
+_OPTION = """fn h(p: @P, k: i32) -> Option<i32>
+    let r = maybe(p, k)?
+    Some(r.y + (*(maybe(p, k)?)).y - 7)
+
+fn g("""
+HELD["let_of_an_option"] = (HELD["let_of_an_option"][0].replace("fn g(", _OPTION, 1), 37)
+
+
+@pytest.mark.integration
+def test_a_held_ref_payload_has_its_fields(tmp_path):
+    for compiler in COMPILERS:
+        work = tmp_path / compiler
+        work.mkdir()
+        assert_runs(compiler, work, HELD)

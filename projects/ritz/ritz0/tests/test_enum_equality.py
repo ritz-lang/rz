@@ -327,10 +327,104 @@ TRY_REFUSED = {
 }
 
 
+# ---- an enum is no number, and equals only one of its own --------------------
+
+def _in_fn(line: str) -> str:
+    """`line` in a fn of an enum `e`, its references, and others' values."""
+    return f"""\
+enum E
+    A
+    B
+
+enum W: i64
+    X = 3
+    Y = 9
+
+enum Load
+    Full(i32)
+    Empty
+
+struct H
+    e: E
+
+fn f(k: i32) -> Result<E, i32>
+    Ok(E.B)
+
+fn lent(e: @E) -> Result<@E, i32>
+    Ok(e)
+
+fn back(e: @E) -> @E
+    e
+
+fn g(e: E, w: W, l: Load, h: H, r: @E, m: @&E, q: *E, a: [2]E, rw: @W) -> Result<i32, i32>
+    var n: i32 = 1
+    var v: E = e
+    let z = back(r)
+    {line}
+    Ok(0)
+
+fn main() -> i32
+    0
+"""
+
+
+def _no_number(op: str, line: str, enum: str = "E") -> tuple:
+    return (_in_fn(line), f"`{op}` on enum `{enum}`: an enum is not an integer (convert it with `as`)")
+
+
+def _unlike(left: str, right: str, line: str) -> tuple:
+    return (_in_fn(line), f"cannot compare {left} with {right}")
+
+
+ENUM_REFUSED = {
+    **{f"number_{op}": _no_number(op, f"let b: bool = ^e {op} E.B") for op in ("<", "<=", ">", ">=")},
+    **{f"number_{op}": _no_number(op, f"let b: i64 = ^e {op} 1")
+       for op in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")},   # the first `^` is the mark
+    "number_neg": _no_number("-", "let b: i64 = -^e"),
+    "number_inv": _no_number("~", "let b: i64 = ~^e"),
+    "number_compound": _no_number("+", "^v += 1"),
+    "number_on_the_right": _no_number("+", "let b: i64 = 1 + ^e"),
+    "number_variants": _no_number("<", "let b: bool = ^E.A < E.B"),
+    "number_repr": _no_number("<", "let b: bool = ^w < W.Y", "W"),
+    "number_payload": _no_number("+", "let b: i64 = ^l + 1", "Load"),
+    "number_field": _no_number("<", "let b: bool = ^h.e < E.B"),
+    "number_element": _no_number("+", "let b: i64 = ^a[1] + 1"),
+    "number_try": _no_number("<", "let b: bool = ^f(1)? < E.B"),
+    "number_unwrap": _no_number("+", "let b: i64 = ^f(1).unwrap() + 1"),
+    "number_deref": _no_number("<", "let b: bool = ^*q < E.B"),
+    "number_if": _no_number("<", "let b: bool = (^if n == 1 then e else v) < E.B"),
+    "number_beside_a_reference": _no_number("<", "let b: bool = r < ^E.B"),
+    "unlike_ref": _unlike("@E", "E", "let b: bool = ^r == E.B"),
+    "unlike_ref_ne": _unlike("@E", "E", "let b: bool = ^r != E.B"),
+    "unlike_address": _unlike("@E", "E", "let b: bool = ^@e == E.B"),
+    "unlike_mut_ref": _unlike("@&E", "E", "let b: bool = ^m == E.B"),
+    "unlike_pointer": _unlike("*E", "E", "let b: bool = ^q == E.B"),
+    "unlike_repr": _unlike("@W", "W", "let b: bool = ^rw == W.Y"),
+    "unlike_payload_ref": _unlike("@Load", "Load", "let b: bool = ^@l == l"),
+    "unlike_try": _unlike("@E", "E", "let b: bool = ^lent(r)? == E.B"),
+    # ritz1 compared the address with the tag.
+    "unlike_untyped_let": _unlike("@E", "E", "let b: bool = ^z == E.B"),
+    "unlike_ref_on_the_right": _unlike("E", "@E", "let b: bool = ^E.B == r"),
+    # ritz1 compared the tag with the number, or with the other enum's.
+    "unlike_literal": _unlike("E", "i64", "let b: bool = ^e == 1"),
+    "unlike_int": _unlike("E", "i32", "let b: bool = ^e != n"),
+    "unlike_int_on_the_left": _unlike("i32", "E", "let b: bool = ^n == e"),
+    "unlike_enum": _unlike("E", "W", "let b: bool = ^e == W.X"),
+    "unlike_struct": _unlike("E", "H", "let b: bool = ^e == h"),
+    "unlike_text": _unlike("E", "StrView", 'let b: bool = ^e == "B"'),
+}
+
+# What the checks allow.
+ENUM_KEPT = {
+    "cast": (_in_fn("let b: bool = (e as i32) < (E.B as i32)"), 0),
+    "derefs": (_in_fn("let b: bool = *r == *q and *m == e and z == r"), 0),
+}
+
+
 def test_an_enum_is_compared_whatever_gives_it(tmp_path):
     for compiler in ("ritz0", "ritz1_bootstrap"):
         runs, refused = tmp_path / f"{compiler}_runs", tmp_path / f"{compiler}_refused"
         runs.mkdir()
         refused.mkdir()
-        assert_runs(compiler, runs, TRY_OPERANDS)
-        assert_refusals(compiler, refused, TRY_REFUSED)
+        assert_runs(compiler, runs, TRY_OPERANDS | ENUM_KEPT)
+        assert_refusals(compiler, refused, TRY_REFUSED | ENUM_REFUSED)

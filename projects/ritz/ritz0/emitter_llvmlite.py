@@ -16457,6 +16457,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         angelo hinting/instructions.ritz comparing StrViews with `==`).
         """
         ty = left_val.type
+        if self._fieldless_enum_variants(ty) is not None:
+            # _try_enum_tag_compare took two of one enum: `E.A == r` is of two
+            # types, in _check_comparison's words for `r == E.A`.
+            other = self._infer_ritz_type(expr.right)
+            named = "another type" if other is None else self._format_ritz_type(other)
+            raise EmitError(f"cannot compare {self._type_spelling(str(ty))} with {named}",
+                            getattr(expr, 'span', None))
         if isinstance(ty, (ir.LiteralStructType, ir.IdentifiedStructType,
                            ir.ArrayType)):
             type_name = self._type_spelling(str(ty))
@@ -16466,9 +16473,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif type_name == 'String':
                 hint = " — use a.eq_string(@b) from ritzlib.string"
             elif any(t == ty for t, _ in self.enum_types.values()):
-                # A payload-less enum never reaches here (tag comparison
-                # handles it). So this is an enum carrying data, where tag
-                # equality would not be value equality.
+                # An enum carrying data, where tag equality would not be
+                # value equality.
                 hint = (" — a variant carries a payload, so `==` would compare"
                         " tags only; use `match` to test the variant")
             raise EmitError(

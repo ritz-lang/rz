@@ -249,7 +249,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `addr_deref` | Makes each `*(@q)` / `*(@&q)` of a pointer or reference `q` the node `q`, once every check has run, so the emitter types it by the binding, field or element that holds it. `sema_type.through_addr_deref` is the rule; Sema's typers read through it. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
-| `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548). |
+| `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548), nor is an enum, which `==` / `!=` compares only with its own. |
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
 | `pointer_sum` | Makes each `i + p` the node `p + i`, before any check reads its statement, so typing, stride and load all read the pointer off the left operand. `Expr.right_first` keeps the source's evaluation order; what follows moves, borrows or emission reads the operands through `Expr.first_operand` / `second_operand`. |
 | `ptr_arith` | Pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`: any other arithmetic operand that is a pointer or reference is refused (§7.1, #4657). |
@@ -547,8 +547,9 @@ empty. A note that belongs to a move goes on that check's own entry.
 - `struct_operand` — an arithmetic, bitwise, shift or ordering operator,
   and a unary `-` / `~`, refuse an operand Sema types as a struct by value
   (a local, a param, an element, a `*q`), at the operand, in ritz0's words
-  (#6548). `==` / `!=` of a plain struct are refused at the
-  comparison; a StrView's, a String's and an enum's are `refuse_aggregate_eq`'s,
+  (#6548), or as an enum. `==` / `!=` of a plain struct, and of a fieldless
+  enum beside a value of another type, are refused at the comparison; a
+  StrView's, a String's and a payload enum's are `refuse_aggregate_eq`'s,
   `+%` is `wrapping`'s.
 
 - `struct_variants` — same-named structs (§15.3, §17.2, #4111): the parser
