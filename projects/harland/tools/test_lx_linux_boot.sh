@@ -69,8 +69,8 @@
 # pty transcript is copied to the serial line.
 #
 # `svm` (the default) runs harland's SVM backend on TCG's HARLAND_SVM_CPU
-# (accel.sh), since a KVM host CPU here has no SVM. `vmx` runs its VMX
-# backend under KVM with the host CPU, and skips without KVM or VMX. The
+# (accel.sh), `svm-kvm` the same backend on a host CPU with SVM. `vmx` runs
+# its VMX backend; both skip without KVM or that CPU. The
 # tier-1 list does not name this boot.
 #
 # Boot 4 (`-- stage=storm`), the same disk on four CPUs: lx's runners are
@@ -93,7 +93,7 @@
 # on a disk of its own. reboot and net need install in the same run (the
 # repository it sets), and prism needs net (the tools it installs).
 #
-# Usage: tools/test_lx_linux_boot.sh [svm|vmx]   (default svm; vmx needs KVM on a VMX host)
+# Usage: tools/test_lx_linux_boot.sh [svm|svm-kvm|vmx]   (default svm)
 #        STAGES=a,b,...   of install, reboot, net, storm, serve, prism (default: all)
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N   seconds each boot may take (default 1000; TCG: x4)
@@ -155,10 +155,10 @@ for _ in range(4):
 print(" ".join(str(s.getsockname()[1]) for s in held))')
 [ -n "${UNTRUSTED_PORT:-}" ] || setup_error "no free ports on 127.0.0.1"
 
-BACKEND="${1:-svm}"
+BACKEND="${1:-${LX_BACKEND:-svm}}"
 case "$BACKEND" in
-    svm|vmx) ;;
-    *) echo "usage: $0 [svm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
+    svm|svm-kvm|vmx) ;;
+    *) echo "usage: $0 [svm|svm-kvm|vmx] (got '$BACKEND')" >&2; exit 2 ;;
 esac
 
 STAGES="${STAGES:-install,reboot,net,storm,serve,prism}"
@@ -180,13 +180,8 @@ if wants prism && ! wants net; then
 fi
 
 . "$SCRIPT_DIR/accel.sh"
-if [ "$BACKEND" = svm ]; then
-    # KVM would pass -cpu host, and an Intel host has no SVM. qemu64 does not
-    # advertise RDRAND; apk's libcrypto asks getrandom for it.
-    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
-else
-    accel_vmx
-fi
+# qemu64 does not advertise RDRAND; apk's libcrypto asks getrandom for it.
+accel_lx "$BACKEND" +rdrand
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1000}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
@@ -406,7 +401,7 @@ served = open(sys.argv[2], "rb").read()
 stage = sys.argv[3]
 package = sys.argv[4].encode()
 fixture = open(sys.argv[5], "rb").read() if os.path.exists(sys.argv[5]) else b""
-backend = sys.argv[6]
+backend = sys.argv[6].removesuffix("-kvm")
 fail = False
 
 

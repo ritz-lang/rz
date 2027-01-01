@@ -477,12 +477,18 @@ _VCPUS_RUN = {
 }
 
 
+def _backend(name: str | None) -> str:
+    """The harland backend, svm or vmx, that LX_BACKEND `name` runs guests
+    on: accel.sh's svm-kvm is svm on a real CPU."""
+    return (name or os.environ.get("LX_BACKEND", "svm")).removesuffix("-kvm")
+
+
 def lx_threads(log: list[str], backend: str | None = None) -> list[str]:
     """Suite lx's threads on `backend`, suite_machine.sh's LX_BACKEND when
     not given: l4test's lines in order, its vCPUs run as that backend runs
     them. l4test judges its own limits; a log that names the other way to
     run them was judged by the wrong ones."""
-    vcpus, waited_out, fails, naps = _VCPUS_RUN[backend or os.environ.get("LX_BACKEND", "svm")]
+    vcpus, waited_out, fails, naps = _VCPUS_RUN[_backend(backend)]
     return _lx([
         r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
         r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
@@ -575,10 +581,9 @@ _VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM
 def vm_self_tests(log: list[str], backend: str | None = None) -> list[str]:
     """The kernel's vm self-tests on `log`: each one `backend` runs passed,
     the guest's own two lines reached the console, and none of the kernel's
-    self-tests failed. `backend` is suite_machine.sh's LX_BACKEND, svm or
-    vmx, the machine's own when not given."""
-    backend = backend or os.environ.get("LX_BACKEND", "svm")
-    wanted = _VM_TESTS if backend == "svm" else _VM_TESTS_BOTH
+    self-tests failed. `backend` is suite_machine.sh's LX_BACKEND, the
+    machine's own when not given."""
+    wanted = _VM_TESTS if _backend(backend) == "svm" else _VM_TESTS_BOTH
     text = "\n".join(log)
     problems = [f"no [boot-test] PASS {t}" for t in wanted
                 if re.search(rf"\[boot-test\] PASS {t}$", text, re.M) is None]

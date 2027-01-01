@@ -8,9 +8,9 @@
 #
 # `vmx` (the default) runs harland's VMX backend under KVM with the host
 # CPU, and skips without KVM or VMX. `svm` runs its SVM backend on TCG's
-# HARLAND_SVM_CPU (accel.sh).
+# HARLAND_SVM_CPU (accel.sh), `svm-kvm` on a host CPU with SVM.
 #
-# Usage: tools/test_wx_boot.sh [vmx|svm]
+# Usage: tools/test_wx_boot.sh [vmx|svm|svm-kvm]
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 120; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
@@ -38,18 +38,14 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 
-BACKEND="${1:-vmx}"
+BACKEND="${1:-${LX_BACKEND:-vmx}}"
 case "$BACKEND" in
-    vmx|svm) ;;
-    *) echo "usage: $0 [vmx|svm] (got '$BACKEND')" >&2; exit 2 ;;
+    vmx|svm|svm-kvm) ;;
+    *) echo "usage: $0 [vmx|svm|svm-kvm] (got '$BACKEND')" >&2; exit 2 ;;
 esac
 
 . "$SCRIPT_DIR/accel.sh"
-if [ "$BACKEND" = vmx ]; then
-    accel_vmx
-else
-    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU"
-fi
+accel_lx "$BACKEND"
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
 
 . "$SCRIPT_DIR/os_out.sh"

@@ -18,11 +18,12 @@
 # bulk, and TCP and UDP request/response. Each must finish; the numbers are
 # TCG's, for rperf's matrix.py (its harland-linux-vf-lx row).
 #
-# KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt.
+# The guest runs on harland's SVM backend under TCG, or on the host's own SVM
+# or VMX with LX_BACKEND.
 #
 # Usage: tools/test_lx_vf_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B   svm (TCG, the default), svm-kvm or vmx (accel.sh)
 #        BOOT_TIMEOUT=N seconds the boot may take (default 1500; TCG: x4)
 #        KEEP_WORK=DIR  qemu writes the serial log there as it runs
 #        RPERF_SECONDS=N, RPERF_SIZE=N   each run (default 3 s, 64 bytes)
@@ -71,7 +72,7 @@ FORWARD="$(free_port)"
 [ -n "$REGISTRY_PORT" ] && [ -n "$FORWARD" ] || setup_error "no free port on 127.0.0.1"
 
 . "$SCRIPT_DIR/accel.sh"
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+accel_lx "${LX_BACKEND:-svm}" +rdrand
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-1500}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
