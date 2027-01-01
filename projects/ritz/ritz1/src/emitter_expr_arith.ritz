@@ -20,6 +20,7 @@ import emitter_expr_access   # emit_whole_array_error
 import ref_check           # ref_temp_call
 import ownership           # own_temp_slot_of, own_lend_temps
 import emitter_try         # emit_try_payload_addr
+import expr_enum           # try_payload_name
 import narrowing           # emit_narrow_operand
 import wrapping            # Trap, trap_text: Sema's constant check gives the same
 import emitter_match
@@ -47,7 +48,9 @@ fn tagged_enum_operand(s: @&EmitterState, e: *Expr) -> StrView
         if ctor_family_is(e, "Option$")
             return "Option"
         return "Result"
-    let typed: StrView = match_scrutinee_type(s, e)
+    let typed: StrView = match e.kind
+        ExprKind.Try => try_payload_name(s, e)
+        _ => match_scrutinee_type(s, e)
     if not unnamed(typed) and is_tagged_enum_type(typed)
         return typed
     no_name()
@@ -78,25 +81,35 @@ fn refuse_tagged_enum_eq(s: @&EmitterState, e: *Expr) -> bool
     s.emit_nd_error_sv(e.span.line, e.span.col, msg.as_view())
     true
 
+# The enum of the variant `e`, a `Shape.Dot`, or the struct or enum the field
+# it reads is; else no_name().
+fn member_aggregate_name(s: @&EmitterState, e: *Expr) -> StrView
+    let variant_of: StrView = s.qualified_variant_enum(e)
+    if not unnamed(variant_of)
+        return variant_of
+    match resolve_member_chain_field(s, e)
+        Some(fld) =>
+            if fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
+                return fld.field_type_name
+        None => pass
+    no_name()
+
 # The by-value struct or user enum `e` is, as its LLVM type names it; unnamed
 # when it is a scalar, a pointer, or not statically known.
 fn eq_aggregate_operand(s: @&EmitterState, e: *Expr) -> StrView
     let none: StrView = no_name()
     if e == null
         return none
-    var name: StrView = none
-    if e.kind == ExprKind.Member
-        name = s.qualified_variant_enum(e)   # `Shape.Dot`
-        if unnamed(name)
-            match resolve_member_chain_field(s, e)
-                Some(fld) =>
-                    if fld.field_type == TypeKind.Struct and fld.field_type_name.len > 0
-                        name = fld.field_type_name
-                None => pass
-    else if e.kind == ExprKind.Unary and e.op == OpKind.Deref and e.operand != null
-        name = deref_pointee_struct_name(s, e.operand)   # `*q`
-    else
-        name = resolve_expr_struct_name(s, e)
+    let name: StrView = match e.kind
+        ExprKind.Member => member_aggregate_name(s, e)
+        ExprKind.Unary =>
+            if e.op == OpKind.Deref and e.operand != null
+                deref_pointee_struct_name(s, e.operand)   # `*q`
+            else
+                resolve_expr_struct_name(s, e)
+        ExprKind.Try => try_payload_name(s, e)
+        ExprKind.If | ExprKind.Match => arms_value_name(s, e)
+        _ => resolve_expr_struct_name(s, e)
     if unnamed(name) or name.len == 0 or is_tagged_enum_type(name)
         return none
     match enum_find(s.sym.mono.pctx, name)
@@ -564,13 +577,37 @@ fn emit_narrow_operand(s: @&EmitterState, e: *Expr, reg: i32, bits: i32, unsigne
     format_into(s, "  %.{wide} = {extend} i{bits} %.{low} to i64\n")
     wide
 
+# The unit enum the value of `operand` is, or no_name().
+fn unit_enum_operand_name(s: @&EmitterState, operand: *Expr) -> StrView
+    let name: StrView = match operand.kind
+        ExprKind.Try => try_payload_name(s, operand)
+        ExprKind.If | ExprKind.Match => arms_value_name(s, operand)
+        # `*q` / `**r` loads the %E deref_pointee_struct_name names;
+        # unit_enum_expr_name knows every memory read.
+        _ => unit_enum_expr_name(s, operand)
+    if not is_user_enum_name(s.sym.mono.pctx, name)
+        return no_name()
+    name
+
+# The struct or enum the `if` or `match` `e` gives, or no_name().  Sema
+# notes it of every arm but an `E.V`, which names its enum itself.
+fn arms_value_name(s: @&EmitterState, e: *Expr) -> StrView
+    if not e.value_ty_name.is_empty()
+        return e.value_ty_name
+    var arm: *MatchArm = e.args as *MatchArm
+    while arm != null
+        if arm.body != null and arm.body.kind == ExprKind.Member
+            let named: StrView = s.qualified_variant_enum(arm.body)
+            if not unnamed(named)
+                return named
+        arm = arm.next
+    no_name()
+
 # `reg` (the value of `operand`) as an i64.  A unit-enum
 # operand's `%Kind` aggregate becomes its zero-extended i8 tag; any other
 # operand is already i64 and is returned unchanged.
 fn unit_enum_tag_to_i64(s: @&EmitterState, operand: *Expr, reg: i32) -> i32
-    # `*q` / `**r` loads the %E deref_pointee_struct_name names;
-    # unit_enum_expr_name knows every memory read.
-    let en: StrView = unit_enum_expr_name(s, operand)
+    let en: StrView = unit_enum_operand_name(s, operand)
     if en.len == 0
         return reg
     let tag: i32 = s.next_reg()

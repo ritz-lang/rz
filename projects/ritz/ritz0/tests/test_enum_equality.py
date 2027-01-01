@@ -41,8 +41,8 @@ import pytest
 import fast_link
 
 from ritz0_inproc import run_ritz0
+from test_table_rows import assert_refusals, assert_runs
 
-# Every test compiles with ritz0.
 pytestmark = pytest.mark.integration
 
 
@@ -214,3 +214,123 @@ def test_strview_equality_still_rejected(tmp_path):
     assert "a.eq(b)" in (result.stdout + result.stderr), (
         "the StrView rejection lost its remediation hint"
     )
+
+
+# ---- an operand that is `x?`, an `if`, an `unwrap()` or `*(x?)` -------------
+
+_OPERANDS = """\
+enum E
+    A
+    B
+    C
+
+enum F: u32
+    X = 70000
+    Y = 4464
+
+enum Load
+    Full(i32)
+    Empty
+
+fn f(k: i32) -> Result<E, i32>
+    if k == 0
+        return Err(1)
+    Ok(if k == 1 then E.B else E.C)
+
+fn o(k: i32) -> Option<E>
+    match f(k)
+        Ok(e) => Some(e)
+        Err(n) => None
+
+fn wide(k: i32) -> Result<F, i32>
+    if k == 0
+        return Err(1)
+    Ok(if k == 1 then F.X else F.Y)
+
+fn lent(x: @E, k: i32) -> Result<@E, i32>
+    if k == 0
+        return Err(1)
+    Ok(x)
+
+fn load(k: i32) -> Result<Load, i32>
+    Ok(Load.Full(k))
+
+fn held(k: i32) -> Result<Option<i32>, i32>
+    Ok(Some(k))
+
+fn text(k: i32) -> Result<StrView, i32>
+    Ok("a")
+
+async fn later(k: i32) -> Result<E, i32>
+    f(k)
+
+"""
+
+
+def _tells(*lines, equal=True, future=False, decls="") -> tuple:
+    """`g(k)` ends with `lines`, a compare true at k == 1 alone (or, not
+    `equal`, false there alone), and gives its `?`'s Err at k == 0."""
+    sig, call = ("async fn g", "(await g(k))") if future else ("fn g", "g(k)")
+    return (_OPERANDS + decls + f"{sig}(k: i32) -> Result<bool, i32>\n    " + "\n    ".join(lines) + f"""
+
+fn digit(k: i32) -> i32
+    match {call}
+        Ok(v) => if v then 1 else 2
+        Err(e) => 3
+
+fn main() -> i32
+    digit(0) * 25 + digit(1) * 5 + digit(2)
+""", 82 if equal else 86)
+
+
+_V = "let v: E = f(k)?"
+TRY_OPERANDS = {
+    "try_eq": _tells("Ok(f(k)? == E.B)"),
+    "try_ne": _tells("Ok(f(k)? != E.B)", equal=False),
+    "eq_try": _tells("Ok(E.B == f(k)?)"),
+    "ne_try": _tells("Ok(E.B != f(k)?)", equal=False),
+    "both_eq": _tells("Ok(f(k)? == f(1)?)"),
+    "both_ne": _tells("Ok(f(k)? != f(1)?)", equal=False),
+    "if_try_eq": _tells("if f(k)? == E.B", "    return Ok(true)", "Ok(false)"),
+    "if_try_ne": _tells("if f(k)? != E.B", "    return Ok(true)", "Ok(false)", equal=False),
+    "option": _tells("let b: Option<bool> = same(k)", "if b.is_none()", "    return Err(1)", "Ok(b.unwrap())",
+                     decls="fn same(k: i32) -> Option<bool>\n    Some(o(k)? == E.B)\n\n"),
+    "wide_tag": _tells("Ok(wide(k)? == F.X)"),
+    "a_local": _tells("let r = f(k)", "Ok(r? == E.B)"),
+    "awaited": _tells("Ok((await later(k))? == E.B)", future=True),
+    "both_around_an_await": _tells("Ok(f(1)? == (await later(k))?)", future=True),
+    "an_if": _tells(_V, "Ok((if k < 9 then v else E.A) == E.B)"),
+    "an_if_of_variants": _tells(_V, "Ok((if k == 1 then E.B else E.A) == v)"),
+    "an_if_of_tries": _tells("Ok((if k < 9 then f(k)? else E.A) != E.B)", equal=False),
+    "unwrapped": _tells(_V, "Ok(E.B == f(k).unwrap())"),
+    "deref_of_try": _tells(_V, "Ok(*(lent(@v, k)?) == E.B)"),
+    "deref_of_unwrap": _tells(_V, "Ok(*(lent(@v, k).unwrap()) == E.B)"),
+    "deref_of_try_into_a_let": _tells(_V, "let w: E = *(lent(@v, k)?)", "Ok(w == E.B)"),
+}
+
+_PAYLOAD = (" — a variant carries a payload, so `==` would compare tags only; "
+            "use `match` to test the variant")
+
+
+def _refused(compare: str, said: str) -> tuple:
+    return (_tells(f"Ok({compare})")[0], said)
+
+
+TRY_REFUSED = {
+    "payload_enum": _refused("^load(k)? == load(1)?", "'==' is not supported for struct type 'Load'" + _PAYLOAD),
+    "an_if_of_payload_enums": _refused(
+        "(^if k < 9 then load(k)? else load(1)?) == (if k < 9 then load(1)? else load(k)?)",
+        "'==' is not supported for struct type 'Load'" + _PAYLOAD),
+    "option": _refused("^held(k)? != held(1)?", "'!=' is not supported for struct type 'Option$i32'" + _PAYLOAD),
+    "text": _refused("^text(k)? == text(1)?",
+                     "'==' is not supported for struct type 'StrView' — use a.eq(b) from ritzlib.strview"),
+}
+
+
+def test_an_enum_is_compared_whatever_gives_it(tmp_path):
+    for compiler in ("ritz0", "ritz1_bootstrap"):
+        runs, refused = tmp_path / f"{compiler}_runs", tmp_path / f"{compiler}_refused"
+        runs.mkdir()
+        refused.mkdir()
+        assert_runs(compiler, runs, TRY_OPERANDS)
+        assert_refusals(compiler, refused, TRY_REFUSED)
