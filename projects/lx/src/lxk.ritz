@@ -137,7 +137,7 @@ import lib.layout {
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
     ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX,
-    FIONCLEX, F_GETPIPE_SZ, F_SETPIPE_SZ, EXDEV,
+    FIONCLEX, F_GETPIPE_SZ, F_SETPIPE_SZ, EXDEV, O_DIRECT,
     F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK,
     LINUX_CLOSE, LINUX_CLOSE_RANGE,
     LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
@@ -145,7 +145,7 @@ import lib.layout {
     LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID,
     LINUX_GETEUID, LINUX_GETGID, LINUX_GETPGID, LINUX_GETPGRP, LINUX_GETPID, LINUX_GETPPID,
     LINUX_GETTID, LINUX_GETUID, LINUX_IOCTL, LINUX_KILL, LINUX_LSTAT, LINUX_MMAP, LINUX_LINK,
-    LINUX_TEE, LINUX_CLOCK_NANOSLEEP, LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP,
+    LINUX_SPLICE, LINUX_TEE, LINUX_CLOCK_NANOSLEEP, LINUX_MPROTECT, LINUX_MUNMAP, LINUX_NANOSLEEP,
     LINUX_NEWFSTATAT,
     LINUX_OPEN, LINUX_OPENAT, LINUX_PIPE, LINUX_PIPE2, LINUX_POLL, LINUX_PPOLL, LINUX_SELECT,
     LINUX_CHMOD, LINUX_FCHMOD, LINUX_FCHMODAT, LINUX_FCHMODAT2, LINUX_RMDIR, LINUX_CHOWN,
@@ -233,6 +233,7 @@ import lib.stack {
     EXEC_VECTOR_BYTES, SavedAuxv, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
     write_linux_argv, write_linux_stack,
 }
+import lib.pollset { PollEntry, PollSet, Via }
 import lib.pipebuf {
     pipe_pages_for, PipeBuf, ResizeError, Xfer, PIPE_BOTH, PIPE_BUF, PIPE_MAX_PAGES, PIPE_READ,
     PIPE_WRITE,
@@ -256,8 +257,10 @@ import lib.futex {
 }
 import lib.edges { Edges }
 import lib.epoll {
-    Asked, EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
-    LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
+    EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLLIN, EPOLLOUT,
+    EPOLLERR, EPOLLHUP, EPOLLRDHUP,
+    LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_PWAIT2,
+    LINUX_EPOLL_WAIT,
 }
 import lib.vfpace { VfPace }
 import lib.vfsetup { VfCall, VfSetup, VF_SETUP_BYTES }
@@ -447,6 +450,7 @@ struct Task
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
     terminal: Terminal      # its process's controlling terminal
     opening: Option<HeldOpening>   # the FIFO's end an open(2) under way holds
+    loan: Option<i64>             # the pipe whose front its splice is writing out
     trace: Tracing                # ptrace's: its tracer, and the stop it is in
 
 # An open(2) of a FIFO that waits for its other end, made `depth` signal
@@ -657,9 +661,6 @@ var g_cpus: [VCPU_MAX]CpuState
 # task or reads user memory, and one in ring 3 on the changed tables is made
 # to at once (shoot_down). Written under the kernel lock, read without it.
 var g_pt_changes: u64
-var g_pfds: [POLL_BYTES]u8
-var g_hostfds: [POLL_BYTES]u8
-var g_poll_map: [16]i64
 var g_tty: [1024]u8
 var g_tty_head: i64
 var g_tty_len: i64
@@ -729,11 +730,11 @@ const HOST_RETRY_NS: u64 = 10000000
 # died waiting leaves its slot until then. Long, so that it never stands in
 # for a wake.
 const HOST_WAIT_MS: u64 = 300000
-const POLL_MAX: i64 = 128
-const POLL_WANTS: i64 = 256              # each entry may want input and room
+const POLL_WANTS: i64 = 2 * SOCK_CAP     # each socket for input and for room
+# Descriptors one NATIVE_POLL takes.
+const HOST_POLL_MAX: i64 = 64
 const POLL_FD: i64 = 8
-const POLL_BYTES: i64 = 1024             # POLL_MAX entries of POLL_FD
-const POLL_NVAL: u8 = 0x20
+const POLL_NVAL: u32 = 0x20
 const FUTEX_VM_SHIFT: u64 = 48
 const FUTEX_ADDR_MASK: u64 = 0x0000FFFFFFFFFFFF
 const SIG_CAP: i64 = 65
@@ -1440,6 +1441,12 @@ fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
 
 const SPLICE_F_NONBLOCK: u64 = 2
 const SPLICE_FLAGS: u64 = 15
+# No descriptor: an argument its callee never looks at.
+const NO_FD: u64 = U64_MAX
+
+# Splice flags `flags` where one of the descriptors is `nonblocking`.
+fn flags_for(flags: u64, nonblocking: bool) -> u64
+    if nonblocking then flags | SPLICE_F_NONBLOCK else flags
 
 fn tee_block(flags: u64) -> i64
     if (flags & SPLICE_F_NONBLOCK) != 0
@@ -1447,34 +1454,132 @@ fn tee_block(flags: u64) -> i64
     g_yield = true
     0
 
+# An end of a pipe or a FIFO as splice and tee take one. A socketpair's end
+# is a socket to them.
+struct PipeEnd
+    id: i64
+    end: i64
+    nonblock: bool
+
+fn pipe_end_of(slot: i64) -> Option<PipeEnd>
+    match g_fds.kind_of(slot)
+        FdKind.Pipe =>
+            let end: i64 = g_fds.pipe_end(slot)
+            if end == PIPE_BOTH
+                return None
+            Some(PipeEnd { id: g_fds.pipe_id(slot), end: end, nonblock: pipe_nonblock(slot) })
+        FdKind.Object =>
+            let id: i64 = g_fds.object_of(slot)?
+            let obj: Obj = g_objs.get(id)?
+            match obj
+                Fifo(open) =>
+                    Some(PipeEnd { id: open.pipe, end: open.end, nonblock: g_objs.nonblocking(id) })
+                Memory | Mqueue | Uring | Event | Timer | Signal | Pty | Link => None
+        FdKind.Empty | FdKind.Stdio | FdKind.Host => None
+        FdKind.Synth | FdKind.Socket | FdKind.Epoll => None
+
+# Whether `slot` was opened for reading.
+fn opened_to_read(slot: i64) -> bool
+    let mode: u64 = opened_mode(slot)
+    mode == 0 or mode == O_RDWR_FLAG as u64
+
+# Whether `slot` was opened for writing.
+fn opened_to_write(slot: i64) -> bool
+    let mode: u64 = opened_mode(slot)
+    mode == O_WRONLY or mode == O_RDWR_FLAG as u64
+
+# The access mode F_GETFL reports of open `slot`; a socket and an epoll
+# instance have both.
+fn opened_mode(slot: i64) -> u64
+    let flags: i64 = match g_fds.kind_of(slot)
+        FdKind.Socket | FdKind.Epoll => O_RDWR_FLAG
+        FdKind.Object =>
+            match g_fds.object_of(slot)
+                Some(id) => object_fcntl(id, F_GETFL, 0).unwrap_or(O_ACCMODE as i64)
+                None => O_ACCMODE as i64
+        FdKind.Empty => O_ACCMODE as i64
+        FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Pipe => g_fds.access_bits(slot)
+    (flags as u64) & O_ACCMODE
+
+# What a splice or tee between pipes finds before it moves any bytes.
+enum PipesStep
+    Move
+    Stop(i64)                   # its result, or 0 with the call to run again
+
+# Linux's order: the source's bytes first, then the target's reader and room.
+fn pipes_step(from: i64, to: i64, flags: u64) -> PipesStep
+    match g_pipes[from].peek([])
+        Moved(_) => pass
+        Block => return PipesStep.Stop(tee_block(flags))
+        End => return PipesStep.Stop(0)
+        Bad | TooLong => return PipesStep.Stop(EBADF)
+    pipe_room_step(to, flags)
+
+fn pipe_room_step(to: i64, flags: u64) -> PipesStep
+    if g_pipes[to].readers <= 0
+        apply_sig(g_cur, SIGPIPE_NUM)
+        return PipesStep.Stop(EPIPE)
+    if g_pipes[to].room() <= 0
+        return PipesStep.Stop(tee_block(flags))
+    PipesStep.Move
+
 fn linux_tee(input: u64, output: u64, count: u64, flags: u64) -> i64
     let src: i64 = fd_slot(input)
     let dst: i64 = fd_slot(output)
-    if g_fds.kind_of(src) == FdKind.Empty or g_fds.kind_of(dst) == FdKind.Empty
-        return EBADF
-    if g_fds.kind_of(src) != FdKind.Pipe or g_fds.kind_of(dst) != FdKind.Pipe
-        return EINVAL
-    if g_fds.pipe_end(src) != PIPE_READ or g_fds.pipe_end(dst) != PIPE_WRITE
-        return EBADF
-    let from: i64 = g_fds.pipe_id(src)
-    let to: i64 = g_fds.pipe_id(dst)
-    if from < 0 or from >= PIPE_SLOTS or to < 0 or to >= PIPE_SLOTS
-        return EBADF
-    if from == to or flags > SPLICE_FLAGS
+    if (flags & U32_MAX) > SPLICE_FLAGS
         return EINVAL
     if count == 0
         return 0
-    var raw: [256]u8
-    let buf: [u8] = @raw
-    var want: i64 = as_count(count)
-    if want > buf.len
-        want = buf.len
-    let n: i64 = match g_pipes[from].peek(buf.to(want))
-        Moved(got) => got
-        Block => return tee_block(flags)
-        End => return 0
-        Bad | TooLong => return EBADF
-    write_pipe_bytes(to, buf.to(n), flags)
+    if not opened_to_read(src) or not opened_to_write(dst)
+        return EBADF
+    let from: PipeEnd = match pipe_end_of(src)
+        Some(p) => p
+        None => return EINVAL
+    let to: PipeEnd = match pipe_end_of(dst)
+        Some(p) => p
+        None => return EINVAL
+    if from.id == to.id
+        return EINVAL
+    let how: u64 = flags_for(flags, from.nonblock or to.nonblock)
+    match pipes_step(from.id, to.id, how)
+        Move => splice_bytes(to.id, g_pipes[from.id].front(as_count(count)))
+        Stop(result) => result
+
+# Bytes written to pipe `to`, which has room, as a splice's: no packet of
+# their own. How many it took.
+fn splice_bytes(to: i64, bytes: Span<u8>) -> i64
+    if not give_pages(to, bytes.len)
+        return ENOMEM
+    match g_pipes[to].splice_from(bytes)
+        Moved(n) =>
+            wake_retry()
+            n
+        Block => 0
+        End => EPIPE
+        Bad => EBADF
+        TooLong => EMSGSIZE
+
+# Bytes from pipe `from` to pipe `to`, up to `count`, as far as the one has
+# them and the other room.
+fn splice_pipes(from: i64, to: i64, count: u64, flags: u64) -> i64
+    if from == to
+        return EINVAL
+    match pipes_step(from, to, flags)
+        Move => pass
+        Stop(result) => return result
+    let total: i64 = as_count(count)
+    var done: i64 = 0
+    while done < total and g_pipes[to].room() > 0
+        let bytes: Span<u8> = g_pipes[from].front(total - done)
+        if bytes.len == 0
+            break
+        let moved: i64 = splice_bytes(to, bytes)
+        if moved <= 0
+            return if done > 0 then done else moved
+        g_pipes[from].skip(moved)
+        done += moved
+    wake_retry()
+    done
 
 fn write_pipe_bytes(to: i64, bytes: Span<u8>, flags: u64) -> i64
     write_pipe_as(to, bytes, flags, Push.Now)
@@ -1507,7 +1612,7 @@ fn give_pages(id: i64, want: i64) -> bool
                 let page: u64 = alloc_cow()
                 if page == 0
                     let fits: i64 = g_pipes[id].writable(want)
-                    return if g_pipes[id].datagram then fits >= want else fits > 0
+                    return if g_pipes[id].keeps_messages() then fits >= want else fits > 0
                 g_pipes[id].install(slot, page)
             None => return true
 
@@ -1526,8 +1631,9 @@ fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
         return EBADF
     write_pipe(id, end == PIPE_WRITE, pipe_nonblock(slot), va, count)
 
-# Write `count` bytes at `va` to pipe `id`, as many as its room takes: to a
-# `whole` pipe, a write of at most PIPE_BUF bytes goes in at once or waits.
+# Write `count` bytes at `va` to pipe `id`: to a `whole` pipe, a write of at
+# most PIPE_BUF bytes goes in at once or waits. A blocking write waits until
+# all of `count` is in: what its runs have written is kept in write_done.
 fn write_pipe(id: i64, whole: bool, nonblock: bool, va: u64, count: u64) -> i64
     if g_pipes[id].datagram and count > g_pipes[id].capacity() as u64
         return EMSGSIZE
@@ -1539,17 +1645,23 @@ fn write_pipe(id: i64, whole: bool, nonblock: bool, va: u64, count: u64) -> i64
         return tee_block(flags)
     var tmp: [4096]u8
     let buf: [u8] = @tmp
-    var done: i64 = 0
+    var done: i64 = g_tasks[g_cur].write_done as i64
+    g_tasks[g_cur].write_done = 0
     loop
         let left: i64 = total - done
         let want: i64 = if left > buf.len then buf.len else left
+        if done > 0 and g_pipes[id].readers > 0 and not g_pipes[id].takes(want)
+            if nonblock
+                return done
+            g_tasks[g_cur].write_done = done as u64
+            return tee_block(flags)
         if copy_from_user(va + (done as u64), buf, want) < 0
             return if done > 0 then done else EFAULT
         let wrote: i64 = write_pipe_bytes(id, buf.to(want), flags)
         if wrote < 0
             return if done > 0 then done else wrote
         done += wrote
-        if done >= total or wrote < want or g_pipes[id].room() == 0 or g_yield
+        if done >= total or wrote == 0
             return done
 
 fn linux_read_pipe(slot: i64, va: u64, count: u64) -> i64
@@ -1578,7 +1690,8 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
     var done: i64 = 0
     loop
         let left: i64 = total - done
-        let want: i64 = if left > all.len then all.len else left
+        let want: i64 = g_pipes[id].piece(if left > all.len then all.len else left)
+        let message: bool = g_pipes[id].at_message()
         match read_bytes(id, all[0..want])
             Xfer.Moved(got) =>
                 if got < 0
@@ -1588,7 +1701,7 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
                     return if done > 0 then done else copied
                 done += got
                 wake_retry()
-                if got < want or done >= total or g_pipes[id].datagram
+                if got < want or done >= total or message
                     return done
             Xfer.Block =>
                 if done > 0
@@ -1598,10 +1711,30 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
             Xfer.End => return done
             Xfer.Bad | Xfer.TooLong => return if done > 0 then done else EBADF
 
+# The current task's splice waits for its target to take the front of pipe
+# `id`: no other reader has those bytes meanwhile, and the pipe stays open.
+fn lend_pipe(id: i64)
+    if g_tasks[g_cur].loan.is_some()
+        return
+    hold_pipe(id, PIPE_READ)
+    g_pipes[id].lent = true
+    g_tasks[g_cur].loan = Some(id)
+
+# The pipe task `slot`'s splice was writing out is its readers' again.
+fn end_loan(slot: i64)
+    let id: i64 = match g_tasks[slot].loan
+        Some(n) => n
+        None => return
+    g_tasks[slot].loan = None
+    g_pipes[id].lent = false
+    let _last: bool = release_pipe(id, PIPE_READ)
+    wake_retry()
+
 # Task `slot`'s call on a host file no longer waits, and its place in the
 # file's line goes: another task may have its turn. The host finishes what it
 # has begun, a write whole, into and out of its own memory.
 fn drop_file_call(slot: i64)
+    end_loan(slot)
     g_tasks[slot].ra_fill = None
     g_tasks[slot].fault = FaultRead.none()
     match g_tasks[slot].file_wait
@@ -1895,6 +2028,7 @@ impl BufAt
         let piece: IoVec = match buf
             UserBuf.Flat(va, len) => IoVec { base: va, len: len }
             UserBuf.Vec(_, _) => IoVec { base: 0, len: 0 }
+            UserBuf.Ring(_, _) => unreachable("a splice's bytes go to a socket")
         var here: BufAt = BufAt { buf: buf, piece: piece, next: 0 }
         var left: u64 = skip
         while left > 0 and here.settle()?
@@ -1907,7 +2041,7 @@ impl BufAt
     fn settle(self: @&BufAt) -> Result<bool, i64>
         while self.piece.len == 0
             match self.buf
-                UserBuf.Flat(_, _) => return Ok(false)
+                UserBuf.Flat | UserBuf.Ring => return Ok(false)
                 UserBuf.Vec(iov, count) =>
                     if self.next >= count
                         return Ok(false)
@@ -4407,15 +4541,15 @@ fn ring_io(sqe: [u8]) -> i64
         if va != OFFSET_CURRENT or off != OFFSET_CURRENT
             return EOPNOTSUPP
         let source: u64 = i32_at(sqe, 44) as u64
-        let moved: i64 = linux_tee(source, fd, len, SPLICE_F_NONBLOCK)
-        if moved <= 0
-            return moved
-        let id: i64 = g_fds.pipe_id(fd_slot(source))
-        var consumed: [256]u8
-        let buf: [u8] = @consumed
-        match read_bytes(id, buf.to(moved))
-            Moved(n) => return n
-            _ => return EINVAL
+        let from: PipeEnd = match pipe_end_of(fd_slot(source))
+            Some(p) => p
+            None => return EINVAL
+        let to: PipeEnd = match pipe_end_of(slot)
+            Some(p) => p
+            None => return EINVAL
+        if from.end == PIPE_WRITE or to.end == PIPE_READ
+            return EBADF
+        return splice_pipes(from.id, to.id, len, SPLICE_F_NONBLOCK)
     if op != 22 and op != 23 and op != 1 and op != 2
         return EOPNOTSUPP
     let writing: bool = op == 23 or op == 2
@@ -4425,14 +4559,20 @@ fn ring_io(sqe: [u8]) -> i64
         FdKind.Pipe =>
             if g_fds.pipe_end(slot) == (if writing then PIPE_READ else PIPE_WRITE)
                 return EBADF
-            let events: u8 = if writing then POLLOUT_BIT else POLLIN_BIT
+            let events: u32 = if writing then EPOLLOUT else EPOLLIN
             if len != 0 and pipe_revents(slot, events) == 0
                 return EAGAIN
-            if vector
-                return vectored(fd, va, len, OFFSET_CURRENT, writing)
-            if writing
-                return linux_write_pipe(slot, va, len)
-            return linux_read_pipe(slot, va, len)
+            let moved: i64 = if vector
+                vectored(fd, va, len, OFFSET_CURRENT, writing)
+            else if writing
+                linux_write_pipe(slot, va, len)
+            else
+                linux_read_pipe(slot, va, len)
+            if not call_waits()
+                return moved
+            # The ring runs nothing twice: the entry ends with what it moved.
+            let part: i64 = cut_short(0)
+            return if part > 0 then part else EAGAIN
         FdKind.Host =>
             if vector
                 return host_io(slot, UserBuf.Vec(va, len), off, writing, DiskWait.Here)
@@ -4462,7 +4602,7 @@ fn defer_pipe_read(id: i64, sqe: [u8]) -> bool
     if g_fds.kind_of(slot) != FdKind.Pipe or g_fds.pipe_end(slot) == PIPE_WRITE
         return false
     let pipe: i64 = g_fds.pipe_id(slot)
-    if pipe < 0 or pipe >= PIPE_SLOTS or pipe_revents(slot, POLLIN_BIT) != 0
+    if pipe < 0 or pipe >= PIPE_SLOTS or pipe_revents(slot, EPOLLIN) != 0
         return false
     for i in 0..READ_LIMIT
         if g_reads[i].is_none()
@@ -6439,9 +6579,14 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
                 return pipe_size_fcntl(id, cmd, arg)
             if cmd == F_SETFL
                 g_pipes[id].set_nonblock(g_fds.pipe_end(slot), (arg & O_NONBLOCK_FLAG) != 0)
+                if g_fds.pipe_end(slot) == PIPE_WRITE
+                    g_pipes[id].packets = (arg & O_DIRECT) != 0
                 return 0
-            if cmd == F_GETFL and pipe_nonblock(slot)
-                return g_fds.access_bits(slot) | (O_NONBLOCK_FLAG as i64)
+            if cmd == F_GETFL
+                let nonblock: u64 = if pipe_nonblock(slot) then O_NONBLOCK_FLAG else 0
+                let packets: bool = g_fds.pipe_end(slot) == PIPE_WRITE and g_pipes[id].packets
+                let direct: u64 = if packets then O_DIRECT else 0
+                return g_fds.access_bits(slot) | ((nonblock | direct) as i64)
             fd_fcntl(slot, cmd, arg)
         FdKind.Synth | FdKind.Stdio | FdKind.Host | FdKind.Epoll => fd_fcntl(slot, cmd, arg)
 
@@ -6797,6 +6942,8 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
         g_tasks[slot].regs.rax = EINTR as u64
         g_tasks[slot].retry = false
         g_tasks[slot].mq_receiver = None
+    if not stage_posted(slot)
+        end_loan(slot)
     yield_opening(slot)
     var saved: TaskRegs = g_tasks[slot].regs
     # A call that runs again shows as stopped at its `syscall` instruction,
@@ -7182,11 +7329,12 @@ fn put_i32(buf: [u8], at: i64, v: i64)
         i += 1
 
 fn linux_pipe(va: u64, flags: u64) -> i64
-    if (flags & (O_NONBLOCK_FLAG | O_CLOEXEC)) != flags
+    if (flags & (O_NONBLOCK_FLAG | O_CLOEXEC | O_DIRECT)) != flags
         return EINVAL
     let id: i64 = alloc_pipe()
     if id < 0
         return ENFILE
+    g_pipes[id].packets = (flags & O_DIRECT) != 0
     if (flags & O_NONBLOCK_FLAG) != 0
         g_pipes[id].set_nonblock(PIPE_READ, true)
         g_pipes[id].set_nonblock(PIPE_WRITE, true)
@@ -7944,7 +8092,7 @@ fn break_cow(va: u64) -> bool
     let fixed: bool = match fix_fault(va)
         WriteFix.Fixed => true
         WriteFix.NoMemory | WriteFix.Refused => false
-    fixed or grow_stack(va) or touched(va)
+    fixed or ((grow_stack(va) or touched(va)) and vm_prots().writable(va))
 
 fn output_page(va: u64, len: u64) -> Option<u64>
     if not break_cow(va)
@@ -8914,10 +9062,7 @@ fn finish(result: i64)
                 free_thread(g_cur)
         RunKind.Waiting =>
             if g_tasks[g_cur].stopped
-                # Stopped by its own call, a kill of itself: a call with no
-                # wait to take up has its result when the task continues.
-                if not g_tasks[g_cur].held.waits()
-                    g_tasks[g_cur].regs.rax = result as u64
+                hold_call(result)
             else if g_sleep_ms > 0
                 begin_sleep()
             else if g_yield
@@ -8930,16 +9075,38 @@ fn finish(result: i64)
                 set_kind(g_cur, if g_rerun then RunKind.Ready else RunKind.Waiting)
                 g_tasks[g_cur].retry = true
             else
-                g_tasks[g_cur].wait_deadline = None
-                g_tasks[g_cur].write_done = 0
-                drop_file_call(g_cur)
-                end_opening()
-                g_tasks[g_cur].sig_wait = 0
-                g_tasks[g_cur].regs.rax = result as u64
-                g_tasks[g_cur].retry = false
+                end_call(result)
                 set_kind(g_cur, RunKind.Running)
     take_deferred_stop()
     schedule()
+
+# The current task's call is over, with `result`.
+fn end_call(result: i64)
+    g_tasks[g_cur].wait_deadline = None
+    g_tasks[g_cur].write_done = 0
+    drop_file_call(g_cur)
+    end_opening()
+    g_tasks[g_cur].sig_wait = 0
+    g_tasks[g_cur].regs.rax = result as u64
+    g_tasks[g_cur].retry = false
+
+# The current task's call left it stopped: it killed itself with a stop, or
+# another vCPU's stop came as it entered the call. A call that waits is held
+# for the continue to take up; any other has its result then.
+fn hold_call(result: i64)
+    if g_tasks[g_cur].held.waits()
+        return
+    if g_sleep_ms > 0
+        begin_sleep()
+        g_tasks[g_cur].held = HeldWait { retry: false, sleep_until: g_run[g_cur].sleep_until }
+        sleep_to(g_cur, 0)
+    else if g_yield
+        g_tasks[g_cur].held = HeldWait { retry: true, sleep_until: 0 }
+    else if waits_for_file(g_cur)
+        # The host still holds the call: its end stores the result.
+        g_tasks[g_cur].regs.rax = result as u64
+    else
+        end_call(result)
 
 # The current task stops now that its call has ended, when a stop came while
 # the call was out (host_call_out): the stop keeps what the call left, a
@@ -13734,18 +13901,9 @@ fn poll_timeout_ms(arg: u64) -> i64
 # ppoll: poll with a timespec, NULL for no limit. The signal mask is not
 # swapped: nothing is delivered while a task waits here.
 fn linux_ppoll(fds_va: u64, nfds_u: u64, tmo_va: u64) -> i64
-    if tmo_va == 0
-        return linux_poll(fds_va, nfds_u, -1)
-    var raw: [16]u8 = [0; 16]
-    let got: i64 = copy_from_user(tmo_va, @raw, 16)
-    if got < 0
-        return got
-    let sec: i64 = u64_at(@raw, 0) as i64
-    let nsec: i64 = u64_at(@raw, 8) as i64
-    if sec < 0 or nsec < 0 or nsec >= 1000000000
-        return EINVAL
-    let sec_use: i64 = if sec > POLL_SEC_CAP then POLL_SEC_CAP else sec
-    linux_poll(fds_va, nfds_u, sec_use * 1000 + (nsec + NS_PER_MS - 1) / NS_PER_MS)
+    match timespec_ms(tmo_va)
+        Ok(ms) => linux_poll(fds_va, nfds_u, ms)
+        Err(e) => e
 
 # Whether the guest's own terminal has input a read would return now: a
 # line, or any byte with ICANON off, or the end of input.
@@ -13757,40 +13915,27 @@ fn tty_readable() -> bool
 fn tty_readable_now() -> bool
     tty_line_len() >= 0 or g_tty_eof
 
-# Poll the guest terminal through lxk's line buffer. The underlying host
-# descriptor may already have been drained.
 fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
-    let nfds: i64 = nfds_u as i64
-    if nfds < 0 or nfds > POLL_MAX
+    let nfds: i64 = c_int(nfds_u)
+    if nfds < 0 or nfds > FD_CAP
         return EINVAL
-    if nfds == 0
-        if timeout_ms > 0
-            g_sleep_ms = timeout_ms
-        return 0
-    let bytes: i64 = nfds * POLL_FD
-    if bytes < 0 or bytes > g_pfds.len
-        return EINVAL
-    let copied: i64 = copy_from_user(fds_va, @g_pfds, bytes)
-    if copied < 0
-        return copied
-    all_is_news(nfds)
-    let looked: PollPass = match poll_entries(nfds, timeout_ms)
+    g_polls.clear()
+    var raw: [POLL_FD]u8 = [0; POLL_FD]
+    for k in 0..nfds
+        let copied: i64 = copy_from_user(fds_va +% (k * POLL_FD) as u64, @raw, POLL_FD)
+        if copied < 0
+            return copied
+        g_polls.add(PollEntry.of(i32_signed_at(@raw, 0), u16_at(@raw, 4) as u32))
+    let looked: PollPass = match poll_entries(timeout_ms)
         Some(p) => p
         None => return 0
-    var k: i64 = 0
-    while k < nfds
-        let at: i64 = k * POLL_FD
-        var pair: [2]u8 = [0; 2]
-        pair[0] = g_pfds[at + 6]
-        pair[1] = g_pfds[at + 7]
-        let at_u: u64 = at as u64
-        if fds_va > U64_MAX - at_u or fds_va + at_u > U64_MAX - 6
-            return EFAULT
-        let wrote: i64 = copy_to_user_at(fds_va + at_u + 6, @pair, 0, 2)
+    for k in 0..nfds
+        let revents: u32 = g_polls.entries[k].revents
+        let pair: [2]u8 = [(revents & 0xFF) as u8, ((revents >> 8) & 0xFF) as u8]
+        let wrote: i64 = copy_to_user_at(fds_va +% (k * POLL_FD + 6) as u64, @pair, 0, 2)
         if wrote < 0
             return wrote
-        k += 1
-    if looked.ready == 0 and poll_idle(nfds, timeout_ms, looked.unwatched)
+    if looked.ready == 0 and poll_idle(timeout_ms, looked.unwatched)
         return 0
     looked.ready
 
@@ -13806,12 +13951,12 @@ fn wait_end(now: u64, timeout_ms: i64) -> u64
             g_tasks[g_cur].wait_deadline = Some(end)
             end
 
-# Wait for the first `nfds` entries of g_pfds, none of them ready: false
-# when the call's time is over. `unwatched` is PollPass's.
-fn poll_idle(nfds: i64, timeout_ms: i64, unwatched: bool) -> bool
+# Wait for the entries of g_polls, none of them ready: false when the call's
+# time is over. `unwatched` is PollPass's.
+fn poll_idle(timeout_ms: i64, unwatched: bool) -> bool
     if timeout_ms == 0 or not task_ok(g_cur)
         return false
-    let timer: Option<u64> = poll_timer_ns(nfds, unwatched)
+    let timer: Option<u64> = poll_timer_ns(unwatched)
     if timeout_ms < 0
         match timer
             Some(ns) => sleep_then_rerun(ns)
@@ -13828,18 +13973,44 @@ fn poll_idle(nfds: i64, timeout_ms: i64, unwatched: bool) -> bool
 
 # poll's revents for guest pipe or socketpair descriptor `fd`, which asked
 # for `events`. Hangup and error are reported whether asked for or not.
-fn pipe_revents(fd: i64, events: u8) -> u8
+fn pipe_revents(fd: i64, events: u32) -> u32
     let end: i64 = g_fds.pipe_end(fd)
-    let rd: i64 = g_fds.pipe_id(fd)
-    let wr: i64 = if end == PIPE_BOTH then g_fds.pipe_out(fd).unwrap_or(-1) else rd
-    var got: u8 = 0
-    if end == PIPE_READ or end == PIPE_BOTH
-        if rd >= 0 and rd < PIPE_SLOTS
-            got = got | g_pipes[rd].revents(PIPE_READ)
-    if end == PIPE_WRITE or end == PIPE_BOTH
-        if wr >= 0 and wr < PIPE_SLOTS
-            got = got | g_pipes[wr].revents(PIPE_WRITE)
-    got & (events | POLL_ERR_BIT | POLL_HUP_BIT)
+    let id: i64 = g_fds.pipe_id(fd)
+    if id < 0 or id >= PIPE_SLOTS
+        return 0
+    if end != PIPE_BOTH
+        return asked(g_pipes[id].revents(end) as u32, events)
+    let out: i64 = match g_fds.pipe_out(fd)
+        Some(n) => n
+        None => return 0
+    if g_pipes[id].datagram
+        let both: u8 = g_pipes[id].revents(PIPE_READ) | g_pipes[out].revents(PIPE_WRITE)
+        return asked(both as u32, events)
+    asked(stream_ready(LoopStream { input: Some(id), output: Some(out) }), events)
+
+# What a poll for `events` reports of `ready`.
+fn asked(ready: u32, events: u32) -> u32
+    ready & (events | EPOLLERR | EPOLLHUP)
+
+# All that poll can report of a connected stream: input that has ended, by
+# the peer's hand or this end's, is readable and RDHUP, and a stream both
+# of whose directions have ended is hung up.
+fn stream_ready(stream: LoopStream) -> u32
+    var got: u32 = 0
+    var over: bool = true
+    match stream.input
+        Some(pipe) =>
+            got = (g_pipes[pipe].revents(PIPE_READ) & POLLIN_BIT) as u32
+            over = g_pipes[pipe].writers <= 0
+        None => pass
+    if over
+        got = got | EPOLLIN | EPOLLRDHUP
+    match stream.output
+        Some(pipe) =>
+            got = got | (g_pipes[pipe].revents(PIPE_WRITE) as u32)
+            over = over and g_pipes[pipe].readers <= 0
+        None => got = got | EPOLLOUT
+    if over then got | EPOLLHUP else got
 
 const LINUX_GETITIMER: u64 = 36
 const LINUX_ALARM: u64 = 37
@@ -14022,120 +14193,141 @@ struct PollPass
     ready: i64              # how many have an event to report
     unwatched: bool         # a host stream no slot waits for: look again soon
 
-# The revents of each g_pfds entry that an edge-triggered watch has told
-# already: they are not reported, and a wait goes on past them.
-var g_told: [POLL_MAX]u8
+# Answer the entries of g_polls, and those their epoll instances add. None
+# while the call waits on a socket.
+fn poll_entries(timeout_ms: i64) -> Option<PollPass>
+    var k: i64 = 0
+    while k < g_polls.len
+        look_at(@&g_polls.entries[k], k)
+        k += 1
+    ask_host()
+    let waits: bool = g_polls.settle() == 0 and timeout_ms != 0
+    let unwatched: bool = waits and not watch_host_fds()
+    if not poll_socks(if waits then timeout_ms else 0)
+        return None
+    Some(PollPass { ready: g_polls.settle(), unwatched: unwatched })
 
-# None of the first `nfds` entries of g_pfds has been told before.
-fn all_is_news(nfds: i64)
-    for k in 0..nfds
-        g_told[k] = 0
-
-fn drop_told(nfds: i64)
-    for k in 0..nfds
-        let at: i64 = k * POLL_FD + 6
-        g_pfds[at] = g_pfds[at] & ~g_told[k]
-
-# Answer the first `nfds` entries of g_pfds in place: their revents, less
-# what g_told has. None while the call waits on a socket.
-fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
-    var nvalid: i64 = 0
-    var nwant: i64 = 0
-    var i: i64 = 0
-    while i < nfds
-        let at: i64 = i * POLL_FD
-        let guest_fd: i64 = i32_signed_at(@g_pfds, at)
-        let host: i64 = g_fds.host_of(guest_fd)
-        let sock: Option<i64> = g_fds.sock_of(guest_fd)
-        let obj: Option<i64> = g_fds.object_of(guest_fd)
-        g_pfds[at + 6] = 0
-        g_pfds[at + 7] = 0
-        if guest_fd < 0
-            pass
-        else if obj.is_some()
-            g_pfds[at + 6] = match obj
-                Some(id) => object_revents(id, g_pfds[at + 4])
-                None => 0
-        else if g_fds.node_of(guest_fd).is_some()
-            g_pfds[at + 6] = g_pfds[at + 4] & (POLLIN_BIT | POLLOUT_BIT)
-        else if sock.is_some()
-            match sock
-                Some(id) =>
-                    let events: u8 = g_pfds[at + 4]
-                    match loop_revents(id, events)
-                        Some(bits) => g_pfds[at + 6] = bits
-                        None =>
-                            if (events & POLLOUT_BIT) != 0
-                                g_wants[nwant] = PollSock { sock: id, room: true, at: at }
-                                nwant += 1
-                            if (events & POLLIN_BIT) != 0
-                                g_wants[nwant] = PollSock { sock: id, room: false, at: at }
-                                nwant += 1
+# Answer `entry`, entry `k` of g_polls, or say who can.
+fn look_at(entry: @&PollEntry, k: i64)
+    let fd: i64 = entry.fd
+    let events: u32 = entry.events
+    entry.revents = 0
+    entry.via = Via.Known
+    if fd < 0
+        return
+    match g_fds.kind_of(fd)
+        FdKind.Empty => entry.revents = POLL_NVAL
+        FdKind.Synth => entry.revents = events & (EPOLLIN | EPOLLOUT)
+        FdKind.Pipe => entry.revents = pipe_revents(fd, events)
+        FdKind.Object =>
+            match g_fds.object_of(fd)
+                Some(id) => entry.revents = object_revents(id, events)
                 None => pass
-        else if g_fds.pipe_end(guest_fd) >= 0
-            g_pfds[at + 6] = pipe_revents(guest_fd, g_pfds[at + 4])
-        else if host < 0
-            g_pfds[at + 6] = POLL_NVAL
-        else if slot_is_tty(guest_fd)
-            var revents: u8 = g_pfds[at + 4] & POLLOUT_BIT
-            if (g_pfds[at + 4] & POLLIN_BIT) != 0 and tty_readable()
-                revents = revents | POLLIN_BIT
-            g_pfds[at + 6] = revents
-        else
-            let dst: i64 = nvalid * POLL_FD
-            put_i32(@g_hostfds, dst, host)
-            g_hostfds[dst + 4] = g_pfds[at + 4]
-            g_hostfds[dst + 5] = g_pfds[at + 5]
-            g_hostfds[dst + 6] = 0
-            g_hostfds[dst + 7] = 0
-            g_poll_map[nvalid] = i
-            nvalid += 1
-        i += 1
-    if nvalid > 0
-        let got: i64 = hypercall(NATIVE_POLL, @g_hostfds[0] as i64, nvalid, 0, 0)
-        if got >= 0
-            var j: i64 = 0
-            while j < nvalid
-                let src: i64 = g_poll_map[j]
-                let from: i64 = j * POLL_FD
-                let to: i64 = src * POLL_FD
-                g_pfds[to + 6] = g_hostfds[from + 6]
-                g_pfds[to + 7] = g_hostfds[from + 7]
-                j += 1
-    drop_told(nfds)
-    let waits: bool = ready_entries(nfds) == 0 and timeout_ms != 0
-    let unwatched: bool = waits and not watch_host_fds(nvalid)
-    if nwant > 0
-        let wait_ms: i64 = if waits then timeout_ms else 0
-        if not sock_poll_wait(nwant, wait_ms)
-            return None
-        drop_told(nfds)
-    else if not forget_wait(g_cur)
-        pass                    # the host ends it; the next staged call waits for that
-    Some(PollPass { ready: ready_entries(nfds), unwatched: unwatched })
+        FdKind.Socket =>
+            match g_fds.sock_of(fd)
+                Some(id) =>
+                    match loop_revents(id, events)
+                        Some(bits) => entry.revents = bits
+                        None => entry.via = Via.Net(id)
+                None => pass
+        FdKind.Epoll =>
+            match g_fds.epoll_of(fd)
+                Some(id) => gather_watches(id, Some(k))
+                None => pass
+        FdKind.Stdio | FdKind.Host =>
+            if slot_is_tty(fd)
+                entry.revents = events & EPOLLOUT
+                if (events & EPOLLIN) != 0 and tty_readable()
+                    entry.revents = entry.revents | EPOLLIN
+            else
+                entry.via = Via.Host(g_fds.host_of(fd))
 
-# How many of the first `nfds` entries of g_pfds have an event to report.
-fn ready_entries(nfds: i64) -> i64
-    var ready: i64 = 0
-    for k in 0..nfds
-        let at: i64 = k * POLL_FD
-        if g_pfds[at + 6] != 0 or g_pfds[at + 7] != 0
-            ready += 1
-    ready
+# Ask the host for the revents of every entry it answers.
+fn ask_host()
+    var raw: [HOST_POLL_MAX * POLL_FD]u8 = [0; HOST_POLL_MAX * POLL_FD]
+    var places: [HOST_POLL_MAX]i64 = [0; HOST_POLL_MAX]
+    let of: [i64] = @places
+    var n: i64 = 0
+    for k in 0..g_polls.len
+        match g_polls.entries[k].via
+            Host(host) =>
+                let at: i64 = n * POLL_FD
+                let events: u32 = g_polls.entries[k].asks()
+                put_i32(@raw, at, host)
+                put_i32(@raw, at + 4, (events & 0xFFFF) as i64)
+                of[n] = k
+                n += 1
+                if n == HOST_POLL_MAX
+                    ask_host_for(@raw, of[0..n])
+                    n = 0
+            Known | Net => pass
+    if n > 0
+        ask_host_for(@raw, of[0..n])
 
-# None of the first `count` host descriptors in g_hostfds is ready: post a
-# wait for each event asked for. False when one could not be posted.
-fn watch_host_fds(count: i64) -> bool
+# One poll of the pollfds in `raw`, which stand for the entries `of`.
+fn ask_host_for(raw: [u8], of: [i64])
+    if hypercall(NATIVE_POLL, @raw[0] as i64, of.len, 0, 0) < 0
+        return
+    for j in 0..of.len
+        g_polls.entries[of[j]].revents = u16_at(raw, j * POLL_FD + 6) as u32
+
+# None of the host's descriptors in g_polls is ready: post a wait for each
+# event asked for. False when one could not be posted.
+fn watch_host_fds() -> bool
     var watched: bool = true
-    for j in 0..count
-        let at: i64 = j * POLL_FD
-        let host: i64 = i32_signed_at(@g_hostfds, at)
-        let events: u8 = g_hostfds[at + 4]
-        if (events & POLLIN_BIT) != 0 and not post_host_wait(OP_INPUT, host)
-            watched = false
-        if (events & POLLOUT_BIT) != 0 and not post_host_wait(OP_ROOM, host)
-            watched = false
+    for k in 0..g_polls.len
+        let events: u32 = g_polls.entries[k].asks()
+        match g_polls.entries[k].via
+            Host(host) =>
+                if (events & EPOLLIN) != 0 and not post_host_wait(OP_INPUT, host)
+                    watched = false
+                if (events & EPOLLOUT) != 0 and not post_host_wait(OP_ROOM, host)
+                    watched = false
+            Known | Net => pass
     watched
+
+# Answer the entries netd holds, waiting up to `wait_ms` for one to have an
+# event. False while the call waits.
+fn poll_socks(wait_ms: i64) -> bool
+    var wants: [POLL_WANTS]PollSock = [PollSock { sock: 0, room: false, got: 0 }; POLL_WANTS]
+    var n: i64 = 0
+    for k in 0..g_polls.len
+        let events: u32 = g_polls.entries[k].asks()
+        match g_polls.entries[k].via
+            Net(id) =>
+                if (events & EPOLLOUT) != 0
+                    n = want_sock(@&wants, n, id, true)
+                if wants_input(events)
+                    n = want_sock(@&wants, n, id, false)
+            Known | Host => pass
+    if n == 0
+        # The host ends a Wait it still holds; the next staged call waits
+        # for that.
+        let _dropped: bool = forget_wait(g_cur)
+        return true
+    if not sock_poll_wait(@&wants, n, wait_ms)
+        return false
+    for k in 0..g_polls.len
+        match g_polls.entries[k].via
+            Net(id) =>
+                for w in 0..n
+                    if wants[w].sock == id
+                        let entry: @&PollEntry = @&g_polls.entries[k]
+                        entry.revents = entry.revents | asked(wants[w].got, entry.asks())
+            Known | Host => pass
+    true
+
+fn wants_input(events: u32) -> bool
+    (events & (EPOLLIN | EPOLLRDHUP)) != 0
+
+# Add a want of socket `sock` to the first `n` of `wants`, once. How many
+# there are then.
+fn want_sock(wants: @&[POLL_WANTS]PollSock, n: i64, sock: i64, room: bool) -> i64
+    for w in 0..n
+        if wants[w].sock == sock and wants[w].room == room
+            return n
+    wants[n] = PollSock { sock: sock, room: room, got: 0 }
+    n + 1
 
 # epoll. An instance is the set of descriptors it watches; epoll_wait
 # polls them as poll does (poll_entries), so it waits as poll waits.
@@ -14145,22 +14337,46 @@ var g_stream_edges: Edges
 
 # How often the file of descriptor `fd` had input, and room, anew.
 fn edges_of(fd: i64) -> Edges
-    match g_fds.object_of(fd)
-        Some(id) => return object_edges(id)
-        None => pass
-    match g_fds.sock_of(fd)
-        Some(id) =>
-            return match g_loopback[id].stream
-                Some(stream) => g_loopback[id].edges.plus(stream_edges(stream))
-                None => g_loopback[id].edges
-        None => pass
-    let end: i64 = g_fds.pipe_end(fd)
-    let pipe: i64 = g_fds.pipe_id(fd)
-    if end == PIPE_BOTH
-        return stream_edges(LoopStream { input: Some(pipe), output: g_fds.pipe_out(fd) })
-    if end >= 0 and 0 <= pipe < PIPE_SLOTS
-        return g_pipes[pipe].edges
-    g_stream_edges.plus(Edges { input: g_tty_news.count, output: 0 })
+    match g_fds.kind_of(fd)
+        FdKind.Pipe =>
+            let pipe: i64 = g_fds.pipe_id(fd)
+            match g_fds.pipe_out(fd)
+                Some(out) => stream_edges(LoopStream { input: Some(pipe), output: Some(out) })
+                None => g_pipes[pipe].edges
+        FdKind.Socket =>
+            match g_fds.sock_of(fd)
+                Some(id) => sock_edges(id)
+                None => Edges.none()
+        FdKind.Object =>
+            match g_fds.object_of(fd)
+                Some(id) => object_edges(id)
+                None => Edges.none()
+        FdKind.Epoll =>
+            match g_fds.epoll_of(fd)
+                Some(id) => instance_edges(id)
+                None => Edges.none()
+        FdKind.Empty | FdKind.Stdio | FdKind.Host | FdKind.Synth =>
+            g_stream_edges.plus(Edges { input: g_tty_news.count, output: 0 })
+
+fn sock_edges(id: i64) -> Edges
+    match g_loopback[id].stream
+        Some(stream) => g_loopback[id].edges.plus(stream_edges(stream))
+        None => g_loopback[id].edges
+
+# Epoll instance `id` has input anew with each watch added and with whatever
+# its watches have anew.
+fn instance_edges(id: i64) -> Edges
+    var input: u64 = 0
+    var at: Option<i64> = g_epolls.first(id)
+    loop
+        let row: i64 = match at
+            Some(r) => r
+            None => return Edges { input: input, output: 0 }
+        at = g_epolls.next(row)
+        let watch: Watch = g_epolls.watch(row)
+        if names_its_file(@watch)
+            let inner: Edges = edges_of(watch.fd)
+            input += 1 + inner.input + inner.output
 
 fn stream_edges(stream: LoopStream) -> Edges
     let input: u64 = match stream.input
@@ -14222,7 +14438,14 @@ fn is_memory(id: i64) -> bool
                 Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => false
         None => false
 
-fn linux_epoll_create(flags: u64) -> i64
+fn linux_epoll_create(size: u64) -> i64
+    if c_int(size) <= 0
+        return EINVAL
+    linux_epoll_create1(0)
+
+fn linux_epoll_create1(flags: u64) -> i64
+    if (flags & U32_MAX & ~EPOLL_CLOEXEC) != 0
+        return EINVAL
     let id: i64 = match g_epolls.create()
         Ok(n) => n
         Err(e) => return e.errno()
@@ -14239,97 +14462,159 @@ fn epoll_id(fd: u64) -> Result<i64, i64>
     let slot: i64 = fd_slot(fd)
     match g_fds.epoll_of(slot)
         Some(id) => Ok(id)
-        None =>
-            match g_fds.kind_of(slot)
-                FdKind.Empty => Err(EBADF)
-                FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => Err(EINVAL)
+        None => Err(if g_fds.kind_of(slot) == FdKind.Empty then EBADF else EINVAL)
 
 fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
-    let ep: i64 = match epoll_id(epfd)
-        Ok(n) => n
-        Err(e) => return e
     let target: i64 = fd_slot(fd)
-    let file: FileKey = match g_fds.file_of(target, files_owner(g_cur))
-        Some(key) => key
-        None => return EBADF
-    if not takes_watch(target)
-        return EPERM
-    if fd == epfd
-        return EINVAL
-    var watch: Watch = Watch.new(file, target, 0, 0)
+    var events: u32 = 0
+    var data: u64 = 0
     if op != EPOLL_CTL_DEL
         var raw: [12]u8 = [0; 12]
         let got: i64 = copy_from_user(event_va, @raw, EPOLL_EVENT_BYTES)
         if got < 0
             return got
-        watch.events = (i32_at(@raw, 0) as u64 & 0xFFFFFFFF) as u32
-        watch.data = u64_at(@raw, 4)
+        events = i32_at(@raw, 0) as u32
+        data = u64_at(@raw, 4)
+    if g_fds.kind_of(fd_slot(epfd)) == FdKind.Empty
+        return EBADF
+    let file: FileKey = match g_fds.file_of(target, files_owner(g_cur))
+        Some(key) => key
+        None => return EBADF
+    if not takes_watch(target)
+        return EPERM
+    let ep: i64 = match epoll_id(epfd)
+        Ok(n) => n
+        Err(e) => return e
+    if g_fds.epoll_of(target).unwrap_or(-1) == ep
+        return EINVAL
+    var watch: Watch = Watch.new(file, target, events, data)
+    if watch.takes_turns()
+        start_turns(@&watch)
     match g_epolls.control(ep, op, watch)
         Ok(_) =>
-            # A wait under way on the instance hears of the new watch too.
-            wake_retry()
+            # A thread that waits on the instance looks at the change.
+            if op != EPOLL_CTL_DEL
+                wake_retry()
             0
         Err(e) => e.errno()
+
+# Start `watch`, which takes turns, on its file as it is now. What netd
+# holds may be ready.
+fn start_turns(watch: @&Watch)
+    let at: Edges = edges_of(watch.fd)
+    let events: u32 = watch.poll_events()
+    g_polls.clear()
+    g_polls.add(PollEntry.of(watch.fd, events))
+    look_at(@&g_polls.entries[0], 0)
+    let ready: u32 = match g_polls.entries[0].via
+        Known => g_polls.entries[0].revents
+        Host | Net => events
+    watch.start_turns(at, ready)
+
+# Nanoseconds until the timerfd `fd` has news: its next expiration. None
+# for another file, or once it is due: a timer nobody reads has no more.
+fn next_tick_ns(fd: i64) -> Option<u64>
+    match g_objs.get(g_fds.object_of(fd)?)?
+        Timer(timer) =>
+            let now: u64 = now_ns(timer.clock)
+            if timer.due(now) then None else timer.wait_ns(now)
+        Memory | Mqueue | Uring | Event | Signal | Fifo | Pty | Link => None
 
 # Whether the caller's descriptor at `watch`'s number still names the file
 # it watches: epoll_wait polls a watch through it. A watch whose number was
 # closed, or now names another file or another process's, is polled by no
 # one until its file's last close ends it.
-fn names_its_file(watch: Watch) -> bool
+fn names_its_file(watch: @Watch) -> bool
     match g_fds.file_of(watch.fd, files_owner(g_cur))
         Some(file) => file.same(watch.file)
         None => false
 
+# Add the watches of instance `ep` that may have an event to g_polls, for
+# its entry `inside` or for epoll_wait itself.
+fn gather_watches(ep: i64, inside: Option<i64>)
+    var at: Option<i64> = g_epolls.first(ep)
+    loop
+        let row: i64 = match at
+            Some(r) => r
+            None => return
+        at = g_epolls.next(row)
+        let watch: Watch = g_epolls.watch(row)
+        if watch.disarmed or not names_its_file(@watch)
+            continue
+        var entry: PollEntry = PollEntry.of(watch.fd, watch.poll_events())
+        entry.row = Some(row)
+        entry.inside = inside
+        if watch.is_edge_triggered()
+            entry.edges = edges_of(watch.fd)
+            entry.told = watch.stale(entry.edges)
+        g_polls.add(entry)
+
+# epoll_pwait2's timeout as epoll_wait's: the timespec at `va` in whole ms,
+# rounded up, or -1 for no limit when it is null.
+fn timespec_ms(va: u64) -> Result<i64, i64>
+    if va == 0
+        return Ok(-1)
+    var raw: [16]u8 = [0; 16]
+    let got: i64 = copy_from_user(va, @raw, 16)
+    if got < 0
+        return Err(got)
+    let sec: i64 = u64_at(@raw, 0) as i64
+    let nsec: i64 = u64_at(@raw, 8) as i64
+    if sec < 0 or nsec < 0 or nsec >= NS_PER_SEC as i64
+        return Err(EINVAL)
+    let sec_use: i64 = if sec > POLL_SEC_CAP then POLL_SEC_CAP else sec
+    Ok(sec_use * 1000 + (nsec + NS_PER_MS - 1) / NS_PER_MS)
+
+fn linux_epoll_pwait2(
+    epfd: u64, events_va: u64, max: u64, tmo_va: u64, mask_va: u64, mask_size: u64
+) -> i64
+    match timespec_ms(tmo_va)
+        Ok(ms) => linux_epoll_pwait(epfd, events_va, max, ms, mask_va, mask_size)
+        Err(e) => e
+
+fn linux_epoll_pwait(
+    epfd: u64, events_va: u64, max: u64, timeout_ms: i64, mask_va: u64, mask_size: u64
+) -> i64
+    let masked: i64 = poll_mask(mask_va, mask_size)
+    if masked < 0
+        return masked
+    linux_epoll_wait(epfd, events_va, max, timeout_ms)
+
 # Ready watches of instance `epfd` into the caller's epoll_event array, at
-# most `max` of them. With none ready a negative `timeout_ms` retries the
+# most `max_u` of them. With none ready a negative `timeout_ms` retries the
 # call until one is, as poll does.
 fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i64
+    let max: i64 = c_int(max_u)
+    if max <= 0
+        return EINVAL
     let ep: i64 = match epoll_id(epfd)
         Ok(n) => n
         Err(e) => return e
-    let max: i64 = (max_u & 0xFFFFFFFF) as i64
-    if max <= 0 or max >= 0x80000000
-        return EINVAL
-    var n: i64 = 0
-    for w in 0..EPOLL_WATCH
-        match g_epolls.watch_at(ep, w)
-            Some(watch) =>
-                if n < POLL_MAX and names_its_file(watch)
-                    let at: i64 = n * POLL_FD
-                    let edges: Edges = edges_of(watch.fd)
-                    let told: u32 = watch.stale(edges)
-                    let events: u32 = watch.poll_events() & ~told
-                    put_i32(@g_pfds, at, watch.fd)
-                    g_pfds[at + 4] = (events & 0xFF) as u8
-                    g_pfds[at + 5] = ((events >> 8) & 0xFF) as u8
-                    g_told[n] = (told & 0xFF) as u8
-                    g_epolls.asked[n] = Asked { place: w, edges: edges }
-                    n += 1
-            None => pass
-    let looked: PollPass = match poll_entries(n, timeout_ms)
+    g_polls.clear()
+    gather_watches(ep, None)
+    let own: i64 = g_polls.len
+    let looked: PollPass = match poll_entries(timeout_ms)
         Some(p) => p
         None => return 0
     var out: i64 = 0
-    for k in 0..n
-        let at: i64 = k * POLL_FD
-        let revents: u32 = (g_pfds[at + 6] as u32) | ((g_pfds[at + 7] as u32) << 8)
-        if revents != 0 and out < max
-            let entry: Asked = g_epolls.asked[k]
-            match g_epolls.watch_at(ep, entry.place)
-                Some(watch) =>
-                    var raw: [12]u8 = [0; 12]
-                    if not watch.write_event(revents, @raw)
-                        return EFAULT
-                    let off: u64 = (out * EPOLL_EVENT_BYTES) as u64
-                    if events_va > U64_MAX - off
-                        return EFAULT
-                    let wrote: i64 = copy_to_user_at(events_va + off, @raw, 0, EPOLL_EVENT_BYTES)
-                    if wrote < 0
-                        return wrote
-                    g_epolls.reported(ep, entry.place, revents, entry.edges)
-                    out += 1
-                None => pass
-    if out == 0 and poll_idle(n, timeout_ms, looked.unwatched)
+    for k in 0..own
+        let entry: PollEntry = g_polls.entries[k]
+        if out == max or not entry.has_news()
+            continue
+        let row: i64 = match entry.row
+            Some(r) => r
+            None => unreachable("epoll_wait's own entries are watches")
+        var raw: [12]u8 = [0; 12]
+        let watch: Watch = g_epolls.watch(row)
+        if not watch.write_event(entry.revents, @raw)
+            return EFAULT
+        let to: u64 = events_va +% (out * EPOLL_EVENT_BYTES) as u64
+        let wrote: i64 = copy_to_user_at(to, @raw, 0, EPOLL_EVENT_BYTES)
+        if wrote < 0
+            return if out > 0 then out else wrote
+        g_epolls.reported(row, entry.revents, entry.edges)
+        out += 1
+    if out == 0 and poll_idle(timeout_ms, looked.unwatched)
         return 0
     out
 
@@ -14417,45 +14702,33 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
         if fd_set_has(@rd, past) or fd_set_has(@wr, past)
             return EBADF
     let used: i64 = if nfds < (FD_SLOTS as i64) then nfds else FD_SLOTS as i64
-    var count: i64 = 0
+    g_polls.clear()
     for fd in 0..used
-        var events: u8 = 0
+        var events: u32 = 0
         if fd_set_has(@rd, fd)
-            events = events | POLLIN_BIT
+            events = events | EPOLLIN
         if fd_set_has(@wr, fd)
-            events = events | POLLOUT_BIT
+            events = events | EPOLLOUT
         if events != 0
-            if count == POLL_MAX
-                return EINVAL
-            let at: i64 = count * POLL_FD
-            put_i32(@g_pfds, at, fd)
-            g_pfds[at + 4] = events
-            g_pfds[at + 5] = 0
-            count += 1
-    if count == 0
-        if timeout_ms > 0
-            g_sleep_ms = timeout_ms
-        return 0
-    all_is_news(count)
-    let looked: PollPass = match poll_entries(count, timeout_ms)
+            g_polls.add(PollEntry.of(fd, events))
+    let count: i64 = g_polls.len
+    let looked: PollPass = match poll_entries(timeout_ms)
         Some(p) => p
         None => return 0
     var rd_out: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     var wr_out: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     var total: i64 = 0
     for k in 0..count
-        let at: i64 = k * POLL_FD
-        let fd: i64 = i32_signed_at(@g_pfds, at)
-        let revents: u8 = g_pfds[at + 6]
-        if (revents & POLL_NVAL) != 0
+        let entry: PollEntry = g_polls.entries[k]
+        if (entry.revents & POLL_NVAL) != 0
             return EBADF
-        if (g_pfds[at + 4] & POLLIN_BIT) != 0 and (revents & (POLLIN_BIT | POLLHUP_BIT | POLLERR_BIT)) != 0
-            fd_set_put(@&rd_out, fd)
+        if (entry.events & EPOLLIN) != 0 and (entry.revents & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0
+            fd_set_put(@&rd_out, entry.fd)
             total += 1
-        if (g_pfds[at + 4] & POLLOUT_BIT) != 0 and (revents & (POLLOUT_BIT | POLLERR_BIT)) != 0
-            fd_set_put(@&wr_out, fd)
+        if (entry.events & EPOLLOUT) != 0 and (entry.revents & (EPOLLOUT | EPOLLERR)) != 0
+            fd_set_put(@&wr_out, entry.fd)
             total += 1
-    if total == 0 and poll_idle(count, timeout_ms, looked.unwatched)
+    if total == 0 and poll_idle(timeout_ms, looked.unwatched)
         return 0
     let none: [FD_SET_BYTES]u8 = [0; FD_SET_BYTES]
     let wrote_rd: i64 = fd_set_write(rd_va, @rd_out, bytes)
@@ -14564,10 +14837,12 @@ enum StageState
     Done                    # answered; the call's next run takes it
 
 # A run of user bytes: one buffer (address, length), or an iovec array
-# (address, count).
+# (address, count). A splice's are lxk's own (guest-physical address,
+# length), a part of a pipe's page.
 enum UserBuf
     Flat(u64, u64)
     Vec(u64, u64)
+    Ring(u64, u64)
 
 # One iovec: a user buffer and its length.
 struct IoVec
@@ -14578,10 +14853,7 @@ struct IoVec
 struct PollSock
     sock: i64
     room: bool              # for room to send, not input
-    at: i64                 # the entry's offset in g_pfds
-
-# What poll_entries waits for, in the order it asks.
-var g_wants: [POLL_WANTS]PollSock
+    got: u32                # what netd answered
 
 const NET_NOBODY: u64 = 0xFFFE          # the ring task of a close nobody waits for
 const IOVEC_BYTES: u64 = 16
@@ -14616,6 +14888,7 @@ const MSG_FLAGS: i64 = 48
 
 var g_socks: SockTable
 var g_epolls: *EpollTable
+var g_polls: *PollSet
 fn stage_of(task: i64) -> [u8]
     span_at(stage_gpa(task), STAGE_BYTES)
 
@@ -15014,11 +15287,14 @@ fn loop_shutdown(id: i64, stream: LoopStream, how: u64) -> i64
         kept.output = None
         close_stream(LoopStream { input: None, output: stream.output })
     g_loopback[id].stream = Some(kept)
+    g_loopback[id].edges.arrived()
+    g_loopback[id].edges.drained()
     0
 
 fn drop_loop(id: i64)
     g_loopback[id].inbox = inbox_empty<InetAddr>()
     g_loopback[id].connecting = None
+    g_loopback[id].input_shut = false
     match g_loopback[id].stream
         Some(stream) =>
             close_stream(stream)
@@ -15745,31 +16021,25 @@ fn wait_for_input(limit_ms: u64) -> i64
     sleep_then_rerun(deadline - now)
     0
 
-fn loop_revents(id: i64, events: u8) -> Option<u8>
+fn loop_revents(id: i64, events: u32) -> Option<u32>
     if local_datagrams(id) or netlink_port(id).is_some()
-        let input: u8 = if g_loopback[id].inbox.ready() then POLLIN_BIT else 0
-        return Some(events & (input | POLLOUT_BIT))
+        let input: u32 = if g_loopback[id].inbox.ready() then EPOLLIN else 0
+        return Some(events & (input | EPOLLOUT))
     if g_socks.is_datagram(id) and g_loopback[id].inbox.ready()
-        return Some(events & (POLLIN_BIT | POLLOUT_BIT))
+        return Some(events & (EPOLLIN | EPOLLOUT))
     let queued: bool = g_socks.is_listening(id) and backlog_slot(id).is_some()
     if queued or local_listener(id)
-        return Some(if queued then events & POLLIN_BIT else 0)
+        return Some(if queued then events & EPOLLIN else 0)
     match g_loopback[id].connecting
         Some(addr) =>
             if loop_dial(id, addr) == EALREADY
                 return Some(0)
         None => pass
-    let stream: LoopStream = match g_loopback[id].stream
-        Some(value) => value
-        None => return None
-    let input: u8 = match stream.input
-        Some(pipe) => g_pipes[pipe].revents(PIPE_READ)
-        None => POLL_HUP_BIT
-    let output: u8 = match stream.output
-        Some(pipe) => g_pipes[pipe].revents(PIPE_WRITE)
-        None => 0
-    let ready: u8 = input | output
-    Some(ready & (events | POLL_ERR_BIT | POLL_HUP_BIT))
+    match g_loopback[id].stream
+        Some(stream) => Some(asked(stream_ready(stream), events))
+        None =>
+            let over: bool = g_loopback[id].input_shut and wants_input(events)
+            if over then Some(events & (EPOLLIN | EPOLLRDHUP)) else None
 
 # One descriptor fewer names socket `id`: true when it was the last. The id
 # stays taken until the host has released its handle.
@@ -15938,6 +16208,11 @@ fn gather(src: UserBuf, dst: [u8]) -> i64
             if got < 0
                 return got
             n
+        UserBuf.Ring(gpa, len) =>
+            let bytes: Span<u8> = span_at(gpa, len as i64)
+            let n: i64 = if bytes.len > dst.len then dst.len else bytes.len
+            dst[0..n].copy_from(bytes.to(n))
+            n
         UserBuf.Vec(iov, count) =>
             var done: i64 = 0
             var i: u64 = 0
@@ -15962,6 +16237,9 @@ fn scatter(dst: UserBuf, src: [u8], n: i64) -> i64
             if n == 0
                 return 0
             copy_to_user_at(va, src, 0, n)
+        UserBuf.Ring(gpa, _) =>
+            span_at(gpa, n).copy_from(src[0..n])
+            0
         UserBuf.Vec(iov, count) =>
             var done: i64 = 0
             var i: u64 = 0
@@ -15982,6 +16260,7 @@ fn scatter(dst: UserBuf, src: [u8], n: i64) -> i64
 fn user_len(buf: UserBuf) -> Result<u64, i64>
     match buf
         UserBuf.Flat(_, len) => Ok(len)
+        UserBuf.Ring(_, len) => Ok(len)
         UserBuf.Vec(iov, count) =>
             var total: u64 = 0
             var i: u64 = 0
@@ -16578,12 +16857,16 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
     # A raw socket's message gets its IP header here, so it is read whole.
     let whole: bool = kind == SockKind.Raw or want > (STAGE_DATA as u64)
     let max: u64 = if whole then STAGE_DATA as u64 else want
-    let blocking: bool = not g_socks.nonblock_of(id) and (msg_flags & MSG_DONTWAIT) == 0
+    let over: bool = g_loopback[id].input_shut
+    let nowait: bool = g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0
+    let blocking: bool = not over and not nowait
     match answer_for(id)
         Some(head) =>
             match head.verb
                 NetVerb.Recv =>
                     taken()
+                    if head.result == EAGAIN and over
+                        return 0
                     # A stream's end stays its end: reading it is no news.
                     if kind != SockKind.Stream or head.result > 0 or head.result == EAGAIN
                         sock_asks_again(id, false)
@@ -16887,6 +17170,12 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
         SockKind.Dgram | SockKind.Ping | SockKind.Raw =>
             if g_socks.peer_of(id).is_none() then ENOTCONN else 0
         SockKind.Stream =>
+            if g_socks.peer_of(id).is_none()
+                return ENOTCONN
+            if how != SHUT_WR
+                g_loopback[id].input_shut = true
+                g_loopback[id].edges.arrived()
+                wake_retry()
             if how == SHUT_RD
                 return 0
             var head: StageHead = StageHead.ask(NetVerb.Shutdown, id, kind)
@@ -17689,41 +17978,41 @@ fn sock_ioctl(id: i64, request: u64, arg: u64) -> i64
         Err(e) => e
 
 # poll's revents for a socket's READY_* bits.
-fn revents_of(ready: i64) -> u8
-    var revents: u8 = 0
+fn revents_of(ready: i64) -> u32
+    var revents: u32 = 0
     if (ready & READY_IN) != 0
-        revents = revents | POLLIN_BIT
+        revents = revents | EPOLLIN
     if (ready & READY_HUP) != 0
-        revents = revents | POLLIN_BIT | POLLHUP_BIT
+        revents = revents | EPOLLIN | EPOLLHUP | EPOLLRDHUP
     if (ready & READY_ERR) != 0
-        revents = revents | POLLERR_BIT
+        revents = revents | EPOLLERR
     if (ready & READY_OUT) != 0
-        revents = revents | POLLOUT_BIT
+        revents = revents | EPOLLOUT
     revents
 
-# Post a Wait on the first `n` of g_wants. The host reads no kind for a
+# Post a Wait on the first `n` of `wants`. The host reads no kind for a
 # Wait.
-fn post_poll_wait(n: i64, limit: u64)
+fn post_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, limit: u64)
     if not task_ok(g_cur)
         return
     let data: [u8] = stage_data(g_cur)
     for k in 0..n
-        data[k] = wait_entry(g_wants[k].sock, g_wants[k].room)
-    var head: StageHead = StageHead.ask(NetVerb.Wait, g_wants[0].sock, SockKind.Stream)
+        data[k] = wait_entry(wants[k].sock, wants[k].room)
+    var head: StageHead = StageHead.ask(NetVerb.Wait, wants[0].sock, SockKind.Stream)
     head.arg = limit
     head.data_len = n
     let _posted: i64 = stage_call(head)
 
 # Whether the Wait in this task's stage asks for just the first `n` of
-# g_wants.
-fn stage_asks(n: i64) -> bool
+# `wants`: an epoll instance's watches may change while a call waits.
+fn stage_asks(wants: @[POLL_WANTS]PollSock, n: i64) -> bool
     match stage_load(stage_of(g_cur))
         Some(head) =>
             if head.verb != NetVerb.Wait or head.data_len != n
                 return false
-            let asked: [u8] = stage_data(g_cur)
+            let entries: [u8] = stage_data(g_cur)
             for k in 0..n
-                if asked[k] != wait_entry(g_wants[k].sock, g_wants[k].room)
+                if entries[k] != wait_entry(wants[k].sock, wants[k].room)
                     return false
             true
         None => false
@@ -17739,37 +18028,36 @@ fn wait_left_ms(timeout_ms: i64) -> u64
     let end: u64 = wait_end(now, timeout_ms)
     if now >= end then 0 else ms_of_ns(end - now) as u64
 
-# poll's part for the first `n` of g_wants: wait on the host until one is
-# ready or `timeout_ms` passes (negative: no limit). True once their
-# revents are in g_pfds; false while the call waits.
-fn sock_poll_wait(n: i64, timeout_ms: i64) -> bool
-    match answer_for(g_wants[0].sock)
+# poll's part for the first `n` sockets of `wants`: wait on the host until
+# one is ready or `timeout_ms` passes (negative: no limit). True once their
+# `got` is set; false while the call waits.
+fn sock_poll_wait(wants: @&[POLL_WANTS]PollSock, n: i64, timeout_ms: i64) -> bool
+    match answer_for(wants[0].sock)
         Some(head) =>
             match head.verb
                 NetVerb.Wait =>
-                    if stage_asks(n)
+                    if stage_asks(@*wants, n)
                         taken()
                         if head.result < 0
                             for k in 0..n
-                                g_pfds[g_wants[k].at + 6] = g_pfds[g_wants[k].at + 6] | POLLERR_BIT
+                                wants[k].got = EPOLLERR
                             return true
                         if head.result > 0 or head.arg == 0 or timeout_ms == 0
                             let bits: [u8] = stage_data(g_cur)
                             for k in 0..n
-                                let at: i64 = g_wants[k].at + 6
-                                g_pfds[at] = g_pfds[at] | revents_of(bits[n + k] as i64)
+                                wants[k].got = revents_of(bits[n + k] as i64)
                             return true
-                        post_poll_wait(n, head.arg)
+                        post_poll_wait(@*wants, n, head.arg)
                         return false
                 NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     # With no time to wait, something else in the set is ready, and a Wait
     # for other things would not hear of these: the one an earlier run of
     # this call posted must not hold it back.
-    let holds: bool = timeout_ms != 0 and stage_asks(n)
+    let holds: bool = timeout_ms != 0 and stage_asks(@*wants, n)
     if (holds or not forget_wait(g_cur)) and still_posted()
         return false
-    post_poll_wait(n, wait_left_ms(timeout_ms))
+    post_poll_wait(@*wants, n, wait_left_ms(timeout_ms))
     false
 
 # The container calls: lxk's own descriptors (synthesized files, eventfd,
@@ -18453,6 +18741,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].xfsz = SignalOwed.new()
     g_tasks[child].file_wait = FileWait.Nothing
     g_tasks[child].fault = FaultRead.none()
+    g_tasks[child].loan = None
     g_tasks[child].pending = 0
     g_tasks[child].shared = SharedPending.empty()
     g_tasks[child].notices = SignalQueue.empty()
@@ -19490,7 +19779,7 @@ fn linux_signalfd(fd: u64, mask_va: u64, size: u64, flags: u64) -> i64
     let mask: u64 = match load_user_u64(mask_va)
         Ok(m) => m & (U64_MAX ^ (SIGKILL_BIT | SIGSTOP_BIT))
         Err(e) => return e
-    if (fd as i64) == -1
+    if c_int(fd) == -1
         return install_obj(Obj.Signal(mask), (flags & EFD_NONBLOCK) != 0, (flags & EFD_CLOEXEC) != 0)
     let id: i64 = match object_id(fd)
         Ok(n) => n
@@ -19690,42 +19979,25 @@ fn object_hangup(id: i64) -> u8
         None => 0
 
 # poll's revents for object `id`: of the `events` asked for, and a hangup.
-fn object_revents(id: i64, events: u8) -> u8
+fn object_revents(id: i64, events: u32) -> u32
     let (readable, writable) = object_ready(id)
-    var revents: u8 = object_hangup(id)
+    var revents: u32 = object_hangup(id) as u32
     if readable
-        revents = revents | (events & POLLIN_BIT)
+        revents = revents | (events & EPOLLIN)
     if writable
-        revents = revents | (events & POLLOUT_BIT)
+        revents = revents | (events & EPOLLOUT)
     revents
 
-# The time to the soonest armed timer among the first `nfds` poll entries
-# that ask to read: a timer no entry waits on wakes nobody. A host stream
-# the ring had no slot to wait for is looked at again after HOST_RETRY_NS.
-fn poll_timer_ns(nfds: i64, unwatched: bool) -> Option<u64>
-    var soonest: Option<u64> = if unwatched then Some(HOST_RETRY_NS) else None
-    for k in 0..nfds
-        let at: i64 = k * POLL_FD
-        let asks_read: bool = (g_pfds[at + 4] & POLLIN_BIT) != 0
-        let guest_fd: i64 = if asks_read then i32_at(@g_pfds, at) else -1
-        match g_fds.object_of(guest_fd)
-            Some(id) =>
-                match g_objs.get(id)
-                    Some(obj) =>
-                        match obj
-                            Timer(t) =>
-                                match t.wait_ns(now_ns(t.clock))
-                                    Some(ns) =>
-                                        let better: bool = match soonest
-                                            Some(s) => ns < s
-                                            None => true
-                                        if better
-                                            soonest = Some(ns)
-                                    None => pass
-                            Event | Signal | Memory | Mqueue | Uring | Fifo | Pty | Link => pass
-                    None => pass
-            None => pass
-    soonest
+# The time to the soonest armed timer among the poll entries that ask to
+# read: a timer no entry waits on wakes nobody. A host stream the ring had
+# no slot to wait for is looked at again after HOST_RETRY_NS.
+fn poll_timer_ns(unwatched: bool) -> Option<u64>
+    if unwatched
+        g_polls.note_due(Some(HOST_RETRY_NS))
+    for k in 0..g_polls.len
+        if (g_polls.entries[k].events & EPOLLIN) != 0
+            g_polls.note_due(next_tick_ns(g_polls.entries[k].fd))
+    g_polls.due
 
 fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
     if cmd == F_GETFL
@@ -21270,7 +21542,10 @@ fn caught_on(slot: i64, sig: i64) -> bool
     handler != SIG_DFL and handler != SIG_IGN
 
 
-fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
+# `bytes` written to `slot` for a sendfile or a splice, at `at` in a host
+# file or, for None, at its position: how many it took, an errno, or 0 with
+# the call to run again. `flags` may have SPLICE_F_NONBLOCK.
+fn send_chunk(slot: i64, bytes: Span<u8>, at: Option<u64>, flags: u64) -> i64
     match g_fds.kind_of(slot)
         Empty => EBADF
         Pipe =>
@@ -21280,33 +21555,50 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
                 None => g_fds.pipe_id(slot)
             if end == PIPE_READ or id < 0 or id >= PIPE_SLOTS
                 return EBADF
-            write_pipe_bytes(id, bytes, 0)
+            send_to_pipe(id, bytes, flags_for(flags, pipe_nonblock(slot)))
+        Object =>
+            match pipe_end_of(slot)
+                Some(to) => send_to_pipe(to.id, bytes, flags_for(flags, to.nonblock))
+                None => EINVAL
         Host | Stdio =>
             let target: i64 = g_fds.host_of(slot)
             let from: u64 = @bytes[0] as u64
-            let len: u64 = match sendfile_room(slot, bytes.len as u64)
+            let len: u64 = match sendfile_room(slot, bytes.len as u64, at)
                 Bytes(n) => n
                 Refused => return EFBIG
                 Waits => return 0
-            let sent: i64 = match file_call(HostCall.Write, target, from, len, -1)
+            let place: i64 = match at
+                Some(off) => off as i64
+                None => -1
+            let sent: i64 = match file_call(HostCall.Write, target, from, len, place)
                 Some(wrote) => wrote
                 None => return 0
             if sent == EAGAIN
+                if (flags & SPLICE_F_NONBLOCK) != 0
+                    return EAGAIN
                 await_host(OP_ROOM, target)
                 return 0
             sent
         Synth => write_synth(slot, bytes.len as u64)
-        Socket | Epoll | Object => EINVAL
+        Socket | Epoll => EINVAL
 
-# What RLIMIT_FSIZE lets sendfile write of `len` bytes to `slot`, as
+# send_chunk to pipe `id`. A socketpair of datagrams takes them as one.
+fn send_to_pipe(id: i64, bytes: Span<u8>, flags: u64) -> i64
+    if g_pipes[id].datagram
+        return write_pipe_bytes(id, bytes, flags)
+    match pipe_room_step(id, flags)
+        Move => splice_bytes(id, bytes)
+        Stop(result) => result
+
+# What RLIMIT_FSIZE lets sendfile write of `len` bytes to `slot` at `at`, as
 # size_limited. Linux writes what it read piece by piece: once one is cut,
 # the next starts at the limit and earns SIGXFSZ, though the call returns
 # the bytes written. A rerun is let write its first run's cut, so only the
 # first run sees the cut. Only a host file has a size limit.
-fn sendfile_room(slot: i64, len: u64) -> WriteLimit
+fn sendfile_room(slot: i64, len: u64, at: Option<u64>) -> WriteLimit
     if g_fds.kind_of(slot) != FdKind.Host
         return WriteLimit.Bytes(len)
-    let limit: WriteLimit = size_limited(slot, len, None)
+    let limit: WriteLimit = size_limited(slot, len, at)
     match limit
         Bytes(n) =>
             if n < len
@@ -21315,20 +21607,20 @@ fn sendfile_room(slot: i64, len: u64) -> WriteLimit
     limit
 
 # Up to a page of host file `host`, from `start`, written to `slot`.
-fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64) -> i64
+fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64, flags: u64) -> i64
     # The task's own, so that a write that runs again still has its bytes.
     let buf: [u8] = stage_data(g_cur)
     match own_call()
         Some(call) =>
             if call.kind == HostCall.Write
-                return send_chunk(slot, buf.to(call.len as i64))
+                return send_chunk(slot, buf.to(call.len as i64), None, flags)
         None => pass
     let want: u64 = if count > PAGE then PAGE else count
     match file_call(HostCall.Read, host, @buf[0] as u64, want, start)
         Some(got) =>
             # The source is not held while the target takes the bytes.
             drop_file_call(g_cur)
-            if got <= 0 then got else send_chunk(slot, buf.to(got))
+            if got <= 0 then got else send_chunk(slot, buf.to(got), None, flags)
         None => 0
 
 # Where a sendfile reads: the descriptor's position, or the user's offset.
@@ -21339,18 +21631,35 @@ fn sendfile_start(host: i64, offset: u64) -> i64
         Ok(value) => if (value as i64) < 0 then EINVAL else value as i64
         Err(e) => e
 
-# One bounded transfer. With an explicit offset the descriptor never
-# advances. A short write consumes only the bytes accepted at the target.
 fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
     let input: i64 = fd_slot(in_fd)
     let output: i64 = fd_slot(out_fd)
+    if offset != 0
+        let held: i64 = hold_offset(offset)
+        if held < 0
+            return held
+    if not opened_to_read(input) or not opened_to_write(output)
+        return EBADF
     match g_fds.kind_of(input)
-        Empty => return EBADF
         Host => pass
-        Stdio | Pipe | Socket | Synth | Epoll | Object => return EINVAL
-    let host: i64 = g_fds.host_of(input)
+        Empty | Stdio | Pipe | Socket | Synth | Epoll | Object => return EINVAL
+    if g_fds.appends(output)
+        return EINVAL
     if count == 0
         return 0
+    send_file(output, out_fd, g_fds.host_of(input), offset, count, 0)
+
+# 0 when the user's offset at `va` can be read and written back, as Linux
+# does whatever the call comes to, else EFAULT.
+fn hold_offset(va: u64) -> i64
+    match load_user_u64(va)
+        Ok(value) => store_user_u64(va, value)
+        Err(e) => e
+
+# One bounded transfer from host file `host` to slot `output`. With an
+# explicit offset the descriptor never advances. A short write consumes only
+# the bytes accepted at the target.
+fn send_file(output: i64, out_fd: u64, host: i64, offset: u64, count: u64, flags: u64) -> i64
     # While its own read is under way the host would wait for that before it
     # told the position, and the read knows where it reads. Once its write is,
     # it has had its turn at `host`.
@@ -21368,7 +21677,7 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
                 Ok(id) => sendfile_to_socket(out_fd, id, host, count, start)
                 Err(e) => e
         Empty | Stdio | Pipe | Synth | Host | Epoll | Object =>
-            sendfile_chunk(output, host, count, start)
+            sendfile_chunk(output, host, count, start, flags)
     if done <= 0
         return done
     if resumed
@@ -21561,6 +21870,131 @@ fn copy_piece(from: @CopyEnd, to: @CopyEnd, done: u64, left: u64) -> Option<i64>
         # The position goes back over what was read and not written.
         let _ = hypercall(NATIVE_LSEEK, from.host, kept - (read as i64), SEEK_CUR, 0)
     Some(wrote)
+
+# splice(2): bytes between a pipe and another descriptor, or two pipes. Up
+# to a page at a time to or from what is no pipe. An offset is a host file's
+# alone, and its descriptor's position then stays.
+fn linux_splice(in_fd: u64, in_off: u64, out_fd: u64, out_off: u64, count: u64, flags: u64) -> i64
+    if count == 0
+        return 0
+    if (flags & U32_MAX) > SPLICE_FLAGS
+        return EINVAL
+    let input: i64 = fd_slot(in_fd)
+    let output: i64 = fd_slot(out_fd)
+    if g_fds.kind_of(input) == FdKind.Empty or g_fds.kind_of(output) == FdKind.Empty
+        return EBADF
+    let source: Option<PipeEnd> = pipe_end_of(input)
+    let target: Option<PipeEnd> = pipe_end_of(output)
+    if (source.is_some() and in_off != 0) or (target.is_some() and out_off != 0)
+        return ESPIPE
+    for offset in [in_off, out_off]
+        if offset != 0
+            let held: i64 = hold_offset(offset)
+            if held < 0
+                return held
+    if not opened_to_read(input) or not opened_to_write(output)
+        return EBADF
+    match source
+        Some(from) =>
+            match target
+                Some(to) =>
+                    let how: u64 = flags_for(flags, from.nonblock or to.nonblock)
+                    splice_pipes(from.id, to.id, count, how)
+                None => splice_out(from.id, output, out_fd, out_off, count, flags)
+        None =>
+            match target
+                Some(to) =>
+                    let how: u64 = flags_for(flags, to.nonblock)
+                    splice_in(input, in_fd, in_off, to.id, output, count, how)
+                None => EINVAL
+
+# The front of pipe `from` written to `output`, which is no pipe. It leaves
+# the pipe once the target has it; while the target has yet to take it the
+# pipe is lent.
+fn splice_out(from: i64, output: i64, out_fd: u64, offset: u64, count: u64, flags: u64) -> i64
+    if g_fds.appends(output) or (offset != 0 and g_fds.kind_of(output) != FdKind.Host)
+        return EINVAL
+    let at: Option<u64> = if offset == 0
+        None
+    else
+        match load_user_u64(offset)
+            Ok(value) => Some(value)
+            Err(e) => return e
+    if (at.unwrap_or(0) as i64) < 0
+        return EINVAL
+    if g_tasks[g_cur].loan.is_none()
+        match g_pipes[from].peek([])
+            Moved(_) => pass
+            Block => return tee_block(flags)
+            End => return 0
+            Bad | TooLong => return EBADF
+    let bytes: Span<u8> = g_pipes[from].front(as_count(count))
+    let sent: i64 = match g_fds.kind_of(output)
+        FdKind.Socket => splice_to_socket(out_fd, bytes, flags)
+        _ => send_chunk(output, bytes, at, flags)
+    if call_waits()
+        lend_pipe(from)
+        return 0
+    if sent <= 0
+        return sent
+    g_pipes[from].skip(sent)
+    wake_retry()
+    if offset != 0
+        let stored: i64 = store_user_u64(offset, at.unwrap_or(0) + (sent as u64))
+        if stored < 0
+            return stored
+    sent
+
+fn splice_to_socket(fd: u64, bytes: Span<u8>, flags: u64) -> i64
+    let id: i64 = match sock_id(fd)
+        Ok(n) => n
+        Err(e) => return e
+    let how: u64 = if (flags & SPLICE_F_NONBLOCK) != 0 then MSG_DONTWAIT else 0
+    sock_send(id, UserBuf.Ring(@bytes[0] as u64, bytes.len as u64), None, how)
+
+# Bytes of `input`, which is no pipe, read into pipe `to`, whose descriptor
+# is slot `output`: a host file's or a socket's. Anything else is EINVAL,
+# and a program that tries reads it instead.
+fn splice_in(
+    input: i64, in_fd: u64, offset: u64, to: i64, output: i64, count: u64, flags: u64
+) -> i64
+    match g_fds.kind_of(input)
+        FdKind.Host =>
+            # A read under way is finished first: it holds its file.
+            if own_call().is_none()
+                match pipe_room_step(to, flags)
+                    Move => pass
+                    Stop(result) => return result
+            return send_file(output, NO_FD, g_fds.host_of(input), offset, count, flags)
+        FdKind.Socket | FdKind.Pipe =>
+            if offset != 0
+                return EINVAL
+        FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Object | FdKind.Epoll => return EINVAL
+    match pipe_room_step(to, flags)
+        Move => pass
+        Stop(result) => return result
+    let want: i64 = as_count(count)
+    if not give_pages(to, want)
+        return ENOMEM
+    let room: Span<u8> = g_pipes[to].back(want)
+    let nowait: bool = (flags & SPLICE_F_NONBLOCK) != 0
+    let got: i64 = match pair_ends(in_fd)
+        Some(ends) =>
+            match read_bytes(ends.input.unwrap_or(-1), room)
+                Moved(n) => n
+                End => 0
+                Block => tee_block(flags_for(flags, ends.nonblock))
+                Bad | TooLong => EBADF
+        None =>
+            match sock_id(in_fd)
+                Ok(id) =>
+                    let into: UserBuf = UserBuf.Ring(@room[0] as u64, room.len as u64)
+                    sock_recv(id, into, if nowait then MSG_DONTWAIT else 0, 0, 0)
+                Err(e) => e
+    if got > 0 and not call_waits()
+        g_pipes[to].commit(got)
+        wake_retry()
+    got
 
 # Whether the guest may read `n` bytes at `va`.
 fn user_readable(va: u64, n: u64) -> bool
@@ -21889,13 +22323,17 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_SETITIMER or nr == LINUX_ALARM
         return linux_itimer(nr, a1, a2, a3)
     if nr == LINUX_EPOLL_CREATE
-        return linux_epoll_create(0)
-    if nr == LINUX_EPOLL_CREATE1
         return linux_epoll_create(a1)
+    if nr == LINUX_EPOLL_CREATE1
+        return linux_epoll_create1(a1)
     if nr == LINUX_EPOLL_CTL
         return linux_epoll_ctl(a1, a2, a3, a4)
-    if nr == LINUX_EPOLL_WAIT or nr == LINUX_EPOLL_PWAIT
+    if nr == LINUX_EPOLL_WAIT
         return linux_epoll_wait(a1, a2, a3, poll_timeout_ms(a4))
+    if nr == LINUX_EPOLL_PWAIT
+        return linux_epoll_pwait(a1, a2, a3, poll_timeout_ms(a4), a5, a6)
+    if nr == LINUX_EPOLL_PWAIT2
+        return linux_epoll_pwait2(a1, a2, a3, a4, a5, a6)
     if nr == LINUX_CHOWN
         return linux_chown_at(cwd_fd(), a1, a2, a3, 0)
     if nr == LINUX_LCHOWN
@@ -22037,6 +22475,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_rename(a1, a2)
     if nr == LINUX_RENAMEAT
         return linux_renameat(a1, a2, a3, a4)
+    if nr == LINUX_SPLICE
+        return linux_splice(a1, a2, a3, a4, a5, a6)
     if nr == LINUX_TEE
         return linux_tee(a1, a2, a3, a4)
     if nr == LINUX_LINK
@@ -22664,6 +23104,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_pc.set_limit(plan.cow_pages / 2)
     g_objs = plan.objs_gpa as *ObjTable
     g_epolls = plan.epolls_gpa as *EpollTable
+    g_polls = plan.polls_gpa as *PollSet
     g_runq = plan.runq_gpa as *RunQueues
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
     g_binds = plan.binds_gpa as *Binds
@@ -22688,6 +23129,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
         g_tasks[slot].fds = FdTable.over(g_fd_chunks)
         g_tasks[slot].prots = ProtMap.over(g_prot_chunks)
         g_tasks[slot].opening = None
+        g_tasks[slot].loan = None
     true
 
 # The per-task tables, one after another in the plan's `tasks` scheduler
