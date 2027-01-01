@@ -1595,6 +1595,20 @@ HELD_ROWS = {
     "local_reference_to_a_pointer_to_an_nd_array": (
         "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
         "    let r: @*[2][3]i32 = @p\n    let t: i32 = await tick()\n    (*r)[1][2] + t\n", 9, 0),
+    "local_array_of_pointers_to_nd_arrays": (
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n"
+        "    let ps: [2]*[2][3]i32 = [@&g, @&g]\n    let t: i32 = await tick()\n"
+        "    ps[1][0][1] = t\n    ps[0][1][2] + g[0][1]\n", 9, 0),
+    "arm_binds_an_nd_array": (
+        "enum Got\n    Grid([2][3]i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    let g: Got = Got.Grid([ [1, 2, 3], [4, 5, 6] ], 2)\n"
+        "    match g\n        Grid(xs, n) =>\n            let t: i32 = await tick()\n            xs[1][2] + t + n\n"
+        "        Nothing => 0\n", 11, 0),
+    "mut_lending_arm_binds_an_nd_array": (
+        "enum Got\n    Grid([2][3]i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var g: Got = Got.Grid([ [1, 2, 3], [4, 5, 6] ], 2)\n"
+        "    match @&g\n        Grid(xs, n) =>\n            let t: i32 = await tick()\n            (*xs)[1][2] + t + *n\n"
+        "        Nothing => 0\n", 11, 0),
     "param_reference_to_a_pointer_to_an_nd_array": (
         "async fn bump(r: @&*[2][3]i32) -> i32\n    let t: i32 = await tick()\n    (*r)[0][1] = t\n    (*r)[1][0] + t\n\n"
         "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
@@ -2387,12 +2401,6 @@ MOVE_REFUSALS = {
         "        Nothing => 0\n",
         "ritz1 can't yet keep `q`, a pointer to a pointer to an N-D array this arm lends out of the place its `match @&` matches, across the arm's states",
         "q, n)"),
-    # open #7514: no field keeps an array of pointers to N-D arrays.
-    "array_of_pointers_to_nd_arrays": (
-        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n"
-        "    let ps: [2]*[2][3]i32 = [@&g, @&g]\n    let t: i32 = await tick()\n    t\n",
-        "ritz1 can't yet hold `ps`'s type in a future: an array of pointers to N-D arrays",
-        "let ps"),
     # A held future's result is moved out by the await of it.
     "held_future_awaited_twice": (
         "async fn makes(n: i32) -> Loud\n    let t: i32 = await tick()\n    Loud { id: n }\n\n"

@@ -1022,6 +1022,40 @@ pub fn deref_member_base_struct_name(s: @&EmitterState, op: *Expr) -> StrView
 # resolve_member_chain_field needs it for an indexed base `g[i][j].m` and
 # nd_array_member_shape needs that.
 
+# The shape of the plane an element `a[k]` points at, `a` a `[K]*[N][M]..T`
+# local or field; None for anything else.
+fn elem_plane_ptr_shape(s: @&EmitterState, e: *Expr) -> Option<*ArrayShape>
+    if e.kind != ExprKind.Index or e.left == null
+        return None
+    if e.right == null or e.right.kind == ExprKind.Range
+        return None
+    match e.left.kind
+        ExprKind.Ident =>
+            let loc: *LocalVar = s.find_local_struct_name(e.left.ident)?
+            if lv_var_type(loc) != TypeKind.Array
+                return None
+            let rec: *ArrayElem = lv_array_rec(loc)?
+            nonnull(rec.ptr_plane)
+        ExprKind.Member =>
+            let f: *StructField = resolve_member_chain_field(s, e.left)?
+            tr_elem_plane(nonnull(f.field_ty)?)
+        _ => None
+
+# An index chain's base and how many indices it applies to it.
+pub struct NdChain
+    base: *Expr
+    depth: i32
+
+# The base an index chain `e` indexes: the innermost non-index operand, or
+# an element `a[k]` of a `[K]*[N][M]T`, a plane pointer `a[k][i][j]` indexes.
+pub fn nd_chain_base(s: @&EmitterState, e: *Expr) -> NdChain
+    var depth: i32 = 0
+    var base: *Expr = e
+    while base.kind == ExprKind.Index and elem_plane_ptr_shape(s, base).is_none()
+        depth += 1
+        base = base.left
+    NdChain { base: base, depth: depth }
+
 # The N-D array an index chain `e` indexes; None when `e` is not such a
 # chain (base is not a local / global N-D array, or the chain is deeper than
 # its rank).  Emits nothing, so callers can test before committing to the
@@ -1029,7 +1063,7 @@ pub fn deref_member_base_struct_name(s: @&EmitterState, op: *Expr) -> StrView
 pub fn nd_index_shape(s: @&EmitterState, e: *Expr) -> Option<NdIndex>
     if e == null or e.kind != ExprKind.Index
         return None
-    let chain: NdChain = s.nd_chain_base(e)
+    let chain: NdChain = nd_chain_base(s, e)
     if chain.depth == 0   # `a[k]` itself is the plane pointer, no chain
         return None
     let sh: *ArrayShape = nd_chain_shape(s, chain.base)?
@@ -1083,7 +1117,7 @@ pub fn plane_ptr_shape(s: @&EmitterState, e0: *Expr) -> Option<*ArrayShape>
                 return lv_pointee_array_shape(lv)
             None => pass
     # `a[k]` (and `*a[k]`), a `[K]*[N][M]T` local's element.
-    match s.elem_plane_ptr_shape(x)
+    match elem_plane_ptr_shape(s, x)
         Some(el) => return Some(el)
         None => pass
     # `*s.q`, `*gq`, `*f()` through a `**[N][M]T` field, global, call.
@@ -1092,7 +1126,9 @@ pub fn plane_ptr_shape(s: @&EmitterState, e0: *Expr) -> Option<*ArrayShape>
             Some(held) => return Some(held)
             None => pass
     let pa: *Param = base_ptr_array(s, x)?
-    if pa.param_type != TypeKind.Ptr
+    # A field `r: @[N][M]T` is the plane's only behind its `*`.
+    let referred: bool = deref == 1 and (pa.param_type == TypeKind.Ref or pa.param_type == TypeKind.MutRef)
+    if pa.param_type != TypeKind.Ptr and not referred
         return None
     nonnull(pa.param_pointee_array_shape)
 
