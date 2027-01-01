@@ -7,6 +7,7 @@ import pump { BufferedSource, DRAIN_BUDGET, Drained, drain }
 import session.desk { Session }
 import session.login_field { LoginOutcome }
 import term.font { MonoFont, ScreenFaces }
+import term.terminal { OutputSource, TerminalRead }
 import test.support.faces { repo_font }
 
 const READ_SIZE: i64 = 64
@@ -72,4 +73,60 @@ fn test_drain_with_nothing_ready_is_idle() -> i32
             assert false, "nothing was fed"
         Drained.Ended =>
             assert false, "the source is open"
+    0
+
+# One write whose writer shares the reader's CPU: the rest of it goes in only
+# while the reader waits.
+struct SharedCpuWrite
+    left: i64               # bytes not yet in
+    ready: i64
+    waits: i64              # how many reads allowed a wait
+
+impl OutputSource for SharedCpuWrite
+    fn read_output(self: @&SharedCpuWrite, buf: Span<u8>, wait_ms: i32) -> TerminalRead
+        if wait_ms > 0
+            self.waits += 1
+            if self.ready == 0
+                self.ready = if self.left < buf.len() then self.left else buf.len()
+                self.left -= self.ready
+        if self.ready == 0
+            return TerminalRead.Idle
+        let n: i64 = self.ready
+        for i in 0..n
+            buf[i] = 'x'
+        self.ready = 0
+        TerminalRead.Bytes(n)
+
+# A drain of a `len`-byte write whose first piece is in, and the reads that
+# allowed a wait.
+[[test_helper]]
+fn expect_one_drain(len: i64, want_waits: i64)
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    var s: Session = logged_in(faces)
+    let first: i64 = if len < READ_SIZE then len else READ_SIZE
+    var src: SharedCpuWrite = SharedCpuWrite { left: len - first, ready: first, waits: 0 }
+    var buf: [READ_SIZE]u8
+    let chunk: Span<u8> = @buf
+    match drain(@&s, @&src, chunk, DRAIN_BUDGET)
+        Drained.Fed(n) =>
+            assert n == len, "the whole write in one drain"
+        Drained.Cut(_) =>
+            assert false, "the writer had more, and no chance to write it"
+        Drained.Idle =>
+            assert false, "bytes were ready"
+        Drained.Ended =>
+            assert false, "the source is open"
+    assert src.waits == want_waits, "only a read after a full one waits"
+
+[[test]]
+fn test_drain_waits_for_the_rest_of_a_write_larger_than_the_buffer() -> i32
+    expect_one_drain(READ_SIZE + 10, 1)
+    expect_one_drain(READ_SIZE * 3 + 1, 3)
+    0
+
+[[test]]
+fn test_drain_does_not_wait_after_a_write_that_fits() -> i32
+    expect_one_drain(READ_SIZE - 1, 0)
+    expect_one_drain(1, 0)
     0

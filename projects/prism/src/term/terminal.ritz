@@ -45,9 +45,48 @@ pub enum TerminalRead
     Idle                # nothing yet
     Ended               # the program closed its end
 
-# Where a pane's output comes from: a non-blocking read of what is ready.
+# Where a pane's output comes from: a read of what is ready, or of what
+# comes within `wait_ms` when nothing is (0: no wait).
 pub trait OutputSource
-    fn read_output(self: @&Self, buf: Span<u8>) -> TerminalRead
+    fn read_output(self: @&Self, buf: Span<u8>, wait_ms: i32) -> TerminalRead
+
+# How long a burst waits for the rest of a write the pty cut off. The writer
+# needs the CPU to go on, which may be this process's own, so a look without
+# a wait can miss it every time. Well under a frame: a write that only
+# happened to fill the buffer costs the whole wait.
+const REST_WAIT_MS: i32 = 2
+
+# A program's output, read a buffer at a time until it pauses. The buffer is
+# as large as the pty's queue, so a read that fills it took all the pty held
+# and its writer may be parked mid-write.
+pub struct Burst
+    total: i64
+    cut: bool               # the last read filled its buffer
+
+impl Burst
+    # A burst nothing has been read of.
+    pub fn new() -> Burst
+        Burst { total: 0, cut: false }
+
+    # How many bytes were read.
+    pub fn total(self: @Burst) -> i64
+        self.total
+
+    # Whether the last read filled its buffer, so the writer may have more.
+    pub fn is_cut(self: @Burst) -> bool
+        self.cut
+
+# The next of `burst` from `src`: what is ready, or, after a read that filled
+# `buf`, what comes within REST_WAIT_MS. Idle or Ended ends the burst.
+pub fn read_burst<R: OutputSource>(burst: @&Burst, src: @&R, buf: Span<u8>) -> TerminalRead
+    let wait_ms: i32 = if burst.is_cut() then REST_WAIT_MS else 0
+    let got: TerminalRead = src.read_output(buf, wait_ms)
+    match got
+        TerminalRead.Bytes(n) =>
+            burst.total += n
+            burst.cut = n == buf.len()
+        TerminalRead.Idle | TerminalRead.Ended => pass
+    got
 
 # An interactive `/bin/rzsh` on a new pty sized to cols-by-rows, with `env`
 # as its environment (terminal_spawn).
@@ -204,26 +243,10 @@ impl Terminal
                 self.typed = Typed.new()
                 false
 
-    # The program's output waiting now, without blocking. Ended means the
-    # slave is closed: the caller drains until then before reaping, so the
-    # last bytes the program wrote are not lost.
-    pub fn read(self: @&Terminal, buf: Span<u8>) -> TerminalRead
-        match wait_readable(self.pty.master_fd(), 0)
-            Ok(ready) =>
-                if not ready
-                    return TerminalRead.Idle
-                match self.pty.master_fd().read(buf)
-                    Ok(n) =>
-                        if n <= 0
-                            self.ended = true
-                            return TerminalRead.Ended
-                        TerminalRead.Bytes(n)
-                    Err(_) =>
-                        self.ended = true
-                        TerminalRead.Ended
-            Err(_) =>
-                self.ended = true
-                TerminalRead.Ended
+    # No more output is coming.
+    fn end(self: @&Terminal) -> TerminalRead
+        self.ended = true
+        TerminalRead.Ended
 
     # Whether the slave has closed and every byte has been read.
     pub fn ended(self: @Terminal) -> bool
@@ -272,8 +295,17 @@ impl Terminal
         self.close()
 
 impl OutputSource for Terminal
-    fn read_output(self: @&Terminal, buf: Span<u8>) -> TerminalRead
-        self.read(buf)
+    # Ended means the slave is closed: the caller drains until then before
+    # reaping, so the last bytes the program wrote are not lost.
+    fn read_output(self: @&Terminal, buf: Span<u8>, wait_ms: i32) -> TerminalRead
+        let ready: bool = match wait_readable(self.pty.master_fd(), wait_ms)
+            Ok(r) => r
+            Err(_) => return self.end()
+        if not ready
+            return TerminalRead.Idle
+        match self.pty.master_fd().read(buf)
+            Ok(n) => if n > 0 then TerminalRead.Bytes(n) else self.end()
+            Err(_) => self.end()
 
 fn winsize(cols: i64, rows: i64) -> Winsize
     Winsize {
