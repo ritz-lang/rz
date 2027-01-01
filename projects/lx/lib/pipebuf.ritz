@@ -12,7 +12,12 @@
 #
 # A datagram pipe (a SOCK_DGRAM socketpair) keeps message boundaries: a
 # message goes in whole or the writer waits, and a read takes one message,
-# dropping what does not fit.
+# dropping what does not fit. A stream written with O_DIRECT keeps them the
+# same way, among any plain bytes: each such write is a packet.
+#
+# A splice reads and writes the ring in place: front and skip on one side,
+# back and commit on the other. While the front is being written out the
+# pipe is lent, and its readers wait.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -69,6 +74,16 @@ pub fn pipe_pages_for(bytes: u64) -> Option<i64>
         pages = pages * 2
     Some(pages)
 
+# A message or a packet in the ring, behind `gap` plain bytes.
+struct Message
+    gap: i32
+    len: i32
+
+# Whether a write that keeps boundaries makes a packet of its own.
+enum Mark
+    Packet
+    Plain
+
 pub struct PipeBuf
     pages: [PIPE_MAX_PAGES]u64  # the address of each slot's page; 0 for none yet
     slots: i64                  # the ring's pages: its capacity is slots * PIPE_PAGE
@@ -81,9 +96,12 @@ pub struct PipeBuf
     read_nonblock: bool
     write_nonblock: bool
     datagram: bool
-    msg_lens: [MSG_CAP]i64      # datagram lengths, in order, from msg_head
+    packets: bool               # O_DIRECT on the write end
+    lent: bool                  # a splice is writing its front out
+    messages: [MSG_CAP]Message  # in order, from msg_head
     msg_head: i64
     msgs: i64
+    marked: i64                 # bytes up to the last message's end
     maker: Option<PeerCred>     # a socketpair end's: the process that made the pair
     held: i64                   # a stream's last bytes, no reader's yet (write_held)
     edges: Edges                # when it had bytes, and room, anew
@@ -127,12 +145,41 @@ impl PipeBuf
     fn has_data(self: @PipeBuf) -> bool
         if self.datagram then self.msgs > 0 else self.ready() > 0
 
+    # Bytes one read may take: to the first message's end, if there is one.
+    fn readable(self: @PipeBuf) -> i64
+        if self.msgs == 0
+            return self.ready()
+        let first: Message = self.messages[self.msg_head]
+        (first.gap + first.len) as i64
+
+    # Whether the next byte read is a message's, which ends the read.
+    pub fn at_message(self: @PipeBuf) -> bool
+        self.msgs > 0 and self.messages[self.msg_head].gap == 0
+
+    # How many of `most` bytes a reader takes at a time: the plain bytes
+    # before a message on their own, so that no piece cuts the message.
+    pub fn piece(self: @PipeBuf, most: i64) -> i64
+        if self.msgs == 0 or self.at_message()
+            return most
+        let plain: i64 = self.messages[self.msg_head].gap as i64
+        if most < plain then most else plain
+
+    # Whether a write now is a message, whole or not at all.
+    pub fn keeps_messages(self: @PipeBuf) -> bool
+        self.datagram or self.packets
+
+    # Whether a write of `n` bytes places any now.
+    pub fn takes(self: @PipeBuf, n: i64) -> bool
+        if self.keeps_messages()
+            return self.msgs < MSG_CAP and n <= self.room()
+        self.room() > 0
+
     # A stream's bytes a reader may take: all but the held tail.
     fn ready(self: @PipeBuf) -> i64
         self.len - self.held
 
     fn has_room(self: @PipeBuf) -> bool
-        self.room() > 0 and (not self.datagram or self.msgs < MSG_CAP)
+        self.room() > 0 and (not self.keeps_messages() or self.msgs < MSG_CAP)
 
     pub fn nonblock(self: @PipeBuf, end: i64) -> bool
         if end == PIPE_WRITE then self.write_nonblock else self.read_nonblock
@@ -163,6 +210,8 @@ impl PipeBuf
         if not self.live
             return 0
         if end == PIPE_READ
+            if self.lent
+                return 0
             if self.has_data()
                 return POLL_IN
             if self.writers <= 0
@@ -257,11 +306,13 @@ impl PipeBuf
     pub fn peek(self: @PipeBuf, dest: [u8]) -> Xfer
         if not self.live or self.readers <= 0
             return Xfer.Bad
+        if self.lent
+            return Xfer.Block
         if not self.has_data()
             if self.writers <= 0
                 return Xfer.End
             return Xfer.Block
-        let ready: i64 = if self.datagram then self.msg_lens[self.msg_head] else self.ready()
+        let ready: i64 = self.readable()
         let n: i64 = if dest.len < ready then dest.len else ready
         if n < 0
             return Xfer.Bad
@@ -278,34 +329,95 @@ impl PipeBuf
     # Consume up to `dest.len` bytes, returning the count or the pipe state.
     pub fn read_into(self: @&PipeBuf, dest: [u8]) -> Xfer
         let result: Xfer = self.peek(dest)
-        let room: i64 = self.room()
         match result
             Moved(n) =>
-                let taken: i64 = if self.datagram then self.msg_lens[self.msg_head] else n
-                self.head = (self.head + taken) % self.capacity()
-                self.len -= taken
-                self.taken += taken as u64
-                if self.len == 0
-                    self.head = 0
-                if self.datagram
-                    self.msg_head = (self.msg_head + 1) % MSG_CAP
-                    self.msgs -= 1
-                # A write of PIPE_BUF bytes goes in whole or is refused; one
-                # of a datagram may be at any room.
-                if self.datagram or (room < PIPE_BUF and self.room() > room)
-                    self.edges.drained()
+                let first: Message = self.messages[self.msg_head]
+                let into_message: bool = self.msgs > 0 and (first.gap == 0 or n > first.gap as i64)
+                self.take(if into_message then self.readable() else n)
             Block | End | Bad | TooLong => pass
         result
+
+    # `n` bytes, no more than readable(), leave the ring.
+    fn take(self: @&PipeBuf, n: i64)
+        let room: i64 = self.room()
+        if self.msgs > 0
+            let first: @&Message = @&self.messages[self.msg_head]
+            if n >= (first.gap + first.len) as i64
+                self.msg_head = (self.msg_head + 1) % MSG_CAP
+                self.msgs -= 1
+            else if n <= first.gap as i64
+                first.gap -= n as i32
+            else
+                first.len = first.gap + first.len - n as i32
+                first.gap = 0
+            self.marked -= n
+        self.head = (self.head + n) % self.capacity()
+        self.len -= n
+        self.taken += n as u64
+        if self.len == 0
+            self.head = 0
+        # Plain bytes up to PIPE_BUF go in whole or are refused; a message may
+        # be refused at any room.
+        if self.keeps_messages() or (room < PIPE_BUF and self.room() > room)
+            self.edges.drained()
+
+    # The next bytes to read, where they are: at most `most`, and no further
+    # than their page or their message. Lent or not, for the one it is lent to.
+    pub fn front(self: @PipeBuf, most: i64) -> [u8]
+        let run: i64 = PIPE_PAGE - self.head % PIPE_PAGE
+        let held: i64 = self.readable()
+        let there: i64 = if run < held then run else held
+        let n: i64 = if most < there then most else there
+        self.bytes_at(self.head, if n < 0 then 0 else n)
+
+    # Take the first `n` bytes of front() out of the ring. What is left of a
+    # packet stays.
+    pub fn skip(self: @&PipeBuf, n: i64)
+        if n > 0
+            let held: i64 = self.readable()
+            self.take(if n < held then n else held)
+
+    # Where the next bytes written go: at most `most`, and no further than
+    # their page. Empty with no room or no page there.
+    pub fn back(self: @PipeBuf, most: i64) -> [u8]
+        let fits: i64 = self.writable(most)
+        if fits == 0
+            return self.bytes_at(0, 0)
+        let at: i64 = self.tail()
+        let run: i64 = PIPE_PAGE - at % PIPE_PAGE
+        self.bytes_at(at, if run < fits then run else fits)
+
+    # Add the first `n` bytes of back(), which the caller has stored, as
+    # plain bytes for the reader.
+    pub fn commit(self: @&PipeBuf, n: i64)
+        if n <= 0
+            return
+        self.len += n
+        self.held = 0
+        self.edges.arrived()
+
+    # write_from, of plain bytes even where a write would make a packet.
+    pub fn splice_from(self: @&PipeBuf, src: [u8]) -> Xfer
+        let before: i64 = self.ready() + self.msgs
+        self.held = 0
+        let result: Xfer = self.place(src, Mark.Plain)
+        self.count_input(before)
+        result
+
+    # Input is new when a reader may take more than the `before` bytes and
+    # messages it could.
+    fn count_input(self: @&PipeBuf, before: i64)
+        if self.ready() + self.msgs > before
+            self.edges.arrived()
 
     # Copy from `src` as far as the room and the ring's pages go: a
     # datagram goes in whole or not at all. Held bytes are the reader's from
     # here on, ahead of these.
     pub fn write_from(self: @&PipeBuf, src: [u8]) -> Xfer
-        let ready: i64 = self.ready() + self.msgs
+        let before: i64 = self.ready() + self.msgs
         self.held = 0
-        let result: Xfer = self.place(src)
-        if self.ready() + self.msgs > ready
-            self.edges.arrived()
+        let result: Xfer = self.place(src, Mark.Packet)
+        self.count_input(before)
         result
 
     # write_from, but on a stream what it places is held back from the
@@ -313,7 +425,7 @@ impl PipeBuf
     # writer's close: MSG_MORE. Held bytes never fill the ring: a ring with
     # no room left is all the reader's, or none could ever read it.
     pub fn write_held(self: @&PipeBuf, src: [u8]) -> Xfer
-        let result: Xfer = self.place(src)
+        let result: Xfer = self.place(src, Mark.Packet)
         match result
             Moved(n) =>
                 if not self.datagram
@@ -325,19 +437,31 @@ impl PipeBuf
             Block | End | Bad | TooLong => pass
         result
 
-    fn place(self: @&PipeBuf, src: [u8]) -> Xfer
+    # Whether a packet of `n` bytes joins the plain bytes before it instead,
+    # as Linux has it: when what is left of their page holds it.
+    fn joins(self: @PipeBuf, n: i64) -> bool
+        let used: i64 = self.tail() % PIPE_PAGE
+        self.len > self.marked and used != 0 and used + n <= PIPE_PAGE
+
+    fn place(self: @&PipeBuf, src: [u8], mark: Mark) -> Xfer
         if not self.live or self.writers <= 0
             return Xfer.Bad
         if self.readers <= 0
             return Xfer.End
         let fits: i64 = self.writable(src.len)
-        if self.datagram
+        let packet: bool = self.packets and mark == Mark.Packet and not self.joins(src.len)
+        let message: bool = self.datagram or packet
+        if message
             if src.len > self.capacity()
                 return Xfer.TooLong
             if self.msgs == MSG_CAP or fits < src.len
                 return Xfer.Block
-            self.msg_lens[(self.msg_head + self.msgs) % MSG_CAP] = src.len
+            let gap: i64 = self.len - self.marked
+            self.messages[(self.msg_head + self.msgs) % MSG_CAP] = Message {
+                gap: gap as i32, len: src.len as i32,
+            }
             self.msgs += 1
+            self.marked += gap + src.len
         if src.len == 0
             return Xfer.Moved(0)
         if fits == 0
