@@ -3592,6 +3592,21 @@ and `ritz0/tests/test_bool_type.py` runs one table through all three. ritz1 work
 the type out from the expression, and a condition it can't type is an error, not
 a guess.
 
+#### Integer to integer
+
+A cast to the same width or a narrower one keeps the low bits and reads them at
+the target's signedness. A widening cast keeps the value when both types are
+signed; otherwise it zero-extends from the source's own width, so a negative
+source doesn't fill the new high bits. The source's width is that of its type,
+whether it is a local, a const, an element, a field or an operator over them.
+
+```ritz body
+let n: i32 = -3
+let a = n as i64                 # -3
+let b = n as u64                 # 4294967293
+let c = n as i64 as u64          # 18446744073709551613
+```
+
 #### Integer and float conversions
 
 `x as f32` / `x as f64` converts by the integer's own type: an unsigned value
