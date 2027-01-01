@@ -1,0 +1,88 @@
+# Where lxk finds the tasks a call is about without a pass over every task:
+# what a fork, an exit or a wait costs must not grow with the tasks that have
+# no part in it.
+#
+# Each set may hold a slot its name no longer fits, never lack one it does:
+# a reader checks the task, and drops a slot that is out of date.
+
+import ritzlib.option { Option }
+
+import lib.layout { I64_MAX }
+import lib.memplan { TASK_CAP }
+import lib.sched { CpuLoads, RunSet }
+import lib.waits { WaitTable }
+
+# All zeros is no task, as lxk's zeroed pool starts.
+pub struct TaskIndex
+    waits: WaitTable
+    pids: PidSlots          # by a task's own pid
+    children: PidSlots      # by a process's pid, one of its children
+    loads: CpuLoads         # the live tasks on each vCPU
+    # Slots whose files, memory or handlers another task uses, or with threads.
+    lent: RunSet
+    parents: RunSet         # slots of processes that have been given a child
+    traced: RunSet          # tasks with a tracer
+    unwaited: RunSet        # zombies no parent will wait for
+    ending: RunSet          # zombies not yet reported
+    news: RunSet            # tasks a wait may report: zombies, and the stopped and continued
+    at_files: RunSet        # tasks with a place in a host file's line
+    posted: RunSet          # tasks whose network call waits for its answer
+
+const PID_ROWS: i64 = 2 * TASK_CAP
+
+# The slot last noted for a pid, a row shared by the pids PID_ROWS apart. A
+# hint: the slot may have another task by now.
+pub struct PidSlots
+    rows: [PID_ROWS]i16     # the slot + 1, 0 for none
+
+impl PidSlots
+    pub fn empty() -> PidSlots
+        PidSlots { rows: [0; PID_ROWS] }
+
+    # Task `slot` has id `pid`. A negative id or a slot outside the table is
+    # ignored.
+    pub fn note(self: @&PidSlots, pid: i64, slot: i64)
+        if pid >= 0 and 0 <= slot < TASK_CAP
+            self.rows[pid % PID_ROWS] = (slot + 1) as i16
+
+    # The slot to look for `pid` in first.
+    pub fn slot_of(self: @PidSlots, pid: i64) -> Option<i64>
+        if pid < 0
+            return None
+        let row: i64 = self.rows[pid % PID_ROWS] as i64
+        if row == 0 then None else Some(row - 1)
+
+# The ids known to be free: from the last one taken up to the lowest above it
+# in use. New ids come in order, so one pass over those in use
+# serves every id up to the next of them.
+pub struct PidBound
+    asked: i64              # the id start() was given
+    taken: bool             # it is in use
+    from: i64
+    until: i64              # the ids from `from` up to here are free
+
+impl PidBound
+    pub fn new() -> PidBound
+        PidBound { asked: 0, taken: false, from: 0, until: 0 }
+
+    # Take `pid` if it is known to be free: it and those below it are not
+    # known to be any more.
+    pub fn take(self: @&PidBound, pid: i64) -> bool
+        if pid < self.from or pid >= self.until
+            return false
+        self.from = pid + 1
+        true
+
+    # Ask about `pid`, which is taken if it is free, and those above it: see()
+    # is told each id in use next.
+    pub fn start(self: @&PidBound, pid: i64)
+        self.asked = pid
+        self.from = pid + 1
+        self.until = I64_MAX
+        self.taken = false
+
+    pub fn see(self: @&PidBound, used: i64)
+        if used == self.asked
+            self.taken = true
+        else if self.from <= used < self.until
+            self.until = used

@@ -1,0 +1,169 @@
+# Which waiting tasks a wake reaches: those that named its object, and those
+# that wait for anything.
+
+import ritzlib.option { Option }
+
+import lib.fdobj { OBJ_CAP }
+import lib.memplan { PIPE_SLOTS, TASK_CAP }
+import lib.waits { Awaits, WaitKey, WaitTable, AWAIT_CAP }
+
+fn on_pipe(id: i64) -> Awaits
+    var awaits: Awaits = Awaits.undeclared()
+    awaits.add(WaitKey.Pipe(id))
+    awaits
+
+# How many tasks wait for `key`, each taken off the table as a wake does.
+fn woken(table: @&WaitTable, key: WaitKey) -> i64
+    var n: i64 = 0
+    loop
+        match table.first(key)
+            Some(slot) =>
+                table.leave(slot)
+                n += 1
+            None => return n
+
+[[test_helper]]
+fn expect_first(table: @WaitTable, key: WaitKey, slot: i64)
+    match table.first(key)
+        Some(found) => assert found == slot, "the task listed under the key"
+        None => assert false, "a task waits for the key"
+
+[[test]]
+fn test_waits_a_wake_reaches_only_the_tasks_on_its_pipe() -> i32
+    var table: WaitTable = WaitTable.empty()
+    for slot in 0..900
+        table.enlist(slot, @on_pipe(slot))
+    expect_first(@table, WaitKey.Pipe(7), 7)
+    assert woken(@&table, WaitKey.Pipe(7)) == 1, "one task reads pipe 7"
+    assert woken(@&table, WaitKey.Pipe(7)) == 0, "and it has left"
+    assert woken(@&table, WaitKey.Pipe(901)) == 0, "no one reads pipe 901"
+    assert woken(@&table, WaitKey.Pipe(8)) == 1, "the others still wait"
+    0
+
+[[test]]
+fn test_waits_pipes_and_objects_of_one_id_are_apart() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(1, @on_pipe(5))
+    var event: Awaits = Awaits.undeclared()
+    event.add(WaitKey.Object(5))
+    table.enlist(2, @event)
+    expect_first(@table, WaitKey.Object(5), 2)
+    expect_first(@table, WaitKey.Pipe(5), 1)
+    0
+
+[[test]]
+fn test_waits_a_call_that_names_nothing_waits_for_anything() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(3, @Awaits.undeclared())
+    expect_first(@table, WaitKey.Anything, 3)
+    0
+
+[[test]]
+fn test_waits_for_news_alone_is_in_no_list() -> i32
+    var table: WaitTable = WaitTable.empty()
+    var awaits: Awaits = Awaits.undeclared()
+    awaits.news_only()
+    table.enlist(3, @awaits)
+    assert table.first(WaitKey.Anything).is_none(), "no object's wake reaches it"
+    assert table.listed().is_none(), "nor does a wake of every task"
+    0
+
+[[test]]
+fn test_waits_news_does_not_hide_a_key_or_anything() -> i32
+    var table: WaitTable = WaitTable.empty()
+    var piped: Awaits = on_pipe(4)
+    piped.news_only()
+    table.enlist(1, @piped)
+    expect_first(@table, WaitKey.Pipe(4), 1)
+    var all: Awaits = Awaits.undeclared()
+    all.anything()
+    all.news_only()
+    table.enlist(2, @all)
+    expect_first(@table, WaitKey.Anything, 2)
+    0
+
+[[test]]
+fn test_waits_anything_outlasts_the_keys_around_it() -> i32
+    var table: WaitTable = WaitTable.empty()
+    var awaits: Awaits = on_pipe(4)
+    awaits.anything()
+    awaits.add(WaitKey.Pipe(5))
+    table.enlist(1, @awaits)
+    expect_first(@table, WaitKey.Anything, 1)
+    0
+
+[[test]]
+fn test_waits_more_keys_than_fit_are_anything() -> i32
+    var table: WaitTable = WaitTable.empty()
+    var full: Awaits = Awaits.undeclared()
+    for id in 0..AWAIT_CAP
+        full.add(WaitKey.Pipe(id))
+    table.enlist(1, @full)
+    assert table.first(WaitKey.Anything).is_none(), "the most keys a call may name"
+    for id in 0..AWAIT_CAP
+        expect_first(@table, WaitKey.Pipe(id), 1)
+    full.add(WaitKey.Pipe(AWAIT_CAP))
+    table.enlist(2, @full)
+    expect_first(@table, WaitKey.Anything, 2)
+    0
+
+[[test]]
+fn test_waits_a_key_outside_its_table_is_anything() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(0, @on_pipe(-1))
+    table.enlist(1, @on_pipe(PIPE_SLOTS))
+    var object: Awaits = Awaits.undeclared()
+    object.add(WaitKey.Object(OBJ_CAP))
+    table.enlist(2, @object)
+    assert woken(@&table, WaitKey.Anything) == 3, "a wake of anything reaches all three"
+    0
+
+[[test]]
+fn test_waits_leaving_takes_a_task_off_every_list() -> i32
+    var table: WaitTable = WaitTable.empty()
+    var both: Awaits = on_pipe(1)
+    both.add(WaitKey.Pipe(2))
+    both.add(WaitKey.Pipe(1))
+    table.enlist(5, @on_pipe(1))
+    table.enlist(6, @both)
+    table.enlist(7, @on_pipe(1))
+    table.leave(6)
+    assert table.first(WaitKey.Pipe(2)).is_none(), "its only waiter left"
+    table.leave(6)
+    assert woken(@&table, WaitKey.Pipe(1)) == 2, "those before and after it stay"
+    assert table.listed().is_none(), "no one waits"
+    0
+
+[[test]]
+fn test_waits_enlisting_again_replaces_the_first_wait() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(5, @on_pipe(1))
+    table.enlist(5, @on_pipe(2))
+    assert table.first(WaitKey.Pipe(1)).is_none(), "the first wait is over"
+    expect_first(@table, WaitKey.Pipe(2), 5)
+    0
+
+[[test]]
+fn test_waits_listed_finds_every_listed_task() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(TASK_CAP - 1, @on_pipe(PIPE_SLOTS - 1))
+    table.enlist(64, @Awaits.undeclared())
+    var n: i64 = 0
+    loop
+        match table.listed()
+            Some(slot) =>
+                table.leave(slot)
+                n += 1
+            None => break
+    assert n == 2, "the last slot and the 65th"
+    0
+
+[[test]]
+fn test_waits_a_slot_outside_the_table_is_ignored() -> i32
+    var table: WaitTable = WaitTable.empty()
+    table.enlist(-1, @on_pipe(1))
+    table.enlist(TASK_CAP, @on_pipe(1))
+    table.leave(-1)
+    table.leave(TASK_CAP)
+    assert table.listed().is_none(), "no one waits"
+    0

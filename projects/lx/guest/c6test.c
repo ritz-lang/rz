@@ -7818,6 +7818,261 @@ static void test_pipe_count(void) {
     sys4(SYS_prlimit64, 0, RLIMIT_NOFILE, lim, 0);
 }
 
+#define WAKE_PIPES 6    /* more than one call names to lxk (AWAIT_CAP) */
+#define WAKE_LIMIT_MS 5000
+#define POLL_OUT 4
+
+static int wake_pipes[WAKE_PIPES][2];
+static i64 wake_event;
+
+/* Poll the first `count` wake_pipes and wake_event: 1 when one is ready. */
+static int polls_one(int count) {
+    struct pollfd64 p[WAKE_PIPES + 1];
+    for (int i = 0; i < count; i++) {
+        p[i] = (struct pollfd64){wake_pipes[i][0], POLL_IN, 0};
+    }
+    p[count] = (struct pollfd64){(int)wake_event, POLL_IN, 0};
+    return sys3(SYS_poll, p, count + 1, -1) == 1;
+}
+
+/* Fill pipe 0 to the last byte. */
+static void fill_wake_pipe(void) {
+    sys3(SYS_fcntl, wake_pipes[0][1], F_SETPIPE_SZ, 4096);
+    sys3(SYS_write, wake_pipes[0][1], pipe_bytes, 4096);
+}
+
+static int waits_to_read(void) {
+    char byte;
+    return sys3(SYS_read, wake_pipes[0][0], &byte, 1) == 1;
+}
+
+static int waits_for_the_end(void) {
+    char byte;
+    sys1(SYS_close, wake_pipes[0][1]);
+    return sys3(SYS_read, wake_pipes[0][0], &byte, 1) == 0;
+}
+
+static int waits_to_write(void) {
+    return sys3(SYS_write, wake_pipes[0][1], "x", 1) == 1;
+}
+
+static int polls_for_room(void) {
+    struct pollfd64 p = {wake_pipes[0][1], POLL_OUT, 0};
+    return sys3(SYS_poll, &p, 1, -1) == 1;
+}
+
+static int waits_for_a_count(void) {
+    u64 count = 0;
+    return sys3(SYS_read, wake_event, &count, 8) == 8;
+}
+
+/* The count is at its most, which leaves no room for one more. */
+static int waits_to_count(void) {
+    u64 most = ~0UL - 1, one = 1;
+    sys3(SYS_write, wake_event, &most, 8);
+    return sys3(SYS_write, wake_event, &one, 8) == 8;
+}
+
+static int polls_two(void) {
+    return polls_one(2);
+}
+
+static int polls_all(void) {
+    return polls_one(WAKE_PIPES);
+}
+
+static void write_first(i64 waiter) {
+    (void)waiter;
+    sys3(SYS_write, wake_pipes[0][1], "x", 1);
+}
+
+static void write_second(i64 waiter) {
+    (void)waiter;
+    sys3(SYS_write, wake_pipes[1][1], "x", 1);
+}
+
+static void write_last(i64 waiter) {
+    (void)waiter;
+    sys3(SYS_write, wake_pipes[WAKE_PIPES - 1][1], "x", 1);
+}
+
+/* A copy of the end closes first, which wakes nobody, then the end. */
+static void close_writer(i64 waiter) {
+    (void)waiter;
+    i64 copy = sys1(SYS_dup, wake_pipes[0][1]);
+    sys1(SYS_close, copy);
+    sys1(SYS_close, wake_pipes[0][1]);
+}
+
+static void drain(i64 waiter) {
+    (void)waiter;
+    sys3(SYS_read, wake_pipes[0][0], pipe_bytes, 4096);
+}
+
+static void take_count(i64 waiter) {
+    (void)waiter;
+    u64 count;
+    sys3(SYS_read, wake_event, &count, 8);
+}
+
+static void count_up(i64 waiter) {
+    (void)waiter;
+    u64 one = 1;
+    sys3(SYS_write, wake_event, &one, 8);
+}
+
+/* The byte comes while the waiter is stopped. */
+static void write_to_stopped(i64 waiter) {
+    sys2(SYS_kill, waiter, SIGSTOP);
+    sleep_ms(20);
+    write_first(waiter);
+    sleep_ms(20);
+    sys2(SYS_kill, waiter, SIGCONT);
+}
+
+/* The status of `child` if it ends within WAKE_LIMIT_MS, else -1 and it is
+ * killed: a lost wake fails its check, not the run. */
+static int ends_in_time(i64 child) {
+    int status = -1;
+    for (i64 ms = 0; ms < WAKE_LIMIT_MS; ms += 5) {
+        if (sys4(SYS_wait4, child, &status, 1, 0) == child) {
+            return status;
+        }
+        sleep_ms(5);
+    }
+    sys2(SYS_kill, child, 9);
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return -1;
+}
+
+/* Each call that waits for a pipe or an eventfd is woken by what it waits
+ * for. */
+static void test_wakes(void) {
+    static const struct {
+        const char *name;
+        int full;       /* pipe 0 starts full */
+        int (*wait)(void);
+        void (*act)(i64);
+    } rows[] = {
+        {"a pipe's reader wakes for a byte", 0, waits_to_read, write_first},
+        {"a pipe's reader wakes for the last writer's close", 0, waits_for_the_end, close_writer},
+        {"a full pipe's writer wakes for room", 1, waits_to_write, drain},
+        {"a poll for room wakes when a pipe is read", 1, polls_for_room, drain},
+        {"an eventfd's reader wakes for a count", 0, waits_for_a_count, count_up},
+        {"an eventfd's writer wakes when the count is taken", 0, waits_to_count, take_count},
+        {"a poll wakes for its second pipe", 0, polls_two, write_second},
+        {"a poll of pipes wakes for an eventfd", 0, polls_two, count_up},
+        {"a poll of many pipes wakes for the last", 0, polls_all, write_last},
+        {"a reader stopped as its byte comes wakes when continued", 0, waits_to_read, write_to_stopped},
+    };
+    for (u64 i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (int p = 0; p < WAKE_PIPES; p++) {
+            sys1(SYS_pipe, wake_pipes[p]);
+        }
+        wake_event = sys2(SYS_eventfd2, 0, 0);
+        if (rows[i].full) {
+            fill_wake_pipe();
+        }
+        i64 waiter = sys0(SYS_fork);
+        if (waiter == 0) {
+            sys1(SYS_exit, rows[i].wait() ? 0 : 1);
+        }
+        sleep_ms(20);
+        rows[i].act(waiter);
+        int status = ends_in_time(waiter);
+        check(rows[i].name, status == 0, status);
+        for (int p = 0; p < WAKE_PIPES; p++) {
+            sys1(SYS_close, wake_pipes[p][0]);
+            sys1(SYS_close, wake_pipes[p][1]);
+        }
+        sys1(SYS_close, wake_event);
+    }
+}
+
+#define IDLE_TASKS 300
+#define COST_ROUNDS 60
+#define COST_RATIO 3    /* with IDLE_TASKS, of the cost with none */
+
+static u64 mono_ns(void) {
+    struct timespec64 t;
+    sys2(SYS_clock_gettime, 1, &t);
+    return (u64)t.sec * 1000000000UL + (u64)t.nsec;
+}
+
+/* The soonest of COST_ROUNDS, which a busy host leaves near the true cost:
+ * a byte to a child and back, and a child that ends at once and is reaped. */
+struct wake_cost {
+    u64 trip;
+    u64 fork;
+};
+
+static struct wake_cost wake_cost(void) {
+    struct wake_cost best = {~0UL, ~0UL};
+    int to[2], from[2];
+    char byte = 'x';
+    sys1(SYS_pipe, to);
+    sys1(SYS_pipe, from);
+    i64 echo = sys0(SYS_fork);
+    if (echo == 0) {
+        sys1(SYS_close, to[1]);
+        while (sys3(SYS_read, to[0], &byte, 1) == 1) {
+            sys3(SYS_write, from[1], &byte, 1);
+        }
+        sys1(SYS_exit, 0);
+    }
+    for (int i = 0; i < COST_ROUNDS; i++) {
+        u64 start = mono_ns();
+        sys3(SYS_write, to[1], &byte, 1);
+        sys3(SYS_read, from[0], &byte, 1);
+        u64 took = mono_ns() - start;
+        best.trip = took < best.trip ? took : best.trip;
+        start = mono_ns();
+        i64 child = sys0(SYS_fork);
+        if (child == 0) {
+            sys1(SYS_exit, 0);
+        }
+        sys4(SYS_wait4, child, 0, 0, 0);
+        took = mono_ns() - start;
+        best.fork = took < best.fork ? took : best.fork;
+    }
+    for (int i = 0; i < 2; i++) {
+        sys1(SYS_close, to[i]);
+        sys1(SYS_close, from[i]);
+    }
+    sys4(SYS_wait4, echo, 0, 0, 0);
+    return best;
+}
+
+/* A wake and a fork cost what they do alone beside tasks that wait for
+ * something else. */
+static void test_cost_beside_idle_tasks(void) {
+    struct wake_cost alone = wake_cost();
+    int hold[2];
+    char byte;
+    sys1(SYS_pipe, hold);
+    int started = 0;
+    for (int i = 0; i < IDLE_TASKS; i++) {
+        i64 idle = sys0(SYS_fork);
+        if (idle == 0) {
+            sys1(SYS_close, hold[1]);
+            sys3(SYS_read, hold[0], &byte, 1);
+            sys1(SYS_exit, 0);
+        }
+        started += idle > 0;
+    }
+    check("the idle tasks start", started == IDLE_TASKS, started);
+    struct wake_cost beside = wake_cost();
+    check("a wake costs the same beside idle tasks", beside.trip < COST_RATIO * alone.trip,
+          (i64)(beside.trip / alone.trip));
+    check("a fork costs the same beside idle tasks", beside.fork < COST_RATIO * alone.fork,
+          (i64)(beside.fork / alone.fork));
+    sys1(SYS_close, hold[0]);
+    sys1(SYS_close, hold[1]);
+    for (int i = 0; i < started; i++) {
+        sys4(SYS_wait4, -1, 0, 0, 0);
+    }
+}
+
 #define SYS_getpgrp 111
 #define SYS_getpgid 121
 #define SYS_sched_yield 24
@@ -9684,6 +9939,8 @@ int main(void) {
     test_limits();
     test_pipe_sizes();
     test_pipe_count();
+    test_wakes();
+    test_cost_beside_idle_tasks();
     test_startup();
     test_handlers();
     test_sigchld();

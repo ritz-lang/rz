@@ -13,6 +13,7 @@ import ritzlib.result { Result }
 import libvm.machine { LARGE_PAGE, PAGE, PT_GPA, VCPU_MAX, WINDOW_GPA }
 import libvm.memory { GUEST_BYTES_MAX, memory_end, page_slot, pages_for }
 
+import lib.chunkmap { chunk_words }
 import lib.epoll { EpollTable }
 import lib.execwords { ExecWords }
 import lib.fcache { CacheLine, FileCache }
@@ -39,6 +40,7 @@ import lib.shmnames { ShmNames }
 import lib.netcall { SOCK_CAP, STAGE_BYTES }
 import lib.readrun { RUN_BYTES }
 import lib.space { AnonRoom }
+import lib.taskindex { TaskIndex }
 
 # The supervisor map covers the pool in 2 MiB pages: the boot table pool
 # cannot hold the 4 KiB leaves of a gibibyte.
@@ -149,14 +151,15 @@ pub struct GuestPlan
     objs_gpa: u64           # the ObjTable of memfds, timers, rings and other objects
     epolls_gpa: u64         # the EpollTable
     runq_gpa: u64           # the RunQueues the scheduler chooses from
+    index_gpa: u64          # the TaskIndex
     pc_table_gpa: u64       # the PageCache of programs' clean file pages
     synth_gpa: u64          # SYNTH_BYTES of synthesized file text, the kernel lock holder's
     binds_gpa: u64          # the island's Binds, zeroed with the pipes, which is no binds
     lookups_gpa: u64        # VCPU_MAX PathScratches, one per vCPU (lib.guestpath)
-    # fd_chunks bools, true when a table holds the chunk. It lies between
+    # A bit for each of fd_chunks, set when a table holds the chunk. It lies between
     # pipes_gpa and refs_gpa, the range lxk zeroes at boot, so none is held.
     fd_map_gpa: u64
-    # prot_chunks bools, true when a map holds the chunk. Zeroed at boot, as
+    # A bit for each of prot_chunks, set when a map holds the chunk. Zeroed at boot, as
     # fd_map_gpa is, so none is held.
     prot_map_gpa: u64
     refs_gpa: u64           # ref_pages i64 counts, one per page: the first run's, then the second's
@@ -209,6 +212,10 @@ pub fn default_guest_bytes(free: Option<u64>) -> u64
         return GUEST_BYTES_MAX
     bytes
 
+# Bytes of the map of a pool of `chunks` chunks (ChunkMap).
+fn map_bytes(chunks: i64) -> u64
+    (chunk_words(chunks) as u64) * (sizeof(u64) as u64)
+
 # The plan for `bytes` of guest memory, in two runs. The end is rounded
 # down to a large page, so the guest never gets more than it asked for.
 pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
@@ -255,14 +262,15 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     let objs_gpa: u64 = ra_table_gpa + pages_for(sizeof(ReadAhead) as u64) * PAGE
     let epolls_gpa: u64 = objs_gpa + pages_for(sizeof(ObjTable) as u64) * PAGE
     let runq_gpa: u64 = epolls_gpa + pages_for(sizeof(EpollTable) as u64) * PAGE
-    let pc_table_gpa: u64 = runq_gpa + pages_for(sizeof(RunQueues) as u64) * PAGE
+    let index_gpa: u64 = runq_gpa + pages_for(sizeof(RunQueues) as u64) * PAGE
+    let pc_table_gpa: u64 = index_gpa + pages_for(sizeof(TaskIndex) as u64) * PAGE
     let synth_gpa: u64 = pc_table_gpa + pages_for(sizeof(PageCache) as u64) * PAGE
     let binds_gpa: u64 = synth_gpa + pages_for(SYNTH_BYTES as u64) * PAGE
     let lookups_gpa: u64 = binds_gpa + pages_for(sizeof(Binds) as u64) * PAGE
     let lookup_bytes: u64 = (VCPU_MAX as u64) * (sizeof(PathScratch) as u64)
     let fd_map_gpa: u64 = lookups_gpa + pages_for(lookup_bytes) * PAGE
-    let prot_map_gpa: u64 = fd_map_gpa + pages_for(fd_chunks as u64) * PAGE
-    let refs_gpa: u64 = prot_map_gpa + pages_for(prot_chunks as u64) * PAGE
+    let prot_map_gpa: u64 = fd_map_gpa + pages_for(map_bytes(fd_chunks)) * PAGE
+    let refs_gpa: u64 = prot_map_gpa + pages_for(map_bytes(prot_chunks)) * PAGE
     let arena_map_gpa: u64 = refs_gpa + pages_for((ref_pages as u64) * REF_BYTES) * PAGE
     # The copy pool is smaller than guest memory, so ref_pages bytes hold its map.
     let cow_map_gpa: u64 = arena_map_gpa + pages_for(arena_pages as u64) * PAGE
@@ -290,7 +298,7 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
         names_gpa: names_gpa, owners_gpa: owners_gpa, fcache_gpa: fcache_gpa,
         parked_gpa: parked_gpa, words_gpa: words_gpa,
         ra_table_gpa: ra_table_gpa, objs_gpa: objs_gpa, epolls_gpa: epolls_gpa,
-        runq_gpa: runq_gpa,
+        runq_gpa: runq_gpa, index_gpa: index_gpa,
         pc_table_gpa: pc_table_gpa,
         synth_gpa: synth_gpa, binds_gpa: binds_gpa, lookups_gpa: lookups_gpa,
         fd_map_gpa: fd_map_gpa, prot_map_gpa: prot_map_gpa,

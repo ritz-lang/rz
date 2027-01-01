@@ -1,0 +1,143 @@
+# Which waiting tasks a wake is for.
+#
+# A call that blocks is run again when what it waits for may have changed.
+# It says what that is (Awaits): the pipes and objects it found not ready;
+# news alone, which reaches the task itself (a signal, a child's end); or
+# anything, for a call that names nothing. WaitTable lists the waiting tasks
+# by what they named, so a wake costs what it wakes, however many others
+# wait for something else.
+
+import ritzlib.option { Option }
+
+import lib.fdobj { OBJ_CAP }
+import lib.memplan { PIPE_SLOTS, TASK_CAP }
+import lib.sched { RunSet }
+
+pub enum WaitKey
+    Anything
+    Pipe(i64)               # PipeBuf's index
+    Object(i64)             # ObjTable's id
+
+# The lists: one of tasks that wait for anything, one a pipe, one an object.
+const ANYTHING: i64 = 0
+const FIRST_PIPE: i64 = 1
+const FIRST_OBJECT: i64 = FIRST_PIPE + PIPE_SLOTS
+const LISTS: i64 = FIRST_OBJECT + OBJ_CAP
+
+fn list_of(key: WaitKey) -> i64
+    match key
+        Anything => ANYTHING
+        Pipe(id) => if 0 <= id < PIPE_SLOTS then FIRST_PIPE + id else ANYTHING
+        Object(id) => if 0 <= id < OBJ_CAP then FIRST_OBJECT + id else ANYTHING
+
+# The most keys one call names. A call that waits for more waits for anything.
+pub const AWAIT_CAP: i64 = 4
+
+enum Scope
+    Undeclared              # the call has named nothing: it waits for anything
+    Named                   # for its `lists`, none of them being news alone
+    Everything
+
+# What the current call waits for, as far as it has said.
+pub struct Awaits
+    scope: Scope
+    lists: [AWAIT_CAP]i64
+    count: i64
+
+impl Awaits
+    pub fn undeclared() -> Awaits
+        Awaits { scope: Scope.Undeclared, lists: [ANYTHING; AWAIT_CAP], count: 0 }
+
+    # It waits for `key` too.
+    pub fn add(self: @&Awaits, key: WaitKey)
+        let list: i64 = list_of(key)
+        if list == ANYTHING or self.count == AWAIT_CAP
+            self.scope = Scope.Everything
+        if self.scope == Scope.Everything
+            return
+        self.scope = Scope.Named
+        self.lists[self.count] = list
+        self.count += 1
+
+    # It waits for a signal or a child's news, which a wake of the task
+    # itself brings. What it has named besides still holds.
+    pub fn news_only(self: @&Awaits)
+        if self.scope == Scope.Undeclared
+            self.scope = Scope.Named
+
+    # It may wait for anything, whatever else it names.
+    pub fn anything(self: @&Awaits)
+        self.scope = Scope.Everything
+
+# Entry e is key e % AWAIT_CAP of task e / AWAIT_CAP. An entry's number in a
+# link is one more, so that 0 ends a list.
+const ENTRIES: i64 = TASK_CAP * AWAIT_CAP
+
+struct Entry
+    next: i16
+    prev: i16
+    list: i16               # the list + 1, 0 when it is in none
+
+# The waiting tasks, in a list for each thing they named. All zeros is empty,
+# as lxk's zeroed pool starts.
+pub struct WaitTable
+    heads: [LISTS]i16
+    entries: [ENTRIES]Entry
+    tasks: RunSet           # those in a list
+
+impl WaitTable
+    pub fn empty() -> WaitTable
+        WaitTable {
+            heads: [0; LISTS], entries: [Entry { next: 0, prev: 0, list: 0 }; ENTRIES],
+            tasks: RunSet.empty(),
+        }
+
+    # Task `slot` waits for what `awaits` says, in place of what it waited
+    # for before. A slot outside the table is ignored.
+    pub fn enlist(self: @&WaitTable, slot: i64, awaits: @Awaits)
+        if not (0 <= slot < TASK_CAP)
+            return
+        self.leave(slot)
+        match awaits.scope
+            Scope.Undeclared | Scope.Everything => self.link(slot, 0, ANYTHING)
+            Scope.Named =>
+                for k in 0..awaits.count
+                    self.link(slot, k, awaits.lists[k])
+
+    fn link(self: @&WaitTable, slot: i64, k: i64, list: i64)
+        let at: i64 = slot * AWAIT_CAP + k
+        let head: i16 = self.heads[list]
+        self.entries[at] = Entry { next: head, prev: 0, list: (list + 1) as i16 }
+        if head != 0
+            self.entries[(head as i64) - 1].prev = (at + 1) as i16
+        self.heads[list] = (at + 1) as i16
+        self.tasks.add(slot)
+
+    # Task `slot` waits for nothing any more.
+    pub fn leave(self: @&WaitTable, slot: i64)
+        if not (0 <= slot < TASK_CAP) or not self.tasks.has(slot)
+            return
+        for k in 0..AWAIT_CAP
+            self.unlink(slot * AWAIT_CAP + k)
+        self.tasks.remove(slot)
+
+    fn unlink(self: @&WaitTable, at: i64)
+        let entry: Entry = self.entries[at]
+        if entry.list == 0
+            return
+        if entry.prev == 0
+            self.heads[(entry.list as i64) - 1] = entry.next
+        else
+            self.entries[(entry.prev as i64) - 1].next = entry.next
+        if entry.next != 0
+            self.entries[(entry.next as i64) - 1].prev = entry.prev
+        self.entries[at] = Entry { next: 0, prev: 0, list: 0 }
+
+    # A task that named `key`; for Anything, one that may wait for anything.
+    pub fn first(self: @WaitTable, key: WaitKey) -> Option<i64>
+        let head: i64 = self.heads[list_of(key)] as i64
+        if head == 0 then None else Some((head - 1) / AWAIT_CAP)
+
+    # A task in any list: one that waits for more than news.
+    pub fn listed(self: @WaitTable) -> Option<i64>
+        self.tasks.after(-1)

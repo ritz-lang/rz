@@ -57,9 +57,12 @@ import lib.sigqueue {
 import lib.hosttimer { HostTimers }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
-    Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
+    Ask, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
     WakeIpi, allowed_on, policy_from, RESET_ON_FORK,
 }
+import lib.taskindex { PidBound, TaskIndex }
+import lib.waits { Awaits, WaitKey }
+import lib.chunkmap { chunk_words }
 import lib.clocks { CpuClock, CpuTime, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
     AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
@@ -537,7 +540,12 @@ var g_pipes: *PipeBuf
 var g_ptys: [Pty]
 var g_cur: i64
 var g_next_pid: i64
+# The ids allocate_pid knows to be free.
+var g_free_pids: PidBound
 var g_yield: bool
+# What the current call waits for when it yields, or sleeps until it runs
+# again: anything, unless it says.
+var g_awaits: Awaits
 # The yielded call's answer is already staged: it runs again at once.
 var g_rerun: bool
 # How the current call's path walks hold the kernel lock: as walk_hold
@@ -553,6 +561,8 @@ var g_fg: i64
 # per copy (1 when taken), and one count per guest page.
 var g_plan: GuestPlan
 var g_arena_used: *u8
+# No arena table below this one is free.
+var g_arena_hint: i64
 var g_refs: *i64
 var g_cache: *FileCache
 var g_parked: *ParkedLinks
@@ -590,23 +600,48 @@ var g_run: [RunState]
 # The slots of g_run whose kind is Ready or Running, by rank and vCPU, in
 # the plan's pool, which boot zeroes: empty.
 var g_runq: *RunQueues
+# What finds the tasks a call is about, in the same pool.
+var g_index: *TaskIndex
+# No task slot below this one is free.
+var g_free_slot: i64
 # Each vCPU's slice end that its next choice has yet to honour.
 var g_slice_ends: SliceEnds
 
 # Every change of a task's kind, vCPU or scheduling parameters is made by
-# one of these three, which file it again in g_runq.
+# one of these three, which file it again in g_runq and g_index. A task is in
+# g_index.waits only while it is Waiting: finish puts it there.
 fn set_kind(slot: i64, kind: RunKind)
+    g_index.waits.leave(slot)
     match kind
-        RunKind.Zombie | RunKind.Free =>
+        RunKind.Zombie =>
             drop_file_call(slot)
             drop_opening(slot)
+            g_index.news.add(slot)
+        RunKind.Free =>
+            drop_file_call(slot)
+            drop_opening(slot)
+            if slot < g_free_slot
+                g_free_slot = slot
         RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
+    count_load(slot, false)
     g_run[slot].kind = kind
+    count_load(slot, true)
     refile(slot)
 
 fn set_vcpu(slot: i64, cpu: i64)
+    count_load(slot, false)
     g_run[slot].vcpu = cpu
+    count_load(slot, true)
     refile(slot)
+
+# Task `slot`, if it lives, counts on its vCPU, or no longer does.
+fn count_load(slot: i64, counts: bool)
+    if not task_live(slot)
+        return
+    if counts
+        g_index.loads.add(g_run[slot].vcpu)
+    else
+        g_index.loads.remove(g_run[slot].vcpu)
 
 fn set_sched(slot: i64, sched: SchedParam)
     g_run[slot].sched = sched
@@ -1361,6 +1396,13 @@ fn close_received(id: i64, at: u64)
             Some(fd) => close_flight(fd)
             None => return
 
+# Close one descriptor of an end. Only the last one changes what a waiter sees.
+fn drop_pipe(id: i64, end: i64) -> bool
+    let last: bool = release_pipe(id, end)
+    if last
+        wake_pipe(id)
+    last
+
 fn hold_pipe(id: i64, end: i64)
     if id < 0 or id >= PIPE_SLOTS
         return
@@ -1391,7 +1433,7 @@ fn apply_close(plan: ClosePlan) -> Closed
         ClosePlan.Host(host) =>
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
-                wake_retry()
+                wake_anything()
                 match g_cache.file_of(host)
                     Some(ino) => regrow_from(host, ino)
                     None => pass
@@ -1402,13 +1444,11 @@ fn apply_close(plan: ClosePlan) -> Closed
         ClosePlan.Epoll(id) => Closed { rc: 0, last: g_epolls.release(id) }
         ClosePlan.Object(id) => Closed { rc: 0, last: release_object(id) }
         ClosePlan.Pipe(id, end) =>
-            let last: bool = release_pipe(id, end)
-            wake_retry()
+            let last: bool = drop_pipe(id, end)
             Closed { rc: 0, last: last }
         ClosePlan.Pair(rd, wr) =>
-            let read_last: bool = release_pipe(rd, PIPE_READ)
-            let write_last: bool = release_pipe(wr, PIPE_WRITE)
-            wake_retry()
+            let read_last: bool = drop_pipe(rd, PIPE_READ)
+            let write_last: bool = drop_pipe(wr, PIPE_WRITE)
             Closed { rc: 0, last: read_last and write_last }
 
 # Close slot `slot` of the descriptor table `owner` holds as `plan` says,
@@ -1421,7 +1461,7 @@ fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
     if done.last
         g_epolls.forget(file)
         if g_flock.release(file)
-            wake_retry()
+            wake_anything()
     done.rc
 
 const SPLICE_F_NONBLOCK: u64 = 2
@@ -1432,6 +1472,11 @@ fn tee_block(flags: u64) -> i64
         return EAGAIN
     g_yield = true
     0
+
+# tee_block for a call that waits for pipe `id` to have bytes, or room.
+fn pipe_block(id: i64, flags: u64) -> i64
+    g_awaits.add(WaitKey.Pipe(id))
+    tee_block(flags)
 
 fn linux_tee(input: u64, output: u64, count: u64, flags: u64) -> i64
     let src: i64 = fd_slot(input)
@@ -1457,7 +1502,7 @@ fn linux_tee(input: u64, output: u64, count: u64, flags: u64) -> i64
         want = buf.len
     let n: i64 = match g_pipes[from].peek(buf.to(want))
         Moved(got) => got
-        Block => return tee_block(flags)
+        Block => return pipe_block(from, flags)
         End => return 0
         Bad | TooLong => return EBADF
     write_pipe_bytes(to, buf.to(n), flags)
@@ -1474,9 +1519,9 @@ fn write_pipe_as(to: i64, bytes: Span<u8>, flags: u64, push: Push) -> i64
         Push.Held => g_pipes[to].write_held(bytes)
     match moved
         Moved(wrote) =>
-            wake_retry()
+            wake_pipe(to)
             wrote
-        Block => tee_block(flags)
+        Block => pipe_block(to, flags)
         End =>
             apply_sig(g_cur, SIGPIPE_NUM)
             EPIPE
@@ -1522,7 +1567,7 @@ fn write_pipe(id: i64, whole: bool, nonblock: bool, va: u64, count: u64) -> i64
     let flags: u64 = if nonblock then SPLICE_F_NONBLOCK else 0
     let total: i64 = as_count(count)
     if whole and g_pipes[id].readers > 0 and total <= PIPE_BUF and total > g_pipes[id].room()
-        return tee_block(flags)
+        return pipe_block(id, flags)
     var tmp: [4096]u8
     let buf: [u8] = @tmp
     var done: i64 = 0
@@ -1573,14 +1618,13 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
                 if copied < 0
                     return if done > 0 then done else copied
                 done += got
-                wake_retry()
+                wake_pipe(id)
                 if got < want or done >= total or g_pipes[id].datagram
                     return done
             Xfer.Block =>
                 if done > 0
                     return done
-                g_yield = true
-                return 0
+                return pipe_block(id, 0)
             Xfer.End => return done
             Xfer.Bad | Xfer.TooLong => return if done > 0 then done else EBADF
 
@@ -1612,6 +1656,10 @@ fn close_told_fd(call: FileCall)
 fn move_wait(slot: i64, wait: FileWait)
     let was: FileWait = g_tasks[slot].file_wait
     g_tasks[slot].file_wait = wait
+    match wait
+        Call(_) => g_index.at_files.add(slot)
+        Turn(_) => g_index.at_files.add(slot)
+        Nothing => g_index.at_files.remove(slot)
     match file_of(was)
         Some(host) =>
             if not at_same_file(wait, host)
@@ -1632,9 +1680,13 @@ fn at_same_file(wait: FileWait, host: i64) -> bool
 
 # Tasks that wait for their turn at a host file run their calls again.
 fn give_turns()
-    for i in 0..g_task_top
-        match g_tasks[i].file_wait
-            Turn(_) => run_call_again(i)
+    var at: i64 = -1
+    loop
+        at = match g_index.at_files.after(at)
+            Some(slot) => slot
+            None => return
+        match g_tasks[at].file_wait
+            Turn(_) => run_call_again(at)
             Nothing => pass
             Call(_) => pass
 
@@ -1649,14 +1701,18 @@ fn run_call_again(slot: i64)
 # The host file's call that `fd` stands for is over. Its task takes the
 # result; one that no longer waits has left the fd to be closed here.
 fn file_call_over(fd: i64)
-    for i in 0..g_task_top
-        match g_tasks[i].file_wait
+    var at: i64 = -1
+    loop
+        at = match g_index.at_files.after(at)
+            Some(slot) => slot
+            None => break
+        match g_tasks[at].file_wait
             Call(call) =>
                 if call.fd == fd
                     var told: FileCall = call
                     told.end = CallEnd.Told
-                    g_tasks[i].file_wait = FileWait.Call(told)
-                    run_call_again(i)
+                    g_tasks[at].file_wait = FileWait.Call(told)
+                    run_call_again(at)
                     return
             Turn(_) => pass
             Nothing => pass
@@ -1699,9 +1755,13 @@ fn has_turn(host: i64) -> bool
 # when it waits, and its call then runs again.
 fn take_turn(host: i64) -> Option<u64>
     var line: TurnLine = TurnLine.new()
-    for i in 0..g_task_top
-        if i != g_cur
-            line.see(at_file(g_tasks[i].file_wait, host))
+    var at: i64 = -1
+    loop
+        at = match g_index.at_files.after(at)
+            Some(slot) => slot
+            None => break
+        if at != g_cur
+            line.see(at_file(g_tasks[at].file_wait, host))
     let mine: Option<u64> = own_ticket(host)
     let ticket: u64 = match mine
         Some(held) => held
@@ -1783,6 +1843,7 @@ const FILE_STARTED: i64 = 0x1_0000_0000
 # that takes the kernel lock starts its own call with these cleared.
 struct CallMarks
     yields: bool
+    awaits: Awaits
     rerun: bool
     sleep_ms: i64
     wall_wake: Option<u64>
@@ -1793,12 +1854,13 @@ struct CallMarks
 impl CallMarks
     fn now() -> CallMarks
         CallMarks {
-            yields: g_yield, rerun: g_rerun, sleep_ms: g_sleep_ms, wall_wake: g_wall_wake,
-            sleep_end: g_sleep_end, handed: g_handed, walks: g_walks,
+            yields: g_yield, awaits: g_awaits, rerun: g_rerun, sleep_ms: g_sleep_ms,
+            wall_wake: g_wall_wake, sleep_end: g_sleep_end, handed: g_handed, walks: g_walks,
         }
 
     fn restore(self: @CallMarks)
         g_yield = self.yields
+        g_awaits = self.awaits
         g_rerun = self.rerun
         g_sleep_ms = self.sleep_ms
         g_wall_wake = self.wall_wake
@@ -3262,10 +3324,9 @@ fn hold_fifo(pipe: i64, end: i64)
 
 fn release_fifo(pipe: i64, end: i64)
     if end != PIPE_WRITE
-        let _reader: bool = release_pipe(pipe, PIPE_READ)
+        let _reader: bool = drop_pipe(pipe, PIPE_READ)
     if end != PIPE_READ
-        let _writer: bool = release_pipe(pipe, PIPE_WRITE)
-    wake_retry()
+        let _writer: bool = drop_pipe(pipe, PIPE_WRITE)
 
 # The pipe of the FIFO with inode `ino`, whose file is in g_stat: the one
 # its opens share, or a new one. None when every pipe, or every FIFO row, is
@@ -4442,8 +4503,7 @@ fn defer_pipe_read(id: i64, sqe: [u8]) -> bool
 
 fn drop_read(i: i64, pipe: i64)
     g_reads[i] = None
-    if release_pipe(pipe, PIPE_READ)
-        wake_retry()
+    let _last: bool = drop_pipe(pipe, PIPE_READ)
 
 fn cancel_reads(id: i64)
     for i in 0..READ_LIMIT
@@ -4557,6 +4617,8 @@ fn enter_ring(fd: u64, submit: u64, minimum: u64, flags: u64, mask: u64) -> i64
             completed += 1
         done += 1
     if flags == 1 and ready + completed < minimum
+        # An entry run above may have named what it alone waited for.
+        g_awaits.anything()
         g_yield = true
     done as i64
 
@@ -6510,7 +6572,7 @@ fn drop_file_locks(file: Option<u64>)
     match file
         Some(key) =>
             g_reclocks.drop_file(key, self_tgid())
-            wake_retry()
+            wake_anything()
         None => pass
 
 # The offset `from` names in host file `slot`.
@@ -6557,7 +6619,7 @@ fn record_lock(slot: i64, cmd: u64, va: u64, owner: i64) -> i64
         if cmd == F_GETLK
             return EINVAL
         let freed: Result<(), RecError> = g_reclocks.unlock(file, owner, span.0, span.1)
-        wake_retry()
+        wake_anything()
         return match freed
             Ok(_) => 0
             Err(_) => ENOLCK
@@ -6572,7 +6634,7 @@ fn record_lock(slot: i64, cmd: u64, va: u64, owner: i64) -> i64
     let taken: Result<(), RecError> = g_reclocks.lock(file, owner, span.0, span.1, want)
     match taken
         Ok(_) =>
-            wake_retry()
+            wake_anything()
             0
         Err(e) =>
             match e
@@ -6611,7 +6673,7 @@ fn linux_flock(fd: u64, bits: u64) -> i64
         None => LockedFile.Own
     let got: FlockOutcome = g_flock.apply(open, file, ask)
     if got.freed
-        wake_retry()
+        wake_anything()
     match got.result
         FlockResult.Granted => 0
         FlockResult.Busy => EAGAIN
@@ -7005,7 +7067,7 @@ fn exit_process(slot: i64, code: u64) -> i64
         orphan_children(slot)
         end_session(slot)
         wake_parent(slot)
-        wake_retry()
+        wake_anything()
         return 0
     settle_guest()
     end_guest(code)
@@ -7059,6 +7121,9 @@ fn end_thread(slot: i64)
 
 # Every thread of `group` but `keep` and its leader ends.
 fn end_threads_of(group: i64, keep: i64)
+    let leader: i64 = find_pid(group)
+    if task_ok(leader) and is_alone(leader)
+        return
     for i in 0..g_task_top
         if i != keep and g_tasks[i].thread and g_tasks[i].tgid == group
             match g_run[i].kind
@@ -7450,10 +7515,11 @@ fn copy_page(dst: u64, src: u64)
     let _copied: i64 = span_at(dst, PAGE as i64).copy_from(span_at(src, PAGE as i64))
 
 fn alloc_table() -> u64
-    var i: i64 = 0
+    var i: i64 = g_arena_hint
     while i < g_plan.arena_pages
         if g_arena_used[i] == 0
             g_arena_used[i] = 1
+            g_arena_hint = i + 1
             let gpa: u64 = g_plan.arena_page(i)
             zero_page(gpa)
             return gpa
@@ -7472,7 +7538,10 @@ fn free_table(gpa: u64)
 # Table `gpa` goes back to the arena, no vCPU reaching it any more.
 fn release_table(gpa: u64)
     match g_plan.arena_slot(gpa)
-        Some(idx) => g_arena_used[idx] = 0
+        Some(idx) =>
+            g_arena_used[idx] = 0
+            if idx < g_arena_hint
+                g_arena_hint = idx
         None => pass
 
 # A zeroed page of the copy pool, or 0 when none is left.
@@ -7700,8 +7769,10 @@ fn image_touch(page: u64, wait: DiskWait) -> Touch
 fn end_waits_for_filled()
     let cr3: u64 = read_cr3()
     for i in 0..g_task_top
+        if not running_elsewhere(i)
+            continue
         let page: u64 = g_tasks[i].fault.page
-        if page != 0 and running_elsewhere(i) and g_tasks[i].cr3 == cr3 and page_present(cr3, page)
+        if page != 0 and g_tasks[i].cr3 == cr3 and page_present(cr3, page)
             kick_vcpu(g_run[i].vcpu)
 
 # The reads a fault waits for before it reads in place.
@@ -8235,6 +8306,8 @@ fn other_cpu_ready() -> bool
 fn same_group_live() -> bool
     if not task_ok(g_cur)
         return false
+    if is_alone(g_cur)
+        return false
     let group: i64 = g_tasks[g_cur].tgid
     for i in 0..g_task_top
         if i != g_cur
@@ -8246,11 +8319,17 @@ fn same_group_live() -> bool
     false
 
 fn find_pid(pid: i64) -> i64
+    match g_index.pids.slot_of(pid)
+        Some(slot) =>
+            if g_run[slot].kind != RunKind.Free and g_tasks[slot].pid == pid
+                return slot
+        None => pass
     for i in 0..g_task_top
         match g_run[i].kind
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
                 if g_tasks[i].pid == pid
+                    g_index.pids.note(pid, i)
                     return i
     -1
 
@@ -8283,6 +8362,7 @@ fn put_simd(regs: @TaskRegs)
 # lxk was entered: nothing is decided yet about how the entry ends.
 fn start_entry()
     g_yield = false
+    g_awaits = Awaits.undeclared()
     g_rerun = false
     g_sleep_ms = 0
     g_wall_wake = None
@@ -8480,19 +8560,50 @@ fn lives_besides(slot: i64) -> bool
                 RunKind.Free | RunKind.Zombie => pass
     false
 
-# Wake every task whose call runs again on a wake: one that retries, and
-# one asleep only until its call runs again (a poll waiting for a timerfd),
-# which must see the readiness that woke the others.
+# Wake every task whose call runs again on a wake, whatever it waits for:
+# one that retries, and one asleep only until its call runs again (a poll
+# waiting for a timerfd), which must see the readiness that woke the others.
+# One that waits for news alone stays: what brings the news wakes it.
 fn wake_retry()
-    for i in 0..g_task_top
-        match g_run[i].kind
-            RunKind.Waiting =>
-                if g_tasks[i].retry
-                    set_kind(i, RunKind.Ready)
-                else if sleeps_to_rerun(i)
-                    g_run[i].sleep_until = 0
-                    wake_from_sleep(i)
-            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+    loop
+        match g_index.waits.listed()
+            Some(slot) =>
+                g_index.waits.leave(slot)
+                run_again(slot)
+            None => return
+
+# What `key` names may have changed: the tasks that wait for it run their
+# calls again, and those that may wait for anything.
+fn wake_on(key: WaitKey)
+    wake_list(key)
+    wake_anything()
+
+fn wake_pipe(id: i64)
+    wake_on(WaitKey.Pipe(id))
+
+# Something changed that no WaitKey names.
+fn wake_anything()
+    wake_list(WaitKey.Anything)
+
+fn wake_list(key: WaitKey)
+    loop
+        match g_index.waits.first(key)
+            Some(slot) =>
+                g_index.waits.leave(slot)
+                run_again(slot)
+            None => return
+
+# Task `slot`, if its call waits to run again or sleeps only until it does,
+# runs it now.
+fn run_again(slot: i64)
+    match g_run[slot].kind
+        RunKind.Waiting =>
+            if g_tasks[slot].retry
+                set_kind(slot, RunKind.Ready)
+            else if sleeps_to_rerun(slot)
+                g_run[slot].sleep_until = 0
+                wake_from_sleep(slot)
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
 
 # A vfork caller sleeps until the child releases its borrowed address
 # space on exec or exit. Reaping may only free a child's own page tables.
@@ -8519,12 +8630,16 @@ fn discards_children(parent: i64) -> bool
 # Free the zombies no parent will wait for. Not from the exit itself: the
 # dead task's page tables may still be the ones loaded.
 fn reap_unwaited()
-    for i in 0..g_task_top
-        if i != g_cur and g_tasks[i].unwaited
-            match g_run[i].kind
-                RunKind.Zombie =>
-                    let _gone: i64 = release_task(i)
-                RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
+    var at: i64 = -1
+    loop
+        at = match g_index.unwaited.after(at)
+            Some(slot) => slot
+            None => return
+        if at == g_cur
+            continue
+        g_index.unwaited.remove(at)
+        if g_tasks[at].unwaited and g_run[at].kind == RunKind.Zombie
+            let _gone: i64 = release_task(at)
 
 # SIGCHLD to `parent` for child `slot`, now in `state`. A parent that
 # catches or blocks it reads what happened from the siginfo.
@@ -8551,6 +8666,7 @@ fn wake_parent(slot: i64)
         return
     g_tasks[slot].ending = not g_tasks[slot].thread and tables_elsewhere(slot)
     if g_tasks[slot].ending
+        g_index.ending.add(slot)
         g_ends_wait = true
         return
     g_dead_spaces = true
@@ -8565,6 +8681,8 @@ fn wake_parent(slot: i64)
     if not g_tasks[slot].thread
         send_sigchld(parent, slot, ChildState.Zombie)
         g_tasks[slot].unwaited = discards_children(parent) and not g_tasks[slot].trace.traced()
+        if g_tasks[slot].unwaited
+            g_index.unwaited.add(slot)
     wake_waiters(group, parent)
 
 # Whether a process ended whose memory schedule has yet to free.
@@ -8637,29 +8755,44 @@ fn keeps_from_end(cpu: i64, slot: i64) -> bool
 fn report_ends()
     var told: bool = false
     g_ends_wait = false
-    for i in 0..g_task_top
-        if g_tasks[i].ending
-            if keeps_from_end(g_cpu, i)
-                g_ends_wait = true
-            else
-                wake_parent(i)
-                told = told or not g_tasks[i].ending
+    var at: i64 = -1
+    loop
+        at = match g_index.ending.after(at)
+            Some(slot) => slot
+            None => break
+        if g_tasks[at].ending and keeps_from_end(g_cpu, at)
+            g_ends_wait = true
+            continue
+        g_index.ending.remove(at)
+        if g_tasks[at].ending
+            wake_parent(at)
+            told = told or not g_tasks[at].ending
     if told
-        wake_retry()
+        wake_anything()
 
 # Process `group` has news of a child: `target`, which took its SIGCHLD,
 # runs again if it was retrying a call, and so does every other thread of
 # it in wait4 or waitid, since any of them may be waiting for that child.
 fn wake_waiters(group: i64, target: i64)
+    let leader: i64 = find_pid(group)
+    if task_ok(leader) and is_alone(leader)
+        wake_waiter(leader, target)
+        return
     for i in 0..g_task_top
-        if g_tasks[i].tgid != group or not g_tasks[i].retry
-            continue
-        let call: u64 = g_tasks[i].regs.rax
-        if i != target and call != LINUX_WAIT4 and call != LINUX_WAITID
-            continue
-        match g_run[i].kind
-            RunKind.Waiting => set_kind(i, RunKind.Ready)
-            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
+        if g_tasks[i].tgid == group
+            wake_waiter(i, target)
+
+fn wake_waiter(slot: i64, target: i64)
+    let call: u64 = g_tasks[slot].regs.rax
+    if g_tasks[slot].retry and (slot == target or call == LINUX_WAIT4 or call == LINUX_WAITID)
+        run_call_again(slot)
+
+# Whether process leader `slot` has never had a thread, nor lent its files,
+# memory or handlers to another task, so that no other task can be found by
+# them. A slot is lent from the clone that shares it until it is free of
+# every user (alloc_task).
+fn is_alone(slot: i64) -> bool
+    not g_tasks[slot].thread and not g_index.lent.has(slot)
 
 # Halt this vCPU until the host runs it again at its resume entry. `why`
 # is PARK_IDLE or PARK_READY, kept in its own page too: with the vCPUs
@@ -8860,14 +8993,14 @@ fn finish(result: i64)
             else if g_sleep_ms > 0
                 begin_sleep()
             else if g_yield
-                g_tasks[g_cur].retry = true
+                wait_to_rerun()
         RunKind.Free | RunKind.Ready | RunKind.Running =>
             if g_sleep_ms > 0
                 set_kind(g_cur, RunKind.Waiting)
                 begin_sleep()
             else if g_yield
                 set_kind(g_cur, if g_rerun then RunKind.Ready else RunKind.Waiting)
-                g_tasks[g_cur].retry = true
+                wait_to_rerun()
             else
                 g_tasks[g_cur].wait_deadline = None
                 g_tasks[g_cur].write_done = 0
@@ -8879,6 +9012,12 @@ fn finish(result: i64)
                 set_kind(g_cur, RunKind.Running)
     take_deferred_stop()
     schedule()
+
+# The current task's call runs again: once it is woken, when it is Waiting.
+fn wait_to_rerun()
+    g_tasks[g_cur].retry = true
+    if g_run[g_cur].kind == RunKind.Waiting
+        g_index.waits.enlist(g_cur, @g_awaits)
 
 # The current task stops now that its call has ended, when a stop came while
 # the call was out (host_call_out): the stop keeps what the call left, a
@@ -9076,6 +9215,9 @@ fn anyone_sleeping() -> bool
     for t in 0..PTIMER_CAP
         if g_ptimers.armed(t)
             return true
+    # Each is the soonest a sleep or a timer may end, or sooner.
+    if g_sleeps_due == U64_MAX and g_timers_due == U64_MAX
+        return false
     for i in 0..g_task_top
         if alarm_armed(i)
             return true
@@ -9091,7 +9233,7 @@ fn anyone_sleeping() -> bool
 # loop from the park that shows the host the ring's requests.
 fn note_line()
     if g_tty_news.wakes(tty_readable_now())
-        wake_retry()
+        wake_anything()
 
 # The current task sleeps g_sleep_ms. A call that runs again when the sleep
 # ends keeps its syscall number in rax, since the rerun reads it from
@@ -9103,7 +9245,7 @@ fn begin_sleep()
     g_tasks[g_cur].wake = g_sleep_end
     g_tasks[g_cur].retry = false
     match g_sleep_end
-        SleepEnd.Rerun => pass
+        SleepEnd.Rerun => g_index.waits.enlist(g_cur, @g_awaits)
         SleepEnd.Done | SleepEnd.TimedOut => g_tasks[g_cur].regs.rax = 0
 
 # Whether task `i` sleeps only until its call runs again.
@@ -9183,6 +9325,8 @@ fn masked_on(slot: i64, sig: i64) -> bool
 # Whether a live task other than `slot` uses `slot`'s file table.
 fn files_shared(slot: i64) -> bool
     let owner: i64 = files_owner(slot)
+    if owner == slot and not g_index.lent.has(slot)
+        return false
     for i in 0..g_task_top
         if i == slot
             continue
@@ -9251,6 +9395,7 @@ fn stop_task(slot: i64, sig: i64)
     g_tasks[slot].retry = false
     g_run[slot].sleep_until = 0
     g_tasks[slot].unreported = ChildState.Stopped(sig)
+    g_index.news.add(slot)
     tell_parent_of_change(slot)
     # Still in ring 3 on its vCPU: bring it in, so it stops now.
     if elsewhere
@@ -9271,9 +9416,10 @@ fn cont_task(slot: i64)
         g_tasks[slot].retry = held.retry
         sleep_to(slot, held.sleep_until)
         set_kind(slot, if held.waits() then RunKind.Waiting else RunKind.Ready)
-        if held.retry
-            wake_retry()
+        # It looks for what it missed while stopped.
+        run_again(slot)
         g_tasks[slot].unreported = ChildState.Continued
+        g_index.news.add(slot)
         tell_parent_of_change(slot)
 
 const SA_NOCLDSTOP: u64 = 1
@@ -9337,7 +9483,7 @@ fn end_doomed()
     if doom == DOOM_PARK
         set_kind(g_cur, RunKind.Waiting)
         g_tasks[g_cur].retry = false
-        wake_retry()
+        wake_anything()
     else if doom >= EXIT_DOOM
         let _ended: i64 = exit_process(g_cur, (doom - EXIT_DOOM) as u64)
     else
@@ -9523,7 +9669,9 @@ fn apply_sig(slot: i64, sig: i64)
     if masked_on(slot, sig) or (g_tasks[slot].sig_wait & sig_bit(sig)) != 0
         g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
         g_signal_edges.arrived()
-        wake_retry()
+        run_again(slot)
+        # A signalfd's pollers and readers.
+        wake_anything()
         return
     if signal_for_tracer(slot, sig)
         return
@@ -9977,6 +10125,7 @@ fn linux_setpriority(kind: u64, who: i64, asked: i64) -> i64
 fn linux_pause() -> i64
     if g_tasks[g_cur].caught != 0
         return EINTR
+    g_awaits.news_only()
     g_yield = true
     0
 
@@ -10062,19 +10211,28 @@ fn free_thread(slot: i64)
 
 fn alloc_task() -> i64
     reap_unwaited()
-    var i: i64 = 0
-    while i < g_task_cap
+    var lowest: i64 = g_task_cap
+    var found: i64 = -1
+    for i in g_free_slot..g_task_cap
         match g_run[i].kind
             RunKind.Free =>
-                if not slot_owned(i) and not stage_posted(i)
-                    g_tasks[i].stage = StageState.Idle
-                    g_tasks[i].vfork_parent = None
-                    if i >= g_task_top
-                        g_task_top = i + 1
-                    return i
+                if i < lowest
+                    lowest = i
+                let owned: bool = g_index.lent.has(i) and slot_owned(i)
+                if not owned and not stage_posted(i)
+                    found = i
+                    break
             RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => pass
-        i += 1
-    -1
+    g_free_slot = lowest
+    if found < 0
+        return -1
+    g_index.lent.remove(found)
+    g_index.parents.remove(found)
+    g_tasks[found].stage = StageState.Idle
+    g_tasks[found].vfork_parent = None
+    if found >= g_task_top
+        g_task_top = found + 1
+    found
 
 # A slot was copied from `slot`: one more slot names its host file.
 fn hold_host_of(slot: i64)
@@ -10121,14 +10279,17 @@ fn allocate_pid() -> i64
         g_next_pid += 1
         if g_next_pid == PID_LIMIT
             g_next_pid = 2
-        var used: bool = false
+        if g_free_pids.take(candidate)
+            return candidate
+        g_free_pids.start(candidate)
         for i in 0..g_task_top
             if g_run[i].kind != RunKind.Free
-                if g_tasks[i].pid == candidate or g_tasks[i].tgid == candidate
-                    used = true
-                if g_tasks[i].pgid == candidate or g_tasks[i].sid == candidate
-                    used = true
-        if not used
+                let task: @Task = @g_tasks[i]
+                g_free_pids.see(task.pid)
+                g_free_pids.see(task.tgid)
+                g_free_pids.see(task.pgid)
+                g_free_pids.see(task.sid)
+        if not g_free_pids.taken
             return candidate
 
 const LINUX_TRUNCATE: u64 = 76
@@ -10533,6 +10694,8 @@ fn linux_fork(ask: ForkAsk) -> i64
     let sid: i64 = g_tasks[g_cur].sid
     let fs: u64 = g_tasks[g_cur].fs_base
     g_tasks[child].pid = pid
+    g_index.pids.note(pid, child)
+    note_child(parent, child)
     g_tasks[child].ppid = parent
     g_tasks[child].forker = forker
     g_tasks[child].tgid = pid
@@ -10546,6 +10709,7 @@ fn linux_fork(ask: ForkAsk) -> i64
         ForkMemory.Share =>
             # Its memory is its parent's, kept where the parent's is.
             g_tasks[child].vm = vm_owner(g_cur)
+            g_index.lent.add(vm_owner(g_cur))
             g_tasks[child].image = ImageMap.empty()
         ForkMemory.Copy | ForkMemory.Borrow =>
             g_tasks[child].vm = child
@@ -10587,6 +10751,13 @@ fn linux_fork(ask: ForkAsk) -> i64
     follow_fork(child, fork_event(ask.flags()), pid)
     set_kind(child, RunKind.Ready)
     pid
+
+# Task `child` is a child of process `parent`.
+fn note_child(parent: i64, child: i64)
+    let slot: i64 = find_pid(parent)
+    if task_ok(slot)
+        g_index.parents.add(slot)
+        g_index.children.note(parent, child)
 
 const LINUX_PTRACE: u64 = 101
 const LINUX_PROCESS_VM_READV: u64 = 310
@@ -10688,6 +10859,7 @@ fn trace_me() -> i64
         return EPERM
     let parent: Tracer = Tracer { tid: g_tasks[g_cur].forker, group: g_tasks[g_cur].ppid }
     g_tasks[g_cur].trace = Tracing.by(parent, TraceStyle.Attached, 0)
+    g_index.traced.add(g_cur)
     0
 
 # PTRACE_ATTACH, or SEIZE with `options`, as `style` says: the caller
@@ -10703,6 +10875,7 @@ fn attach(pid: i64, style: TraceStyle, options: u64) -> i64
         return EPERM
     let me: Tracer = Tracer { tid: self_pid(), group: self_tgid() }
     g_tasks[slot].trace = Tracing.by(me, style, options)
+    g_index.traced.add(slot)
     if g_tasks[slot].stopped
         g_tasks[slot].trace.group_stop = true
         trace_stop(slot, TraceStop.Group(SIGSTOP_NUM))
@@ -10827,8 +11000,8 @@ fn take_up_held(slot: i64)
     sleep_to(slot, held.sleep_until)
     let waits: bool = held.retry or held.sleep_until > 0 or awaits_vfork(slot)
     set_kind(slot, if waits then RunKind.Waiting else RunKind.Ready)
-    if held.retry
-        wake_retry()
+    # It looks for what it missed while stopped.
+    run_again(slot)
 
 # The tracer restarts task `slot` from its ptrace-stop. `sig`, when not 0,
 # is delivered: at a signal-delivery-stop in place of the stop's signal,
@@ -10906,22 +11079,29 @@ fn deliver_each(slot: i64, signals: u64)
 # The tracer, thread `tid`, or each thread of process `group` when it is
 # not 0, is gone: its tracees with EXITKILL die, the rest go on untraced.
 fn release_tracees(tid: i64, group: i64)
-    for i in 0..g_task_top
-        let trace: @Tracing = @g_tasks[i].trace
+    var at: i64 = -1
+    loop
+        at = match g_index.traced.after(at)
+            Some(slot) => slot
+            None => return
+        let trace: @Tracing = @g_tasks[at].trace
+        if not trace.traced()
+            g_index.traced.remove(at)
+            continue
         let of_group: bool = group != 0 and trace.traced_by_process(group)
         let mine: bool = trace.traced_by_thread(tid) or of_group
         if not mine
             continue
-        match g_run[i].kind
-            RunKind.Free => g_tasks[i].trace = Tracing.none()
-            RunKind.Zombie => release_zombie(i)
+        match g_run[at].kind
+            RunKind.Free => g_tasks[at].trace = Tracing.none()
+            RunKind.Zombie => release_zombie(at)
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
-                if g_tasks[i].trace.has(O_EXITKILL)
-                    g_tasks[i].trace = Tracing.none()
-                    kill_process(g_tasks[i].tgid, i, SIGKILL_NUM)
+                if g_tasks[at].trace.has(O_EXITKILL)
+                    g_tasks[at].trace = Tracing.none()
+                    kill_process(g_tasks[at].tgid, at, SIGKILL_NUM)
                 else
-                    let waiting: u64 = untrace(i)
-                    deliver_each(i, waiting)
+                    let waiting: u64 = untrace(at)
+                    deliver_each(at, waiting)
 
 # Traced zombie `slot` is its tracer's no more: a thread is freed, and a
 # process goes to its parent to reap.
@@ -11167,6 +11347,7 @@ fn follow_fork(child: i64, event: TraceEvent, pid: i64)
     match followed
         Some(t) =>
             g_tasks[child].trace = t
+            g_index.traced.add(child)
             g_tasks[g_cur].trace.event = Some(event)
             g_tasks[g_cur].trace.message = pid as u64
         None => pass
@@ -11437,11 +11618,16 @@ fn reap(idx: i64, status_ptr: u64) -> i64
         let spent: CpuTime = reaped_cpu(idx)
         g_tasks[leader_of(g_cur)].children_ns += spent.total
         g_tasks[leader_of(g_cur)].children_system_ns += spent.system
-    release_task(idx)
+    let pid: i64 = release_task(idx)
+    # A thread that waits for the same child has none to wait for now.
+    wake_waiters(self_tgid(), -1)
+    pid
 
 # Whether a process besides `idx` still uses the memory kept in slot `vm`:
 # a CLONE_VM child of it, or the process it shares with.
 fn space_in_use(idx: i64, vm: i64) -> bool
+    if vm == idx and not g_index.lent.has(idx)
+        return false
     for i in 0..g_task_top
         if i != idx and g_tasks[i].vm == vm and not g_tasks[i].thread
             match g_run[i].kind
@@ -11509,7 +11695,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
     if not task_ok(g_cur)
         return ECHILD
     let target: WaitTarget = wait_target(which_u as i64, g_tasks[g_cur].pgid)
-    let pick: WaitPick = wait_pick(g_cur, target, wait4_wants(options), options, g_wait_rows)
+    let pick: WaitPick = wait_pick(g_cur, target, wait4_wants(options), options)
     match pick
         WaitPick.Ready(idx) =>
             if usage_va != 0
@@ -11526,6 +11712,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
         WaitPick.Sleep =>
             if (options & WNOHANG) != 0
                 return 0
+            g_awaits.news_only()
             g_yield = true
             0
         WaitPick.NoChild => ECHILD
@@ -11565,11 +11752,12 @@ fn linux_waitid(kind: u64, id: i64, info_va: u64, options: u64, usage_va: u64) -
     reap_unwaited()
     if not task_ok(g_cur)
         return ECHILD
-    match wait_pick(g_cur, target, waitid_wants(options), options, g_wait_rows)
+    match wait_pick(g_cur, target, waitid_wants(options), options)
         WaitPick.Ready(idx) => waitid_news(idx, info_va, options, usage_va)
         WaitPick.NoChild => ECHILD
         WaitPick.Sleep =>
             if (options & WNOHANG) == 0
+                g_awaits.news_only()
                 g_yield = true
                 return 0
             var none: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
@@ -11607,39 +11795,107 @@ fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
     0
 
 # What `target` and `wants` find among the children of task `slot`'s
-# process (its own only, with __WNOTHREAD in `options`), each task's row
-# put in `rows`.
-fn wait_pick(
-    slot: i64, target: WaitTarget, wants: WaitFor, options: u64, rows: [WaitRow],
-) -> WaitPick
+# process (its own only, with __WNOTHREAD in `options`). The row of each task
+# it looked at, the chosen one's among them, is in g_wait_rows.
+fn wait_pick(slot: i64, target: WaitTarget, wants: WaitFor, options: u64) -> WaitPick
     let group: i64 = g_tasks[slot].tgid
-    for i in 0..g_task_top
-        let state: ChildState = match g_run[i].kind
-            RunKind.Zombie => if g_tasks[i].ending then ChildState.Running else ChildState.Zombie
-            RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting =>
-                g_tasks[i].unreported
-        let task: @Task = @g_tasks[i]
-        let by_waiter: Option<Tracer> = match task.trace.tracer
-            Some(t) => if t.group == group then Some(t) else None
-            None => None
-        rows[i] = match by_waiter
-            Some(t) =>
-                WaitRow {
-                    pid: task.pid, ppid: group, forker: t.tid, pgid: task.pgid,
-                    state: tracer_news(i, state, group),
-                }
-            None =>
-                let hidden: bool = match state
-                    ChildState.Zombie => traced_apart(i)
-                    _ => false
-                WaitRow {
-                    pid: task.pid, ppid: task.ppid, forker: task.forker, pgid: task.pgid,
-                    state: if hidden then ChildState.Running else state,
-                }
-    let waiter: WaitBy = WaitBy {
-        tid: g_tasks[slot].pid, tgid: g_tasks[slot].tgid, own_only: (options & WNOTHREAD) != 0
+    let search: WaitSearch = WaitSearch {
+        target: target, wants: wants,
+        by: WaitBy { tid: g_tasks[slot].pid, tgid: group, own_only: (options & WNOTHREAD) != 0 },
     }
-    pick_wait(rows[0..g_task_top], waiter, target, wants)
+    match target
+        WaitTarget.Pid(pid) => return search.judge(find_pid(pid))
+        WaitTarget.Any => pass
+        WaitTarget.Group(_) => pass
+    var any: bool = false
+    var at: i64 = -1
+    loop
+        at = match next_with_news(at)
+            Some(found) => found
+            None => break
+        match search.judge(at)
+            WaitPick.Ready(idx) => return WaitPick.Ready(idx)
+            WaitPick.Sleep => any = true
+            WaitPick.NoChild => pass
+    if any
+        return WaitPick.Sleep
+    # No news. Any one child, the newest as a rule, is what there is to wait for.
+    match g_index.children.slot_of(group)
+        Some(newest) =>
+            match search.judge(newest)
+                WaitPick.Sleep => return WaitPick.Sleep
+                WaitPick.Ready(_) => pass
+                WaitPick.NoChild => pass
+        None => pass
+    for i in 0..g_task_top
+        match search.judge(i)
+            WaitPick.Sleep =>
+                g_index.children.note(group, i)
+                return WaitPick.Sleep
+            WaitPick.Ready(_) => unreachable("a task with news is in g_index")
+            WaitPick.NoChild => pass
+    WaitPick.NoChild
+
+# The first slot above `slot` whose task may have news for a parent or a
+# tracer.
+fn next_with_news(slot: i64) -> Option<i64>
+    let child: Option<i64> = next_unreported(slot)
+    match g_index.traced.after(slot)
+        Some(tracee) => if tracee < child.unwrap_or(I64_MAX) then Some(tracee) else child
+        None => child
+
+# The first slot above `slot` whose task ended, stopped or continued and has
+# not been reported.
+fn next_unreported(slot: i64) -> Option<i64>
+    var at: i64 = slot
+    loop
+        at = g_index.news.after(at)?
+        if g_run[at].kind == RunKind.Zombie
+            return Some(at)
+        match g_tasks[at].unreported
+            ChildState.Running => g_index.news.remove(at)
+            _ => return Some(at)
+
+# One wait's look at the tasks.
+struct WaitSearch
+    target: WaitTarget
+    wants: WaitFor
+    by: WaitBy
+
+impl WaitSearch
+    # What the wait makes of task `slot` alone, whose row it fills.
+    fn judge(self: @WaitSearch, slot: i64) -> WaitPick
+        if not task_ok(slot) or g_run[slot].kind == RunKind.Free
+            return WaitPick.NoChild
+        g_wait_rows[slot] = wait_row(slot, self.by.tgid)
+        match pick_wait(g_wait_rows[slot..slot + 1], self.by, self.target, self.wants)
+            WaitPick.Ready(_) => WaitPick.Ready(slot)
+            WaitPick.Sleep => WaitPick.Sleep
+            WaitPick.NoChild => WaitPick.NoChild
+
+# Task `slot` as a wait by process `group` sees it.
+fn wait_row(slot: i64, group: i64) -> WaitRow
+    let state: ChildState = match g_run[slot].kind
+        RunKind.Zombie => if g_tasks[slot].ending then ChildState.Running else ChildState.Zombie
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting => g_tasks[slot].unreported
+    let task: @Task = @g_tasks[slot]
+    let by_waiter: Option<Tracer> = match task.trace.tracer
+        Some(t) => if t.group == group then Some(t) else None
+        None => None
+    match by_waiter
+        Some(t) =>
+            WaitRow {
+                pid: task.pid, ppid: group, forker: t.tid, pgid: task.pgid,
+                state: tracer_news(slot, state, group),
+            }
+        None =>
+            let hidden: bool = match state
+                ChildState.Zombie => traced_apart(slot)
+                _ => false
+            WaitRow {
+                pid: task.pid, ppid: task.ppid, forker: task.forker, pgid: task.pgid,
+                state: if hidden then ChildState.Running else state,
+            }
 
 # What tracee `slot`, whose own news is `state`, has to tell its tracer,
 # process `group`: a ptrace-stop not yet reported, its exit, or a parent's
@@ -11660,10 +11916,10 @@ fn still_blocks(slot: i64) -> bool
     let regs: TaskRegs = g_tasks[slot].regs
     let pick: WaitPick = if regs.rax == LINUX_WAIT4
         let target: WaitTarget = wait_target(regs.rdi as i64, g_tasks[slot].pgid)
-        wait_pick(slot, target, wait4_wants(regs.rdx), regs.rdx, g_wait_rows)
+        wait_pick(slot, target, wait4_wants(regs.rdx), regs.rdx)
     else if regs.rax == LINUX_WAITID
         match waitid_target((regs.rdi as u32) as u64, int_arg(regs.rsi) as i64)
-            Some(target) => wait_pick(slot, target, waitid_wants(regs.r10), regs.r10, g_wait_rows)
+            Some(target) => wait_pick(slot, target, waitid_wants(regs.r10), regs.r10)
             None => return true
     else
         return true
@@ -12158,6 +12414,8 @@ fn leave_threads() -> bool
     let group: i64 = self_tgid()
     let leader: i64 = find_pid(group)
     var others: bool = false
+    if is_alone(g_cur)
+        return not tables_elsewhere(g_cur)
     for i in 0..g_task_top
         if i != g_cur and task_live(i) and g_tasks[i].tgid == group
             others = true
@@ -12222,6 +12480,7 @@ fn take_leader_place(leader: i64)
     to.umask = from.umask
     to.altstack = from.altstack
     to.trace = from.trace
+    g_index.traced.add(leader)
     to.retry = false
     to.stopped = false
     to.status = 0
@@ -12357,6 +12616,7 @@ fn leave_shared_memory(old: u64, old_vm: i64)
     for i in 0..g_task_top
         if i != g_cur and g_tasks[i].vm == g_cur
             g_tasks[i].vm = heir
+            g_index.lent.add(heir)
 
 # A process besides `slot` on the memory slot `slot` keeps, or None.
 fn sharer_of(slot: i64) -> Option<i64>
@@ -13483,6 +13743,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                 hold_objects(g_fds)
             let clear: u64 = if ask.child_cleartid then ask.child_tid else 0
             g_tasks[child].pid = pid
+            g_index.pids.note(pid, child)
             g_tasks[child].ppid = g_tasks[g_cur].ppid
             g_tasks[child].forker = g_tasks[g_cur].forker
             g_tasks[child].tgid = g_tasks[g_cur].tgid
@@ -13493,6 +13754,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].files = files
             g_tasks[child].sighand = sighand_of(g_cur)
             g_tasks[child].vm = g_tasks[g_cur].vm
+            note_lent(child)
             g_tasks[child].image = ImageMap.empty()
             place(child, thread_vcpu())
             g_tasks[child].retry = false
@@ -13526,6 +13788,15 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             set_kind(child, RunKind.Ready)
             pid
 
+# New thread `slot` shares its process's leader, and the slots that keep its
+# files, memory and handlers.
+fn note_lent(slot: i64)
+    for lender in [
+        find_pid(g_tasks[slot].tgid), files_owner(slot), vm_owner(slot), sighand_of(slot),
+    ]
+        if task_ok(lender) and lender != slot
+            g_index.lent.add(lender)
+
 # Put task `slot` on vCPU `cpu`, where it first runs: until then no idle
 # vCPU takes it (spread), so a placement is not undone before it starts.
 fn place(slot: i64, cpu: i64)
@@ -13552,12 +13823,7 @@ fn process_vcpu(memory: ForkMemory) -> i64
 # The vCPU for a new task kept to `affinity`: g_placer's choice by how many
 # tasks each vCPU has.
 fn new_task_vcpu(affinity: u64) -> i64
-    var loads: CpuLoads = CpuLoads.none()
-    for i in 0..g_task_top
-        match g_run[i].kind
-            RunKind.Ready | RunKind.Running | RunKind.Waiting => loads.add(g_run[i].vcpu)
-            RunKind.Free | RunKind.Zombie => pass
-    match g_placer.place(@loads, g_cpu_count, affinity)
+    match g_placer.place(@g_index.loads, g_cpu_count, affinity)
         Some(cpu) => cpu
         None => unreachable("an affinity mask names an online vCPU")
 
@@ -13985,6 +14251,7 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
         let obj: Option<i64> = g_fds.object_of(guest_fd)
         g_pfds[at + 6] = 0
         g_pfds[at + 7] = 0
+        await_entry(guest_fd)
         if guest_fd < 0
             pass
         else if obj.is_some()
@@ -14048,6 +14315,31 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
     else if not forget_wait(g_cur)
         pass                    # the host ends it; the next staged call waits for that
     Some(PollPass { ready: ready_entries(nfds), unwatched: unwatched })
+
+# A poll waits for what guest descriptor `fd` names, besides its other entries.
+fn await_entry(fd: i64)
+    if fd < 0
+        return
+    match g_fds.kind_of(fd)
+        FdKind.Pipe =>
+            g_awaits.add(WaitKey.Pipe(g_fds.pipe_id(fd)))
+            match g_fds.pipe_out(fd)
+                Some(out) => g_awaits.add(WaitKey.Pipe(out))
+                None => pass
+        FdKind.Object => g_awaits.add(object_key(g_fds.object_of(fd).unwrap_or(-1)))
+        FdKind.Empty | FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Socket | FdKind.Epoll =>
+            g_awaits.anything()
+
+# What a wait for object `id` names: a clock, a signal, a terminal or a ring
+# is woken as anything is.
+fn object_key(id: i64) -> WaitKey
+    match g_objs.get(id)
+        Some(obj) =>
+            match obj
+                Event => WaitKey.Object(id)
+                Fifo(open) => WaitKey.Pipe(open.pipe)
+                Timer | Signal | Memory | Mqueue | Uring | Pty => WaitKey.Anything
+        None => WaitKey.Anything
 
 # How many of the first `nfds` entries of g_pfds have an event to report.
 fn ready_entries(nfds: i64) -> i64
@@ -14241,6 +14533,8 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
                     g_epolls.asked[n] = Asked { place: w, edges: edges }
                     n += 1
             None => pass
+    # Another thread may add a watch meanwhile.
+    g_awaits.anything()
     let looked: PollPass = match poll_entries(n, timeout_ms)
         Some(p) => p
         None => return 0
@@ -14443,7 +14737,7 @@ fn apply_ring()
     if closed
         post_closes()
     if closed or rerun
-        wake_retry()
+        wake_anything()
 
 fn publish_resume()
     let entry: u64 = lxk_vcpu_entry as u64
@@ -14565,6 +14859,19 @@ fn stage_posted(task: i64) -> bool
         StageState.Posted => true
         StageState.Idle | StageState.Done => false
 
+# The first task above `task` whose call is posted.
+fn next_posted(task: i64) -> Option<i64>
+    var at: i64 = task
+    loop
+        at = g_index.posted.after(at)?
+        if stage_posted(at)
+            return Some(at)
+        g_index.posted.remove(at)
+
+fn post_stage(task: i64)
+    g_tasks[task].stage = StageState.Posted
+    g_index.posted.add(task)
+
 # True while the task has no call staged: a full ring left it for the
 # call's next run to stage again.
 fn stage_unsent(task: i64) -> bool
@@ -14639,7 +14946,7 @@ fn stage_call(head: StageHead) -> i64
             let sock: u64 = head.sock as u64
             let task: u64 = g_cur as u64
             if post_on_ring(OP_NET, sock, gpa, STAGE_BYTES as u64, task)
-                g_tasks[g_cur].stage = StageState.Posted
+                post_stage(g_cur)
     0
 
 # How the guest's socket calls reach netd (lib.netmap).
@@ -14813,7 +15120,7 @@ fn serve_mapped(task: i64, head: StageHead)
         NetVerb.Wait =>
             g_tasks[task].net_since = now_ms()
             g_tasks[task].net_limit = head.arg
-            g_tasks[task].stage = StageState.Posted
+            post_stage(task)
             if wait_answered(task, WaitLook.Spin)
                 g_tasks[task].stage = StageState.Done
                 g_rerun = true
@@ -14847,31 +15154,34 @@ fn poll_net_waits()
         NetPath.Mapped => pass
         NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => return
     vf_turn()
-    for t in 0..g_task_top
-        if stage_posted(t) and wait_answered(t, WaitLook.Glance)
-            net_answered(t)
+    var at: i64 = -1
+    loop
+        at = match next_posted(at)
+            Some(task) => task
+            None => return
+        if wait_answered(at, WaitLook.Glance)
+            net_answered(at)
 
 # True while a mapped Wait waits for netd.
 fn net_waiting() -> bool
     match g_net_path
         NetPath.Mapped => pass
         NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => return false
-    for t in 0..g_task_top
-        if stage_posted(t)
-            return true
-    false
+    next_posted(-1).is_some()
 
 # True while a mapped Wait waits for room to send.
 fn sender_waiting() -> bool
-    for t in 0..g_task_top
-        if stage_posted(t)
-            match stage_load(stage_of(t))
-                Some(head) =>
-                    let entries: [u8] = stage_data(t)
-                    if wants_room(entries[0..head.data_len])
-                        return true
-                None => pass
-    false
+    var at: i64 = -1
+    loop
+        at = match next_posted(at)
+            Some(task) => task
+            None => return false
+        match stage_load(stage_of(at))
+            Some(head) =>
+                let entries: [u8] = stage_data(at)
+                if wants_room(entries[0..head.data_len])
+                    return true
+            None => pass
 
 # Nothing here can run and a Wait waits for netd: have the host say when netd
 # posts to the exchange, or WAIT_SLICE_MS passed. A sender's park hears of
@@ -14895,7 +15205,7 @@ fn post_net_park()
 fn net_answered(task: i64)
     if task_ok(task) and stage_posted(task)
         g_tasks[task].stage = StageState.Done
-    wake_retry()
+    wake_anything()
 
 # Post the host's close of every socket whose last descriptor went.
 fn post_closes()
@@ -14906,7 +15216,7 @@ fn post_closes()
                     net_close<GuestLink<LxkBell>>(@&g_mnet[0], @&g_mlink[0], id)
                     g_socks.closed(id)
                     g_vf_pace.nudge()
-                    wake_retry()
+                    wake_anything()
                     continue
                 NetPath.Unasked | NetPath.Asking | NetPath.Hypercall => pass
             if post_on_ring(OP_NET_CLOSE, id as u64, 0, 0, NET_NOBODY)
@@ -14928,13 +15238,13 @@ fn local_listener(id: i64) -> bool
 fn close_stream(stream: LoopStream)
     match stream.input
         Some(pipe) =>
-            let _rd: bool = release_pipe(pipe, PIPE_READ)
+            let _rd: bool = drop_pipe(pipe, PIPE_READ)
         None => pass
     match stream.output
         Some(pipe) =>
-            let _wr: bool = release_pipe(pipe, PIPE_WRITE)
+            let _wr: bool = drop_pipe(pipe, PIPE_WRITE)
         None => pass
-    wake_retry()
+    wake_anything()
 
 # shutdown(2) on loopback stream `id`: SHUT_RD ends its reading, SHUT_WR
 # its writing, which the peer reads as end of stream.
@@ -15050,7 +15360,7 @@ fn loop_connect(id: i64, addr: InetAddr) -> i64
     g_loopback[listener].edges.arrived()
     g_socks.set_local(id, local)
     g_socks.set_peer(id, addr)
-    wake_retry()
+    wake_anything()
     0
 
 fn loop_accept(id: i64, addr: u64, size: u64, flags: u64) -> i64
@@ -15072,7 +15382,7 @@ fn loop_accept(id: i64, addr: u64, size: u64, flags: u64) -> i64
 fn take_backlog(slot: i64, stream: LoopStream, into: i64)
     g_loopback[into].stream = Some(stream)
     g_loopback[slot].backlog = None
-    wake_retry()
+    wake_anything()
 
 # An ACCEPT entry: the next connection from the guest itself, EAGAIN when
 # none is there yet. It opens the socket directly: open_sock's wait for a free
@@ -15155,11 +15465,11 @@ fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
         None => return 0
     match read_bytes(pipe, buf.to(want))
         Moved(n) =>
-            wake_retry()
+            wake_pipe(pipe)
             let copied: i64 = scatter(dst, buf, n)
             if copied < 0 then copied else n
         End => 0
-        Block => tee_block(if nowait then SPLICE_F_NONBLOCK else 0)
+        Block => pipe_block(pipe, if nowait then SPLICE_F_NONBLOCK else 0)
         Bad | TooLong => EBADF
 
 # The pipes a unix socket's descriptor receives from and sends into; None for
@@ -15324,7 +15634,7 @@ fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
     let got: Xfer = if peek then g_pipes[pipe].peek(buf) else read_message(pipe, buf)
     match got
         Moved(n) =>
-            wake_retry()
+            wake_pipe(pipe)
             let copied: i64 = scatter(dst, buf, n)
             if copied >= 0
                 return n
@@ -15332,7 +15642,7 @@ fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
                 close_received(pipe, at)
             copied
         End => 0
-        Block => tee_block(if nowait then SPLICE_F_NONBLOCK else 0)
+        Block => pipe_block(pipe, if nowait then SPLICE_F_NONBLOCK else 0)
         Bad | TooLong => EBADF
 
 fn deliver_descriptors(pipe: i64, at: u64, msg: @MsgHdr, cloexec: bool) -> Result<Delivery, i64>
@@ -15455,7 +15765,7 @@ fn deliver_datagram(id: i64, src: UserBuf, from: InetAddr, target: Option<i64>) 
     match target
         Some(to) =>
             if g_loopback[to].deliver(from, buf[0..whole])
-                wake_retry()
+                wake_anything()
         None => pass
     whole - held
 
@@ -15632,7 +15942,7 @@ fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
     if answer.last > 0
         let end: i64 = answer.dump + answer.last
         let _last_kept: bool = g_loopback[id].deliver(kernel, out[answer.dump..end])
-    wake_retry()
+    wake_anything()
 
 # Take the oldest datagram in netlink socket `id`'s inbox into `dst`, the
 # kernel's sockaddr_nl into `from_va`. MSG_PEEK leaves it; MSG_TRUNC
@@ -16057,7 +16367,7 @@ fn hear_outside(id: i64)
     if not g_socks.is_outside(id) and not g_socks.place_of(id).is_loopback()
         g_socks.set_outside(id)
         g_loopback[id].edges.arrived()      # netd may have something for it already
-        wake_retry()
+        wake_anything()
 
 # connect(2) on a unix socket. A name the guest serves leads to the socket
 # that bound it, which must be of the caller's type (else EPROTOTYPE): a
@@ -18418,11 +18728,14 @@ fn reaper_of(slot: i64) -> i64
 # told at once of one already dead: a zombie nobody waits for would hold
 # its slot forever.
 fn orphan_children(slot: i64)
+    if not g_tasks[slot].thread and not g_index.parents.has(slot)
+        return
     let group: i64 = g_tasks[slot].tgid
     let reaper: i64 = reaper_of(slot)
     for i in 0..g_task_top
         if g_tasks[i].ppid != group or g_tasks[i].tgid == group
             continue
+        note_child(reaper, i)
         match g_run[i].kind
             RunKind.Free => pass
             RunKind.Ready | RunKind.Running | RunKind.Waiting =>
@@ -19057,7 +19370,7 @@ fn mq_send(id: i64, q: i64, addr: u64, size: u64, priority: u64, timeout: u64) -
     g_queues[q].push(msg)
     if g_queues[q].count == 1
         mq_deliver(q)
-    wake_retry()
+    wake_anything()
     0
 
 fn mq_receive(id: i64, q: i64, addr: u64, size: u64, priority: u64, timeout: u64) -> i64
@@ -19075,7 +19388,7 @@ fn mq_receive(id: i64, q: i64, addr: u64, size: u64, priority: u64, timeout: u64
         return EFAULT
     g_queues[q].pop()
     release_message(msg)
-    wake_retry()
+    wake_anything()
     msg.size as i64
 
 fn mq_call(nr: u64, fd: u64, addr: u64, size: u64, priority: u64, timeout: u64) -> i64
@@ -19446,6 +19759,11 @@ fn would_block(id: i64) -> i64
     g_yield = true
     0
 
+# would_block for a call on eventfd `id`, which only its counter ends.
+fn counter_block(id: i64) -> i64
+    g_awaits.add(WaitKey.Object(id))
+    would_block(id)
+
 # signalfd_siginfo offsets of the fields a Notice fills.
 const SSI_CODE: i64 = 8
 const SSI_PID: i64 = 12
@@ -19516,9 +19834,9 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
                     let wrote: i64 = store_user_u64(va, n)
                     if wrote < 0
                         return wrote
-                    wake_retry()
+                    wake_on(WaitKey.Object(id))
                     U64_BYTES
-                Err(_) => would_block(id)
+                Err(_) => counter_block(id)
         Timer(t) =>
             if count < (U64_BYTES as u64)
                 return EINVAL
@@ -19567,12 +19885,12 @@ fn write_object(slot: i64, va: u64, count: u64) -> i64
                 Ok(_) =>
                     g_objs.set(id, Obj.Event(counter))
                     g_objs.arrived(id)
-                    wake_retry()
+                    wake_on(WaitKey.Object(id))
                     U64_BYTES
                 Err(e) =>
                     match e
                         ObjError.Invalid => EINVAL
-                        ObjError.WouldBlock => would_block(id)
+                        ObjError.WouldBlock => counter_block(id)
         Memory(file) => memory_io(id, file, va, count, true)
         Timer | Signal | Mqueue | Uring => EINVAL
         Fifo(open) =>
@@ -19994,7 +20312,7 @@ fn read_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
                 Some(result) => return result
                 None => got = g_ptys[number].take(buf[0..want])
     g_ptys[number].stirred()
-    wake_retry()
+    wake_anything()
     let copied: i64 = copy_to_user_at(va, buf, 0, got)
     if copied < 0 then copied else got
 
@@ -20041,7 +20359,7 @@ fn write_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
     if sent == 0
         return would_block(id)
     g_ptys[number].stirred()
-    wake_retry()
+    wake_anything()
     sent
 
 # Type `bytes` at terminal `number`, its signals sent as they come: how many
@@ -21171,6 +21489,7 @@ fn linux_sigtimedwait(set_va: u64, info: u64, timeout: u64, size: u64) -> i64
             take_waited(g_cur, found)
             return found.sig
         None => pass
+    g_awaits.news_only()
     match deadline
         Some(end) =>
             if now >= end
@@ -21195,6 +21514,7 @@ fn linux_sigsuspend(mask_va: u64, size: u64) -> i64
     hold_mask(mask)
     if g_tasks[g_cur].caught != 0
         return EINTR
+    g_awaits.news_only()
     g_yield = true
     0
 
@@ -21983,12 +22303,7 @@ fn nothing_to_switch_to(cpu: i64, page: u64) -> bool
 fn busy_elsewhere() -> bool
     if concurrent()
         return awaits_first_entry()
-    for i in 0..g_task_top
-        if g_run[i].vcpu != g_cpu
-            match g_run[i].kind
-                RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
-                RunKind.Free | RunKind.Zombie => pass
-    false
+    g_index.loads.elsewhere(g_cpu)
 
 # A clock read answered before the kernel lock, so it never waits behind
 # the holder for a time the published clocks can give. It reads only this
@@ -22401,6 +22716,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_objs = plan.objs_gpa as *ObjTable
     g_epolls = plan.epolls_gpa as *EpollTable
     g_runq = plan.runq_gpa as *RunQueues
+    g_index = plan.index_gpa as *TaskIndex
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
     g_binds = plan.binds_gpa as *Binds
     g_lookups = plan.lookups_gpa as *PathScratch
@@ -22408,16 +22724,15 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
-    let taken: Span<bool> = Span<bool> { ptr: plan.fd_map_gpa as *bool, len: plan.fd_chunks }
-    g_fd_chunks = FdChunks.over(store, taken)
+    let taken: Span<u64> = span_from_ptr<u64>(plan.fd_map_gpa as *u64, chunk_words(plan.fd_chunks))
+    g_fd_chunks = FdChunks.over(store, taken, plan.fd_chunks)
     let rows: i64 = plan.prot_chunks * PROT_CHUNK
     let prot_store: Span<ProtRange> = Span<ProtRange> {
         ptr: plan.prots_gpa as *ProtRange, len: rows
     }
-    let prot_taken: Span<bool> = Span<bool> {
-        ptr: plan.prot_map_gpa as *bool, len: plan.prot_chunks
-    }
-    g_prot_chunks = ProtChunks.over(prot_store, prot_taken)
+    let prot_words: i64 = chunk_words(plan.prot_chunks)
+    let prot_taken: Span<u64> = span_from_ptr<u64>(plan.prot_map_gpa as *u64, prot_words)
+    g_prot_chunks = ProtChunks.over(prot_store, prot_taken, plan.prot_chunks)
     g_flights = Flights.empty()
     g_flight_fds = FdTable.over(g_fd_chunks)
     for slot in 0..plan.tasks
