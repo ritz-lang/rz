@@ -239,6 +239,10 @@ NESTED_REFUSAL = ("rzsh: /tmp/nested.sh: no interpreter /tmp/args.sh on this sys
                   " (a script with no #! line, or #!/bin/rzsh, runs in rzsh)")
 
 
+# rzsh's TraceError.NoLine.
+TRACE_REFUSAL = "rzsh: trace: this machine has no COM2 port for a debugger"
+
+
 def _listing(lines: list[str]) -> list[str]:
     # Non-empty lines only, with the console's colour escapes removed: ls
     # colours when its stdout is a terminal, and the serial console is one.
@@ -614,6 +618,10 @@ SESSION = [
      lambda ls: "0" in ls),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
+    # This machine has no COM2, where the kernel's debug stub would wait for a
+    # debugger with interrupts off: tracing is refused, and nothing stops.
+    ("trace /test/hello; echo trace=$?", "trace is refused on a machine with no COM2",
+     lambda ls: _listing(ls) == [TRACE_REFUSAL, "trace=126"]),
     ("echo after-cat", "the shell runs a second command after cat exits",
      lambda ls: "after-cat" in ls),
 ]

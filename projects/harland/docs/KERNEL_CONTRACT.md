@@ -187,6 +187,21 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   no SPAWN on the child's job or no NAMESPACE, ESRCH for a job that has ended or is
   ending, ENOMEM when the child's table is full
 
+#### SYS_SPAWN_TRACED (0x209)
+
+```ritz
+# Start a program stopped at its first instruction, for the debugger on COM2
+fn sys_spawn_traced(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
+```
+
+- As SYS_SPAWN_IO, with the child handed to the kernel's debug stub
+  (`projects/rdb/DESIGN.md`). Each time the child stops, the stub serves the
+  debugger with interrupts off until it resumes the child. One program is
+  traced at a time.
+- **Returns**: as SYS_SPAWN_IO, and with nothing started: ENODEV on a machine
+  with no COM2, EAGAIN while another program is traced, EINVAL for
+  SPAWN_SERVICE and SPAWN_STOPPED.
+
 #### SYS_SPAWN_START (0x213)
 
 ```ritz

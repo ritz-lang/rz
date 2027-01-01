@@ -242,6 +242,8 @@ REPLIES = {
     "ssh-keygen -l": "ssh-keygen: cannot read key file /home/harland/.ssh/id_ed25519: No such file or directory\n",
     "deckard init -q /tmp/home-repo; echo $?": "0\n",
     "deckard -C /tmp/home-repo status --short": "?? seen\n",
+    "trace /test/hello; echo trace=$?": (
+        "rzsh: trace: this machine has no COM2 port for a debugger\ntrace=126\n"),
     "echo after-cat": "after-cat\n",
     # A background sleep's job notice names its pid, the kernel keeps its argv
     # (cmdline_session reads it back, NUL-separated), and strace follows a

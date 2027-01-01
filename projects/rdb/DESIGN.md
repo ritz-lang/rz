@@ -46,7 +46,8 @@ the child is held while the stub writes a temporary breakpoint at its entry
 into its page table, and only then started. It stops before its first
 instruction and the stub reports the stop on COM2. One program is traced
 at a time; a second `spawn_traced` fails with `EAGAIN` until the first ends
-or is detached. In userspace it is ritzlib's `Command.trace()`, and rzsh's
+or is detached. On a machine with no COM2 it fails with `ENODEV` and starts
+nothing. In userspace it is ritzlib's `Command.trace()`, and rzsh's
 `trace PROGRAM [ARGS...]` runs a program that way and waits for it.
 `make -C projects/indium shell RDB_PIPE=BASE` boots with COM2 on the
 FIFOs `BASE.in` and `BASE.out`.
@@ -146,3 +147,5 @@ sequence that starts there.
   where, and continue to `exited with code 0`.
 - `ritz0/tests/test_harland_rdb_line.py`: COM2 is set up at boot and an
   attach leaves the UART alone.
+- `harland/tools/shell_session.py`: on a machine with no COM2, `trace` is
+  refused and the shell goes on.
