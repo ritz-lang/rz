@@ -1,0 +1,379 @@
+# sigv4: sign an HTTP request with AWS Signature Version 4.
+#
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
+# The path is normalised and encoded once more than it is on the wire, as
+# every AWS service but S3 wants.
+
+import ritzlib.ascii { ascii_hex_digit }
+import ritzlib.ascii { ascii_is_alnum, ascii_is_control, ascii_is_graphic, ascii_is_upper }
+import ritzlib.cmp { Ordering }
+import ritzlib.datetime { UtcDateTime }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new, string_with_cap, strview_to_lower }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.url { percent_decode }
+
+import cryptosec.hmac { hmac_sha256 }
+
+import ssmd.timestamp { basic_time }
+
+const ALGORITHM: StrView = "AWS4-HMAC-SHA256"
+const KEY_PREFIX: StrView = "AWS4"
+const TERMINATOR: StrView = "aws4_request"
+const HOST: StrView = "host"
+const DATE_HEADER: StrView = "x-amz-date"
+const TOKEN_HEADER: StrView = "x-amz-security-token"
+const DATE_LEN: i64 = 8             # `20150830` of the full time
+const ENCODED_WIDTH: i64 = 3        # `%2F`
+const NEWLINES_AND_HASH: i64 = 128  # room for the rest of the canonical request
+
+pub struct Header
+    name: StrView
+    value: StrView
+
+# A request to sign. Everything in it is as it is sent, and borrowed.
+pub struct Request
+    method: StrView
+    path: StrView               # percent-encoded as on the wire; starts with `/`
+    query: StrView              # without its `?`; "" for none
+    headers: [Header]           # all to be signed, `Host` among them
+    body: [u8]
+
+# A role's or a user's credentials, borrowed.
+pub struct AwsKeys
+    access_key_id: StrView
+    secret_access_key: StrView
+    session_token: Option<StrView>      # temporary credentials have one
+
+# The service a signature is for.
+pub struct Scope
+    region: StrView
+    service: StrView
+
+# The headers a signed request adds. With a session token it also adds
+# `X-Amz-Security-Token`, holding the token itself.
+pub struct Signature
+    amz_date: String            # `X-Amz-Date`
+    authorization: String       # `Authorization`
+
+# Why a request can't be signed. Each names a part, never a key.
+pub enum SignError
+    BadMethod
+    BadPath
+    BadQuery
+    BadHeader(StrView)          # the header's name
+    ReservedHeader(StrView)     # one this module adds
+    NoHost
+    BadKeys                     # a key or token that is empty or not printable ASCII
+    BadScope
+    BadTime                     # not a time from 1970 to 9999
+
+impl SignError
+    # What was wrong, for a log line.
+    pub fn describe(self: SignError) -> String
+        var out: String = string_new()
+        match self
+            BadMethod => format_into(@&out, "the method is not valid")
+            BadPath => format_into(@&out, "the path is not valid")
+            BadQuery => format_into(@&out, "the query is not valid")
+            BadHeader(name) => format_into(@&out, "the header {name} is not valid")
+            ReservedHeader(name) => format_into(@&out, "the header {name} is the signer's to add")
+            NoHost => format_into(@&out, "no Host header")
+            BadKeys => format_into(@&out, "the credentials are not valid")
+            BadScope => format_into(@&out, "the region or service is not valid")
+            BadTime => format_into(@&out, "the time is not valid")
+        out
+
+# A header under its lower-case name.
+struct SignedHeader
+    name: String
+    value: StrView
+
+# A query parameter, each side decoded and encoded again.
+struct Param
+    name: String
+    value: String
+
+# The text that is hashed and signed. It holds the session token, so it is
+# wiped when it is dropped.
+struct Canonical
+    text: String
+
+impl Drop for Canonical
+    fn drop(self: @&Canonical)
+        self.text.secure_clear()
+
+# A key on the way from the secret to the signing key, wiped when dropped.
+struct DerivedKey
+    bytes: [32]u8
+
+impl Drop for DerivedKey
+    fn drop(self: @&DerivedKey)
+        let all: [u8] = @self.bytes
+        all.secure_zero()
+
+fn is_unreserved(b: u8) -> bool
+    ascii_is_alnum(b) or b == '-' or b == '.' or b == '_' or b == '~'
+
+# `text` with every byte but the unreserved ones as `%XX`, AWS's UriEncode.
+fn push_encoded(out: @&String, text: StrView)
+    for b in text
+        if is_unreserved(b)
+            out.push(b)
+        else
+            out.push('%')
+            out.push(ascii_hex_digit(b >> 4, true))
+            out.push(ascii_hex_digit(b, true))
+
+# The path without empty, `.` and `..` segments, encoded.
+fn push_path(out: @&String, path: StrView) -> Result<(), SignError>
+    if not path.starts_with("/") or path.find_byte('?') < path.len or path.find_byte('#') < path.len
+        return Err(SignError.BadPath)
+    for b in path
+        if ascii_is_control(b)
+            return Err(SignError.BadPath)
+    var kept: Vec<StrView> = vec_new<StrView>()
+    var segments: SplitIter = path.split('/')
+    loop
+        let segment: StrView = match segments.next()
+            Some(s) => s
+            None => break
+        match segment
+            "" | "." => pass
+            ".." =>
+                if kept.len > 0
+                    kept.truncate(kept.len - 1)
+            _ =>
+                kept.push(segment)
+    for segment in kept
+        out.push('/')
+        push_encoded(out, segment)
+    let names_directory: bool = path.ends_with("/") or path.ends_with("/.") or path.ends_with("/..")
+    if kept.len == 0 or names_directory
+        out.push('/')
+    Ok(())
+
+# A decoded piece of the query, encoded again.
+fn recoded(piece: StrView) -> Result<String, SignError>
+    match percent_decode(piece)
+        Ok(text) =>
+            var out: String = string_with_cap(text.len() * ENCODED_WIDTH)
+            push_encoded(@&out, text.as_view())
+            Ok(out)
+        Err(_) => Err(SignError.BadQuery)
+
+fn by_name_then_value(ctx: @&i64, a: @Param, b: @Param) -> Ordering
+    match a.name.as_view().cmp(b.name.as_view())
+        Less => Ordering.Less
+        Greater => Ordering.Greater
+        Equal => a.value.as_view().cmp(b.value.as_view())
+
+fn push_query(out: @&String, query: StrView) -> Result<(), SignError>
+    var params: Vec<Param> = vec_new<Param>()
+    var pieces: SplitIter = query.split('&')
+    loop
+        let piece: StrView = match pieces.next()
+            Some(p) => p
+            None => break
+        if piece.is_empty()
+            continue
+        match piece.split_once('=')
+            Some(pair) =>
+                params.push(Param { name: recoded(pair.before)?, value: recoded(pair.after)? })
+            None =>
+                params.push(Param { name: recoded(piece)?, value: string_new() })
+    var no_context: i64 = 0
+    sort_by<Param, i64>(@&params, @&no_context, by_name_then_value)
+    for i in 0..params.len
+        if i > 0
+            out.push('&')
+        out.push_str(params[i].name.as_view())
+        out.push('=')
+        out.push_str(params[i].value.as_view())
+    Ok(())
+
+fn is_header_name(name: StrView) -> bool
+    for b in name
+        if not ascii_is_alnum(b) and b != '-' and b != '_'
+            return false
+    not name.is_empty()
+
+fn by_name(ctx: @&i64, a: @SignedHeader, b: @SignedHeader) -> Ordering
+    a.name.as_view().cmp(b.name.as_view())
+
+# The headers to sign, in order of name; those of one name in the order
+# they were given.
+fn signed_headers(
+    request: @Request,
+    amz_date: StrView,
+    token: Option<StrView>
+) -> Result<Vec<SignedHeader>, SignError>
+    var all: Vec<SignedHeader> = vec_with_cap<SignedHeader>(request.headers.len + 2)
+    var has_host: bool = false
+    for h in request.headers
+        if not is_header_name(h.name)
+            return Err(SignError.BadHeader(h.name))
+        for b in h.value
+            if ascii_is_control(b) and b != '\t'
+                return Err(SignError.BadHeader(h.name))
+        if h.name.eq_ignore_ascii_case(DATE_HEADER) or h.name.eq_ignore_ascii_case(TOKEN_HEADER)
+            return Err(SignError.ReservedHeader(h.name))
+        if h.name.eq_ignore_ascii_case(HOST)
+            has_host = true
+        all.push(SignedHeader { name: strview_to_lower(h.name), value: h.value.trim() })
+    if not has_host
+        return Err(SignError.NoHost)
+    all.push(SignedHeader { name: strview_to_lower(DATE_HEADER), value: amz_date })
+    match token
+        Some(t) =>
+            all.push(SignedHeader { name: strview_to_lower(TOKEN_HEADER), value: t })
+        None => pass
+    var no_context: i64 = 0
+    sort_by<SignedHeader, i64>(@&all, @&no_context, by_name)
+    Ok(all)
+
+# A header's value with each run of white space as one space.
+fn push_value(out: @&String, value: StrView)
+    var in_space: bool = false
+    for b in value
+        let space: bool = b == ' ' or b == '\t'
+        if not space
+            out.push(b)
+        else if not in_space
+            out.push(' ')
+        in_space = space
+
+# `name:value` for each name; the values of a repeated one joined by `,`.
+fn push_headers(out: @&String, headers: [SignedHeader])
+    for i in 0..headers.len
+        if i > 0 and headers[i].name.eq_string(@headers[i - 1].name)
+            out.push(',')
+        else
+            if i > 0
+                out.push('\n')
+            out.push_str(headers[i].name.as_view())
+            out.push(':')
+        push_value(out, headers[i].value)
+    out.push('\n')
+
+# `host;x-amz-date`: each name once.
+fn names_of(headers: [SignedHeader]) -> String
+    var out: String = string_new()
+    for i in 0..headers.len
+        if i > 0
+            if headers[i].name.eq_string(@headers[i - 1].name)
+                continue
+            out.push(';')
+        out.push_str(headers[i].name.as_view())
+    out
+
+fn canonical_request(
+    request: @Request,
+    headers: [SignedHeader],
+    names: StrView
+) -> Result<Canonical, SignError>
+    # Sized for the longest it can be: a buffer outgrown would leave the
+    # session token in freed memory.
+    let target: i64 = (request.path.len + request.query.len * 2) * ENCODED_WIDTH
+    var size: i64 = request.method.len + target + names.len + NEWLINES_AND_HASH
+    for i in 0..headers.len
+        size += headers[i].name.len() + headers[i].value.len + 2
+    var out: Canonical = Canonical { text: string_with_cap(size) }
+    out.text.push_str(request.method)
+    out.text.push('\n')
+    push_path(@&out.text, request.path)?
+    out.text.push('\n')
+    push_query(@&out.text, request.query)?
+    out.text.push('\n')
+    push_headers(@&out.text, headers)
+    out.text.push('\n')
+    out.text.push_str(names)
+    out.text.push('\n')
+    let body: [32]u8 = sha256_digest(request.body)
+    out.text.push_str(hex_encode(@body).as_view())
+    Ok(out)
+
+# `from`'s HMAC of `part`; `from` is wiped.
+fn derive(from: DerivedKey, part: StrView) -> DerivedKey
+    DerivedKey { bytes: hmac_sha256(@from.bytes, part.as_bytes()) }
+
+# The key for one day, region and service.
+fn signing_key(secret: StrView, date: StrView, scope: @Scope) -> DerivedKey
+    var seed: Vec<u8> = vec_with_cap<u8>(KEY_PREFIX.len + secret.len)
+    seed.push_view(KEY_PREFIX)
+    seed.push_view(secret)
+    let seed_bytes: SecretBytes = SecretBytes.from_vec(seed)
+    let day: DerivedKey = DerivedKey { bytes: hmac_sha256(seed_bytes.view(), date.as_bytes()) }
+    let in_region: DerivedKey = derive(day, scope.region)
+    let for_service: DerivedKey = derive(in_region, scope.service)
+    derive(for_service, TERMINATOR)
+
+fn is_printable(text: StrView) -> bool
+    for b in text
+        if not ascii_is_graphic(b)
+            return false
+    not text.is_empty()
+
+fn is_scope_part(text: StrView) -> bool
+    is_printable(text) and text.find_byte('/') >= text.len
+
+fn check_keys(keys: @AwsKeys) -> Result<(), SignError>
+    let token_ok: bool = match keys.session_token
+        Some(t) => is_printable(t)
+        None => true
+    if is_scope_part(keys.access_key_id) and is_printable(keys.secret_access_key) and token_ok
+        return Ok(())
+    Err(SignError.BadKeys)
+
+fn check_method(method: StrView) -> Result<(), SignError>
+    for b in method
+        if not ascii_is_upper(b)
+            return Err(SignError.BadMethod)
+    if method.is_empty() then Err(SignError.BadMethod) else Ok(())
+
+# The headers that sign `request` at `now`, UTC. AWS refuses a request
+# signed more than about five minutes from its own time. An error's names
+# view `request`.
+pub fn sign_request(
+    request: @Request,
+    keys: @AwsKeys,
+    scope: @Scope,
+    now: @UtcDateTime
+) -> Result<Signature, SignError>
+    check_method(request.method)?
+    check_keys(keys)?
+    if not is_scope_part(scope.region) or not is_scope_part(scope.service)
+        return Err(SignError.BadScope)
+    let amz_date: String = match basic_time(now)
+        Some(t) => t
+        None => return Err(SignError.BadTime)
+    let time: StrView = amz_date.as_view()
+    let date: StrView = time.take(DATE_LEN)
+    let headers: Vec<SignedHeader> = signed_headers(request, time, keys.session_token)?
+    let names: String = names_of(@headers)
+    let canonical: Canonical = canonical_request(request, @headers, names.as_view())?
+    let canonical_hash: [32]u8 = sha256_digest(canonical.text.as_view().as_bytes())
+    let canonical_hex: String = hex_encode(@canonical_hash)
+
+    var credential_scope: String = string_new()
+    format_into(@&credential_scope, "{date}/{scope.region}/{scope.service}/{TERMINATOR}")
+    var to_sign: String = string_new()
+    format_into(@&to_sign, "{ALGORITHM}\n{time}\n{credential_scope.as_view()}\n")
+    to_sign.push_str(canonical_hex.as_view())
+
+    let key: DerivedKey = signing_key(keys.secret_access_key, date, scope)
+    let signature: [32]u8 = hmac_sha256(@key.bytes, to_sign.as_view().as_bytes())
+    let signature_hex: String = hex_encode(@signature)
+    var authorization: String = string_new()
+    format_into(@&authorization, "{ALGORITHM} ")
+    format_into(@&authorization, "Credential={keys.access_key_id}/{credential_scope.as_view()}, ")
+    format_into(@&authorization, "SignedHeaders={names.as_view()}, ")
+    format_into(@&authorization, "Signature={signature_hex.as_view()}")
+    Ok(Signature { amz_date: amz_date, authorization: authorization })

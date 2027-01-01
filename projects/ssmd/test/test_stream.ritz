@@ -1,0 +1,339 @@
+# Host tests for the reliable stream (lib/stream.ritz).
+
+import ritzlib.gvec { Vec, vec_from_span, vec_new, vec_zeroed }
+import ritzlib.hex { hex_decode }
+import ritzlib.option { Option }
+import ritzlib.rand { SplitMix64 }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ssmd.body_read { parse_acknowledged }
+import ssmd.message
+import ssmd.stream
+
+# Amazon's own acknowledgement of message 5 (test_message.ritz, "INPUT").
+const AMAZON_ACK: StrView = "0000007461636b6e6f776c65646765202020202020202020202020202020202020202020000000010000015e0baa788400000000000000000000000000000003a508b5f073f31b16dd01e56bff48483ed44ab22f18d38fea8ee20e557fc380efe8c32aef69837e4c56ed78bce66b8adc00000000000000af7b2241636b6e6f776c65646765644d65737361676554797065223a22696e7075745f73747265616d5f64617461222c2241636b6e6f776c65646765644d6573736167654964223a2264643031653536622d666634382d343833652d613530382d623566303733663331623136222c2241636b6e6f776c65646765644d65737361676553657175656e63654e756d626572223a352c22497353657175656e7469616c4d657373616765223a747275657d"
+const AMAZON_ID: [16]u8 = [0xdd, 0x01, 0xe5, 0x6b, 0xff, 0x48, 0x48, 0x3e, 0xa5, 0x08, 0xb5, 0xf0, 0x73, 0xf3, 0x1b, 0x16]
+
+fn stamp() -> Stamp
+    Stamp { id: MessageId { bytes: AMAZON_ID }, created_ms: 1503434274948 }
+
+fn input(sequence: i64, payload: [u8]) -> Message
+    var m: Message = Message.plain(MessageKind.InputStreamData, stamp(), 0, payload)
+    m.sequence = sequence
+    m.payload_type = PayloadType.Output as u32
+    m
+
+# Hand message `sequence` in: true when it is acknowledged.
+[[test_helper]]
+fn arrives(s: @&SessionStream, sequence: i64, payload: [u8]) -> bool
+    let m: Message = input(sequence, payload)
+    match s.receive(@m, stamp())
+        Ok(ack) => return ack.is_some()
+        Err(_) =>
+            assert false, "a good message"
+    false
+
+# The next payload's text, or "nothing".
+fn taken(s: @&SessionStream) -> String
+    match s.take()
+        Some(segment) => string_from(segment.bytes.as_view())
+        None => string_from("nothing")
+
+[[test_helper]]
+fn sends(s: @&SessionStream, payload: [u8], now_ms: i64) -> Vec<u8>
+    match s.send(PayloadType.Output, payload, stamp(), now_ms)
+        Ok(frame) => return vec_from_span<u8>(frame)
+        Err(_) =>
+            assert false, "sends"
+    vec_new<u8>()
+
+[[test_helper]]
+fn resend_time(s: @SessionStream) -> i64
+    match s.resend_at()
+        Some(t) => return t
+        None =>
+            assert false, "something to send again"
+    0
+
+[[test]]
+fn test_receive_acknowledges_byte_for_byte_as_amazon_does() -> i32
+    var s: SessionStream = session_stream_new()
+    let m: Message = input(5, "SSH-2.0-OpenSSH_9.9\r\n")
+    match s.receive(@m, stamp())
+        Ok(ack) =>
+            match ack
+                Some(frame) =>
+                    match hex_decode(AMAZON_ACK)
+                        Ok(want) =>
+                            assert frame.as_view().eq(want.as_view())
+                        Err(_) =>
+                            assert false, "hex"
+                None =>
+                    assert false, "acknowledged"
+        Err(_) =>
+            assert false, "received"
+    0
+
+[[test]]
+fn test_take_gives_payloads_in_order() -> i32
+    var s: SessionStream = session_stream_new()
+    assert taken(@&s).eq("nothing")
+    assert arrives(@&s, 1, "b")
+    assert arrives(@&s, 2, "c")
+    assert taken(@&s).eq("nothing"), "0 is missing"
+    assert arrives(@&s, 0, "a")
+    assert taken(@&s).eq("a")
+    assert taken(@&s).eq("b")
+    assert taken(@&s).eq("c")
+    assert taken(@&s).eq("nothing")
+    0
+
+[[test]]
+fn test_receive_acknowledges_a_repeat_and_delivers_it_once() -> i32
+    var s: SessionStream = session_stream_new()
+    assert arrives(@&s, 0, "a")
+    assert arrives(@&s, 0, "other"), "held: acknowledged again"
+    assert taken(@&s).eq("a"), "the first one stays"
+    assert arrives(@&s, 0, "a"), "taken: acknowledged again"
+    assert taken(@&s).eq("nothing")
+    0
+
+[[test]]
+fn test_receive_holds_a_window_and_leaves_the_rest_unacknowledged() -> i32
+    var s: SessionStream = session_stream_new()
+    assert arrives(@&s, WINDOW - 1, "last")
+    assert not arrives(@&s, WINDOW, "past it")
+    assert not arrives(@&s, 9223372036854775807, "far past it")
+    assert arrives(@&s, 0, "first")
+    assert taken(@&s).eq("first")
+    assert arrives(@&s, WINDOW, "now it fits")
+    0
+
+[[test]]
+fn test_receive_refuses_what_breaks_the_stream() -> i32
+    var s: SessionStream = session_stream_new()
+    let negative: Message = input(-1, "x")
+    match s.receive(@negative, stamp())
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().eq("a sequence number of -1")
+    let bytes: Vec<u8> = vec_zeroed<u8>(MAX_SEGMENT + 1)
+    let big: Message = input(0, @bytes)
+    match s.receive(@big, stamp())
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().eq("a stream payload of 16385 bytes")
+    var other: Message = input(0, "x")
+    other.kind = MessageKind.Acknowledge
+    match s.receive(@other, stamp())
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().eq("not a message of the stream")
+    0
+
+[[test]]
+fn test_send_numbers_messages_and_marks_the_first() -> i32
+    var s: SessionStream = session_stream_new()
+    for n in 0..3
+        let frame: Vec<u8> = sends(@&s, "x", 0)
+        match decode_message(@frame)
+            Ok(m) =>
+                assert m.kind.name().eq("output_stream_data")
+                assert m.sequence == n
+                assert m.flags == (if n == 0 then FLAG_SYN else 0)
+                assert m.payload_type == 1
+            Err(_) =>
+                assert false, "a message"
+    0
+
+# Why nothing was sent, or "sent".
+fn send_result(s: @&SessionStream, payload: [u8]) -> StrView
+    match s.send(PayloadType.Output, payload, stamp(), 0)
+        Ok(_) => "sent"
+        Err(e) =>
+            match e
+                Paused => "paused"
+                Full => "full"
+                Empty => "empty"
+                TooBig(_) => "too big"
+
+[[test]]
+fn test_send_refuses_an_empty_or_big_payload() -> i32
+    var s: SessionStream = session_stream_new()
+    let bytes: Vec<u8> = vec_zeroed<u8>(CHUNK + 1)
+    assert send_result(@&s, "").eq("empty")
+    assert send_result(@&s, @bytes).eq("too big")
+    assert send_result(@&s, bytes[0..CHUNK]).eq("sent")
+    0
+
+[[test]]
+fn test_send_stops_at_a_full_window_until_one_is_acknowledged() -> i32
+    var s: SessionStream = session_stream_new()
+    for _ in 0..WINDOW
+        assert send_result(@&s, "x").eq("sent")
+    assert send_result(@&s, "x").eq("full")
+    s.acknowledged(WINDOW, 0)
+    assert send_result(@&s, "x").eq("full"), "never sent, so nothing is freed"
+    s.acknowledged(10, 0)
+    assert send_result(@&s, "x").eq("sent")
+    0
+
+[[test]]
+fn test_resend_sends_the_oldest_again_once_it_has_waited() -> i32
+    var s: SessionStream = session_stream_new()
+    assert s.resend(0).is_none(), "nothing sent"
+    let first: Vec<u8> = sends(@&s, "a", 1000)
+    sends(@&s, "b", 1001)
+    assert resend_time(@s) == 1200
+    assert s.resend(1199).is_none()
+    match s.resend(1200)
+        Some(frame) =>
+            assert frame.as_strview().eq(first.as_view()), "the same frame, number and all"
+        None =>
+            assert false, "due"
+    assert resend_time(@s) == 1400, "it waits again"
+    s.acknowledged(0, 1250)
+    assert resend_time(@s) == 1201, "the next is now the oldest"
+    s.acknowledged(1, 1250)
+    assert s.resend_at().is_none()
+    assert s.is_drained()
+    0
+
+[[test]]
+fn test_the_wait_follows_the_round_trip() -> i32
+    var fast: SessionStream = session_stream_new()
+    for n in 0..100
+        sends(@&fast, "x", n * 1000)
+        fast.acknowledged(n, n * 1000 + 20)
+    sends(@&fast, "x", 0)
+    assert 20 < resend_time(@fast) < 60, "steady at 20 ms"
+    var slow: SessionStream = session_stream_new()
+    for n in 0..100
+        sends(@&slow, "x", n * 10000)
+        slow.acknowledged(n, n * 10000 + 9000)
+    sends(@&slow, "x", 0)
+    assert resend_time(@slow) == 1000, "never over a second"
+    0
+
+[[test]]
+fn test_a_message_sent_twice_does_not_time_the_round_trip() -> i32
+    var s: SessionStream = session_stream_new()
+    sends(@&s, "a", 0)
+    assert s.resend(5000).is_some()
+    s.acknowledged(0, 5001)
+    sends(@&s, "b", 0)
+    assert resend_time(@s) == 200, "the first wait still"
+    0
+
+[[test]]
+fn test_a_pause_holds_everything_until_the_other_side_speaks() -> i32
+    var s: SessionStream = session_stream_new()
+    sends(@&s, "a", 0)
+    s.pause()
+    assert send_result(@&s, "b").eq("paused")
+    assert s.resend(100000).is_none()
+    s.resume()
+    assert s.resend(100000).is_some()
+    s.pause()
+    s.acknowledged(99, 0)
+    assert send_result(@&s, "b").eq("sent"), "an acknowledgement ends it"
+    s.pause()
+    assert arrives(@&s, 0, "x")
+    assert send_result(@&s, "c").eq("sent"), "a message ends it"
+    0
+
+const MESSAGES: i64 = 400
+const MAX_ROUNDS: i64 = 100000
+
+# A frame on its way, which arrives at `at`.
+struct InFlight
+    at: i64
+    frame: Vec<u8>
+
+# A wire that loses a third, repeats some, and delays each by its own time.
+struct BadWire
+    rng: SplitMix64
+    flying: Vec<InFlight>
+
+impl BadWire
+    fn put(self: @&BadWire, frame: [u8], now_ms: i64)
+        let roll: u64 = self.rng.next_u64() % 10
+        let copies: i64 = if roll < 3 then 0 else if roll < 5 then 2 else 1
+        for _ in 0..copies
+            let delay: i64 = (self.rng.next_u64() % 300) as i64
+            self.flying.push(InFlight { at: now_ms + delay, frame: vec_from_span<u8>(frame) })
+
+    fn arrived(self: @&BadWire, now_ms: i64) -> Option<Vec<u8>>
+        for i in 0..self.flying.len
+            if self.flying[i].at <= now_ms
+                let f: InFlight = self.flying.remove(i)
+                return Some(f.frame)
+        None
+
+[[test]]
+fn test_everything_arrives_once_and_in_order_over_a_bad_wire() -> i32
+    var sender: SessionStream = session_stream_new()
+    var receiver: SessionStream = session_stream_new()
+    var there = BadWire { rng: SplitMix64.new(7330), flying: vec_new<InFlight>() }
+    var back = BadWire { rng: SplitMix64.new(22), flying: vec_new<InFlight>() }
+    var sent: i64 = 0
+    var got: i64 = 0
+    var now_ms: i64 = 0
+    while (got < MESSAGES or not sender.is_drained()) and now_ms < MAX_ROUNDS * 10
+        now_ms += 10
+        if sent < MESSAGES
+            let text: String = string_from_i64(sent)
+            match sender.send(PayloadType.Output, text.as_view().as_bytes(), stamp(), now_ms)
+                Ok(frame) =>
+                    there.put(frame, now_ms)
+                    sent += 1
+                Err(_) => pass
+        match sender.resend(now_ms)
+            Some(frame) =>
+                there.put(frame, now_ms)
+            None => pass
+        loop
+            let frame: Vec<u8> = match there.arrived(now_ms)
+                Some(f) => f
+                None => break
+            match decode_message(@frame)
+                Ok(m) =>
+                    var to_receive: Message = m
+                    to_receive.kind = MessageKind.InputStreamData
+                    match receiver.receive(@to_receive, stamp())
+                        Ok(ack) =>
+                            match ack
+                                Some(a) =>
+                                    back.put(@a, now_ms)
+                                None => pass
+                        Err(_) =>
+                            assert false, "a good message"
+                Err(_) =>
+                    assert false, "whole frames"
+        loop
+            match receiver.take()
+                Some(segment) =>
+                    assert segment.bytes.as_view().parse_i64().unwrap_or(-1) == got
+                    got += 1
+                None => break
+        loop
+            let frame: Vec<u8> = match back.arrived(now_ms)
+                Some(f) => f
+                None => break
+            match decode_message(@frame)
+                Ok(m) =>
+                    match parse_acknowledged(m.payload.as_strview())
+                        Ok(n) =>
+                            sender.acknowledged(n, now_ms)
+                        Err(_) =>
+                            assert false, "an acknowledgement"
+                Err(_) =>
+                    assert false, "whole frames"
+    assert got == MESSAGES
+    assert sender.is_drained()
+    0

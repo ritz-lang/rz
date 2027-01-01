@@ -1,0 +1,222 @@
+# body_write: the JSON this agent sends.
+#
+# Written from github.com/aws/amazon-ssm-agent at 3f067584afc1,
+# agent/session/contracts/model.go and agent/session/service/api.go
+# (Apache 2.0).
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.json { json_emit_string }
+import ritzlib.option { Option }
+import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.string { String, string_from_i64 }
+import ritzlib.strview { StrView }
+
+import ssmd.message { Message, MessageId, MessageKind }
+import ssmd.timestamp { millis_time }
+
+# The release of Amazon's agent this one was written from, which the
+# service is told.
+pub const AGENT_VERSION: StrView = "3.3.0.0"
+
+const AGENT_NAME: StrView = "amazon-ssm-agent"
+const MESSAGE_SCHEMA: StrView = "1.0"
+const CHANNEL_PLATFORM: StrView = "linux"       # the two calls spell it differently
+const INSTANCE_PLATFORM: StrView = "Linux"
+const PLATFORM_NAME: StrView = "Indium"
+const SESSION_PORT: StrView = "22"
+const BODY_CAP: i64 = 512
+const ESCAPED_WIDTH: i64 = 6                    # `\u001f`
+
+# One JSON object, written a member at a time.
+struct ObjectText
+    out: Vec<u8>
+
+fn object_text(cap: i64) -> ObjectText
+    var out: Vec<u8> = vec_with_cap<u8>(cap)
+    out.push('{')
+    ObjectText { out: out }
+
+impl ObjectText
+    fn key(self: @&ObjectText, name: StrView)
+        if self.out.len > 1
+            self.out.push(',')
+        json_emit_string(name, @&self.out)
+        self.out.push(':')
+
+    fn text(self: @&ObjectText, name: StrView, value: StrView)
+        self.key(name)
+        json_emit_string(value, @&self.out)
+
+    # `value` is JSON already.
+    fn raw(self: @&ObjectText, name: StrView, value: StrView)
+        self.key(name)
+        self.out.push_view(value)
+
+    fn number(self: @&ObjectText, name: StrView, value: i64)
+        self.raw(name, string_from_i64(value).as_view())
+
+    fn finish(self: ObjectText) -> Vec<u8>
+        var out: Vec<u8> = self.out
+        out.push('}')
+        out
+
+# An `acknowledge` payload for `message`.
+pub fn acknowledge_body(message: @Message) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("AcknowledgedMessageType", message.kind.name())
+    o.text("AcknowledgedMessageId", message.id.to_text().as_view())
+    o.number("AcknowledgedMessageSequenceNumber", message.sequence)
+    o.raw("IsSequentialMessage", "true")
+    o.finish()
+
+pub enum SessionState
+    Connected
+    Terminating
+
+# An `agent_session_state` payload: sent once the data channel is open, and
+# before it is closed.
+pub fn session_state_body(state: SessionState, session_id: StrView) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.number("SchemaVersion", 1)
+    let name: StrView = match state
+        Connected => "Connected"
+        Terminating => "Terminating"
+    o.text("SessionState", name)
+    o.text("SessionId", session_id)
+    o.finish()
+
+pub enum TaskStatus
+    Success
+    Failed
+
+# An `agent_task_complete` payload: how a session ended, `output` saying why
+# when it failed.
+pub fn task_complete_body(
+    session_id: StrView,
+    instance_id: StrView,
+    status: TaskStatus,
+    output: StrView
+) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.number("SchemaVersion", 1)
+    o.text("TaskId", session_id)
+    o.text("Topic", MessageKind.AgentTaskComplete.name())
+    let word: StrView = match status
+        Success => "Success"
+        Failed => "Failed"
+    o.text("FinalTaskStatus", word)
+    o.raw("IsRoutingFailure", "false")
+    o.text("AwsAccountId", "")
+    o.text("InstanceId", instance_id)
+    o.text("Output", output)
+    for unused in ["S3Bucket", "S3UrlSuffix", "CwlGroup", "CwlStream"]
+        o.text(unused, "")
+    o.number("RetryNumber", 0)
+    o.finish()
+
+# An `agent_job_ack` payload that refuses a Run Command job, as Amazon's
+# agent does where it does not support them. `job` is the `agent_job`
+# message. None when its date is past the year 9999.
+pub fn job_refused_body(job: @Message, job_id: StrView) -> Option<Vec<u8>>
+    let created: String = millis_time(job.created_ms)?
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("jobId", job_id)
+    o.text("acknowledgedMessageId", job.id.to_text().as_view())
+    o.text("createdDate", created.as_view())
+    o.text("statusCode", "51407")
+    o.text("errorMessage", "ContainerNotSupported")
+    Some(o.finish())
+
+# A HandshakeRequest payload: asks the person's client for a Port session.
+pub fn handshake_request_body() -> Vec<u8>
+    var properties: ObjectText = object_text(BODY_CAP)
+    properties.text("portNumber", SESSION_PORT)
+    var parameters: ObjectText = object_text(BODY_CAP)
+    parameters.text("SessionType", "Port")
+    parameters.raw("Properties", properties.finish().as_view())
+    var action: ObjectText = object_text(BODY_CAP)
+    action.text("ActionType", "SessionType")
+    action.raw("ActionParameters", parameters.finish().as_view())
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("AgentVersion", AGENT_VERSION)
+    o.key("RequestedClientActions")
+    o.out.push('[')
+    o.out.push_view(action.finish().as_view())
+    o.out.push(']')
+    o.finish()
+
+# A HandshakeComplete payload: the handshake took `took_ns`.
+pub fn handshake_complete_body(took_ns: i64) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.number("HandshakeTimeToComplete", took_ns)
+    o.text("CustomerMessage", "")
+    o.finish()
+
+# The body that asks for a control channel's token.
+pub fn create_control_channel_body(request_id: @MessageId) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("MessageSchemaVersion", MESSAGE_SCHEMA)
+    o.text("RequestId", request_id.to_text().as_view())
+    o.finish()
+
+# The body that asks for a data channel's token.
+pub fn create_data_channel_body(request_id: @MessageId, client_id: StrView) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("MessageSchemaVersion", MESSAGE_SCHEMA)
+    o.text("RequestId", request_id.to_text().as_view())
+    o.text("ClientId", client_id)
+    o.finish()
+
+# An object that will hold `token`, in a buffer it can't outgrow.
+fn object_with_token(token: StrView, others: i64) -> ObjectText
+    object_text(BODY_CAP + (token.len + others) * ESCAPED_WIDTH)
+
+# The first text on a control channel, which opens it. Holds the token.
+pub fn open_control_channel_body(request_id: @MessageId, token: StrView) -> SecretBytes
+    var o: ObjectText = object_with_token(token, 0)
+    o.raw("Cookie", "null")
+    o.text("MessageSchemaVersion", MESSAGE_SCHEMA)
+    o.text("RequestId", request_id.to_text().as_view())
+    o.text("TokenValue", token)
+    o.text("AgentVersion", AGENT_VERSION)
+    o.text("PlatformType", CHANNEL_PLATFORM)
+    SecretBytes.from_vec(o.finish())
+
+# The first text on a data channel, which opens it. Holds the token.
+pub fn open_data_channel_body(
+    request_id: @MessageId,
+    token: StrView,
+    instance_id: StrView,
+    client_id: StrView
+) -> SecretBytes
+    var o: ObjectText = object_with_token(token, instance_id.len + client_id.len)
+    o.text("MessageSchemaVersion", MESSAGE_SCHEMA)
+    o.text("RequestId", request_id.to_text().as_view())
+    o.text("TokenValue", token)
+    o.text("ClientInstanceId", instance_id)
+    o.text("ClientId", client_id)
+    SecretBytes.from_vec(o.finish())
+
+# What the instance says about itself.
+pub struct InstanceFacts
+    instance_id: StrView
+    computer_name: StrView
+    ip_address: StrView
+    availability_zone: StrView
+    platform_version: StrView
+
+# The body of `UpdateInstanceInformation`, which keeps the instance listed.
+pub fn instance_information_body(facts: @InstanceFacts) -> Vec<u8>
+    var o: ObjectText = object_text(BODY_CAP)
+    o.text("AgentName", AGENT_NAME)
+    o.text("AgentStatus", "Active")
+    o.text("AgentVersion", AGENT_VERSION)
+    o.text("AvailabilityZone", facts.availability_zone)
+    o.text("ComputerName", facts.computer_name)
+    o.text("IPAddress", facts.ip_address)
+    o.text("InstanceId", facts.instance_id)
+    o.text("PlatformName", PLATFORM_NAME)
+    o.text("PlatformType", INSTANCE_PLATFORM)
+    o.text("PlatformVersion", facts.platform_version)
+    o.text("SSMConnectionChannel", "ssmmessages")
+    o.finish()

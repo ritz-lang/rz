@@ -1,0 +1,240 @@
+# Host tests for the message format (lib/message.ritz).
+#
+# The frames come from Amazon's own AgentMessage.Serialize, run once at
+# amazon-ssm-agent 3f067584afc1: every one carries the id
+# dd01e56b-ff48-483e-a508-b5f073f31b16, made at 1503434274948 ms.
+
+import ritzlib.endian { endian_push_u32_be }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.hex { hex_decode, hex_encode }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ssmd.message
+
+const ID_TEXT: StrView = "dd01e56b-ff48-483e-a508-b5f073f31b16"
+const CREATED_MS: u64 = 1503434274948
+
+# input_stream_data, sequence 5, payload type Output.
+const INPUT: StrView = "00000074696e7075745f73747265616d5f64617461202020202020202020202020202020000000010000015e0baa788400000000000000050000000000000000a508b5f073f31b16dd01e56bff48483e9cb5233aeb19a87330c55ee87f82700b0d673042d78064421bf378eff16b028100000001000000155353482d322e302d4f70656e5353485f392e390d0a"
+# output_stream_data, sequence 0, SYN, payload type HandshakeRequest.
+const OUTPUT: StrView = "000000746f75747075745f73747265616d5f646174612020202020202020202020202020000000010000015e0baa788400000000000000000000000000000001a508b5f073f31b16dd01e56bff48483e44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a00000005000000027b7d"
+# A type that fills its field and every number at or near the end of its range.
+const EXTREME: StrView = "000000746162636465666768696a6b6c6d6e6f707172737475767778797a303132333435fffffffffffffffffffffffffffffffffffffffe8000000000000001a508b5f073f31b16dd01e56bff48483e06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8fffffffe0000000200ff"
+
+const HEADER_LEN_LOW_BYTE: i64 = 3
+const KIND_AT: i64 = 4
+const DIGEST_AT: i64 = 80
+const PAYLOAD_LEN_AT: i64 = 116
+const PAYLOAD_AT: i64 = 120
+
+[[test_helper]]
+fn bytes_of(hex: StrView) -> Vec<u8>
+    match hex_decode(hex)
+        Ok(b) => return b
+        Err(_) =>
+            assert false, "a vector is hex"
+    Vec<u8> {}
+
+# What decoding `frame` says is wrong with it, which the test expects.
+[[test_helper]]
+fn refusal(frame: [u8]) -> String
+    match decode_message(frame)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) => return e.describe()
+    String.new()
+
+[[test]]
+fn test_decode_reads_amazons_input_frame() -> i32
+    let frame: Vec<u8> = bytes_of(INPUT)
+    match decode_message(@frame)
+        Ok(m) =>
+            assert m.kind.name().eq("input_stream_data")
+            assert m.schema == 1
+            assert m.created_ms == CREATED_MS
+            assert m.sequence == 5
+            assert m.flags == 0
+            assert m.id.to_text().eq(ID_TEXT), "the halves are swapped on the wire"
+            assert m.payload_type == 1
+            assert m.payload.as_strview().eq("SSH-2.0-OpenSSH_9.9\r\n")
+        Err(_) =>
+            assert false, "a message"
+    0
+
+[[test]]
+fn test_decode_keeps_numbers_at_the_ends_of_their_ranges() -> i32
+    let frame: Vec<u8> = bytes_of(EXTREME)
+    match decode_message(@frame)
+        Ok(m) =>
+            match m.kind
+                Other(name) =>
+                    assert name.eq("abcdefghijklmnopqrstuvwxyz012345")
+                _ =>
+                    assert false, "a type this agent doesn't know"
+            assert m.schema == 4294967295
+            assert m.created_ms == 18446744073709551615
+            assert m.sequence == -2
+            assert m.flags == 9223372036854775809
+            assert m.payload_type == 4294967294
+        Err(_) =>
+            assert false, "a message"
+    0
+
+[[test]]
+fn test_encode_writes_what_amazon_writes() -> i32
+    for hex in [INPUT, OUTPUT, EXTREME]
+        let frame: Vec<u8> = bytes_of(hex)
+        match decode_message(@frame)
+            Ok(m) =>
+                match m.encode()
+                    Ok(again) =>
+                        assert hex_encode(@again).eq(hex)
+                    Err(_) =>
+                        assert false, "encodes"
+            Err(_) =>
+                assert false, "a message"
+    0
+
+[[test]]
+fn test_decode_refuses_every_truncation() -> i32
+    let frame: Vec<u8> = bytes_of(INPUT)
+    for n in 0..frame.len
+        match decode_message(frame[0..n])
+            Ok(_) =>
+                assert false, "a cut frame is refused"
+            Err(_) => pass
+    assert refusal(frame[0..119]).eq("a frame of 119 bytes")
+    assert refusal(frame[0..120]).eq("a payload length of 21 that is not the payload's")
+    0
+
+[[test]]
+fn test_decode_refuses_bytes_after_the_payload() -> i32
+    var frame: Vec<u8> = bytes_of(INPUT)
+    frame.push(0)
+    assert refusal(@frame).eq("a payload length of 21 that is not the payload's")
+    0
+
+[[test]]
+fn test_decode_refuses_lying_lengths() -> i32
+    var header: Vec<u8> = bytes_of(INPUT)
+    header.set(HEADER_LEN_LOW_BYTE, 115)
+    assert refusal(@header).eq("a header length of 115")
+    header.set(0, 255)
+    assert refusal(@header).eq("a header length of 4278190195"), "unsigned"
+    var payload: Vec<u8> = bytes_of(INPUT)
+    payload.set(PAYLOAD_LEN_AT + 3, 20)
+    assert refusal(@payload).eq("a payload length of 20 that is not the payload's")
+    payload.set(PAYLOAD_LEN_AT, 255)
+    assert refusal(@payload).eq("a payload of 4278190100 bytes"), "unsigned"
+    0
+
+[[test]]
+fn test_decode_refuses_a_payload_over_the_limit_that_is_all_there() -> i32
+    let filler: Vec<u8> = vec_zeroed<u8>(MAX_PAYLOAD + 1)
+    var frame: Vec<u8> = bytes_of(INPUT)
+    frame.truncate(PAYLOAD_LEN_AT)
+    endian_push_u32_be(@&frame, (MAX_PAYLOAD + 1) as u32)
+    frame.push_span(@filler)
+    assert refusal(@frame).eq("a payload of 262145 bytes")
+    0
+
+[[test]]
+fn test_decode_refuses_a_wrong_digest() -> i32
+    var payload: Vec<u8> = bytes_of(INPUT)
+    payload.set(PAYLOAD_AT, 'X')
+    assert refusal(@payload).eq("a payload that does not match its digest")
+    var digest: Vec<u8> = bytes_of(INPUT)
+    digest.set(PAYLOAD_LEN_AT - 5, 0)
+    assert refusal(@digest).eq("a payload that does not match its digest"), "its last byte counts"
+    0
+
+[[test]]
+fn test_decode_trims_nul_padding_and_refuses_a_type_that_is_not_text() -> i32
+    var frame: Vec<u8> = bytes_of(INPUT)
+    for i in (KIND_AT + 17)..(KIND_AT + 32)
+        frame.set(i, 0)
+    match decode_message(@frame)
+        Ok(m) =>
+            assert m.kind.name().eq("input_stream_data")
+        Err(_) =>
+            assert false, "NUL padding is padding"
+    frame.set(KIND_AT + 5, '\n')
+    assert refusal(@frame).eq("no message type"), "a control byte"
+    for i in KIND_AT..(KIND_AT + 32)
+        frame.set(i, ' ')
+    assert refusal(@frame).eq("no message type"), "all padding"
+    0
+
+fn stamp() -> Stamp
+    Stamp { id: MessageId { bytes: [7; 16] }, created_ms: CREATED_MS }
+
+[[test]]
+fn test_decode_takes_a_frame_with_no_payload() -> i32
+    # Amazon's writer can't make one; the service might.
+    var frame: Vec<u8> = bytes_of(INPUT)
+    frame.truncate(PAYLOAD_LEN_AT)
+    let digest: Vec<u8> = bytes_of("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    for i in 0..digest.len
+        frame.set(DIGEST_AT + i, digest[i])
+    endian_push_u32_be(@&frame, 0)
+    match decode_message(@frame)
+        Ok(m) =>
+            assert m.payload.len == 0
+        Err(_) =>
+            assert false, "a message"
+    0
+
+# Why `m` can't be written, which the test expects.
+[[test_helper]]
+fn unwritable(m: Message) -> EncodeError
+    match m.encode()
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) => return e
+    EncodeError.EmptyPayload
+
+[[test]]
+fn test_encode_refuses_an_empty_payload() -> i32
+    match unwritable(Message.plain(MessageKind.Acknowledge, stamp(), 0, ""))
+        EmptyPayload => pass
+        _ =>
+            assert false, "empty"
+    0
+
+[[test]]
+fn test_encode_refuses_a_payload_over_the_limit() -> i32
+    let big: Vec<u8> = vec_zeroed<u8>(MAX_PAYLOAD + 1)
+    match unwritable(Message.plain(MessageKind.Acknowledge, stamp(), 0, @big))
+        PayloadTooBig(n) =>
+            assert n == MAX_PAYLOAD + 1
+        _ =>
+            assert false, "too big"
+    0
+
+[[test]]
+fn test_encode_refuses_a_type_that_does_not_fit_its_field() -> i32
+    let kind: MessageKind = MessageKind.Other("abcdefghijklmnopqrstuvwxyz0123456")
+    match unwritable(Message.plain(kind, stamp(), 0, "x"))
+        KindTooLong(n) =>
+            assert n == 33
+        _ =>
+            assert false, "too long"
+    0
+
+[[test]]
+fn test_every_known_kind_survives_its_name() -> i32
+    for name in ["input_stream_data", "output_stream_data", "acknowledge", "agent_session_state", "pause_publication", "start_publication", "channel_closed", "interactive_shell", "agent_task_complete", "agent_task_acknowledge", "agent_job", "agent_job_ack"]
+        let kind: MessageKind = MessageKind.of(name)
+        assert kind.name().eq(name)
+        match kind
+            Other(_) =>
+                assert false, "known"
+            _ => pass
+    0
+
+[[test]]
+fn test_from_random_marks_a_version_4_uuid() -> i32
+    assert MessageId.from_random([255; 16]).to_text().eq("ffffffff-ffff-4fff-bfff-ffffffffffff")
+    assert MessageId.from_random([0; 16]).to_text().eq("00000000-0000-4000-8000-000000000000")
+    0

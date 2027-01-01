@@ -1,0 +1,157 @@
+# body_read: the JSON this agent is sent.
+#
+# A member is found whatever the case of its name, as Amazon's reader finds
+# it: `Host` is `host`. One given twice is refused, so no two readers can
+# take different values from one body. Anything after the object is ignored.
+
+import ritzlib.ascii { ascii_is_alnum, ascii_is_print }
+import ritzlib.json
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const SESSION_ID_MARKS: StrView = "-_.,=+@"
+const MAX_SESSION_ID: i64 = 128
+const MAX_NAME: i64 = 2048          # an IAM ARN's limit, and ample for a job id
+const ACTION_DONE: i64 = 1          # the client did what the handshake asked
+
+# Why a body can't be used.
+pub enum BodyError
+    NotJson(JsonError)
+    NotAnObject
+    Missing(StrView)            # the member's name
+    Invalid(StrView)            # given twice, of another type, or out of its bounds
+
+impl BodyError
+    # What was wrong, for a log line. Names a member, never its value.
+    pub fn describe(self: BodyError) -> String
+        var out: String = string_new()
+        match self
+            NotJson(e) => format_into(@&out, "not JSON: {e.message()}")
+            NotAnObject => format_into(@&out, "not a JSON object")
+            Missing(name) => format_into(@&out, "no {name}")
+            Invalid(name) => format_into(@&out, "{name} is not valid")
+        out
+
+fn parse_object(payload: StrView) -> Result<Json, BodyError>
+    let root: Json = match json_parse(payload)
+        Ok(j) => j
+        Err(e) => return Err(BodyError.NotJson(e))
+    if root.is_object() then Ok(root) else Err(BodyError.NotAnObject)
+
+# The member `name` of `object`; None when it is absent, null, or `object`
+# is no object.
+pub fn member_of(object: @Json, name: StrView) -> Result<Option<@Json>, BodyError>
+    var found: Option<@Json> = None
+    let members: [JsonMember] = object.members()
+    for i in 0..members.len
+        if members[i].key.as_view().eq_ignore_ascii_case(name)
+            if found.is_some()
+                return Err(BodyError.Invalid(name))
+            found = Some(@members[i].value)
+    match found
+        Some(v) => if v.is_null() then Ok(None) else Ok(found)
+        None => Ok(None)
+
+# The text of member `name`, borrowed from `object`; None as `member_of`.
+pub fn text_of(object: @Json, name: StrView) -> Result<Option<StrView>, BodyError>
+    match member_of(object, name)?
+        Some(v) =>
+            match v.get_string()
+                Some(text) => Ok(Some(text))
+                None => Err(BodyError.Invalid(name))
+        None => Ok(None)
+
+fn required_text(object: @Json, name: StrView) -> Result<StrView, BodyError>
+    match text_of(object, name)?
+        Some(text) => Ok(text)
+        None => Err(BodyError.Missing(name))
+
+# True when `text` is 1 to MAX_NAME printable ASCII characters, so that it
+# can go in a log line. IAM's names have no others.
+fn is_plain(text: StrView) -> bool
+    for b in text
+        if not ascii_is_print(b)
+            return false
+    0 < text.len <= MAX_NAME
+
+fn is_session_id_byte(b: u8) -> bool
+    ascii_is_alnum(b) or SESSION_ID_MARKS.find_byte(b) < SESSION_ID_MARKS.len
+
+# A session id goes into a URL's path, so only IAM's name characters pass.
+fn session_id_of(object: @Json) -> Result<String, BodyError>
+    let id: StrView = required_text(object, "SessionId")?
+    for b in id
+        if not is_session_id_byte(b)
+            return Err(BodyError.Invalid("SessionId"))
+    if id.is_empty() or id.len > MAX_SESSION_ID or id.eq(".") or id.eq("..")
+        return Err(BodyError.Invalid("SessionId"))
+    Ok(string_from(id))
+
+# A session someone asked for.
+pub struct SessionRequest
+    session_id: String
+    owner: Option<String>       # the IAM principal, when the service names it
+    task: Json                  # the whole request: `DocumentContent`, `Parameters`
+
+# An `interactive_shell` payload. The request is JSON inside a JSON string.
+pub fn parse_session_request(payload: StrView) -> Result<SessionRequest, BodyError>
+    let envelope: Json = parse_object(payload)?
+    let task: Json = parse_object(required_text(@envelope, "Content")?)?
+    let session_id: String = session_id_of(@task)?
+    let owner: Option<String> = match text_of(@task, "SessionOwner")?
+        Some(name) =>
+            if not is_plain(name)
+                return Err(BodyError.Invalid("SessionOwner"))
+            Some(string_from(name))
+        None => None
+    Ok(SessionRequest { session_id: session_id, owner: owner, task: task })
+
+# The id in an `agent_job` payload, which its refusal names.
+pub fn parse_job_id(payload: StrView) -> Result<String, BodyError>
+    let job: Json = parse_object(payload)?
+    let id: StrView = required_text(@job, "JobId")?
+    if is_plain(id) then Ok(string_from(id)) else Err(BodyError.Invalid("JobId"))
+
+# The sequence number an `acknowledge` payload acknowledges.
+pub fn parse_acknowledged(payload: StrView) -> Result<i64, BodyError>
+    let name: StrView = "AcknowledgedMessageSequenceNumber"
+    let body: Json = parse_object(payload)?
+    match member_of(@body, name)?
+        Some(v) =>
+            match v.get_number()
+                Some(n) => if n < 0 then Err(BodyError.Invalid(name)) else Ok(n)
+                None => Err(BodyError.Invalid(name))
+        None => Err(BodyError.Missing(name))
+
+# The session a `channel_closed` payload ends.
+pub fn parse_channel_closed(payload: StrView) -> Result<String, BodyError>
+    let body: Json = parse_object(payload)?
+    session_id_of(@body)
+
+# The client's answer to a handshake.
+pub enum HandshakeAnswer
+    Ready
+    Refused                     # it could not do what was asked
+
+# A HandshakeResponse payload.
+pub fn parse_handshake_response(payload: StrView) -> Result<HandshakeAnswer, BodyError>
+    let name: StrView = "ProcessedClientActions"
+    let body: Json = parse_object(payload)?
+    let actions: @Json = match member_of(@body, name)?
+        Some(a) => a
+        None => return Err(BodyError.Missing(name))
+    if actions.array_len() == 0
+        return Err(BodyError.Invalid(name))
+    let items: [Json] = actions.items()
+    for i in 0..items.len
+        let status: i64 = match member_of(@items[i], "ActionStatus")?
+            Some(v) =>
+                match v.get_number()
+                    Some(n) => n
+                    None => return Err(BodyError.Invalid("ActionStatus"))
+            None => return Err(BodyError.Missing("ActionStatus"))
+        if status != ACTION_DONE
+            return Ok(HandshakeAnswer.Refused)
+    Ok(HandshakeAnswer.Ready)

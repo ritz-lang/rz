@@ -1,0 +1,143 @@
+# Host tests for request signing (lib/sigv4.ritz).
+
+import ritzlib.datetime { UtcDateTime }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ssmd.sigv4
+import test.support.sigv4_suite { SIG_CASES, SigCase }
+
+fn suite_time() -> UtcDateTime
+    UtcDateTime { year: 2015, month: 8, day: 30, hour: 12, minute: 36, second: 0, nanos: 0 }
+
+fn suite_keys() -> AwsKeys
+    AwsKeys {
+        access_key_id: "AKIDEXAMPLE", secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        session_token: None
+    }
+
+fn suite_scope() -> Scope
+    Scope { region: "us-east-1", service: "service" }
+
+const HOST_ONLY: [1]Header = [Header { name: "Host", value: "example.amazonaws.com" }]
+
+fn get_root() -> Request
+    Request { method: "GET", path: "/", query: "", headers: @HOST_ONLY, body: "" }
+
+# What signing says is wrong, which the test expects.
+[[test_helper]]
+fn refusal(request: Request, keys: AwsKeys, scope: Scope, now: UtcDateTime) -> String
+    match sign_request(@request, @keys, @scope, @now)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) => return e.describe()
+    String.new()
+
+[[test]]
+fn test_sign_request_matches_awss_published_examples() -> i32
+    for c in SIG_CASES
+        var headers: Vec<Header> = vec_new<Header>()
+        for h in c.headers
+            if not h.name.is_empty()
+                headers.push(h)
+        var keys: AwsKeys = suite_keys()
+        if not c.token.is_empty()
+            keys.session_token = Some(c.token)
+        let request = Request {
+            method: c.method, path: c.path, query: c.query, headers: @headers, body: c.body.as_bytes()
+        }
+        let scope: Scope = suite_scope()
+        let now: UtcDateTime = suite_time()
+        match sign_request(@request, @keys, @scope, @now)
+            Ok(s) =>
+                assert s.authorization.eq(c.authorization)
+                assert s.amz_date.eq("20150830T123600Z")
+            Err(_) =>
+                assert false, "every example signs"
+    0
+
+# The refusal of `request`, signed with the suite's keys, scope and time.
+[[test_helper]]
+fn request_refusal(request: Request) -> String
+    refusal(request, suite_keys(), suite_scope(), suite_time())
+
+[[test]]
+fn test_sign_request_refuses_a_bad_request_line() -> i32
+    var r: Request = get_root()
+    r.method = "GET /x"
+    assert request_refusal(r).eq("the method is not valid")
+    r.method = ""
+    assert request_refusal(r).eq("the method is not valid")
+    r = get_root()
+    for path in ["", "v1", "/v1?a=b", "/v1#f", "/v1\r\nX: y"]
+        r.path = path
+        assert request_refusal(r).eq("the path is not valid")
+    r = get_root()
+    for query in ["a=%", "a=%2", "%zz=1"]
+        r.query = query
+        assert request_refusal(r).eq("the query is not valid")
+    0
+
+[[test_helper]]
+fn header_refusal(name: StrView, value: StrView) -> String
+    let headers: [2]Header = [HOST_ONLY[0], Header { name: name, value: value }]
+    var r: Request = get_root()
+    r.headers = @headers
+    request_refusal(r)
+
+[[test]]
+fn test_sign_request_refuses_headers_it_can_not_send_or_sign() -> i32
+    assert header_refusal("X-A", "1\r\nX-B: 2").eq("the header X-A is not valid"), "a second header"
+    assert header_refusal("X A", "1").eq("the header X A is not valid")
+    assert header_refusal("", "1").eq("the header  is not valid")
+    assert header_refusal("X-Amz-Date", "20150830T123600Z").eq("the header X-Amz-Date is the signer's to add")
+    assert header_refusal("x-amz-security-token", "t").eq("the header x-amz-security-token is the signer's to add")
+    var r: Request = get_root()
+    let none: [1]Header = [Header { name: "Content-Type", value: "application/json" }]
+    r.headers = @none
+    assert request_refusal(r).eq("no Host header")
+    0
+
+[[test]]
+fn test_sign_request_refuses_bad_keys_scope_and_time_without_naming_the_key() -> i32
+    var keys: AwsKeys = suite_keys()
+    keys.secret_access_key = ""
+    assert refusal(get_root(), keys, suite_scope(), suite_time()).eq("the credentials are not valid")
+    keys = suite_keys()
+    keys.session_token = Some("tok\nen")
+    assert refusal(get_root(), keys, suite_scope(), suite_time()).eq("the credentials are not valid")
+    keys = suite_keys()
+    keys.access_key_id = "AKID/EXAMPLE"
+    assert refusal(get_root(), keys, suite_scope(), suite_time()).eq("the credentials are not valid")
+    assert refusal(get_root(), suite_keys(), Scope { region: "us/east", service: "s" }, suite_time()).eq("the region or service is not valid")
+    assert refusal(get_root(), suite_keys(), Scope { region: "us-east-1", service: "" }, suite_time()).eq("the region or service is not valid")
+    var now: UtcDateTime = suite_time()
+    now.month = 13
+    assert refusal(get_root(), suite_keys(), suite_scope(), now).eq("the time is not valid")
+    now = suite_time()
+    now.year = 10000
+    assert refusal(get_root(), suite_keys(), suite_scope(), now).eq("the time is not valid")
+    0
+
+[[test_helper]]
+fn authorization_of(request: Request) -> String
+    let keys: AwsKeys = suite_keys()
+    let scope: Scope = suite_scope()
+    let now: UtcDateTime = suite_time()
+    match sign_request(@request, @keys, @scope, @now)
+        Ok(s) => return s.authorization
+        Err(_) =>
+            assert false, "signs"
+    String.new()
+
+# The control channel's upgrade, its session id one IAM allows an `@` in.
+# The signature is from aws-sdk-go-v2's signer, as amazon-ssm-agent vendors it.
+[[test]]
+fn test_sign_request_encodes_an_encoded_path_again() -> i32
+    var r: Request = get_root()
+    r.path = "/v1/data-channel/a%40b@c-0abc"
+    r.query = "role=publish_subscribe&stream=input&flag"
+    assert authorization_of(r).as_view().ends_with("Signature=456c3f7495aa12eac5885b8d70104a01c3d30dc747f258a4f839a06fc2baa3a9")
+    0

@@ -1,0 +1,139 @@
+# Host tests for the JSON bodies (lib/body_write.ritz, lib/body_read.ritz)
+# and the times in them (lib/timestamp.ritz).
+#
+# What is written is compared with Go's json.Marshal of Amazon's own
+# structures, run once at amazon-ssm-agent 3f067584afc1.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ssmd.body_read
+import ssmd.body_write
+import ssmd.message
+import ssmd.timestamp { millis_time }
+
+const AMAZON_ID: [16]u8 = [0xdd, 0x01, 0xe5, 0x6b, 0xff, 0x48, 0x48, 0x3e, 0xa5, 0x08, 0xb5, 0xf0, 0x73, 0xf3, 0x1b, 0x16]
+
+fn amazon_id() -> MessageId
+    MessageId { bytes: AMAZON_ID }
+
+fn message_made_at(created_ms: u64) -> Message
+    Message.plain(MessageKind.AgentJob, Stamp { id: amazon_id(), created_ms: created_ms }, 0, "x")
+
+[[test]]
+fn test_the_stream_bodies_are_amazons() -> i32
+    var m: Message = message_made_at(0)
+    m.kind = MessageKind.InputStreamData
+    m.sequence = 5
+    assert acknowledge_body(@m).as_view().eq("{\"AcknowledgedMessageType\":\"input_stream_data\",\"AcknowledgedMessageId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"AcknowledgedMessageSequenceNumber\":5,\"IsSequentialMessage\":true}")
+    assert session_state_body(SessionState.Connected, "aaron-0abc").as_view().eq("{\"SchemaVersion\":1,\"SessionState\":\"Connected\",\"SessionId\":\"aaron-0abc\"}")
+    assert session_state_body(SessionState.Terminating, "a").as_view().contains("\"SessionState\":\"Terminating\"")
+    assert handshake_request_body().as_view().eq("{\"AgentVersion\":\"3.3.0.0\",\"RequestedClientActions\":[{\"ActionType\":\"SessionType\",\"ActionParameters\":{\"SessionType\":\"Port\",\"Properties\":{\"portNumber\":\"22\"}}}]}")
+    assert handshake_complete_body(1500000000).as_view().eq("{\"HandshakeTimeToComplete\":1500000000,\"CustomerMessage\":\"\"}")
+    0
+
+[[test]]
+fn test_the_control_bodies_are_amazons() -> i32
+    assert task_complete_body("aaron-0abc", "i-0123", TaskStatus.Failed, "only port 22").as_view().eq("{\"SchemaVersion\":1,\"TaskId\":\"aaron-0abc\",\"Topic\":\"agent_task_complete\",\"FinalTaskStatus\":\"Failed\",\"IsRoutingFailure\":false,\"AwsAccountId\":\"\",\"InstanceId\":\"i-0123\",\"Output\":\"only port 22\",\"S3Bucket\":\"\",\"S3UrlSuffix\":\"\",\"CwlGroup\":\"\",\"CwlStream\":\"\",\"RetryNumber\":0}")
+    assert task_complete_body("a", "i", TaskStatus.Success, "").as_view().contains("\"FinalTaskStatus\":\"Success\"")
+    let job: Message = message_made_at(1503434274948)
+    match job_refused_body(@job, "job-1")
+        Some(body) =>
+            assert body.as_view().eq("{\"jobId\":\"job-1\",\"acknowledgedMessageId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"createdDate\":\"2017-08-22T20:37:54.948Z\",\"statusCode\":\"51407\",\"errorMessage\":\"ContainerNotSupported\"}")
+        None =>
+            assert false, "a date"
+    let never: Message = message_made_at(18446744073709551615)
+    assert job_refused_body(@never, "job-1").is_none(), "no such date"
+    0
+
+[[test]]
+fn test_the_channel_bodies_are_amazons() -> i32
+    let request_id: MessageId = amazon_id()
+    assert create_control_channel_body(@request_id).as_view().eq("{\"MessageSchemaVersion\":\"1.0\",\"RequestId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\"}")
+    assert create_data_channel_body(@request_id, "c-1").as_view().eq("{\"MessageSchemaVersion\":\"1.0\",\"RequestId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"ClientId\":\"c-1\"}")
+    assert open_control_channel_body(@request_id, "tok+/=").view().as_strview().eq("{\"Cookie\":null,\"MessageSchemaVersion\":\"1.0\",\"RequestId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"TokenValue\":\"tok+/=\",\"AgentVersion\":\"3.3.0.0\",\"PlatformType\":\"linux\"}")
+    assert open_data_channel_body(@request_id, "tok+/=", "i-0123", "c-1").view().as_strview().eq("{\"MessageSchemaVersion\":\"1.0\",\"RequestId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"TokenValue\":\"tok+/=\",\"ClientInstanceId\":\"i-0123\",\"ClientId\":\"c-1\"}")
+    0
+
+[[test]]
+fn test_instance_information_names_the_instance_and_escapes_text() -> i32
+    let facts = InstanceFacts {
+        instance_id: "i-0123", computer_name: "a\"b", ip_address: "10.0.0.1",
+        availability_zone: "us-east-1a", platform_version: "1.1"
+    }
+    assert instance_information_body(@facts).as_view().eq("{\"AgentName\":\"amazon-ssm-agent\",\"AgentStatus\":\"Active\",\"AgentVersion\":\"3.3.0.0\",\"AvailabilityZone\":\"us-east-1a\",\"ComputerName\":\"a\\\"b\",\"IPAddress\":\"10.0.0.1\",\"InstanceId\":\"i-0123\",\"PlatformName\":\"Indium\",\"PlatformType\":\"Linux\",\"PlatformVersion\":\"1.1\",\"SSMConnectionChannel\":\"ssmmessages\"}")
+    0
+
+[[test]]
+fn test_millis_time_covers_1970_to_9999() -> i32
+    assert millis_time(0).unwrap_or(string_from("none")).eq("1970-01-01T00:00:00.000Z")
+    assert millis_time(253402300799999).unwrap_or(string_from("none")).eq("9999-12-31T23:59:59.999Z")
+    assert millis_time(253402300800000).is_none()
+    0
+
+# The number acknowledged, or what is wrong with `body`.
+fn acknowledged(body: StrView) -> String
+    match parse_acknowledged(body)
+        Ok(n) => string_from_i64(n)
+        Err(e) => e.describe()
+
+[[test]]
+fn test_parse_acknowledged_reads_the_sequence_number() -> i32
+    assert acknowledged("{\"AcknowledgedMessageType\":\"input_stream_data\",\"AcknowledgedMessageId\":\"dd01e56b-ff48-483e-a508-b5f073f31b16\",\"AcknowledgedMessageSequenceNumber\":5,\"IsSequentialMessage\":true}").eq("5")
+    assert acknowledged("{\"AcknowledgedMessageSequenceNumber\":-1}").eq("AcknowledgedMessageSequenceNumber is not valid")
+    assert acknowledged("{\"AcknowledgedMessageSequenceNumber\":\"5\"}").eq("AcknowledgedMessageSequenceNumber is not valid")
+    assert acknowledged("{}").eq("no AcknowledgedMessageSequenceNumber")
+    assert acknowledged("[5]").eq("not a JSON object")
+    assert acknowledged("{\"a").as_view().starts_with("not JSON: ")
+    0
+
+# The session closed, or what is wrong with `body`.
+fn closed(body: StrView) -> String
+    match parse_channel_closed(body)
+        Ok(session) => session
+        Err(e) => e.describe()
+
+[[test]]
+fn test_parse_channel_closed_names_the_session() -> i32
+    assert closed("{\"MessageType\":\"channel_closed\",\"SessionId\":\"first.last@corp-0abc\"}").eq("first.last@corp-0abc")
+    assert closed("{\"SessionId\":\"../x\"}").eq("SessionId is not valid")
+    var long: String = string_from("{\"SessionId\":\"")
+    for _ in 0..129
+        long.push('a')
+    long.push_str("\"}")
+    assert closed(long.as_view()).eq("SessionId is not valid")
+    0
+
+# `parse_job_id`'s id, or what is wrong with `body`.
+fn job_of(body: StrView) -> String
+    match parse_job_id(body)
+        Ok(job) => job
+        Err(e) => e.describe()
+
+[[test]]
+fn test_parse_job_id_wants_plain_text() -> i32
+    assert job_of("{\"JobId\":\"aws.ssm.1.i-0123\"}").eq("aws.ssm.1.i-0123")
+    assert job_of("{\"JobId\":\"a\\nb\"}").eq("JobId is not valid")
+    assert job_of("{\"JobId\":\"\"}").eq("JobId is not valid")
+    assert job_of("{\"JobId\":null}").eq("no JobId")
+    0
+
+fn answer(body: StrView) -> String
+    match parse_handshake_response(body)
+        Ok(a) =>
+            match a
+                Ready => string_from("ready")
+                Refused => string_from("refused")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_parse_handshake_response_wants_every_action_done() -> i32
+    assert answer("{\"ClientVersion\":\"1.2.0.0\",\"ProcessedClientActions\":[{\"ActionType\":\"SessionType\",\"ActionStatus\":1,\"ActionResult\":null,\"Error\":\"\"}],\"Errors\":null}").eq("ready")
+    assert answer("{\"ProcessedClientActions\":[{\"ActionStatus\":1},{\"ActionStatus\":3}]}").eq("refused")
+    assert answer("{\"ProcessedClientActions\":[]}").eq("ProcessedClientActions is not valid")
+    assert answer("{\"ProcessedClientActions\":[1]}").eq("no ActionStatus")
+    assert answer("{\"ProcessedClientActions\":[{\"ActionStatus\":\"1\"}]}").eq("ActionStatus is not valid")
+    assert answer("{}").eq("no ProcessedClientActions")
+    0

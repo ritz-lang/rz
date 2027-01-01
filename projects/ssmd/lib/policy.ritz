@@ -1,0 +1,234 @@
+# policy: what the control channel may ask this machine to do.
+#
+# A session may carry ssh to this machine's sshd, and nothing else
+# (projects/indium/docs/SESSION_MANAGER.md, section 6.3). Whatever is not
+# recognised is refused.
+
+import ritzlib.ascii { ascii_is_alnum, ascii_is_graphic }
+import ritzlib.json
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssmd.body_read
+import ssmd.message { Message, MessageKind }
+
+# How many sessions run at once.
+pub const MAX_SESSIONS: i64 = 4
+
+const PORT_SESSION: StrView = "Port"
+const SSH_PORT: StrView = "22"
+const LOCAL_FORWARDING: StrView = "LocalPortForwarding"
+const MAX_SHOWN: i64 = 64       # of a value from the network, in a reason
+
+# Why a request is refused. Text from the request is cut to MAX_SHOWN
+# printable characters.
+pub enum Reason
+    NotARequest                 # a message that asks for nothing
+    RunCommand
+    Unreadable(BodyError)
+    SessionType(String)
+    OtherPort(String)
+    NoPort
+    OtherHost(String)
+    PortForwarding
+    UnknownForwarding(String)   # a `type` with a framing of its own, perhaps
+    ParameterStore
+    Unresolved(StrView)         # the property with a parameter that has no value
+    TooManySessions
+
+impl Reason
+    # The reason in words, for the log and for AWS.
+    pub fn describe(self: @Reason) -> String
+        var out: String = string_new()
+        match *self
+            NotARequest => format_into(@&out, "the message asks for nothing")
+            RunCommand => format_into(@&out, "Run Command is not supported")
+            Unreadable(e) =>
+                format_into(@&out, "the request is not readable: {e.describe().as_view()}")
+            SessionType(t) =>
+                format_into(@&out, "only ssh sessions are supported, not {t.as_view()}")
+            OtherPort(p) => format_into(@&out, "only port 22 is reachable, not {p.as_view()}")
+            NoPort => format_into(@&out, "the request names no port")
+            OtherHost(h) =>
+                format_into(@&out, "forwarding to another host is not supported: {h.as_view()}")
+            PortForwarding => format_into(@&out, "port forwarding is not supported, only ssh")
+            UnknownForwarding(t) =>
+                format_into(@&out, "the forwarding type {t.as_view()} is not supported")
+            ParameterStore => format_into(@&out, "Parameter Store values are not looked up")
+            Unresolved(name) => format_into(@&out, "{name} names a parameter with no value")
+            TooManySessions => format_into(@&out, "{MAX_SESSIONS} sessions are open already")
+        out
+
+# What a refused message was about, which its answer names.
+pub enum Subject
+    Session(String)             # a session id: answer with agent_task_complete
+    Job(String)                 # a job id: answer with agent_job_ack
+    Unknown                     # nothing to answer to
+
+pub struct Refusal
+    subject: Subject
+    reason: Reason
+
+# A session to connect to sshd.
+pub struct SshSession
+    session_id: String
+    owner: Option<String>       # the IAM principal, for the log and the throttle only
+
+pub enum Decision
+    Accept(SshSession)
+    Refuse(Refusal)
+
+# What to do about a control channel message while `open_sessions` run.
+pub fn decide(message: @Message, open_sessions: i64) -> Decision
+    match message.kind
+        InteractiveShell => decide_session(message.payload.as_strview(), open_sessions)
+        AgentJob => refuse_job(message.payload.as_strview())
+        InputStreamData | OutputStreamData | Acknowledge | AgentSessionState => not_a_request()
+        PausePublication | StartPublication | ChannelClosed => not_a_request()
+        AgentTaskComplete | AgentTaskAcknowledge | AgentJobAck | Other => not_a_request()
+
+fn refuse(subject: Subject, reason: Reason) -> Decision
+    Decision.Refuse(Refusal { subject: subject, reason: reason })
+
+fn not_a_request() -> Decision
+    refuse(Subject.Unknown, Reason.NotARequest)
+
+fn refuse_job(payload: StrView) -> Decision
+    let subject: Subject = match parse_job_id(payload)
+        Ok(id) => Subject.Job(id)
+        Err(_) => Subject.Unknown       # refused either way; only the answer is lost
+    refuse(subject, Reason.RunCommand)
+
+fn decide_session(payload: StrView, open_sessions: i64) -> Decision
+    let request: SessionRequest = match parse_session_request(payload)
+        Ok(r) => r
+        Err(e) => return refuse(Subject.Unknown, Reason.Unreadable(e))
+    match check_task(@request.task)
+        Ok(_) => pass
+        Err(reason) => return refuse(Subject.Session(request.session_id), reason)
+    if open_sessions >= MAX_SESSIONS
+        return refuse(Subject.Session(request.session_id), Reason.TooManySessions)
+    Decision.Accept(SshSession { session_id: request.session_id, owner: request.owner })
+
+# Ok when the request is for ssh to this machine.
+fn check_task(task: @Json) -> Result<(), Reason>
+    if names_parameter_store(task)
+        return Err(Reason.ParameterStore)
+    let document: @Json = member(task, "DocumentContent")?
+    let session_type: StrView = match text_of(document, "sessionType")
+        Ok(t) => t.unwrap_or("")
+        Err(e) => return Err(Reason.Unreadable(e))
+    if not session_type.eq(PORT_SESSION)
+        return Err(Reason.SessionType(shown(session_type)))
+    let properties: @Json = member(document, "properties")?
+    let host: StrView = property(task, document, properties, "host")?
+    if not host.is_empty()
+        return Err(Reason.OtherHost(shown(host)))
+    let forwarding: StrView = property(task, document, properties, "type")?
+    if forwarding.eq(LOCAL_FORWARDING)
+        return Err(Reason.PortForwarding)
+    if not forwarding.is_empty()
+        return Err(Reason.UnknownForwarding(shown(forwarding)))
+    let port: StrView = property(task, document, properties, "portNumber")?
+    if port.is_empty()
+        return Err(Reason.NoPort)
+    if port.eq(SSH_PORT) then Ok(()) else Err(Reason.OtherPort(shown(port)))
+
+fn member(object: @Json, name: StrView) -> Result<@Json, Reason>
+    match needed(object, name)
+        Ok(v) => Ok(v)
+        Err(e) => Err(Reason.Unreadable(e))
+
+# A property's text with its parameter filled in; "" when it has none.
+# Amazon's documents write `{{ name }}` as a whole value, and only that form
+# is filled in.
+fn property(
+    task: @Json,
+    document: @Json,
+    properties: @Json,
+    name: StrView
+) -> Result<StrView, Reason>
+    let written: StrView = match text_of(properties, name)
+        Ok(t) => t.unwrap_or("")
+        Err(e) => return Err(Reason.Unreadable(e))
+    if not written.contains("\{\{")
+        return Ok(written)
+    let parameter: StrView = match parameter_name(written)
+        Some(p) => p
+        None => return Err(Reason.Unresolved(name))
+    match parameter_value(task, document, parameter)
+        Ok(value) => if value.contains("\{\{") then Err(Reason.Unresolved(name)) else Ok(value)
+        Err(_) => Err(Reason.Unresolved(name))
+
+# `name` of `{{ name }}`.
+fn parameter_name(written: StrView) -> Option<StrView>
+    if written.len < 4 or not written.starts_with("\{\{") or not written.ends_with("\}\}")
+        return None
+    let name: StrView = written.slice(2, written.len - 2).trim()
+    for b in name
+        if not ascii_is_alnum(b)
+            return None
+    if name.is_empty() then None else Some(name)
+
+# A parameter's value: the caller's, or the document's default when the
+# caller gave none. One given twice, or that is not one text, has no value.
+fn parameter_value(task: @Json, document: @Json, name: StrView) -> Result<StrView, BodyError>
+    match member_of(task, "Parameters")?
+        Some(given) =>
+            match member_of(given, name)?
+                Some(value) => return one_text(value, name)
+                None => pass
+        None => pass
+    let definition: @Json = needed(needed(document, "parameters")?, name)?
+    one_text(needed(definition, "default")?, name)
+
+fn needed(object: @Json, name: StrView) -> Result<@Json, BodyError>
+    match member_of(object, name)?
+        Some(v) => Ok(v)
+        None => Err(BodyError.Missing(name))
+
+# A text, or the only text of a list: StartSession takes lists.
+fn one_text(value: @Json, name: StrView) -> Result<StrView, BodyError>
+    let items: [Json] = value.items()
+    let only: @Json = if items.len == 1 then @items[0] else value
+    match only.get_string()
+        Some(text) => Ok(text)
+        None => Err(BodyError.Invalid(name))
+
+# True when any text in `value` has `{{ssm:` or `{{ssm-secure:` in it.
+# ritzlib.json bounds how deep this goes.
+fn names_parameter_store(value: @Json) -> bool
+    match value.get_string()
+        Some(text) => return is_store_reference(text)
+        None => pass
+    let items: [Json] = value.items()
+    for i in 0..items.len
+        if names_parameter_store(@items[i])
+            return true
+    let members: [JsonMember] = value.members()
+    for i in 0..members.len
+        if names_parameter_store(@members[i].value)
+            return true
+    false
+
+fn is_store_reference(text: StrView) -> bool
+    var left: StrView = text
+    loop
+        let open: i64 = left.find("\{\{")
+        if open >= left.len
+            return false
+        left = left.skip(open + 2)
+        let name: StrView = left.trim_start()
+        if name.starts_with("ssm:") or name.starts_with("ssm-secure:")
+            return true
+
+# `text` fit for a log line.
+fn shown(text: StrView) -> String
+    if text.is_empty()
+        return string_from("an unnamed one")
+    var out: String = string_new()
+    for b in text.take(MAX_SHOWN)
+        out.push(if ascii_is_graphic(b) then b else '?')
+    out

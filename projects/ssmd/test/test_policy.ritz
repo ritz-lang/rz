@@ -1,0 +1,203 @@
+# Host tests for what the control channel may ask (lib/policy.ritz): each
+# row of projects/indium/docs/SESSION_MANAGER.md, section 6.3.
+
+import ritzlib.gvec { Vec }
+import ritzlib.json
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ssmd.message
+import ssmd.policy
+
+# What AWS-StartSSHSession asks for, as the agent is sent it.
+const SSH_PARAMETERS: StrView = "{\"portNumber\":\"22\"}"
+const SSH_PROPERTIES: StrView = "{\"portNumber\":\"\{\{ portNumber \}\}\"}"
+const SSH_DEFINITIONS: StrView = "{\"portNumber\":{\"type\":\"String\",\"default\":\"22\"}}"
+
+fn message_of(kind: MessageKind, payload: [u8]) -> Message
+    Message.plain(kind, Stamp { id: MessageId { bytes: [1; 16] }, created_ms: 1 }, 0, payload)
+
+# The `interactive_shell` payload around a request: JSON in a JSON string.
+fn enveloped(task: StrView) -> String
+    var envelope: Json = Json.object()
+    envelope.set_field("Content", Json.text(task))
+    envelope.set_field("TaskId", Json.text("t"))
+    envelope.to_string()
+
+fn task_with(session_type: StrView, parameters: StrView, properties: StrView, definitions: StrView) -> String
+    var task: String = string_new()
+    format_into(@&task, "\{\"DocumentName\":\"D\",\"SessionId\":\"aaron-0abc\",\"SessionOwner\":\"arn:aws:iam::1:user/aaron\",\"Parameters\":{parameters},\"DocumentContent\":\{\"schemaVersion\":\"1.0\",\"sessionType\":\"{session_type}\",\"parameters\":{definitions},\"properties\":{properties}\}\}")
+    task
+
+# The reason a request is refused, or "accepted".
+fn verdict(session_type: StrView, parameters: StrView, properties: StrView, open: i64) -> String
+    let task: String = task_with(session_type, parameters, properties, SSH_DEFINITIONS)
+    verdict_of_task(task.as_view(), open)
+
+fn verdict_of_task(task: StrView, open: i64) -> String
+    let payload: String = enveloped(task)
+    let message: Message = message_of(MessageKind.InteractiveShell, payload.as_view().as_bytes())
+    match decide(@message, open)
+        Accept(_) => string_from("accepted")
+        Refuse(r) => r.reason.describe()
+
+[[test]]
+fn test_decide_accepts_ssh_to_port_22() -> i32
+    let task: String = task_with("Port", SSH_PARAMETERS, SSH_PROPERTIES, SSH_DEFINITIONS)
+    let payload: String = enveloped(task.as_view())
+    let message: Message = message_of(MessageKind.InteractiveShell, payload.as_view().as_bytes())
+    match decide(@message, 0)
+        Accept(s) =>
+            assert s.session_id.eq("aaron-0abc")
+            match s.owner
+                Some(o) =>
+                    assert o.eq("arn:aws:iam::1:user/aaron")
+                None =>
+                    assert false, "the principal"
+        Refuse(_) =>
+            assert false, "accepted"
+    0
+
+[[test]]
+fn test_decide_accepts_the_forms_that_mean_port_22() -> i32
+    assert verdict("Port", "{}", SSH_PROPERTIES, 0).eq("accepted"), "the document's default"
+    assert verdict("Port", "null", SSH_PROPERTIES, 0).eq("accepted"), "no parameters"
+    assert verdict("Port", "{\"portNumber\":[\"22\"]}", SSH_PROPERTIES, 0).eq("accepted"), "a list of one"
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\"}", 0).eq("accepted"), "written out"
+    assert verdict("Port", "{\"host\":\"\"}", "{\"portNumber\":\"22\",\"host\":\"\{\{ host \}\}\"}", 0).eq("accepted"), "an empty host is none"
+    0
+
+[[test]]
+fn test_decide_takes_four_sessions_and_no_more() -> i32
+    assert verdict("Port", SSH_PARAMETERS, SSH_PROPERTIES, MAX_SESSIONS - 1).eq("accepted")
+    assert verdict("Port", SSH_PARAMETERS, SSH_PROPERTIES, MAX_SESSIONS).eq("4 sessions are open already")
+    0
+
+[[test]]
+fn test_decide_refuses_any_other_port() -> i32
+    assert verdict("Port", "{\"portNumber\":\"80\"}", SSH_PROPERTIES, 0).eq("only port 22 is reachable, not 80")
+    for port in ["022", "22 ", "+22", "2222", "ssh", "22,80"]
+        var properties: String = string_new()
+        format_into(@&properties, "\{\"portNumber\":\"{port}\"\}")
+        assert verdict("Port", "{}", properties.as_view(), 0).as_view().starts_with("only port 22 is reachable")
+    assert verdict("Port", "{}", "{}", 0).eq("the request names no port")
+    assert verdict("Port", "{}", "{\"portNumber\":22}", 0).eq("the request is not readable: portNumber is not valid"), "text, as Amazon's reader wants"
+    0
+
+[[test]]
+fn test_decide_refuses_forwarding_to_another_host() -> i32
+    let refused: StrView = "forwarding to another host is not supported: 169.254.169.254"
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"host\":\"169.254.169.254\"}", 0).eq(refused)
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"Host\":\"169.254.169.254\"}", 0).eq(refused), "whatever its case"
+    assert verdict("Port", "{\"host\":\"169.254.169.254\"}", "{\"portNumber\":\"22\",\"host\":\"\{\{host\}\}\"}", 0).eq(refused), "through a parameter"
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"host\":\"localhost\"}", 0).as_view().starts_with("forwarding to another host")
+    0
+
+[[test]]
+fn test_decide_refuses_port_forwarding() -> i32
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"type\":\"LocalPortForwarding\"}", 0).eq("port forwarding is not supported, only ssh")
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"type\":\"Other\"}", 0).eq("the forwarding type Other is not supported")
+    0
+
+[[test]]
+fn test_decide_refuses_every_other_session_type() -> i32
+    assert verdict("Standard_Stream", "{}", "{}", 0).eq("only ssh sessions are supported, not Standard_Stream")
+    for kind in ["InteractiveCommands", "NonInteractiveCommands", "port", "Port ", ""]
+        assert verdict(kind, SSH_PARAMETERS, SSH_PROPERTIES, 0).as_view().starts_with("only ssh sessions are supported")
+    0
+
+[[test]]
+fn test_decide_refuses_a_parameter_store_reference_unresolved() -> i32
+    let refused: StrView = "Parameter Store values are not looked up"
+    assert verdict("Port", "{\"portNumber\":\"\{\{ssm:port\}\}\"}", SSH_PROPERTIES, 0).eq(refused)
+    assert verdict("Port", "{\"portNumber\":\"\{\{  ssm:/a/port:2 \}\}\"}", SSH_PROPERTIES, 0).eq(refused)
+    assert verdict("Port", "{\"portNumber\":[\"\{\{ssm-secure:port\}\}\"]}", SSH_PROPERTIES, 0).eq(refused)
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"other\":\"\{\{a\}\}\{\{ssm:port\}\}\"}", 0).eq(refused), "anywhere"
+    0
+
+[[test]]
+fn test_decide_refuses_a_parameter_it_can_not_fill_in() -> i32
+    let refused: StrView = "portNumber names a parameter with no value"
+    assert verdict("Port", "{}", "{\"portNumber\":\"\{\{ other \}\}\"}", 0).eq(refused), "not defined"
+    assert verdict("Port", "{}", "{\"portNumber\":\"2\{\{ portNumber \}\}\"}", 0).eq(refused), "part of a value"
+    assert verdict("Port", "{\"portNumber\":\"\{\{ portNumber \}\}\"}", SSH_PROPERTIES, 0).eq(refused), "filled in once only"
+    assert verdict("Port", "{\"portNumber\":[\"22\",\"80\"]}", SSH_PROPERTIES, 0).eq(refused), "a list of two"
+    assert verdict("Port", "{\"portNumber\":\"80\",\"portNumber\":\"22\"}", SSH_PROPERTIES, 0).eq(refused), "given twice: not the default"
+    assert verdict("Port", "{\"portNumber\":80}", SSH_PROPERTIES, 0).eq(refused), "a number: not the default"
+    0
+
+[[test]]
+fn test_decide_refuses_a_property_given_twice() -> i32
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"portNumber\":\"80\"}", 0).eq("the request is not readable: portNumber is not valid")
+    assert verdict("Port", "{}", "{\"portNumber\":\"22\",\"host\":\"\",\"HOST\":\"x\"}", 0).eq("the request is not readable: host is not valid")
+    0
+
+[[test]]
+fn test_decide_refuses_an_unreadable_request() -> i32
+    assert verdict_of_task("{\"SessionId\":\"a\"}", 0).eq("the request is not readable: no DocumentContent")
+    assert verdict_of_task("[]", 0).eq("the request is not readable: not a JSON object")
+    assert verdict_of_task("{\"DocumentContent\":{}}", 0).eq("the request is not readable: no SessionId")
+    for id in ["a/b", "..", "a b", "", "a\\nb", "a%2e"]
+        var task: String = string_new()
+        format_into(@&task, "\{\"SessionId\":\"{id}\"\}")
+        assert verdict_of_task(task.as_view(), 0).eq("the request is not readable: SessionId is not valid")
+    assert verdict_of_task("{\"SessionId\":\"a\",\"SessionOwner\":\"x\\ny\"}", 0).eq("the request is not readable: SessionOwner is not valid")
+    assert verdict_of_task("{\"SessionId\":\"a\",\"SessionOwner\":\"x\\u009b2J\"}", 0).eq("the request is not readable: SessionOwner is not valid"), "a terminal escape in one character"
+    0
+
+[[test]]
+fn test_a_reason_shows_only_printable_text_and_not_much() -> i32
+    let long: StrView = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert verdict(long, "{}", "{}", 0).len() == "only ssh sessions are supported, not ".len + 64
+    assert verdict("a\\n\\u001b[2J", "{}", "{}", 0).eq("only ssh sessions are supported, not a??[2J")
+    0
+
+[[test]]
+fn test_decide_refuses_run_command_and_names_the_job() -> i32
+    let job: Message = message_of(MessageKind.AgentJob, "{\"JobId\":\"job-1\",\"Topic\":\"aws.ssm.sendCommand.x\",\"Content\":\"{}\"}")
+    match decide(@job, 0)
+        Accept(_) =>
+            assert false, "refused"
+        Refuse(r) =>
+            assert r.reason.describe().eq("Run Command is not supported")
+            match r.subject
+                Job(id) =>
+                    assert id.eq("job-1")
+                _ =>
+                    assert false, "the job"
+    let broken: Message = message_of(MessageKind.AgentJob, "x")
+    match decide(@broken, 0)
+        Accept(_) =>
+            assert false, "refused"
+        Refuse(r) =>
+            assert r.reason.describe().eq("Run Command is not supported"), "readable or not"
+    0
+
+[[test]]
+fn test_a_refused_session_is_named() -> i32
+    let task: String = task_with("Standard_Stream", "{}", "{}", "{}")
+    let payload: String = enveloped(task.as_view())
+    let message: Message = message_of(MessageKind.InteractiveShell, payload.as_view().as_bytes())
+    match decide(@message, 0)
+        Accept(_) =>
+            assert false, "refused"
+        Refuse(r) =>
+            match r.subject
+                Session(id) =>
+                    assert id.eq("aaron-0abc")
+                _ =>
+                    assert false, "the session"
+    0
+
+[[test]]
+fn test_decide_refuses_every_other_message() -> i32
+    let task: String = task_with("Port", SSH_PARAMETERS, SSH_PROPERTIES, SSH_DEFINITIONS)
+    let payload: String = enveloped(task.as_view())
+    for name in ["input_stream_data", "output_stream_data", "acknowledge", "agent_session_state", "pause_publication", "start_publication", "channel_closed", "agent_task_complete", "agent_task_acknowledge", "agent_job_ack", "interactive_shell2", "x"]
+        let message: Message = message_of(MessageKind.of(name), payload.as_view().as_bytes())
+        match decide(@message, 0)
+            Accept(_) =>
+                assert false, "refused"
+            Refuse(r) =>
+                assert r.reason.describe().eq("the message asks for nothing")
+    0

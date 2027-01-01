@@ -1,0 +1,269 @@
+# message: the binary message both Session Manager channels carry.
+#
+# Big-endian, in order: header length (always 116), a 32-byte type padded
+# with spaces, schema version, creation time, sequence number, flags,
+# message id, SHA-256 of the payload, payload type, payload length, payload.
+# Written from github.com/aws/amazon-ssm-agent at 3f067584afc1,
+# agent/session/contracts/agentmessage.go (Apache 2.0).
+
+import ritzlib.ascii { ascii_hex_digit, ascii_is_graphic }
+import ritzlib.endian { endian_push_u32_be, endian_push_u64_be }
+import ritzlib.endian { endian_read_u32_be, endian_read_u64_be }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+const HEADER_LEN: u32 = 116         # what the length field says: all before the payload length
+const PREFIX_LEN: i64 = 120         # the header and the payload length
+const KIND_LEN: i64 = 32
+const ID_HALF: i64 = 8
+const ID_TEXT_LEN: i64 = 36
+
+# Where each field starts.
+const KIND_AT: i64 = 4
+const SCHEMA_AT: i64 = 36
+const CREATED_AT: i64 = 40
+const SEQUENCE_AT: i64 = 48
+const FLAGS_AT: i64 = 56
+const ID_AT: i64 = 64
+const DIGEST_AT: i64 = 80
+const PAYLOAD_TYPE_AT: i64 = 112
+const PAYLOAD_LEN_AT: i64 = 116
+
+
+# The only schema version there is.
+pub const SCHEMA_VERSION: u32 = 1
+
+# The largest payload read or written. A Run Command document is the largest
+# thing AWS sends, and refusing one has to leave the channel open.
+pub const MAX_PAYLOAD: i64 = 262144
+
+# Flag bits: the first and the last message of a stream.
+pub const FLAG_SYN: u64 = 1
+pub const FLAG_FIN: u64 = 2
+
+# A message's type. One this agent doesn't know is kept by name, so that a
+# new type is refused and not taken for a broken frame.
+pub enum MessageKind
+    InputStreamData
+    OutputStreamData
+    Acknowledge
+    AgentSessionState
+    PausePublication
+    StartPublication
+    ChannelClosed
+    InteractiveShell
+    AgentTaskComplete
+    AgentTaskAcknowledge
+    AgentJob
+    AgentJobAck
+    Other(StrView)              # a view into the frame
+
+impl MessageKind
+    # The type a frame names.
+    pub fn of(name: StrView) -> MessageKind
+        match name
+            "input_stream_data" => MessageKind.InputStreamData
+            "output_stream_data" => MessageKind.OutputStreamData
+            "acknowledge" => MessageKind.Acknowledge
+            "agent_session_state" => MessageKind.AgentSessionState
+            "pause_publication" => MessageKind.PausePublication
+            "start_publication" => MessageKind.StartPublication
+            "channel_closed" => MessageKind.ChannelClosed
+            "interactive_shell" => MessageKind.InteractiveShell
+            "agent_task_complete" => MessageKind.AgentTaskComplete
+            "agent_task_acknowledge" => MessageKind.AgentTaskAcknowledge
+            "agent_job" => MessageKind.AgentJob
+            "agent_job_ack" => MessageKind.AgentJobAck
+            _ => MessageKind.Other(name)
+
+    # The name on the wire.
+    pub fn name(self: MessageKind) -> StrView
+        match self
+            InputStreamData => "input_stream_data"
+            OutputStreamData => "output_stream_data"
+            Acknowledge => "acknowledge"
+            AgentSessionState => "agent_session_state"
+            PausePublication => "pause_publication"
+            StartPublication => "start_publication"
+            ChannelClosed => "channel_closed"
+            InteractiveShell => "interactive_shell"
+            AgentTaskComplete => "agent_task_complete"
+            AgentTaskAcknowledge => "agent_task_acknowledge"
+            AgentJob => "agent_job"
+            AgentJobAck => "agent_job_ack"
+            Other(name) => name
+
+# What a stream message's payload is.
+pub enum PayloadType: u32
+    Output = 1
+    Error = 2
+    Size = 3
+    Parameter = 4
+    HandshakeRequest = 5
+    HandshakeResponse = 6
+    HandshakeComplete = 7
+    EncChallengeRequest = 8
+    EncChallengeResponse = 9
+    Flag = 10
+    StdErr = 11
+    ExitCode = 12
+
+# A message's UUID, in the order its text has. On the wire the second half
+# goes first.
+pub struct MessageId
+    bytes: [16]u8
+
+impl MessageId
+    # A version 4 UUID from 16 random bytes.
+    pub fn from_random(random: [16]u8) -> MessageId
+        var id = MessageId { bytes: random }
+        id.bytes[6] = (random[6] & 0x0F) | 0x40
+        id.bytes[8] = (random[8] & 0x3F) | 0x80
+        id
+
+    # The 36-character text, lower case.
+    pub fn to_text(self: @MessageId) -> String
+        var out: String = string_with_cap(ID_TEXT_LEN)
+        for i in 0..16
+            if i == 4 or i == 6 or i == 8 or i == 10
+                out.push('-')
+            out.push(ascii_hex_digit(self.bytes[i] >> 4, false))
+            out.push(ascii_hex_digit(self.bytes[i], false))
+        out
+
+# What makes a new message its own: an id and when it was made.
+pub struct Stamp
+    id: MessageId
+    created_ms: u64             # since 1970, UTC
+
+# One message. `payload`, and the name in `Other`, view the frame it was
+# read from or the bytes it was built over.
+pub struct Message
+    kind: MessageKind
+    schema: u32
+    created_ms: u64
+    sequence: i64
+    flags: u64
+    id: MessageId
+    payload_type: u32           # 0, or a PayloadType on a stream message
+    payload: [u8]
+
+# Why a frame is not a message.
+pub enum DecodeError
+    Short(i64)                  # the frame's length, less than a header's
+    HeaderLength(u32)
+    PayloadTooBig(i64)
+    PayloadLength(i64)          # the length declared, not the one that is there
+    BadKind                     # empty, or not printable ASCII
+    WrongDigest
+
+impl DecodeError
+    # What was wrong, for a log line.
+    pub fn describe(self: DecodeError) -> String
+        var out: String = string_new()
+        match self
+            Short(n) => format_into(@&out, "a frame of {n} bytes")
+            HeaderLength(n) => format_into(@&out, "a header length of {n}")
+            PayloadTooBig(n) => format_into(@&out, "a payload of {n} bytes")
+            PayloadLength(n) =>
+                format_into(@&out, "a payload length of {n} that is not the payload's")
+            BadKind => format_into(@&out, "no message type")
+            WrongDigest => format_into(@&out, "a payload that does not match its digest")
+        out
+
+# Why a message can't be written.
+pub enum EncodeError
+    EmptyPayload                # Amazon's reader refuses a frame that is all header
+    PayloadTooBig(i64)
+    KindTooLong(i64)
+
+# The type in its padded field. Amazon pads with spaces and trims NULs too.
+fn read_kind(field: [u8]) -> Result<MessageKind, DecodeError>
+    var end: i64 = field.len
+    while end > 0 and (field[end - 1] == ' ' or field[end - 1] == 0)
+        end -= 1
+    if end == 0
+        return Err(DecodeError.BadKind)
+    for i in 0..end
+        if not ascii_is_graphic(field[i])
+            return Err(DecodeError.BadKind)
+    Ok(MessageKind.of(field[0..end].as_strview()))
+
+fn read_id(halves: [u8]) -> MessageId
+    var id = MessageId { bytes: [0; 16] }
+    for i in 0..ID_HALF
+        id.bytes[i] = halves[ID_HALF + i]
+        id.bytes[ID_HALF + i] = halves[i]
+    id
+
+# The message in `frame`, which must be exactly one: both lengths match the
+# frame and the digest the payload. Borrows `frame`.
+pub fn decode_message(frame: [u8]) -> Result<Message, DecodeError>
+    if frame.len < PREFIX_LEN
+        return Err(DecodeError.Short(frame.len))
+    let header_len: u32 = endian_read_u32_be(frame, 0)
+    if header_len != HEADER_LEN
+        return Err(DecodeError.HeaderLength(header_len))
+    let declared: i64 = endian_read_u32_be(frame, PAYLOAD_LEN_AT) as i64
+    if declared > MAX_PAYLOAD
+        return Err(DecodeError.PayloadTooBig(declared))
+    if declared != frame.len - PREFIX_LEN
+        return Err(DecodeError.PayloadLength(declared))
+    let kind: MessageKind = read_kind(frame[KIND_AT..SCHEMA_AT])?
+    let payload: [u8] = frame[PREFIX_LEN..frame.len]
+    let digest: [32]u8 = sha256_digest(payload)
+    let digest_view: [u8] = @digest
+    if not digest_view.as_strview().eq(frame[DIGEST_AT..PAYLOAD_TYPE_AT].as_strview())
+        return Err(DecodeError.WrongDigest)
+    Ok(Message {
+        kind: kind,
+        schema: endian_read_u32_be(frame, SCHEMA_AT),
+        created_ms: endian_read_u64_be(frame, CREATED_AT),
+        sequence: endian_read_u64_be(frame, SEQUENCE_AT) as i64,
+        flags: endian_read_u64_be(frame, FLAGS_AT),
+        id: read_id(frame[ID_AT..DIGEST_AT]),
+        payload_type: endian_read_u32_be(frame, PAYLOAD_TYPE_AT),
+        payload: payload
+    })
+
+impl Message
+    # A message outside any stream: sequence 0 and no payload type.
+    pub fn plain(kind: MessageKind, stamp: Stamp, flags: u64, payload: [u8]) -> Message
+        Message {
+            kind: kind, schema: SCHEMA_VERSION, created_ms: stamp.created_ms, sequence: 0,
+            flags: flags, id: stamp.id, payload_type: 0, payload: payload
+        }
+
+    # The frame, which the caller owns. The lengths and the digest are
+    # worked out here.
+    pub fn encode(self: @Message) -> Result<Vec<u8>, EncodeError>
+        if self.payload.len == 0
+            return Err(EncodeError.EmptyPayload)
+        if self.payload.len > MAX_PAYLOAD
+            return Err(EncodeError.PayloadTooBig(self.payload.len))
+        let name: StrView = self.kind.name()
+        if name.len > KIND_LEN
+            return Err(EncodeError.KindTooLong(name.len))
+        var out: Vec<u8> = vec_with_cap<u8>(PREFIX_LEN + self.payload.len)
+        endian_push_u32_be(@&out, HEADER_LEN)
+        out.push_view(name)
+        for _ in name.len..KIND_LEN
+            out.push(' ')
+        endian_push_u32_be(@&out, self.schema)
+        endian_push_u64_be(@&out, self.created_ms)
+        endian_push_u64_be(@&out, self.sequence as u64)
+        endian_push_u64_be(@&out, self.flags)
+        let id: [u8] = @self.id.bytes
+        out.push_span(id[ID_HALF..id.len])
+        out.push_span(id[0..ID_HALF])
+        let digest: [32]u8 = sha256_digest(self.payload)
+        out.push_span(@digest)
+        endian_push_u32_be(@&out, self.payload_type)
+        endian_push_u32_be(@&out, self.payload.len as u32)
+        out.push_span(self.payload)
+        Ok(out)

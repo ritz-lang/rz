@@ -3,7 +3,8 @@
 AWS Session Manager opens a session on an EC2 instance through a connection
 the instance itself dialled out to AWS. No inbound port is open, and IAM
 decides who may start one. This is the design for reaching Indium that way,
-from AGAST #7308 (release 1.1 Afterglow). It is not built.
+from AGAST #7308 (release 1.1 Afterglow). Its core is built, in
+`projects/ssmd`: bytes in, bytes out, with no sockets. The service is not.
 
 Aaron has one decision to make, #7329 (section 5). Every code card waits on
 it.
@@ -131,8 +132,8 @@ Sizes are estimates, in lines of Ritz without tests.
 |---|---|---|---|---|
 | Role credentials and the region | `projects/imds`: `role_credentials()`, `None` when there is no role, and `get("placement/region")` | nothing | done | #7322 |
 | Renewing them | nothing | ask again at half their life. `ssmd` calls the library itself; the metadata watcher never holds credentials | 50 | SM4 #7333 |
-| SigV4 | `hmac_sha256` and `sha256` in cryptosec | the canonical request and the signature | 200 | SM1 #7330 |
-| Messages, the reliable stream, the policy | nothing | as in 3.3, bounded | 700 | SM1 #7330 |
+| SigV4 | `projects/ssmd/lib/sigv4.ritz` | nothing | done | SM1 #7330 |
+| Messages, the reliable stream, the policy | `projects/ssmd/lib/` | nothing | done | SM1 #7330 |
 | WebSocket | adele's, private, with no way to add a header | move to `projects/http`; extra headers on the upgrade | 450, most moved | SM2 #7331 |
 | The session's terminal | sshd's, on a pty | none of our own: ssh carries it. Give sshd the stream | 300 | SM3 #7332 |
 | The service, its boot word, reconnects | nothing | `ssmd` | 600 | SM4 #7333 |
@@ -248,7 +249,7 @@ port number. The caller picks the number, so the instance must check it.
 | type `Port`, port 22, no `host` | accepted, four at a time |
 | `Port`, any other port | refused |
 | `Port` with a `host` (forwarding to another machine) | refused: it would make the instance a way into the VPC, the metadata service included |
-| `Port` with `LocalPortForwarding` | refused |
+| `Port` with `LocalPortForwarding`, or any other forwarding `type` | refused |
 | `Standard_Stream` (the console's **Connect** button, plain `start-session`), `InteractiveCommands`, any other type | refused |
 | `agent_job` (Run Command, whoever sends it) | refused, with the code Amazon's agent uses where it doesn't support one (`ContainerNotSupported`) |
 | a parameter naming a Parameter Store value (`{{ssm:...}}`) | refused, not looked up |
@@ -351,7 +352,7 @@ from source and documentation, and SM5 #7334 settles it:
    version for ssh (2.3.672.0 on one page, 3.0.222.0 on another), and Indium
    is not a supported system. `ssmd` reports the version of the agent it was
    written from, `PlatformType` `Linux` (the source knows only Linux, Windows
-   and macOS) and `PlatformName` `Indium`. If AWS refuses that, the design
+   and macOS, and writes it `linux` when it opens the control channel) and `PlatformName` `Indium`. If AWS refuses that, the design
    fails, so it is tried before the AMI is ready: SM4 also builds `ssmd` for
    Linux, and SM5's first half runs that on an ordinary Linux instance.
 2. **The exact text of `AWS-StartSSHSession`.** Section 6.3 rests on a

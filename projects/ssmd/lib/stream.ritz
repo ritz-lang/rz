@@ -1,0 +1,219 @@
+# stream: the reliable stream inside a data channel.
+#
+# Each side numbers its stream messages from 0 and acknowledges every one it
+# takes; the oldest one not acknowledged is sent again. Both directions hold
+# at most WINDOW messages. The caller owns the clock: `now_ms` is any count
+# of milliseconds that never goes back.
+# Written from github.com/aws/amazon-ssm-agent at 3f067584afc1,
+# agent/session/datachannel/datachannel.go (Apache 2.0).
+
+import ritzlib.gvec { Vec, vec_from_span, vec_with_cap }
+import ritzlib.int_ops { int_abs, int_clamp, int_max }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+
+import ssmd.body_write { acknowledge_body }
+import ssmd.message
+
+# How many messages each direction holds.
+pub const WINDOW: i64 = 64
+
+# The most one message of ours carries.
+pub const CHUNK: i64 = 1024
+
+# The most one of theirs may. Amazon's client sends 1,024 bytes of data at
+# a time; its handshake answer has no stated limit.
+pub const MAX_SEGMENT: i64 = 16384
+
+const FIRST_TIMEOUT_MS: i64 = 200
+const LONGEST_TIMEOUT_MS: i64 = 1000
+const FIRST_ROUND_TRIP_MS: i64 = 100
+const CLOCK_STEP_MS: i64 = 10
+
+# The round trip, averaged as TCP does (RFC 6298), and the wait before a
+# message is sent again.
+struct RoundTrip
+    smoothed_x8: i64            # eight times the average, so an eighth is not lost
+    variation_x4: i64           # four times the average distance from it
+    timeout_ms: i64
+
+fn round_trip_new() -> RoundTrip
+    RoundTrip {
+        smoothed_x8: FIRST_ROUND_TRIP_MS * 8, variation_x4: 0, timeout_ms: FIRST_TIMEOUT_MS
+    }
+
+impl RoundTrip
+    fn sample(self: @&RoundTrip, took_ms: i64)
+        let took: i64 = int_clamp(took_ms, 0, LONGEST_TIMEOUT_MS)
+        let distance: i64 = int_abs(took - self.smoothed_x8 / 8)
+        self.variation_x4 += distance - self.variation_x4 / 4
+        self.smoothed_x8 += took - self.smoothed_x8 / 8
+        let wait: i64 = self.smoothed_x8 / 8 + int_max(CLOCK_STEP_MS, self.variation_x4)
+        self.timeout_ms = int_clamp(wait, CLOCK_STEP_MS, LONGEST_TIMEOUT_MS)
+
+# A message sent and not yet acknowledged.
+struct Sent
+    sequence: i64
+    frame: Vec<u8>
+    sent_ms: i64
+    resent: bool
+
+# The payload of one message from the other side.
+pub struct Segment
+    payload_type: u32
+    bytes: Vec<u8>
+
+# Why nothing was sent.
+pub enum SendError
+    Paused                      # the other side asked for quiet: keep the bytes, try later
+    Full                        # WINDOW messages wait for an acknowledgement: the same
+    Empty
+    TooBig(i64)                 # over CHUNK
+
+# Why a message breaks the stream. The channel has to close.
+pub enum StreamError
+    NotStreamData
+    BadSequence(i64)            # a negative number
+    SegmentTooBig(i64)          # over MAX_SEGMENT
+
+impl StreamError
+    # What was wrong, for a log line.
+    pub fn describe(self: StreamError) -> String
+        var out: String = string_new()
+        match self
+            NotStreamData => format_into(@&out, "not a message of the stream")
+            BadSequence(n) => format_into(@&out, "a sequence number of {n}")
+            SegmentTooBig(n) => format_into(@&out, "a stream payload of {n} bytes")
+        out
+
+# Both directions of one data channel's stream.
+pub struct SessionStream
+    next_out: i64
+    unacknowledged: Vec<Sent>           # in order of sequence
+    round_trip: RoundTrip
+    paused: bool
+    next_in: i64                        # the sequence `take` gives next
+    held: Vec<Option<Segment>>          # WINDOW slots, sequence n at n % WINDOW
+
+pub fn session_stream_new() -> SessionStream
+    var held: Vec<Option<Segment>> = vec_with_cap<Option<Segment>>(WINDOW)
+    for _ in 0..WINDOW
+        held.push(None)
+    SessionStream {
+        next_out: 0, unacknowledged: vec_with_cap<Sent>(WINDOW), round_trip: round_trip_new(),
+        paused: false, next_in: 0, held: held
+    }
+
+impl SessionStream
+    # The frame that carries `payload`, to send now. The stream keeps it, and
+    # lends it, until it is acknowledged.
+    pub fn send(
+        self: @&SessionStream,
+        payload_type: PayloadType,
+        payload: [u8],
+        stamp: Stamp,
+        now_ms: i64
+    ) -> Result<[u8], SendError>
+        if self.paused
+            return Err(SendError.Paused)
+        if self.unacknowledged.len >= WINDOW
+            return Err(SendError.Full)
+        if payload.len == 0
+            return Err(SendError.Empty)
+        if payload.len > CHUNK
+            return Err(SendError.TooBig(payload.len))
+        let message = Message {
+            kind: MessageKind.OutputStreamData, schema: SCHEMA_VERSION,
+            created_ms: stamp.created_ms, sequence: self.next_out,
+            flags: if self.next_out == 0 then FLAG_SYN else 0,
+            id: stamp.id, payload_type: payload_type as u32, payload: payload
+        }
+        let frame: Vec<u8> = match message.encode()
+            Ok(f) => f
+            Err(_) => unreachable("a payload of 1 to CHUNK bytes encodes")
+        self.unacknowledged.push(Sent {
+            sequence: self.next_out, frame: frame, sent_ms: now_ms, resent: false
+        })
+        self.next_out += 1
+        Ok(span_from_vec<u8>(@self.unacknowledged[self.unacknowledged.len - 1].frame))
+
+    # The other side has message `sequence`. One that is not waited for
+    # changes nothing. Ends a pause, as any sign of life from it does.
+    pub fn acknowledged(self: @&SessionStream, sequence: i64, now_ms: i64)
+        self.paused = false
+        for i in 0..self.unacknowledged.len
+            if self.unacknowledged[i].sequence == sequence
+                let sent: Sent = self.unacknowledged.remove(i)
+                # An answer to a message sent twice doesn't say which one it answers.
+                if not sent.resent
+                    self.round_trip.sample(now_ms - sent.sent_ms)
+                return
+
+    # When `resend` next has something to do; None while it has nothing.
+    pub fn resend_at(self: @SessionStream) -> Option<i64>
+        if self.paused or self.unacknowledged.len == 0
+            return None
+        Some(self.unacknowledged[0].sent_ms + self.round_trip.timeout_ms)
+
+    # The oldest unacknowledged frame, to send again, once it has waited its
+    # time. None until then.
+    pub fn resend(self: @&SessionStream, now_ms: i64) -> Option<[u8]>
+        if now_ms < self.resend_at()?
+            return None
+        let oldest: @&Sent = @&self.unacknowledged[0]
+        oldest.sent_ms = now_ms
+        oldest.resent = true
+        Some(span_from_vec<u8>(@oldest.frame))
+
+    # True when everything sent has been acknowledged.
+    pub fn is_drained(self: @SessionStream) -> bool
+        self.unacknowledged.len == 0
+
+    # `pause_publication`: send nothing until `resume`, an acknowledgement or
+    # a message.
+    pub fn pause(self: @&SessionStream)
+        self.paused = true
+
+    # `start_publication`.
+    pub fn resume(self: @&SessionStream)
+        self.paused = false
+
+    # Take in an `input_stream_data` message. Gives the acknowledgement to
+    # send, stamped `stamp`; None for a message too far ahead to hold, which
+    # the other side then sends again. One seen before is acknowledged again
+    # and not delivered twice.
+    pub fn receive(
+        self: @&SessionStream,
+        message: @Message,
+        stamp: Stamp
+    ) -> Result<Option<Vec<u8>>, StreamError>
+        match message.kind
+            InputStreamData => pass
+            _ => return Err(StreamError.NotStreamData)
+        if message.sequence < 0
+            return Err(StreamError.BadSequence(message.sequence))
+        if message.payload.len > MAX_SEGMENT
+            return Err(StreamError.SegmentTooBig(message.payload.len))
+        self.paused = false
+        if message.sequence >= self.next_in
+            if message.sequence - self.next_in >= WINDOW
+                return Ok(None)
+            let slot: i64 = message.sequence % WINDOW
+            let there: @Option<Segment> = @self.held[slot]
+            if there.is_none()
+                self.held.set(slot, Some(Segment {
+                    payload_type: message.payload_type, bytes: vec_from_span<u8>(message.payload)
+                }))
+        let body: Vec<u8> = acknowledge_body(message)
+        match Message.plain(MessageKind.Acknowledge, stamp, FLAG_SYN | FLAG_FIN, @body).encode()
+            Ok(frame) => Ok(Some(frame))
+            Err(_) => unreachable("an acknowledgement is small and not empty")
+
+    # The next payload in order; None until it has arrived. What is not
+    # taken fills the window, and the other side waits.
+    pub fn take(self: @&SessionStream) -> Option<Segment>
+        let segment: Segment = self.held.replace(self.next_in % WINDOW, None)?
+        self.next_in += 1
+        Some(segment)
