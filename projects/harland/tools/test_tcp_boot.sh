@@ -194,7 +194,7 @@ print(*(x.getsockname()[1] for x in s))')
     if [ "$ok" = 1 ]; then
         echo "PASS ($name): echo, bulk, http sha256, reset, refused, timeout, table empty after each close"
         grep -a "\[tcp_test\]" "$serial"
-        grep -a "bulk up\|bulk down" "$fixture_log"
+        grep -a "bulk up\|bulk down\|resend port" "$fixture_log"
         cat "$proxy_log"
         return 0
     fi

@@ -630,7 +630,9 @@ in QEMU instead, so this runs on a developer machine with the capability.
 sends 16 MiB to `tools/tcp_wire.py`'s port 7004, closes its half and
 reads 16 MiB back, checking every byte; the fixture checks the 16 MiB it
 receives, verifies every segment's checksums and retransmits what it
-loses (go-back-N with a 200 ms RTO and fast retransmit). Between QEMU and
+loses (go-back-N with a 200 ms RTO and fast retransmit). The echo and HTTP
+ports resend a segment unacknowledged for 1 s and log each one (`resend port`):
+no fault is injected there, so one points at the guest. Between QEMU and
 the fixture, `tools/lossy_proxy.py` faults the bulk port's frames only
 (`BULK_*` in the script: 0.5% loss, 0.2% corruption, 0.5% duplication and
 0.5% reordering by default). The gate runs it on each NIC with a tenth of
