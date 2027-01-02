@@ -667,9 +667,13 @@ def _prompted_log(why: bytes) -> bytes:
 
 
 @pytest.mark.integration
-def test_the_tpm_boots_are_skipped_by_name_without_swtpm():
+def test_the_tpm_boots_are_skipped_by_name_without_swtpm(tmp_path):
+    # The script wants a QEMU before it looks for swtpm; tools-tests has none.
+    qemu = tmp_path / "qemu-system-x86_64"
+    qemu.write_text("#!/bin/sh\nexit 1\n")
+    qemu.chmod(0o755)
     r = subprocess.run(["bash", str(TPM_SCRIPT)], capture_output=True, text=True, timeout=60,
-                       env=_env(SWTPM="no-such-swtpm"))
+                       env=_env(SWTPM="no-such-swtpm", PATH=f"{tmp_path}:{os.environ['PATH']}"))
     assert r.returncode == 0, r.stdout + r.stderr
     assert r.stdout == ("SKIP (tpm): no swtpm on this machine; "
                         "the TPM unlock boots did not run\n")

@@ -6,8 +6,10 @@ boot reads as a power-off. Given QEMU_ARGS, QEMU instead stops the guest where
 it ended and keeps it in memory; this names the reason from QMP's SHUTDOWN
 event and lets QEMU exit, 0 as before. For a reset it first prints each CPU's
 registers and the kernel's scheduler state (stall_dump.py): a triple fault
-leaves a CPU's registers as they were at the fault. QEMU's own `-d cpu_reset`
-shows none of that: with -no-reboot it exits before it resets a CPU.
+leaves a CPU's registers as they were at the fault, except under KVM on an AMD
+host, which resets the CPU that faulted before QEMU hears of it: that CPU
+shows the reset vector, EIP=0000fff0. QEMU's own `-d cpu_reset` shows none of
+this: with -no-reboot it exits before it resets a CPU.
 
 Usage: reset_watch.py --args SOCKET
            the QEMU arguments this needs, one a line; use them in place of

@@ -38,6 +38,11 @@ LOADED_AT = 0x7C00
 # cli; xor ax, ax; mov ds, ax; lidt [7c20] (zeros: no entries); int3
 TRIPLE_FAULT = bytes([0xFA, 0x31, 0xC0, 0x8E, 0xD8, 0x0F, 0x01, 0x1E, 0x20, 0x7C, 0xCC])
 FAULTS_AT = LOADED_AT + TRIPLE_FAULT.index(0xCC)
+# Where a CPU starts after a reset.
+RESET_VECTOR = 0xFFF0
+# Loaded on a host whose KVM resets a CPU that triple-faults before QEMU can
+# read its registers.
+KVM_AMD = Path("/sys/module/kvm_amd")
 # mov dx, 604h (the PM1a control port); mov ax, 2000h (SLP_EN); out dx, ax; hlt
 POWER_OFF = bytes([0xBA, 0x04, 0x06, 0xB8, 0x00, 0x20, 0xEF, 0xF4])
 # jmp to itself
@@ -96,7 +101,8 @@ def _a_triple_fault_is_a_reset_with_its_registers(tmp_path, accel):
     assert qemu == 0, "QEMU exits 0 for a reset: the watcher is what tells"
     assert watcher == 1, out
     assert "the guest reset (QEMU: guest-reset)" in out
-    assert f"EIP={FAULTS_AT:08x}" in out, out
+    stopped_at = RESET_VECTOR if accel == "kvm" and KVM_AMD.exists() else FAULTS_AT
+    assert f"EIP={stopped_at:08x}" in out, out
     assert "XMM" not in out and "FPR" not in out
 
 

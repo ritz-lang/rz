@@ -1225,7 +1225,10 @@ def test_watch_serial_ends_on_power_off_panic_silence_and_timeout(tmp_path):
               "import boot_suite\n"
               "def boot():\n"
               f"    open({str(booting)!r}, 'w').close()\n"
-              "    time.sleep(30)\n"
+              # Short sleeps, as watch_serial polls: a signal that lands just
+              # before a sleep starts is not handled until that sleep ends.
+              "    for _ in range(600):\n"
+              "        time.sleep(0.05)\n"
               f"boot_suite.until_stopped(4, boot_suite.Path({str(serial)!r}), boot)\n")
     child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
     # A loaded host takes seconds to start python: stop the boot once it runs
