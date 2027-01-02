@@ -1,0 +1,238 @@
+# test/test_sec_resolver.ritz - what a hostile DNS server cannot do to the resolver
+#
+# Each test hands the resolver the replies such a server would send and
+# asserts the safe outcome: its answers end with its network, its TTLs are
+# capped, and its slowest chain ends before the client behind it gives up.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import dns.resolver { ResolveError, Resolver, resolve_config_default, resolver_with_config }
+import dns.transport { Clock, DnsTransport, DnsTransportError, Reply }
+import dns.types { RecordType }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_random, fake_transport, ip4,
+}
+import test.support.resolver_fixtures {
+    config, make_resolver, make_resolver_over, one_server, unrestricted_over,
+}
+
+const DAY_S: u32 = 86_400
+const WEEK_MS: u64 = 604_800_000
+const THREE_HOURS_MS: u64 = 10_800_000
+const LONGEST_TTL: u32 = 0x7FFF_FFFF    # the largest RFC 2181 section 8 allows
+
+# How long a client of resolvd waits for its reply (libnet's resolve_client).
+const CLIENT_WAIT_MS: u64 = 15_000
+
+# Fail the calling test unless `name` resolves to an address.
+[[test_helper]]
+fn assert_resolves(
+    resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>, name: StrView
+)
+    match await resolver.resolve(name, RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the name resolves"
+
+# Fail the calling test unless `name` is denied.
+[[test_helper]]
+fn assert_denied(
+    resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>, name: StrView
+)
+    match await resolver.resolve(name, RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "the name is denied"
+        Err(error) =>
+            match error
+                NxDomain => pass
+                _ =>
+                    assert false, "NXDOMAIN"
+
+# A hostile network's answer, asked for again after the lease names another server.
+[[test]]
+fn test_resolver_refuses_the_old_networks_answer_after_a_lease_change() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(203, 0, 113, 66), DAY_S))
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "bank.example")
+    resolver.set_lease_servers(one_server("10.9.9.9:53"))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "the new network is asked, not the cache"
+    0
+
+# The same answer, when a reloaded file replaces the lease's servers.
+[[test]]
+fn test_resolver_refuses_the_old_servers_answer_after_a_policy_change() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(203, 0, 113, 66), DAY_S))
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "bank.example")
+    resolver.set_policy(unrestricted_over(one_server("10.9.9.9:53")))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "the new servers are asked"
+    0
+
+# Two networks that name one server address, with the link down between them:
+# netd clears the lease, so resolvd installs no servers and then the same one.
+[[test]]
+fn test_resolver_refuses_the_old_networks_answer_when_the_next_names_the_same_server() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(203, 0, 113, 66), DAY_S))
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("192.168.1.1:53")))
+    assert_resolves(@&resolver, "bank.example")
+    resolver.set_lease_servers(vec_new<SocketAddr>())
+    resolver.set_lease_servers(one_server("192.168.1.1:53"))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "the next network is asked"
+    0
+
+# A reply for evil.example that also carries an A record for bank.example.
+[[test]]
+fn test_resolver_refuses_to_cache_a_name_it_did_not_ask() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.CnameAndA("bank.example", ip4(203, 0, 113, 66), DAY_S))
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "evil.example")
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "bank.example is asked for itself"
+    0
+
+# An A record with TTL 0xFFFFFFFF: RFC 2181 section 8 reads a set top bit as zero.
+[[test]]
+fn test_resolver_refuses_to_cache_a_ttl_with_its_top_bit_set() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(203, 0, 113, 66), 0xFFFF_FFFF))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.cache_len() == 0, "a TTL of zero is not cached"
+    0
+
+# An A record with the longest valid TTL, 68 years.
+[[test]]
+fn test_resolver_caps_an_answers_ttl() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(203, 0, 113, 66), LONGEST_TTL))
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "bank.example")
+    resolver.clock().advance(WEEK_MS - 1)
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 1, "an answer may be held a week"
+    resolver.clock().advance(1)
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "no answer is held past a week"
+    0
+
+# An NXDOMAIN whose SOA asks for the longest valid TTL.
+[[test]]
+fn test_resolver_caps_a_denials_ttl() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(LONGEST_TTL))
+    transport.push_step(Step.NxDomain(60))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_denied(@&resolver, "bank.example")
+    resolver.clock().advance(THREE_HOURS_MS - 1)
+    assert_denied(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 1, "a denial may be held three hours"
+    resolver.clock().advance(1)
+    assert_denied(@&resolver, "bank.example")
+    assert resolver.transport().contact_count() == 2, "no denial is held past three hours"
+    0
+
+# The time a SlowTransport's timeouts have taken, which SlowClock reads.
+var g_elapsed_ms: u64 = 0
+
+struct SlowClock
+
+impl Clock for SlowClock
+    fn now_ms(self: @&SlowClock) -> u64
+        g_elapsed_ms
+
+# A scripted transport whose timeouts last until their deadline.
+struct SlowTransport
+    script: FakeTransport
+
+impl DnsTransport for SlowTransport
+    async fn exchange(
+        self: @&SlowTransport, query: [u8], server: SocketAddr, deadline: u64
+    ) -> Result<Reply, DnsTransportError>
+        match await self.script.exchange(query, server, deadline)
+            Ok(reply) => Ok(reply)
+            Err(error) =>
+                g_elapsed_ms = deadline
+                Err(error)
+
+# A chain of aliases whose server answers only the last try of each hop.
+[[test]]
+fn test_resolver_caps_the_time_one_lookup_takes() -> i32
+    let hops: [8]StrView = [
+        "a1.evil.example", "a2.evil.example", "a3.evil.example", "a4.evil.example",
+        "a5.evil.example", "a6.evil.example", "a7.evil.example", "a8.evil.example",
+    ]
+    var script = fake_transport()
+    for hop in hops
+        script.push_step(Step.Timeout)
+        script.push_step(Step.Timeout)
+        script.push_step(Step.Cname(hop, 1))
+    var resolver = resolver_with_config(
+        SlowTransport { script: script }, SlowTransport { script: fake_transport() },
+        SlowClock {}, fake_random(7), resolve_config_default())
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match await resolver.resolve("a0.evil.example", RecordType.A, "unrestricted")
+        Ok(_) =>
+            assert false, "the chain ends in no address"
+        Err(error) =>
+            match error
+                Timeout => pass
+                _ =>
+                    assert false, "the lookup's deadline is a timeout"
+    assert resolver.transport().script.contact_count() == 5, "no attempt starts past the deadline"
+    assert g_elapsed_ms <= CLIENT_WAIT_MS, "one lookup ends before its client gives up"
+    assert g_elapsed_ms * 2 <= CLIENT_WAIT_MS, "and leaves the client behind it time for its own"
+    0
+
+# A configured timeout longer than a whole lookup may take, over both carriers.
+[[test]]
+fn test_resolver_caps_an_attempts_deadline_at_the_lookups() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    var tcp = fake_transport()
+    tcp.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver_over(udp, tcp, config(60_000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().deadline_at(0) == 17_000, "the datagram: 7 s from 10 s"
+    assert resolver.stream().deadline_at(0) == 17_000, "the stream shares the lookup's deadline"
+    0
+
+# A dead first server, whose tries would spend most of the lookup's time.
+[[test]]
+fn test_resolver_tries_every_server_before_one_again() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    var resolver = make_resolver(transport)
+    var servers = one_server("10.0.0.53:53")
+    servers.push(addr("10.0.0.54:53"))
+    resolver.set_policy(unrestricted_over(servers))
+    assert_resolves(@&resolver, "bank.example")
+    assert resolver.transport().server_at(0).equals(@addr("10.0.0.53:53")), "the first server"
+    assert resolver.transport().server_at(1).equals(@addr("10.0.0.54:53")), "then the second"
+    assert resolver.transport().server_at(2).equals(@addr("10.0.0.53:53")), "then the first again"
+    0

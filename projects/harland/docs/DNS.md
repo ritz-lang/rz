@@ -187,6 +187,14 @@ Everything a server sends is untrusted input:
 - **Truncation.** A UDP answer with TC set is asked again over TCP
   (RFC 7766 framing: a two-byte length before each message). A TCP answer
   that is still truncated is reported to the caller and never cached.
+- **Cached answers.** An answer is cached for at most a week and a denial for
+  at most three hours, whatever TTL the server sent; a TTL with its top bit
+  set is zero (RFC 2181 section 8). When the default servers change (the
+  lease names others, or a reload does), the whole cache is dropped; a
+  renewal with the same servers keeps it.
+- **Time.** One lookup ends within 7 seconds, over every server, try and
+  CNAME hop, whatever `timeout` and `tries` say. resolvd serves one client at
+  a time, and a client waits 15 seconds for its reply.
 
 ## Configuration: `/etc/resolve.toml`
 
@@ -195,7 +203,8 @@ Read once at start and on `resolvctl reload` with the ritzlib TOML parser.
 ```toml
 # The default servers and the per-attempt knobs. Without [default] the
 # servers are the ones the DHCP lease names, read from netd's address
-# snapshot (NetAddr 225), and they follow the lease when it changes.
+# snapshot (NetAddr 225), and they follow the lease when it changes. Every
+# server is tried once before any is tried again.
 [default]
 servers = ["10.0.0.53", "10.0.0.54:5353"]
 timeout = 2000
@@ -327,7 +336,7 @@ not running a read is an `Errno`, never a hang, as for any `/sys` service.
 ## Non-goals and gaps
 
 - **TCP only after TC.** A query starts on UDP; a truncated (TC) answer is
-  asked again over TCP with its own deadline, and a server whose TCP fails
+  asked again over TCP with its own timeout, and a server whose TCP fails
   is followed by the next. `dig +tcp` starts on TCP and `dig +ignore` keeps
   the truncated answer. Nothing keeps a TCP connection open between queries
   (no RFC 7766 pipelining).

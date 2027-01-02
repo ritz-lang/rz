@@ -1,14 +1,16 @@
 # lib/resolver.ritz - the pure DNS resolver core
 #
 # One lookup runs policy, the hosts file, the cache, then the upstream servers
-# in preference order, following CNAME chains within a depth bound.  A
+# in preference order, following CNAME chains within a depth bound.  Every
+# exchange of a lookup ends by one deadline, LOOKUP_MS from its start.  A
 # truncated datagram answer is asked again over the stream transport (TCP,
-# RFC 7766), with a deadline of its own; when the stream fails the lookup
-# moves on to the next server.  It owns no socket, clock or random source:
-# two DnsTransports, a Clock and a Random supply those, so the whole decision
-# path is host-tested.  Responses are untrusted: a reply is used only when
-# its ID, source and question match the query (lib/reply.ritz), and a name or
-# count that does not fit is a Malformed error.
+# RFC 7766); when the stream fails the lookup moves on to the next server.
+# The cache is dropped when the lease names other servers.  The resolver owns
+# no socket, clock or random source: two DnsTransports, a Clock and a Random
+# supply those, so the whole decision path is host-tested.  Responses are
+# untrusted: a reply is used only when its ID, source and question match the
+# query (lib/reply.ritz), and a name or count that does not fit is a
+# Malformed error.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
@@ -42,6 +44,11 @@ const DEFAULT_CACHE_CAPACITY: i64 = 256
 const MAX_SERVER_PENALTY: i64 = 8
 const MS_PER_SECOND: u64 = 1000
 const MAX_TTL: u32 = 0xFFFFFFFF
+
+# The longest one lookup may take, over every server, try and CNAME hop.  A
+# resolvd client waits 15 s for its reply and resolvd serves one at a time,
+# so a client can wait out one whole lookup ahead of its own.
+const LOOKUP_MS: u64 = 7000
 
 # Why a lookup has no answer.  Each variant is what the caller can report or
 # act on; a positive answer is the resolver's Ok path.  The values are its
@@ -260,8 +267,11 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     pub fn policy(self: @Resolver<T, S, C, R>) -> @Policy
         @self.policy
 
-    # Replace the policy; its predecessor is released here.
+    # Replace the policy; its predecessor is released here.  The cache is
+    # dropped when the two name different lease servers.
     pub fn set_policy(self: @&Resolver<T, S, C, R>, policy: Policy)
+        if not self.policy.has_lease_servers(@policy.default_servers())
+            self.cache.clear()
         self.policy = policy
 
     # The search list in force, borrowed.
@@ -276,8 +286,12 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     pub fn set_hosts(self: @&Resolver<T, S, C, R>, hosts: Hosts)
         self.hosts = hosts
 
-    # Replace the DHCP lease's server set.
+    # Replace the DHCP lease's server set.  Other servers are another
+    # network, whose names may differ, so the cache is dropped; a renewal
+    # that names the same servers keeps it.
     pub fn set_lease_servers(self: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>)
+        if not self.policy.has_lease_servers(@servers)
+            self.cache.clear()
         self.policy.set_lease_servers(servers)
 
     # The number of cache entries held.
@@ -338,7 +352,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                     NxDomain => return Err(ResolveError.NxDomain)
                     NoData => return Err(ResolveError.NoData)
             None => pass
-        await self.resolve_chain(key, qtype, profile)
+        await self.resolve_chain(key, qtype, profile, now + LOOKUP_MS)
 
     # Resolve `name` through the search list: each candidate in order, the
     # first that is not NXDOMAIN wins.  NODATA from any candidate outranks
@@ -363,9 +377,11 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
         Err(ResolveError.NxDomain)
 
     # Follow the CNAME chain for `key`, caching the outcome under the original
-    # query.  `key` is canonical and owns the original name.
+    # query.  `key` is canonical and owns the original name.  Err(Timeout)
+    # when the chain has no end by the monotonic `deadline`.
     async fn resolve_chain(
-        self: @&Resolver<T, S, C, R>, key: String, qtype: RecordType, profile: StrView
+        self: @&Resolver<T, S, C, R>, key: String, qtype: RecordType, profile: StrView,
+        deadline: u64
     ) -> Result<Message, ResolveError>
         var current: String = key.clone()
         var visited: Vec<String> = vec_new<String>()
@@ -385,7 +401,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                 Some(selected) => selected
                 None => return Err(ResolveError.Refused)
             let outcome: Attempted = await exchange<T, S, C, R>(
-                self, servers, current.as_view(), qtype
+                self, servers, current.as_view(), qtype, deadline
             )
             let status: AttemptStatus = outcome.status
             match status
@@ -508,80 +524,84 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
 fn failed(status: AttemptStatus) -> Attempted
     Attempted { status: status, packet: vec_new<u8>() }
 
+# When an attempt that starts now must end: after the configured timeout, or
+# at the lookup's `deadline` when that comes first.
+fn attempt_end<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, deadline: u64
+) -> u64
+    let end: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
+    if end < deadline then end else deadline
+
 # One exchange with the servers, in health order, applying retries and
-# failover.  Returns the validated reply packet; the caller parses it.
+# failover.  Every server is tried before one is tried again, so a dead
+# server does not spend the time the others need; one that failed or refused
+# is not tried again.  No attempt starts once `deadline` has passed.
+# Returns the validated reply packet; the caller parses it.
 async fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
-    resolver: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>, name: StrView, qtype: RecordType
+    resolver: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>, name: StrView, qtype: RecordType,
+    deadline: u64
 ) -> Attempted
-    let ordered: Vec<SocketAddr> = resolver.order_servers(servers)
-    if ordered.len == 0
+    var usable: Vec<SocketAddr> = resolver.order_servers(servers)
+    if usable.len == 0
         return failed(AttemptStatus.ServFail)
     var status: AttemptStatus = AttemptStatus.Timeout
-    var packet: Vec<u8> = vec_new<u8>()
-    var done: bool = false
-    for si in 0..(ordered.len as i64)
-        if done
-            break
-        let server: SocketAddr = ordered[si]
-        var attempt_no: i64 = 0
-        var next_server: bool = false
-        while attempt_no < resolver.config.tries and not next_server and not done
-            attempt_no += 1
-            let outcome: Attempted = await attempt<T, S, C, R>(resolver, server, name, qtype)
-            match outcome.status
-                Ok =>
-                    resolver.clear_penalty(server)
-                    packet = outcome.packet
-                    status = AttemptStatus.Ok
-                    done = true
-                Truncated =>
-                    status = AttemptStatus.Truncated
-                    done = true
+    let tries: i64 = resolver.config.tries
+    for round in 0..tries
+        var i: i64 = 0
+        while i < usable.len
+            if resolver.clock.now_ms() >= deadline
+                return failed(status)
+            let server: SocketAddr = usable[i]
+            let outcome: Attempted = await attempt<T, S, C, R>(
+                resolver, server, name, qtype, deadline
+            )
+            status = outcome.status
+            match status
+                Ok => return outcome
+                Truncated => return outcome
                 Timeout =>
-                    status = AttemptStatus.Timeout
+                    i += 1
                 Malformed =>
-                    status = AttemptStatus.Malformed
-                ServFail =>
-                    status = AttemptStatus.ServFail
-                    next_server = true
-                Refused =>
-                    status = AttemptStatus.Refused
-                    next_server = true
-    Attempted { status: status, packet: packet }
+                    i += 1
+                ServFail => usable.remove(i)
+                Refused => usable.remove(i)
+    failed(status)
 
 # One attempt against `server`: build the query, send it over the datagram
 # transport, then validate and classify the reply.  A truncated reply is
 # asked again over the stream.  A failure the server caused counts against
 # its health.  The returned bytes are the reply the caller parses.
 async fn attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
-    resolver: @&Resolver<T, S, C, R>, server: SocketAddr, name: StrView, qtype: RecordType
+    resolver: @&Resolver<T, S, C, R>, server: SocketAddr, name: StrView, qtype: RecordType,
+    deadline: u64
 ) -> Attempted
     let id: u16 = resolver.random.next_u16()
     let query: Vec<u8> = match build_query(id, name, qtype)
         Ok(packet) => packet
         Err(_) => return failed(AttemptStatus.Malformed)
-    let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
+    let end: u64 = attempt_end(resolver, deadline)
     let sent: Result<Reply, DnsTransportError> = await resolver.transport.exchange(
-        query.as_view().as_bytes(), server, deadline
+        query.as_view().as_bytes(), server, end
     )
     let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
     let status: AttemptStatus = outcome.status
     match status
         Truncated =>
-            await stream_attempt(resolver, query, server, id, name, qtype)
+            await stream_attempt(resolver, query, server, id, name, qtype, deadline)
         _ =>
             outcome
 
-# The truncated query asked again over the stream, with a deadline of its
-# own.  A stream that times out is a server failure, so the exchange moves
-# on to the next server instead of asking this one the same datagram again.
+# The truncated query asked again over the stream, with a timeout of its
+# own within the lookup's `deadline`.  A stream that times out is a server
+# failure, so the exchange moves on to the next server instead of asking this
+# one the same datagram again.
 async fn stream_attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
     resolver: @&Resolver<T, S, C, R>, query: Vec<u8>, server: SocketAddr,
-    id: u16, name: StrView, qtype: RecordType
+    id: u16, name: StrView, qtype: RecordType, deadline: u64
 ) -> Attempted
-    let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
+    let end: u64 = attempt_end(resolver, deadline)
     let sent: Result<Reply, DnsTransportError> = await resolver.stream.exchange(
-        query.as_view().as_bytes(), server, deadline
+        query.as_view().as_bytes(), server, end
     )
     let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
     match outcome.status
