@@ -90,7 +90,8 @@ class Run:
         self.con.type_line(answers["user"])
         self.expect(PASSWORD, "the password prompt")
         self.con.type_line(answers["password"])
-        self.expect(ss.PROMPT, f"rzsh after {answers['user']} logs in")
+        if self.con.until_logged_in(self.timeout) is None:
+            raise Failure(f"{answers['user']} logs in: login's line and rzsh's prompt never both came")
         print(f"PASS: {answers['user']} logs in")
 
     def host_key(self) -> bytes:

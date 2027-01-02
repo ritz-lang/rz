@@ -84,7 +84,8 @@ def log_in(boot: Boot, answers: dict[str, str]) -> None:
     boot.con.type_line(user)
     boot.expect(PASSWORD, "the password prompt")
     boot.con.type_line(answers["password"])
-    boot.expect(ss.PROMPT, f"rzsh after {user} logs in")
+    if boot.con.until_logged_in(boot.timeout) is None:
+        raise Failure(f"{user} logs in: login's line and rzsh's prompt never both came")
     print(f"PASS: {user} logs in with the password setup was given")
     prints(boot, "uname -n", [answers["hostname"]])
     prints(boot, "ls /home", [f"{user}/"])

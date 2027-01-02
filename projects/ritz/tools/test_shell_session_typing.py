@@ -9,11 +9,15 @@ other half of a socket pair, so no guest is booted.
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import io
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -104,7 +108,6 @@ LOGOUT_TIMEOUT_S = 0.6
 def _log_out(guest_says: bytes) -> tuple[bool, str]:
     """What log_out made of a guest that printed `guest_says` after `exit`:
     its verdict, and the PASS and FAIL lines it printed."""
-    import contextlib
     import login_session
     con, guest = _pair()
     session = login_session.Session(con, LOGOUT_TIMEOUT_S, 1, "harland", "harland", "new",
@@ -162,7 +165,6 @@ def _log_in(guest_says: bytes, later: bytes = b"",
     PASS and FAIL lines, and what it left unread. With then_cat, the first
     command runs too (the guest's answer, CAT_SAYS, ends `later` or follows
     guest_says) and its check is among the lines."""
-    import contextlib
     import login_session
     con, guest = _pair()
     session = login_session.Session(con, LOGOUT_TIMEOUT_S, 1, "jimmy", "jimmy", "new",
@@ -238,6 +240,127 @@ def test_log_in_takes_logins_line_and_the_shells_prompt_in_any_order():
          (lambda: _first_command_passes(SHELL_UP + STARTED_4[:-2], STARTED_4[-2:] + CAT_SAYS),)),
         ("no login line fails", (_no_login_line_fails,)),
     ])
+
+
+# A guest that logs an account in over serial. login's line comes LATE_S after
+# the shell's prompt, or as soon as a command's first byte is echoed: that is
+# where it landed in train 3's gate (d3dfb581e477), which read `uname -n`'s
+# answer as ['name -n', 'lab1'].
+HOSTNAME = "lab1"
+UNAME = "uname -n"
+STARTED_15 = b"login: session job 15 started\n"
+LATE_S = 0.3
+DRIVER_TIMEOUT_S = 5.0
+
+
+def _typed(guest: socket.socket) -> bytes:
+    """One line as the driver types it, without its Enter."""
+    line = b""
+    while not line.endswith(b"\r"):
+        line += _read(guest, 1)
+    return line[:-1]
+
+
+def _guest_logs_in(guest: socket.socket, answer: bytes) -> None:
+    guest.sendall(b"sshd: listening on port 22\nlogin: ")
+    guest.sendall(_typed(guest) + b"\r\npassword: ")
+    _typed(guest)
+    guest.sendall(b"\r\nsession: job 15 console\nsession: shell is pid 22\n\r\n~> ")
+    guest.settimeout(LATE_S)
+    try:
+        first = guest.recv(1)
+    except TimeoutError:
+        first = b""
+    guest.settimeout(DRIVER_TIMEOUT_S)
+    guest.sendall(first + STARTED_15)
+    rest = _typed(guest)
+    guest.sendall(rest + b"\r\n" + answer + b"\r\n~> ")
+
+
+def _first_answer(log_in_and_ask, answer: bytes) -> str | None:
+    """What a driver said of the first command after a login: None when it
+    passed, else its failure."""
+    con, guest = _pair()
+    guest.settimeout(DRIVER_TIMEOUT_S)
+    ends = threading.Thread(target=_guest_logs_in, args=(guest, answer), daemon=True)
+    ends.start()
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            log_in_and_ask(con)
+        except Exception as exc:  # noqa: BLE001 - each driver has its own Failure
+            return f"{type(exc).__name__}: {exc}"
+    ends.join(DRIVER_TIMEOUT_S)
+    return None
+
+
+def _ask(con: ss.Console) -> None:
+    con.type_line(UNAME)
+    problem = ss.wrong_answer(con.expect(ss.PROMPT, DRIVER_TIMEOUT_S) or b"", UNAME, [HOSTNAME])
+    if problem:
+        raise AssertionError(problem)
+
+
+def _indium_run(con: ss.Console) -> None:
+    import indium_run_session
+    run = indium_run_session.Run(con, DRIVER_TIMEOUT_S, Path("/nonexistent"))
+    run.log_in({"user": "ada", "password": "pw"})
+    run.prints(UNAME, [HOSTNAME])
+
+
+def _setup(con: ss.Console) -> None:
+    import fde_session
+    import setup_session
+    boot = fde_session.Boot(con, None, None, None, DRIVER_TIMEOUT_S)
+    with mock.patch.object(setup_session, "prints", _only_the_first(setup_session.prints)):
+        setup_session.log_in(boot, {"user": "ada", "password": "pw", "hostname": HOSTNAME})
+
+
+def _only_the_first(prints):
+    """setup_session.prints for log_in's `uname -n`, which the guest here
+    answers, and for none of the commands after it."""
+    return lambda boot, command, want: prints(boot, command, want) if command == UNAME else None
+
+
+def _disk(con: ss.Console) -> None:
+    import disk_session
+    args = argparse.Namespace(login="ada:pw", timeout=DRIVER_TIMEOUT_S, build=False)
+
+    def bench(con, home, args):
+        _ask(con)
+        raise _Asked
+
+    with mock.patch.object(disk_session, "bench", bench), contextlib.suppress(_Asked):
+        disk_session.login_session(con, args)
+
+
+class _Asked(Exception):
+    """Ends a driver after its first command."""
+
+
+def _console_password(con: ss.Console) -> None:
+    import console_password_session as cps
+    cps.Boot(con, DRIVER_TIMEOUT_S, None).console_login()
+    _ask(con)
+
+
+@pytest.mark.unit
+def test_a_driver_that_logs_in_types_only_after_logins_line():
+    """One row per driver, and one each with a wrong answer, which must
+    still fail."""
+    sys.path[:0] = [str(REPO / "projects/indium/tools"), str(REPO / "projects/rperf/tools")]
+    drivers = [("indium_run", _indium_run), ("setup", _setup), ("disk", _disk),
+               ("console_password", _console_password)]
+
+    def reads_the_answer(driver):
+        problem = _first_answer(driver, HOSTNAME.encode())
+        assert problem is None, problem
+
+    def refuses_a_wrong_one(driver):
+        problem = _first_answer(driver, b"lab2")
+        assert problem is not None and "printed ['lab2'], not ['lab1']" in problem, problem
+
+    assert_rows(reads_the_answer, [(name, (driver,)) for name, driver in drivers])
+    assert_rows(refuses_a_wrong_one, [(f"{name}, wrong answer", (driver,)) for name, driver in drivers])
 
 
 @pytest.mark.unit

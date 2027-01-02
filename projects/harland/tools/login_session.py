@@ -125,7 +125,7 @@ import time
 from collections.abc import Callable
 
 from fbcon_screen import Qmp
-from shell_session import Console, PROMPT, is_prompt_line
+from shell_session import Console, LOGGED_IN, PROMPT, is_prompt_line
 
 LOGIN_PROMPT = b"login: "
 PASSWORD_PROMPT = b"password: "
@@ -138,10 +138,6 @@ LEASED = b"[resolvd] lease servers:"
 REFUSAL = b"Login incorrect"
 # authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
 REJECT_DELAY = 1.0
-# login's whole line, its line end too: when it comes after the shell's
-# prompt, a match that stopped short would leave the line end to open the
-# next command's output, and that command's echo would read as output.
-STARTED = re.compile(rb"login: session job (\d+) started\r?\n")
 SESSION = re.compile(rb"session: job (\d+) console")
 SHELL = re.compile(rb"session: shell is pid (\d+)")
 NO_HOME = re.compile(rb"session: cannot enter (\S+): [^;\r\n]+; starting in /\r?\n")
@@ -555,7 +551,7 @@ class Session:
         self.check(NO_HOME.search(out) is None, "the session enters the home", out)
         self.run_line("pwd", lambda p: p == [f"/home/{self.user}"],
                       "the first command runs in the home")
-        started = STARTED.search(out)
+        started = LOGGED_IN.search(out)
         session = SESSION.search(out)
         shell = SHELL.search(out)
         home_key = self.home_key.search(out)
@@ -744,13 +740,7 @@ class Session:
         self.refused("/tmp", NOT_IN_VIEW, "the shared /tmp is not in the session's view")
 
     def until_logged_in(self) -> bytes | None:
-        """Everything up to login's line (STARTED, through its line end) and
-        the first prompt of the session's shell, whichever comes last; None
-        when either did not come. login says its line once authd has
-        answered, and the shell of the session authd started may prompt
-        first."""
-        out, _ = self.con.expect_all([STARTED, PROMPT], self.timeout)
-        return out
+        return self.con.until_logged_in(self.timeout)
 
     def log_in(self, user: str, state: str) -> str | None:
         """Log `user` in at the waiting prompt (the password is the name):
@@ -759,7 +749,7 @@ class Session:
                           f"login asks for {user}'s password", self.con.buf):
             return None
         out = self.until_logged_in()
-        started = STARTED.search(out or b"")
+        started = LOGGED_IN.search(out or b"")
         if not self.check(started is not None, f"{user} logs in to an rzsh prompt",
                           out or self.con.buf):
             return None
@@ -895,7 +885,7 @@ class Session:
         out = self.until_logged_in()
         said = self.con.seen[since:]
         self.check(HUNG not in said, "svcd never takes authd for hung", said)
-        started = STARTED.search(said)
+        started = LOGGED_IN.search(said)
         if not self.check(out is not None and started is not None,
                           "the login outlasts the stall and reaches an rzsh prompt", said):
             return None
