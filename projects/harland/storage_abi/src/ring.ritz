@@ -159,10 +159,11 @@ impl StoreClient
 # The service end
 # ============================================================================
 
-# How far a service end that holds no request has come: what the end that
-# replaces it (StoreServer.resume) goes on from.
+# How far a service end has come: what the end that replaces it goes on
+# from, `StoreServer.resume` when it holds no request and `resume_owing`
+# when it does.
 pub struct StoreMarks
-    taken: u64                    # requests taken, each of them answered
+    taken: u64                    # requests taken
     answered: u64                 # completions posted
 
 pub struct StoreServer
@@ -191,11 +192,52 @@ impl StoreServer
         end.done_write = marks.answered
         end
 
+    # `resume`, where the last end also held the requests `owed`, oldest
+    # first: this end holds them, to read again (`request`) and answer.
+    # None for marks and a list that no end has: seqs out of order, not yet
+    # taken, or further back than the ring is deep.
+    pub fn resume_owing(
+        region: StoreRegion,
+        marks: StoreMarks,
+        owed: [u64],
+    ) -> Option<StoreServer>
+        var end: StoreServer = StoreServer.resume(region, marks)
+        if owed.len == 0
+            return Some(end)
+        let oldest: u64 = owed[0]
+        if oldest >= marks.taken or marks.taken - oldest > STORE_DEPTH
+            return None
+        for seq in oldest..marks.taken
+            end.answered[(seq & STORE_DEPTH_MASK) as i64] = true
+        var after: u64 = oldest
+        for seq in owed
+            if seq < after or seq >= marks.taken
+                return None
+            end.answered[(seq & STORE_DEPTH_MASK) as i64] = false
+            after = seq + 1
+        end.read = oldest
+        end.holding = owed.len as u64
+        Some(end)
+
     # Where this end stands. None while it holds a request it took.
     pub fn marks(self: @StoreServer) -> Option<StoreMarks>
         if self.holding != 0
             return None
-        Some(StoreMarks { taken: self.taken, answered: self.done_write })
+        Some(self.marks_owing())
+
+    # Where this end stands, whatever it holds: the caller names the requests
+    # it holds to the next end (`resume_owing`).
+    pub fn marks_owing(self: @StoreServer) -> StoreMarks
+        StoreMarks { taken: self.taken, answered: self.done_write }
+
+    # Request `seq` as its slot holds it now: one this end holds, whose slot
+    # the client does not have back. None for any other. The client can have
+    # rewritten it, so it is checked as a new one is.
+    pub fn request(self: @StoreServer, seq: u64) -> Option<StoreReq>
+        let slot: i64 = (seq & STORE_DEPTH_MASK) as i64
+        if seq < self.read or seq >= self.taken or self.answered[slot]
+            return None
+        Some(self.region.reqs[slot])
 
     pub fn arena(self: @StoreServer) -> Span<u8>
         self.region.arena
