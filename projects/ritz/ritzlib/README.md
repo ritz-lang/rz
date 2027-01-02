@@ -200,6 +200,8 @@ pub fn main() -> i32
 | `shm.ritz` | `ritzlib.shm` | anonymous shared memory as a grantable capability (Harland) |
 | `siphash.ritz` | `ritzlib.siphash` | SipHash-1-3 and SipHash-2-4 over a byte span |
 | `snapshot.ritz` | `ritzlib.snapshot` | tagged state snapshot: header, records and fields |
+| `snapshot_record.ritz` | `ritzlib.snapshot_record` | records of a snapshot, by a table of their fields |
+| `snapshot_schema.ritz` | `ritzlib.snapshot_schema` | whether one build can read another's snapshot |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |
 | `speed.ritz` | `ritzlib.speed` | how fast this CPU runs now: a fixed workload timed by the TSC |
