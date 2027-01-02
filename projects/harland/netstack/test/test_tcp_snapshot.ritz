@@ -11,7 +11,7 @@ import netstack.linksim { LinkFaults }
 import netstack.snap { RestoreError }
 import netstack.tcp.segment { SackBlock }
 import netstack.tcp.conn { Keepalive, Conn, TcpState, SND_CAP }
-import netstack.tcp.snapshot { conn_snapshot, TAG_SEND }
+import netstack.tcp.snapshot { conn_snapshot, SEND_CHUNK, TAG_SEND }
 import netstack.tcp.table_snapshot { table_snapshot, table_restore }
 import netstack.tcp.table { ConnTable }
 import test.support.handover { Build, Handover, HandoverError, SwapTo, run_handover, run_swaps }
@@ -83,9 +83,19 @@ const BUILD: u64 = 77
 const BIG: i64 = 10485760
 const MANY: i64 = 32
 const SEG: i64 = 1000
-const BUDGET_NS: i64 = 20000000
+# What a snapshot and its restore may cost, in percent of `timed_copies` of
+# the same bytes. They cost about 130% on an idle host and up to 190% beside
+# neighbours that stream memory.
+const BUDGET_PERCENT: i64 = 300
+# The fastest of a few rounds is the cost: the first faults the buffers in,
+# and a burst of load on the host slows only some.
+const ROUNDS: i64 = 8
+const SLOWEST_NS: i64 = 9223372036854775807
 
 var g_buf: [BIG]u8
+var g_from: [BIG]u8
+var g_through: [BIG]u8
+var g_to: [BIG]u8
 var g_a: ConnTable
 var g_b: ConnTable
 
@@ -320,26 +330,69 @@ fn test_restore_skips_a_record_type_it_does_not_know() -> i32
     g_b.remove(0)
     0
 
+# One handover timed.
+struct Swap
+    bytes: i64                       # the snapshot's length, in g_buf
+    nanos: i64                       # the CPU time it took
+
+# g_a's connections snapshotted and restored into an empty g_b.
+[[test_helper]]
+fn timed_swap() -> Swap
+    let start: CpuInstant = CpuInstant.now()
+    let n: i64 = freeze(@g_a, 0)
+    let buf: [u8] = @g_buf
+    g_b.init()
+    let restored: bool = table_restore(@&g_b, buf[0..n], 0).is_ok()
+    let took: i64 = start.elapsed().as_nanos()
+    assert restored, "the snapshot restores"
+    Swap { bytes: n, nanos: took }
+
+# The reference: `n` bytes copied out to one buffer and on to another, in
+# nanoseconds of CPU. A swap is those copies and its own bookkeeping: as many
+# bytes, in pieces as long, through as much memory. A busy host that slows
+# memory slows both.
+fn timed_copies(n: i64) -> i64
+    let from: [u8] = @g_from
+    let through: [u8] = @g_through
+    let to: [u8] = @g_to
+    let start: CpuInstant = CpuInstant.now()
+    copy_pieces(through[0..n], from[0..n])
+    copy_pieces(to[0..n], through[0..n])
+    start.elapsed().as_nanos()
+
+fn copy_pieces(to: [u8], from: [u8])
+    var at: i64 = 0
+    while at < from.len
+        let n: i64 = if from.len - at < SEND_CHUNK then from.len - at else SEND_CHUNK
+        to[at..at + n].copy_from(from[at..at + n])
+        at += n
+
 [[test]]
 fn test_snapshot_restore_of_many_full_connections_fits_the_budget() -> i32
     fill(@&g_a, MANY, SND_CAP)
-    let start = CpuInstant.now()
-    let n = freeze(@g_a, 0)
-    let buf: [u8] = @g_buf
+    # Pages never written all read from the kernel's one zero page.
+    for i in 0..BIG
+        g_from[i] = i as u8
+    var swap_ns: i64 = SLOWEST_NS
+    var copies_ns: i64 = SLOWEST_NS
+    var bytes: i64 = 0
+    for _ in 0..ROUNDS
+        let swap: Swap = timed_swap()
+        assert g_b.count() == MANY, "every connection came back"
+        assert g_b.conns[MANY - 1].send_unacked().len == SND_CAP, "with its full send buffer"
+        for i in 0..MANY
+            g_b.remove(i)
+        bytes = swap.bytes
+        if swap.nanos < swap_ns
+            swap_ns = swap.nanos
+        let copies: i64 = timed_copies(bytes)
+        if copies < copies_ns
+            copies_ns = copies
     for i in 0..MANY
         g_a.remove(i)
-    g_b.init()
-    match table_restore(@&g_b, buf[0..n], 0)
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the snapshot restores"
-    let took = start.elapsed().as_nanos()
-    print("snapshot {n} bytes, snapshot+restore of {MANY} connections {took} ns\n")
-    assert g_b.count() == MANY, "every connection came back"
-    assert g_b.conns[MANY - 1].send_unacked().len == SND_CAP, "with its full send buffer"
-    assert took < BUDGET_NS, "snapshot and restore stay within the budget"
-    for i in 0..MANY
-        g_b.remove(i)
+    let percent: i64 = swap_ns * 100 / copies_ns
+    print("{MANY} connections, {bytes} bytes: {swap_ns} ns, {percent}% of {copies_ns} ns\n")
+    assert percent <= BUDGET_PERCENT, "a swap costs at most three times copying its bytes twice"
     0
 
 [[test]]
