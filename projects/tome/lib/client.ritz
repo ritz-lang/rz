@@ -5,6 +5,7 @@
 
 import ritzlib.sys
 import ritzlib.fd
+import ritzlib.plain_text { plain_text }
 import ritzlib.span
 import ritzlib.result
 import ritzlib.io
@@ -239,152 +240,74 @@ pub fn client_reply_int(reply: StrView, start: i32, out: *i64) -> i32
     return start + cr as i32
 
 
-# Print a RESP response in human-readable format
+# Print a RESP response in human-readable format, the server's text through
+# plain_text: what a client stored must not drive this terminal.
 pub fn client_print_response(c: *TomeClient)
     if c.read_len <= 0
         prints("(empty response)\n")
         return
 
-    let buf: *u8 = @c.read_buf[0]
     let read: [u8] = @c.read_buf
     let reply: StrView = read.to(c.read_len as i64).as_strview()
-    let first: u8 = *buf
+    # The reply without its type byte and its last CRLF.
+    let body: StrView = reply.slice(1, reply.len - 2)
 
-    if first == 43  # '+' Simple string
-        # Print without the + prefix and \r\n suffix
-        var i: i32 = 1
-        while i < c.read_len - 2
-            let ch: *u8 = buf + i
-            print_char(*ch)
-            i += 1
-        print_char(10)  # newline
+    let shown: String = plain_text(body)
 
-    else if first == 45  # '-' Error
-        prints("(error) ")
-        var i: i32 = 1
-        while i < c.read_len - 2
-            let ch: *u8 = buf + i
-            print_char(*ch)
-            i += 1
-        print_char(10)
+    match reply.get(0)
+        '+' => print("{shown}\n")
+        '-' => print("(error) {shown}\n")
+        ':' => print("(integer) {shown}\n")
+        '$' => print_bulk(body)
+        '*' => print_array(reply)
+        _ =>
+            let raw: String = plain_text(reply)
+            print("(raw) {raw}\n")
 
-    else if first == 58  # ':' Integer
-        prints("(integer) ")
-        var i: i32 = 1
-        while i < c.read_len - 2
-            let ch: *u8 = buf + i
-            print_char(*ch)
-            i += 1
-        print_char(10)
 
-    else if first == 36  # '$' Bulk string
-        # Check for null: $-1\r\n
-        let second: *u8 = buf + 1
-        if *second == 45  # '-'
-            prints("(nil)\n")
+# A bulk reply's `<length>\r\n<value>`; a negative length is no value.
+fn print_bulk(body: StrView)
+    if body.starts_with("-")
+        prints("(nil)\n")
+        return
+    let value: String = plain_text(body.skip(body.find_byte('\r') + 2))
+    print("\"{value}\"\n")
+
+
+# An array reply, one numbered line for each element: the strings and
+# integers up to the first element of another type, or the end of what came.
+fn print_array(reply: StrView)
+    if reply.skip(1).starts_with("-")
+        prints("(empty array)\n")
+        return
+    var count: i64 = 0
+    let at: i32 = client_reply_int(reply, 1, @count)
+    if at < 0
+        prints("(protocol error) bad array count\n")
+        return
+    print("(array with {count} elements)\n")
+
+    var rest: StrView = reply.skip(at as i64 + 2)
+    var n: i64 = 1
+    while n <= count and rest.len > 0
+        let head: StrView = rest.take(rest.find_byte('\r'))
+        let after: StrView = rest.skip(head.len + 2)
+        if head.starts_with("$-")
+            print("{n}) (nil)\n")
+            rest = after
+        else if head.starts_with("$")
+            var len: i64 = 0
+            if resp_parse_i64(head.skip(1), @len) == 0
+                prints("(protocol error) bad bulk length\n")
+                return
+            let value: StrView = after.take(len)
+            let shown: String = plain_text(value)
+            print("{n}) \"{shown}\"\n")
+            rest = after.skip(value.len + 2)
+        else if head.starts_with(":")
+            let number: String = plain_text(head.skip(1))
+            print("{n}) (integer) {number}\n")
+            rest = after
+        else
             return
-
-        # Find the \r\n after length
-        var len_end: i32 = 1
-        while len_end < c.read_len
-            let ch: *u8 = buf + len_end
-            if *ch == 13  # \r
-                break
-            len_end += 1
-
-        # Print the data (starts after \r\n)
-        prints("\"")
-        var i: i32 = len_end + 2  # Skip \r\n
-        while i < c.read_len - 2  # Stop before trailing \r\n
-            let ch: *u8 = buf + i
-            print_char(*ch)
-            i += 1
-        prints("\"\n")
-
-    else if first == 42  # '*' Array
-        # Check for null array: *-1\r\n
-        let second: *u8 = buf + 1
-        if *second == 45
-            prints("(empty array)\n")
-            return
-
-        # Parse array count
-        var count: i64 = 0
-        var i: i32 = client_reply_int(reply, 1, @count)
-        if i < 0
-            prints("(protocol error) bad array count\n")
-            return
-
-        # Simple array printing - show count
-        print("(array with {count} elements)\n")
-
-        # Parse and print each element
-        i += 2  # Skip \r\n
-        var elem: i64 = 0
-        while elem < count && i < c.read_len
-            let type_char: *u8 = buf + i
-
-            if *type_char == 36  # Bulk string
-                i += 1
-                # Check null
-                let next: *u8 = buf + i
-                if *next == 45
-                    let elem_n: i64 = elem + 1
-                    print("{elem_n}) (nil)\n")
-                    i += 4  # Skip -1\r\n
-                    elem += 1
-                    continue
-
-                # Parse length
-                var blen: i64 = 0
-                i = client_reply_int(reply, i, @blen)
-                if i < 0
-                    prints("(protocol error) bad bulk length\n")
-                    return
-                i += 2  # Skip \r\n
-
-                # Print element
-                let elem_n: i64 = elem + 1
-                print("{elem_n}) \"")
-                var j: i64 = 0
-                while j < blen && i < c.read_len
-                    let ch: *u8 = buf + i
-                    print_char(*ch)
-                    i += 1
-                    j += 1
-                prints("\"\n")
-                i += 2  # Skip trailing \r\n
-
-            else if *type_char == 58  # Integer
-                i += 1
-                let elem_n: i64 = elem + 1
-                print("{elem_n}) (integer) ")
-                while i < c.read_len
-                    let ch: *u8 = buf + i
-                    if *ch == 13
-                        break
-                    print_char(*ch)
-                    i += 1
-                print_char(10)
-                i += 2
-
-            else
-                # Unknown type, skip
-                break
-
-            elem += 1
-
-    else
-        # Unknown format, print raw
-        prints("(raw) ")
-        var i: i32 = 0
-        while i < c.read_len
-            let ch: *u8 = buf + i
-            if *ch == 13
-                prints("\\r")
-            else if *ch == 10
-                prints("\\n")
-            else
-                print_char(*ch)
-            i += 1
-        print_char(10)
+        n += 1

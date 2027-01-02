@@ -1,0 +1,95 @@
+# test/test_sec_serving.ritz - the built tome-server, asked over loopback
+import ritzlib.command { Command }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string { String, string_new, string_from_bytes }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Background, Captured, expect_connect, expect_exec }
+import ritzlib.testlib { expect_free_port, spawn_background }
+import ritzlib.time { sleep_ms }
+
+const SERVER: StrView = "build/debug/tome-server"
+const CLI: StrView = "build/debug/tome-cli"
+const REPLY_TIMEOUT_MS: i32 = 2000
+
+# The reply to `request`, the first thing said on a fresh connection to
+# `port`. Waits for the server to listen.
+[[test_helper]]
+fn ask(port: i32, request: StrView) -> String
+    var s: Socket = expect_connect(port, REPLY_TIMEOUT_MS)
+    defer s.close()
+    s.send_str(request)
+    var got: Vec<u8> = vec_new<u8>()
+    match s.recv(@&got, 256)
+        Ok(_) => string_from_bytes(span_from_vec<u8>(@got))
+        Err(_) =>
+            assert false, "the server answers"
+            string_new()
+
+# `tome-server <options> --port <port>`.
+[[test_helper]]
+fn serve(port: i32, options: [StrView]) -> Background
+    var port_text: String = string_new()
+    port_text.push_i64(port as i64)
+    var program: Command = Command.new(SERVER)
+    for option in options
+        program.arg(option)
+    program.arg("--port")
+    program.arg(port_text.as_view())
+    match spawn_background(@&program)
+        Ok(running) => running
+        Err(_) =>
+            assert false, "tome-server starts"
+            unreachable("a failed assert ends the test")
+
+# `--password=secret`, the spelling most tools take.
+[[test]]
+fn test_server_refuses_an_option_it_does_not_know() -> i32
+    let port: i32 = expect_free_port()
+    let server: Background = serve(port, ["--password=secret"])
+    sleep_ms(500)
+    var s: Socket = match socket_tcp()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "a TCP socket opens"
+            return 1
+    defer s.close()
+    assert s.connect("127.0.0.1", port).is_err(), "it does not serve without the password"
+    0
+
+# How `program` ends when its command line is `args`.
+[[test_helper]]
+fn expect_refused(program: StrView, args: [StrView], why: StrView)
+    let environment: [StrView] = []
+    let input: [u8] = "".as_bytes()
+    let run: Captured = expect_exec(program, args, environment, input)
+    assert run.status.exit_code == 1, "it does not start"
+    assert run.says(why), "it says why"
+
+[[test]]
+fn test_server_refuses_a_malformed_command_line() -> i32
+    expect_refused(SERVER, ["--pasword", "secret"], "unknown option \"--pasword\"")
+    expect_refused(SERVER, ["secret"], "unknown option \"secret\"")
+    expect_refused(SERVER, ["--password"], "--password requires a value")
+    expect_refused(SERVER, ["--password", "--blocking", "extra"], "unknown option \"extra\"")
+    0
+
+[[test]]
+fn test_cli_refuses_an_option_it_does_not_know() -> i32
+    expect_refused(CLI, ["--port=7000"], "unknown option \"--port=7000\"")
+    0
+
+# One client of the blocking server that says nothing, then a second.
+[[test]]
+fn test_blocking_server_survives_a_silent_client() -> i32
+    let port: i32 = expect_free_port()
+    let server: Background = serve(port, ["--blocking"])
+    let first: String = ask(port, "PING\r\n")
+    assert first.starts_with("+PONG"), "the server is up"
+    var silent: Socket = expect_connect(port, REPLY_TIMEOUT_MS)
+    defer silent.close()
+    let second: String = ask(port, "PING\r\n")
+    assert second.starts_with("+PONG"), "the next client is answered"
+    0
