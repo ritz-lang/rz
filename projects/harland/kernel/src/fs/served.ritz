@@ -9,7 +9,13 @@
 # A service adds a row with ServiceMount once it serves its name. The
 # kernel's own views stay its own: no row takes "/", /sys, /boot, the
 # shipped image, /dev, /run, /tmp or /staged, and no two rows nest, so a
-# path has one server. A row goes when its service exits.
+# path has one server.
+#
+# A row is the service's, by its id in the registry (ipc/service.ritz), and
+# outlives the process: when its server exits the row is vacant, pid 0, and
+# a call on its paths waits for the next (fs/link_rows.ritz
+# link_wait_mount), which takes the row by mounting the same prefix. So a
+# path never falls back to the kernel's tree while its service restarts.
 #
 # Rows are written on the BSP (ServiceMount and the exit path are not
 # SYS_LOCAL), each in full before the fence that publishes it; a proxied
@@ -41,23 +47,26 @@ pub enum ServedRefusal
     TooLong             # longer than SERVED_PREFIX_MAX
     Reserved            # the kernel serves it
     Taken               # it is, holds or lies below another row's prefix
-    Mounted             # the service serves a prefix already: one each
+    Mounted             # a live server of the service serves a prefix already: one each
     Full                # SERVED_MAX rows are in use
 
-# Who serves a path: the service's pid and its prefix's length, so the
-# path relative to the mount is the rest.
+# Who serves a path: its service, the process that is its server now, and
+# its prefix's length, so the path relative to the mount is the rest.
 pub struct ServedBy
-    pid: u32
+    service: u32
+    pid: u32                # 0 while the service has no server
     mount_len: i64
 
-# A live row: the service and the prefix it serves.
+# A live row: the service, its server and the prefix it serves.
 pub struct ServedMount
-    pid: u32
+    service: u32
+    pid: u32                # 0 while the service has no server
     prefix: StrView         # a view of the row: good until the row goes
 
 struct ServedRow
     live: bool
-    pid: u32
+    service: u32
+    pid: u32                # 0: vacant
     len: i64
     bytes: [SERVED_PREFIX_MAX]u8
 
@@ -66,33 +75,66 @@ pub struct ServedTable
 
 impl ServedTable
     pub fn new() -> ServedTable
-        let empty = ServedRow { live: false, pid: 0, len: 0, bytes: [0; SERVED_PREFIX_MAX] }
+        let empty = ServedRow {
+            live: false, service: 0, pid: 0, len: 0, bytes: [0; SERVED_PREFIX_MAX],
+        }
         ServedTable { rows: [empty; SERVED_MAX] }
 
-    # Serve `prefix` (absolute and normal) from process `pid`, which
-    # serves no other: an exchange's authority page is written for one
-    # mount (store_link.ritz).
-    pub fn add(self: @&ServedTable, pid: u32, prefix: StrView) -> Result<(), ServedRefusal>
+    # Serve `prefix` (absolute and normal) from process `pid`, the server
+    # of service `service`, which serves no other: an exchange's authority
+    # page is written for one mount (store_link.ritz). The vacant row the
+    # service's last server left is taken again, or goes when the prefix is
+    # another.
+    pub fn add(
+        self: @&ServedTable, pid: u32, service: u32, prefix: StrView,
+    ) -> Result<(), ServedRefusal>
         prefix_check(prefix)?
-        if self.mount_of(pid).is_some()
-            return Err(ServedRefusal.Mounted)
-        var free: i64 = SERVED_MAX
-        for i in 0..SERVED_MAX
-            if self.rows[i].live
-                let other: StrView = self.prefix_at(i)
-                if route_is_dir(prefix, other) or route_is_dir(other, prefix)
-                    return Err(ServedRefusal.Taken)
-            else if free == SERVED_MAX
-                free = i
-        if free == SERVED_MAX
-            return Err(ServedRefusal.Full)
+        let old: Option<i64> = self.row_of(service)
+        match old
+            Some(i) =>
+                if self.rows[i].pid != 0
+                    return Err(ServedRefusal.Mounted)
+                if self.prefix_at(i).eq(prefix)
+                    atomic_store(@self.rows[i].pid, pid)
+                    return Ok(())
+            None => pass
+        let free: i64 = self.row_for(prefix, service, old)?
+        self.rows[free].live = false
+        fence()
         for b in 0..prefix.len
             self.rows[free].bytes[b] = prefix.get(b)
         self.rows[free].len = prefix.len
+        self.rows[free].service = service
         self.rows[free].pid = pid
         fence()
         self.rows[free].live = true
         Ok(())
+
+    # The row a new `prefix` goes in: `old`, the service's own, or a free
+    # one. Taken when the prefix meets another service's.
+    fn row_for(
+        self: @ServedTable, prefix: StrView, service: u32, old: Option<i64>,
+    ) -> Result<i64, ServedRefusal>
+        var free: Option<i64> = old
+        for i in 0..SERVED_MAX
+            if self.rows[i].live and self.rows[i].service == service
+                continue
+            if self.rows[i].live
+                let other: StrView = self.prefix_at(i)
+                if route_is_dir(prefix, other) or route_is_dir(other, prefix)
+                    return Err(ServedRefusal.Taken)
+            else if free.is_none()
+                free = Some(i)
+        match free
+            Some(i) => Ok(i)
+            None => Err(ServedRefusal.Full)
+
+    # The row of service `service`, live or vacant.
+    fn row_of(self: @ServedTable, service: u32) -> Option<i64>
+        for i in 0..SERVED_MAX
+            if self.rows[i].live and self.rows[i].service == service
+                return Some(i)
+        None
 
     # Whether any row is live: a path call need look no further when none is.
     pub fn serves_any(self: @ServedTable) -> bool
@@ -105,13 +147,25 @@ impl ServedTable
     pub fn at(self: @ServedTable, path: StrView) -> Option<ServedBy>
         for i in 0..SERVED_MAX
             if self.rows[i].live and route_is_dir(path, self.prefix_at(i))
-                return Some(ServedBy { pid: self.rows[i].pid, mount_len: self.rows[i].len })
+                return Some(ServedBy {
+                    service: self.rows[i].service, pid: self.server_at(i),
+                    mount_len: self.rows[i].len,
+                })
         None
 
-    # The prefix process `pid` serves, or None.
+    # The process that serves service `service`'s mount: 0 while the mount
+    # is vacant, None when it has none.
+    pub fn server_of(self: @ServedTable, service: u32) -> Option<u32>
+        let i: i64 = self.row_of(service)?
+        Some(self.server_at(i))
+
+    # The prefix process `pid` serves, or None: no process is 0, a vacant
+    # row's.
     pub fn mount_of(self: @ServedTable, pid: u32) -> Option<StrView>
+        if pid == 0
+            return None
         for i in 0..SERVED_MAX
-            if self.rows[i].live and self.rows[i].pid == pid
+            if self.rows[i].live and self.server_at(i) == pid
                 return Some(self.prefix_at(i))
         None
 
@@ -119,13 +173,18 @@ impl ServedTable
     pub fn mount_at(self: @ServedTable, i: i64) -> Option<ServedMount>
         if not (0 <= i < SERVED_MAX) or not self.rows[i].live
             return None
-        Some(ServedMount { pid: self.rows[i].pid, prefix: self.prefix_at(i) })
+        Some(ServedMount {
+            service: self.rows[i].service, pid: self.server_at(i), prefix: self.prefix_at(i),
+        })
 
-    # Every row of process `pid` goes: it exited.
-    pub fn drop_pid(self: @&ServedTable, pid: u32)
+    # Process `pid` exited: the row it served is vacant.
+    pub fn vacate(self: @&ServedTable, pid: u32)
         for i in 0..SERVED_MAX
             if self.rows[i].live and self.rows[i].pid == pid
-                self.rows[i].live = false
+                atomic_store(@self.rows[i].pid, 0)
+
+    fn server_at(self: @ServedTable, i: i64) -> u32
+        atomic_load(@self.rows[i].pid)
 
     fn prefix_at(self: @ServedTable, i: i64) -> StrView
         StrView { ptr: @self.rows[i].bytes[0], len: self.rows[i].len }

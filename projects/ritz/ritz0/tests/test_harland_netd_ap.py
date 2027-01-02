@@ -149,7 +149,7 @@ def test_the_netd_that_takes_the_nic_over_keeps_its_pinned_cpu():
     # The thread sleeps on its wait set, and a kernel thread has no pid: the
     # tick wakes it by its slot.
     tick = _fn_body(_code(KERNEL_SRC / "proc" / "waitset.ritz"), "waitset_tick")
-    _in_order(tick, "if pid == 0", "proc_wake_kernel(slot, BLOCK_WAIT)", "proc_wake_pid(pid, BLOCK_WAIT)")
+    _in_order(tick, "if pid == 0", "proc_wake_kernel(slot, BLOCK_WAIT)", "proc_wake_pid(pid, TIMED_WAITS[i])")
 
 
 @pytest.mark.unit
