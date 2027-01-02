@@ -6,6 +6,7 @@
 import ritzlib.gvec
 import ritzlib.hashmap
 import ritzlib.option
+import ritzlib.result
 import ritzlib.string
 import ritzlib.strview
 import tome.pool
@@ -20,7 +21,7 @@ import tome.store
 
 # A new empty set.
 pub fn set_new() -> Set
-    Set { members: pool_new<String>(), index: hashmap_new<StrView, i64>() }
+    Set { members: pool_new<String>(), index: hashmap_new<StrView, i64>(), bytes: 0 }
 
 # Add a member to the set. Returns 1 if added, 0 if already present.
 pub fn set_add(set: @&Set, value: StrView) -> i32
@@ -28,6 +29,7 @@ pub fn set_add(set: @&Set, value: StrView) -> i32
         return 0
     let slot: i64 = set.members.insert(string_from_strview(value))
     set.index.insert(set.members.item(slot).as_view(), slot)
+    set.bytes += string_memory(value)
     return 1
 
 # Remove a member from the set. Returns 1 if removed, 0 if not found.
@@ -37,6 +39,7 @@ pub fn set_remove(set: @&Set, value: StrView) -> i32
             # Out of the index first: its key views the member's bytes.
             set.index.remove(value)
             set.members.remove(slot, string_new())
+            set.bytes -= string_memory(value)
             return 1
         None => return 0
 
@@ -62,25 +65,15 @@ pub fn set_members(set: @Set) -> Vec<StrView>
 # Store Set Operations
 # ============================================================================
 
-# Helper: Get or create set for key. None if key exists with wrong type.
-fn store_get_or_create_set(s: *Store, key: StrView) -> Option<@&Set>
-    match store_find_entry(s, key)
-        Some(entry) =>
-            if entry.value_type == VALUE_SET
-                return Some(s.sets.at(entry.value_slot))
-            return None  # Wrong type
+# key's set, created if the key is free, with room for `more` bytes.
+fn store_set_for_write(s: *Store, key: StrView, more: i64) -> Result<@&Set, StoreError>
+    match store_open_collection(s, key, VALUE_SET, more)?
+        Some(slot) => return Ok(s.sets.at(slot))
         None => pass
-
-    # Create new set
-    let slot: i64 = s.sets.insert(set_new())
-    let fresh: @&Entry = store_create_entry(s, key)
-    fresh.value_slot = slot
-    fresh.value_type = VALUE_SET
-
-    # Track initial memory
-    s.used_memory += entry_memory(s, fresh)
-
-    return Some(s.sets.at(slot))
+    var empty: Set = set_new()
+    store_make_room_for_key(s, key, set_memory(@empty) + more)?
+    let fresh: i64 = store_add_collection(s, key, VALUE_SET, s.sets.insert(empty))
+    Ok(s.sets.at(fresh))
 
 # Helper: Get existing set for key. None if not found, expired or wrong type.
 fn store_get_set(s: *Store, key: StrView) -> Option<@&Set>
@@ -91,22 +84,30 @@ fn store_get_set(s: *Store, key: StrView) -> Option<@&Set>
             return None  # Wrong type
         None => return None
 
-# SADD: Add member(s) to set. Returns number of elements added.
-# Creates set if key doesn't exist. Returns -1 if key exists with wrong type.
-pub fn store_sadd(s: *Store, key: StrView, member: StrView) -> i64
-    match store_get_or_create_set(s, key)
-        Some(set) => return set_add(set, member) as i64
-        None => return -1  # Key exists with wrong type
+# SADD: Add a member to the set, created if the key is free.  True if it was
+# not there yet.
+pub fn store_sadd(s: *Store, key: StrView, member: StrView) -> Result<bool, StoreError>
+    if store_sismember(s, key, member) == 1
+        return Ok(false)
+    let set: @&Set = store_set_for_write(s, key, string_memory(member))?
+    let before: i64 = set_memory(set)
+    set_add(set, member)
+    store_count_change(s, key, set_memory(set) - before)
+    Ok(true)
 
-# SREM: Remove member(s) from set. Returns number of elements removed.
-# Returns 0 if key doesn't exist. Returns -1 if key exists with wrong type.
+# SREM: Remove a member. Returns 1 if removed, 0 if the member or the key is
+# missing, -1 if the key holds another type.
 pub fn store_srem(s: *Store, key: StrView, member: StrView) -> i64
     match store_live_entry(s, key)
         Some(entry) =>
             if entry.value_type != VALUE_SET
-                return -1  # Wrong type
-            return set_remove(s.sets.at(entry.value_slot), member) as i64
-        None => return 0  # Key not found or expired
+                return -1
+            let set: @&Set = s.sets.at(entry.value_slot)
+            let before: i64 = set_memory(set)
+            let removed: i32 = set_remove(set, member)
+            store_count_change(s, key, set_memory(set) - before)
+            removed as i64
+        None => 0
 
 # SISMEMBER: Check if member is in set. Returns 1 if present, 0 if not.
 # Returns 0 if key doesn't exist.

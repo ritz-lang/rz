@@ -1,0 +1,201 @@
+# test/test_sec_store.ritz - a Store's memory limit against what callers put in
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.time { sleep_ms }
+import lib.tome
+
+const LIMIT: i64 = 65536
+const WRITES: i64 = 1024
+const BLOCK_BYTES: i64 = 1024
+
+fn block() -> String
+    var out: String = string_new()
+    for _ in 0..BLOCK_BYTES
+        out.push('x')
+    out
+
+# `block` with a number in front, so that each one differs.
+fn numbered_block(i: i64) -> String
+    var out: String = string_new()
+    let tail: String = block()
+    out.push_i64(i)
+    out.push_str(tail.as_view())
+    out
+
+# 1 MiB of strings under distinct keys, limit 64 KiB, default policy.
+[[test]]
+fn test_store_set_caps_memory_at_the_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    var value: String = block()
+    for i in 0..WRITES
+        var key: String = string_from("k")
+        key.push_i64(i)
+        store_set(@store, key.as_view(), value.as_view())
+    assert store_memory_usage(@store) <= LIMIT, "the limit holds"
+    assert store_len(@store) > 0, "the writes that fit were taken"
+    0
+
+# A key costs its entry as well as its bytes.
+[[test]]
+fn test_store_set_counts_the_entry_of_an_empty_value() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "")
+    assert store_memory_usage(@store) >= sizeof(Entry), "the entry is counted"
+    0
+
+# The bytes a list holds, pushed one value at a time, are counted.
+[[test]]
+fn test_store_rpush_caps_memory_at_the_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    store_set_eviction_policy(@store, EVICT_LRU)
+    var value: String = block()
+    for _ in 0..WRITES
+        store_rpush(@store, "q", value.as_view())
+    let held: i64 = store_llen(@store, "q") * BLOCK_BYTES
+    assert 0 < held <= LIMIT, "a list cannot hold 1 MiB under a 64 KiB limit"
+    0
+
+# The policy makes room among the other keys, not in the one being written.
+[[test]]
+fn test_store_rpush_never_evicts_its_own_list() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    store_set_eviction_policy(@store, EVICT_LRU)
+    var value: String = block()
+    store_rpush(@store, "other", value.as_view())
+    store_rpush(@store, "other", value.as_view())
+    store_rpush(@store, "q", "first")
+    for _ in 0..WRITES
+        store_rpush(@store, "q", value.as_view())
+    assert store_lindex(@store, "q", 0).eq("first"), "the list kept what it had"
+    assert store_exists(@store, "other") == 0, "the other key made room"
+    0
+
+[[test]]
+fn test_store_sadd_caps_memory_at_the_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    for i in 0..WRITES
+        let member: String = numbered_block(i)
+        store_sadd(@store, "s", member.as_view())
+    assert 0 < store_scard(@store, "s") * BLOCK_BYTES <= LIMIT, "a set stops at the limit"
+    0
+
+[[test]]
+fn test_store_hset_caps_memory_at_the_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    for i in 0..WRITES
+        let field: String = string_from_i64(i)
+        let value: String = block()
+        store_hset(@store, "h", field.as_view(), value.as_view())
+    assert 0 < store_hlen(@store, "h") * BLOCK_BYTES <= LIMIT, "a hash stops at the limit"
+    0
+
+[[test]]
+fn test_store_zadd_caps_memory_at_the_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, LIMIT)
+    for i in 0..WRITES
+        let member: String = numbered_block(i)
+        store_zadd(@store, "z", i as f64, member.as_view())
+    assert 0 < store_zcard(@store, "z") * BLOCK_BYTES <= LIMIT, "a sorted set stops at the limit"
+    0
+
+# At the limit, what needs no more room is still taken.
+[[test]]
+fn test_store_full_takes_a_write_that_does_not_grow() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "value")
+    store_sadd(@store, "s", "member")
+    store_hset(@store, "h", "field", "value")
+    store_zadd(@store, "z", 1.0, "member")
+    store_set_maxmemory(@store, store_memory_usage(@store))
+    assert store_set(@store, "k", "VALUE").is_ok(), "the same length"
+    assert store_sadd(@store, "s", "member").is_ok(), "a member already there"
+    assert store_hset(@store, "h", "field", "VALUE").is_ok(), "a field's new value"
+    assert store_zadd(@store, "z", 2.0, "member").is_ok(), "a new score"
+    assert store_set(@store, "k", "longer value").is_err(), "one that grows"
+    assert store_get_strview(@store, "k").eq("VALUE"), "a refused write keeps the old value"
+    0
+
+# A value that can never fit does not empty the store on the way.
+[[test]]
+fn test_store_set_evicts_nothing_for_a_value_past_the_limit() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    store_set_maxmemory(@store, BLOCK_BYTES)
+    store_set_eviction_policy(@store, EVICT_LRU)
+    var value: String = block()
+    assert store_set(@store, "big", value.as_view()).is_err(), "it does not fit"
+    assert store_exists(@store, "k") == 1, "the other key stays"
+    0
+
+# A store grown large and then emptied is sparse: the one key left is found.
+[[test]]
+fn test_store_evicts_from_a_sparse_table() -> i32
+    var store: Store = store_new()
+    for i in 0..WRITES
+        let key: String = string_from_i64(i)
+        store_set(@store, key.as_view(), "v")
+    for i in 1..WRITES
+        let key: String = string_from_i64(i)
+        store_del(@store, key.as_view())
+    store_set_maxmemory(@store, store_memory_usage(@store) + 1)
+    store_set_eviction_policy(@store, EVICT_RANDOM)
+    assert store_set(@store, "n", "v").is_ok(), "the old key makes room"
+    assert store_exists(@store, "0") == 0, "it is gone"
+    0
+
+# Every byte a write adds, a delete takes off.
+[[test]]
+fn test_store_del_refuses_negative_memory_use() -> i32
+    var store: Store = store_new()
+    var value: String = block()
+    for _ in 0..WRITES
+        store_rpush(@store, "q", value.as_view())
+    store_del(@store, "q")
+    assert store_memory_usage(@store) == 0, "an empty store uses nothing"
+    0
+
+[[test]]
+fn test_store_memory_returns_to_zero_after_every_kind_of_change() -> i32
+    var store: Store = store_new()
+    for i in 0..100
+        let text: String = string_from_i64(i)
+        let t: StrView = text.as_view()
+        store_lpush(@store, "l", t)
+        store_sadd(@store, "s", t)
+        store_hset(@store, "h", t, t)
+        store_hset(@store, "h", t, "a longer value")
+        store_zadd(@store, "z", i as f64, t)
+        store_zadd(@store, "z", 0.5, t)
+    for i in 0..50
+        let text: String = string_from_i64(i)
+        let t: StrView = text.as_view()
+        store_lpop(@store, "l")
+        store_rpop(@store, "l")
+        store_srem(@store, "s", t)
+        store_hdel(@store, "h", t)
+        store_zrem(@store, "z", t)
+    for key in ["l", "s", "h", "z"]
+        store_del(@store, key)
+    assert store_memory_usage(@store) == 0, "an empty store uses nothing"
+    0
+
+# A write to an expired key starts a new value.
+[[test]]
+fn test_store_writes_over_an_expired_key() -> i32
+    var store: Store = store_new()
+    store_setex(@store, "k", "old", 1)
+    store_rpush(@store, "q", "old")
+    store_expire(@store, "q", 1)
+    sleep_ms(2100)
+    store_set(@store, "k", "new")
+    assert store_get_strview(@store, "k").eq("new"), "the new value is readable"
+    assert store_rpush(@store, "q", "new").unwrap_or(0) == 1, "the old elements are gone"
+    0

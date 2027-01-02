@@ -42,7 +42,8 @@ import ritzlib.span { Span, span_from_strview }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import tome.tome { Store, store_new, store_with_cap }
+import tome.tome { Store, StoreError, store_new, store_with_cap }
+import tome.tome { EVICT_LRU, store_set_eviction_policy }
 import tome.tome { store_set_maxmemory, store_get_maxmemory, store_memory_usage }
 import tome.tome { store_set, store_get_strview }
 import tome.tome { store_exists, store_del, store_setex }
@@ -75,6 +76,9 @@ pub const CACHE_OK: i32 = 0
 pub const CACHE_ERR_NOT_INITIALIZED: i32 = -1
 pub const CACHE_ERR_NOT_IMPLEMENTED: i32 = -2
 pub const CACHE_ERR_BAD_MODE: i32 = -3
+pub const CACHE_ERR_TOO_LARGE: i32 = -4      # the value is over the cache's memory limit
+pub const CACHE_ERR_BAD_TTL: i32 = -5        # past tome's STORE_MAX_TTL_SECS
+pub const CACHE_ERR_WRONG_TYPE: i32 = -6     # the key holds a tome collection
 
 # ============================================================================
 # Cache (combines both backing modes behind one struct)
@@ -109,8 +113,8 @@ pub struct Cache
 pub fn cache_new() -> Cache
     Cache { mode: CACHE_MODE_EMBEDDED }
 
-# Initialize an in-process embedded cache.  `max_memory_bytes` may be 0
-# to disable the limit.  Returns CACHE_OK on success.
+# Initialize an in-process embedded cache.  Past `max_memory_bytes` (0: no
+# limit) the least recently used keys make room.  Returns CACHE_OK on success.
 pub fn cache_init_embedded(c: *Cache, max_memory_bytes: i64) -> i32
     c.mode = CACHE_MODE_EMBEDDED
     c.initialized = 0
@@ -121,6 +125,7 @@ pub fn cache_init_embedded(c: *Cache, max_memory_bytes: i64) -> i32
     c.store = store_new()
     if max_memory_bytes > 0
         store_set_maxmemory(@c.store, max_memory_bytes)
+        store_set_eviction_policy(@c.store, EVICT_LRU)
 
     c.initialized = 1
     return CACHE_OK
@@ -207,14 +212,28 @@ pub fn cache_len(c: *Cache) -> i64
 # CRUD on byte-string values (binary-safe)
 # ----------------------------------------------------------------------------
 
+fn cache_error(e: StoreError) -> i32
+    match e
+        WrongType => CACHE_ERR_WRONG_TYPE
+        OutOfMemory => CACHE_ERR_TOO_LARGE
+        TtlTooLong => CACHE_ERR_BAD_TTL
+
+# The code for a write to `key`.  A refused one drops what the key held: a
+# miss sends the reader to the database, a stale hit would not.
+fn cache_written(c: *Cache, key: StrView, written: Result<(), StoreError>) -> i32
+    match written
+        Ok(_) => CACHE_OK
+        Err(e) =>
+            store_del(@c.store, key)
+            cache_error(e)
+
 # Set a key to a value with no expiry.
 pub fn cache_set(c: *Cache, key: StrView, val: StrView) -> i32
     if c.connected == 0
         return CACHE_ERR_NOT_INITIALIZED
 
     if c.mode == CACHE_MODE_EMBEDDED
-        store_set(@c.store, key, val)
-        return CACHE_OK
+        return cache_written(c, key, store_set(@c.store, key, val))
 
     return CACHE_ERR_NOT_IMPLEMENTED
 
@@ -224,8 +243,7 @@ pub fn cache_setex(c: *Cache, key: StrView, val: StrView, ttl_secs: i64) -> i32
         return CACHE_ERR_NOT_INITIALIZED
 
     if c.mode == CACHE_MODE_EMBEDDED
-        store_setex(@c.store, key, val, ttl_secs)
-        return CACHE_OK
+        return cache_written(c, key, store_setex(@c.store, key, val, ttl_secs))
 
     return CACHE_ERR_NOT_IMPLEMENTED
 
@@ -269,13 +287,15 @@ pub fn cache_exists(c: *Cache, key: StrView) -> i32
     return CACHE_ERR_NOT_IMPLEMENTED
 
 # Set/refresh a TTL on an existing key.  Returns 1 on success,
-# 0 if the key doesn't exist.
+# 0 if the key doesn't exist, CACHE_ERR_BAD_TTL if the TTL is too long.
 pub fn cache_expire(c: *Cache, key: StrView, ttl_secs: i64) -> i32
     if c.connected == 0
         return CACHE_ERR_NOT_INITIALIZED
 
     if c.mode == CACHE_MODE_EMBEDDED
-        return store_expire(@c.store, key, ttl_secs)
+        match store_expire(@c.store, key, ttl_secs)
+            Ok(found) => return found as i32
+            Err(e) => return cache_error(e)
 
     return CACHE_ERR_NOT_IMPLEMENTED
 

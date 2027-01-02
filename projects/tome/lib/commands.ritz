@@ -18,6 +18,7 @@ import ritzlib.ct
 import ritzlib.fmt.digits
 import ritzlib.gvec
 import ritzlib.option
+import ritzlib.result
 import ritzlib.span
 import ritzlib.str
 import ritzlib.string
@@ -36,6 +37,7 @@ const CMD_ERR_ARGC: i32 = -1    # Wrong number of arguments
 const CMD_ERR_TYPE: i32 = -2    # Wrong type for operation
 const CMD_ERR_SYNTAX: i32 = -3  # Syntax error
 const CMD_ERR_UNKNOWN: i32 = -4 # Unknown command
+const CMD_ERR_OOM: i32 = -5     # Over the store's memory limit
 
 
 # ============================================================================
@@ -154,6 +156,21 @@ fn ctx_write_bulk_array(ctx: *CommandContext, items: @Vec<StrView>)
 # Individual Command Handlers
 # ============================================================================
 
+# Answer a write the store refused, and give the command's result code.  A
+# command of several values keeps those written before the refused one.
+fn refuse(ctx: *CommandContext, why: StoreError) -> i32
+    match why
+        WrongType =>
+            ctx_write_error(ctx, "WRONGTYPE Operation against a key holding the wrong kind of value")
+            CMD_ERR_TYPE
+        OutOfMemory =>
+            ctx_write_error(ctx, "OOM command not allowed when used memory > 'maxmemory'")
+            CMD_ERR_OOM
+        TtlTooLong =>
+            ctx_write_error(ctx, "ERR invalid expire time")
+            CMD_ERR_SYNTAX
+
+
 # PING [message]
 fn cmd_ping(ctx: *CommandContext, cmd: *RespCommand) -> i32
     if cmd.argc == 1
@@ -208,9 +225,9 @@ fn cmd_set(ctx: *CommandContext, cmd: *RespCommand) -> i32
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
     var val_sv: StrView = resp_arg_sv(@cmd.args[2])
 
-    store_set(ctx.store, key_sv, val_sv)
-    let ok: StrView = "OK"
-    ctx_write_simple(ctx, ok)
+    match store_set(ctx.store, key_sv, val_sv)
+        Ok(_) => ctx_write_simple(ctx, "OK")
+        Err(e) => return refuse(ctx, e)
     return CMD_OK
 
 
@@ -241,8 +258,9 @@ fn incr_by(ctx: *CommandContext, cmd: *RespCommand, delta: i64) -> i32
     let next: i64 = cur + delta
 
     var digits: [20]u8
-    store_set(ctx.store, key_sv, fmt_i64_into(@digits, next))
-    ctx_write_int(ctx, next)
+    match store_set(ctx.store, key_sv, fmt_i64_into(@digits, next))
+        Ok(_) => ctx_write_int(ctx, next)
+        Err(e) => return refuse(ctx, e)
     return CMD_OK
 
 
@@ -300,9 +318,9 @@ fn cmd_setex(ctx: *CommandContext, cmd: *RespCommand) -> i32
         ctx_write_error(ctx, err)
         return CMD_ERR_SYNTAX
 
-    store_setex(ctx.store, key_sv, val_sv, ttl)
-    let reply: StrView = "OK"
-    ctx_write_simple(ctx, reply)
+    match store_setex(ctx.store, key_sv, val_sv, ttl)
+        Ok(_) => ctx_write_simple(ctx, "OK")
+        Err(e) => return refuse(ctx, e)
     return CMD_OK
 
 
@@ -371,8 +389,9 @@ fn cmd_expire(ctx: *CommandContext, cmd: *RespCommand) -> i32
         ctx_write_error(ctx, err)
         return CMD_ERR_SYNTAX
 
-    let result: i32 = store_expire(ctx.store, key_sv, ttl)
-    ctx_write_int(ctx, result as i64)
+    match store_expire(ctx.store, key_sv, ttl)
+        Ok(found) => ctx_write_int(ctx, found as i64)
+        Err(e) => return refuse(ctx, e)
     return CMD_OK
 
 
@@ -403,14 +422,12 @@ fn cmd_lpush(ctx: *CommandContext, cmd: *RespCommand) -> i32
 
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
 
-    var len: i64 = -1
+    var len: i64 = 0
     for i in 2..cmd.argc
         var val_sv: StrView = resp_arg_sv(@cmd.args[i])
-        len = store_lpush(ctx.store, key_sv, val_sv)
-        if len < 0
-            let wrongtype: StrView = "WRONGTYPE Operation against a key holding the wrong kind of value"
-            ctx_write_error(ctx, wrongtype)
-            return CMD_ERR_TYPE
+        match store_lpush(ctx.store, key_sv, val_sv)
+            Ok(n) => len = n
+            Err(e) => return refuse(ctx, e)
 
     ctx_write_int(ctx, len)
     return CMD_OK
@@ -425,17 +442,25 @@ fn cmd_rpush(ctx: *CommandContext, cmd: *RespCommand) -> i32
 
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
 
-    var len: i64 = -1
+    var len: i64 = 0
     for i in 2..cmd.argc
         var val_sv: StrView = resp_arg_sv(@cmd.args[i])
-        len = store_rpush(ctx.store, key_sv, val_sv)
-        if len < 0
-            let wrongtype: StrView = "WRONGTYPE Operation against a key holding the wrong kind of value"
-            ctx_write_error(ctx, wrongtype)
-            return CMD_ERR_TYPE
+        match store_rpush(ctx.store, key_sv, val_sv)
+            Ok(n) => len = n
+            Err(e) => return refuse(ctx, e)
 
     ctx_write_int(ctx, len)
     return CMD_OK
+
+
+# Answer a pop with the element about to go.  True when it may go: it exists
+# and its reply fits, for a dropped reply must not cost the element.
+fn write_popped(ctx: *CommandContext, element: StrView) -> bool
+    if element.ptr == null
+        ctx_write_null(ctx)
+        return false
+    ctx_write_bulk(ctx, element)
+    ctx.overflow == 0
 
 
 # LPOP key
@@ -447,11 +472,8 @@ fn cmd_lpop(ctx: *CommandContext, cmd: *RespCommand) -> i32
 
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
 
-    var result: String = store_lpop(ctx.store, key_sv)
-    if result.len() == 0
-        ctx_write_null(ctx)
-    else
-        ctx_write_bulk(ctx, result.as_view())
+    if write_popped(ctx, store_lindex(ctx.store, key_sv, 0))
+        store_lpop(ctx.store, key_sv)
     return CMD_OK
 
 
@@ -464,11 +486,8 @@ fn cmd_rpop(ctx: *CommandContext, cmd: *RespCommand) -> i32
 
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
 
-    var result: String = store_rpop(ctx.store, key_sv)
-    if result.len() == 0
-        ctx_write_null(ctx)
-    else
-        ctx_write_bulk(ctx, result.as_view())
+    if write_popped(ctx, store_lindex(ctx.store, key_sv, -1))
+        store_rpop(ctx.store, key_sv)
     return CMD_OK
 
 
@@ -558,12 +577,10 @@ fn cmd_sadd(ctx: *CommandContext, cmd: *RespCommand) -> i32
     var added: i64 = 0
     for i in 2..cmd.argc
         var member_sv: StrView = resp_arg_sv(@cmd.args[i])
-        let ret: i64 = store_sadd(ctx.store, key_sv, member_sv)
-        if ret < 0
-            let wrongtype: StrView = "WRONGTYPE Operation against a key holding the wrong kind of value"
-            ctx_write_error(ctx, wrongtype)
-            return CMD_ERR_TYPE
-        added += ret
+        match store_sadd(ctx.store, key_sv, member_sv)
+            Ok(is_new) =>
+                added += is_new as i64
+            Err(e) => return refuse(ctx, e)
 
     ctx_write_int(ctx, added)
     return CMD_OK
@@ -664,12 +681,10 @@ fn cmd_hset(ctx: *CommandContext, cmd: *RespCommand) -> i32
         var field_sv: StrView = resp_arg_sv(@cmd.args[i])
         var val_sv: StrView = resp_arg_sv(@cmd.args[i + 1])
 
-        let ret: i32 = store_hset(ctx.store, key_sv, field_sv, val_sv)
-        if ret < 0
-            let wrongtype: StrView = "WRONGTYPE Operation against a key holding the wrong kind of value"
-            ctx_write_error(ctx, wrongtype)
-            return CMD_ERR_TYPE
-        added += ret as i64
+        match store_hset(ctx.store, key_sv, field_sv, val_sv)
+            Ok(is_new) =>
+                added += is_new as i64
+            Err(e) => return refuse(ctx, e)
         i += 2
 
     ctx_write_int(ctx, added)
@@ -847,6 +862,17 @@ fn zadd_flag(arg: *RespArg) -> i32
     return 0
 
 
+# Whether the score of every score/member pair from args[scoreidx] on is one.
+fn zadd_scores_parse(cmd: *RespCommand, scoreidx: i32) -> bool
+    var i: i32 = scoreidx
+    while i < cmd.argc
+        var score: f64 = 0.0
+        if score_parse(resp_arg_sv(@cmd.args[i]), @score) == 0
+            return false
+        i += 2
+    true
+
+
 # ZADD / ZINCRBY's body (Redis's zaddGenericCommand): the score/member pairs
 # start at args[scoreidx]; `flags` are ZADD_* bits.
 #   NX: only add new members.          XX: only update existing ones.
@@ -883,15 +909,9 @@ fn zadd_apply(ctx: *CommandContext, cmd: *RespCommand, scoreidx: i32, flags: i32
 
     # Every score is checked before anything is added, so a bad one leaves
     # the set as it was (as Redis does).
-    var i: i32 = scoreidx
-    while i < cmd.argc
-        var score: f64 = 0.0
-        let arg: *RespArg = @cmd.args[i]
-        if score_parse(resp_arg_sv(arg), @score) == 0
-            let err: StrView = "ERR value is not a valid float"
-            ctx_write_error(ctx, err)
-            return CMD_ERR_SYNTAX
-        i += 2
+    if not zadd_scores_parse(cmd, scoreidx)
+        ctx_write_error(ctx, "ERR value is not a valid float")
+        return CMD_ERR_SYNTAX
 
     var key_sv: StrView = resp_arg_sv(@cmd.args[1])
     if zset_wrongtype(ctx, key_sv)
@@ -903,7 +923,7 @@ fn zadd_apply(ctx: *CommandContext, cmd: *RespCommand, scoreidx: i32, flags: i32
     var updated: i64 = 0
     var processed: i64 = 0
     var newscore: f64 = 0.0
-    i = scoreidx
+    var i: i32 = scoreidx
     while i < cmd.argc
         var score: f64 = 0.0
         let arg: *RespArg = @cmd.args[i]
@@ -923,14 +943,14 @@ fn zadd_apply(ctx: *CommandContext, cmd: *RespCommand, scoreidx: i32, flags: i32
                     return CMD_ERR_SYNTAX
             if (lt and score >= cur) or (gt and score <= cur)
                 continue
-            if score != cur
-                store_zadd(ctx.store, key_sv, score, member_sv)
-                updated += 1
+            updated += (score != cur) as i64
         else
             if xx
                 continue
-            store_zadd(ctx.store, key_sv, score, member_sv)
             added += 1
+        match store_zadd(ctx.store, key_sv, score, member_sv)
+            Ok(_) => pass
+            Err(e) => return refuse(ctx, e)
         processed += 1
         newscore = score
 

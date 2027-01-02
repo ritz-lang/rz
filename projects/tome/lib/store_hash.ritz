@@ -5,6 +5,7 @@
 import ritzlib.gvec
 import ritzlib.hashmap
 import ritzlib.option
+import ritzlib.result
 import ritzlib.string
 import ritzlib.strview
 import tome.pool
@@ -25,18 +26,21 @@ fn hash_missing() -> StrView
 
 # A new empty hash.
 fn hash_new() -> Hash
-    Hash { fields: pool_new<HashField>(), index: hashmap_with_cap<StrView, i64>(8) }
+    Hash { fields: pool_new<HashField>(), index: hashmap_with_cap<StrView, i64>(8), bytes: 0 }
 
 # Set a field in the hash. Returns 1 if new field, 0 if updated existing.
 fn hash_set(h: @&Hash, field: StrView, value: StrView) -> i32
     match h.index.get(field)
         Some(slot) =>
             # Update existing field: the old value drops here.
+            let old: StrView = (h.fields.item(slot).value).as_view()
+            h.bytes += string_memory(value) - string_memory(old)
             h.fields.at(slot).value = string_from_strview(value)
             return 0
         None => pass
     let slot: i64 = h.fields.insert(HashField { field: string_from_strview(field), value: string_from_strview(value) })
     h.index.insert((h.fields.item(slot).field).as_view(), slot)
+    h.bytes += string_memory(field) + string_memory(value)
     return 1
 
 # Get a field value from the hash, borrowed. ptr is null if not found.
@@ -55,6 +59,8 @@ fn hash_exists(h: @Hash, field: StrView) -> i32
 fn hash_del(h: @&Hash, field: StrView) -> i32
     match h.index.get(field)
         Some(slot) =>
+            let old: StrView = (h.fields.item(slot).value).as_view()
+            h.bytes -= string_memory(field) + string_memory(old)
             # Out of the index first: its key views the field's bytes.
             h.index.remove(field)
             h.fields.remove(slot, hash_field_blank())
@@ -85,28 +91,15 @@ fn hash_collect(h: @Hash, which: i32) -> Vec<StrView>
 # Hash Store Operations
 # ============================================================================
 
-# Helper to get or create a hash for a key.  None if the key holds another
-# type; an expired key is replaced.
-fn store_get_or_create_hash(s: *Store, key: StrView) -> Option<@&Hash>
-    match store_find_entry(s, key)
-        Some(entry) =>
-            if entry.expires_at > 0 and time_now_secs() >= entry.expires_at
-                # Expired - clean up and treat as new
-                store_erase_entry(s, entry)
-            else if entry.value_type == VALUE_HASH
-                return Some(s.hashes.at(entry.value_slot))
-            else
-                return None  # Wrong type
+# key's hash, created if the key is free, with room for `more` bytes.
+fn store_hash_for_write(s: *Store, key: StrView, more: i64) -> Result<@&Hash, StoreError>
+    match store_open_collection(s, key, VALUE_HASH, more)?
+        Some(slot) => return Ok(s.hashes.at(slot))
         None => pass
-
-    # Key doesn't exist - create new hash
-    let slot: i64 = s.hashes.insert(hash_new())
-    let fresh: @&Entry = store_create_entry(s, key)
-    fresh.value_slot = slot
-    fresh.value_type = VALUE_HASH
-    # Track initial memory
-    s.used_memory += entry_memory(s, fresh)
-    return Some(s.hashes.at(slot))
+    var empty: Hash = hash_new()
+    store_make_room_for_key(s, key, hash_memory(@empty) + more)?
+    let fresh: i64 = store_add_collection(s, key, VALUE_HASH, s.hashes.insert(empty))
+    Ok(s.hashes.at(fresh))
 
 # Helper to get existing hash for a key: None if missing, expired or of
 # another type.
@@ -118,11 +111,16 @@ fn store_get_hash(s: *Store, key: StrView) -> Option<@&Hash>
             return None
         None => return None
 
-# HSET: Set field in hash. Returns 1 if new, 0 if updated, -1 if wrong type.
-pub fn store_hset(s: *Store, key: StrView, field: StrView, value: StrView) -> i32
-    match store_get_or_create_hash(s, key)
-        Some(h) => return hash_set(h, field, value)
-        None => return -1  # Wrong type
+# HSET: Set a field of the hash, created if the key is free.  True if the
+# field is new.
+pub fn store_hset(s: *Store, key: StrView, field: StrView, value: StrView) -> Result<bool, StoreError>
+    let old: StrView = store_hget(s, key, field)
+    let replaced: i64 = if old.ptr == null then -string_memory(field) else string_memory(old)
+    let h: @&Hash = store_hash_for_write(s, key, string_memory(value) - replaced)?
+    let before: i64 = hash_memory(h)
+    let added: i32 = hash_set(h, field, value)
+    store_count_change(s, key, hash_memory(h) - before)
+    Ok(added == 1)
 
 # HGET: Get field value, borrowed. ptr is null if not found or wrong type.
 pub fn store_hget(s: *Store, key: StrView, field: StrView) -> StrView
@@ -136,7 +134,11 @@ pub fn store_hdel(s: *Store, key: StrView, field: StrView) -> i32
         Some(entry) =>
             if entry.value_type != VALUE_HASH
                 return -1
-            return hash_del(s.hashes.at(entry.value_slot), field)
+            let h: @&Hash = s.hashes.at(entry.value_slot)
+            let before: i64 = hash_memory(h)
+            let deleted: i32 = hash_del(h, field)
+            store_count_change(s, key, hash_memory(h) - before)
+            return deleted
         None => return 0
 
 # HEXISTS: Check if field exists. Returns 1 if exists, 0 if not, -1 if wrong type.

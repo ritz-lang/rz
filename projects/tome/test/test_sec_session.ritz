@@ -1,0 +1,184 @@
+# test/test_sec_session.ritz - what one client's bytes may do through a Session
+import ritzlib.option
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string
+import ritzlib.strview
+import lib.tome
+import lib.session
+
+fn feed(s: @&Session, data: StrView)
+    var room: Span<u8> = session_recv_buf(s)
+    session_received(s, room.copy_from(span_from_strview(data)))
+
+# The reply to `request`, sent alone on a fresh session over `store`.
+fn reply_to(store: @&Store, request: StrView) -> String
+    var session: Session = session_new(store, None)
+    let s: @&Session = @&session
+    feed(s, request)
+    session_process(s)
+    string_from_strview(session_pending(s))
+
+# now + ttl does not fit an i64.
+[[test]]
+fn test_setex_refuses_a_ttl_past_the_end_of_time() -> i32
+    var store: Store = store_new()
+    let reply: String = reply_to(@&store, "SETEX k 9223372036854775807 v\r\n")
+    assert reply.starts_with("-ERR"), "the expiry is refused"
+    assert store_exists(@store, "k") == 0, "and nothing is written"
+    0
+
+[[test]]
+fn test_expire_refuses_a_ttl_past_the_end_of_time() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    let reply: String = reply_to(@&store, "EXPIRE k 9223372036854775807\r\n")
+    assert reply.starts_with("-ERR"), "the expiry is refused"
+    assert store_ttl(@store, "k") == -1, "and the key keeps none"
+    0
+
+[[test]]
+fn test_expire_takes_the_longest_ttl() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    assert store_expire(@store, "k", STORE_MAX_TTL_SECS).unwrap_or(false), "the cap itself"
+    assert store_expire(@store, "k", STORE_MAX_TTL_SECS + 1).is_err(), "one past it"
+    0
+
+# A web page's cross-origin POST: its body is a line of its own.
+[[test]]
+fn test_session_refuses_commands_inside_an_http_request() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    var session: Session = session_new(@store, None)
+    let s: @&Session = @&session
+    feed(s, "POST / HTTP/1.1\r\nHost: localhost:6379\r\nContent-Type: text/plain\r\n")
+    feed(s, "Content-Length: 9\r\n\r\nFLUSHDB\r\n")
+    session_process(s)
+    assert store_exists(@store, "k") == 1, "an HTTP body does not flush the store"
+    session_sent(s, session_pending_len(s))
+    assert session_should_close(s) == 1, "and the connection closes"
+    0
+
+# HTTP/1.0 sends no Host line.
+[[test]]
+fn test_session_refuses_commands_after_an_http_request_line() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    reply_to(@&store, "POST / HTTP/1.0\r\n\r\nFLUSHDB\r\n")
+    assert store_exists(@store, "k") == 1, "nothing after the request line runs"
+    0
+
+# A request line that does not parse as one still has its Host line.
+[[test]]
+fn test_session_refuses_commands_after_a_host_header() -> i32
+    var store: Store = store_new()
+    store_set(@store, "k", "v")
+    reply_to(@&store, "PUT /a b HTTP/1.1\r\nhost: localhost\r\n\r\nFLUSHDB\r\n")
+    assert store_exists(@store, "k") == 1, "nothing after Host: runs"
+    0
+
+# In a framed command the same words are data.
+[[test]]
+fn test_session_takes_http_words_in_a_framed_command() -> i32
+    var store: Store = store_new()
+    let reply: String = reply_to(@&store, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$8\r\nHTTP/1.1\r\n")
+    assert reply.eq("+OK\r\n"), "the value is stored"
+    0
+
+# What `pop` answers when ECHO has queued 30,000 bytes, so that the 40,000
+# byte reply does not fit beside them.
+fn pop_behind_a_full_buffer(store: @&Store, pop: StrView) -> String
+    var session: Session = session_new(store, None)
+    let s: @&Session = @&session
+    var line: String = string_from("ECHO ")
+    let pad_bytes: [30000]u8 = ['p'; 30000]
+    let pad: [u8] = @pad_bytes
+    line.push_str(pad.as_strview())
+    line.push_str("\r\n")
+    line.push_str(pop)
+    feed(s, line.as_view())
+    session_process(s)
+    session_sent(s, session_pending_len(s))
+    session_process(s)
+    string_from_strview(session_pending(s))
+
+[[test]]
+fn test_lpop_survives_a_full_output_buffer() -> i32
+    var store: Store = store_new()
+    let big_bytes: [40000]u8 = ['B'; 40000]
+    let big: [u8] = @big_bytes
+    store_rpush(@store, "q", big.as_strview())
+    store_rpush(@store, "q", "second")
+    let reply: String = pop_behind_a_full_buffer(@&store, "LPOP q\r\n")
+    assert reply.starts_with("$40000\r\n"), "LPOP answers the head of the list"
+    assert store_llen(@store, "q") == 1, "and takes one element"
+    0
+
+[[test]]
+fn test_rpop_survives_a_full_output_buffer() -> i32
+    var store: Store = store_new()
+    let big_bytes: [40000]u8 = ['B'; 40000]
+    let big: [u8] = @big_bytes
+    store_rpush(@store, "q", "first")
+    store_rpush(@store, "q", big.as_strview())
+    let reply: String = pop_behind_a_full_buffer(@&store, "RPOP q\r\n")
+    assert reply.starts_with("$40000\r\n"), "RPOP answers the tail of the list"
+    assert store_llen(@store, "q") == 1, "and takes one element"
+    0
+
+# An element as long as the output buffer stays in the list: no reply can
+# carry it.
+[[test]]
+fn test_lpop_keeps_an_element_too_large_to_answer() -> i32
+    var store: Store = store_new()
+    let huge_bytes: [65536]u8 = ['B'; 65536]
+    let huge: [u8] = @huge_bytes
+    store_rpush(@store, "q", huge.as_strview())
+    let reply: String = reply_to(@&store, "LPOP q\r\n")
+    assert reply.starts_with("-ERR"), "the reply is refused"
+    assert store_llen(@store, "q") == 1, "the element is still there"
+    0
+
+[[test]]
+fn test_lpop_answers_an_empty_element() -> i32
+    var store: Store = store_new()
+    store_rpush(@store, "q", "")
+    let reply: String = reply_to(@&store, "LPOP q\r\nLPOP q\r\n")
+    assert reply.eq("$0\r\n\r\n$-1\r\n"), "the empty string, then nothing"
+    0
+
+# Each write command answers the memory limit, and writes nothing.
+[[test]]
+fn test_session_answers_writes_past_the_memory_limit() -> i32
+    var store: Store = store_new()
+    store_set_maxmemory(@store, 1)
+    let writes: []StrView = [
+        "SET k v\r\n", "SETEX k 10 v\r\n", "INCR k\r\n", "LPUSH k v\r\n",
+        "RPUSH k v\r\n", "SADD k v\r\n", "HSET k f v\r\n", "ZADD k 1 v\r\n",
+    ]
+    for line in writes
+        let reply: String = reply_to(@&store, line)
+        assert reply.starts_with("-OOM"), "the write is refused"
+    assert store_len(@store) == 0, "nothing was written"
+    0
+
+# The largest and smallest scores a command can carry stay inside the bignum.
+[[test]]
+fn test_zadd_survives_extreme_scores() -> i32
+    var store: Store = store_new()
+    var session: Session = session_new(@store, None)
+    let s: @&Session = @&session
+    var line: String = string_from("ZADD z 0.")
+    let zeros_bytes: [322]u8 = ['0'; 322]
+    let zeros: [u8] = @zeros_bytes
+    let nines_bytes: [20000]u8 = ['9'; 20000]
+    let nines: [u8] = @nines_bytes
+    line.push_str(zeros.as_strview())
+    line.push_str(nines.as_strview())
+    line.push_str(" a\r\nZCOUNT z -0x1p-1200 0xffffffffffffffffffffffffffffffffffffp1000\r\n")
+    line.push_str("PING\r\n")
+    feed(s, line.as_view())
+    assert session_process(s) == 3, "every command is answered"
+    assert session_pending(s).ends_with("+PONG\r\n"), "the session is still in step"
+    0
