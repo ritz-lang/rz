@@ -4,10 +4,11 @@
 #     goliathd_check MOUNT [DISKPERF-ARGS...]
 #
 # It waits for goliathd to serve MOUNT (its /sys/storage/goliathd/mount
-# names it), then works the mount through the kernel's proxy: a file is
-# written, read back, stat'ed, renamed, listed and removed, a directory made
-# and removed, a link made, read and found by FirstLink, a file appended to
-# through an fd that starts at 0, the mount made the working directory. A
+# names it) and checks that it runs off the boot CPU, then works the mount
+# through the kernel's proxy: a file is written, read back, stat'ed, renamed,
+# listed and removed, a directory made and removed, a link made, read and
+# found by FirstLink, a file appended to through an fd that starts at 0, the
+# mount made the working directory. A
 # crowd of client processes (goliathd_check --client MOUNT NAME) follows, each
 # making its first call while others wait for a sync.
 # Then it runs /bin/diskperf on MOUNT with the arguments given,
@@ -28,7 +29,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { SplitIter, StrView }
 import ritzlib.time { duration_secs, sleep_ms }
 
 const SERVED_FILE: StrView = "/sys/storage/goliathd/mount"
@@ -43,6 +44,11 @@ const CLIENT_FLAG: StrView = "--client"
 const CROWD_ROUNDS: i64 = 25
 const CROWD_CLIENTS: i64 = 16
 const CLIENT_LIMIT_S: i64 = 30
+const PROC_TABLE: StrView = "/sys/proc/table"
+const SERVICE_NAME: StrView = "goliathd"
+const PID_FIELD: i64 = 0                     # /sys/proc/table's columns
+const NAME_FIELD: i64 = 10
+const BOOT_CPU: i64 = 0
 const CLIENTS_FILE: StrView = "/sys/storage/goliathd/clients"
 const CLOSE_WAIT_MS: i64 = 5000
 const LINK_TARGET: StrView = "goliathd_check.txt"
@@ -57,6 +63,7 @@ enum CheckError
     Exited(StrView, i32)             # a probe exited with this status
     Stuck(i64)                       # a client of this crowd round never got its answers
     Kept(i64)                        # exchanges goliathd still has of clients that exited
+    OnBootCpu                        # goliathd shares the CPU forwarded calls run on
 
 fn report(e: CheckError)
     match e
@@ -67,6 +74,7 @@ fn report(e: CheckError)
         Exited(name, code) => print("[goliathd_check] FAIL: {name} exited {code}\n")
         Stuck(round) => print("[goliathd_check] FAIL: crowd round {round}: a client is stuck\n")
         Kept(n) => print("[goliathd_check] FAIL: goliathd keeps {n} exchanges of exited clients\n")
+        OnBootCpu => print("[goliathd_check] FAIL: goliathd runs on the boot CPU\n")
 
 fn step<T>(name: StrView, r: Result<T, Errno>) -> Result<T, CheckError>
     match r
@@ -84,6 +92,38 @@ fn wait_served(mount: StrView) -> Result<(), CheckError>
             Err(_) => pass
         sleep_ms(POLL_MS)
     Err(CheckError.NotServed)
+
+# Column `n` of a tab-separated `line`; "" past its last.
+fn column(line: StrView, n: i64) -> StrView
+    var fields: SplitIter = line.split('\t')
+    for _ in 0..n
+        fields.next()
+    fields.next().unwrap_or("")
+
+# The pid of the process named `name`, as the process table writes it.
+fn pid_of(table: StrView, name: StrView) -> Option<StrView>
+    var lines: SplitIter = table.split('\n')
+    loop
+        let line: StrView = lines.next()?
+        if column(line, NAME_FIELD).eq(name)
+            return Some(column(line, PID_FIELD))
+
+# goliathd's home is not the boot CPU, where every forwarded call runs.
+fn placed() -> Result<(), CheckError>
+    let table: String = step("the process table", read_file(PROC_TABLE))?
+    let pid: StrView = match pid_of(table.as_view(), SERVICE_NAME)
+        Some(p) => p
+        None => return Err(CheckError.Wrong("the process table"))
+    var path: String = path_join("/sys/proc", pid)
+    path.push_str("/home")
+    let home: String = step("goliathd's home", read_file(path.as_view()))?
+    match home.as_view().trim().parse_i64()
+        Some(cpu) =>
+            if cpu == BOOT_CPU
+                return Err(CheckError.OnBootCpu)
+            print("[goliathd_check] goliathd is off the boot CPU: ok\n")
+            Ok(())
+        None => Err(CheckError.Wrong("goliathd's home"))
 
 # Every kind of call a program makes on a pool path, once.
 fn work(mount: StrView) -> Result<(), CheckError>
@@ -254,6 +294,7 @@ fn run(args: Span<StrView>) -> Result<(), CheckError>
     let mount: StrView = args[1]
     wait_served(mount)?
     print("[goliathd_check] {mount} is served\n")
+    placed()?
     work(mount)?
     links(mount)?
     append(mount)?

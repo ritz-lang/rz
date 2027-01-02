@@ -258,11 +258,17 @@ def test_finished_aps_stay_alive_for_the_ap_call_ipi():
     assert enter.index("disable_interrupts()") < enter.index("sched_make_idle(cpu)") < enter.index("sched_switch(")
     idle = _body(sched, "sched_idle_main")
     assert "while true" in idle
-    # Announce, then recheck (idle_take polls idle_ready), then sleep on a miss.
-    order = [idle.index(s) for s in ("cpu_idle_begin()", "idle_take(cpu)", "cpu_idle_sleep()")]
+    # Poll unkicked (idle_take looks with idle_found), announce, recheck, then
+    # sleep on a miss.
+    order = [idle.index(s) for s in ("cpu_idle_poll()", "idle_take(cpu)", "cpu_idle_begin()",
+                                     "idle_ready(cpu)", "cpu_idle_sleep()")]
     assert order == sorted(order), idle
-    assert "idle_ready(cpu)" in _body(sched, "idle_take")
-    ready = _body(sched, "idle_ready")
+    take = _body(sched, "idle_take")
+    assert "idle_found(cpu)" in take
+    # A guest is entered only once the sleep is announced: a poller is not kicked.
+    assert "vm_runner_step" not in take and "vm_runner_waits(cpu)" in take
+    assert "idle_found(cpu) or vm_runner_step(cpu)" in _body(sched, "idle_ready")
+    ready = _body(sched, "idle_found")
     # The mailbox before the pick: a forwarded process is runnable before its
     # message is taken, so a CPU that always finds one would fill its ring.
     order = [ready.index(s) for s in ("mbox_has_work(cpu)", "cpu_idle_cancel()", "mbox_drain()",
