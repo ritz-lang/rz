@@ -3480,7 +3480,11 @@ jobs:
       - name: Build image
         run: echo build >> {log}
       - name: Boot timed
-        run: echo timed >> {log}
+        run: echo timed >> {log}; sleep 0.3; echo timed-end >> {log}
+        env:
+          GATE_QUIET: '1'
+      - name: Boot timed too
+        run: echo too >> {log}; sleep 0.3; echo too-end >> {log}
         env:
           GATE_QUIET: '1'
       - name: Boot other
@@ -3501,8 +3505,10 @@ jobs:
 def test_a_quiet_boot_runs_last_and_alone(tmp_path, monkeypatch, capsys):
     """A GATE_QUIET boot judges how late work runs, so load fails it: it runs
     after its job's other steps and, under --parallel, once every other job
-    has exited.  A second job with one could wait for the first for ever, so
-    that gate is refused."""
+    has exited.  Two of them run one after the other, however wide the pool.
+    A second job with one could wait for the first for ever, so that gate is
+    refused."""
+    timed = ["timed", "timed-end", "too", "too-end"]
     log = tmp_path / "log"
     wf = tmp_path / "main.yml"
     wf.write_text(QUIET_BOOT_WF.format(log=log))
@@ -3510,10 +3516,10 @@ def test_a_quiet_boot_runs_last_and_alone(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("RZ_BOOT_POOL", "2")
     assert ci_local.main(["--job", "timing"]) == 0
-    assert log.read_text().split() == ["build", "other", "e2e", "timed"]
+    assert log.read_text().split() == ["build", "other", "e2e", *timed]
     log.unlink()
     assert ci_local.main(["--parallel", "--job", "timing", "--job", "slow"]) == 0
-    assert log.read_text().split() == ["build", "other", "e2e", "slow", "timed"]
+    assert log.read_text().split() == ["build", "other", "e2e", "slow", *timed]
     assert "[boot pool] Boot timed: the host is quiet after" in capsys.readouterr().out
     wf.write_text(wf.read_text().replace(
         "      - name: Slow\n", "      - name: Boot slow\n        env: {GATE_QUIET: '1'}\n"))
@@ -3522,9 +3528,15 @@ def test_a_quiet_boot_runs_last_and_alone(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.unit
-def test_the_lx_suite_is_the_one_quiet_boot():
-    quiet = [s.run for s in ci_local.load_steps() if ci_local.is_quiet_boot(s)]
-    assert len(quiet) == 1 and quiet[0].endswith("boot_suite.sh lx"), quiet
+def test_the_boots_judged_on_timing_are_the_quiet_ones():
+    """Each holds a time or a rate that the gate's own load moves past its
+    limit.  A quiet boot adds its whole length to the gate's wall, so a boot
+    joins this list only for that."""
+    quiet = [s.run.split("projects/harland/tools/")[-1].strip()
+             for s in ci_local.load_steps() if ci_local.is_quiet_boot(s)]
+    assert sorted(quiet) == ["boot_suite.sh lx", "test_scaling_boot.sh",
+                             "test_selfbuild_boot.sh",
+                             "test_service_sched_boot.sh"]
 
 
 @pytest.mark.unit
