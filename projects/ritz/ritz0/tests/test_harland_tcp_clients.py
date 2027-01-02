@@ -30,10 +30,15 @@ ACCEPT_PAUSE_S = 0.005
 
 class Forwarder:
     """Accepts CLIENTS streams, checks that none has sent yet, then echoes
-    them in turn and the DONE sentinel last. Resets stream `reset_at`."""
+    them in turn and the DONE sentinel last.
 
-    def __init__(self, reset_at: int | None = None):
+    With `reset_at`, it resets that stream once it has accepted stream
+    `reset_after`, and echoes nothing. The others stay open until `close`, so
+    the reset is the only error the script can meet."""
+
+    def __init__(self, reset_at: int | None = None, reset_after: int | None = None):
         self.reset_at = reset_at
+        self.reset_after = reset_after
         self.open_together = 0
         self.sent_early = 0
         self.sock = socket.socket()
@@ -41,6 +46,7 @@ class Forwarder:
         self.sock.listen(1)
         self.sock.settimeout(10)
         self.port = self.sock.getsockname()[1]
+        self.streams: list[socket.socket] = []
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
@@ -51,14 +57,16 @@ class Forwarder:
         return stream
 
     def serve(self):
-        streams = []
+        streams = self.streams
         try:
             for i in range(CLIENTS):
                 streams.append(self.accept())
-                if i == self.reset_at:
-                    streams[i].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    streams[i].close()
-                    self.sock.settimeout(1)
+                if i == self.reset_after:
+                    reset = streams[self.reset_at]
+                    reset.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    reset.close()
+            if self.reset_at is not None:
+                return
             for stream in streams:
                 stream.setblocking(False)
                 try:
@@ -73,10 +81,14 @@ class Forwarder:
             self.echo(self.accept())
         except OSError:
             pass  # the script's verdict and the counts say what happened
-        finally:
-            self.sock.close()
-            for stream in streams:
-                stream.close()
+
+    def close(self):
+        """Ends the forwarder. Call it once the script has exited."""
+        self.sock.shutdown(socket.SHUT_RDWR)  # wakes a pending accept
+        self.thread.join(timeout=15)
+        self.sock.close()
+        for stream in self.streams:
+            stream.close()
 
     @staticmethod
     def echo(stream: socket.socket):
@@ -86,12 +98,13 @@ class Forwarder:
 
 
 def run_clients(forwarder: Forwarder) -> subprocess.CompletedProcess:
-    done = subprocess.run(
-        [sys.executable, "-I", SCRIPT, "--port", str(forwarder.port), "--clients", str(CLIENTS),
-         "--connect-timeout", "10", "--io-timeout", "10"],
-        capture_output=True, text=True, timeout=60)
-    forwarder.thread.join(timeout=15)
-    return done
+    try:
+        return subprocess.run(
+            [sys.executable, "-I", SCRIPT, "--port", str(forwarder.port), "--clients", str(CLIENTS),
+             "--connect-timeout", "10", "--io-timeout", "10"],
+            capture_output=True, text=True, timeout=60)
+    finally:
+        forwarder.close()
 
 
 def test_no_client_overruns_the_forwarders_backlog():
@@ -111,8 +124,12 @@ def test_no_client_sends_before_all_are_open():
     assert forwarder.sent_early == 0
 
 
-def test_a_reset_client_fails_the_run_at_once_and_is_not_retried():
-    forwarder = Forwarder(reset_at=3)
+@pytest.mark.parametrize("reset_after", [
+    pytest.param(3, id="as-it-is-accepted"),
+    pytest.param(4, id="after-the-next-has-opened"),
+])
+def test_a_reset_client_fails_the_run_at_once_and_is_not_retried(reset_after):
+    forwarder = Forwarder(reset_at=3, reset_after=reset_after)
     start = time.monotonic()
     done = run_clients(forwarder)
     took = time.monotonic() - start
