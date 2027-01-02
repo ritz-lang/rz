@@ -5,7 +5,7 @@
 # its own MAC, IP and IOMMU domain: one function, one queue pair, one app.
 # This is the driver for one such function, linked into its owner beside
 # the virtio-net and e1000e ones. It makes no syscalls: the owner maps BAR0
-# (registers) and BAR2 (LLQ device memory, write-combined), allocates the
+# (registers) and, where there is one, BAR2 (LLQ device memory), allocates the
 # DMA runs (EnaDma) and passes them in; EnaNic.up resets the device, brings
 # the admin queue up, negotiates the features, and creates one TX and one RX
 # queue pair on the MSI-X entry it is given.
@@ -19,6 +19,8 @@
 # - TX is a low-latency queue (LLQ, placement policy DEV): each frame is one
 #   128-byte line written into device memory, its descriptor first and the
 #   frame's first bytes inline after it, the rest by DMA from the TX buffer.
+#   A device without one (a t3's) gets a host-memory TX queue of 16-byte
+#   descriptors instead (placement policy HOST), the whole frame by DMA.
 # - RX is a host-memory queue of 16-byte descriptors, each naming a 2 KiB
 #   buffer, and a completion queue of 16-byte entries naming the buffer by
 #   req_id.
@@ -87,6 +89,7 @@ pub enum EnaRun
     AdminCq
     Aenq
     TxCq
+    TxSq                             # read by the device only when it has no LLQ
     RxSq
     RxCq
     RxPool
@@ -101,6 +104,7 @@ impl EnaRun
             EnaRun.AdminCq => (ADMIN_DEPTH * ADMIN_ENTRY_BYTES) as u64
             EnaRun.Aenq => (AENQ_DEPTH * AENQ_ENTRY_BYTES) as u64
             EnaRun.TxCq => ring * (sizeof(TxCdesc) as u64)
+            EnaRun.TxSq => ring * (sizeof(TxDesc) as u64)
             EnaRun.RxSq => ring * (sizeof(RxDesc) as u64)
             EnaRun.RxCq => ring * (sizeof(RxCdesc) as u64)
             EnaRun.RxPool => ring * ENA_BUF_SIZE
@@ -113,6 +117,7 @@ pub struct EnaDma
     admin_cq: DmaRun
     aenq: DmaRun
     tx_cq: DmaRun
+    tx_sq: DmaRun
     rx_sq: DmaRun
     rx_cq: DmaRun
     rx_pool: DmaRun
@@ -125,6 +130,7 @@ impl EnaDma
             EnaRun.AdminCq => self.admin_cq
             EnaRun.Aenq => self.aenq
             EnaRun.TxCq => self.tx_cq
+            EnaRun.TxSq => self.tx_sq
             EnaRun.RxSq => self.rx_sq
             EnaRun.RxCq => self.rx_cq
             EnaRun.RxPool => self.rx_pool
@@ -132,8 +138,8 @@ impl EnaDma
 
     # Whether every run's last byte lies below 2^width.
     pub fn fits(self: @EnaDma, width: u32) -> bool
-        let all: [8]EnaRun = [
-            EnaRun.AdminSq, EnaRun.AdminCq, EnaRun.Aenq, EnaRun.TxCq,
+        let all: []EnaRun = [
+            EnaRun.AdminSq, EnaRun.AdminCq, EnaRun.Aenq, EnaRun.TxCq, EnaRun.TxSq,
             EnaRun.RxSq, EnaRun.RxCq, EnaRun.RxPool, EnaRun.TxPool
         ]
         for r in all
@@ -147,11 +153,20 @@ fn run_fits(run: DmaRun, len: u64, width: u32) -> bool
     let limit: u64 = 1 << (width as u64)
     run.iova < limit and len <= limit - run.iova
 
-# The lengths of the two windows the owner mapped: every offset the device
-# names in them is checked against these before it is used.
-pub struct EnaWindows
-    regs_len: u64                    # BAR0
-    llq_len: u64                     # BAR2
+# BAR2, the low-latency queue's device memory, as the owner mapped it. Every
+# offset the device names in it is checked against `len` before it is used.
+pub struct LlqWindow<M>
+    mem: M
+    len: u64
+
+# Where the TX queue is.
+enum TxPlace
+    Llq(LlqPlace)                    # lines in BAR2
+    Host                             # descriptors in the TxSq run
+
+struct LlqPlace
+    layout: LlqLayout
+    bar_len: u64                     # BAR2's: the lines must end inside it
 
 # The MSI-X entry the queue pair interrupts on: the boot record's RX queue
 # entry. None unless the kernel set the function up for MSI-X, the only
@@ -165,7 +180,7 @@ pub fn ena_io_vector(b: DriverBoot) -> Option<u16>
 pub enum TxBuf
     Spare                            # on the spare stack
     Held                             # handed out by tx_buffer, not yet sent
-    InFlight                         # in an LLQ line, not yet completed
+    InFlight                         # named by a TX entry, not yet completed
 
 # Where an RX buffer is.
 pub enum RxBuf
@@ -235,7 +250,7 @@ pub enum EnaUpError
     AdminTimeout(AdminStep)          # no completion within the CAPS admin timeout
     AdminMismatch(AdminStep)         # a completion for another command
     AdminRefused(AdminStep)          # a completion with a status other than success
-    NoLlq                            # no LLQ, or none in a layout this driver drives
+    LlqLayout                        # an LLQ, in no layout this driver drives
     Mtu                              # the device's largest MTU is below ENA_MTU
     QueueDepth(AdminStep)            # a CQ created at another depth than asked
     BadOffset(AdminStep)             # a doorbell or LLQ offset outside its window
@@ -253,7 +268,7 @@ impl EnaUpError
             EnaUpError.AdminTimeout(_) => "an admin command timed out"
             EnaUpError.AdminMismatch(_) => "an admin completion for another command"
             EnaUpError.AdminRefused(_) => "an admin command refused"
-            EnaUpError.NoLlq => "no low-latency queue this driver can drive"
+            EnaUpError.LlqLayout => "no low-latency queue layout this driver can drive"
             EnaUpError.Mtu => "the device's MTU is below 1500"
             EnaUpError.QueueDepth(_) => "a completion queue at another depth"
             EnaUpError.BadOffset(_) => "a device offset outside its window"
@@ -300,11 +315,11 @@ fn no_ctrl() -> CtrlBuff
 fn feat(id: u8) -> FeatCommon
     FeatCommon { flags: 0, feature_id: id, feature_version: 0, reserved: 0 }
 
-# A submission queue's direction; TX is placed in device memory (the LLQ),
-# RX in host memory.
-enum SqDir
-    Tx
-    Rx
+# A submission queue to create: its direction, and where its entries are.
+enum SqKind
+    TxLlq                            # in BAR2, where the device's reply says
+    TxHost(DmaRun)
+    RxHost(DmaRun)
 
 # ============================================================================
 # The NIC
@@ -312,8 +327,8 @@ enum SqDir
 
 pub struct EnaNic<R: Regs, M: Mem64>
     regs: R
-    llq: M
-    win: EnaWindows
+    regs_len: u64                    # every register offset the device names is below it
+    llq: M                           # written only when tx_place is Llq
     mac: [6]u8
     link_up: bool
     admin_polls: u32
@@ -326,10 +341,11 @@ pub struct EnaNic<R: Regs, M: Mem64>
     aenq: DmaRun
     aenq_head: u32
     aenq_events: u64
-    layout: LlqLayout
-    # TX: lines tx_tail.. are free; completions from tx_cq_head on.
+    tx_place: TxPlace
+    # TX: entries tx_tail.. are free; completions from tx_cq_head on.
     tx_db: u32
-    tx_llq_off: u64
+    tx_llq_off: u64                  # the first line in BAR2
+    tx_sq: [TxDesc]                  # the host ring
     tx_tail: u32
     tx_cq: [TxCdesc]
     tx_cq_head: u32
@@ -340,7 +356,7 @@ pub struct EnaNic<R: Regs, M: Mem64>
     tx_spare: BufStack
     tx_state: [256]TxBuf             # ENA_RING
     tx_busy: u32                     # held + in flight, at most ENA_RING_USABLE
-    tx_unrung: u32                   # lines written since the last doorbell
+    tx_unrung: u32                   # entries written since the last doorbell
     # RX: descriptors rx_tail.. are free; completions from rx_cq_head on.
     rx_sq: [RxDesc]
     rx_db: u32
@@ -362,19 +378,20 @@ pub struct EnaNic<R: Regs, M: Mem64>
     bad_completions: u64
 
 impl<R: Regs, M: Mem64> EnaNic<R, M>
-    # Bring the function up over BAR0 `regs` and BAR2 `llq`: reset, check
-    # the version, lay the admin queues over `dma`, read the attributes
-    # (the MAC, the MTU), configure the LLQ, the events and the MTU, then
-    # create the TX and RX queue pairs interrupting on MSI-X entry `vector`
+    # Bring the function up over BAR0 `regs`, `regs_len` bytes, and BAR2
+    # `llq` where it has one: reset, check the version, lay the admin queues
+    # over `dma`, read the attributes (the MAC, the MTU), configure the LLQ
+    # where there is one, the events and the MTU, then create the TX and RX
+    # queue pairs interrupting on MSI-X entry `vector`
     # and post every RX buffer the ring holds. The interrupt stays masked
     # until the first irq_arm, and the first kick rings the RX doorbell.
     # Returns the link record.
     pub fn up(
-        self: @&EnaNic<R, M>, regs: R, llq: M, win: EnaWindows, dma: EnaDma, vector: u16
+        self: @&EnaNic<R, M>, regs: R, regs_len: u64, llq: Option<LlqWindow<M>>,
+        dma: EnaDma, vector: u16
     ) -> Result<NetInfo, EnaUpError>
         self.regs = regs
-        self.llq = llq
-        self.win = win
+        self.regs_len = regs_len
         self.link_up = true
         self.check_version()?
         let caps: u32 = self.regs.rd(REG_CAPS)
@@ -389,7 +406,7 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.mac = attrs.mac
         if attrs.max_mtu < ENA_MTU
             return Err(EnaUpError.Mtu)
-        self.layout = self.config_llq(attrs.supported_features)?
+        self.tx_place = self.place_tx(attrs.supported_features, llq)?
         self.config_aenq()?
         if (attrs.supported_features & (1 << (FEAT_MTU as u32))) != 0
             self.set_mtu()?
@@ -398,6 +415,12 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.create_rx(dma, vector)?
         self.rx_refill()
         Ok(self.link())
+
+    # Where the TX queue is, for the owner's log.
+    pub fn tx_place_name(self: @EnaNic<R, M>) -> StrView
+        match self.tx_place
+            TxPlace.Llq(_) => "on the LLQ"
+            TxPlace.Host => "in host memory"
 
     fn check_version(self: @&EnaNic<R, M>) -> Result<(), EnaUpError>
         let ver: u32 = self.regs.rd(REG_VERSION)
@@ -521,16 +544,29 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         let at: u64 = self.get_feature(FEAT_DEVICE_ATTRIBUTES, AdminStep.GetAttributes)?
         Ok(ring_load<DeviceAttrResp>(at))
 
+    # Choose where the TX queue is (Linux ena_set_queues_placement_policy):
+    # the LLQ when the device has both the feature and BAR2, else host
+    # memory.
+    fn place_tx(
+        self: @&EnaNic<R, M>, features: u32, llq: Option<LlqWindow<M>>
+    ) -> Result<TxPlace, EnaUpError>
+        if (features & (1 << (FEAT_LLQ as u32))) == 0
+            return Ok(TxPlace.Host)
+        match llq
+            Some(bar2) =>
+                self.llq = bar2.mem
+                let layout: LlqLayout = self.config_llq()?
+                Ok(TxPlace.Llq(LlqPlace { layout: layout, bar_len: bar2.len }))
+            None => Ok(TxPlace.Host)
+
     # Linux ena_com_config_dev_mode with the default LLQ settings: read the
     # device's LLQ record, choose the layout, write it back enabled.
-    fn config_llq(self: @&EnaNic<R, M>, features: u32) -> Result<LlqLayout, EnaUpError>
-        if (features & (1 << (FEAT_LLQ as u32))) == 0
-            return Err(EnaUpError.NoLlq)
+    fn config_llq(self: @&EnaNic<R, M>) -> Result<LlqLayout, EnaUpError>
         let at: u64 = self.get_feature(FEAT_LLQ, AdminStep.GetLlq)?
         var f: LlqFeature = ring_load<LlqResp>(at).llq
         let layout: LlqLayout = match LlqLayout.offered(f, ENA_RING)
             Some(l) => l
-            None => return Err(EnaUpError.NoLlq)
+            None => return Err(EnaUpError.LlqLayout)
         f.header_location_enabled = LLQ_HEADER_INLINE
         f.entry_size_enabled = LLQ_ENTRY_128B
         f.descs_before_header_enabled = layout.descs_before_header
@@ -598,24 +634,29 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         let r: CreateCqResp = ring_load<CreateCqResp>(at)
         if (r.cq_actual_depth as u32) != ENA_RING
             return Err(EnaUpError.QueueDepth(step))
-        if not reg_in(r.cq_unmask_offset, self.win.regs_len)
+        if not reg_in(r.cq_unmask_offset, self.regs_len)
             return Err(EnaUpError.BadOffset(step))
-        if r.cq_head_db_offset != 0 and not reg_in(r.cq_head_db_offset, self.win.regs_len)
+        if r.cq_head_db_offset != 0 and not reg_in(r.cq_head_db_offset, self.regs_len)
             return Err(EnaUpError.BadOffset(step))
         Ok(r)
 
     # Create a submission queue of ENA_RING entries completing on CQ
-    # `cq_idx`; an RX one over the descriptors at `base`.
+    # `cq_idx`.
     fn create_sq(
-        self: @&EnaNic<R, M>, dir: SqDir, cq_idx: u16, base: u64, step: AdminStep
+        self: @&EnaNic<R, M>, kind: SqKind, cq_idx: u16, step: AdminStep
     ) -> Result<CreateSqResp, EnaUpError>
-        var direction: u8 = SQ_DIRECTION_RX
-        var placement: u8 = PLACEMENT_HOST
-        match dir
-            SqDir.Tx =>
-                direction = SQ_DIRECTION_TX
-                placement = PLACEMENT_DEV
-            SqDir.Rx => pass
+        let direction: u8 = match kind
+            SqKind.TxLlq => SQ_DIRECTION_TX
+            SqKind.TxHost(_) => SQ_DIRECTION_TX
+            SqKind.RxHost(_) => SQ_DIRECTION_RX
+        let placement: u8 = match kind
+            SqKind.TxLlq => PLACEMENT_DEV
+            SqKind.TxHost(_) => PLACEMENT_HOST
+            SqKind.RxHost(_) => PLACEMENT_HOST
+        let base: u64 = match kind
+            SqKind.TxLlq => 0
+            SqKind.TxHost(run) => run.iova
+            SqKind.RxHost(run) => run.iova
         let cmd: CreateSqCmd = CreateSqCmd {
             common: self.aq_common(OP_CREATE_SQ),
             sq_identity: direction << SQ_DIRECTION_SHIFT,
@@ -637,23 +678,30 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         ring_store<CreateSqCmd>(self.aq_slot(), cmd)
         let at: u64 = self.admin_run(step)?
         let r: CreateSqResp = ring_load<CreateSqResp>(at)
-        if not reg_in(r.sq_doorbell_offset, self.win.regs_len)
+        if not reg_in(r.sq_doorbell_offset, self.regs_len)
             return Err(EnaUpError.BadOffset(step))
         Ok(r)
 
-    # The TX pair: its CQ, then an LLQ SQ whose lines the device places in
-    # BAR2 at llq_descriptors_offset, 8-byte aligned for the 64-bit writes.
+    # The TX pair: its CQ, then its SQ where tx_place says. The device names
+    # an LLQ's lines at llq_descriptors_offset in BAR2, 8-byte aligned for
+    # the 64-bit writes.
     fn create_tx(self: @&EnaNic<R, M>, dma: EnaDma, vector: u16) -> Result<(), EnaUpError>
         let step: AdminStep = AdminStep.CreateTxSq
         let cq_step: AdminStep = AdminStep.CreateTxCq
         let cq: CreateCqResp = self.create_cq(dma.tx_cq, TX_CDESC_WORDS, vector, cq_step)?
-        let sq: CreateSqResp = self.create_sq(SqDir.Tx, cq.cq_idx, 0, step)?
-        let lines: u64 = (ENA_RING as u64) * (LLQ_LINE_BYTES as u64)
-        let off: u64 = sq.llq_descriptors_offset as u64
-        if off >= self.win.llq_len or self.win.llq_len - off < lines or (off % 8) != 0
-            return Err(EnaUpError.BadOffset(step))
+        let kind: SqKind = match self.tx_place
+            TxPlace.Llq(_) => SqKind.TxLlq
+            TxPlace.Host => SqKind.TxHost(dma.tx_sq)
+        let sq: CreateSqResp = self.create_sq(kind, cq.cq_idx, step)?
+        match self.tx_place
+            TxPlace.Llq(place) =>
+                let lines: u64 = (ENA_RING as u64) * (LLQ_LINE_BYTES as u64)
+                let off: u64 = sq.llq_descriptors_offset as u64
+                if off >= place.bar_len or place.bar_len - off < lines or (off % 8) != 0
+                    return Err(EnaUpError.BadOffset(step))
+                self.tx_llq_off = off
+            TxPlace.Host => pass
         self.tx_db = sq.sq_doorbell_offset
-        self.tx_llq_off = off
         self.tx_cq_head_db = cq.cq_head_db_offset
         self.tx_unmask = cq.cq_unmask_offset
         Ok(())
@@ -663,7 +711,7 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         let cq_step: AdminStep = AdminStep.CreateRxCq
         let sq_step: AdminStep = AdminStep.CreateRxSq
         let cq: CreateCqResp = self.create_cq(dma.rx_cq, RX_CDESC_WORDS, vector, cq_step)?
-        let sq: CreateSqResp = self.create_sq(SqDir.Rx, cq.cq_idx, dma.rx_sq.iova, sq_step)?
+        let sq: CreateSqResp = self.create_sq(SqKind.RxHost(dma.rx_sq), cq.cq_idx, sq_step)?
         self.rx_db = sq.sq_doorbell_offset
         self.rx_cq_head_db = cq.cq_head_db_offset
         self.rx_unmask = cq.cq_unmask_offset
@@ -673,6 +721,7 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
     fn layout_buffers(self: @&EnaNic<R, M>, dma: EnaDma)
         let ring: i64 = ENA_RING as i64
         self.tx_cq = span_from_ptr<TxCdesc>(dma.tx_cq.virt as *TxCdesc, ring)
+        self.tx_sq = span_from_ptr<TxDesc>(dma.tx_sq.virt as *TxDesc, ring)
         self.rx_sq = span_from_ptr<RxDesc>(dma.rx_sq.virt as *RxDesc, ring)
         self.rx_cq = span_from_ptr<RxCdesc>(dma.rx_cq.virt as *RxCdesc, ring)
         self.tx_pool = dma.tx_pool
@@ -785,11 +834,9 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.tx_spare.push(b)
         self.tx_busy = self.tx_busy - 1
 
-    # One frame into the LLQ line at tx_tail: as much of it as fits inline,
-    # the rest read from its buffer. A frame not at its buffer's start,
-    # shorter than an Ethernet header or past the buffer is refused and the
-    # buffer goes back. With the device's burst cap reached, the doorbell
-    # rings here.
+    # One frame into the TX entry at tx_tail. A frame not at its buffer's
+    # start, shorter than an Ethernet header or past the buffer is refused
+    # and the buffer goes back.
     fn tx_post(self: @&EnaNic<R, M>, f: TxFrame)
         if f.token >= ENA_RING or self.tx_state[f.token] != TxBuf.Held
             return
@@ -800,26 +847,46 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
             self.tx_refused = self.tx_refused + 1
             self.tx_give_back(b)
             return
-        var inline: u32 = self.layout.header_room()
-        if (len as u32) < inline
-            inline = len as u32
-        let rest: u32 = (len as u32) - inline
+        let burst_cap: u32 = match self.tx_place
+            TxPlace.Llq(place) =>
+                self.put_line(place.layout, b, f.bytes)
+                place.layout.burst_lines
+            TxPlace.Host =>
+                self.put_desc(b, len as u32)
+                0
+        self.tx_state[b] = TxBuf.InFlight
+        self.tx_tail = self.tx_tail +% 1
+        self.tx_unrung = self.tx_unrung + 1
+        if burst_cap != 0 and self.tx_unrung >= burst_cap
+            self.ring_tx()
+
+    # Buffer `b`'s frame into the LLQ line at tx_tail: as much of it as fits
+    # inline, the rest read from its buffer.
+    fn put_line(self: @&EnaNic<R, M>, layout: LlqLayout, b: u32, frame: [u8])
+        let len: u32 = frame.len as u32
+        let room: u32 = layout.header_room()
+        let inline: u32 = if len < room then len else room
         let rest_at: u64 = buf_iova(self.tx_pool, b) + inline as u64
-        let d: TxDesc = TxDesc.new(b, lap_phase(self.tx_tail, ENA_RING), inline, rest, rest_at)
-        let line: [128]u8 = self.layout.line(d, f.bytes)
+        let phase: u32 = lap_phase(self.tx_tail, ENA_RING)
+        let d: TxDesc = TxDesc.new(b, phase, inline, len - inline, rest_at)
+        let line: [128]u8 = layout.line(d, frame)
         let at: u64 = self.tx_llq_off + ((self.tx_tail % ENA_RING) as u64) * (LLQ_LINE_BYTES as u64)
         # Linux's wmb before __iowrite64_copy: the buffer's bytes are
         # visible before the line that names them.
         fence()
         for w in 0..(LLQ_LINE_BYTES / 8) as i64
             self.llq.wr64(at + (w * 8) as u64, endian_read_u64_le(@line, w * 8))
-        self.tx_state[b] = TxBuf.InFlight
-        self.tx_tail = self.tx_tail +% 1
-        self.tx_unrung = self.tx_unrung + 1
-        if self.layout.burst_lines != 0 and self.tx_unrung >= self.layout.burst_lines
-            self.ring_tx()
 
-    # The lines written are visible to the device before the doorbell that
+    # Buffer `b`'s first `len` bytes into the host ring's descriptor at
+    # tx_tail, which the device reads only once the doorbell names it. The
+    # header length stays 0: the device then finds the headers in the buffer
+    # itself.
+    fn put_desc(self: @&EnaNic<R, M>, b: u32, len: u32)
+        let phase: u32 = lap_phase(self.tx_tail, ENA_RING)
+        let d: TxDesc = TxDesc.new(b, phase, 0, len, buf_iova(self.tx_pool, b))
+        self.tx_sq[(self.tx_tail % ENA_RING) as i64] = d
+
+    # The entries written are visible to the device before the doorbell that
     # names them (an sfence for the write-combined window).
     fn ring_tx(self: @&EnaNic<R, M>)
         fence()
@@ -887,7 +954,7 @@ impl<R: Regs, M: Mem64> Queue for EnaNic<R, M>
         if frame.token < ENA_RING and self.tx_state[frame.token] == TxBuf.Held
             self.tx_give_back(frame.token)
 
-    # One doorbell for the RX descriptors posted and one for the TX lines
+    # One doorbell for the RX descriptors posted and one for the TX entries
     # written since the last kick, then the completion queues' heads where
     # the device has a doorbell for them (Linux writes them masked).
     fn kick(self: @&EnaNic<R, M>)

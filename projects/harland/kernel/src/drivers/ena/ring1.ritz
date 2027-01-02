@@ -6,8 +6,9 @@
 # translates, the NIC's private domain; on a machine without translation
 # (an EC2 instance) netd is trusted with the NIC's DMA (DmaMode.Trusted,
 # RING1_DRIVER.md "Trusted DMA"). This probe resets the function, records
-# BAR0's registers below its MSI-X table (drivers/ena/window.ritz) and BAR2's
-# low-latency queue as netd's two windows, aims MSI-X entries 0-2 at one
+# BAR0's registers below its MSI-X table and, on a function that has it,
+# BAR2's low-latency queue (drivers/ena/llq_bar.ritz) as netd's windows,
+# aims MSI-X entries 0-2 at one
 # vector on the BSP and hands net/ring1.ritz the grant. The kernel's own
 # driver (drivers/ena/device.ritz) then never touches the function:
 # netdev_init asks ena_ring1_boot first.
@@ -22,9 +23,10 @@ import drivers.pci {
     PciDevice, pci_find_ena, pci_dev_sid, pci_dma_requesters, pci_enable_memory,
     pci_enable_bus_master, pci_disable_bus_master,
 }
+import drivers.ena.llq_bar { LlqBar, llq_bar }
 import drivers.msix { MsixInfo, MsixRanges, msix_ranges }
 import drivers.virtio.window {
-    phys_range, vio_window_add, vio_window_find, vio_window_guarded, window_below_msix,
+    PhysRange, phys_range, vio_window_add, vio_window_find, vio_window_guarded, window_below_msix,
 }
 import drivers.iommu.ir { dma_translation_on }
 import drivers.nic {
@@ -181,10 +183,11 @@ pub fn ena_ring1_probe(trust_ok: bool) -> Option<DeviceGrant>
     let bar0_len: u64 = dev.bar_size[0]
     if dev.bar_is_io[0] != 0 or bar0 == 0 or bar0_len < ENA_REGS_LEN as u64
         return nic_ring1_refused("BAR0 is not the ENA's registers in memory")
-    let llq: u64 = dev.bar[ENA_LLQ_BAR]
-    let llq_len: u64 = dev.bar_size[ENA_LLQ_BAR]
-    if dev.bar_is_io[ENA_LLQ_BAR] != 0 or llq == 0 or llq_len == 0
-        return nic_ring1_refused("BAR2 is not the low-latency queue's memory")
+    let bar2: PhysRange = phys_range(dev.bar[ENA_LLQ_BAR], dev.bar_size[ENA_LLQ_BAR])
+    let llq: Option<PhysRange> = match llq_bar(bar2, dev.bar_is_io[ENA_LLQ_BAR] != 0)
+        LlqBar.Memory(bar) => Some(bar)
+        LlqBar.Absent => None
+        LlqBar.Unusable => return nic_ring1_refused("BAR2 is not the low-latency queue's memory")
     pci_enable_memory(dev)
     let regs: u64 = vmm_map_mmio(bar0, bar0_len)
     if regs == 0
@@ -203,18 +206,11 @@ pub fn ena_ring1_probe(trust_ok: bool) -> Option<DeviceGrant>
     let regs_window: u64 = match ena_window(bar0, regs_len, @guard, sid)
         Some(id) => id
         None => return nic_ring1_refused("BAR0 could not be recorded as a window")
-    let llq_window: u64 = match ena_window(llq, llq_len, @guard, sid)
-        Some(id) => id
-        None => return nic_ring1_refused("BAR2 could not be recorded as a window")
     klog("[ena] BAR0 0x")
     klog_hex(bar0)
     klog(": ")
     klog_dec((regs_len / 1024) as i64)
-    klog(" KiB of registers granted, the MSI-X table kept; BAR2 0x")
-    klog_hex(llq)
-    klog(": ")
-    klog_dec((llq_len / 1024) as i64)
-    klog(" KiB of LLQ granted\n")
+    klog(" KiB of registers granted, the MSI-X table kept\n")
     match mode
         Isolated =>
             klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, ")
@@ -234,13 +230,25 @@ pub fn ena_ring1_probe(trust_ok: bool) -> Option<DeviceGrant>
         reset: DeviceReset.Ena(regs),
         irq: DeviceIrq.Msix(ena_ring1_msix.table_virt, NIC_MSIX_ENTRIES as u32),
         msix: @ena_ring1_msix,
-        window_count: 2,
+        window_count: 1,
         window_ids: [0, 0, 0, 0, 0, 0, 0, 0],
         window_types: [0, 0, 0, 0, 0, 0, 0, 0],
         vf_count: 0
     }
     grant.window_ids[0] = regs_window
     grant.window_types[0] = ENA_WINDOW_REGS
-    grant.window_ids[1] = llq_window
-    grant.window_types[1] = ENA_WINDOW_LLQ
+    match llq
+        Some(bar) =>
+            match ena_window(bar.base, bar.len, @guard, sid)
+                Some(id) =>
+                    grant.window_ids[1] = id
+                    grant.window_types[1] = ENA_WINDOW_LLQ
+                    grant.window_count = 2
+                None => return nic_ring1_refused("BAR2 could not be recorded as a window")
+            klog("[ena] BAR2 0x")
+            klog_hex(bar.base)
+            klog(": ")
+            klog_dec((bar.len / 1024) as i64)
+            klog(" KiB of LLQ granted\n")
+        None => klog("[ena] no BAR2: netd's TX queue is in host memory\n")
     Some(grant)
