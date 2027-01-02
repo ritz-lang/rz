@@ -1,0 +1,508 @@
+# goliathd.handover_record: a pool's Handover as records of the snapshot one
+# storage service leaves the next (docs/STORAGE_SERVICE.md section 6.3)
+#
+#   pool      the state the device must hold, and what belongs to no dataset
+#   frees     rows of (txg, address, blocks)
+#   named     rows of (dataset, key table entry)
+#   dataset   one each, the system dataset first
+#   view      one each: an open snapshot
+#   files     rows of (inode, handles) of the dataset or view `owner`
+#   log       rows of (address): the log blocks of dataset `owner`
+#   shadows   rows of (number, dataset, inode)
+#   end       how many datasets there were: a snapshot without it was cut
+#
+# A list too long for one record goes on in the next of its type. An owner's
+# record comes before its lists. Tags from 0x80 are the disk's
+# (blockdrv.blk_snapshot), which the same snapshot carries.
+#
+# The reader refuses a snapshot whose parts do not fit each other. Whether
+# the device agrees is the adopting open's check (goliath.adopt).
+
+import ritzlib.endian { endian_push_u64_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapReader, SnapRecord, SnapWriter, snap_reader }
+import ritzlib.snapshot_record { Fields, RecordSpec, leading, need, put_opt, put_u64 }
+import ritzlib.snapshot_schema { schema_put }
+import ritzlib.string { string_from_bytes }
+import ritzlib.strview { StrView }
+import goliath.format { HASH_LEN, Hash256 }
+import goliath.handover {
+    Handover, HeldDataset, HeldFile, HeldKey, HeldShadow, HeldShadows, HeldView, LogMark,
+    StateMark,
+}
+import goliath.pool_walk { NamedKey }
+import goliath.ref { Laddr }
+import goliath.snapshot_item { SnapshotId }
+import goliath.txg { DeferredFree }
+import goliath.volume { FileHandle }
+import goliath.zil_block { LogHead }
+
+const TAG_POOL: u16 = 0x01
+const TAG_FREES: u16 = 0x02
+const TAG_NAMED: u16 = 0x03
+const TAG_DATASET: u16 = 0x04
+const TAG_VIEW: u16 = 0x05
+const TAG_FILES: u16 = 0x06
+const TAG_LOG: u16 = 0x07
+const TAG_SHADOWS: u16 = 0x08
+const TAG_END: u16 = 0x09
+
+const POOL_TXG: i64 = 1
+const POOL_SLOT: i64 = 2
+const POOL_HASH: i64 = 3
+const POOL_NEXT_VIEW: i64 = 4
+const POOL_LAST_ID: i64 = 5
+const POOL_LAST_SHADOW: i64 = 6
+const POOL_MACHINE: i64 = 7
+const POOL_ABSENT: i64 = 8
+const POOL_FIELDS: [8]StrView = [
+    "txg", "slot", "hash", "next_view", "last_id", "last_shadow", "machine", "absent",
+]
+
+const SET_ID: i64 = 1
+const SET_KEY: i64 = 2
+const SET_NEXT_INO: i64 = 3
+const SET_NEWEST_NS: i64 = 4
+const SET_NAME: i64 = 5
+const SET_ENTRY: i64 = 6
+const SET_LOG_AT: i64 = 7
+const SET_LOG_SEQUENCE: i64 = 8
+const SET_LOG_PREVIOUS: i64 = 9
+const DATASET_FIELDS: [9]StrView = [
+    "id", "key", "next_ino", "newest_ns", "name", "entry", "log_at", "log_sequence",
+    "log_previous",
+]
+
+const VIEW_ID: i64 = 1
+const VIEW_DATASET: i64 = 2
+const VIEW_TAKEN: i64 = 3
+const VIEW_FIELDS: [3]StrView = ["id", "dataset", "taken"]
+
+const END_DATASETS: i64 = 1
+const END_FIELDS: [1]StrView = ["datasets"]
+
+const ROWS: i64 = 1
+const ROWS_OWNER: i64 = 2
+const LIST_FIELDS: [1]StrView = ["rows"]
+const OWNED_FIELDS: [2]StrView = ["rows", "owner"]
+
+const U64_BYTES: i64 = 8
+# The most one record takes of a list, in bytes: every width below divides
+# it, and it leaves room for the other fields.
+const ROWS_BYTES_MAX: i64 = 48000
+const FREE_WIDTH: i64 = 3
+const NAMED_WIDTH: i64 = 2
+const FILE_WIDTH: i64 = 2
+const LOG_WIDTH: i64 = 1
+const SHADOW_WIDTH: i64 = 3
+const ABSENT_WIDTH: i64 = 1
+
+const U32_MAX: u64 = 0xFFFF_FFFF
+
+# A dataset's `key` field.
+enum KeyCode: u8
+    Unkeyed = 0
+    Locked = 1
+    Loaded = 2
+
+# Why a snapshot gave no Handover. A name is the record's or field's.
+pub enum RecordRefusal
+    Snap(SnapError)
+    Absent                      # no pool record
+    Unfinished                  # no end record, or one of another count
+    Repeated(StrView)           # a second record of something there is one of
+    Value(StrView)              # a value no service writes
+    Orphan(StrView)             # a list whose owner has no record before it
+
+fn spec_of(tag: u16, name: StrView, fields: [StrView], needs: u64) -> RecordSpec
+    RecordSpec { tag: tag, name: name, fields: fields, needs: needs, required: true }
+
+fn pool_spec() -> RecordSpec
+    spec_of(TAG_POOL, "pool", @POOL_FIELDS, leading(POOL_LAST_SHADOW))
+
+fn dataset_spec() -> RecordSpec
+    spec_of(TAG_DATASET, "dataset", @DATASET_FIELDS, leading(SET_NEWEST_NS))
+
+fn view_spec() -> RecordSpec
+    spec_of(TAG_VIEW, "view", @VIEW_FIELDS, leading(VIEW_TAKEN))
+
+fn list_spec(tag: u16, name: StrView) -> RecordSpec
+    spec_of(tag, name, @LIST_FIELDS, need(ROWS))
+
+fn owned_spec(tag: u16, name: StrView) -> RecordSpec
+    spec_of(tag, name, @OWNED_FIELDS, need(ROWS) | need(ROWS_OWNER))
+
+fn end_spec() -> RecordSpec
+    spec_of(TAG_END, "end", @END_FIELDS, leading(END_DATASETS))
+
+# Describe the records to `w`, for a build that asks whether it reads them.
+pub fn handover_schema(w: @&SnapWriter) -> Result<(), SnapError>
+    schema_put(w, pool_spec())?
+    schema_put(w, list_spec(TAG_FREES, "frees"))?
+    schema_put(w, list_spec(TAG_NAMED, "named"))?
+    schema_put(w, dataset_spec())?
+    schema_put(w, view_spec())?
+    schema_put(w, owned_spec(TAG_FILES, "files"))?
+    schema_put(w, owned_spec(TAG_LOG, "log"))?
+    schema_put(w, list_spec(TAG_SHADOWS, "shadows"))?
+    schema_put(w, end_spec())
+
+# Write `h` as the next records of `w`.
+pub fn handover_write(w: @&SnapWriter, h: @Handover) -> Result<(), SnapError>
+    write_pool(w, h)?
+    var rows: Vec<u8> = vec_new<u8>()
+    for i in 0..h.frees.len()
+        put_row(@&rows, [h.frees[i].txg, h.frees[i].at.block, h.frees[i].blocks])
+    write_rows(w, TAG_FREES, None, @rows)?
+    rows.clear()
+    for i in 0..h.named.len()
+        put_row(@&rows, [h.named[i].dataset, h.named[i].index as u64])
+    write_rows(w, TAG_NAMED, None, @rows)?
+    for i in 0..h.datasets.len()
+        write_dataset(w, @h.datasets[i])?
+    for i in 0..h.views.len()
+        let view: @HeldView = @h.views[i]
+        w.begin(TAG_VIEW)?
+        put_u64(w, VIEW_ID, view.id)?
+        put_u64(w, VIEW_DATASET, view.of.dataset)?
+        put_u64(w, VIEW_TAKEN, view.of.taken)?
+        w.end()?
+        write_files(w, view.id, @view.files)?
+    rows.clear()
+    for i in 0..h.shadows.open.len()
+        let shadow = h.shadows.open[i]
+        put_row(@&rows, [shadow.number, shadow.file.dataset, shadow.file.ino])
+    write_rows(w, TAG_SHADOWS, None, @rows)?
+    w.begin(TAG_END)?
+    put_u64(w, END_DATASETS, h.datasets.len() as u64)?
+    w.end()
+
+fn write_pool(w: @&SnapWriter, h: @Handover) -> Result<(), SnapError>
+    w.begin(TAG_POOL)?
+    put_u64(w, POOL_TXG, h.state.txg)?
+    put_u64(w, POOL_SLOT, h.state.slot)?
+    w.put_bytes(POOL_HASH as u16, @h.state.hash.bytes)?
+    put_u64(w, POOL_NEXT_VIEW, h.next_view)?
+    put_u64(w, POOL_LAST_ID, h.last_id)?
+    put_u64(w, POOL_LAST_SHADOW, h.shadows.last)?
+    match h.machine
+        Some(entry) => put_u64(w, POOL_MACHINE, entry as u64)?
+        None => pass
+    var absent: Vec<u8> = vec_new<u8>()
+    for i in 0..h.absent.len()
+        put_row(@&absent, [h.absent[i]])
+    w.put_bytes(POOL_ABSENT as u16, absent[0..absent.len()])?
+    w.end()
+
+fn write_dataset(w: @&SnapWriter, set: @HeldDataset) -> Result<(), SnapError>
+    let code: KeyCode = match set.key
+        HeldKey.Unkeyed => KeyCode.Unkeyed
+        HeldKey.Locked => KeyCode.Locked
+        HeldKey.Loaded(_) => KeyCode.Loaded
+    w.begin(TAG_DATASET)?
+    put_u64(w, SET_ID, set.id)?
+    put_u64(w, SET_KEY, code as u64)?
+    put_u64(w, SET_NEXT_INO, set.next_ino)?
+    put_u64(w, SET_NEWEST_NS, set.newest_ns as u64)?
+    w.put_bytes(SET_NAME as u16, set.name.as_view().as_bytes())?
+    match set.key
+        HeldKey.Loaded(entry) => put_u64(w, SET_ENTRY, entry as u64)?
+        HeldKey.Unkeyed | HeldKey.Locked => pass
+    var blocks: Vec<u8> = vec_new<u8>()
+    match @set.log
+        Some(log) =>
+            put_u64(w, SET_LOG_AT, log.end.at.block)?
+            put_u64(w, SET_LOG_SEQUENCE, log.end.sequence)?
+            w.put_bytes(SET_LOG_PREVIOUS as u16, @log.end.previous.bytes)?
+            for i in 0..log.blocks.len()
+                put_row(@&blocks, [log.blocks[i].block])
+        None => pass
+    w.end()?
+    write_rows(w, TAG_LOG, Some(set.id), @blocks)?
+    write_files(w, set.id, @set.files)
+
+fn write_files(w: @&SnapWriter, owner: u64, files: @Vec<HeldFile>) -> Result<(), SnapError>
+    var rows: Vec<u8> = vec_new<u8>()
+    for i in 0..files.len()
+        put_row(@&rows, [files[i].ino, files[i].handles as u64])
+    write_rows(w, TAG_FILES, Some(owner), @rows)
+
+fn put_row(out: @&Vec<u8>, row: [u64])
+    for v in row
+        endian_push_u64_le(out, v)
+
+# `rows` in as many records of `tag` as they take: none when it is empty.
+fn write_rows(
+    w: @&SnapWriter,
+    tag: u16,
+    owner: Option<u64>,
+    rows: @Vec<u8>,
+) -> Result<(), SnapError>
+    var at: i64 = 0
+    while at < rows.len()
+        let left: i64 = rows.len() - at
+        let n: i64 = if left < ROWS_BYTES_MAX then left else ROWS_BYTES_MAX
+        w.begin(tag)?
+        w.put_bytes(ROWS as u16, rows[at..at + n])?
+        put_opt(w, ROWS_OWNER as u16, owner)?
+        w.end()?
+        at += n
+    Ok(())
+
+# The Handover in the snapshot `snap`. Records of other types are skipped.
+pub fn handover_of(snap: [u8]) -> Result<Handover, RecordRefusal>
+    var reader: SnapReader = taken<SnapReader>(snap_reader(snap))?
+    let first: SnapRecord = match pool_record(@&reader)?
+        Some(rec) => rec
+        None => return Err(RecordRefusal.Absent)
+    var f: Fields
+    var out: Handover = pool_from(@&f, first.body)?
+    loop
+        let rec: SnapRecord = match taken<Option<SnapRecord>>(reader.next())?
+            Some(next) => next
+            None => return Err(RecordRefusal.Unfinished)
+        match rec.type_tag
+            TAG_POOL => return Err(RecordRefusal.Repeated("pool"))
+            TAG_FREES => read_frees(@&f, rec.body, @&out.frees)?
+            TAG_NAMED => read_named(@&f, rec.body, @&out.named)?
+            TAG_DATASET => read_dataset(@&f, rec.body, @&out)?
+            TAG_VIEW => read_view(@&f, rec.body, @&out)?
+            TAG_FILES => read_files(@&f, rec.body, @&out)?
+            TAG_LOG => read_log(@&f, rec.body, @&out)?
+            TAG_SHADOWS => read_shadows(@&f, rec.body, @&out)?
+            TAG_END =>
+                let spec = end_spec()
+                taken<()>(f.load(rec.body, @spec))?
+                if f.num(END_DATASETS, 0) != out.datasets.len() as u64
+                    return Err(RecordRefusal.Unfinished)
+                return Ok(out)
+            _ => pass
+
+fn taken<T>(r: Result<T, SnapError>) -> Result<T, RecordRefusal>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(RecordRefusal.Snap(why))
+
+# The first record of a pool's; what comes before it is another part's.
+fn pool_record(reader: @&SnapReader) -> Result<Option<SnapRecord>, RecordRefusal>
+    loop
+        match taken<Option<SnapRecord>>(reader.next())?
+            Some(rec) =>
+                if rec.type_tag == TAG_POOL
+                    return Ok(Some(rec))
+                if rec.type_tag <= TAG_END
+                    return Err(RecordRefusal.Absent)
+            None => return Ok(None)
+
+fn pool_from(f: @&Fields, body: [u8]) -> Result<Handover, RecordRefusal>
+    let spec = pool_spec()
+    taken<()>(f.load(body, @spec))?
+    var absent: Vec<u64> = vec_new<u64>()
+    match f.bytes(POOL_ABSENT, body)
+        Some(ids) =>
+            for i in 0..rows_in(ids, ABSENT_WIDTH, "absent")?
+                absent.push(cell(ids, ABSENT_WIDTH, i, 0))
+        None => pass
+    Ok(Handover {
+        state: StateMark {
+            txg: f.num(POOL_TXG, 0),
+            slot: f.num(POOL_SLOT, 0),
+            hash: hash_from(f, POOL_HASH, body, "hash")?,
+        },
+        absent: absent,
+        frees: vec_new<DeferredFree>(),
+        named: vec_new<NamedKey>(),
+        machine: entry_from(f.opt(POOL_MACHINE), "machine")?,
+        datasets: vec_new<HeldDataset>(),
+        views: vec_new<HeldView>(),
+        next_view: f.num(POOL_NEXT_VIEW, 0),
+        last_id: f.num(POOL_LAST_ID, 0),
+        shadows: HeldShadows {
+            last: f.num(POOL_LAST_SHADOW, 0), open: vec_new<HeldShadow>(),
+        },
+    })
+
+fn read_frees(
+    f: @&Fields,
+    body: [u8],
+    out: @&Vec<DeferredFree>,
+) -> Result<(), RecordRefusal>
+    let rows: [u8] = list_rows(f, body, list_spec(TAG_FREES, "frees"))?
+    for i in 0..rows_in(rows, FREE_WIDTH, "frees")?
+        out.push(DeferredFree {
+            txg: cell(rows, FREE_WIDTH, i, 0),
+            at: Laddr { block: cell(rows, FREE_WIDTH, i, 1) },
+            blocks: cell(rows, FREE_WIDTH, i, 2),
+        })
+    Ok(())
+
+fn read_named(f: @&Fields, body: [u8], out: @&Vec<NamedKey>) -> Result<(), RecordRefusal>
+    let rows: [u8] = list_rows(f, body, list_spec(TAG_NAMED, "named"))?
+    for i in 0..rows_in(rows, NAMED_WIDTH, "named")?
+        out.push(NamedKey {
+            dataset: cell(rows, NAMED_WIDTH, i, 0),
+            index: narrow(cell(rows, NAMED_WIDTH, i, 1), "named")?,
+        })
+    Ok(())
+
+fn read_dataset(f: @&Fields, body: [u8], out: @&Handover) -> Result<(), RecordRefusal>
+    let spec = dataset_spec()
+    taken<()>(f.load(body, @spec))?
+    let id: u64 = f.num(SET_ID, 0)
+    if dataset_at(out, id).is_some() or view_at(out, id).is_some()
+        return Err(RecordRefusal.Repeated("dataset"))
+    let key: HeldKey = key_from(f)?
+    let locked: bool = match key
+        HeldKey.Locked => true
+        HeldKey.Unkeyed => false
+        HeldKey.Loaded(_) => false
+    # A log is left to its key's holder exactly while the key is not loaded.
+    if f.opt(SET_LOG_AT).is_some() == locked
+        return Err(RecordRefusal.Value("log_at"))
+    var log: Option<LogMark> = None
+    if not locked
+        let sequence: u64 = match f.opt(SET_LOG_SEQUENCE)
+            Some(n) => n
+            None => return Err(RecordRefusal.Value("log_sequence"))
+        let end = LogHead {
+            at: Laddr { block: f.num(SET_LOG_AT, 0) },
+            sequence: sequence,
+            previous: hash_from(f, SET_LOG_PREVIOUS, body, "log_previous")?,
+        }
+        log = Some(LogMark { end: end, blocks: vec_new<Laddr>() })
+    out.datasets.push(HeldDataset {
+        id: id,
+        name: string_from_bytes(f.bytes(SET_NAME, body).unwrap_or(body[0..0])),
+        key: key,
+        files: vec_new<HeldFile>(),
+        next_ino: f.num(SET_NEXT_INO, 0),
+        newest_ns: f.num(SET_NEWEST_NS, 0) as i64,
+        log: log,
+    })
+    Ok(())
+
+fn key_from(f: @Fields) -> Result<HeldKey, RecordRefusal>
+    let raw: u64 = f.num(SET_KEY, 0)
+    if raw > KeyCode.Loaded as u64
+        return Err(RecordRefusal.Value("key"))
+    let code: KeyCode = match KeyCode.from(raw as u8)
+        Some(known) => known
+        None => return Err(RecordRefusal.Value("key"))
+    match code
+        KeyCode.Unkeyed => Ok(HeldKey.Unkeyed)
+        KeyCode.Locked => Ok(HeldKey.Locked)
+        KeyCode.Loaded =>
+            match entry_from(f.opt(SET_ENTRY), "entry")?
+                Some(entry) => Ok(HeldKey.Loaded(entry))
+                None => Err(RecordRefusal.Value("entry"))
+
+fn read_view(f: @&Fields, body: [u8], out: @&Handover) -> Result<(), RecordRefusal>
+    let spec = view_spec()
+    taken<()>(f.load(body, @spec))?
+    let id: u64 = f.num(VIEW_ID, 0)
+    if dataset_at(out, id).is_some() or view_at(out, id).is_some()
+        return Err(RecordRefusal.Repeated("view"))
+    let of = SnapshotId { dataset: f.num(VIEW_DATASET, 0), taken: f.num(VIEW_TAKEN, 0) }
+    out.views.push(HeldView { id: id, of: of, files: vec_new<HeldFile>() })
+    Ok(())
+
+fn read_files(f: @&Fields, body: [u8], out: @&Handover) -> Result<(), RecordRefusal>
+    let rows: [u8] = list_rows(f, body, owned_spec(TAG_FILES, "files"))?
+    let owner: u64 = f.num(ROWS_OWNER, 0)
+    let set: Option<i64> = dataset_at(out, owner)
+    let view: Option<i64> = view_at(out, owner)
+    for i in 0..rows_in(rows, FILE_WIDTH, "files")?
+        let handles: u64 = cell(rows, FILE_WIDTH, i, 1)
+        if handles == 0 or handles > U32_MAX
+            return Err(RecordRefusal.Value("files"))
+        let file = HeldFile { ino: cell(rows, FILE_WIDTH, i, 0), handles: handles as i64 }
+        match set
+            Some(at) => out.datasets[at].files.push(file)
+            None =>
+                match view
+                    Some(at) => out.views[at].files.push(file)
+                    None => return Err(RecordRefusal.Orphan("files"))
+    Ok(())
+
+fn read_log(f: @&Fields, body: [u8], out: @&Handover) -> Result<(), RecordRefusal>
+    let rows: [u8] = list_rows(f, body, owned_spec(TAG_LOG, "log"))?
+    let at: i64 = match dataset_at(out, f.num(ROWS_OWNER, 0))
+        Some(found) => found
+        None => return Err(RecordRefusal.Orphan("log"))
+    let count: i64 = rows_in(rows, LOG_WIDTH, "log")?
+    match @&out.datasets[at].log
+        Some(log) =>
+            for i in 0..count
+                log.blocks.push(Laddr { block: cell(rows, LOG_WIDTH, i, 0) })
+            Ok(())
+        None => Err(RecordRefusal.Orphan("log"))
+
+fn read_shadows(f: @&Fields, body: [u8], out: @&Handover) -> Result<(), RecordRefusal>
+    let rows: [u8] = list_rows(f, body, list_spec(TAG_SHADOWS, "shadows"))?
+    for i in 0..rows_in(rows, SHADOW_WIDTH, "shadows")?
+        let number: u64 = cell(rows, SHADOW_WIDTH, i, 0)
+        if number > out.shadows.last
+            return Err(RecordRefusal.Value("shadows"))
+        let file = FileHandle {
+            dataset: cell(rows, SHADOW_WIDTH, i, 1), ino: cell(rows, SHADOW_WIDTH, i, 2),
+        }
+        out.shadows.open.push(HeldShadow { number: number, file: file })
+    Ok(())
+
+# Where `h` has dataset `id`.
+fn dataset_at(h: @Handover, id: u64) -> Option<i64>
+    for i in 0..h.datasets.len()
+        if h.datasets[i].id == id
+            return Some(i)
+    None
+
+# Where `h` has the view `id`.
+fn view_at(h: @Handover, id: u64) -> Option<i64>
+    for i in 0..h.views.len()
+        if h.views[i].id == id
+            return Some(i)
+    None
+
+# The bytes of a list record's rows.
+fn list_rows(f: @&Fields, body: [u8], spec: RecordSpec) -> Result<[u8], RecordRefusal>
+    taken<()>(f.load(body, @spec))?
+    match f.bytes(ROWS, body)
+        Some(rows) => Ok(rows)
+        None => Err(RecordRefusal.Value(spec.name))
+
+# How many rows of `width` numbers `rows` holds: a whole count, or refused
+# as `name`'s.
+fn rows_in(rows: [u8], width: i64, name: StrView) -> Result<i64, RecordRefusal>
+    if rows.len % (width * U64_BYTES) != 0
+        return Err(RecordRefusal.Value(name))
+    Ok(rows.len / (width * U64_BYTES))
+
+# Number `column` of row `row`, which `rows_in` counted.
+fn cell(rows: [u8], width: i64, row: i64, column: i64) -> u64
+    endian_read_u64_le(rows, (row * width + column) * U64_BYTES)
+
+fn hash_from(
+    f: @Fields,
+    tag: i64,
+    body: [u8],
+    name: StrView,
+) -> Result<Hash256, RecordRefusal>
+    let raw: [u8] = f.bytes(tag, body).unwrap_or(body[0..0])
+    if raw.len != HASH_LEN
+        return Err(RecordRefusal.Value(name))
+    var hash = Hash256 { bytes: [0; 32] }
+    for i in 0..HASH_LEN
+        hash.bytes[i] = raw[i]
+    Ok(hash)
+
+fn entry_from(raw: Option<u64>, name: StrView) -> Result<Option<u32>, RecordRefusal>
+    match raw
+        Some(n) => Ok(Some(narrow(n, name)?))
+        None => Ok(None)
+
+fn narrow(n: u64, name: StrView) -> Result<u32, RecordRefusal>
+    if n > U32_MAX
+        return Err(RecordRefusal.Value(name))
+    Ok(n as u32)
