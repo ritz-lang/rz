@@ -2,8 +2,8 @@
 development signing chain.
 
 Every image carries projects/indium/services/*.toml at /etc/services: the
-svcd init starts beside mode=shell, mode=prism and mode=prism-v2 (indium's
-src/init_modes.ritz) supervises them. A boot test that brings its own
+svcd init keeps running in every mode that stays up (indium's
+src/init_svcd.ritz) supervises them. A boot test that brings its own
 services replaces the set with `--services DIR`. `--dev-keys DIR` stages
 pkgkeys.py's development chain (made in DIR once, then reused) at
 /etc/keys/dev/ and /etc/keys/dev-signer/: the developer image's, which a
@@ -50,8 +50,8 @@ def _under(entries: dict[str, bytes], prefix: str) -> dict[str, bytes]:
 def test_the_image_ships_its_services_and_a_test_may_replace_them(tmp_path):
     shipped = sorted(SHIPPED.glob("*.toml"))
     assert [p.name for p in shipped] == [
-        "netd.toml", "resolvd.toml", "sshd.toml", "update-check.toml", "updated.toml",
-        "updatefetch.toml", "wifid.toml"]
+        "authd.toml", "netd.toml", "resolvd.toml", "sshd.toml", "update-check.toml",
+        "updated.toml", "updatefetch.toml", "wifid.toml"]
     # netd is homed on an AP of its own: on the BSP, a live swap's Freeze
     # waits behind everything CPU 0 runs (svcd honours the mark only here).
     assert tomllib.loads((SHIPPED / "netd.toml").read_text())["cpu"] == "service"

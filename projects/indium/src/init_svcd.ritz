@@ -1,0 +1,377 @@
+# init_svcd: the svcd of the system's services, which init keeps running
+# beside or as every mode but the ones that power off (projects/harland/docs/
+# SUPERVISOR.md 3.1 and 3.3). svcd starts each service from its manifest in
+# /etc/services, authd and sshd among them, and restarts it on a crash; init
+# restarts svcd on the same backoff and budget. svcd can't adopt the service
+# jobs a dead svcd leaves, so its exit ends them, the users' own services too,
+# and the next svcd starts every service afresh. The login sessions run on:
+# init holds their jobs (src/login_jobs.ritz), and the next authd takes them
+# up from /run/authd.
+
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE, CapHandle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Watch }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.timer { now_nanos }
+import boot_mode { BootMode, ServicesLog }
+import init_caps {
+    INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE, INIT_NAMESPACE_HANDLE, INIT_PAGER_HANDLE,
+    INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE, INIT_SERVICE_HANDLE,
+    INIT_VF_HANDLE, INIT_WIFI_HANDLE, Loan, SVCD_SERVICE_RIGHTS, login_sources, service_sources,
+}
+import init_homes { fill_homes }
+import init_lent { LentCap, lend_all }
+import init_storage { tell_storage_settled }
+import login_jobs { Logins }
+import lib.svcd_line { USER_SERVICES_RIGHTS }
+import libnet.attach { net_addr_snapshot }
+import svc.supervised_netd { wait_for_handover }
+import svc.svc_modes { MODE_FLAG, SvcdMode }
+import svc.svc_restart { Restarts, Verdict, restarts_new }
+import svc.svc_store { EnableStore, Lasting }
+import svc.svclog_args { CONSOLE_FLAG, LinesTo, SVCLOG_PATH, collect_args }
+import svc_abi.svc_admin { ADMIN_USER, DEFAULT_SERVICES_DIR }
+import svc_abi.svc_logs { own_log }
+
+const SVCD_PATH: StrView = "/bin/svcd"
+const SSHD_SERVICE: StrView = "sshd"
+# The longest init rests with nothing due. A child's exit ends a rest, so
+# this only bounds what a lost wake would cost.
+const REST_MS: i64 = 60_000
+# How long init sleeps after a wait the kernel refused.
+const REFUSED_WAIT_MS: i64 = 250
+# How long init waits for svcd's netd to take the NIC from the kernel's,
+# and then for its lease, before it starts the mode anyway.
+const HANDOVER_WAIT_MS: i64 = 5000
+const LEASE_WAIT_MS: i64 = 5000
+const LEASE_POLL_MS: i64 = 20
+const NS_PER_MS: i64 = 1000000
+
+# What svcd is started with, at every start of one boot.
+pub struct SvcdPlan
+    mode: SvcdMode
+    logins: Option<Logins>      # where people log in, when this boot has accounts
+    remote: Option<Job>         # the job sshd makes its logins' under
+    log: ServicesLog            # where svcd and its services write
+
+# svcd while it runs, and the jobs its services are in: `system`, which it is
+# in too, and the one the users' own are in, where people log in.
+struct SvcdRun
+    child: Child
+    system: Job
+    user_services: Option<Job>
+
+impl SvcdRun
+    fn end(self: @SvcdRun)
+        end_job(@self.system, "system")
+        match self.user_services
+            Some(job) => end_job(@job, "users' services")
+            None => pass
+
+# Where svcd is in its life.
+enum SvcdState
+    Runs(SvcdRun)
+    StartsAt(i64)               # not running, and to be started then
+    GivenUp                     # past its restart budget, or this boot has none
+
+# The svcd of this boot, kept running: whoever waits for long once it has
+# started waits through this, or calls tend and rest in turn.
+pub struct SvcdKeeper
+    plan: Option<SvcdPlan>      # None in a mode with no services
+    state: SvcdState
+    restarts: Restarts
+    clock: Instant
+    settled: bool               # storage is as it will be: each svcd is told
+
+impl SvcdKeeper
+    # Start `plan`'s svcd. One that does not start is tried again as one that
+    # exited is. With no plan nothing is ever started.
+    pub fn start(plan: Option<SvcdPlan>) -> SvcdKeeper
+        let state: SvcdState =
+            if plan.is_some() then SvcdState.StartsAt(0) else SvcdState.GivenUp
+        var keeper = SvcdKeeper {
+            plan: plan, state: state, restarts: restarts_new(), clock: Instant.now(),
+            settled: false,
+        }
+        keeper.tend()
+        keeper
+
+    # Storage is as it will stay for this boot: fill the homes from the image,
+    # and then tell svcd, which starts the login services. Once; a svcd
+    # started later is told as it starts.
+    pub fn storage_settled(self: @&SvcdKeeper)
+        if self.settled
+            return
+        self.settled = true
+        fill_homes()
+        match self.state
+            Runs(_) => tell_storage_settled()
+            StartsAt(_) => pass
+            GivenUp => pass
+
+    # Notice svcd's exit, which ends every service, or start it when that is
+    # due.
+    pub fn tend(self: @&SvcdKeeper)
+        match self.state
+            Runs(run) => self.notice_exit(run)
+            StartsAt(at_ms) =>
+                if self.clock.elapsed().as_millis() >= at_ms
+                    self.start_due()
+            GivenUp => pass
+
+    # Tend svcd for `ms`.
+    pub fn tend_for(self: @&SvcdKeeper, ms: i64)
+        let clock: Instant = Instant.now()
+        loop
+            self.tend()
+            let left: i64 = ms - clock.elapsed().as_millis()
+            if left <= 0
+                return
+            self.rest_for(left)
+
+    # Sleep until a child of init's exits or svcd is due a start: then tend
+    # has something to do, or the caller's own child has ended.
+    pub fn rest(self: @SvcdKeeper)
+        self.rest_for(REST_MS)
+
+    # rest, for at most `ms`.
+    fn rest_for(self: @SvcdKeeper, ms: i64)
+        let due_ms: i64 = match self.state
+            StartsAt(at_ms) => at_ms - self.clock.elapsed().as_millis()
+            Runs(_) => ms
+            GivenUp => ms
+        let rest_ms: i64 = if due_ms < ms then due_ms else ms
+        var watch: Watch = Watch.new()
+        watch.add_children()
+        match watch.wait(duration_ms(rest_ms))
+            Ok(_) => pass
+            Err(e) =>
+                print("[init] cannot wait: {e.name()}\n")
+                sleep_ms(if rest_ms < REFUSED_WAIT_MS then rest_ms else REFUSED_WAIT_MS)
+
+    # Tend svcd until `child` exits: its exit code.
+    pub fn tend_until_exit(self: @&SvcdKeeper, child: @&Child) -> Result<i32, Errno>
+        loop
+            match child.try_wait()?
+                Some(code) => return Ok(code)
+                None => pass
+            self.tend()
+            self.rest()
+
+    # Tend svcd for the rest of the boot: what a mode that has ended does, as
+    # init's exit would power the machine off.
+    pub fn tend_forever(self: @&SvcdKeeper) -> i32
+        loop
+            self.tend()
+            self.rest()
+
+    fn notice_exit(self: @&SvcdKeeper, run: SvcdRun)
+        var child: Child = run.child
+        # An error tells no more than that it still runs.
+        let exited: Option<i32> = child.try_wait().unwrap_or(None)
+        match exited
+            Some(code) =>
+                print("[init] svcd exited {code}\n")
+                run.end()
+                self.start_later()
+            None => pass
+
+    fn start_due(self: @&SvcdKeeper)
+        let plan: SvcdPlan = match self.plan
+            Some(p) => p
+            None => return
+        match plan.start_svcd()
+            Ok(run) =>
+                print("[init] svcd started (pid {run.child.pid()})\n")
+                self.state = SvcdState.Runs(run)
+                if self.settled
+                    tell_storage_settled()
+            Err(e) =>
+                print("[init] svcd did not start (errno {e.code()})\n")
+                self.start_later()
+
+    # Have it started again after its backoff, until its budget is spent.
+    fn start_later(self: @&SvcdKeeper)
+        let now_ms: i64 = self.clock.elapsed().as_millis()
+        self.state = match self.restarts.on_crash(now_ms)
+            RestartAfter(ms) =>
+                print("[init] restarting svcd in {ms} ms\n")
+                SvcdState.StartsAt(now_ms + ms)
+            Failed =>
+                print("[init] svcd failed five times in ten minutes; no services run\n")
+                SvcdState.GivenUp
+
+impl SvcdPlan
+    # svcd started in new jobs, which are ended if it is not.
+    fn start_svcd(self: @SvcdPlan) -> Result<SvcdRun, Errno>
+        let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
+        let system: Job = root.create_child()?
+        let for_users: Option<Job> = match self.logins
+            Some(_) =>
+                match root.create_child()
+                    Ok(job) => Some(job)
+                    Err(e) =>
+                        end_job(@system, "system")
+                        return Err(e)
+            None => None
+        match self.spawn(@system, for_users)
+            Ok(child) =>
+                Ok(SvcdRun { child: child, system: system, user_services: for_users })
+            Err(e) =>
+                end_job(@system, "system")
+                match for_users
+                    Some(job) => end_job(@job, "users' services")
+                    None => pass
+                Err(e)
+
+    # Spawn it in `system`. It holds what svcd_command seeds, what
+    # service_sources and login_sources lend, and what a login service gives
+    # each session to ask for its account's own services with, and nothing
+    # else. init's copies close once it holds its own.
+    fn spawn(self: @SvcdPlan, system: @Job, for_users: Option<Job>) -> Result<Child, Errno>
+        var args: Vec<StrView> = vec_new<StrView>()
+        for arg in [SVCD_PATH, MODE_FLAG, self.mode.word()]
+            args.push(arg)
+        match self.log
+            Console => args.push(CONSOLE_FLAG)
+            File => pass
+        let names: LentCap = LentCap.narrowed(INIT_SERVICE_HANDLE, SVCD_SERVICE_RIGHTS)?
+        var cmd: Command = svcd_command(system, span_from_vec<StrView>(@args), @names)?
+        let _sources: Vec<LentCap> = lend_all(@&cmd, service_sources(self.remote))?
+        let _for_logins: Vec<LentCap> = lend_all(@&cmd, self.for_logins(for_users))?
+        let asks: Option<LentCap> = user_services_asker()
+        match @asks
+            Some(asking) => asking.seed_into(@&cmd)?
+            None => pass
+        spawn_logged(@&cmd, self.log)
+
+    # What authd gives sessions, and the jobs they and the users' services
+    # run under, where people log in.
+    fn for_logins(self: @SvcdPlan, for_users: Option<Job>) -> Vec<Loan>
+        let logins: Logins = match self.logins
+            Some(l) => l
+            None => return vec_new<Loan>()
+        match for_users
+            Some(services) => login_sources(@logins.users, @services, logins.place)
+            None => vec_new<Loan>()
+
+# End `job`, `what` its processes are, and drop it.
+fn end_job(job: @Job, what: StrView)
+    match job.end()
+        Ok(_) => pass
+        Err(e) => print("[init] could not end the {what} job (errno {e.code()})\n")
+    let _ = job.handle().revoke()
+
+# Have svcd start sshd this boot, or not, as init's word `on` says. Without
+# the word nothing is recorded, and what `svc enable` or `svc disable` last
+# said stands.
+pub fn record_sshd_word(mode: @BootMode, on: bool)
+    if mode.svcd_mode().is_none()
+        if on
+            print("[init] sshd=on ignored: this boot powers off\n")
+        return
+    match EnableStore.system(DEFAULT_SERVICES_DIR).record(SSHD_SERVICE, on, Lasting.UntilReboot)
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            print("[init] the sshd= word is not recorded: {why.as_view()}\n")
+
+# The capability svcd's login service gives each session to ask for its
+# account's own services with. None, logged, when the kernel makes none:
+# sessions then start without it.
+fn user_services_asker() -> Option<LentCap>
+    match LentCap.asking(USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE, ADMIN_USER)
+        Ok(asks) => Some(asks)
+        Err(e) =>
+            print("[init] logins over ssh can't ask for services (errno {e.code()})\n")
+            None
+
+# Wait for svcd's netd to hold the NIC alone, then for its lease; each wait
+# is bounded, and one that runs out is logged.
+pub fn settle_network()
+    match wait_for_handover(HANDOVER_WAIT_MS)
+        Some(_) => pass
+        None =>
+            print("[init] svcd's netd did not take the NIC within {HANDOVER_WAIT_MS} ms\n")
+            return
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < LEASE_WAIT_MS
+        match net_addr_snapshot()
+            Some(lease) =>
+                if lease.configured != 0
+                    return
+            None => pass
+        sleep_ms(LEASE_POLL_MS)
+    print("[init] svcd's netd has no lease after {LEASE_WAIT_MS} ms\n")
+
+# Spawn `cmd`, svcd, with its lines in a log of its own: its stdout goes down
+# a pipe to a svclog, which has them on the console too when `log` says. Its
+# stderr stays init's, for svcd to pass to its services' svclogs as their
+# console. Without a pipe or a svclog, said on the console, svcd writes to
+# the console.
+fn spawn_logged(cmd: @&Command, log: ServicesLog) -> Result<Child, Errno>
+    var feed: Fd = match start_svclog(log)
+        Ok(write_end) => write_end
+        Err(e) =>
+            print("[init] no log for svcd (errno {e.code()}): it writes here\n")
+            return cmd.spawn()
+    cmd.stdout_to(@feed)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    feed.close_quiet()
+    spawned
+
+# Start svclog on a new pipe for svcd, holding only the namespace it writes
+# the log through: the pipe's write end.
+fn start_svclog(log: ServicesLog) -> Result<Fd, Errno>
+    let to: LinesTo = match log
+        Console => LinesTo.LogAndConsole
+        File => LinesTo.LogAlone
+    let run: i64 = now_nanos() / NS_PER_MS
+    let owned: Vec<String> = collect_args(own_log(DEFAULT_SERVICES_DIR).as_view(), run, to)
+    var args: Vec<StrView> = vec_new<StrView>()
+    for i in 0..owned.len()
+        args.push(owned[i].as_view())
+    var cmd: Command = command(SVCLOG_PATH, span_from_vec<StrView>(@args))
+    cmd.exact_caps()
+    let namespace: CapHandle = CapHandle.from_packed(INIT_NAMESPACE_HANDLE)
+    cmd.seed_cap(@namespace)?
+    var p: Pipe = pipe()?
+    cmd.stdin_from(@p.read)
+    let started: Result<Child, Errno> = cmd.spawn()
+    p.read.close_quiet()
+    match started
+        Ok(_) => Ok(p.write)
+        Err(e) =>
+            p.write.close_quiet()
+            Err(e)
+
+# svcd's command line `args` in `system`, holding the job with every right,
+# init's CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, WIFI and PAGER, and
+# `names`, its SERVICE for any name.
+fn svcd_command(
+    system: @Job, args: Span<StrView>, names: @LentCap
+) -> Result<Command, Errno>
+    var cmd: Command = command(SVCD_PATH, args)
+    cmd.in_job(system)
+    cmd.exact_caps()
+    let job: CapHandle = system.handle()
+    cmd.seed_cap(@job)?
+    let seeds: [8]u64 = [
+        INIT_CHANNEL_HANDLE, INIT_NAMESPACE_HANDLE, INIT_RESOLVER_HANDLE, INIT_DEVICE_HANDLE,
+        INIT_QUEUE_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE, INIT_PAGER_HANDLE,
+    ]
+    for packed in seeds
+        let handle: CapHandle = CapHandle.from_packed(packed)
+        cmd.seed_cap(@handle)?
+    names.seed_into(@&cmd)?
+    Ok(cmd)

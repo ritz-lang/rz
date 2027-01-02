@@ -1,8 +1,8 @@
 # mode=prism-v2: the split session (projects/prism/docs/ARCHITECTURE_V2.md),
 # with logins through authd (projects/harland/docs/USERS.md, "Login"):
-# prismd owns the frame and input, authd, under a svcd of its own
-# (src/init_logins.ritz), turns a login into a session in a job of its own
-# under `users`, and prism-session is the seat. The v1 desktop runs whenever
+# prismd owns the frame and input, authd, a service of svcd's, turns a login
+# into a session in a job of its own under `users`, and prism-session is the
+# seat. The v1 desktop runs whenever
 # the split session fails or ends.
 #
 # image-optional: /bin/prismd /bin/prism-session /bin/authd
@@ -18,25 +18,23 @@ import ritzlib.cap { CAP_RIGHT_WRITE }
 import ritzlib.command { Child }
 import ritzlib.errno { Errno }
 import ritzlib.fs { path_exists }
-import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
-import init_caps { INIT_POWER_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE, INIT_ROOT_JOB_HANDLE }
+import init_caps { INIT_POWER_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE }
 import init_lent { LentCap }
-import init_logins { LoginPlace, LoginsSvcd }
 import init_modes { BootSteps, Fed, exit_code, exit_within }
 import init_modes { grant, grant_and_send, hand_over, run_session, start_fed, start_fed_args }
-import init_modes { stay_alive, wait_ready }
-import login_jobs { LoginJobs }
+import init_modes { wait_ready }
+import init_svcd { SvcdKeeper }
+import login_jobs { Logins }
 import lib.callers { AUTHD_SEAT_SERVICE, AUTHD_SERVICE }
 import svc.update_ask { APPROVAL_SERVICE, UPDATER_SERVICE, UPDATE_APPLY }
 import prism.protocol.tree { TREE_SERVICE }
 
-# The services the boot's progress counts before the session: prismd, authd's
-# svcd and prism-session.
-const PRISM_V2_SERVICES: i64 = 3
+# What the boot's progress counts before the session: prismd and
+# prism-session.
+const PRISM_V2_SERVICES: i64 = 2
 const AUTHD_PATH: StrView = "/bin/authd"
 # How long prism-session gets to hear prismd's Ready and start the greeter
 # before init counts the split session as up. A broker that exits inside
@@ -49,9 +47,6 @@ const ELEVATION_SOURCE_RIGHTS: u32 = CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT | CAP_R
 const UPDATER_SOURCE_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
 # The program that asks for the windows' trees (projects/prism/src/prism_a11y).
 const TREE_ASKER: StrView = "/bin/prism-a11y"
-# How often init looks at the split session's processes once it is up.
-const SUPERVISE_POLL_MS: i64 = 100
-
 
 # What init lends the split session, held until it is over: prismd and
 # prism-session's broker channel, both ends, and CONNECT on authd's two
@@ -104,25 +99,26 @@ fn lent_name(name: StrView, rights: u32, grant: u32) -> Option<LentCap>
 # the greeter while nobody is logged in and makes the display connections
 # each session asks for (projects/harland/docs/USERS.md, "Login"). Returns
 # when a binary, a grant or a start-up window is missing, or when prismd or
-# prism-session exits; every child started here is stopped, and the channels
-# dropped, by then.
-fn run_split_session(shared: @Option<LoginJobs>, steps: @&BootSteps, a11y: bool)
+# prism-session exits; every child started here is stopped, every session
+# ended and the channels dropped by then. authd and `svcd` run on.
+fn run_split_session(
+    shared: @Option<Logins>, steps: @&BootSteps, a11y: bool, svcd: @&SvcdKeeper,
+)
     if not path_exists(AUTHD_PATH)
         print("[init_prism] no {AUTHD_PATH} in this image\n")
         return
-    let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
-    let jobs: LoginJobs = match *shared
-        Some(j) => j
+    let logins: Logins = match *shared
+        Some(l) => l
         None => return
     let channels: SplitChannels = match split_channels()
         Some(c) => c
         None => return
-    run_split_on(@root, @jobs, @channels, steps, a11y)
+    run_split_on(@channels, steps, a11y, svcd)
     channels.release()
-    jobs.end()
+    let _ = logins.users.end()
 
 fn run_split_on(
-    root: @Job, jobs: @LoginJobs, channels: @SplitChannels, steps: @&BootSteps, a11y: bool,
+    channels: @SplitChannels, steps: @&BootSteps, a11y: bool, svcd: @&SvcdKeeper,
 )
     let server_args: [2]StrView = ["/bin/prismd", "--broker"]
     var server: Fed = match start_fed_args("/bin/prismd", @server_args)
@@ -148,14 +144,10 @@ fn run_split_on(
         return
     steps.service_started()
 
-    var logins: LoginsSvcd = LoginsSvcd.start(*root, *jobs, LoginPlace.Display)
-    steps.service_started()
-
     var broker: Fed = match start_fed("/bin/prism-session")
         Ok(f) => f
         Err(e) =>
             print("[init_prism] /bin/prism-session did not start (errno {e.code()})\n")
-            logins.stop()
             server.child.stop()
             return
     let broker_handed: bool = grant_and_send(channels.broker.endpoint_b, @broker, rights,
@@ -172,21 +164,19 @@ fn run_split_on(
     let _ = broker.feed.close()
     if not broker_handed
         broker.child.stop()
-        logins.stop()
         server.child.stop()
         return
 
     match exit_within(@&broker.child, BROKER_START_WAIT_MS)
         Some(code) =>
             print("[init_prism] prism-session exited {code} before the greeter was up\n")
-            logins.stop()
             server.child.stop()
             return
         None =>
             print("[init_prism] the split session is up\n")
             steps.service_started()
             steps.session_ready()
-    supervise(@&server.child, @&broker.child, @&logins)
+    supervise(@&server.child, @&broker.child, svcd)
 
 # Let prismd, `pid`, serve the windows' trees, in an image that has the
 # program to ask for them. Without it prismd serves none.
@@ -199,17 +189,16 @@ fn lend_tree_service(pid: i32)
             let _granted: bool = grant(name.handle(), pid, CAP_RIGHT_SERVE, TREE_SERVICE)
         None => pass
 
-# Wait until prismd or prism-session exits, then stop the rest, keeping
-# authd's svcd running until then. Neither exits while the session works:
+# Wait until prismd or prism-session exits, then stop the other, keeping
+# svcd running until then. Neither exits while the session works:
 # prism-session brings the greeter back after every logout, and prismd
 # serves whichever client it is handed. prism-session exits when no authd
 # has served the seat's name for its reconnect's patience.
-fn supervise(server: @&Child, broker: @&Child, logins: @&LoginsSvcd)
+fn supervise(server: @&Child, broker: @&Child, svcd: @&SvcdKeeper)
     loop
         match exit_code(broker)
             Some(code) =>
                 print("[init_prism] prism-session exited {code}\n")
-                logins.stop()
                 server.stop()
                 return
             None => pass
@@ -217,19 +206,18 @@ fn supervise(server: @&Child, broker: @&Child, logins: @&LoginsSvcd)
             Some(code) =>
                 print("[init_prism] prismd exited {code}\n")
                 broker.stop()
-                logins.stop()
                 return
             None => pass
-        logins.tend()
-        sleep_ms(SUPERVISE_POLL_MS)
+        svcd.tend()
+        svcd.rest()
 
 # mode=prism-v2: the split session, with the v1 desktop as the
 # fallback whenever the split one fails or ends: prismd or prism-session
 # missing from the image, a refused grant, or either process exiting. `a11y`
 # turns the split session's accessibility endpoint on.
-pub fn prism_v2_mode(jobs: @Option<LoginJobs>, a11y: bool) -> i32
+pub fn prism_v2_mode(logins: @Option<Logins>, a11y: bool, svcd: @&SvcdKeeper) -> i32
     var steps: BootSteps = BootSteps.plan(PRISM_V2_SERVICES)
-    run_split_session(jobs, @&steps, a11y)
+    run_split_session(logins, @&steps, a11y, svcd)
     print("[init_prism] the split session failed; running the v1 session\n")
-    run_session(@&steps)
-    stay_alive()
+    run_session(@&steps, svcd)
+    svcd.tend_forever()

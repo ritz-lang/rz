@@ -405,7 +405,7 @@ def services_step(count: int) -> tuple:
     """The SESSION step for an image with `count` services: the svcd beside
     mode=shell writes to its log, which svc reads, and not over the shell.
     Each line of it starts with its time."""
-    return (SVCD_LOG, "svc logs reads what the services' svcd wrote",
+    return (SVCD_LOG, "svc logs reads what svcd wrote",
             lambda ls: any(line.endswith(f" [svcd] supervising {count} service(s)")
                            for line in _listing(ls)))
 
@@ -452,7 +452,7 @@ SESSION = [
      _table_has_forwards),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
-    services_step(5),
+    services_step(6),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
@@ -1559,7 +1559,7 @@ def strace_program_session(con: "Console", timeout: float) -> int:
     return fails
 
 
-def scripted_session(con: "Console", timeout: float, services: int = 5) -> int | None:
+def scripted_session(con: "Console", timeout: float, services: int = 6) -> int | None:
     """The whole session but `exit`: SESSION on an image with `services`
     services, then the process, terminal, paste and progress checks. The
     number of failed checks; None when a SESSION command never came back to

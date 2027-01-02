@@ -12,12 +12,15 @@ import ritzlib.sys { sys_getpid, sys_yield, sys_read, sys_write, sys_mmap, sys_m
 import ritzlib.span { Span, span_empty }
 import ritzlib.fd { Fd, fd_open, Errno }
 import ritzlib.span { Bytes }
-import ritzlib.job { Job }
 import ritzlib.strview { StrView }
 import ritzlib.command { Child, Command, command }
 import ritzlib.process { wait_pid }
 import libnet.attach { net_service_up }
-import boot_mode { SuiteBoot, boot_mode, services_log, sshd_word, wants_a11y }
+import svc.supervised_netd { kernel_netd_runs }
+import svc.svc_modes { SvcdMode }
+import boot_mode {
+    BootMode, ServicesLog, SuiteBoot, boot_mode, services_log, sshd_word, wants_a11y,
+}
 import boot_suite {
     BUILTIN_TEST, SuiteNames, TestPick, TestVerdict, builtin_suite_in, is_builtin_suite,
     suite_names,
@@ -26,11 +29,12 @@ import init_suite { print_suite_boot, print_test_verdict, run_manifest_suite }
 import ritzlib.instant { Instant }
 import input_check { run_input_check }
 import init_setup { first_boot_setup, setup_is_due }
-import login_jobs { LoginJobs, login_jobs_of, remote_job_of }
+import init_storage { storage_has_settled }
+import init_svcd { SvcdKeeper, SvcdPlan, record_sshd_word, settle_network }
+import login_jobs { Logins, logins_of, remote_job_of }
 import init_unlock { DiskMode }
 import init_modes {
     prismd_mode, run_mode, run_with_display, run_with_hypervisor, run_with_pager, run_with_root_job,
-    record_sshd_word, services_mode, start_services_beside,
 }
 import boot_files { BOOT_CMDLINE_MAX, check_kernel_version, read_boot_cmdline }
 
@@ -798,25 +802,52 @@ pub fn main() -> i32
             match sshd_word(cmdline)
                 Some(on) => record_sshd_word(@mode, on)
                 None => pass
-            let jobs: Option<LoginJobs> = login_jobs_of(@mode)
-            let remote: Option<Job> = remote_job_of(@mode)
-            let tells_svcd: bool = start_services_beside(
-                @mode, jobs, remote, services_log(cmdline), setup_is_due(@mode, cmdline))
+            let logins: Option<Logins> = logins_of(@mode)
+            var svcd: SvcdKeeper = start_services(@mode, logins, cmdline)
             if not first_boot_setup(@mode, cmdline)
                 return 1
             match mode
                 Suite(boot) => suite_mode(boot)
-                Shell => DiskMode.Shell.boot(tells_svcd)
-                Login => DiskMode.Login(jobs).boot(tells_svcd)
-                Prism => DiskMode.Prism.boot(tells_svcd)
-                PrismV2 => DiskMode.PrismV2(jobs, wants_a11y(cmdline)).boot(tells_svcd)
+                Shell => DiskMode.Shell.boot(svcd)
+                Login => DiskMode.Login.boot(svcd)
+                Prism => DiskMode.Prism.boot(svcd)
+                PrismV2 => DiskMode.PrismV2(logins, wants_a11y(cmdline)).boot(svcd)
                 Prismd(client) => prismd_mode(client)
-                Services => services_mode(remote)
-                Unlock => DiskMode.PrismV2(jobs, wants_a11y(cmdline)).boot(tells_svcd)
+                Services => services_mode(@&svcd)
+                Unlock => DiskMode.PrismV2(logins, wants_a11y(cmdline)).boot(svcd)
                 Run(cmd) => run_mode(cmd)
         Err(e) =>
             print("[init] boot cmdline: {e.word()}: {e.reason()}\n")
             1
+
+# Start the svcd of `mode`, whose logins are `logins`, if it has one. When
+# the kernel's netd runs, svcd's takes the NIC from it: init waits for that
+# and for the new lease, so what comes next starts on the network as it stays.
+# The login services wait to hear that storage has settled: a volume waiting
+# for its key settles only later, and so do the accounts of a setup still due.
+fn start_services(mode: @BootMode, logins: Option<Logins>, cmdline: StrView) -> SvcdKeeper
+    let svcd_mode: SvcdMode = match mode.svcd_mode()
+        Some(m) => m
+        None => return SvcdKeeper.start(None)
+    # mode=services has nothing else on the console.
+    let log: ServicesLog = match svcd_mode
+        Services => ServicesLog.Console
+        Shell | Login | Prism => services_log(cmdline)
+    let hands_over: bool = kernel_netd_runs()
+    var svcd: SvcdKeeper = SvcdKeeper.start(Some(SvcdPlan {
+        mode: svcd_mode, logins: logins, remote: remote_job_of(mode), log: log,
+    }))
+    if not setup_is_due(mode, cmdline) and storage_has_settled()
+        svcd.storage_settled()
+    if hands_over
+        settle_network()
+    svcd
+
+# mode=services: svcd alone. Nothing unlocks a volume in this mode, so
+# storage is as it will be. init stays PID 1 throughout.
+fn services_mode(svcd: @&SvcdKeeper) -> i32
+    svcd.storage_settled()
+    svcd.tend_forever()
 
 # No mode, or mode=test: the tests of the suites `boot` lists that it picks,
 # then the power-off with the verdict as init's status. The built-in suite

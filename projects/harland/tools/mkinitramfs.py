@@ -44,13 +44,6 @@ ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 CA_BUNDLE_PATH = (Path(__file__).resolve().parent.parent.parent
                    / "cryptosec" / "certs" / "ca-certificates.crt")
 
-# authd's service manifest, shipped at /etc/logins/authd.toml: a mode whose
-# users log in starts a svcd of its own on that directory
-# (projects/indium/src/init_logins.ritz).
-AUTHD_MANIFEST_PATH = (Path(__file__).resolve().parent.parent.parent
-                       / "authd" / "etc" / "authd.toml")
-AUTHD_MANIFEST_DEST = "./etc/logins/authd.toml"
-
 # indium's boot-suite manifests, shipped at /etc/suites/NAME.suite: the boot
 # word suite=NAME runs one (indium's src/boot_suite.ritz).
 SUITES_DIR = (Path(__file__).resolve().parent.parent.parent
@@ -59,7 +52,7 @@ SUITES_DEST = "./etc/suites"
 
 # The image's service manifests, shipped at /etc/services/NAME.toml: the svcd
 # init starts beside mode=shell, mode=prism and mode=prism-v2 supervises them
-# (indium's src/init_modes.ritz). `--services DIR` ships DIR's instead.
+# (indium's src/init_svcd.ritz). `--services DIR` ships DIR's instead.
 SERVICES_DIR = (Path(__file__).resolve().parent.parent.parent
                 / "indium" / "services")
 SERVICES_DEST = "./etc/services"
@@ -423,13 +416,6 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                 raise SystemExit(
                     f"mkinitramfs: --ca-bundle {ca_bundle}: not a file")
 
-            # authd's manifest, which a svcd of its own reads.
-            if AUTHD_MANIFEST_PATH.is_file():
-                add_dir(os.path.dirname(AUTHD_MANIFEST_DEST))
-                added.add(os.path.dirname(AUTHD_MANIFEST_DEST))
-                tar.add(str(AUTHD_MANIFEST_PATH), arcname=AUTHD_MANIFEST_DEST,
-                        filter=_reproducible_mode(0o644))
-
             # The boot suites' manifests.
             suites = sorted(Path(suites_dir).glob("*.suite"))
             if suites:
@@ -439,7 +425,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                     tar.add(str(manifest), arcname=f"{SUITES_DEST}/{manifest.name}",
                             filter=_reproducible_mode(0o644))
 
-            # The service manifests the services' svcd reads.
+            # The service manifests svcd reads.
             add_dir(SERVICES_DEST)
             added.add(SERVICES_DEST)
             for manifest in sorted(services.glob("*.toml")):

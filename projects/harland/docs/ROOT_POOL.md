@@ -194,7 +194,7 @@ The calls are `DatasetClone` to `DatasetReady`
 ([`KERNEL_CONTRACT.md`](KERNEL_CONTRACT.md), `ritzlib.dataset`), and each
 needs a `CAP_TYPE_DATASET` capability: WRITE to clone, open and discard, BOOT
 to confirm, roll back and report. init holds it and seeds it into the
-services' svcd alone, which grants it from a manifest
+svcd alone, which grants it from a manifest
 (`kind = "dataset"`, `rights = ["write", "boot"]`). It is never inherited.
 Without it a call is Perm and nothing changes.
 

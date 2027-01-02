@@ -298,8 +298,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds both to the display server. POWER and CLOCK are
   inherited only as a session's, like its GPU: init lends them, with
-  HYPERVISOR and SERVICE on netd, to the svcds authd and sshd, which start
-  login sessions, run under, and gives the `mode=shell` console what an
+  HYPERVISOR and SERVICE on netd, to svcd for authd and sshd, which start
+  login sessions, and gives the `mode=shell` console what an
   administrator's session has
   ([`../../indium/src/init_modes.ritz`](../../indium/src/init_modes.ritz)).
 - **Device capabilities** (IRQ, MMIO, BLOCK) and SHM objects are made
@@ -620,18 +620,18 @@ For QEMU it is an image per mode; for EC2 it is a GPT disk
 |---|---|
 | `mode=shell` | `rzsh` on the console, seeded POWER |
 | `mode=prism` / `prism-session` | the v1 desktop |
-| `mode=prism-v2` | the split session: prismd, a svcd with authd, prism-session |
-| `mode=login` | a svcd with authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
+| `mode=prism-v2` | the split session: prismd and prism-session; svcd runs authd |
+| `mode=login` | `/bin/login` on the console; svcd runs authd, and a login runs rzsh in its session's job |
 | `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
 | `run=PATH ARGS...` | one program, then power-off |
 | `mode=prismd` / `client=PATH ARGS...` | prismd and one client (`prism_client`, or `PATH`), then power-off |
 
-An unknown word powers off rather than boot the wrong mode. Init restarts
-the svcds and nothing else: authd's is one of its own, on `/etc/logins`,
-from which authd is swapped with sessions open (SUPERVISOR.md §3.3). Beside
+An unknown word powers off rather than boot the wrong mode. Beside
 every mode people work in, `mode=unlock` (the encrypted disk's `prism-v2`)
-included, runs the svcd of `/etc/services`, which starts netd, resolvd, wifid
-and, for its first client, updated, and restarts them when they crash
+included, init keeps svcd running, and restarts nothing else. svcd starts the
+services of `/etc/services`: netd, resolvd, wifid, where people log in authd,
+which is swapped with sessions open (SUPERVISOR.md §3.2), and, for its first
+client, updated. It restarts them when they crash
 ([`SUPERVISOR.md`](SUPERVISOR.md) §4.2). The kernel starts the first netd, and
 svcd's takes over from it.
 

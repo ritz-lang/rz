@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A boot that waits on svcd's netd's console line keeps it on the console.
 
-In mode=shell, mode=prism and mode=prism-v2, init starts the services' svcd
+In mode=shell, mode=prism and mode=prism-v2, init starts svcd
 (netd among them), and its services write to their logs alone unless the
 command line says `services-log=console` (indium's boot_mode.ritz). When
 the kernel's netd has no lease at boot (e1000e, link down), svcd's netd
