@@ -42,7 +42,8 @@ import ritzlib.strview { strview_from_bytes }
 import arch.x86_64.tsc { time_ns, tsc_hz }
 import drivers.rtc { realtime_ns_now }
 import fs.file_clock { FileClock }
-import mm.heap { kalloc, kfree, kalloc_for, kfree_for, heap_get_free }
+import mm.heap { kalloc, kfree, kalloc_for, kalloc_for_switching, kfree_for, heap_get_free }
+import mm.zero_pieces { zero_in_pieces }
 import mm.heap_use { HeapUse }
 import fs.live_file { LiveFile }
 import fs.live_table { open_files }
@@ -61,6 +62,7 @@ import ritzlib.span { Span, span_empty, span_from_ptr, span_from_strview }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
 import goliath.blob_store {
+    BlobRoom,
     MemoryBlobStore, memory_store_new_in, memory_store_count,
     memory_store_capacity, memory_store_free, memory_store_get_span, memory_store_total_size,
     memory_store_borrowed_size
@@ -1105,6 +1107,32 @@ fn kfs_commit(
     # A draft: this runs with the kernel's lock held, and hashing a program's
     # megabytes would stop every process for as long.
     persist_checked(namespace_write_draft(kfs_get(), path, c.data, bits, c.mtime))?
+    g_ram.apply(mount, old, new)
+    Ok(())
+
+# Room for a `len`-byte file of the runtime tree: zeros from byte `from`,
+# the bytes before it unset. None without memory. Switch points throughout
+# (proc/switch_point.ritz): the caller looks again at what it read before.
+pub fn kfs_file_room(len: u64, from: u64) -> Option<BlobRoom>
+    g_limbo.reclaim()
+    let p: *u8 = kalloc_for_switching(len, HeapUse.RamTree)
+    if p == null
+        return None
+    let room: BlobRoom = BlobRoom.over(span_from_ptr<u8>(p, len as i64), tree_allocator())
+    zero_in_pieces(room.bytes.from(from as i64))
+    Some(room)
+
+# kfs_persist_write of the bytes in `room`, from kfs_file_room: the runtime
+# tree keeps the room itself, so the commit copies nothing there.
+pub fn kfs_commit_room(path: StrView, room: BlobRoom) -> Result<(), Errno>
+    if kfs_is_durable(path)
+        return kfs_commit(path, room.bytes, WriteMode.Keep, false, kfs_clock())
+    refuse_image(path)?
+    let mount: Option<RamMount> = ram_mount_of(path)
+    let old: u64 = if mount.is_some() then runtime_file_size(path) else 0
+    let new: u64 = room.bytes.len as u64
+    g_ram.check(mount, old, new)?
+    persist_checked(kfs_get().write_room(path, room, kfs_clock()))?
     g_ram.apply(mount, old, new)
     Ok(())
 

@@ -30,7 +30,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat, kfs_has_storage, MKDIR_MODE }
+import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_commit_room, kfs_file_room, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat, kfs_has_storage, MKDIR_MODE }
 import fs.parked { ParkedHolds, ParkedPool }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
@@ -52,6 +52,7 @@ import fs.live_open {
     live_at, live_commit, live_errno, live_let_go, live_open, live_rename_end, live_rename_start,
     live_replaced, live_truncate, live_unlinked, live_unused, live_write_grown
 }
+import fs.whole_resize { WholeFile, resize_whole }
 import fs.seek { Region, Whence, find_region, region_offset, seek_target }
 import fs.stat { PASSAGE_PERM, Stat, missing_errno, stat_of_entry, stat_of_pool_entry }
 import fs.stat { stat_console, stat_null, stat_pipe, stat_pty }
@@ -76,7 +77,7 @@ import ritzlib.option
 import ritzlib.span { Span, span_from_ptr, span_from_strview, span_from_vec }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
-import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
+import goliath.blob_store { BlobRoom, MemoryBlobStore, memory_store_get, memory_store_get_size }
 import mm.heap { kalloc, kfree, kalloc_for, kfree_for }
 import mm.heap_use { HeapUse }
 import sync.count { HolderCount }
@@ -2564,7 +2565,8 @@ pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
 # fd sees (its pending write run merged into the blob it opened) cut to
 # `length`, or extended with zeros, through the fd's path as close would
 # write it. The fd then refers to the new blob at the new size, and a later
-# close writes nothing.
+# close writes nothing. fs/whole_resize.ritz has the order, and what another
+# process may do meanwhile.
 
 # Resize the file open at `fd` to `length` bytes: 0, or an Errno.
 pub fn sys_ftruncate(fd: i32, length: i64) -> i64
@@ -2606,53 +2608,104 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64
         None => pass
     if (*f).path == 0 as *u8
         return Errno.Inval as i64
+    var whole = WholeFd { fd: fd, file: f }
+    match resize_whole(@&whole, length as u64)
+        Ok(_) => 0
+        Err(e) => e as i64
 
-    # The fd's bytes as it sees them, with any pending write run merged in.
-    var current: Span<u8> = span_from_ptr<u8>((*f).data_ptr, (*f).size as i64)
-    var merged: *u8 = 0 as *u8
-    if (*f).wbuf != 0 as *u8 and (*f).wbuf_size > 0
-        let pending: Span<u8> = span_from_ptr<u8>((*f).wbuf, (*f).wbuf_size as i64)
-        match fs_commit_bytes(current, pending, (*f).wbuf_pos)
-            Ok(c) =>
-                current = c.bytes
-                merged = c.owned
-            Err(e) =>
-                return e as i64
+# The file at `fd` as resize_whole (fs/whole_resize.ritz) resizes it.
+struct WholeFd
+    fd: i32
+    file: *FsFile           # found at the call's start, and again by find_again
 
-    let want: u64 = length as u64
-    let have: u64 = current.len as u64
-    var target: Span<u8> = current
-    var grown: *u8 = 0 as *u8
-    if want < have
-        target = span_from_ptr<u8>(current.ptr, length)
-    else if want > have
-        let buf: *u8 = kalloc(want)
-        if buf == 0 as *u8
-            if merged != 0 as *u8
-                kfree(merged)
-            return Errno.NoMem as i64
-        var i: u64 = 0
-        while i < have
-            *(buf + i) = *(current.ptr + i)
-            i = i + 1
-        while i < want
-            *(buf + i) = 0
-            i = i + 1
-        grown = buf
-        target = span_from_ptr<u8>(buf, length)
+impl WholeFile for WholeFd
+    fn size(self: @WholeFd) -> Result<u64, Errno>
+        let f: *FsFile = self.file
+        match commit_size(f.size, f.wbuf_pos, f.wbuf_size)
+            Some(n) => Ok(n)
+            None => Err(Errno.Inval)
 
-    let committed: Result<(), Errno> = fs_commit_open(f, target)
-    if merged != 0 as *u8
-        kfree(merged)
-    if grown != 0 as *u8
-        kfree(grown)
-    match committed
-        Ok(_) => pass
-        Err(e) => return e as i64
-    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
-    if kfs_is_persist(path) and not fs_is_sync(flags)
+    fn named_blob(self: @WholeFd) -> Option<BlobId>
+        let f: *FsFile = self.file
+        if f.meta.file != 0
+            return Some(blob_id_zero())
+        if f.path == null
+            return None
+        Some(namespace_resolve(f.ns, StrView { ptr: f.path, len: f.path_len as i64 }))
+
+    fn room(self: @&WholeFd, want: u64, have: u64) -> Option<BlobRoom>
+        kfs_file_room(want, have)
+
+    # BadF when a thread closed the fd, or opened another kind of file there.
+    # A file without its path is still open: a rename over the name took it
+    # (finish_moves).
+    fn find_again(self: @&WholeFd) -> Result<(), Errno>
+        let f: *FsFile = fs_file(fs_current_proc(), self.fd)
+        if f == null or f.dir or not writes_bytes(f.flags)
+            return Err(Errno.BadF)
+        if f.served.is_some() or f.live.is_some()
+            return Err(Errno.BadF)
+        match f.pool
+            NotPool => self.file = f
+            File(_) => return Err(Errno.BadF)
+            Dir(_) => return Err(Errno.BadF)
+        Ok(())
+
+    fn copy_to(self: @WholeFd, out: Span<u8>)
+        let f: *FsFile = self.file
+        let stored: Span<u8> = span_from_ptr<u8>(f.data_ptr, f.size as i64)
+        let pending: Span<u8> = span_from_ptr<u8>(f.wbuf, f.wbuf_size as i64)
+        let _ = read_window(stored, f.wbuf_pos, pending, 0, out)
+
+    fn commit(self: @&WholeFd, room: BlobRoom) -> Result<(), Errno>
+        let f: *FsFile = self.file
+        let size: u64 = room.bytes.len as u64
+        var name: Vec<u8> = vec_new<u8>()
+        let path: StrView = match fs_commit_target(f, @&name)?
+            Some(target) => target
+            None => return self.keep(room)
+        if fs_is_sync(f.flags)
+            fs_commit_to_path(f, path, room.bytes)?
+        else
+            kfs_commit_room(path, room)?
+            live_replaced(path, f.meta.file)
+        fs_reads_committed(f, path, size)?
+        fs_owe_save(f)
+        Ok(())
+
+    fn cut(self: @&WholeFd, want: u64) -> Result<(), Errno>
+        let f: *FsFile = self.file
+        let stored: Span<u8> = span_from_ptr<u8>(f.data_ptr, f.size as i64)
+        let pending: Span<u8> = span_from_ptr<u8>(f.wbuf, f.wbuf_size as i64)
+        let whole: CommitBytes = if pending.len == 0
+            CommitBytes { bytes: stored, owned: null }
+        else
+            fs_commit_bytes(stored, pending, f.wbuf_pos)?
+        let committed: Result<(), Errno> = fs_commit_open(f, whole.bytes.to(want as i64))
+        if whole.owned != null
+            kfree(whole.owned)
+        committed?
+        fs_owe_save(f)
+        Ok(())
+
+    fn keep(self: @&WholeFd, room: BlobRoom) -> Result<(), Errno>
+        let f: *FsFile = self.file
+        var meta: NsStat = f.meta
+        meta.size = room.bytes.len as u64
+        meta.modified = kfs_clock()
+        let id: BlobId = f.ns.keep_room(room)
+        if blob_id_is_zero(@id)
+            return Err(Errno.NoMem)
+        fs_refer_to(f, id, meta.size, meta)
+        Ok(())
+
+# `f` committed a resize: under the persistent subtree the save is owed. A
+# linked file that lost its path committed through another of its names, which
+# is not at hand here, so the save is asked for wherever that is.
+fn fs_owe_save(f: *FsFile)
+    let path: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
+    if (f.path == null or kfs_is_persist(path)) and not fs_is_sync(f.flags)
         kfs_save_later()
-    0
 
 # A kfs call's i32 result (0, or an Errno's value) as a Result.
 fn fs_unit(rc: i32) -> Result<(), Errno>
@@ -2675,6 +2728,11 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
         Some(target) => target
         None => return Ok(())
     fs_commit_to_path(f, path, bytes)?
+    fs_reads_committed(f, path, bytes.len as u64)
+
+# f's file was just committed at `path`, `size` bytes long: f refers to the
+# new blob from now on, with nothing pending. NoEnt if the path vanished.
+fn fs_reads_committed(f: *FsFile, path: StrView, size: u64) -> Result<(), Errno>
     # Holding the new blob before releasing the old one keeps the bytes
     # data_ptr points at alive either side.
     let ns: *Namespace = (*f).ns
@@ -2683,12 +2741,19 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
         return Err(Errno.NoEnt)
     if not namespace_hold(ns, @new_id)
         return Err(Errno.NoEnt)
+    fs_refer_to(f, new_id, size, fs_open_meta(ns, path))
+    Ok(())
+
+# f refers to blob `new_id` of `size` bytes from now on, whose hold becomes
+# f's, with entry `meta` and nothing pending; what it referred to is let go.
+fn fs_refer_to(f: *FsFile, new_id: BlobId, size: u64, meta: NsStat)
+    let ns: *Namespace = f.ns
     let old_id: BlobId = blob_id_copy(@(*f).blob_id)
     let store: *MemoryBlobStore = namespace_store(ns)
     (*f).blob_id = blob_id_copy(@new_id)
     (*f).data_ptr = memory_store_get(store, @new_id)
-    (*f).size = bytes.len as u64
-    (*f).meta = fs_open_meta(ns, path)
+    (*f).size = size
+    (*f).meta = meta
     if not blob_id_is_zero(@old_id)
         namespace_unhold(ns, @old_id)
 
@@ -2701,7 +2766,6 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
     if ((*f).flags & O_TRUNC) != 0
         (*f).flags = (*f).flags ^ O_TRUNC
     (*f).create = WriteMode.Keep
-    Ok(())
 
 # ============================================================================
 # sys_fsync - Commit an open file's writes now

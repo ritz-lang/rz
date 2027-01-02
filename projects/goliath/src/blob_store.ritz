@@ -114,6 +114,29 @@ pub enum PeekError
     Missing             # no such blob, or one stored or freed meanwhile
     Changing            # the writer was at work there: look again
 
+# Memory from a store's allocator for a blob not stored yet: its owner fills
+# `bytes` in its own time and hands the room over (put_room), so the blob
+# costs no copy. Given back if no store took it.
+pub struct BlobRoom
+    bytes: Span<u8>
+    alloc: Allocator
+
+impl BlobRoom
+    # The room over `bytes`, which `alloc` gave at exactly that length.
+    pub fn over(bytes: Span<u8>, alloc: Allocator) -> BlobRoom
+        BlobRoom { bytes: bytes, alloc: alloc }
+
+    # Room for `len` bytes, unset, or None without memory for them.
+    pub fn take(alloc: Allocator, len: i64) -> Option<BlobRoom>
+        let bytes: Span<u8> = allocator_bytes(@alloc, len)
+        if bytes.ptr == null
+            return None
+        Some(BlobRoom.over(bytes, alloc))
+
+impl Drop for BlobRoom
+    fn drop(self: @&BlobRoom)
+        allocator_free_bytes(@self.alloc, self.bytes)
+
 pub struct MemoryBlobStore
     alloc: Allocator
     table: Version              # guards entries, capacity, index and index_capacity
@@ -492,15 +515,22 @@ fn put_copy(store: *MemoryBlobStore, id: *BlobId, bytes: Span<u8>, draft: bool) 
         if copy.ptr == null
             return false
         copy.copy_from(bytes)
+    if keep_bytes(store, id, copy, draft)
+        return true
+    allocator_free_bytes(@store.alloc, copy)
+    false
+
+# A new blob named `id` that owns `bytes`, which the store's allocator gave,
+# with one reference: false, and they stay the caller's, when out of memory.
+fn keep_bytes(store: @&MemoryBlobStore, id: @BlobId, bytes: Span<u8>, draft: bool) -> bool
     let slot_index: i32 = take_slot(store)
     if slot_index == NO_SLOT
-        allocator_free_bytes(@(*store).alloc, copy)
         return false
     let slot: *BlobEntry = (*store).entries + slot_index
     slot.version.begin()
     (*slot).id = blob_id_copy(id)
-    (*slot).bytes = copy
-    (*slot).room = copy.len
+    (*slot).bytes = bytes
+    (*slot).room = bytes.len
     (*slot).refs = 1
     (*slot).holds_children = false
     slot.links_below = false
@@ -813,6 +843,20 @@ impl MemoryBlobStore
         if put_copy(self, @id, bytes, true)
             return id
         blob_id_zero()
+
+    # Store the bytes of `room`, from this store's allocator, where they lie,
+    # as put_draft names and counts a copy. The zero BlobId, with the room
+    # given back, when out of memory or over BLOB_MAX_SIZE.
+    pub fn put_room(self: @&MemoryBlobStore, room: BlobRoom) -> BlobId
+        var held: BlobRoom = room
+        if held.bytes.len as u64 > BLOB_MAX_SIZE
+            return blob_id_zero()
+        self.draft_next += 1
+        let id: BlobId = counted_id(DRAFT_TAG, self.draft_next)
+        if not keep_bytes(self, @id, held.bytes, true)
+            return blob_id_zero()
+        held.bytes = span_empty<u8>()
+        id
 
     # Whether `id` is a stored draft
     pub fn is_draft(self: @MemoryBlobStore, id: @BlobId) -> bool

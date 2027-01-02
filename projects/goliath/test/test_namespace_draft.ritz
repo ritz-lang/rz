@@ -5,13 +5,16 @@ import ritzlib.strview { StrView }
 import ritzlib.string { String, string_new }
 import ritzlib.option
 import goliath.blob_id { BlobId, blob_id_eq }
-import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_count }
+import goliath.blob_store {
+    BlobRoom, MemoryBlobStore, memory_store_free, memory_store_count, memory_store_get
+}
 import goliath.hosted { memory_store_new }
 import goliath.namespace {
     Namespace, namespace_new, namespace_root, namespace_exists, namespace_mkdir, namespace_delete,
     namespace_list, namespace_resolve, namespace_fork, namespace_drop, namespace_hold, namespace_unhold, namespace_dir_entry,
     namespace_seal, namespace_write_draft, namespace_stat, NsStat, namespace_move_dir
 }
+import test.support.counted_heap { blocks_out, counted_heap }
 import goliath.dir_entry { NsEntry, dir_entry_name }
 import goliath.error { ErrorCode }
 import goliath.ns_text { put_text, reads }
@@ -215,6 +218,53 @@ fn test_a_draft_file_hashes_nothing_and_frees_with_its_last_holder() -> i32
     assert memory_store_count(@store) == blobs - 1, "the replaced bytes go with their holder"
     assert reads(@ns, "/a", "newer") and reads(@ns, "/b", "new")
     memory_store_free(@store)
+    0
+
+# Room from `store`'s allocator holding `text`.
+[[test_helper]]
+fn room_of(store: @&MemoryBlobStore, text: StrView) -> BlobRoom
+    match BlobRoom.take(store.alloc, text.len)
+        Some(room) =>
+            room.bytes.copy_from(text.as_bytes())
+            room
+        None => unreachable("the host has memory for a few bytes")
+
+[[test]]
+fn test_a_file_written_from_a_room_keeps_the_rooms_own_bytes() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert put_draft_text(@&ns, "/a", "old", Some(MODE_RUN)) == ErrorCode.Ok
+    let room: BlobRoom = room_of(@&store, "filled by its caller")
+    let filled: *u8 = room.bytes.ptr
+    assert ns.write_room("/a", room, 7) == ErrorCode.Ok
+    assert reads(@ns, "/a", "filled by its caller")
+    var id: BlobId = namespace_resolve(@ns, "/a")
+    assert memory_store_get(@store, @id) == filled, "the bytes were not copied"
+    assert store.is_draft(@id) and store.hashed_bytes() == 0, "a draft, not hashed"
+    assert mode_of(@&ns, "/a") == MODE_RUN, "a rewrite keeps the mode"
+    match namespace_stat(@&ns, "/a")
+        Ok(st) => assert st.modified == 7, "the time it was given"
+        Err(_) => assert false, "the file is there"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_room_no_file_took_is_given_back_once() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let blobs: i32 = memory_store_count(@store)
+    store.alloc = counted_heap()
+    for path in ["relative", "/", "/missing/a"]
+        assert ns.write_room(path, room_of(@&store, "x"), 0) != ErrorCode.Ok, "refused"
+    assert blocks_out() == 0, "each refused room went back, once"
+    assert memory_store_count(@store) == blobs, "no blob is left behind"
+    0
+
+[[test]]
+fn test_a_dropped_room_goes_back_to_its_allocator() -> i32
+    if BlobRoom.take(counted_heap(), 8).is_none()
+        assert false, "a room of 8 bytes"
+    assert blocks_out() == 0, "given back once"
     0
 
 [[test]]

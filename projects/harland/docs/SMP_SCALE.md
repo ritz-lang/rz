@@ -599,8 +599,25 @@ turn, at a load average of 27-40:
 | stretches of 0.8 ms or more, first window | 4-5 | 0 |
 | the first job done after | 35.2-36.5 s | 34.5-36.0 s |
 
-After the first window, Ftruncate (call 267) holds CPU 0 for 25-37 ms in this
-load, before and after; its cause is not known.
+One Ftruncate a boot held CPU 0 for 37 ms in that load. A test grows an empty
+file to 64 MiB, and for a file whose commits replace it whole the kernel made
+the new file, zeroed it byte by byte and then copied it into the blob store,
+in one piece: in a boot with that job alone, 1.2 ms to map the pages, 15.9 ms
+to zero them and 4.9 ms to commit. Now it is made once, in memory nothing else
+can reach, with a switch point after every 64 pages mapped and every 64 KiB
+zeroed, and the store keeps that memory as the file. What another process did
+to the file meanwhile is looked at after the last of them
+(`kernel/src/fs/whole_resize.ritz`). Three boots each way in turn, at a load
+average of 20-44:
+
+| CPU 0, six `rz` jobs, since boot | before | after |
+|---|---|---|
+| its longest Ftruncate | 37.1-37.9 ms | under 0.1 ms |
+| stretches of 3.2 ms or more | 1 | 0 |
+| the first job done after | 35.0-36.4 s | 32.2-37.8 s |
+
+The bytes the file already had are still copied in one piece, so growing a
+large file that is not empty holds the CPU for that copy.
 
 ### 4.8 Threads: later, and ready for them
 
