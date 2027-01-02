@@ -119,9 +119,9 @@ PINS = {
     "spire": 0,
     "squeeze": 0,
     "tempest": 0,
-    # tome: net.socket_from_raw x2 (raw-fd-param exempt), the listener the
-    # server opened, adopted as a Socket.
-    "tome": 2,
+    # tome: net.socket_from_raw x1 (raw-fd-param exempt), the listener a
+    # worker process inherits, adopted as a Socket.
+    "tome": 1,
     "valet": 0,
     # zeus: ritzlib.time's sleep x1, lib/worker.ritz: the 50us back-off while
     # the response ring is full; sleep(Duration) is time's API, exempt only

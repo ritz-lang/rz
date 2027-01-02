@@ -65,6 +65,18 @@ pub enum Slot
     Full    # holds a live key/value
     Tomb    # held a key that was removed
 
+# The smallest table that holds keys.
+const MIN_SLOTS: i64 = 16
+
+# The slots for a table of `cap` that is three quarters Full or Tomb and holds
+# `live` keys, one more about to join them. It doubles when keys fill more
+# than half of it. Otherwise the same size will do, since rebuilding drops the
+# Tombs: a map whose keys come and go stays as small as its keys.
+fn slots_for_one_more(cap: i64, live: i64) -> i64
+    if cap == 0
+        return MIN_SLOTS
+    if (live + 1) * 2 > cap then cap * 2 else cap
+
 struct HashMapEntryI64
     key: i64
     value: i64
@@ -220,13 +232,13 @@ impl HashMapI64
     pub fn insert(self: @&HashMapI64, key: i64, value: i64)
         # An empty table (dropped, or its allocator was out of memory) gets one.
         if self.cap == 0
-            self.grow()
+            self.make_room()
             if self.cap == 0
                 return
         # Check load factor and resize if needed (> 75%)
         let load: i64 = (self.len + self.tombstones + 1) * 100 / self.cap
         if load > 75
-            self.grow()
+            self.make_room()
 
         # None: the table is full, which can't happen after the resize above.
         let idx: i64 = match self.find_slot(key)
@@ -281,16 +293,13 @@ impl HashMapI64
         self.tombstones = self.tombstones + 1
         true
 
-    # Grow the table (double capacity)
-    pub fn grow(self: @&HashMapI64)
+    # Rebuild the table without its Tombs, doubled when its keys need it.
+    fn make_room(self: @&HashMapI64)
         let old_entries: *HashMapEntryI64 = self.entries
         let old_cap: i64 = self.cap
 
-        # Allocate new table with double capacity
         # The new table comes from the same Allocator as the old one.
-        var new_cap: i64 = old_cap * 2
-        if new_cap == 0
-            new_cap = 16
+        let new_cap: i64 = slots_for_one_more(old_cap, self.len)
         let size: i64 = new_cap * sizeof(HashMapEntryI64)
         let new_entries: *HashMapEntryI64 = allocator_of(old_entries as *u8).malloc(size) as *HashMapEntryI64
         if new_entries == null
@@ -485,7 +494,7 @@ impl<K: Hash + Eq, V> HashMap<K, V>
     pub fn insert(self: @&HashMap<K, V>, key: K, value: V)
         # Keep Full + Tomb at most 75% of the table.
         if (self.len + self.tombstones + 1) * 100 / self.slots.len > 75
-            hashmap_grow<K, V>(self)
+            hashmap_make_room<K, V>(self)
         let idx: i64 = hashmap_find_slot<K, V>(self, @key)
         let e: *HashMapEntry<K, V> = hashmap_slot<K, V>(self, idx)
         if e.state == Slot.Full
@@ -614,17 +623,18 @@ fn hashmap_find_slot<K: Hash + Eq, V>(m: @HashMap<K, V>, key: @K) -> i64
         idx = (idx + 1) & mask
     first_tomb
 
-# Double the table and reinsert every Full slot, dropping the Tombs.
-fn hashmap_grow<K: Hash + Eq, V>(m: @&HashMap<K, V>)
+# Rebuild the table without its Tombs, doubled when its keys need it.
+fn hashmap_make_room<K: Hash + Eq, V>(m: @&HashMap<K, V>)
     # In the old table's Allocator (null, the global heap, for hashmap_new).
     let a: *Allocator = allocator_of(m.slots.data as *u8)
-    var bigger: HashMap<K, V> = hashmap_with_seed_in<K, V>(a, m.seed, m.slots.len * 2)
+    let cap: i64 = slots_for_one_more(m.slots.len, m.len)
+    var fresh: HashMap<K, V> = hashmap_with_seed_in<K, V>(a, m.seed, cap)
     for i in 0..m.slots.len
         let e: *HashMapEntry<K, V> = m.slots.data + i
         if e.state == Slot.Full
             # Move the entry out of the old table: ptr_read, for a move-only
             # K or V; a bitwise copy of a copy type is the same bytes.
-            bigger.insert(ptr_read<K>(@e.key), ptr_read<V>(@e.value))
+            fresh.insert(ptr_read<K>(@e.key), ptr_read<V>(@e.value))
             e.state = Slot.Empty
     # Every old slot is Empty now, so the old map's drop frees only its table.
-    *m = bigger
+    *m = fresh

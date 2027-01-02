@@ -1,24 +1,29 @@
 # lib/blocking_server.ritz - Blocking TCP server for WSL/compatibility
 #
-# This server uses traditional blocking I/O instead of io_uring.
+# This server uses poll(2) and plain reads and writes instead of io_uring.
 # It's slower but works on WSL and older Linux kernels.
 #
 # Architecture:
-#   - Single-threaded, synchronous event loop
-#   - Blocking accept/recv/send calls
-#   - One client at a time (can be extended with fork or threads later)
+#   - Single-threaded: one poll(2) waits for the listener and every client
+#   - Each ready client gets one read or one write, then its commands run
+#   - A client that keeps the server waiting is dropped (Session.may_idle)
 #
 # Usage:
 #   var server: BlockingTomeServer
 #   blocking_server_init(@&server, 6379)
-#   blocking_server_run(@server)
+#   blocking_server_run(@&server)?
 
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.option
+import ritzlib.process { signal_ignore }
 import ritzlib.str
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.sys
 import ritzlib.fd
+import ritzlib.time { Duration, duration_secs }
 import ritzlib.span
 import ritzlib.result
 import ritzlib.io
@@ -60,51 +65,76 @@ fn blocking_server_password() -> Option<StrView>
 
 
 # ============================================================================
-# Client Handler
+# Clients
 # ============================================================================
-# Serves one client until it closes, through a Session (lib/session.ritz):
-# every complete command a read delivers is answered, pipelined or not, and
-# a command split across reads waits for its tail.
-# Returns 0 on clean close, negative on error.
+
+const MAX_CLIENTS: i64 = 256
+# How often a waiting server looks for clients that have waited too long.
+const IDLE_CHECK_MS: i32 = 1000
 
 
+# A connection and its Session (lib/session.ritz).
+struct Client
+    conn: Fd
+    session: Session
+    waiting_since: Instant
 
-fn handle_client(store: *Store, client_fd: i32) -> i32
-    var s: Session = session_new(store, blocking_server_password())
 
-    # The connection is the caller's: it closes it after this returns.
-    let conn: Fd = fd_borrow(client_fd)
-    var ret: i64 = 0
-    loop
-        session_process(@&s)
+impl Client
+    fn owes_replies(self: @Client) -> bool
+        session_pending_len(@self.session) > 0
 
-        # Replies go out before the next read: when the output buffer
-        # filled, unread commands are still waiting in the input.
-        if session_pending_len(@s) > 0
-            # Fd.write retries EINTR itself.
-            var sent: i64 = 0
-            match conn.write(session_pending_buf(@&s))
-                Ok(n) => sent = n
-                Err(e) =>
-                    ret = -(e.code() as i64)
-                    break
-            session_sent(@&s, sent)
-            continue
+    # What to poll for.  Replies go out before the next read: when the output
+    # buffer filled, unread commands are still waiting in the input.
+    fn poll_entry(self: @Client) -> PollFd
+        let events: i16 = if self.owes_replies() then POLLOUT else POLLIN
+        PollFd { fd: self.conn.raw(), events: events, revents: 0 }
 
-        if session_should_close(@s) != 0
-            break
+    # Send what is queued, as much as the socket takes.  False when the
+    # connection has failed.
+    fn send_replies(self: @&Client) -> bool
+        match self.conn.try_write(session_pending_buf(@&self.session))
+            Ok(wrote) =>
+                match wrote
+                    Wrote(n) => session_sent(@&self.session, n)
+                    WouldBlock => pass
+                true
+            Err(_) => false
 
-        var n: i64 = 0
-        match conn.read(session_recv_buf(@&s))
-            Ok(got) => n = got
-            Err(e) =>
-                ret = -(e.code() as i64)
-                break
-        if n == 0
-            break  # client closed
-        session_received(@&s, n)
+    # Take in what has arrived.  False when the client is gone.
+    fn receive(self: @&Client) -> bool
+        match self.conn.try_read(session_recv_buf(@&self.session))
+            Ok(got) =>
+                match got
+                    Data(n) =>
+                        session_received(@&self.session, n)
+                        true
+                    WouldBlock => true
+                    Eof => false
+            Err(_) => false
 
-    return ret as i32
+    # One step for a client whose poll entry fired: a read or a write, then
+    # every command that is now whole.  False when the connection is over.
+    fn step(self: @&Client) -> bool
+        let open: bool = if self.owes_replies() then self.send_replies() else self.receive()
+        if not open
+            return false
+        session_process(@&self.session)
+        self.waiting_since = Instant.now()
+        session_should_close(@self.session) == 0
+
+    fn is_overdue(self: @Client, limit: Duration) -> bool
+        if self.session.may_idle()
+            return false
+        self.waiting_since.elapsed().as_nanos() >= limit.as_nanos()
+
+    # A round of the server's loop for this client, `ready` when its poll
+    # entry fired.  False when it has been let go, its connection closed.
+    fn serve(self: @&Client, ready: bool, limit: Duration) -> bool
+        let stays: bool = if ready then self.step() else not self.is_overdue(limit)
+        if not stays
+            self.conn.close_quiet()
+        stays
 
 
 # ============================================================================
@@ -112,12 +142,14 @@ fn handle_client(store: *Store, client_fd: i32) -> i32
 # ============================================================================
 
 pub struct BlockingTomeServer
-    listen_fd: i32
+    listener: Socket
     port: i32
+    idle_secs: i32      # how long a client may keep the server waiting
 
 
 pub fn blocking_server_init(srv: @&BlockingTomeServer, port: i32) -> i32
     srv.port = port
+    srv.idle_secs = IDLE_TIMEOUT_SECS
 
     g_blk_running = 1
 
@@ -148,42 +180,78 @@ pub fn blocking_server_init(srv: @&BlockingTomeServer, port: i32) -> i32
         sock.close()
         return -err
 
-    srv.listen_fd = sock.raw()
+    srv.listener = sock
     return 0
 
 
-pub fn blocking_server_run(srv: @BlockingTomeServer) -> i32
-    var listen_sock: Socket = socket_from_raw(srv.listen_fd)
+# Accept the connection the listener has ready.
+fn accept_client(listener: @&Socket, store: *Store, clients: @&Vec<Client>)
+    match listener.accept_nonblock()
+        Ok(accepted) => clients.push(Client {
+            conn: fd_adopt(accepted.raw()),
+            session: session_new(store, blocking_server_password()),
+            waiting_since: Instant.now()
+        })
+        Err(e) =>
+            match e
+                # The connection was withdrawn, or a signal came first.
+                Again => pass
+                Intr => pass
+                _ => print("Accept error: {e.name()}\n")
+
+
+# What to wait for: an entry for each client, in order, then the listener's,
+# left out while there is no room for another client.
+fn poll_entries(listener: @Socket, clients: @Vec<Client>) -> Vec<PollFd>
+    var entries: Vec<PollFd> = vec_new<PollFd>()
+    for i in 0..clients.len()
+        let client: @Client = @clients[i]
+        entries.push(client.poll_entry())
+    if clients.len() < MAX_CLIENTS
+        entries.push(PollFd { fd: listener.raw(), events: POLLIN, revents: 0 })
+    entries
+
+
+# Serve until blocking_server_stop.  Every client waits in the same poll(2),
+# so none holds up another.
+pub fn blocking_server_run(srv: @&BlockingTomeServer) -> Result<(), Errno>
+    # A reply to a client that has gone is an error, not the server's end.
+    signal_ignore(SIGPIPE)?
+    fd_borrow(srv.listener.raw()).set_nonblocking(true)?
+    let limit: Duration = duration_secs(srv.idle_secs as i64)
     # The store lives as long as the server runs.
     var store: Store = store_new()
+    var clients: Vec<Client> = vec_new<Client>()
 
     while g_blk_running == 1
-        # Accept connection (blocking)
-        var client_fd: i32 = 0
-        match listen_sock.accept()
-            Ok(c) => client_fd = c.raw()
-            Err(e) => client_fd = -e.code()
-        if client_fd < 0
-            # Accept error - continue unless fatal
-            if client_fd == -4  # EINTR
-                continue
-            print("Accept error: {client_fd}\n")
-            continue
+        var entries: Vec<PollFd> = poll_entries(@srv.listener, @clients)
+        let known: i64 = clients.len()
+        let wait_ms: i32 = if known > 0 then IDLE_CHECK_MS else -1
+        match poll(entries[0..entries.len()], wait_ms)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Intr => continue
+                    _ => return Err(e)
 
-        # Handle client (blocking - one at a time for now)
-        handle_client(@&store, client_fd)
+        # Newest first, so that a client that leaves moves only those already
+        # served this round.
+        for back in 1..known + 1
+            let i: i64 = known - back
+            if not clients[i].serve(entries[i].revents != 0, limit)
+                clients.remove_at(i)
 
-        # Close client connection
-        var client: Fd = fd_adopt(client_fd)
-        client.close()
+        if entries.len() > known and entries[known].revents != 0
+            accept_client(@&srv.listener, @&store, @&clients)
 
-    return 0
+    for i in 0..clients.len()
+        clients[i].conn.close_quiet()
+    Ok(())
 
 
 pub fn blocking_server_stop(srv: @BlockingTomeServer)
     g_blk_running = 0
 
 
-pub fn blocking_server_destroy(srv: @BlockingTomeServer)
-    var listener: Fd = fd_adopt(srv.listen_fd)
-    listener.close()
+pub fn blocking_server_destroy(srv: @&BlockingTomeServer)
+    srv.listener.close()

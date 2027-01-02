@@ -1594,6 +1594,11 @@ Operations are methods (AGAST #4445):
 `m.slot_state(i) == Slot.Full`. `Tomb` is a removed key's slot; a
 probe chain still steps over it. Do not insert or remove during a walk.
 
+**Growth**: an insert that would leave the table more than 75% `Full` or
+`Tomb` rebuilds it without its `Tomb`s. The new table has twice the slots only
+when more than half of them are to hold keys, so a map whose keys come and go
+stays as small as the keys it holds. `HashMapI64` does the same.
+
 The map owns its keys and values: its drop, `m.clear()`, `m.free()` and
 `m.remove(key)` drop the ones they discard, and `m.insert` drops the value it
 overwrites. An owned map is move-only and the compiler drops it at scope end;

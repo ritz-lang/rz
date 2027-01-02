@@ -1,0 +1,122 @@
+# test/test_sec_blocking.ritz - what one client of the blocking server can do to the others
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option
+import ritzlib.process { kill }
+import ritzlib.result
+import ritzlib.string { String, string_new }
+import ritzlib.strview
+import ritzlib.sys { SIGCONT, SIGSTOP }
+import ritzlib.testlib { BackgroundFn, expect_connect, spawn_background_fn }
+import lib.blocking_server
+
+const HANG_UPS: i64 = 5
+const IDLE_SECS: i32 = 1
+const WAIT_MS: i32 = 3000
+# More batches of requests than any sockets' buffers hold.
+const FLOOD: i64 = 4000
+# A request, and so many that their replies take the server several writes.
+const SMALL_ECHO: StrView = "ECHO x\r\n"
+const MANY: i64 = 8000
+
+var g_srv: BlockingTomeServer
+
+fn serve() -> i32
+    match blocking_server_run(@&g_srv)
+        Ok(_) => 0
+        Err(_) => 1
+
+struct Served
+    port: i32
+    running: BackgroundFn
+
+# A server that drops a client after a second of silence.
+[[test_helper]]
+fn served() -> Served
+    assert blocking_server_init(@&g_srv, 0) == 0, "the server starts"
+    g_srv.idle_secs = IDLE_SECS
+    let port: i32 = g_srv.listener.local_port().unwrap_or(0)
+    match spawn_background_fn(serve)
+        Ok(running) => Served { port: port, running: running }
+        Err(_) =>
+            assert false, "the server runs"
+            unreachable("a failed assert ends the test")
+
+# The bytes of the next read: 0 once the server has closed the connection,
+# None while it is open and silent.
+fn heard(s: @&Socket) -> Option<i64>
+    var got: Vec<u8> = vec_new<u8>()
+    match s.recv(@&got, 256)
+        Ok(n) => Some(n)
+        Err(_) => None
+
+# MANY requests in one.
+fn batch() -> String
+    var requests: String = string_new()
+    for _ in 0..MANY
+        requests.push_str(SMALL_ECHO)
+    requests
+
+[[test_helper]]
+fn expect_answer(s: @&Socket)
+    assert s.send_str("PING\r\n").is_ok(), "PING goes out"
+    assert heard(s).unwrap_or(0) > 0, "and is answered"
+
+[[test]]
+fn test_blocking_server_drops_a_client_that_never_speaks() -> i32
+    let srv: Served = served()
+    var silent: Socket = expect_connect(srv.port, WAIT_MS)
+    defer silent.close()
+    assert heard(@&silent).unwrap_or(-1) == 0, "the silent client is dropped"
+    0
+
+# A client at a prompt, and others that come and go.
+[[test]]
+fn test_blocking_server_keeps_a_client_between_commands() -> i32
+    let srv: Served = served()
+    var idle: Socket = expect_connect(srv.port, WAIT_MS)
+    defer idle.close()
+    expect_answer(@&idle)
+    for _ in 0..3
+        var other: Socket = expect_connect(srv.port, WAIT_MS)
+        expect_answer(@&other)
+        other.close()
+    assert heard(@&idle).is_none(), "the idle client is kept"
+    expect_answer(@&idle)
+    0
+
+# A client that asks for more than it reads.
+[[test]]
+fn test_blocking_server_survives_a_client_that_does_not_read() -> i32
+    let srv: Served = served()
+    var greedy: Socket = expect_connect(srv.port, 500)
+    defer greedy.close()
+    var held_up: bool = false
+    let requests: String = batch()
+    for _ in 0..FLOOD
+        if greedy.send_str(requests.as_view()).is_err()
+            held_up = true
+            break
+    assert held_up, "the server stops reading it"
+    var other: Socket = expect_connect(srv.port, WAIT_MS)
+    defer other.close()
+    expect_answer(@&other)
+    0
+
+# A client that is gone before its replies are written.
+[[test]]
+fn test_blocking_server_survives_a_client_that_hangs_up() -> i32
+    let srv: Served = served()
+    let requests: String = batch()
+    for _ in 0..HANG_UPS
+        var rude: Socket = expect_connect(srv.port, WAIT_MS)
+        # Stopped, so that it reads the requests only once the client is gone.
+        kill(srv.running.pid(), SIGSTOP)
+        rude.send_str(requests.as_view())
+        rude.close()
+        kill(srv.running.pid(), SIGCONT)
+    var other: Socket = expect_connect(srv.port, WAIT_MS)
+    defer other.close()
+    expect_answer(@&other)
+    0
