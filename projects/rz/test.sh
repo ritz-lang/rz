@@ -1960,31 +1960,36 @@ why_differ() {
     failed_verdicts "$TMP/nm-$1.out"
     tail -n 10 "$TMP/nm-$1.out"
 }
-# deckard gates under ritz0 (its Makefile's COMPILER) until it is
-# ritz1-clean; rythoz is on hold (Aaron, 2026-12-08) and is not run. Two
-# runs that fail alike still agree, so the reference run must also pass: a
-# package that no longer builds must not hide behind a matching exit code.
-p=deckard
-if [ "$PARITY_COMPILER" != ritz0 ]; then
-    skip_parity "test-real-$p"
-    return
-fi
-(cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
-(cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
-summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
-summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
-if [ $rc0 -ne 0 ]; then
-    echo "FAIL: test-real-$p: rz0 test exits $rc0, want 0"
-    fails=$((fails+1))
-    why_differ "$p"
-elif [ $rc0 -ne $rcn ]; then
-    echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
-    why_differ "$p"
-elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
-    echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
-else
-    echo "ok: test-real-$p"
-fi
+# Between them the packages reach each step of a package's run: rld (a hosted
+# and a Harland bin, a lib, a workspace dependency, a test.sh), imds (a fuzz
+# replay). Each suite runs twice, so they are small packages whose own gate is
+# the workspace sweep (projects/ritz/tools/test_nested_packages.py). Two runs
+# that fail alike still agree, so the reference run must also pass: a package
+# that no longer builds must not hide behind a matching exit code.
+REAL_PACKAGES=(rld imds)
+local p rc0 rcn
+for p in "${REAL_PACKAGES[@]}"; do
+    if [ "$PARITY_COMPILER" != ritz0 ]; then
+        skip_parity "test-real-$p"
+        continue
+    fi
+    (cd "$ROOT" && "$PYRZ" test "$p" --compiler ritz0) >"$TMP/r0-$p.out" 2>&1; rc0=$?
+    (cd "$ROOT" && "$BIN" test "$p" --compiler ritz0) >"$TMP/nm-$p.out" 2>&1; rcn=$?
+    summ "$TMP/r0-$p.out" >"$TMP/r0-$p.sum"
+    summ "$TMP/nm-$p.out" >"$TMP/nm-$p.sum"
+    if [ $rc0 -ne 0 ]; then
+        echo "FAIL: test-real-$p: rz0 test exits $rc0, want 0"
+        fails=$((fails+1))
+        why_differ "$p"
+    elif [ $rc0 -ne $rcn ]; then
+        echo "FAIL: test-real-$p: exit $rcn, want $rc0"; fails=$((fails+1))
+        why_differ "$p"
+    elif ! diff -u "$TMP/r0-$p.sum" "$TMP/nm-$p.sum" >"$TMP/d-$p"; then
+        echo "FAIL: test-real-$p: verdict lines differ"; sed 's/^/    /' "$TMP/d-$p"; fails=$((fails+1))
+    else
+        echo "ok: test-real-$p"
+    fi
+done
 }
 
 # --- the runner -------------------------------------------------------------

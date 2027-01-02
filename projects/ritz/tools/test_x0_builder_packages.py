@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -125,9 +126,9 @@ def test_rythoz_is_on_hold_and_nothing_builds_or_tests_it():
     assert "rythoz" not in builder_matrix.MATRIX_EPICS
     assert "rythoz" not in builder_matrix.eligible_packages()
     test_sh = (REPO_ROOT / "projects" / "rz" / "test.sh").read_text()
-    # The real-package parity part runs one package, named on its own line.
-    assert "\np=deckard\n" in test_sh
-    assert "p=rythoz" not in test_sh
+    real = re.search(r"^REAL_PACKAGES=\((.*)\)$", test_sh, re.M)
+    assert real, "rz test.sh names no REAL_PACKAGES"
+    assert "rythoz" not in real.group(1).split()
 
 
 @pytest.mark.unit

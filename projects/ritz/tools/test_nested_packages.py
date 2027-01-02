@@ -203,6 +203,20 @@ class TestRealWorkspace:
         assert not [p for p in rz.discover_projects()
                     if p.startswith("ritz/docs/archive/")]
 
+    def test_rz_parity_runs_small_packages_the_sweep_tests(self, rz):
+        """rz's test.sh runs each of these suites under rz0 and again under rz
+        to compare the two runners. A package outside the sweep would have
+        its only gate there, and a big one costs its whole suite twice."""
+        text = (rz.WORKSPACE_ROOT / "projects/rz/test.sh").read_text()
+        m = re.search(r"^REAL_PACKAGES=\((.*)\)$", text, re.M)
+        assert m, "rz test.sh names no REAL_PACKAGES"
+        packages = m.group(1).split()
+        assert packages
+        assert set(packages) <= set(rz.discover_projects())
+        files = {p: len(list((rz.PROJECTS_DIR / p / "test").glob("test_*.ritz")))
+                 for p in packages}
+        assert all(0 < n <= 10 for n in files.values()), files
+
     def test_every_package_is_discovered_or_declared_excluded(self, rz):
         # The floor from the ticket: no ritz.toml under projects/ may be in
         # neither set. Walk independently of rz so a bug in rz's walk shows.
