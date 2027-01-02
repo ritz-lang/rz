@@ -1,0 +1,203 @@
+# svc_instances: svcd's record of each instance of a template, which outlives
+# it and the machine's reboot (docs/SUPERVISOR.md 26.1):
+#
+#     /var/lib/svcd/instances/room@porch.toml     what it varies, and who made it
+#     /var/lib/svcd/instances/room@porch.state    whether it starts at boot
+#     /run/svcd/instances/room@porch.state        the same, until reboot
+#
+# A record is an InstanceSpec's text (svc_abi/src/svc_instance.ritz) after one
+# line more, `by = "service roomd"`. Others that hold the whole tree can write
+# there, so what is read is checked as a request is: an instance has what its
+# template gives one, whoever wrote its record.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir, path_exists, path_join, read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlError, TomlValue, toml_parse }
+import svc_abi.svc_admin { MANIFEST_SUFFIX }
+import svc_abi.svc_instance {
+    InstanceSpec, MEMORY_KEY, PROCS_KEY, SpecError, WEIGHT_KEY, instance_parts, spec_in,
+}
+import svc_enabled { Enabled, record_text }
+import svc_store { Lasting, RECORD_SUFFIX, replace_file }
+
+const KEPT_DIR: StrView = "/var/lib/svcd/instances"
+const THIS_BOOT_DIR: StrView = "/run/svcd/instances"
+const DIR_MODE: i32 = 448               # 0700
+const RECORD_KEYS: []StrView = [
+    "by", "template", "instance", MEMORY_KEY, WEIGHT_KEY, PROCS_KEY, "params",
+]
+
+# What svcd keeps of an instance.
+pub struct InstanceRecord
+    spec: InstanceSpec
+    by: String                  # who had it made
+
+# Why a record says nothing.
+pub enum InstanceRecordError
+    Unreadable(Errno)
+    Syntax(TomlError)
+    UnknownKey(String)
+    NoMaker                     # no `by`, or one that is no text
+    BadSpec(SpecError)
+    OtherInstance(String)       # its file is named for another than this
+
+impl InstanceRecordError
+    pub fn describe(self: @InstanceRecordError) -> String
+        var out: String = string_new()
+        match *self
+            Unreadable(e) => format_into(@&out, "unreadable: {e.name()}")
+            Syntax(e) =>
+                format_into(@&out, "not TOML: {e.message()} at line {e.line}, column {e.column}")
+            UnknownKey(k) => format_into(@&out, "unknown key `{k.as_view()}`")
+            NoMaker => out.push_str("no `by`")
+            BadSpec(e) => out = e.describe()
+            OtherInstance(s) => format_into(@&out, "it is the record of {s.as_view()}")
+        out
+
+impl InstanceRecord
+    pub fn text(self: @InstanceRecord) -> String
+        var out: String = string_from("by = ")
+        # A text nests in nothing, so there is no depth to fail at.
+        let _ = TomlValue.Text(self.by.clone()).write_into(@&out)
+        out.push('\n')
+        self.spec.lines_into(@&out)
+        out
+
+# The record `text` holds.
+pub fn parse_instance_record(text: StrView) -> Result<InstanceRecord, InstanceRecordError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(InstanceRecordError.Syntax(e))
+    for entry in doc.entries()
+        if not is_record_key(entry.key.as_view())
+            return Err(InstanceRecordError.UnknownKey(entry.key.clone()))
+    let by: Option<String> = match doc.get("by")
+        Some(v) =>
+            match v.get_string()
+                Some(maker) => Some(string_from(maker))
+                None => None
+        None => None
+    match by
+        Some(maker) =>
+            match spec_in(@doc)
+                Ok(spec) => Ok(InstanceRecord { spec: spec, by: maker })
+                Err(e) => Err(InstanceRecordError.BadSpec(e))
+        None => Err(InstanceRecordError.NoMaker)
+
+fn is_record_key(key: StrView) -> bool
+    for known in RECORD_KEYS
+        if known.eq(key)
+            return true
+    false
+
+pub struct InstanceStore
+    root: String                # before each path: empty for the machine's own
+
+impl InstanceStore
+    pub fn system() -> InstanceStore
+        InstanceStore.under("")
+
+    pub fn under(root: StrView) -> InstanceStore
+        InstanceStore { root: string_from(root) }
+
+    # The services with a record, in the order of their names.
+    pub fn services(self: @InstanceStore) -> Result<Vec<String>, Errno>
+        var found: Vec<String> = vec_new<String>()
+        let files: Vec<String> = match list_dir(self.at(KEPT_DIR).as_view())
+            Ok(names) => names
+            Err(e) =>
+                return match e
+                    NoEnt => Ok(found)
+                    _ => Err(e)
+        for file in files
+            let name: StrView = file.as_view()
+            if not name.ends_with(MANIFEST_SUFFIX)
+                continue
+            let service: StrView = name.take(name.len - MANIFEST_SUFFIX.len)
+            if instance_parts(service).is_some()
+                found.push(string_from(service))
+        sort<String>(@&found)
+        Ok(found)
+
+    pub fn has(self: @InstanceStore, service: StrView) -> bool
+        path_exists(self.file(KEPT_DIR, service, MANIFEST_SUFFIX).as_view())
+
+    pub fn read(
+        self: @InstanceStore, service: StrView,
+    ) -> Result<InstanceRecord, InstanceRecordError>
+        let path: String = self.file(KEPT_DIR, service, MANIFEST_SUFFIX)
+        let text: String = match read_file(path.as_view())
+            Ok(t) => t
+            Err(e) => return Err(InstanceRecordError.Unreadable(e))
+        let record: InstanceRecord = parse_instance_record(text.as_view())?
+        let named: String = record.spec.service()
+        if not named.as_view().eq(service)
+            return Err(InstanceRecordError.OtherInstance(named))
+        Ok(record)
+
+    # Keep `record`, of an instance that is not enabled.
+    pub fn write(self: @InstanceStore, record: @InstanceRecord) -> Result<(), Errno>
+        let service: String = record.spec.service()
+        # What was said of an earlier instance of the name is not said of this.
+        self.forget_enabled(service.as_view())?
+        let path: String = self.file(KEPT_DIR, service.as_view(), MANIFEST_SUFFIX)
+        replace_file(path.as_view(), record.text().as_view(), DIR_MODE)
+
+    # Delete what is kept of `service`, its record first: with none, nothing
+    # starts.
+    pub fn delete(self: @InstanceStore, service: StrView) -> Result<(), Errno>
+        gone(unlink(self.file(KEPT_DIR, service, MANIFEST_SUFFIX).as_view()))?
+        self.forget_enabled(service)
+
+    fn forget_enabled(self: @InstanceStore, service: StrView) -> Result<(), Errno>
+        gone(unlink(self.file(THIS_BOOT_DIR, service, RECORD_SUFFIX).as_view()))?
+        gone(unlink(self.file(KEPT_DIR, service, RECORD_SUFFIX).as_view()))
+
+    # Whether `service` starts at boot: not until something says so.
+    pub fn enabled(self: @InstanceStore, service: StrView) -> Enabled
+        for dir in [THIS_BOOT_DIR, KEPT_DIR]
+            match read_file(self.file(dir, service, RECORD_SUFFIX).as_view())
+                Ok(text) => return Enabled.by_record_in(text.as_view(), dir)
+                Err(e) =>
+                    match e
+                        NoEnt => pass
+                        _ => return Enabled.unreadable(string_from(e.name()))
+        Enabled.by_default(false)
+
+    # Record that `service` is enabled, or for `on` false that it is not. A
+    # lasting record takes the place of one until reboot, which would hide it.
+    pub fn record_enabled(
+        self: @InstanceStore, service: StrView, on: bool, lasting: Lasting,
+    ) -> Result<(), Errno>
+        let this_boot: String = self.file(THIS_BOOT_DIR, service, RECORD_SUFFIX)
+        match lasting
+            UntilReboot => replace_file(this_boot.as_view(), record_text(on), DIR_MODE)
+            Always =>
+                let kept: String = self.file(KEPT_DIR, service, RECORD_SUFFIX)
+                replace_file(kept.as_view(), record_text(on), DIR_MODE)?
+                gone(unlink(this_boot.as_view()))
+
+    fn file(self: @InstanceStore, dir: StrView, service: StrView, suffix: StrView) -> String
+        var name: String = string_from(service)
+        name.push_str(suffix)
+        path_join(self.at(dir).as_view(), name.as_view())
+
+    fn at(self: @InstanceStore, path: StrView) -> String
+        var place: String = self.root.clone()
+        place.push_str(path)
+        place
+
+# Ok when the file is not there any more, or never was.
+fn gone<T>(removed: Result<T, Errno>) -> Result<(), Errno>
+    match removed
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoEnt => Ok(())
+                _ => Err(e)

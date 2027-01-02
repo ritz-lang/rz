@@ -1,0 +1,111 @@
+# The manifest an instance has (src/svc_instantiate.ritz).
+
+import ritzlib.cap { CAP_RIGHT_LIST, CAP_RIGHT_READ }
+import ritzlib.config { ConfigLayer }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc_abi.svc_instance { AskedLimits, InstanceSpec, Param }
+import svc_instantiate { instantiate }
+import svc_manifest { Manifest, env_value, parse_manifest }
+
+const ROOM: []StrView = [
+    "name = \"room@\"", "exec = \"/bin/room\"", "args = [\"--room\", \"${instance}\", \"--model=${model}\"]",
+    "memory_mib = 64", "cpu_weight = 50", "procs_max = 8",
+    "[instance]", "root = \"/var/rooms\"", "params = [\"model\"]", "path_params = [\"project\"]",
+    "[env]", "HOME = \"${dir}/home\"",
+    "[[cap]]", "kind = \"namespace\"", "path = \"${dir}\"", "rights = [\"read\", \"list\"]",
+    "[[cap]]", "kind = \"namespace\"", "path = \"/var/mirrors/${project}.git\"", "rights = [\"read\"]",
+]
+
+fn room() -> Manifest
+    var text: String = string_new()
+    for line in ROOM
+        format_into(@&text, "{line}\n")
+    parse_manifest(text.as_view(), ConfigLayer.Image).unwrap()
+
+fn porch(project: StrView) -> InstanceSpec
+    var spec: InstanceSpec = InstanceSpec.new("room", "porch")
+    spec.params.push(Param { key: string_from("model"), value: string_from("--x /etc") })
+    spec.params.push(Param { key: string_from("project"), value: string_from(project) })
+    spec
+
+fn path_of(m: @Manifest, cap: i64) -> String
+    match @m.caps[cap].path
+        Some(p) => p.clone()
+        None => string_from("whole")
+
+[[test_helper]]
+fn made(spec: InstanceSpec) -> Manifest
+    let of: Manifest = room()
+    match instantiate(@of, @spec)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "an instance"
+            room()
+
+[[test]]
+fn test_an_instance_is_its_template_filled_in() -> i32
+    let m: Manifest = made(porch("ritz"))
+    assert m.name.as_view().eq("room@porch") and m.exec.as_view().eq("/bin/room"), "its name"
+    assert m.template.is_none() and not m.enabled, "a service, disabled"
+    assert m.args.len() == 3 and m.args[1].as_view().eq("porch"), "an argument"
+    assert m.args[2].as_view().eq("--model=--x /etc"), "one argument still"
+    assert env_value(@m.env, "HOME").unwrap_or("").eq("/var/rooms/porch/home"), "its environment"
+    assert path_of(@m, 0).as_view().eq("/var/rooms/porch"), "its own directory"
+    assert path_of(@m, 1).as_view().eq("/var/mirrors/ritz.git"), "the path the parameter is in"
+    assert m.caps[0].rights == (CAP_RIGHT_READ | CAP_RIGHT_LIST) and m.caps.len() == 2, "the rights"
+    0
+
+fn why_not(spec: InstanceSpec) -> String
+    let of: Manifest = room()
+    match instantiate(@of, @spec)
+        Ok(_) => string_from("made")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_no_parameter_widens_a_path() -> i32
+    for project in ["..", "../..", "a/../../etc", "/", ""]
+        assert why_not(porch(project)).as_view().contains("is not 1 to 32 of a-z 0-9 -"), "refused"
+    0
+
+[[test]]
+fn test_a_path_the_kernel_could_not_root_is_refused() -> i32
+    var deep: String = string_from("name = \"room@\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"namespace\"\n")
+    deep.push_str("rights = [\"read\"]\npath = \"/${instance}/${instance}/${instance}\"\n")
+    let template: Manifest = parse_manifest(deep.as_view(), ConfigLayer.Image).unwrap()
+    var long: String = string_new()
+    for _ in 0..50
+        long.push('a')
+    let fits: InstanceSpec = InstanceSpec.new("room", "a")
+    assert instantiate(@template, @fits).is_ok(), "a short one"
+    let too_deep: InstanceSpec = InstanceSpec.new("room", long.as_view())
+    assert instantiate(@template, @too_deep).is_err(), "153 bytes"
+    0
+
+fn limited(memory: Option<i64>, weight: Option<i64>, procs: Option<i64>) -> InstanceSpec
+    var spec: InstanceSpec = porch("ritz")
+    spec.limits = AskedLimits { memory_mib: memory, cpu_weight: weight, procs_max: procs }
+    spec
+
+[[test]]
+fn test_an_instances_limits_are_at_most_its_templates() -> i32
+    let same: Manifest = made(limited(None, None, None))
+    assert same.limits.mem_max.unwrap_or(0) == 64 << 20 and same.limits.cpu_weight == 50, "its own"
+    let less: Manifest = made(limited(Some(32), Some(10), Some(8)))
+    assert less.limits.mem_max.unwrap_or(0) == 32 << 20 and less.limits.cpu_weight == 10, "less"
+    assert less.limits.procs_max.unwrap_or(0) == 8, "as much"
+    assert why_not(limited(Some(65), None, None)).as_view().eq("`memory_mib` is more than the template's")
+    assert why_not(limited(None, Some(51), None)).as_view().eq("`cpu_weight` is more than the template's")
+    assert why_not(limited(None, None, Some(9))).as_view().eq("`procs_max` is more than the template's")
+    assert why_not(limited(Some(-1), None, None)).as_view().contains("out of range"), "nor nonsense"
+    assert why_not(limited(None, None, Some(0))).as_view().contains("out of range")
+    0
+
+[[test]]
+fn test_an_ordinary_manifest_makes_no_instance() -> i32
+    let m: Manifest = parse_manifest("name = \"a\"\nexec = \"/bin/a\"\n", ConfigLayer.Image).unwrap()
+    let spec: InstanceSpec = InstanceSpec.new("a", "b")
+    assert instantiate(@m, @spec).is_err()
+    0

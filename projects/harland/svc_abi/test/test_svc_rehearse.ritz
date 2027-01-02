@@ -6,13 +6,13 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.span { Span }
 import svc_abi.svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_MINT, ADMIN_STORAGE, ADMIN_SWAP,
-    ADMIN_USER, ADMIN_VIEW,
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_INSTANCES, ADMIN_MINT, ADMIN_STORAGE,
+    ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW,
 }
 import svc_abi.svc_logs { LOGS_DEFAULT, LogsAsk }
 import svc_abi.svc_rehearse {
     Action, EnableAsk, Request, RequestError, Outcome, Ledger, Clearance, SwapRefusal, Invocation,
-    UsageError, parse_request, outcome_of, ledger_new,
+    UsageError, InstanceOp, parse_request, outcome_of, ledger_new,
     PackageRef, package_swap, parse_invocation, request_new,
 }
 
@@ -102,7 +102,7 @@ fn test_a_request_is_refused_by_name() -> i32
     let missing: String = refusal("action = \"rehearse\"\nbinary = \"/b\"\n")
     assert missing.as_view().eq("no `service`"), "no service"
     let action: String = refusal("action = \"replace\"\nservice = \"netd\"\nbinary = \"/b\"\n")
-    let action_why: StrView = "`replace` is not rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback or install"
+    let action_why: StrView = "`replace` is not rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback, instance or install"
     assert action.as_view().eq(action_why), "an unknown action"
     let name: String = refusal("action = \"swap\"\nservice = \"a/b\"\nbinary = \"/b\"\n")
     assert name.as_view().eq("`a/b` is not a service name"), "a name with a /"
@@ -270,11 +270,11 @@ fn test_svc_swap_takes_skip_rehearsal_and_a_directory() -> i32
 [[test]]
 fn test_svc_command_line_is_refused_by_name() -> i32
     var none: [1]StrView = ["svc"]
-    let no_action: StrView = "no action: rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback or install"
+    let no_action: StrView = "no action: rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback, instance or install"
     assert usage(@none).as_view().eq(no_action), "no action"
     var other: [3]StrView = ["svc", "reload", "netd"]
     let other_why: String = usage(@other)
-    let want: StrView = "`reload` is not rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback or install"
+    let want: StrView = "`reload` is not rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback, instance or install"
     assert other_why.as_view().eq(want), "an unknown action"
     var noservice: [4]StrView = ["svc", "swap", "--binary", "/b"]
     assert usage(@noservice).as_view().eq("no service named"), "no service"
@@ -970,4 +970,88 @@ fn test_svc_has_no_word_for_storage_settled() -> i32
     let said: [2]StrView = ["svc", "storage-settled"]
     let why: String = usage(@said)
     assert why.as_view().starts_with("`storage-settled` is not"), "init says it, not a user"
+    0
+
+const MAKE_PORCH: []StrView = [
+    "action = \"instance\"", "template = \"room\"", "op = \"create\"", "instance = \"porch\"",
+    "memory_mib = 64", "[params]", "project = \"ritz\"",
+]
+
+[[test]]
+fn test_an_instance_request_names_its_service_and_says_what_it_varies() -> i32
+    var lines: String = string_new()
+    for line in MAKE_PORCH
+        format_into(@&lines, "{line}\n")
+    let r = parsed(lines.as_view())
+    match r.action
+        Instance(op) =>
+            assert op == InstanceOp.Create, "a create"
+        _ =>
+            assert false, "an instance request"
+    assert r.service_name().unwrap_or("").eq("room@porch"), "the service it is about"
+    assert r.rights() == ADMIN_INSTANCES, "the right it takes, and no other"
+    let text: String = r.text()
+    let again = parsed(text.as_view())
+    match again.instance
+        Some(spec) =>
+            assert spec.param("project").unwrap_or("").eq("ritz"), "sent and read back"
+            assert spec.limits.memory_mib.unwrap_or(0) == 64, "its limit too"
+        None =>
+            assert false, "the instance"
+    0
+
+[[test]]
+fn test_an_instance_request_is_refused_by_what_is_wrong() -> i32
+    let named: StrView = "action = \"instance\"\ntemplate = \"room\"\ninstance = \"a\"\n"
+    assert refusal(named).as_view().eq("no `op`")
+    var text: String = string_from(named)
+    text.push_str("op = \"swap\"\n")
+    assert refusal(text.as_view()).as_view().eq("`swap` is not create or remove")
+    text = string_from(named)
+    text.push_str("op = \"remove\"\nprocs_max = 3\n")
+    assert refusal(text.as_view()).as_view().eq("`procs_max` is not a key of an instance's remove")
+    text = string_from(named)
+    text.push_str("op = \"create\"\nservice = \"netd\"\n")
+    assert refusal(text.as_view()).as_view().eq("`service` is not a key of a instance request")
+    let other: StrView = "action = \"stop\"\nservice = \"netd\"\n[params]\na = \"b\"\n"
+    assert refusal(other).as_view().eq("`params` is not a key of a stop request")
+    0
+
+[[test]]
+fn test_the_other_verbs_take_an_instance_and_no_template() -> i32
+    let r = parsed("action = \"stop\"\nservice = \"room@porch\"\n")
+    assert r.service_name().unwrap_or("").eq("room@porch"), "an instance"
+    assert refusal("action = \"stop\"\nservice = \"room@\"\n").as_view().contains("not a service")
+    0
+
+# Whether the command line `args` is refused with `words` in the reason.
+fn refused_with(args: [StrView], words: StrView) -> bool
+    match parse_invocation(args, "/etc/services")
+        Ok(_) => false
+        Err(e) =>
+            let why: String = e.describe()
+            why.as_view().contains(words)
+
+[[test]]
+fn test_svc_instance_makes_the_request() -> i32
+    let args: []StrView = [
+        "svc", "instance", "create", "--param", "url=a=b", "room@porch", "--memory-mib", "64",
+    ]
+    match parse_invocation(@args, "/etc/services")
+        Ok(inv) =>
+            let text: String = inv.request.text()
+            let again = parsed(text.as_view())
+            match again.instance
+                Some(spec) =>
+                    assert spec.param("url").unwrap_or("").eq("a=b"), "split at the first ="
+                    assert spec.limits.memory_mib.unwrap_or(0) == 64
+                None =>
+                    assert false, "the instance"
+        Err(_) =>
+            assert false, "a command line"
+    assert refused_with(["svc", "instance"], "create nor remove")
+    assert refused_with(["svc", "instance", "create", "room"], "TEMPLATE@NAME")
+    assert refused_with(["svc", "instance", "create", "a@b", "--param", "x"], "KEY")
+    assert refused_with(["svc", "instance", "remove", "a@b", "--param", "x=y"], "not a flag")
+    assert refused_with(["svc", "instance", "remove"], "no service named")
     0

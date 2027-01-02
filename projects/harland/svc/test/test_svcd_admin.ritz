@@ -9,12 +9,18 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import svc_abi.svc_admin {
-    ADMIN_CONTROL, ADMIN_INSTALL, ADMIN_MINT, ADMIN_RIGHTS, ADMIN_SESSIONS, ADMIN_STORAGE,
-    ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, MSG_REQUEST, MSG_VERDICT, grant_word, allows,
+    ADMIN_CONTROL, ADMIN_INSTALL, ADMIN_INSTANCES, ADMIN_MINT, ADMIN_RIGHTS, ADMIN_SESSIONS,
+    ADMIN_STORAGE, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, MSG_REQUEST, MSG_VERDICT, grant_word, allows,
 }
-import svc_abi.svc_rehearse { Action, Outcome, Request, request_new }
+import svc_abi.svc_instance { InstanceSpec }
+import svc_abi.svc_logs { LOGS_DEFAULT }
+import svc_abi.svc_rehearse {
+    Action, EnableAsk, InstanceOp, Outcome, Request, instance_request, request_new,
+}
 import svcd_admin {
-    AdminRequest, Ask, CALLERS_KEPT, CALLERS_MAX, ask_in, callers_new, refusal_of, request_in, verdict_message }
+    AdminRequest, Ask, CALLERS_KEPT, CALLERS_MAX, Subject, ask_in, callers_new, is_held_up,
+    refusal_of, request_in, verdict_message,
+}
 
 const RESTART: StrView = "action = \"restart\"\nservice = \"netd\"\n"
 
@@ -93,9 +99,17 @@ fn test_a_crowd_is_refused_past_what_svcd_watches() -> i32
     assert callers.count() == CALLERS_MAX, "a wait can bring more than there is room for"
     0
 
+# An ordinary service with this number.
+fn numbered(number: Option<u16>) -> Subject
+    Subject { service: number, template: None }
+
 [[test_helper]]
 fn refused(req: @Request, grant: u32, number: Option<u16>) -> String
-    match refusal_of(req, grant, number)
+    refused_as(req, grant, numbered(number))
+
+[[test_helper]]
+fn refused_as(req: @Request, grant: u32, subject: Subject) -> String
+    match refusal_of(req, grant, subject)
         Some(why) => why
         None =>
             assert false, "refused"
@@ -106,16 +120,16 @@ fn test_a_stop_without_the_control_right_is_refused_by_its_name() -> i32
     let stop: Request = request_new(Action.Stop, Some("sshd"))
     let viewer: u32 = grant_word(ADMIN_VIEW | ADMIN_SWAP, None)
     assert refused(@stop, viewer, Some(2)).as_view().eq("the caller has no control right on sshd")
-    assert refusal_of(@stop, grant_word(ADMIN_CONTROL, None), Some(2)).is_none(), "with it, heard"
+    assert refusal_of(@stop, grant_word(ADMIN_CONTROL, None), numbered(Some(2))).is_none(), "with it, heard"
     0
 
 [[test]]
 fn test_a_right_on_one_service_is_none_on_another_or_on_all() -> i32
     let minted: u32 = grant_word(ADMIN_VIEW | ADMIN_CONTROL, Some(2))
     let stop: Request = request_new(Action.Stop, Some("sshd"))
-    assert refusal_of(@stop, minted, Some(2)).is_none(), "the service it is for"
-    assert refusal_of(@stop, minted, Some(1)).is_some(), "another"
-    assert refusal_of(@stop, minted, None).is_some(), "a name svcd does not know"
+    assert refusal_of(@stop, minted, numbered(Some(2))).is_none(), "the service it is for"
+    assert refusal_of(@stop, minted, numbered(Some(1))).is_some(), "another"
+    assert refusal_of(@stop, minted, numbered(None)).is_some(), "a name svcd does not know"
     let list: Request = request_new(Action.List, None)
     assert refused(@list, minted, None).as_view().eq("the caller has no view right"), "every service"
     0
@@ -125,9 +139,9 @@ fn test_a_sessions_right_reaches_its_own_services_alone() -> i32
     let session: u32 = grant_word(ADMIN_USER, None)
     var own: Request = request_new(Action.Stop, Some("web"))
     own.user = true
-    assert refusal_of(@own, session, None).is_none(), "its own"
+    assert refusal_of(@own, session, numbered(None)).is_none(), "its own"
     let system: Request = request_new(Action.Status, Some("netd"))
-    assert refusal_of(@system, session, Some(1)).is_some(), "not even a look at the system's"
+    assert refusal_of(@system, session, numbered(Some(1))).is_some(), "not even a look at the system's"
     let admin: u32 = grant_word(ADMIN_VIEW | ADMIN_CONTROL, None)
     assert refused(@own, admin, None).as_view().eq("the caller has no user right on web")
     0
@@ -234,7 +248,73 @@ fn test_svcd_refuses_storage_settled_from_all_a_manifest_can_grant() -> i32
     var every: u32 = 0
     for right in ADMIN_RIGHTS
         every = every | right.bit
-    assert refusal_of(@settled, grant_word(every, None), None).is_some(), "not init"
-    assert refusal_of(@settled, grant_word(ADMIN_STORAGE, Some(3)), None).is_some(), "one service's"
-    assert refusal_of(@settled, grant_word(ADMIN_STORAGE, None), None).is_none(), "init"
+    assert refusal_of(@settled, grant_word(every, None), numbered(None)).is_some(), "not init"
+    assert refusal_of(@settled, grant_word(ADMIN_STORAGE, Some(3)), numbered(None)).is_some(), "one service's"
+    assert refusal_of(@settled, grant_word(ADMIN_STORAGE, None), numbered(None)).is_none(), "init"
+    0
+
+# The instance numbered 7 of the template numbered 4.
+fn porch() -> Subject
+    Subject { service: Some(7), template: Some(4) }
+
+# One of another template.
+fn other() -> Subject
+    Subject { service: Some(8), template: Some(5) }
+
+[[test]]
+fn test_the_right_to_make_instances_reaches_its_templates_alone() -> i32
+    let maker: u32 = grant_word(ADMIN_INSTANCES, Some(4))
+    let make: Request = instance_request(InstanceOp.Create, InstanceSpec.new("room", "porch"))
+    let remove: Request = instance_request(InstanceOp.Remove, InstanceSpec.new("room", "porch"))
+    let not_there = Subject { service: None, template: Some(4) }
+    assert refusal_of(@make, maker, not_there).is_none() and refusal_of(@remove, maker, porch()).is_none()
+    assert refusal_of(@make, maker, other()).is_some(), "another template's"
+    assert refusal_of(@make, maker, numbered(None)).is_some(), "no template's"
+    let all: u32 = grant_word(0xffff ^ ADMIN_INSTANCES, None)
+    assert refused_as(@make, all, porch()).as_view().eq("the caller has no instances right on room@porch")
+    let itself: u32 = grant_word(ADMIN_INSTANCES, Some(7))
+    assert refusal_of(@make, itself, porch()).is_some(), "the instance's number is not the template's"
+    0
+
+[[test]]
+fn test_a_maker_of_instances_may_view_control_and_enable_them_and_no_more() -> i32
+    let maker: u32 = grant_word(ADMIN_INSTANCES, Some(4))
+    let ask = EnableAsk { now: true, until_reboot: false }
+    let may: [7]Action = [
+        Action.Start, Action.Stop, Action.Restart, Action.Status, Action.Logs(LOGS_DEFAULT),
+        Action.Enable(ask), Action.Disable(ask),
+    ]
+    for action in may
+        let req: Request = request_new(action, Some("room@porch"))
+        assert refusal_of(@req, maker, porch()).is_none(), "its own instance"
+        assert refusal_of(@req, maker, other()).is_some(), "another template's"
+        assert refusal_of(@req, maker, numbered(Some(4))).is_some(), "the template is no instance"
+        let every: u32 = grant_word(ADMIN_INSTANCES, None)
+        assert refusal_of(@req, every, numbered(Some(2))).is_some(), "the right is on instances"
+    let may_not: [7]Action = [
+        Action.Swap(true), Action.Rehearse(false), Action.Rollback, Action.Handover,
+        Action.Describe, Action.Mint(ADMIN_VIEW), Action.Approve,
+    ]
+    for action in may_not
+        let req: Request = request_new(action, Some("room@porch"))
+        assert refusal_of(@req, maker, porch()).is_some(), "what only the system's may"
+    var restart: Request = request_new(Action.Restart, Some("room@porch"))
+    restart.binary = Some(string_from("/bin/other"))
+    assert refusal_of(@restart, maker, porch()).is_some(), "another binary is a swap"
+    let list: Request = request_new(Action.List, None)
+    assert refusal_of(@list, maker, numbered(None)).is_some(), "every service"
+    0
+
+# One who may stop an instance by its template waits its turn as any other.
+[[test]]
+fn test_a_makers_change_waits_for_the_last_one() -> i32
+    var busy: Vec<String> = vec_new<String>()
+    busy.push(string_from("room@porch"))
+    let maker: u32 = grant_word(ADMIN_INSTANCES, Some(4))
+    let stop: Request = request_new(Action.Stop, Some("room@porch"))
+    assert is_held_up(@stop, maker, @busy), "a stop"
+    let remove: Request = instance_request(InstanceOp.Remove, InstanceSpec.new("room", "porch"))
+    assert is_held_up(@remove, maker, @busy), "a remove"
+    let status: Request = request_new(Action.Status, Some("room@porch"))
+    assert not is_held_up(@status, maker, @busy), "a look"
     0
