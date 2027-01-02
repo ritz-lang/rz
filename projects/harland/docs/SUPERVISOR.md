@@ -340,10 +340,10 @@ This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
 namespace, a channel or a resolver lets the service narrow a copy for what it
 starts.
 
-A namespace's `path` may be one directory: the service then has that subtree
-and nothing beside it. It can list the directories on the way down, and sees in
-each only the next one. svcd cuts it from the mount it is in, so that a
-session that has the directory keeps it.
+A namespace's `path` may be one directory, or one file (§26.2): the service then
+has that subtree and nothing beside it. It can list the directories on the way
+down, and sees in each only the next one. svcd cuts it from the mount it is in,
+so that a session that has the directory keeps it.
 
 A `connect` cap may name rights too: words the service it names defines,
 which its server reads in the grant word (§6.2). §21.3 lists
@@ -2187,6 +2187,8 @@ refusal. "Not user" means a user manifest may not have it (§22.1).
 | `[env]` | a table of strings; not `PATH` in a user manifest | `{}`; a user service gets a login's (§22.1) | 26.2 |
 | `[instance] root` | absolute path; a template only | none | 26.2 |
 | `[instance] params`, `path_params` | lists of names; a template only | `[]` | 26.2 |
+| `[[cap]] kind = "connect"`, `template` | a template's name without its `@`; goes with `rights = ["instances"]` alone | none | 26.3 |
+| `[[cap]] kind = "namespace"`, `path` | absolute path, to 128 bytes | required | 26.2 |
 | `[[cap]] kind = "net"` | `rights = ["attach"]`; not user | none | 26.5 |
 
 A `health_ms` of 0 on a service is refused: it would never be ready in time.
@@ -2248,7 +2250,8 @@ directories of the pool, under the key the pool has.
 Sections 15-25 run the services the image and the users' homes name. A room
 host (`indium/docs/ROOM_HOST.md`) needs one service per agent room, made and
 removed while the machine runs, by a daemon nobody is at the prompt for.
-None of this is built; H1 (#7177) and H2 (#7178) build it.
+`tools/test_svcd_boot.sh` makes two instances of a template and takes them
+through a reboot.
 
 ### 26.1 A template and its instances
 
@@ -2264,12 +2267,21 @@ states, `svc status room@<name>`, its log, its crash budget, enabled or not.
 - **It is recorded** in `/var/lib/svcd/instances/<template>@<name>.toml`:
   the parameters, and who made it. Its `.state` file is beside it. At boot
   an enabled instance starts with the boot set; a record whose template is
-  gone is logged and not started.
+  gone is logged and not started. Nothing of the record gives a right: it is
+  checked against the template at each start, as its request was.
 - **Its job** is `system/<template>@<name>`.
 - **Only the image's templates.** An installed manifest (§21.5) or a user
   manifest (§22) may not be a template in v1.
 - **The name.** `<name>` is 1 to 64 bytes of `[a-z0-9._-]`, not starting
   with `.`. A second instance of a name is `Exist`.
+- **What a template may not have**: `serves`, `root_critical` or
+  `managed`. No manifest names a template or an instance in `after`, `wants`
+  or `requires`.
+- **How many.** No instance is made on a machine that has 256 services,
+  other instances among them.
+- **On a trial boot** (§9.3) an instance is not asked about: the image's
+  services are what an image is judged by, and a room that fails is no reason
+  to go back to the one before.
 
 Why a template, against a whole manifest sent at runtime or a user service:
 ROOM_HOST.md §3. In short, the capability list is the template's, approved
@@ -2296,14 +2308,29 @@ A placeholder anywhere else, a parameter the template does not declare, or
 one it declares and the request leaves out, is a refusal. A parameter
 never changes a `kind`, a right, a key or a path outside the template's
 literal text around it, so an instance holds what the template says, at a
-path the template fixed. The check is a pure function with a test for each
-row, and `/ritz-sec` runs on it.
+path the template fixed. A value is put in once and never read for
+placeholders itself. The check is a pure function
+(`svc/src/svc_template.ritz`) with a test for each row.
+
+**A namespace may be a part of the tree, in any manifest:** a `path` other
+than `/`, of at most 128 bytes. svcd cuts it from its own capability one
+directory at a time, so a link that someone who may write in one of those
+directories put there leads nowhere outside that directory. Two things
+follow from how the kernel keeps them (KERNEL_CONTRACT.md):
+
+- the path is cut from its first directory, which becomes a mount, or from
+  `/var/etc` or `/run/etc`, which are mounts of their own; one that lies in
+  another mount below those (an account's home, `/etc/authd`) is refused
+  `Perm`;
+- each path a service was started with is one of the 256 roots the kernel
+  keeps for the boot, in use or not.
 
 The request may also set the instance's `memory_mib`, `cpu_weight` and
 `procs_max`, each at most the template's.
 
-`[env]` sets the service's environment, in any manifest. A key named twice,
-or a value with a NUL, is a parse error.
+`[env]` sets the service's environment, in any manifest. A key is
+`[A-Za-z_][A-Za-z0-9_]*`. A key named twice, or a value with a NUL, is a
+parse error.
 
 ### 26.3 The verb and its right
 
@@ -2322,15 +2349,25 @@ project = "ritz"
 
 `create` checks the parameters (§26.2), writes the record and answers with
 the instance's name, `inactive` and disabled; `svc enable --now
-room@<name>` is the next request. `remove` stops it, disables it, ends its
+room@<name>` is the next request. In `svc`'s words:
+
+```
+svc instance create room@ritz-task-7176 --param model=opus --param project=ritz \
+    --memory-mib 2048
+svc enable --now room@ritz-task-7176
+svc instance remove room@ritz-task-7176
+```
+
+`remove` stops it, disables it, ends its
 job and deletes the record. svcd never deletes `${dir}`: its creator does.
 
 **The `instances` right** (bit 8, §21.3), with the grant word's high half
 naming the template's service number, lets its holder `instance create`
 and `remove` on that template, and `view`, `control` and `enable` its
 instances, and nothing else. It is granted by a manifest's `connect`
-capability on `svcd.admin` with `template = "<name>"`; the image's
-`roomd.toml` is the one that does.
+capability on `svcd.admin` with `template = "<name>"`, which `instances`
+needs and goes with no other right; the image's `roomd.toml` is the one that
+does.
 
 ### 26.4 Limits on a job
 

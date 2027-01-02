@@ -9,21 +9,26 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import svc_abi.svc_admin { DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX, manifest_path_in }
+import svc_abi.svc_instance { template_name, template_of }
 import svc_critical { place_fault }
 import svc_manifest { Managed, Manifest, parse_manifest }
 
-# The manifests in `dir`: of the services svcd supervises, and of those the
-# kernel runs. A file that is refused is named
-# and left out.
+# The manifests in `dir`: of the services svcd supervises, of those the
+# kernel runs, and the templates svcd makes instances of. A file that is
+# refused is named and left out.
 pub struct Manifests
     supervised: Vec<Manifest>
     kernel: Vec<Manifest>
+    templates: Vec<Manifest>
 
 pub fn load_manifests(dir: StrView) -> Manifests
-    var found = Manifests { supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>() }
+    var found = Manifests {
+        supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>(),
+        templates: vec_new<Manifest>(),
+    }
     let names: Vec<String> = match config_names(dir)
         Ok(n) => n
         Err(e) =>
@@ -33,6 +38,13 @@ pub fn load_manifests(dir: StrView) -> Manifests
         let file: StrView = names[i].as_view()
         if not file.ends_with(MANIFEST_SUFFIX)
             continue
+        match template_of(file.take(file.len - MANIFEST_SUFFIX.len))
+            Some(template) =>
+                match read_template(dir, template)
+                    Ok(manifest) => found.templates.push(manifest)
+                    Err(why) => print("[svcd] refused {file}: {why.as_view()}\n")
+                continue
+            None => pass
         let manifest: Manifest = match load_manifest(dir, file)
             Some(m) => m
             None => continue
@@ -42,6 +54,25 @@ pub fn load_manifests(dir: StrView) -> Manifests
                 found.kernel.push(manifest)
             Supervisor => found.supervised.push(manifest)
     found
+
+# The manifest of `template` in `dir`, from the image alone: an override is
+# not signed. Why there is none, for the log.
+pub fn read_template(dir: StrView, template: StrView) -> Result<Manifest, String>
+    let name: String = template_name(template)
+    let path: String = manifest_path_in(dir, name.as_view())
+    var why: String = string_new()
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(e) =>
+            format_into(@&why, "the image has no template {template}: {e.name()}")
+            return Err(why)
+    match parse_manifest(text.as_view(), ConfigLayer.Image)
+        Ok(manifest) =>
+            if manifest.name.eq(name.as_view())
+                return Ok(manifest)
+            format_into(@&why, "it is the manifest of {manifest.name.as_view()}")
+            Err(why)
+        Err(e) => Err(e.describe())
 
 # The manifest in `dir`/`file`; None, with the reason on the console, when
 # it can't be read or is refused.
@@ -58,6 +89,9 @@ fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
         Err(e) =>
             print("[svcd] refused {file}: unreadable (errno {e.errno().code()})\n")
             return None
+    if parsed.template.is_some()
+        print("[svcd] refused {file}: a template's file has its name\n")
+        return None
     match misplaced(dir, @parsed)
         Some(why) =>
             print("[svcd] refused {file}: {why.as_view()}\n")

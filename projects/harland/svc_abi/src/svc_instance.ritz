@@ -1,0 +1,271 @@
+# svc_instance: the instances of a template service (docs/SUPERVISOR.md
+# section 26). `room@` names a template, `room@porch` its instance `porch`.
+#
+# An InstanceSpec is what a caller says of an instance, in a request to
+# svcd.admin and in the record svcd keeps of it:
+#
+#     template = "room"
+#     instance = "porch"
+#     memory_mib = 2048           # at most the template's; so are
+#     cpu_weight = 100            # these two
+#     procs_max = 24
+#
+#     [params]
+#     project = "ritz"
+#
+# Whether the template takes those parameters is svcd's to say
+# (svc/src/svc_template.ritz).
+#
+# Pure: test/test_svc_instance.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue }
+import ritzlib.utf8 { utf8_unit_at }
+import svc_abi.svc_admin { is_manifest_name }
+
+const INSTANCE_MARK: u8 = '@'
+const INSTANCE_NAME_MAX: i64 = 64
+const PARAM_KEY_MAX: i64 = 32
+# The most bytes a parameter's value has.
+pub const PARAM_VALUE_MAX: i64 = 256
+# The most parameters an instance has.
+pub const PARAMS_MAX: i64 = 32
+# ritzlib.utf8 decodes a byte that is no UTF-8 to a surrogate.
+const SURROGATE_FIRST: u32 = 0xD800
+const SURROGATE_LAST: u32 = 0xDFFF
+
+# An instance's name in its parts: views into the whole.
+pub struct InstanceName
+    template: StrView           # without its `@`
+    name: StrView
+
+# Whether `name` can name an instance among its template's: 1 to 64 bytes of
+# [a-z0-9._-], the first no `.`. It is one path component.
+pub fn is_instance_part(name: StrView) -> bool
+    if name.len <= 0 or name.len > INSTANCE_NAME_MAX or name.get(0) == '.'
+        return false
+    for b in name
+        if not is_word_byte(b) and b != '.' and b != '_' and b != '-'
+            return false
+    true
+
+fn is_word_byte(b: u8) -> bool
+    'a' <= b <= 'z' or '0' <= b <= '9'
+
+# The parts of `service`; None for the name of anything but an instance.
+pub fn instance_parts(service: StrView) -> Option<InstanceName>
+    let mark: i64 = service.find_byte(INSTANCE_MARK)
+    if mark >= service.len
+        return None
+    let parts = InstanceName { template: service.take(mark), name: service.skip(mark + 1) }
+    if not is_manifest_name(parts.template) or not is_instance_part(parts.name)
+        return None
+    Some(parts)
+
+# The name of the service that is instance `name` of `template`.
+pub fn instance_name(template: StrView, name: StrView) -> String
+    var full: String = template_name(template)
+    full.push_str(name)
+    full
+
+# The name the manifest of `template` has: `room@`.
+pub fn template_name(template: StrView) -> String
+    var full: String = string_from(template)
+    full.push(INSTANCE_MARK)
+    full
+
+# The template the manifest named `name` is; None when it is an ordinary
+# service's.
+pub fn template_of(name: StrView) -> Option<StrView>
+    if not name.ends_with("@")
+        return None
+    let template: StrView = name.take(name.len - 1)
+    if is_manifest_name(template) then Some(template) else None
+
+# Whether a request can be about service `name`, an instance or not.
+pub fn is_supervised_name(name: StrView) -> bool
+    is_manifest_name(name) or instance_parts(name).is_some()
+
+# Whether `key` can name a parameter: 1 to 32 bytes of [a-z0-9_], the first a
+# letter.
+pub fn is_param_key(key: StrView) -> bool
+    if key.len <= 0 or key.len > PARAM_KEY_MAX or not ('a' <= key.get(0) <= 'z')
+        return false
+    for b in key
+        if not is_word_byte(b) and b != '_'
+            return false
+    true
+
+# Whether `value` can be a parameter's: at most PARAM_VALUE_MAX bytes of
+# UTF-8 with no NUL or newline.
+pub fn is_param_value(value: StrView) -> bool
+    if value.len > PARAM_VALUE_MAX
+        return false
+    let bytes: [u8] = value.as_bytes()
+    var at: i64 = 0
+    while at < bytes.len
+        let unit = utf8_unit_at(bytes, at)
+        if unit.cp == 0 or unit.cp == '\n' as u32 or SURROGATE_FIRST <= unit.cp <= SURROGATE_LAST
+            return false
+        at += unit.len
+    true
+
+pub struct Param
+    key: String
+    value: String
+
+# The limits asked for an instance; None for its template's.
+pub struct AskedLimits
+    memory_mib: Option<i64>
+    cpu_weight: Option<i64>
+    procs_max: Option<i64>
+
+impl AskedLimits
+    pub fn none() -> AskedLimits
+        AskedLimits { memory_mib: None, cpu_weight: None, procs_max: None }
+
+    fn lines_into(self: AskedLimits, out: @&String)
+        number_line(out, MEMORY_KEY, self.memory_mib)
+        number_line(out, WEIGHT_KEY, self.cpu_weight)
+        number_line(out, PROCS_KEY, self.procs_max)
+
+pub const MEMORY_KEY: StrView = "memory_mib"
+pub const WEIGHT_KEY: StrView = "cpu_weight"
+pub const PROCS_KEY: StrView = "procs_max"
+const PARAMS_KEY: StrView = "params"
+
+# An instance: of which template, and what sets it apart from the others.
+pub struct InstanceSpec
+    template: String
+    name: String
+    params: Vec<Param>
+    limits: AskedLimits
+
+# Why there is no instance to read.
+pub enum SpecError
+    Missing(StrView)            # the key
+    WrongType(String)           # the key
+    BadTemplate(String)
+    BadName(String)
+    BadParam(String)            # a key that names no parameter
+    BadValue(String)            # the parameter whose value can't be one
+    TooManyParams
+
+impl SpecError
+    pub fn describe(self: @SpecError) -> String
+        var out: String = string_new()
+        match *self
+            Missing(k) => format_into(@&out, "no `{k}`")
+            WrongType(k) => format_into(@&out, "`{k.as_view()}` has the wrong type")
+            BadTemplate(t) => format_into(@&out, "`{t.as_view()}` is not a template's name")
+            BadName(n) =>
+                format_into(@&out, "`{n.as_view()}` is not an instance's name: ")
+                format_into(@&out, "1 to {INSTANCE_NAME_MAX} of a-z 0-9 . _ - and no . first")
+            BadParam(k) => format_into(@&out, "`{k.as_view()}` is not a parameter's name")
+            BadValue(k) =>
+                format_into(@&out, "the value of `{k.as_view()}` is not UTF-8 of at most ")
+                format_into(@&out, "{PARAM_VALUE_MAX} bytes with no NUL or newline")
+            TooManyParams => format_into(@&out, "more than {PARAMS_MAX} parameters")
+        out
+
+impl InstanceSpec
+    # Instance `name` of `template`, with no parameters and its template's
+    # limits.
+    pub fn new(template: StrView, name: StrView) -> InstanceSpec
+        InstanceSpec {
+            template: string_from(template), name: string_from(name), params: vec_new<Param>(),
+            limits: AskedLimits.none(),
+        }
+
+    pub fn clone(self: @InstanceSpec) -> InstanceSpec
+        var copy: InstanceSpec = InstanceSpec.new(self.template.as_view(), self.name.as_view())
+        for p in self.params
+            copy.params.push(Param { key: p.key.clone(), value: p.value.clone() })
+        copy.limits = self.limits
+        copy
+
+    # The service's name.
+    pub fn service(self: @InstanceSpec) -> String
+        instance_name(self.template.as_view(), self.name.as_view())
+
+    pub fn param(self: @InstanceSpec, key: StrView) -> Option<StrView>
+        for i in 0..self.params.len()
+            if self.params[i].key.as_view().eq(key)
+                return Some(self.params[i].value.as_view())
+        None
+
+    # Add the spec to `out`, as spec_in reads it. Its last lines are a
+    # table's, so it comes after everything else.
+    pub fn lines_into(self: @InstanceSpec, out: @&String)
+        format_into(out, "template = \"{self.template.as_view()}\"\n")
+        format_into(out, "instance = \"{self.name.as_view()}\"\n")
+        self.limits.lines_into(out)
+        if self.params.len() == 0
+            return
+        format_into(out, "\n[{PARAMS_KEY}]\n")
+        for p in self.params
+            format_into(out, "{p.key.as_view()} = ")
+            # A text nests in nothing, so there is no depth to fail at.
+            let _ = TomlValue.Text(p.value.clone()).write_into(out)
+            out.push('\n')
+
+fn number_line(out: @&String, key: StrView, number: Option<i64>)
+    match number
+        Some(n) => format_into(out, "{key} = {n}\n")
+        None => pass
+
+# The spec `doc` holds. Its other keys are the caller's to read or refuse.
+pub fn spec_in(doc: @TomlDocument) -> Result<InstanceSpec, SpecError>
+    let template: StrView = text_at(doc, "template")?
+    if not is_manifest_name(template)
+        return Err(SpecError.BadTemplate(string_from(template)))
+    let name: StrView = text_at(doc, "instance")?
+    if not is_instance_part(name)
+        return Err(SpecError.BadName(string_from(name)))
+    var spec: InstanceSpec = InstanceSpec.new(template, name)
+    spec.limits = AskedLimits {
+        memory_mib: number_at(doc, MEMORY_KEY)?, cpu_weight: number_at(doc, WEIGHT_KEY)?,
+        procs_max: number_at(doc, PROCS_KEY)?,
+    }
+    match doc.get(PARAMS_KEY)
+        Some(table) => spec.params = params_in(table)?
+        None => pass
+    Ok(spec)
+
+fn params_in(table: @TomlValue) -> Result<Vec<Param>, SpecError>
+    if not table.is_table()
+        return Err(SpecError.WrongType(string_from(PARAMS_KEY)))
+    if table.table_len() > PARAMS_MAX
+        return Err(SpecError.TooManyParams)
+    var params: Vec<Param> = vec_new<Param>()
+    for entry in table.fields()
+        let key: StrView = entry.key.as_view()
+        if not is_param_key(key)
+            return Err(SpecError.BadParam(string_from(key)))
+        match entry.value.get_string()
+            Some(value) =>
+                if not is_param_value(value)
+                    return Err(SpecError.BadValue(string_from(key)))
+                params.push(Param { key: string_from(key), value: string_from(value) })
+            None => return Err(SpecError.WrongType(string_from(key)))
+    Ok(params)
+
+fn text_at(doc: @TomlDocument, key: StrView) -> Result<StrView, SpecError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_string()
+                Some(text) => Ok(text)
+                None => Err(SpecError.WrongType(string_from(key)))
+        None => Err(SpecError.Missing(key))
+
+fn number_at(doc: @TomlDocument, key: StrView) -> Result<Option<i64>, SpecError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_integer()
+                Some(n) => Ok(Some(n))
+                None => Err(SpecError.WrongType(string_from(key)))
+        None => Ok(None)
