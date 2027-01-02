@@ -111,6 +111,7 @@ pub enum OggError
     Truncated(i64)              # the page, or a packet, runs past the input
     PageLost(i64)               # the stream's page sequence skips a number
     BrokenPacket(i64)           # a packet's continuation is missing, or a page continues none
+    OutOfMemory(i64)            # no memory to join a packet with its piece on the page
 
 impl OggError
     # What went wrong, and where, in words.
@@ -124,6 +125,8 @@ impl OggError
             PageLost(at) => format_into(@&out, "a page of the stream is missing before {at}")
             BrokenPacket(at) =>
                 format_into(@&out, "the page at {at} breaks a packet's continuation")
+            OutOfMemory(at) =>
+                format_into(@&out, "not enough memory to join the packet on the page at {at}")
         out
 
 
@@ -385,7 +388,8 @@ impl OggReader
 
     # The followed stream's next packet; Ok(None) after its EOS page, or at
     # the end of the input between packets. Err names the page refused; the
-    # packets before it have all been handed out.
+    # packets before it have all been handed out. After OutOfMemory the next
+    # call tries the same packet again.
     pub fn next_packet(self: @&OggReader) -> Result<Option<Packet>, OggError>
         loop
             if self.seg >= self.page.segments.len
@@ -410,17 +414,19 @@ impl OggReader
             if self.dropping
                 self.dropping = not complete
                 continue
-            if not complete
-                if not self.pending
-                    self.joined.clear()
-                    self.pending = true
-                self.joined.push_span(piece)
-                continue
+            if self.pending or not complete
+                if not self.join(piece)
+                    self.seg = first_seg
+                    self.body_at = start
+                    return Err(OggError.OutOfMemory(self.page.at))
+                if not complete
+                    continue
             let last: bool = match self.last_end
                 Some(i) => i == self.seg - 1
                 None => false
             let starts_stream: bool = self.page.bos and first_seg == 0
-            let bytes: [u8] = if self.pending then self.joined_with(piece) else piece
+            let bytes: [u8] = if self.pending then self.joined[0..self.joined.len] else piece
+            self.pending = false
             return Ok(Some(Packet {
                 bytes: bytes,
                 granule: if last then self.page.granule else None,
@@ -428,11 +434,13 @@ impl OggReader
                 eos: last and self.page.eos
             }))
 
-    # `piece` appended to the packet begun on earlier pages: the whole packet.
-    fn joined_with(self: @&OggReader, piece: [u8]) -> [u8]
+    # Appends `piece` to the packet being joined, or begins one with it;
+    # false, and nothing appended, when there is no memory for it.
+    fn join(self: @&OggReader, piece: [u8]) -> bool
+        if not self.pending
+            self.joined.clear()
+            self.pending = true
         self.joined.push_span(piece)
-        self.pending = false
-        self.joined[0..self.joined.len]
 
     # Make the followed stream's next page current; Ok(false) at the end of
     # the input. Pages of other streams are passed over.

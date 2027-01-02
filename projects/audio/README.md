@@ -169,7 +169,9 @@ are then dropped. `seek` bisects the file for the last page at or before its
 target, decodes one block for the overlap and goes forward from there: it
 gives exactly the samples a read from the start gives. A damaged or missing
 page ends reading with `BadOgg(why)`, after every frame before it; a seek
-past it plays on. A file cut short plays its whole pages.
+past it plays on. A file cut short plays its whole pages. A packet there is
+no memory to join across pages is `OutOfMemory`, and reading again goes on
+from it.
 
 ## Tags
 
@@ -197,7 +199,8 @@ More than `MAX_COMMENTS` (4096) Vorbis comments is `TooManyComments`, and a
 field's text over `MAX_COMMENT_TEXT` (4096 bytes) `TextTooLong`; comments
 read past, such as cover art, may be any length the block holds. An Ogg
 page damaged before the comment header ends is `BadOgg(why)`, and a Vorbis
-stream without a comment header `NoCommentHeader`.
+stream without a comment header `NoCommentHeader`. A comment header there
+is no memory to join across pages is `OutOfMemory`.
 
 ## Resampling
 
