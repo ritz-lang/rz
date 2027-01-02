@@ -14,7 +14,7 @@
 # awaiting the client is suspended and the program's other tasks run.
 
 import ritzlib.int_ops { int_min }
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_from_span, vec_new, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
@@ -49,6 +49,11 @@ pub struct Client<S: Stream>
     trailers: Headers               # the last chunked body's trailer section
     request_method: Method          # the last request's method; Get before one is sent
 
+# A connection that has left HTTP.
+pub struct Detached<S: Stream>
+    stream: S
+    rest: Vec<u8>                   # read from the stream, and not part of the last response
+
 # A client over `stream`, which it owns and writes to.
 pub fn client_new<S: Stream>(stream: S) -> Client<S>
     Client {
@@ -74,7 +79,8 @@ impl<S: Stream> Client<S>
     # framed without a body. The error is Request.validate's.
     pub async fn send(self: @&Client<S>, req: @Request) -> Result<(), HttpError>
         req.validate()?
-        let bytes: String = req.serialize()
+        var bytes: String = req.serialize()
+        defer bytes.secure_clear()
         match await self.stream.write_all(bytes.as_view().as_bytes())
             Ok(_) =>
                 self.request_method = req.method()
@@ -85,16 +91,25 @@ impl<S: Stream> Client<S>
     # Read the next response head, skipping informational 1xx responses. The
     # body stays on the stream for read_body. Err(BodyUnread) when the last
     # response's body was never read (the stream positions would be lost).
+    # Err(UnsupportedUpgrade) for a 101: receive_upgrade takes one.
     pub async fn receive(self: @&Client<S>) -> Result<Response, HttpError>
+        let resp: Response = (await self.receive_upgrade())?
+        if resp.status() == 101
+            return Err(HttpError.UnsupportedUpgrade)
+        Ok(resp)
+
+    # receive(), for a request that asked to switch protocols. After a 101
+    # the stream speaks the new protocol: detach() gives it.
+    pub async fn receive_upgrade(self: @&Client<S>) -> Result<Response, HttpError>
         if body_pending(self.body)
             return Err(HttpError.BodyUnread)
         var interim: i64 = 0
         loop
             let block: Vec<u8> = (await self.read_head_block())?
             var resp: Response = parse_head(span_from_vec<u8>(@block))?
-            if resp.status() >= 100 and resp.status() < 200
-                if resp.status() == 101
-                    return Err(HttpError.UnsupportedUpgrade)
+            if resp.status() == 101
+                return Ok(resp)
+            if 100 <= resp.status() < 200
                 interim += 1
                 if interim > H1_MAX_INTERIM
                     return Err(HttpError.TooManyInterim)
@@ -159,6 +174,13 @@ impl<S: Stream> Client<S>
             total += n
             if total > max
                 return Err(HttpError.BodyTooLarge)
+
+    # End the client: its stream, and what was read from it past the last
+    # response.
+    pub fn detach(self: Client<S>) -> Detached<S>
+        let all: [u8] = span_from_vec<u8>(@self.buf)
+        let rest: Vec<u8> = vec_from_span<u8>(all[self.pos..self.len])
+        Detached<S> { stream: self.stream, rest: rest }
 
     # Zero every byte the client has read, with stores the optimiser keeps,
     # and drop what was unread: for a body that held a secret, before the

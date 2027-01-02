@@ -18,18 +18,19 @@ import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
 import http.stream { Stream }
+import http.websocket_frame {
+    Frame, FrameError, FrameReader, Opcode, client_frame, describe_head,
+}
 
 import lib.approval { Reply }
 import lib.chat { Gate, Inbound, classify_frame, json_pong }
 import lib.error { RunError, socket_err }
 import lib.events { json_ping }
-import lib.frame {
-    Frame, FrameError, client_frame, describe_head, frame_size, is_close, is_continuation, is_ping,
-    is_pong, is_text, payload_text, try_server_frame,
-}
 
-const OP_TEXT: u8 = 1
-const OP_PONG: u8 = 10
+# The largest payload this client accepts. A chat is far smaller, but the
+# frame a room sends on join carries its state: hundreds of kilobytes, and
+# growing with the room.
+pub const MAX_PAYLOAD: i64 = 16777216
 
 const NOT_SENT: StrView = "the frame was not sent"
 
@@ -54,47 +55,41 @@ pub enum Event
 
 # Bytes read from the socket and not yet taken as frames.
 pub struct Inbox
-    data: Vec<u8>
-    off: i64
+    frames: FrameReader
 
 impl Inbox
-    # An inbox holding `pending`, bytes read past the upgrade's response.
-    pub fn new(pending: Vec<u8>) -> Inbox
-        Inbox { data: pending, off: 0 }
+    # An inbox over `frames`, which holds what was read past the upgrade's
+    # response.
+    pub fn new(frames: FrameReader) -> Inbox
+        Inbox { frames: frames }
 
-    # Add `bytes`, read after what is held.
-    pub fn push(self: @&Inbox, bytes: [u8])
-        for b in bytes
-            self.data.push(b)
+    # Add `bytes`, read after what is held. False when they did not fit in
+    # memory.
+    pub fn push(self: @&Inbox, bytes: [u8]) -> bool
+        self.frames.push(bytes)
 
     # The next whole frame, as an event for the peer `self_id` under `gate`;
     # None until the rest of it has been read. Err for a frame that breaks
     # the protocol, or a message split across frames.
     pub fn next(self: @&Inbox, self_id: StrView, gate: Gate) -> Result<Option<Event>, RunError>
-        let held: [u8] = span_from_vec<u8>(@self.data)
-        let pending: [u8] = held.from(self.off)
-        let parsed: Option<Frame> = match try_server_frame(pending)
+        let parsed: Option<Frame> = match self.frames.next()
             Ok(found) => found
-            Err(why) => return Err(refused(why, pending))
+            Err(why) => return Err(refused(why, self.frames.pending()))
         let frame: Frame = match parsed
             Some(f) => f
             None => return Ok(None)
-        self.off += frame_size(@frame)
-        if self.off >= self.data.len
-            self.data.clear()
-            self.off = 0
-        if is_close(frame.opcode)
-            return Ok(Some(Event.Word(RoomWord.Closed)))
-        if is_ping(frame.opcode)
-            return Ok(Some(Event.Ping(frame.payload)))
-        if is_pong(frame.opcode)
-            return Ok(Some(Event.Ignored))
-        if is_text(frame.opcode) and frame.fin
-            let text: String = payload_text(@frame)
-            return Ok(Some(event_of(text.as_view(), self_id, gate)))
-        if is_continuation(frame.opcode) or is_text(frame.opcode)
-            return Err(socket_err("a split websocket message was refused"))
-        Ok(Some(Event.Ignored))
+        match frame.opcode
+            Close => Ok(Some(Event.Word(RoomWord.Closed)))
+            Ping => Ok(Some(Event.Ping(frame.payload)))
+            Pong | Binary => Ok(Some(Event.Ignored))
+            Continuation => Err(split_message())
+            Text =>
+                if not frame.fin
+                    return Err(split_message())
+                Ok(Some(event_of(frame.payload.as_view(), self_id, gate)))
+
+fn split_message() -> RunError
+    socket_err("a split websocket message was refused")
 
 fn event_of(text: StrView, self_id: StrView, gate: Gate) -> Event
     match classify_frame(text, self_id, gate)
@@ -169,7 +164,7 @@ impl Link
 
     # Queue `text` as one text frame. Err once the socket has failed.
     pub fn send_text(self: @&Link, text: StrView) -> Result<(), RunError>
-        self.send_frame(OP_TEXT, span_from_strview(text))
+        self.send_frame(Opcode.Text, span_from_strview(text))
 
     # Queue each of `texts` as a text frame.
     pub fn send_all(self: @&Link, texts: Vec<String>) -> Result<(), RunError>
@@ -177,7 +172,7 @@ impl Link
             self.send_text(texts[i].as_view())?
         Ok(())
 
-    fn send_frame(self: @&Link, opcode: u8, payload: [u8]) -> Result<(), RunError>
+    fn send_frame(self: @&Link, opcode: Opcode, payload: [u8]) -> Result<(), RunError>
         var mask: [4]u8
         match random_fill(@mask)
             Ok(_) => pass
@@ -222,7 +217,7 @@ impl Link
                     if self.post(word)
                         return false
                     Ok(())
-                Ping(payload) => self.send_frame(OP_PONG, span_from_vec<u8>(@payload))
+                Ping(payload) => self.send_frame(Opcode.Pong, span_from_vec<u8>(@payload))
                 JsonPing =>
                     let pong: String = json_pong()
                     self.send_text(pong.as_view())
@@ -259,12 +254,12 @@ impl Link
                 Err(_) => return
 
 # The task that reads the socket: what the server sends goes to `link` until
-# it closes, ends the stream or fails. `pending` is what was read past the
+# it closes, ends the stream or fails. `frames` holds what was read past the
 # upgrade's response.
 pub async fn read_room<S: Stream>(
-    conn: @&S, link: @&Link, pending: Vec<u8>, self_id: StrView, gate: Gate
+    conn: @&S, link: @&Link, frames: FrameReader, self_id: StrView, gate: Gate
 )
-    var inbox: Inbox = Inbox.new(pending)
+    var inbox: Inbox = Inbox.new(frames)
     var buf: [4096]u8
     let chunk: [u8] = @buf
     while link.hear(@&inbox, self_id, gate)
@@ -274,7 +269,9 @@ pub async fn read_room<S: Stream>(
                     link.ended = true
                     link.stir()
                     return
-                inbox.push(chunk[0..n])
+                if not inbox.push(chunk[0..n])
+                    link.fail("what the room sent did not fit in memory")
+                    return
             Err(_) =>
                 link.fail("the socket failed")
                 return

@@ -19,6 +19,10 @@ HTTP/2 support includes the full binary framing layer with stream multiplexing, 
   Linux socket). Bodies are read by Content-Length, chunked coding
   (extensions and trailers) or until close; every length from the peer is
   bounded and a malformed message is a typed `HttpError`.
+- WebSocket client (`lib/websocket.ritz`, `lib/websocket_frame.ritz`): the
+  opening handshake over any `Stream`, with the caller's extra headers and
+  payload bound, then masked frames out and a `FrameReader` for the server's.
+  A refused upgrade gives its status and a bounded, decoded body.
 - Chunked transfer encoding
 - Keep-alive connection management
 - HTTP pipelining support

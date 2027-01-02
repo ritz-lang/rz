@@ -18,12 +18,15 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
+import http.message { Headers }
 import http.stream { Stream }
+import http.websocket { UpgradeError, Upgraded, upgrade }
+import http.websocket_frame { FrameReader }
 
 import lib.approval { approval_limit_ms }
 import lib.cli { Options, PEER_ID, PEER_TYPE }
-import lib.error { RunError, login_err, steven_err }
-import lib.httpio { Exchange, HttpReply, Upgrade, post_request, require_ok, upgrade }
+import lib.error { RunError, login_err, socket_err, steven_err }
+import lib.httpio { Exchange, HttpReply, post_request, require_ok }
 import lib.join { Dial, log_url, request_target }
 import lib.history { Seed, fetch_seed }
 import lib.model {
@@ -38,7 +41,7 @@ import lib.room_tools {
     McpFile, McpServer, agast_server, context_server, mcp_servers_json, write_mcp_file,
 }
 import lib.socket {
-    Link, PING_MS, RoomWord, WRITE_LIMIT_MS, read_room, write_room,
+    Link, MAX_PAYLOAD, PING_MS, RoomWord, WRITE_LIMIT_MS, read_room, write_room,
 }
 import lib.speaker { Speaker }
 import lib.state { AgentState, StateFile, Work }
@@ -102,20 +105,20 @@ async fn revoke_short<P: Exchange>(
 
 # Answer each chat the room's gate lets through until the server closes
 # `conn`, the room's upgraded socket, whose reads must wait without a limit.
-# `pending` is what was read past the upgrade's response. A Steven that exits
+# `frames` holds what was read past the upgrade's response. A Steven that exits
 # or is silent past the room's limit is reported to the room, and the next
 # turn starts a new one: it resumes the last one's session, or, with none, is
 # given the room's recent messages, fetched through `dialer`. The first Steven
 # resumes the session the room's state file names, and that file follows the
 # agent from here.
 pub fn run_room<S: Stream, P: Exchange>(
-    conn: @&S, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>
+    conn: @&S, dialer: @&P, dial: @Dial, room: @Room, frames: FrameReader
 ) -> Result<(), RunError>
     var file: StateFile = state_file(@room.state)
     var speaker: Speaker = Speaker.new(file.session())
     var link: Link = Link.new()
     var states: TaskQueue<AgentState> = TaskQueue.new()
-    var reading = read_room(conn, @&link, pending, room.peer_id.as_view(), room.gate)
+    var reading = read_room(conn, @&link, frames, room.peer_id.as_view(), room.gate)
     var writing = write_room(conn, @&link)
     var beating = link.keep_alive(PING_MS, WRITE_LIMIT_MS)
     var noting = keep_state(@&file, @&states)
@@ -367,11 +370,21 @@ fn room_tools(dial: @Dial, token: StrView, agast: Option<McpServer>) -> Option<M
             eprint("adele: {err.text()}: {WITHOUT_TOOLS}\n")
             None
 
-# Upgrade `conn` with the room's token: what was read past the response, for
-# run_room. The target is wiped as soon as the handshake is over.
-pub async fn join_room<S: Stream>(conn: @&S, dial: @Dial, room: @Room) -> Result<Vec<u8>, RunError>
+# Upgrade `conn` with the room's token, for run_room. The target is wiped as
+# soon as the handshake is over.
+pub async fn join_room<S: Stream>(
+    conn: S, dial: @Dial, room: @Room
+) -> Result<Upgraded<S>, RunError>
     let host: String = dial.host_header()
     var target: String = join_target(room)
     defer target.secure_clear()
-    let up: Upgrade = (await upgrade(conn, host.as_view(), target.as_view()))?
-    Ok(up.rest)
+    let extra: Headers = Headers.new()
+    match await upgrade(conn, host.as_view(), target.as_view(), @extra, MAX_PAYLOAD)
+        Ok(socket) => Ok(socket)
+        Err(why) => Err(not_joined(@why))
+
+fn not_joined(why: @UpgradeError) -> RunError
+    let reason: String = why.describe()
+    var text: String = string_from("the websocket handshake failed: ")
+    text.push_str(reason.as_view())
+    socket_err(text.as_view())

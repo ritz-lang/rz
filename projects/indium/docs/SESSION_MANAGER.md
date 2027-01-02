@@ -134,7 +134,7 @@ Sizes are estimates, in lines of Ritz without tests.
 | Renewing them | nothing | ask again at half their life. `ssmd` calls the library itself; the metadata watcher never holds credentials | 50 | SM4 #7333 |
 | SigV4 | `projects/ssmd/lib/sigv4.ritz` | nothing | done | SM1 #7330 |
 | Messages, the reliable stream, the policy | `projects/ssmd/lib/` | nothing | done | SM1 #7330 |
-| WebSocket | adele's, private, with no way to add a header | move to `projects/http`; extra headers on the upgrade | 450, most moved | SM2 #7331 |
+| WebSocket | `projects/http/lib/websocket.ritz`: `upgrade()` takes extra headers and a payload bound; a refusal gives its status and body | nothing | done | SM2 #7331 |
 | The session's terminal | sshd's, on a pty | none of our own: ssh carries it. Give sshd the stream | 300 | SM3 #7332 |
 | The service, its boot word, reconnects | nothing | `ssmd` | 600 | SM4 #7333 |
 | TCP on an EC2 instance | none without an IOMMU | netd drives the ENA | not ours | #7327 |
