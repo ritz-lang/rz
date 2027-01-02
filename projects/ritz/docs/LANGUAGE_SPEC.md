@@ -10071,7 +10071,8 @@ fn word_size() -> i32
     64
 ```
 
-`<os>` is a target OS name (`"linux"` and `"harland"` are defined).
+`<os>` is a target OS name (`"linux"`, `"harland"` and `"windows"` are
+defined).
 `<arch>` is a target architecture name; `"x86_64"` is defined today, and it
 is the first component of the target triple, so the default target
 `x86_64-unknown-linux-gnu` is `"x86_64"`. The compiler takes the arch from

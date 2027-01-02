@@ -226,8 +226,11 @@ PKG = '[package]\nname = "p"\n'
     (PKG + '[[bin]]\nname = "a"\nsources = [\n  "x = 1",\n]\n[[bin]]\nname = "b"\nmain = "m"\n',
      10, "unknown key 'main' in [bin]"),
     # [bin.NAME.linker], keyed by the entry's own name.
-    (PKG + '[[bin]]\nname = "k"\n[bin.k.linker]\nscript = "l.ld"\nsubsystem = "efi"\n',
-     7, "unknown key 'subsystem' in [bin.k.linker]"),
+    (PKG + '[[bin]]\nname = "k"\n[bin.k.linker]\nscript = "l.ld"\nmap = "k.map"\n',
+     7, "unknown key 'map' in [bin.k.linker]"),
+    # A subsystem is a name, not a number.
+    (PKG + '[[bin]]\nname = "k"\n[bin.k.linker]\nsubsystem = 2\n',
+     6, "'bin.k.linker.subsystem' must be a string"),
     # Inside an inline table: reported at its key's line.
     (PKG + '[dependencies]\nfoo = { path = "../foo", srcs = ["."] }\n', 4,
      "unknown key 'srcs' in [dependencies.foo]"),
@@ -242,6 +245,13 @@ def test_package_manifest_errors_name_the_line(text, line, needle):
     e = _error(text)
     assert (e.line, needle in e.message) == (line, True), str(e)
     assert str(e).startswith(f"{Path('pkg') / 'ritz.toml'}:{line}: ")
+
+
+def test_a_windows_bin_names_its_subsystem_and_its_screensaver():
+    ok = manifest.loads(PKG + '[[bin]]\nname = "w"\ntarget_os = "windows"\n'
+                        '[bin.w.linker]\nsubsystem = "gui"\nscreensaver = "rain"\n',
+                        Path("ritz.toml"))
+    assert ok["bin"][0]["w"]["linker"] == {"subsystem": "gui", "screensaver": "rain"}
 
 
 def test_workspace_manifest_is_strict_too():

@@ -126,6 +126,18 @@ fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
         return Err(errno_from_raw(ret))
     Ok(st)
 
+# Windows' stat takes the path's bytes and length, and resolves a relative
+# one itself. It follows a link either way.
+[[target_os = "windows"]]
+fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
+    if path.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    var st: Stat
+    let ret: i32 = syscall3(SYS_STAT, path.ptr as i64, path.len, @st as i64) as i32
+    if ret < 0
+        return Err(errno_from_raw(ret))
+    Ok(st)
+
 # Status of the file at `path`, following symlinks.
 pub fn stat(path: StrView) -> Result<Stat, Errno>
     fs_stat_impl(path, 1)
@@ -330,6 +342,14 @@ fn fs_open(path: StrView, flags: i32, mode: i32) -> i32
         return -FS_ENAMETOOLONG
     syscall4(SYS_OPEN, path.ptr as i64, path.len, flags as i64, mode as i64) as i32
 
+# Windows' open takes the path's bytes and length, and resolves a relative
+# one itself. Returns the fd, or -errno.
+[[target_os = "windows"]]
+fn fs_open(path: StrView, flags: i32, mode: i32) -> i32
+    if path.len >= FS_PATH_MAX
+        return -FS_ENAMETOOLONG
+    syscall4(SYS_OPEN, path.ptr as i64, path.len, flags as i64, mode as i64) as i32
+
 # Write all `len` bytes at `data` to `fd`. Returns 0, or a positive errno.
 fn fs_write_all(fd: i32, data: *u8, len: i64) -> i32
     var written: i64 = 0
@@ -472,6 +492,11 @@ const FS_SYS_SYNC: i64 = 162
 [[target_os = "harland"]]
 const FS_SYS_SYNC: i64 = 0x115
 
+# Windows has no call that flushes every volume: Err(NoSys). Fd.fsync
+# flushes one file.
+[[target_os = "windows"]]
+const FS_SYS_SYNC: i64 = 62
+
 # Save what the file systems hold to their storage now. Linux flushes every
 # file system and never fails. Harland saves the persistent /var subtree to
 # its storage device: a /var file is in the image the next boot loads only
@@ -573,6 +598,26 @@ pub fn unlink(path: StrView) -> Result<i32, Errno>
 pub fn rmdir(path: StrView) -> Result<i32, Errno>
     fs_path_call(SYS_RMDIR, path)
 
+# Windows' take the path's bytes and length too, and resolve a relative
+# path themselves. A directory has no permission bits: `mode` is not passed.
+[[target_os = "windows"]]
+fn fs_path_call(nr: i64, path: StrView) -> Result<i32, Errno>
+    if path.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    fs_unit(syscall2(nr, path.ptr as i64, path.len) as i32)
+
+[[target_os = "windows"]]
+pub fn mkdir(path: StrView, mode: i32) -> Result<i32, Errno>
+    fs_path_call(SYS_MKDIR, path)
+
+[[target_os = "windows"]]
+pub fn unlink(path: StrView) -> Result<i32, Errno>
+    fs_path_call(SYS_UNLINK, path)
+
+[[target_os = "windows"]]
+pub fn rmdir(path: StrView) -> Result<i32, Errno>
+    fs_path_call(SYS_RMDIR, path)
+
 # ============================================================================
 # The temporary directory
 # ============================================================================
@@ -652,6 +697,13 @@ pub fn access(path: StrView, mode: i32) -> Result<(), Errno>
     stat(path)?
     Ok(())
 
+# Windows keeps no permission a program could lack beyond read-only, so a
+# path that stats is accessible.
+[[target_os = "windows"]]
+pub fn access(path: StrView, mode: i32) -> Result<(), Errno>
+    stat(path)?
+    Ok(())
+
 # Change this process's working directory.
 pub fn chdir(path: StrView) -> Result<(), Errno>
     var cpath: [4096]u8
@@ -686,6 +738,14 @@ pub fn rename(from: StrView, to: StrView) -> Result<(), Errno>
     if not to.starts_with("/")
         let abs: String = path_absolute(to)?
         return rename(from, abs.as_view())
+    if from.len >= FS_PATH_MAX or to.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    fs_done(syscall4(SYS_RENAME, from.ptr as i64, from.len, to.ptr as i64, to.len) as i32)
+
+# Windows' rename: both paths as bytes and length. It moves a file between
+# volumes itself, and a directory within one.
+[[target_os = "windows"]]
+pub fn rename(from: StrView, to: StrView) -> Result<(), Errno>
     if from.len >= FS_PATH_MAX or to.len >= FS_PATH_MAX
         return Err(errno_from_raw(FS_ENAMETOOLONG))
     fs_done(syscall4(SYS_RENAME, from.ptr as i64, from.len, to.ptr as i64, to.len) as i32)
@@ -847,6 +907,12 @@ pub fn read_link(path: StrView) -> Result<String, Errno>
     var out: String = string_with_cap(n + 1)
     out.push_span(Span<u8> { ptr: @buf[0], len: n })
     Ok(out)
+
+# stat on Windows follows every link, so nothing it reports is one to read:
+# Err(Inval), readlink(2)'s answer for a path that is not a link.
+[[target_os = "windows"]]
+pub fn read_link(path: StrView) -> Result<String, Errno>
+    Err(Errno.Inval)
 
 # Drop the last name from the absolute path `dir`; "/" stays "/".
 fn fs_pop_name(dir: @&String)

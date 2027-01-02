@@ -23,6 +23,7 @@ The rows, each able to fail on its own:
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -246,7 +247,10 @@ def test_linux_shim_sets_ritz_envp(request, tmp_path, arity):
 
 @pytest.mark.parametrize("shim", sorted(p.name for p in RUNTIME.glob("*.ll")))
 def test_every_runtime_shim_stores_ritz_envp(shim):
-    """Harland's shims can't run here; each must at least store the global."""
+    """Harland's and Windows's shims can't run here; each must at least store
+    the global, from assembly or, as the Windows one does, from IR."""
     text = (RUNTIME / shim).read_text()
-    assert "__ritz_envp(%rip)" in text, f"{shim}'s _start never stores __ritz_envp"
+    stored = "__ritz_envp(%rip)" in text or re.search(r"^  store ptr \S+, ptr @__ritz_envp$", text,
+                                                      re.MULTILINE)
+    assert stored, f"{shim}'s _start never stores __ritz_envp"
     assert "@__ritz_envp = weak global" in text, f"{shim} doesn't define __ritz_envp"

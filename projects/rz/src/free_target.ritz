@@ -1,11 +1,12 @@
 # free_target.ritz - what a freestanding [[bin]] compiles and links for.
 #
-# A kernel, a bootloader and a Harland program each declare their own triple,
-# flags and linker script. FreeTarget is those choices as the compiler's, the
+# A kernel, a bootloader, a Harland program and a Windows program each declare
+# their own triple, flags and linker script. FreeTarget is those choices as the compiler's, the
 # object producer's and the linker's arguments. The host's build
 # (src.build_free) and the guest's (src.guest_build) share it, so a kernel is
 # compiled and linked alike whichever builds it.
 
+import ritzlib.ascii { ascii_to_upper }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -21,14 +22,62 @@ const TRIPLE_VENDORS: [15]StrView = [
 ]
 
 const UEFI_TRIPLE: StrView = "x86_64-unknown-windows-gnu"
+# A Windows program's objects are COFF with the Win64 calling convention.
+# The `gnu` environment asks for no MSVC runtime symbol (`_fltused`).
+const WINDOWS_TRIPLE: StrView = "x86_64-unknown-windows-gnu"
+const WINDOWS_OS: StrView = "windows"
 const DEFAULT_FREE_TARGET: StrView = "x86_64-none-elf"
-# Ends the name of what a freestanding [[bin]] that is no UEFI application links to.
+# Ends the name of what a freestanding [[bin]] links to when it is an ELF.
 pub const ELF_SUFFIX: StrView = ".elf"
+const EXE_SUFFIX: StrView = ".exe"
+const EFI_SUFFIX: StrView = ".EFI"
 const HARLAND_MARCH: StrView = "x86-64-v2"
+
+# The file a freestanding [[bin]] links to.
+pub enum Image
+    Elf             # a kernel or a Harland program
+    Uefi            # a UEFI application: PE/COFF, entered at the bin's own entry fn
+    Windows         # a Windows program: PE/COFF, entered at the runtime's `_start`
+
+impl Image
+    # True for an image the runtime's `_start` object can be linked into: a
+    # UEFI application is entered by the firmware at its own entry fn.
+    pub fn takes_runtime(self: Image) -> bool
+        match self
+            Elf => true
+            Uefi => false
+            Windows => true
+
+    # True for an image a PE linker makes, from COFF objects only.
+    pub fn is_pe(self: Image) -> bool
+        match self
+            Elf => false
+            Uefi => true
+            Windows => true
+
+    # The file a [[bin]] called `name` links to: `<name>.elf`, `<NAME>.EFI`
+    # for a UEFI application, whose firmware looks for it in capitals, or
+    # `<name>.exe` for a Windows program.
+    pub fn file_name(self: Image, name: StrView) -> String
+        match self
+            Elf =>
+                var elf: String = string_from(name)
+                elf.push_str(ELF_SUFFIX)
+                elf
+            Uefi =>
+                var efi: String = string_new()
+                for byte in name
+                    efi.push(ascii_to_upper(byte))
+                efi.push_str(EFI_SUFFIX)
+                efi
+            Windows =>
+                var exe: String = string_from(name)
+                exe.push_str(EXE_SUFFIX)
+                exe
 
 # What a freestanding [[bin]]'s modules and link are compiled for.
 pub struct FreeTarget
-    uefi: bool
+    image: Image
     target_os: String
     triple: String
     clang_flags: Vec<String>     # after `-c`
@@ -51,6 +100,15 @@ impl FreeTarget
         if self.collect
             mode.push(GC_SECTIONS_FLAG)
         mode
+
+    # The runtime object the image starts at: `runtime/<this>.ll`.
+    pub fn runtime_shim(self: @FreeTarget) -> StrView
+        match self.image
+            Windows => "ritz_start.windows.x86_64"
+            Uefi | Elf =>
+                if self.target_os.eq("harland")
+                    return "ritz_start.harland.x86_64"
+                "ritz_start.x86_64"
 
 fn is_vendor(part: StrView) -> bool
     for vendor in TRIPLE_VENDORS
@@ -90,6 +148,15 @@ pub fn free_is_uefi(bin: @BinaryTarget) -> bool
     let lowered: String = strview_to_lower(raw_target(bin))
     lowered.contains("uefi")
 
+# The file `bin` links to: a UEFI application by its `target`, a Windows
+# program by its `target_os`, else an ELF.
+pub fn free_image(bin: @BinaryTarget) -> Image
+    if free_is_uefi(bin)
+        return Image.Uefi
+    if bin.target_os().eq(WINDOWS_OS)
+        return Image.Windows
+    Image.Elf
+
 # The level `bin`'s modules compile at: the one it declares, else the
 # profile's `opt_level`. A Harland program's is at least HARLAND_OPT_LEVEL. A
 # level out of range is left for opt_level_flag to refuse.
@@ -106,56 +173,73 @@ pub fn bin_opt_level(bin: @BinaryTarget, opt_level: i64) -> i64
 pub fn is_harland_program(bin: @BinaryTarget) -> bool
     bin.pic() and bin.target_os().eq("harland") and not free_is_uefi(bin)
 
+# Add the clang flags of an ELF `bin` (for a Harland program, `collect`, a
+# section a fn) to `clang_flags`: the triple they compile for.
+fn elf_flags(bin: @BinaryTarget, collect: bool, clang_flags: @&Vec<String>) -> String
+    let triple: String = normalize_triple(raw_target(bin))
+    var flag: String = string_from("--target=")
+    flag.push_str(triple.as_view())
+    add_flag(clang_flags, flag.as_view())
+    add_flag(clang_flags, "-ffreestanding")
+    add_flag(clang_flags, "-fno-builtin")
+    # A bare-metal image (the Harland kernel, `-none-elf`) runs with AVX
+    # off and on any host: it gets the same fixed baseline as a Harland
+    # program, not the build host's `native`, which at -O1 emits VEX
+    # code and takes #UD at boot.
+    let baseline: bool = bin.target_os().eq("harland") or triple.ends_with("-none-elf")
+    var march: String = string_from("-march=")
+    if baseline
+        march.push_str(HARLAND_MARCH)
+    else
+        march.push_str("native")
+    add_flag(clang_flags, march.as_view())
+    add_flag(clang_flags, "-msha")
+    if baseline
+        add_flag(clang_flags, "-maes")
+        add_flag(clang_flags, "-mno-avx")
+    if bin.pic() or triple.ends_with("-linux")
+        add_flag(clang_flags, "-fPIC")
+    if bin.code_model().len > 0 and not (bin.pic() and bin.code_model().eq("large"))
+        var model: String = string_from("-mcmodel=")
+        model.push_str(bin.code_model())
+        add_flag(clang_flags, model.as_view())
+    if bin.no_red_zone()
+        add_flag(clang_flags, "-mno-red-zone")
+    if collect
+        for own_section in SECTION_FLAGS
+            add_flag(clang_flags, own_section)
+    triple
+
 # What `bin`'s modules compile for at the profile's `opt_level`
 # (build_pipeline.freestanding_target).
 pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, OptLevelError>
     let opt_flag: Option<StrView> = opt_level_flag(bin_opt_level(bin, opt_level))?
-    let uefi: bool = free_is_uefi(bin)
+    let image: Image = free_image(bin)
     let collect: bool = is_harland_program(bin)
     let target_os: String = string_from(bin.target_os())
     var clang_flags: Vec<String> = vec_new<String>()
     var compiler_args: Vec<String> = vec_new<String>()
-    var triple: String = string_new()
-    if uefi
-        triple = string_from(UEFI_TRIPLE)
-        add_flag(@&clang_flags, "--target=x86_64-unknown-windows-gnu")
-        add_flag(@&clang_flags, "-fshort-wchar")
-        add_flag(@&clang_flags, "-mno-red-zone")
-        add_flag(@&clang_flags, "-fno-stack-protector")
-        add_flag(@&clang_flags, "-ffreestanding")
-    else
-        triple = normalize_triple(raw_target(bin))
-        var flag: String = string_from("--target=")
-        flag.push_str(triple.as_view())
-        add_flag(@&clang_flags, flag.as_view())
-        add_flag(@&clang_flags, "-ffreestanding")
-        add_flag(@&clang_flags, "-fno-builtin")
-        # A bare-metal image (the Harland kernel, `-none-elf`) runs with AVX
-        # off and on any host: it gets the same fixed baseline as a Harland
-        # program, not the build host's `native`, which at -O1 emits VEX
-        # code and takes #UD at boot.
-        let baseline: bool = target_os.eq("harland") or triple.ends_with("-none-elf")
-        var march: String = string_from("-march=")
-        if baseline
-            march.push_str(HARLAND_MARCH)
-        else
-            march.push_str("native")
-        add_flag(@&clang_flags, march.as_view())
-        add_flag(@&clang_flags, "-msha")
-        if baseline
-            add_flag(@&clang_flags, "-maes")
-            add_flag(@&clang_flags, "-mno-avx")
-        if bin.pic() or triple.ends_with("-linux")
-            add_flag(@&clang_flags, "-fPIC")
-        if bin.code_model().len > 0 and not (bin.pic() and bin.code_model().eq("large"))
-            var model: String = string_from("-mcmodel=")
-            model.push_str(bin.code_model())
-            add_flag(@&clang_flags, model.as_view())
-        if bin.no_red_zone()
+    let triple: String = match image
+        Uefi =>
+            add_flag(@&clang_flags, "--target=x86_64-unknown-windows-gnu")
+            add_flag(@&clang_flags, "-fshort-wchar")
             add_flag(@&clang_flags, "-mno-red-zone")
-        if collect
-            for own_section in SECTION_FLAGS
-                add_flag(@&clang_flags, own_section)
+            add_flag(@&clang_flags, "-fno-stack-protector")
+            add_flag(@&clang_flags, "-ffreestanding")
+            string_from(UEFI_TRIPLE)
+        Windows =>
+            add_flag(@&clang_flags, "--target=x86_64-unknown-windows-gnu")
+            add_flag(@&clang_flags, "-ffreestanding")
+            add_flag(@&clang_flags, "-fno-builtin")
+            # A program that runs on machines other than the one that built
+            # it: the same fixed baseline as a Harland program.
+            var windows_march: String = string_from("-march=")
+            windows_march.push_str(HARLAND_MARCH)
+            add_flag(@&clang_flags, windows_march.as_view())
+            add_flag(@&clang_flags, "-msha")
+            add_flag(@&clang_flags, "-maes")
+            string_from(WINDOWS_TRIPLE)
+        Elf => elf_flags(bin, collect, @&clang_flags)
     match opt_flag
         Some(flag) => add_flag(@&clang_flags, flag)
         None => pass
@@ -173,7 +257,7 @@ pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, Opt
         Some(s) => script = Some(string_from(s))
         None => pass
     Ok(FreeTarget {
-        uefi: uefi,
+        image: image,
         target_os: target_os,
         triple: triple,
         clang_flags: clang_flags,

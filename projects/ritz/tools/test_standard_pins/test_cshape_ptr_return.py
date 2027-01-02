@@ -43,7 +43,7 @@ PINS: dict[str, tuple[int, int]] = {
     "str.ritz": (0, 7),
     "string.ritz": (0, 1),
     "strview.ritz": (0, 2),
-    "sys.ritz": (0, 5),
+    "sys.ritz": (0, 6),     # + the Windows target's sys_mmap_anon
 }
 
 # Ported to borrows or views: no raw return may come back in these.
