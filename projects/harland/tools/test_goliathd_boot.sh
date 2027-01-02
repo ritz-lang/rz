@@ -6,6 +6,7 @@
 # through the kernel's proxy (docs/STORAGE_SERVICE.md). The checks:
 #
 #   - goliathd serves /var, and the kernel routes /var to it;
+#   - it runs on a CPU other than the boot CPU;
 #   - goliathd_check wrote, read, stat'ed, renamed, listed and removed a
 #     file and a directory there;
 #   - an O_APPEND fd on a file there starts at 0 and writes at the end;
@@ -160,6 +161,7 @@ has "[goliathd] FAIL" && fail "$(grep -aF "[goliathd] FAIL" "$LOG" | head -n 1)"
 has "[goliathd_check] FAIL" && fail "$(grep -aF "[goliathd_check] FAIL" "$LOG" | head -n 1)"
 has "[goliathd] serving /var" || fail "goliathd did not serve /var"
 has "[goliathd_check] /var is served" || fail "goliathd_check never saw /var served"
+has "[goliathd_check] goliathd is off the boot CPU: ok" || fail "goliathd runs on the boot CPU"
 has "[goliathd_check] write, read, stat, rename, mkdir, list, rmdir, unlink: ok" \
     || fail "the calls through the proxy did not all work"
 has "[goliathd_check] symlink, readlink, first_link: ok" || fail "goliathd_check's link calls on /var failed"

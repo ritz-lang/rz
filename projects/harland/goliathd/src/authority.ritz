@@ -3,12 +3,12 @@
 # The kernel writes each exchange's authority page (storage_abi.exchange,
 # AuthPage): the NAMESPACE capabilities of the client that reach the
 # service's mount, and its grant word. The service never takes authority
-# from anything the client wrote. Each batch reads the page once, under its
-# sequence counter, into an Authority it checks every path against. A page
-# that will not read steady, or that says more than it can hold, grants
-# nothing.
+# from anything the client wrote. It keeps a copy of the page, an Authority,
+# and checks every path against that. Each request, once taken, looks at the
+# page's sequence counter and copies the page again when that has moved, so
+# a right the kernel took away is gone at the next request. A page that will
+# not read steady, or that says more than it can hold, grants nothing.
 
-import ritzlib.option { Option }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
 import storage_abi.exchange { AuthPage, AuthCap, STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX }
@@ -17,14 +17,47 @@ import storage_abi.exchange { AuthPage, AuthCap, STORE_AUTH_CAPS, STORE_AUTH_ROO
 # a rewrite is a few hundred bytes, so this is far past any honest one.
 const AUTH_READ_TRIES: i64 = 64
 
-# A steady copy of an authority page, the service's own.
+# The counter of a copy no steady read made. It is odd, so no page that
+# reads steady has it.
+const NEVER_READ: u64 = 1
+
+# The service's copy of an authority page, and the counter it was read under.
 pub struct Authority
     page: AuthPage
 
 impl Authority
-    # The authority that grants nothing.
+    # The authority that grants nothing: what there is before the first read.
     pub fn none() -> Authority
         Authority { page: zero_page() }
+
+    # Make this the authority `page` states now. The kernel writes the
+    # counter odd, then the page, then the counter even, with a fence between
+    # each: the copy is good while the counter is the even one it was read
+    # under, and a new one is the page between two equal, even reads of it.
+    # When no such read comes in AUTH_READ_TRIES this grants nothing, and the
+    # next refresh reads again.
+    #
+    # standard-exempt: raw-ptr-param: the kernel-written page, mapped into the service
+    pub fn refresh(self: @&Authority, page: *AuthPage)
+        if atomic_load(@page.seq) == self.page.seq
+            return
+        for _ in 0..AUTH_READ_TRIES
+            let before: u64 = atomic_load(@page.seq)
+            if (before & 1) == 0
+                fence()
+                self.page = *page
+                fence()
+                if atomic_load(@page.seq) == before
+                    self.page.seq = before
+                    return
+        self.page.seq = NEVER_READ
+        self.page.count = 0
+        self.page.grant = 0
+
+    # Whether this is what the page states: false when the last refresh got
+    # no steady read, and the grant word, 0, says nothing of the client.
+    pub fn is_known(self: @Authority) -> bool
+        self.page.seq != NEVER_READ
 
     # The client's grant word.
     pub fn grant(self: @Authority) -> u32
@@ -51,7 +84,8 @@ impl Authority
         false
 
 fn zero_page() -> AuthPage
-    AuthPage { seq: 0, grant: 0, count: 0, caps: [AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }; STORE_AUTH_CAPS] }
+    let no_cap = AuthCap { rights: 0, root_len: 0, root: [0; STORE_AUTH_ROOT_MAX] }
+    AuthPage { seq: NEVER_READ, grant: 0, count: 0, caps: [no_cap; STORE_AUTH_CAPS] }
 
 fn cap_allows(cap: @AuthCap, path: StrView, rights: u32) -> bool
     if (cap.rights & rights) != rights or cap.root_len as u64 > STORE_AUTH_ROOT_MAX
@@ -67,20 +101,3 @@ pub fn root_holds(root: StrView, path: StrView) -> bool
     if root.len == 1
         return true
     path.len == root.len or path.get(root.len) == '/'
-
-# The page at `page` as it stood between two equal, even reads of its
-# sequence counter: the kernel writes the counter odd, then the page, then
-# the counter even, with a fence between each. None when no such read came
-# in AUTH_READ_TRIES: the caller treats that as no authority.
-#
-# standard-exempt: raw-ptr-param: the kernel-written page, mapped into the service
-pub fn authority_read(page: *AuthPage) -> Option<Authority>
-    for _ in 0..AUTH_READ_TRIES
-        let before: u64 = atomic_load(@page.seq)
-        if (before & 1) == 0
-            fence()
-            let copy: AuthPage = *page
-            fence()
-            if atomic_load(@page.seq) == before
-                return Some(Authority { page: copy })
-    None
