@@ -11,8 +11,8 @@ import ritzlib.strview { StrView }
 import ritzlib.sys { DT_DIR }
 import trace_abi.report { syscall_label }
 import tracetools.forwards {
-    Bucket, CallRead, CpuRead, KindCount, OverSite, TimeRead, buckets_of_text, kinds_of_text,
-    over_of_text, time_of_text
+    Bucket, CallRead, CpuRead, KindCount, OverSite, TimeRead, buckets_of_text, buckets_over_budget,
+    kinds_of_text, over_of_text, sites_over_budget, time_of_text
 }
 
 # Where the kernel serves its per-syscall and per-CPU counters.
@@ -20,6 +20,10 @@ pub const SYSCALL_ROOT: StrView = "/sys/syscall"
 pub const CPU_ROOT: StrView = "/sys/cpu"
 const AFTER_FLAG: StrView = "--after"
 const OUT_FLAG: StrView = "--out"
+
+# How often stretch_read reads a CPU's pair of files before it gives up. A
+# retry is needed only when a stretch over budget ends during the last try.
+const PAIR_TRIES: i64 = 16
 
 # The numeric directory names under `root`, ascending whatever order the
 # directory lists them in, so a caller's first CPU is CPU 0; none when it
@@ -80,18 +84,67 @@ pub fn call_reads(root: StrView) -> Vec<CallRead>
             None => pass
     out
 
+# One CPU's counter files. A read may find the counters moved on since the
+# last.
+pub trait CpuFiles
+    # The file `leaf`'s text, or None when it can't be read.
+    fn text(self: @&Self, leaf: StrView) -> Option<String>
+
+# CPU `cpu`'s directory under `root`.
+struct CpuDir
+    root: StrView
+    cpu: i64
+
+impl CpuFiles for CpuDir
+    fn text(self: @&CpuDir, leaf: StrView) -> Option<String>
+        leaf_text(self.root, self.cpu, leaf)
+
+# A CPU's stretches at one read: by duration bucket, and those over budget by
+# site.
+pub struct StretchRead
+    buckets: Vec<Bucket>
+    over: Vec<OverSite>
+
+# The buckets now, none without the file; None when it does not parse.
+fn buckets_now<F: CpuFiles>(files: @&F) -> Option<Vec<Bucket>>
+    match files.text("stretches")
+        Some(text) => buckets_of_text(text.as_view())
+        None => Some(vec_new<Bucket>())
+
+# The sites over budget now, none without the file; None when it does not
+# parse.
+fn over_now<F: CpuFiles>(files: @&F) -> Option<Vec<OverSite>>
+    match files.text("over_budget")
+        Some(text) => over_of_text(text.as_view())
+        None => Some(vec_new<OverSite>())
+
+# The CPU's buckets and sites from one moment, so that both count the same
+# stretches over budget; None when a file does not parse. They are two files,
+# and a stretch can end between them: the pair is good when no bucket over
+# budget moved while the sites were read and every stretch has its site's
+# row. The totals alone would not do, as a stretch ending in between makes up
+# for a lost row. A pair still unmatched after PAIR_TRIES is returned as it
+# was read, for the caller's own check to refuse.
+pub fn stretch_read<F: CpuFiles>(files: @&F) -> Option<StretchRead>
+    var buckets: Vec<Bucket> = buckets_now(files)?
+    for _ in 1..PAIR_TRIES
+        let over: Vec<OverSite> = over_now(files)?
+        let after: Vec<Bucket> = buckets_now(files)?
+        let held: i64 = buckets_over_budget(@buckets)
+        if buckets_over_budget(@after) == held and sites_over_budget(@over) == held
+            return Some(StretchRead { buckets: buckets, over: over })
+        buckets = after
+    let over_last: Vec<OverSite> = over_now(files)?
+    Some(StretchRead { buckets: buckets, over: over_last })
+
 # One CPU's counters now, or None when a file can't be read.
 fn cpu_read(root: StrView, cpu: i64) -> Option<CpuRead>
     let busy: i64 = leaf_number(root, cpu, "busy_ns")?
     let idle: i64 = leaf_number(root, cpu, "idle_ns")?
     let steal: i64 = leaf_number(root, cpu, "steal_ns")?
     let forwards: i64 = leaf_number(root, cpu, "forwards")?
-    let buckets: Vec<Bucket> = match leaf_text(root, cpu, "stretches")
-        Some(text) => buckets_of_text(text.as_view())?
-        None => vec_new<Bucket>()
-    let over: Vec<OverSite> = match leaf_text(root, cpu, "over_budget")
-        Some(text) => over_of_text(text.as_view())?
-        None => vec_new<OverSite>()
+    var files = CpuDir { root: root, cpu: cpu }
+    let held: StretchRead = stretch_read(@&files)?
     let kinds: Vec<KindCount> = match leaf_text(root, cpu, "forward_kinds")
         Some(text) => kinds_of_text(text.as_view())?
         None => vec_new<KindCount>()
@@ -100,7 +153,7 @@ fn cpu_read(root: StrView, cpu: i64) -> Option<CpuRead>
         None => TimeRead.empty()
     Some(CpuRead {
         cpu: cpu, busy_ns: busy, idle_ns: idle, steal_ns: steal, forwards: forwards,
-        buckets: buckets, over: over, kinds: kinds, time: time
+        buckets: held.buckets, over: held.over, kinds: kinds, time: time
     })
 
 # Every CPU's counters now, under `root` (CPU_ROOT); a CPU missing a

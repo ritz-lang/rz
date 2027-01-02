@@ -323,6 +323,9 @@ each CPU past the budget in the window, how often, and the longest since
 boot. A stretch whose interrupt handlers took more than half of it is under
 the longest handler's `vector:<n>`, not the call it landed in. The
 since-boot longest of a CPU (`/sys/cpu/<n>/stretch`) is not in the report.
+Both files are read from one moment, again while a stretch over budget ends
+between them, so a CPU's sites add up to its `over_budget`; if they don't,
+either a row was lost or the CPU never settled in 16 tries.
 Under `KINDS`, the forwarded Reads, Writes and Closes by fd kind and the
 forwarded Opens by branch, each with its share of its call, then the
 opens counted by branch against the Open and Openat forward counters.

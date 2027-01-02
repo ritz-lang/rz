@@ -3,12 +3,12 @@
 import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import trace_abi.report { syscall_label }
 import tracetools.counters
-import tracetools.forwards { CallRead, CpuRead }
+import tracetools.forwards { CallRead, CpuRead, buckets_over_budget, sites_over_budget }
 
 # `<root>/<id>/<leaf>` holding `text`, its directory made first.
 fn put_leaf(root: StrView, id: StrView, leaf: StrView, text: StrView)
@@ -88,6 +88,84 @@ fn test_call_and_cpu_reads_of_a_counter_tree() -> i32
     assert cpus[0].buckets[1].from_ns == 100000 and cpus[0].buckets[1].count == 1
     assert cpus[0].buckets[0].site.as_view().eq("syscall:0")
     assert cpus[1].cpu == 2 and cpus[1].buckets.len() == 0, "no stretches file, no buckets"
+    0
+
+# A CPU whose stretches over budget go on ending while its files are read.
+# It starts with 10 counted; one more ends just before each of the reads
+# `first` to `last`, counting from 1.
+struct BusyCpu
+    reads: i64
+    ended: i64
+    first: i64
+    last: i64
+    lost: i64           # stretches the kernel never gave a site's row
+    row_due: i64        # the read by which the newest one has its row
+
+impl BusyCpu
+    fn new(first: i64, last: i64) -> BusyCpu
+        BusyCpu { reads: 0, ended: 10, first: first, last: last, lost: 0, row_due: 0 }
+
+impl CpuFiles for BusyCpu
+    fn text(self: @&BusyCpu, leaf: StrView) -> Option<String>
+        self.reads += 1
+        if self.first <= self.reads <= self.last
+            self.ended += 1
+        var out: String = string_new()
+        if leaf.eq("stretches")
+            out.push_str("from_ns=0 count=500 site=kernel\n")
+            format_into(@&out, "from_ns=100000 count={self.ended} site=syscall:0\n")
+            return Some(out)
+        let late: i64 = if self.reads < self.row_due then 1 else 0
+        let rows: i64 = self.ended - self.lost - late
+        format_into(@&out, "site=syscall:0 count={rows} longest_ns=200000\n")
+        Some(out)
+
+# The over-budget stretches `cpu` reads by bucket less those by site: 0 for
+# two readings of one moment.
+[[test_helper]]
+fn unmatched(cpu: @&BusyCpu) -> i64
+    match stretch_read(cpu)
+        Some(r) => buckets_over_budget(@r.buckets) - sites_over_budget(@r.over)
+        None =>
+            assert false, "both files parse"
+            0
+
+[[test]]
+fn test_stretch_read_takes_both_files_from_one_moment() -> i32
+    var between = BusyCpu.new(2, 2)
+    assert unmatched(@&between) == 0, "one ends between the two files"
+    var burst = BusyCpu.new(2, 7)
+    assert unmatched(@&burst) == 0, "one ends before each of six reads"
+    var quiet = BusyCpu.new(0, 0)
+    assert unmatched(@&quiet) == 0, "none ends"
+    assert quiet.reads == 3, "nothing to read again"
+    0
+
+# The kernel counts a stretch's bucket first and its site after.
+[[test]]
+fn test_stretch_read_waits_for_a_row_counted_after_its_bucket() -> i32
+    var cpu = BusyCpu.new(0, 0)
+    cpu.row_due = 4
+    assert unmatched(@&cpu) == 0, "the row is there at the second look"
+    0
+
+# A stretch ending between the files hides a lost one from a reader that
+# only compares the two totals.
+[[test]]
+fn test_stretch_read_still_shows_a_lost_row() -> i32
+    var steady = BusyCpu.new(0, 0)
+    steady.lost = 1
+    assert unmatched(@&steady) == 1, "lost, with none ending"
+    var masked = BusyCpu.new(2, 2)
+    masked.lost = 1
+    assert unmatched(@&masked) == 1, "lost, with one ending between the files"
+    0
+
+[[test]]
+fn test_stretch_read_gives_up_on_a_cpu_that_never_settles() -> i32
+    var cpu = BusyCpu.new(1, 1000000)
+    assert unmatched(@&cpu) != 0, "no two of its readings match"
+    assert cpu.reads < 100, "after a bounded number of reads"
     0
 
 # Whole numbers above 0 only.
