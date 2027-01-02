@@ -19,11 +19,51 @@ import ast_type_syntax   # mangled_ref_prefix
 import emitter_core
 import emitter_types     # find_call_fn, resolve_member_chain_field, unit_enum_expr_name
 import emitter_decl      # try_operand_carrier, try_method_carrier
+import ref_check { ref_ty_of, ref_is_pointer }
+import check_state { RefTy }
 import text_bridge       # no_name / unnamed
 
 # true when the local holds a pointer (`*T`, `**T`), not a value.
 fn resolve_local_is_ptr(loc: *LocalVar) -> bool
     lv_var_type(loc) == TypeKind.Ptr or lv_var_type(loc) == TypeKind.PtrPtr
+
+# What the pointer or reference `e` points at, a struct or an enum, and `e`'s
+# own kind: Ptr, Ref or MutRef.  no_named_kind() when `e` is none.
+fn pointer_to(s: @&EmitterState, e: *Expr) -> NamedKind
+    let elem: NamedKind = index_through_pointee(s, e)
+    if not unnamed(elem.name)
+        return elem
+    let t: RefTy = match ref_ty_of(s, e)
+        Some(found) => found
+        None => return no_named_kind()
+    if not ref_is_pointer(t.kind) or t.pointee != TypeKind.Struct
+        return no_named_kind()
+    # lower_ref_fields leaves a reference field a `*T`.
+    var kind: TypeKind = t.kind
+    match member_field_def(s, e)
+        Some(f) =>
+            if f.field_mut_ref
+                kind = TypeKind.MutRef
+            else if f.field_shared_ref
+                kind = TypeKind.Ref
+        None => pass
+    NamedKind { kind: kind, name: t.name }
+
+# The enum the pointer or reference `e` is to: `Option$P` for a field
+# `o: @&Option<P>`.  no_name() for a pointer to anything else.
+fn pointee_enum(s: @&EmitterState, e: *Expr) -> StrView
+    let name: StrView = pointer_to(s, e).name
+    if is_tagged_enum_type(name) or is_user_enum_name(s.sym.mono.pctx, name) then name else no_name()
+
+# The enum `e`, a field, element or call that is an `@E` or `@&E`, refers to;
+# no_name() for a raw pointer, which has to be dereferenced, and for a name,
+# which resolve_scrutinee_enum answers.
+pub fn referent_enum(s: @&EmitterState, e: *Expr) -> StrView
+    match e.kind
+        ExprKind.Member | ExprKind.Index | ExprKind.Call | ExprKind.Method =>
+            let kind: TypeKind = pointer_to(s, e).kind
+            if kind == TypeKind.Ref or kind == TypeKind.MutRef then pointee_enum(s, e) else no_name()
+        _ => no_name()
 
 # Resolve the scrutinee's enum struct type name by peeking at the AST:
 #   * ExprKind.Ident   -> local's recorded struct type
@@ -79,6 +119,9 @@ pub fn resolve_scrutinee_enum(s: @&EmitterState, scr: *Expr) -> Option<StrView>
                                         return Some(lt)
                                 return None
                         None => pass
+                let held: StrView = pointee_enum(s, opnd)
+                if not unnamed(held)
+                    return Some(held)
                 let inner: Option<StrView> = resolve_scrutinee_enum(s, scr.operand)
                 if inner.is_some()
                     return inner

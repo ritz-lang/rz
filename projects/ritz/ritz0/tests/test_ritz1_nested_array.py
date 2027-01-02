@@ -23,15 +23,12 @@ from pathlib import Path
 import pytest
 import test_ir
 
-import fast_link
-
 from ritz0_inproc import run_ritz0
 from conftest import plain_globals
+from test_table_rows import assert_runs
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
-# Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
-RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 EXPECTED = 42
 
@@ -1569,45 +1566,11 @@ def _compile(compiler: str, tmp_path: Path, name: str, program: str):
     return proc, ll
 
 
-def _run(compiler: str, tmp_path: Path, name: str, program: str) -> int:
-    """Compile `program` with `compiler`, link it, run it, return the exit code."""
-    comp, ll = _compile(compiler, tmp_path, name, program)
-    assert comp.returncode == 0 and ll.exists(), (
-        f"{compiler} failed to compile {name}:\n"
-        f"{comp.stdout[-2000:]}\n{comp.stderr[-2000:]}"
-    )
-    exe = tmp_path / f"{name}_{compiler}"
-    link_cmd = ["clang", str(ll), "-o", str(exe), "-nostdlib"]
-    if compiler == "ritz1_bootstrap":
-        link_cmd.insert(1, str(RITZ_START))
-    link = fast_link.clang(link_cmd, cwd=tmp_path, capture_output=True, text=True)
-    assert link.returncode == 0, (
-        f"{compiler} emitted IR that would not link ({name}):\n{link.stderr[-2000:]}"
-    )
-    return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
-
-
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(RUNNABLE))
-def test_ritz0_is_the_oracle(tmp_path, name):
-    """The reference answer. If this changes, the oracle moved, not ritz1."""
-    assert _run("ritz0", tmp_path, name, RUNNABLE[name]) == EXPECTED
-
-
-# ritz1 gaps against the oracle, as strict xfails: the room that closes one
-# flips it.
-RITZ1_GAPS: dict[str, int] = {}
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("name", [
-    pytest.param(n, marks=[pytest.mark.xfail(
-        strict=True, reason=f"AGAST #{RITZ1_GAPS[n]}: ritz1 does not do this yet")]
-        if n in RITZ1_GAPS else [])
-    for n in sorted(RUNNABLE)])
-def test_ritz1_nested_array(ritz1_bin, tmp_path, name):
-    """ritz1 must agree with ritz0 on every multi-dimensional array program."""
-    assert _run("ritz1_bootstrap", tmp_path, name, RUNNABLE[name]) == EXPECTED
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap"])
+def test_nested_array_programs(ritz1_bin, tmp_path, compiler):
+    """ritz0 is the oracle: if its answer changes, it moved, not ritz1."""
+    assert_runs(compiler, tmp_path, {name: (program, EXPECTED) for name, program in RUNNABLE.items()})
 
 
 # Every multi-dimensional array use ritz1 does NOT lower must be a compile
