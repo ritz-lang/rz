@@ -1319,6 +1319,37 @@ static void test_proc_maps_goes_on_at_a_row(void) {
     sys2(SYS_munmap, high, 4096);
 }
 
+/* A thread's children, a byte a read, are those one read gives. */
+static void test_proc_children_in_pieces(void) {
+    char whole[64];
+    char got[64];
+    i64 children[2];
+    int go[2];
+    sys1(SYS_pipe, go);
+    for (int i = 0; i < 2; i++) {
+        children[i] = sys0(SYS_fork);
+        if (children[i] == 0) {
+            sys1(SYS_close, go[1]);
+            sys3(SYS_read, go[0], got, 1);
+            sys1(SYS_exit, 0);
+        }
+    }
+    i64 fd = sys2(SYS_open, "/proc/thread-self/children", 0);
+    i64 n = sys3(SYS_read, fd, whole, sizeof(whole) - 1);
+    whole[n > 0 ? n : 0] = 0;
+    sys3(SYS_lseek, fd, 0, 0);
+    i64 pieces = read_pieces(fd, got, 0, sizeof(got), 1);
+    check("children a byte at a time are those of one read",
+          n >= 4 && pieces == n && has(got, pieces, whole), pieces);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, go[1]);
+    sys1(SYS_close, go[0]);
+    int status;
+    for (int i = 0; i < 2; i++) {
+        sys4(SYS_wait4, children[i], &status, 0, 0);
+    }
+}
+
 static void test_limits(void) {
     u64 lim[2] = {0, 0};
     i64 r = sys2(SYS_getrlimit, 7, lim);
@@ -1329,6 +1360,7 @@ static void test_limits(void) {
     test_proc_text_ends_once();
     test_proc_text_is_one_snapshot();
     test_proc_maps_goes_on_at_a_row();
+    test_proc_children_in_pieces();
     u64 cpus = 0;
     r = sys3(SYS_sched_getaffinity, 0, 8, &cpus);
     check("sched_getaffinity", r == 8 && cpus == 1, r);
