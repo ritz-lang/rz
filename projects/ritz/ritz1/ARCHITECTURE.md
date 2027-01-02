@@ -249,6 +249,8 @@ an entry here, and every entry names a module that exists (`--check`).
 | `addr_deref` | Makes each `*(@q)` / `*(@&q)` of a pointer or reference `q` the node `q`, once every check has run, so the emitter types it by the binding, field or element that holds it. `sema_type.through_addr_deref` is the rule; Sema's typers read through it. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
+| `operator_trait` | The traits an operator on a struct goes through: `Add`, `Sub`, `Mul`, `Neg` and their methods (§7.13). |
+| `operator_call` | An operator on a struct rewritten into the method call it means, and what an operator impl may say (§7.13). |
 | `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548), nor is an enum, which `==` / `!=` compares only with its own. |
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
 | `pointer_sum` | Makes each `i + p` the node `p + i`, before any check reads its statement, so typing, stride and load all read the pointer off the left operand. `Expr.right_first` keeps the source's evaluation order; what follows moves, borrows or emission reads the operands through `Expr.first_operand` / `second_operand`. |
@@ -429,6 +431,13 @@ empty. A note that belongs to a move goes on that check's own entry.
   first arm's sign (§7.5), and so does a value read out of it. `sema_walk`
   notes the shape on the merge; `emitter_dispatch` cuts the merged i64 to it,
   and an operator, a cast or an untyped `let` over the merge reads the note.
+
+- `operator_call` — `a + b`, `a - b`, `a * b` and `-a` on a struct that
+  implements `Add`, `Sub`, `Mul` or `Neg` (§7.13, `operator_trait`) become
+  `a.add(@b)` and so on, in place, as the walk reaches the statement. Later
+  checks and the emitter read a method call; `Expr.op` keeps the operator for
+  the few that care. It also judges the impls' signatures. ritz0's twins are
+  `operator_calls.py` and `operator_rules.py`.
 
 - `own_check` — the move check (§13, #2158), on Sema since #3507: a use
   of a moved value, a move out of a reference, an array element or a global,

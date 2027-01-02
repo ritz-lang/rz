@@ -845,3 +845,16 @@ class TypeQueriesMixin:
                 return payload
 
         return rast.NamedType(expr.span, 'unknown', [])
+
+    def _mangled_buffer_element(self, name: str) -> Optional[rast.Type]:
+        """T for a monomorphized `Vec$T` or `Span$T`: what its buffer field
+        (`data`, `ptr`) points at. Without it `p[i]` on a `@Vec$M` typed as the
+        Vec, so `p[i].m()` missed M's methods and their receiver check (#2443)."""
+        buffer = {'Vec': 'data', 'Span': 'ptr'}.get(name.split('$', 1)[0])
+        info = self.structs.get(name) if '$' in name else None
+        if buffer is None or info is None:
+            return None
+        for field_name, field_type in info.fields:
+            if field_name == buffer and isinstance(field_type, rast.PtrType):
+                return field_type.inner
+        return None

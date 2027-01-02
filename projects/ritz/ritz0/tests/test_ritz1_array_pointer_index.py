@@ -34,6 +34,7 @@ import pytest
 
 import array_rules
 import ref_rules
+from operator_rules import struct_operand
 import test_table_rows as table_rows
 from test_borrow_param_ref_field import _compile, _run
 from test_ref_into_value import _batch_build, _batch_compile
@@ -632,7 +633,7 @@ def _whole_struct_words(name, program):
     if name.startswith("returned"):
         return _struct_as_integer(name, program).message
     if name.startswith("added"):
-        return "`+` on struct `S`: a struct is not an integer (read one of its fields)"
+        return struct_operand("+", "S")
     if name.startswith("let_integer"):
         return "`n` is declared `i64` but its initialiser has type `S`"
     if name.startswith("assigned"):

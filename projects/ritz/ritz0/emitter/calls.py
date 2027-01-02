@@ -23,6 +23,7 @@ byte-identical; the corpus replay against an origin/main worktree is the
 evidence for that.
 """
 
+import copy
 from typing import Optional
 
 from llvmlite import ir
@@ -572,6 +573,12 @@ class CallEmitter:
             fn = self._receiver_method_def(expr)
             self._deref_use_now = (f"method:{expr.method}" if fn is not None
                                    and self._mutates_self(fn) else "read")
+        if expr.operator is not None and isinstance(expr.expr, (rast.Field, rast.Index)):
+            # An operand is lent (§7.13): `*@a` takes its place once, where the
+            # receiver's two reads below would call an `index` or `deref` twice.
+            span = expr.expr.span
+            expr = copy.copy(expr)
+            expr.expr = rast.UnaryOp(span, '*', rast.UnaryOp(span, '@', expr.expr))
         try:
             return self._dispatch_method_call(expr)
         finally:

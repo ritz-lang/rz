@@ -24,6 +24,7 @@ import bool_rules
 from builtin_types import PRIMITIVES
 import float_rules
 import future_rules
+from operator_calls import OperatorTypes
 import ref_rules
 import ritz_ast as rast
 from instance_site import add_notes
@@ -99,7 +100,7 @@ class EnumInfo:
     type_params: List[str] = field(default_factory=list)
 
 
-class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
+class TypeChecker(OperatorTypes, SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
     """
     Semantic type checker for Ritz.
 
@@ -208,6 +209,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # parameters in scope ({"F": ["Files"]}): `f.list(n)` on an `f: @&F`
         # is typed from `Files.list`.
         self.trait_methods: Dict[str, Dict[str, rast.TraitMethodSig]] = {}
+        # (type name, trait) of each `impl Add`, `Sub`, `Mul` and `Neg` (§7.13).
+        self.operator_impls: Set[Tuple[str, str]] = set()
         self.current_bounds: Dict[str, List[str]] = {}
 
     def check(self, module: rast.Module, emits_body=None) -> List[TypeError]:
@@ -270,6 +273,7 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         # Also collect impl block methods
         for item in module.items:
             if isinstance(item, rast.ImplBlock):
+                self._register_operator_impl(item)
                 # Register methods
                 for method in item.methods:
                     self._register_method(item, method)
@@ -687,8 +691,8 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
         elif isinstance(expr, rast.ArrayLit):
             if not expr.elements:
                 return rast.ArrayType(expr.span, 0, rast.NamedType(expr.span, 'unknown', []))
-            elem_type = self._infer_type(expr.elements[0])
-            return rast.ArrayType(expr.span, len(expr.elements), elem_type)
+            elem_types = [self._infer_type(elem) for elem in expr.elements]
+            return rast.ArrayType(expr.span, len(expr.elements), elem_types[0])
 
         elif isinstance(expr, rast.ArrayFill):
             elem_type = self._infer_type(expr.value)
@@ -785,6 +789,10 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                                      f"`{self._type_str(side)}` isn't one", expr.span)
                     return side
 
+        operator = self._operator_type(expr, left_type, right_type)
+        if operator is not None:
+            return operator
+
         # Arithmetic operators
         if expr.op in ('+', '-', '*', '/', '%'):
             # Pointer difference, LANGUAGE_SPEC §7.1: `q - p` on two
@@ -848,6 +856,9 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             operand_type = self._infer_type(expr.operand)
 
         if expr.op == '-':
+            negated = self._negation_type(expr, operand_type)
+            if negated is not None:
+                return negated
             if not self._is_numeric_or_opaque(operand_type):
                 self._error(f"negation requires numeric type, got {self._type_str(operand_type)}",
                           expr.operand.span)
@@ -1725,6 +1736,9 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
                     return named.args[0]
                 if named.name == 'String' and not named.args:
                     return rast.NamedType(named.span, 'u8', [])
+                index = self.functions.get(f"{named.name}_index")
+                if index is not None and index.ret_type is not None:
+                    return self._strip_indirection(self._method_ret(index, named, True))
             held = self._mangled_buffer_element(named.name) if isinstance(named, rast.NamedType) else None
             if held is not None:
                 return held
@@ -1755,19 +1769,6 @@ class TypeChecker(SlotInferMixin, RefChecksMixin, TypeQueriesMixin):
             if index is not None and index.ret_type is not None:
                 return self._strip_indirection(index.ret_type)
         return pointer.inner
-
-    def _mangled_buffer_element(self, name: str) -> Optional[rast.Type]:
-        """T for a monomorphized `Vec$T` or `Span$T`: what its buffer field
-        (`data`, `ptr`) points at. Without it `p[i]` on a `@Vec$M` typed as the
-        Vec, so `p[i].m()` missed M's methods and their receiver check (#2443)."""
-        buffer = {'Vec': 'data', 'Span': 'ptr'}.get(name.split('$', 1)[0])
-        info = self.structs.get(name) if '$' in name else None
-        if buffer is None or info is None:
-            return None
-        for field_name, field_type in info.fields:
-            if field_name == buffer and isinstance(field_type, rast.PtrType):
-                return field_type.inner
-        return None
 
     def _check_struct_lit(self, expr: rast.StructLit) -> rast.Type:
         """Type check struct literal."""

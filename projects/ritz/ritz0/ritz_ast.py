@@ -374,6 +374,19 @@ class BinOp(Expr):
     shares_left: bool = False
 
 
+def compound_read(stmt: 'AssignStmt') -> Optional[Expr]:
+    """The `x` that `x op= v` reads, once it's `x = x op v` or, on a struct,
+    `x = x.add(@v)` (§7.13); None for a plain assignment."""
+    value = stmt.value
+    if stmt.op is None:
+        return None
+    if isinstance(value, BinOp):
+        return value.left
+    if isinstance(value, MethodCall) and value.operator is not None:
+        return value.expr
+    return None
+
+
 def next_chain_link(node: BinOp) -> Optional[BinOp]:
     """The link after `node.left` when `node` is the `and` of a comparison
     chain; None for any other operator."""
@@ -459,6 +472,9 @@ class MethodCall(Expr):
     args: List[Expr]
     name_span: Optional[Span] = None
     bare_carrier: bool = False
+    # The operator this call was written as, on a struct (§7.13): `a + b` is
+    # `a.add(@b)` with `operator='+'`.
+    operator: Optional[str] = None
 
 
 @dataclass

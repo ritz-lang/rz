@@ -686,6 +686,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
         if ty is None or (isinstance(ty, rast.NamedType) and ty.name == 'unknown'):
             return None
         if self._instance_subst is not None:
+            if isinstance(node, rast.BinOp) and node.op == '*' \
+                    and getattr(self._type_of(expr.left), 'name', None) in self.struct_defs:
+                return None     # the instance's `impl Mul` chooses it (§7.13)
             ty = self._instance_subst.apply(ty)
         # An alias is transparent: `g: X` with `type X = P<i64>` is a P<i64>,
         # so its methods are wanted as that instance's.
@@ -1530,7 +1533,7 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
                                    recv,
                                    expr.method,
                                    [self._specialize_expr(arg, subst) for arg in expr.args],
-                                   expr.name_span, expr.bare_carrier)
+                                   expr.name_span, expr.bare_carrier, expr.operator)
         elif isinstance(expr, rast.If):
             return rast.If(expr.span,
                           self._specialize_expr(expr.cond, subst),

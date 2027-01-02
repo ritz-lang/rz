@@ -34,6 +34,7 @@ from builtin_types import (BUILTIN_TYPES, PRIMITIVES, is_builtin_target,
 import index_rules
 import interp_spec
 import deref_rules
+import operator_rules
 import ref_rules
 import let_rules
 import bool_rules
@@ -146,31 +147,6 @@ def lent_root(expr: rast.Expr) -> Optional[rast.Expr]:
     """The temporary an `@expr` argument lends: temp_root's, or the literal
     `expr` is."""
     return expr if isinstance(expr, LITERAL_TEMPS) else temp_root(expr)
-
-
-def _render_lent(expr: rast.Expr) -> str:
-    """`expr` as written, for naming a lent argument (`@make(5)`, AGAST
-    #3215). Names, integers, calls, fields, elements and `@` / `@&` print
-    as themselves, anything else as `..`. ritz1's diag_eprint_lent agrees."""
-    if isinstance(expr, rast.Ident):
-        return expr.name
-    if isinstance(expr, rast.IntLit):
-        return str(expr.value)
-    if isinstance(expr, rast.UnaryOp) and expr.op in ('@', '@&', '&', '&mut'):
-        op = {'&': '@', '&mut': '@&'}.get(expr.op, expr.op)
-        return op + _render_lent(expr.operand)
-    if isinstance(expr, rast.Call):
-        return f"{_render_lent(expr.func)}({', '.join(_render_lent(a) for a in expr.args)})"
-    if isinstance(expr, rast.MethodCall):
-        args = ', '.join(_render_lent(a) for a in expr.args)
-        return f"{_render_lent(expr.expr)}.{expr.method}({args})"
-    if isinstance(expr, rast.Field):
-        return f"{_render_lent(expr.expr)}.{expr.field}"
-    if isinstance(expr, rast.Index):
-        return f"{_render_lent(expr.expr)}[{_render_lent(expr.index)}]"
-    if isinstance(expr, rast.StructLit):
-        return f"{expr.name} {{ .. }}"
-    return ".."
 
 
 def span_empty_needs_slot(method: str) -> str:
@@ -7701,8 +7677,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         outer = self._evaluated_once
         self._evaluated_once = dict(outer)
         try:
-            read = stmt.value.left if isinstance(stmt.value, rast.BinOp) else None
-            self._evaluate_compound_place(stmt.target, read)
+            self._evaluate_compound_place(stmt.target, rast.compound_read(stmt))
             return self._emit_stmt_inner(stmt)
         finally:
             self._evaluated_once = outer
@@ -10908,17 +10883,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if self._struct_index_base(target) is None:
             return False
         value = stmt.value
-        if stmt.op is not None and isinstance(value, rast.BinOp):
+        if rast.compound_read(stmt) is not None:
             place = self._struct_index(target, "m[k] op= x")
-            ptr = self._emit_expr(place.operand)
-            outer = self._evaluated_once
-            self._evaluated_once = dict(outer)
-            try:
-                self._evaluated_once[id(value.left)] = self.builder.load(ptr)
-                val = self._emit_expr(value)
-            finally:
-                self._evaluated_once = outer
-            self.builder.store(self._convert_type(val, ptr.type.pointee, value), ptr)
+            self._store_compound(stmt, self._emit_expr(place.operand), self._infer_ritz_type(place))
             return True
         name, _, _, traits = self._struct_index_base(target)
         refused = index_rules.message(traits, self._show_type(name), "assign")
@@ -11094,6 +11061,39 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             else:
                 return False
 
+    # The reference _store_compound binds: no source name has a `$`.
+    _COMPOUND_PLACE = '$place'
+
+    def _store_compound(self, stmt: rast.AssignStmt, ptr: ir.Value,
+                        place_type: Optional[rast.Type]) -> None:
+        """`x op= v` with x's place already evaluated, at `ptr`: the read and the
+        store share it.  A struct's operator (§7.13) is lent the place itself."""
+        value = stmt.value
+        outer = self._evaluated_once
+        self._evaluated_once = dict(outer)
+        name = self._COMPOUND_PLACE
+        outer_place = self.params.get(name), self.ritz_types.get(name)
+        try:
+            if isinstance(value, rast.MethodCall):
+                self.params[name] = (ptr, ptr.type)
+                self.ritz_types[name] = rast.RefType(stmt.span, place_type, mutable=True)
+                value = copy.copy(value)
+                value.expr = rast.UnaryOp(stmt.span, '*', rast.Ident(stmt.span, name))
+            else:
+                self._evaluated_once[id(value.left)] = self.builder.load(ptr)
+            val = self._emit_expr(value)
+        finally:
+            self._evaluated_once = outer
+            for table, was in zip((self.params, self.ritz_types), outer_place):
+                if was is None:
+                    table.pop(name, None)
+                else:
+                    table[name] = was
+        val = self._convert_type(val, ptr.type.pointee, value)
+        if place_type is not None:
+            self._drop_old_through_ref(ptr, place_type)
+        self.builder.store(val, ptr)
+
     def _emit_deref_assign(self, stmt) -> bool:
         """`s.f = v`, `s.f[i] = v`, `s.f.g = v` and their `op=` through
         `deref_mut` (§7.7). False when the target takes no step through `Deref`.
@@ -11104,7 +11104,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not isinstance(target, (rast.Field, rast.Index)) or not self._has_deref_step(target):
             return False
         value = stmt.value
-        compound = stmt.op is not None and isinstance(value, rast.BinOp)
+        compound = rast.compound_read(stmt) is not None
 
         def place():
             outer = self._deref_use_now
@@ -11115,20 +11115,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._deref_use_now = outer
 
         if compound:
-            ptr = place()
-            outer = self._evaluated_once
-            self._evaluated_once = dict(outer)
-            try:
-                self._evaluated_once[id(value.left)] = self.builder.load(ptr)
-                val = self._emit_expr(value)
-            finally:
-                self._evaluated_once = outer
-        else:
-            # The place (and its `deref_mut`), then `v`: LARB R61.
-            target_enum, target_slot = self._assign_target_types(stmt)
-            self._literal_into_slot(target_slot, value)
-            ptr = place()
-            val = self._emit_assign_value(stmt, target_enum, target_slot)
+            self._store_compound(stmt, place(), self._infer_ritz_type(target))
+            return True
+        # The place (and its `deref_mut`), then `v`: LARB R61.
+        target_enum, target_slot = self._assign_target_types(stmt)
+        self._literal_into_slot(target_slot, value)
+        ptr = place()
+        val = self._emit_assign_value(stmt, target_enum, target_slot)
         self.builder.store(self._convert_type(val, ptr.type.pointee, value), ptr)
         return True
 
@@ -12604,13 +12597,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         temporary: it drops as the call returns, so `id(@make(5)).id` would
         read a dropped value (Aaron's ruling on AGAST #3215). Refused at the
         first lent argument, even when the result points elsewhere."""
+        if getattr(call, 'operator', None) is not None:
+            return      # its result is owned (§7.13)
         if not self.move_types.holds_reference(self._infer_ritz_type(call)):
             return
         for arg in call.args:
             # `@mkp()` of a `*R` call is the place it points at: no temporary.
             if getattr(arg, 'lent_arg', False) and not isinstance(
                     self._infer_ritz_type(lent_root(arg.operand)), (rast.PtrType, rast.RefType)):
-                raise EmitError(ref_rules.lent_temp_escapes(_render_lent(arg)), arg.span)
+                raise EmitError(ref_rules.lent_temp_escapes(ref_rules.render_lent(arg)), arg.span)
 
     def _emit_lent_literal(self, lit: rast.Expr) -> ir.Value:
         """A literal lent to a call; one lent to a `[T]` slot is the `[N]T`
@@ -13419,7 +13414,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         operand = self._emit_expr(expr.operand)
         if expr.op in ('-', '~'):
-            self._reject_struct_value(expr.op, operand, expr.operand)
+            self._reject_struct_value(expr.op, operand, expr.operand, unary=True)
 
         if expr.op == '-':
             if operand.type == self.i1:
@@ -16703,7 +16698,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for val, side in ((left, expr.left), (right, expr.right)):
             self._reject_struct_value(expr.op, val, side)
 
-    def _reject_struct_value(self, op: str, val: ir.Value, side: rast.Expr) -> None:
+    def _reject_struct_value(self, op: str, val: ir.Value, side: rast.Expr,
+                             unary: bool = False) -> None:
         """`val`, the operand `side` of operator `op` (a binary one, or a
         unary `-` / `~`), when it is a struct or an enum: located at `side`."""
         if has_no_value(val) or not isinstance(val.type, ir.BaseStructType):
@@ -16714,8 +16710,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 f"`{op}` on enum `{entry[0]}`: an enum is not an integer "
                 f"(convert it with `as`)", self._value_span(side))
         raise EmitError(
-            f"`{op}` on struct `{self._struct_spelling(val, side)}`: "
-            f"{self.STRUCT_AS_INTEGER} (read one of its fields)",
+            operator_rules.struct_operand(op, self._struct_spelling(val, side), unary),
             self._value_span(side))
 
     def _reject_enum_assign(self, target: rast.Expr, val: ir.Value, span) -> None:

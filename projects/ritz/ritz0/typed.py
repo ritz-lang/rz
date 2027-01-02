@@ -96,6 +96,9 @@ class Typed:
         # an `await` and for the async call whose future it would drive.  The
         # table itself says `unknown` of both (EMITTER_READS on Call).
         self._awaited: Dict[Tuple[int, int], Tuple[object, rast.Expr, rast.Type]] = {}
+        # id(body) -> (body, id(expr) -> (expr, method, lends its right operand)):
+        # each operator on a struct, as the method it calls (§7.13).
+        self.operators: Dict[int, Tuple[rast.FnDef, Dict[int, Tuple[rast.Expr, str, bool]]]] = {}
         # Every type error the walk found, in order; `.slot` marks the slot
         # errors (TypeChecker._slot_error).
         self.errors: List = []
@@ -112,6 +115,13 @@ class Typed:
         body = within if within is not None else self._body
         self._types[id(expr)] = (expr, ty)
         self._in_body[(id(body), id(expr))] = (body, expr, ty)
+
+    def note_operator(self, expr: rast.Expr, method: str, lends: bool) -> None:
+        """`expr`, an operator on a struct, calls `method`, its right operand
+        lent when `lends`."""
+        if self._body is not None:
+            noted = self.operators.setdefault(id(self._body), (self._body, {}))[1]
+            noted[id(expr)] = (expr, method, lends)
 
     def note_awaited(self, expr: rast.Expr, ty: rast.Type) -> None:
         """`await` gives a `ty`: of `expr`, an `await`, or of the future

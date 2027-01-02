@@ -46,6 +46,8 @@ from value_cycles import check_value_cycles
 from trait_bounds import check_trait_args, check_unknown_bound_traits
 from reachability import check_reachable
 from no_effect import check_no_effect
+from operator_calls import lower_operators
+from operator_rules import check_operator_impls
 from move_checker import MoveChecker, OwnershipError
 from view_life import ViewLife
 from monomorph import infer_struct_lit_args, name_struct_lits
@@ -398,6 +400,7 @@ def _check_type_names(ctx: _Compile) -> bool:
     errors = check_unknown_type_names(ctx.module, ctx.module_names)
     errors += check_unknown_bound_traits(ctx.module)
     errors += check_trait_args(ctx.module)
+    errors += check_operator_impls(ctx.module)
     return _report(errors, "Error: ")
 
 
@@ -465,6 +468,13 @@ def _type(ctx: _Compile) -> bool:
     ctx.type_errors = list(ctx.module.typed.errors)
     return _report([err for err in ctx.type_errors if getattr(err, 'before_emit', False)],
                    "Type error: ")
+
+
+def _lower_operators(ctx: _Compile) -> bool:
+    """`a + b` on a struct -> `a.add(@b)` (LANGUAGE_SPEC §7.13), and the module
+    typed again.  After _check_no_effect, which refuses a discarded operator
+    and allows a discarded call."""
+    return not lower_operators(ctx.module) or _type(ctx)
 
 
 def _check_ownership(ctx: _Compile) -> bool:
@@ -667,6 +677,7 @@ PASSES = (
     _infer_struct_lit_args,
     _type,
     _check_no_effect,
+    _lower_operators,
     _check_ownership,
     _monomorph,
     _check_instances,

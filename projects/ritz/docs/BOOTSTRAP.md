@@ -50,7 +50,6 @@ unsafe blocks
 generics (except built-in Result/Option)
 iface
 method syntax (use fn Type_method(self: &Type) instead)
-operator overloading
 closures
 ```
 

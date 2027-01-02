@@ -25,9 +25,10 @@ from typing import Dict, Iterator, List, Optional, Tuple
 import ritz_ast as rast
 from monomorph_core import GenericInferError, TypeSubstitution, resolve_alias
 
-# Traits the compiler knows without a `trait` declaration (§7.8, §13.6).
+# Traits the compiler knows without a `trait` declaration (§7.8, §7.13, §13.6).
 COMPILER_TRAITS = frozenset((
-    "Drop", "Deref", "DerefMut", "Index", "IndexMut", "IndexSet", "Send", "Sync"))
+    "Drop", "Deref", "DerefMut", "Index", "IndexMut", "IndexSet", "Send", "Sync",
+    "Add", "Sub", "Mul", "Neg"))
 
 # The marker traits.  They have no methods: an impl says only that a value
 # may cross a thread boundary (`Send`) or be shared across one (`Sync`).

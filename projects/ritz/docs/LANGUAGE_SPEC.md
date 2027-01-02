@@ -4721,6 +4721,100 @@ fn main() -> i32
     0
 ```
 
+### 7.13 Operators on a Struct
+
+`+`, `-`, `*` and unary `-` work on a struct that implements the operator's trait
+(LARB R85). The compiler knows the four traits by name, as it knows `Index` (§7.8),
+and nothing declares them.
+
+| Written | Trait | The call it is |
+|---------|-------|----------------|
+| `a + b` | `Add` | `a.add(@b)` |
+| `a - b` | `Sub` | `a.sub(@b)` |
+| `a * b` | `Mul` | `a.mul(@b)`, or `a.mul(b)` when `b` is a number |
+| `-a` | `Neg` | `a.neg()` |
+
+```ritz
+struct Vec3
+    x: f32
+    y: f32
+    z: f32
+
+impl Add for Vec3
+    fn add(self: @Vec3, other: @Vec3) -> Vec3
+        Vec3 { x: self.x + other.x, y: self.y + other.y, z: self.z + other.z }
+
+impl Mul for Vec3
+    fn mul(self: @Vec3, k: f32) -> Vec3
+        Vec3 { x: self.x * k, y: self.y * k, z: self.z * k }
+
+impl Neg for Vec3
+    fn neg(self: @Vec3) -> Vec3
+        Vec3 { x: -self.x, y: -self.y, z: -self.z }
+
+fn main() -> i32
+    var at: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let speed: Vec3 = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    at += speed * 2.0
+    let back: Vec3 = at + -speed
+    (back.z - 3.0) as i32
+```
+
+- **The impl.** `Add`, `Sub` and `Neg` stay in one type: both operands and the
+  result are the struct. `Mul`'s impl chooses its right operand, a number or an `@`
+  of a struct, and its result, so a matrix can take a vector and give one. A type
+  has one impl of each trait, so one `Mul`. The impl has the one method in the table,
+  and only a struct of your own can have one: not an enum, a number, an array, a
+  `Vec`, `Span`, `String` or `StrView`.
+- **The left operand picks the impl, and nothing converts.** With the `Mul` above
+  `v * 2.0` is a `Vec3`, and `2.0 * v` is an error that says to write it.
+- **Operands are lent.** You write no `@`, and neither operand moves, so a move-only
+  struct is still yours after `a + b`. An operand is a value of the struct: read
+  through a reference with `*r + *s`. It can be a temporary, as `b * c` is in
+  `a + b * c`, which drops with the statement (§13.6). It can't be an `if`, whose
+  value has no place to lend: bind it first.
+- **The result is owned.** It can't be a reference, a view (§13.5), an `Option` or a
+  `Result`: a multiplication that can fail is a method that says so.
+- **`a += b` means `a = a + b`** with `a`'s place evaluated once, as on a number
+  (§4.2), and so do `-=` and `*=`. The value replaced drops. Through `IndexMut` or
+  `DerefMut` the place is one call of its method.
+- **Precedence and evaluation order don't change** (§7.1): `*` binds tighter than
+  `+`, each groups to the left, and the left operand is evaluated first.
+- **Nothing else is open to a struct**: not `/`, `%`, the bitwise operators, `==`,
+  `<` or the wrapping `+%`, `-%` and `*%`.
+- **It is all decided at compile time** (LARB R80). In a generic body the operator is
+  the instance's: `*a + *b` in `fn sum<T>(a: @T, b: @T)` is an `i32`'s addition or a
+  `Vec3`'s `add`. A bound `T: Add` is met by a struct with the impl. What a `T: Mul`
+  multiplies to is the instance's too, so give it a type where one is needed.
+
+```ritz expect-error="the `Mul` of `Meters` takes it on the left: write `m * 2.0`"
+struct Meters
+    n: f64
+
+impl Mul for Meters
+    fn mul(self: @Meters, k: f64) -> Meters
+        Meters { n: self.n * k }
+
+fn main() -> i32
+    let m: Meters = Meters { n: 1.5 }
+    let twice: Meters = 2.0 * m
+    0
+```
+
+```ritz expect-error="`+` on struct `Meters` takes `Meters` on its right, not `i64`"
+struct Meters
+    n: i64
+
+impl Add for Meters
+    fn add(self: @Meters, other: @Meters) -> Meters
+        Meters { n: self.n + other.n }
+
+fn main() -> i32
+    let m: Meters = Meters { n: 1 }
+    let more: Meters = m + 1
+    0
+```
+
 ---
 
 ## 8. Pattern Matching
