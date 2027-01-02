@@ -96,6 +96,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 # rzsh's prompt: the working directory ("~" under HOME, "?" when it can't be
 # read) then "> ", e.g. `/> `, `~> `, `~/src> `. The directory changes with
@@ -412,16 +413,15 @@ HOME_SESSION = [
      _only("?? seen")),
 ]
 
-SVCD_LOG = "svc logs svcd"
+# The manifests the image ships, which the svcd beside mode=shell supervises.
+SERVICES_DIR = Path(__file__).resolve().parents[2] / "indium" / "services"
 
 
-def services_step(count: int) -> tuple:
-    """The SESSION step for an image with `count` services: the svcd beside
-    mode=shell writes to its log, which svc reads, and not over the shell.
-    Each line of it starts with its time."""
-    return (SVCD_LOG, "svc logs reads what the services' svcd wrote",
-            lambda ls: any(line.endswith(f" [svcd] supervising {count} service(s)")
-                           for line in _listing(ls)))
+def _svcd_supervises_every_service(ls: list[str]) -> bool:
+    """svcd writes to its log, which svc reads, and not over the shell. Each
+    line of it starts with its time."""
+    count = len(list(SERVICES_DIR.glob("*.toml")))
+    return any(line.endswith(f" [svcd] supervising {count} service(s)") for line in _listing(ls))
 
 
 # (command, description, check(lines) -> bool[, prompt[, wait]]). Each
@@ -466,7 +466,7 @@ SESSION = [
      _table_has_forwards),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
-    services_step(5),
+    ("svc logs svcd", "svc logs reads what svcd wrote", _svcd_supervises_every_service),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
@@ -1573,13 +1573,11 @@ def strace_program_session(con: "Console", timeout: float) -> int:
     return fails
 
 
-def scripted_session(con: "Console", timeout: float, services: int = 5) -> int | None:
-    """The whole session but `exit`: SESSION on an image with `services`
-    services, then the process, terminal, paste and progress checks. The
-    number of failed checks; None when a SESSION command never came back to
-    its prompt."""
-    steps = [services_step(services) if step[0] == SVCD_LOG else step for step in SESSION]
-    fails, answered = play_steps(con, steps, timeout)
+def scripted_session(con: "Console", timeout: float) -> int | None:
+    """The whole session but `exit`: SESSION, then the process, terminal,
+    paste and progress checks. The number of failed checks; None when a
+    SESSION command never came back to its prompt."""
+    fails, answered = play_steps(con, SESSION, timeout)
     if not answered:
         return None
     fails += cmdline_session(con, timeout)

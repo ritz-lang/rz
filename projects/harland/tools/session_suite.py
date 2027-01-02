@@ -107,9 +107,7 @@ def network_up(guest: Guest) -> None:
 
 
 def play_shell(guest: Guest, _host: Host) -> None:
-    # The svcd beside mode=shell supervises the image's own services.
-    services = len(list((fixtures.PROJECTS / "indium/services").glob("*.toml")))
-    fails = shell_session.scripted_session(guest.con, guest.timeout, services=services)
+    fails = shell_session.scripted_session(guest.con, guest.timeout)
     if fails is None:
         raise NoPrompt("the session ended early")
     guest.failed += fails
