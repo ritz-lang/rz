@@ -1744,7 +1744,8 @@ what it has been shown not to do.
   leaf whose Edge copies differ from its items.
   `test/test_sec_freed_plaintext.ritz` unloads a dataset's key and searches
   the process's heap, freed memory too, for the bytes its log, inline files,
-  symbolic links, directories, drop box and grafts held.
+  symbolic links, directories, drop box and grafts held, and for the paths
+  its inodes and damaged ranges were named by.
 
 - **Handing a pool over.** `test/test_adopt.ritz` takes a pool with open
   unlinked files, an open snapshot, a truncating open's shadow and keyed

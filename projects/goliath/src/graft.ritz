@@ -22,8 +22,7 @@ import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.secret_bytes { SecretBytes }
-import ritzlib.span { span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.span { span_from_strview, span_from_vec }
 import ritzlib.strview { StrView, strview_from_bytes }
 import goliath.bucket { Entry, bucket_entries, bucket_with, entry_name }
 import goliath.damage { DAMAGE_KEY_INO_OFF, damage_key, is_damage_key }
@@ -103,7 +102,7 @@ struct Merge
 # A target entry a source entry of the same name replaces.
 struct Replaced
     dir: u64
-    name: Vec<u8>
+    name: SecretBytes
     child: Child
 
 # A graft worked out: which source inode becomes which target inode, and
@@ -137,6 +136,10 @@ fn entry_copy(e: @DirEntry) -> DirEntry
 
 fn name_of(bytes: @Vec<u8>) -> StrView
     strview_from_bytes(span_from_vec<u8>(bytes))
+
+# A name kept past its entry, zeroed when it goes.
+fn name_copy(name: StrView) -> SecretBytes
+    SecretBytes.copied(span_from_strview(name))
 
 # Every entry of directory `dir` of the selected dataset.
 fn all_entries<D: NodeStore + RootSink, A: Space>(
@@ -288,7 +291,8 @@ fn graft_merge_into<D: NodeStore + RootSink, A: Space, H: NameHash>(
                     let adds: Vec<DirEntry> = vec_new<DirEntry>()
                     plan.merges.push(Merge { from: e.ino, to: there.ino, adds: adds })
                     continue
-                plan.replaced.push(Replaced { dir: to, name: e.name.clone(), child: there })
+                let name: SecretBytes = name_copy(name_of(@e.name))
+                plan.replaced.push(Replaced { dir: to, name: name, child: there })
             None => pass
         plan.take(e.ino)
         plan.merges[m].adds.push(entry_copy(e))
@@ -319,7 +323,7 @@ pub fn graft_apply<D: NodeStore + RootSink, A: Space, H: NameHash>(
     via_txg<()>(g.select(plan.to_set))?
     for i in 0..plan.replaced.len()
         let r: @Replaced = @plan.replaced[i]
-        remove_entry(g, h, r.dir, name_of(@r.name), r.child, at)?
+        remove_entry(g, h, r.dir, r.name.view().as_strview(), r.child, at)?
     for i in 0..plan.moved.len()
         graft_move_object(plan, g, h, plan.moved[i])?
     for i in 0..plan.merges.len()
@@ -480,7 +484,7 @@ fn add_to_bucket<D: NodeStore + RootSink, A: Space>(
 # An entry `remove_entry` has still to remove.
 struct Doomed
     dir: u64
-    name: String
+    name: SecretBytes
     child: Child
 
 # Remove `child`, named `name` in `dir` of the selected dataset, and
@@ -495,21 +499,21 @@ fn remove_entry<D: NodeStore + RootSink, A: Space, H: NameHash>(
     at: Stamp,
 ) -> Result<(), GraftError>
     var work: Vec<Doomed> = vec_new<Doomed>()
-    work.push(Doomed { dir: dir, name: string_from(name), child: child })
+    work.push(Doomed { dir: dir, name: name_copy(name), child: child })
     while work.len() > 0
         let top: i64 = work.len() - 1
         let parent: u64 = work[top].dir
         let doomed: Child = work[top].child
         if not doomed.kind.is_directory()
-            via_dir<()>(dir_unlink(g, h, parent, work[top].name.as_view(), at))?
+            via_dir<()>(dir_unlink(g, h, parent, work[top].name.view().as_strview(), at))?
             work.remove_at(top)
         else
             let found: Vec<DirEntry> = all_entries(g, doomed.ino)?
             if found.len() == 0
-                via_dir<()>(dir_rmdir(g, h, parent, work[top].name.as_view(), at))?
+                via_dir<()>(dir_rmdir(g, h, parent, work[top].name.view().as_strview(), at))?
                 work.remove_at(top)
             for i in 0..found.len()
                 let below: Child = Child { ino: found[i].ino, kind: found[i].kind }
-                let named: String = string_from(name_of(@found[i].name))
+                let named: SecretBytes = name_copy(name_of(@found[i].name))
                 work.push(Doomed { dir: doomed.ino, name: named, child: below })
     Ok(())

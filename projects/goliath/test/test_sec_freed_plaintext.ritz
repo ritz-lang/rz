@@ -5,8 +5,10 @@
 import ritzlib.gvec { Vec }
 import ritzlib.result { Result }
 import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.string { String, string_with_cap }
 import ritzlib.strview { StrView, strview_from_bytes }
 import cryptosec.x25519 { X25519PublicKey }
+import goliath.damage { Damage, DamageWhy, damage_note }
 import goliath.drop_box { drop_create, drop_put, drop_collect }
 import goliath.file_data { file_create, file_write, symlink_read, symlink_write, inode_create }
 import goliath.file_records { FileError }
@@ -14,10 +16,13 @@ import goliath.graft { Graft, GraftError, graft_apply, graft_plan }
 import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.inode { InodeKind }
 import goliath.host_entropy { HostEntropy }
-import goliath.names { SipNames }
+import goliath.lost { InoRange }
+import goliath.names { NAME_MAX_LEN, SipNames }
 import goliath.record { RecordSize }
+import goliath.ref { Laddr }
+import goliath.secret_path { SecretPath }
 import goliath.share_item { DROP_PART_BYTES }
-import goliath.volume { MODE_DIR }
+import goliath.volume { LostNames, NameLimits, MODE_DIR }
 import test.support.file_volume { at, bytes_of, owner }
 import test.support.heap_scan { heap_holds_pattern, sealed_home }
 import test.support.homes { KEY_A, T2, Vol, held, key_of, ok }
@@ -27,6 +32,7 @@ const INO: u64 = 900
 const NAME_SEED: i64 = 99
 const NAME_LEN: i64 = 60
 const NAMES: i64 = 12
+const DEPTH: i64 = 6
 
 # bytes_of, wiped when the test is done with it.
 fn pattern(len: i64, seed: i64) -> SecretBytes
@@ -155,6 +161,69 @@ fn test_directory_refuses_to_leave_a_name_in_freed_memory() -> i32
     assert not heap_holds_pattern(), "no name is in memory"
     0
 
+# A directory of each of many lengths of name in the directory before it, and
+# the inode of the last.
+[[test_helper]]
+fn nested_dirs(v: @&Vol) -> u64
+    var at: String = string_with_cap(DEPTH * (NAME_MAX_LEN + 1))    # never grows
+    for i in 0..DEPTH
+        let name: SecretBytes = path_of(NAME_LEN + i * 16)
+        at.push_bytes(name.view())
+        ok(v.make_dir(at.as_view(), MODE_DIR, T2))
+    let last: u64 = match v.stat(at.as_view())
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "the last directory stats"
+            0
+    at.secure_clear()
+    last
+
+# The path of an inode, built up from the last name to the root.
+[[test]]
+fn test_path_of_refuses_to_leave_a_path_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    let last: u64 = nested_dirs(@&v)
+    assert v.path_of(last).is_ok(), "the path is found"
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no name is in memory"
+    0
+
+# The names a lost range of inodes still has, found from the root down.
+[[test]]
+fn test_names_among_refuses_to_leave_a_path_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    let last: u64 = nested_dirs(@&v)
+    let range: InoRange = InoRange { first: last - 1, last: last }
+    if true
+        let found: LostNames = v.names_among(@range, NameLimits { names: 8, entries: 100 })
+        assert found.paths.len() == 2, "two directories are in the range"
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no name is in memory"
+    0
+
+# The damage list names each file with a damaged range.
+[[test]]
+fn test_damage_list_refuses_to_leave_a_path_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    let last: u64 = nested_dirs(@&v)
+    let range: Damage = Damage {
+        ino: last,
+        index: 0,
+        offset: 0,
+        at: Laddr { block: 99 },
+        txg: 1,
+        why: DamageWhy.Unreadable,
+    }
+    assert damage_note(v.groups(), @range).is_ok(), "a damaged range is noted"
+    match v.damage()
+        Ok(found) =>
+            assert found.len() == 1, "one range is listed"
+        Err(_) =>
+            assert false, "the damage lists"
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no name is in memory"
+    0
+
 # A small file moved from the system dataset into the sealed one in the open
 # group: a graft's own commit would leave the system's copy on the disk, and
 # the simulated disk is in the heap.
@@ -177,6 +246,45 @@ fn test_graft_refuses_to_leave_an_inline_file_in_freed_memory() -> i32
     ok(v.select(home))
     ok(v.unload_key())
     assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# A directory in `/d` with a name of `len` bytes, one in it with a longer name,
+# and in the system dataset's `/d` a file to replace them.
+[[test_helper]]
+fn replaceable(v: @&Vol, home: u64, len: i64)
+    let name: SecretBytes = path_of(len)
+    let parts: [StrView] = ["/d", name.view().as_strview()]
+    let old: SecretPath = SecretPath.joined(parts)
+    let longer: SecretBytes = path_of(len + 8)
+    let deeper: [StrView] = [old.as_view(), longer.view().as_strview()]
+    let inside: SecretPath = SecretPath.joined(deeper)
+    ok(v.select(home))
+    ok(v.make_dir(old.as_view(), MODE_DIR, T2))
+    ok(v.make_dir(inside.as_view(), MODE_DIR, T2))
+    ok(v.select(SYSTEM_DATASET))
+    ok(v.write(old.as_view(), "moved".as_bytes(), None, false, T2))
+
+# A graft whose files take the names of directories of the sealed dataset:
+# each goes, and what is in it.
+[[test]]
+fn test_graft_refuses_to_leave_a_replaced_name_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    let names: SipNames = v.names
+    let home: u64 = held(@&v, "a")
+    let to: u64 = made_dir(@&v, "/d")
+    ok(v.select(SYSTEM_DATASET))
+    let from: u64 = made_dir(@&v, "/d")
+    for i in 0..NAMES
+        replaceable(@&v, home, NAME_LEN + i * 16)
+    match graft_plan(v.groups(), @names, SYSTEM_DATASET, from, home, to, INO, NAMES)
+        Ok(plan) =>
+            assert plan.replaced.len() == NAMES, "every name is taken"
+            assert graft_apply(@plan, v.groups(), @names, at(1)).is_ok(), "the files move"
+        Err(_) =>
+            assert false, "the graft is planned"
+    ok(v.select(home))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no name is in memory"
     0
 
 # An entry of a drop box, several parts long, opened and moved into the
