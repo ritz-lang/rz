@@ -1,0 +1,107 @@
+# test/test_sec_gif_decode.ritz - what a hostile GIF may cost to decode.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import imaging.decode { FrameLimits, ImageFrames, decode_frames }
+
+const FRAME_PIXELS: i64 = 67108864      # 32768 x 2048
+const CLEAR: i64 = 4                    # for a minimum code size of 2
+const FIRST_FREE: i64 = 6
+const LAST_CODE: i64 = 4095
+const MAX_CODE_BITS: i64 = 12
+const SUB_BLOCK: i64 = 255
+const FLOOD_FRAMES: i64 = 100
+# The image viewer's limits.
+const VIEWER_LIMITS: FrameLimits = FrameLimits { max_bytes: 268435456, max_frames: 10000 }
+
+
+# LZW codes packed least-significant bit first.
+struct CodeWriter
+    out: Vec<u8>
+    bits: i64
+    count: i64
+
+
+impl CodeWriter
+    fn put(self: @&CodeWriter, code: i64, size: i64) -> bool
+        self.bits = self.bits | (code << self.count)
+        self.count += size
+        while self.count >= 8
+            if not self.out.push((self.bits & 255) as u8)
+                return false
+            self.bits = self.bits >> 8
+            self.count -= 8
+        true
+
+
+# The LZW data of FRAME_PIXELS zero indices in the fewest codes: each code is
+# the one the decoder is about to define, one index longer than the last,
+# until the table is full; then its longest string again and again.
+[[test_helper]]
+fn longest_strings() -> Vec<u8>
+    var codes: CodeWriter = CodeWriter { out: vec_new<u8>(), bits: 0, count: 0 }
+    var size: i64 = 3
+    assert codes.put(CLEAR, size) and codes.put(0, size), "the codes fit in memory"
+    var length: i64 = 1
+    var written: i64 = 1
+    for code in FIRST_FREE..(LAST_CODE + 1)
+        assert codes.put(code, size), "the codes fit in memory"
+        length += 1
+        written += length
+        if code + 1 == (1 << size) and size < MAX_CODE_BITS
+            size += 1
+    while written < FRAME_PIXELS
+        assert codes.put(LAST_CODE, size), "the codes fit in memory"
+        written += length
+    assert codes.put(0, size), "the codes fit in memory"
+    codes.out
+
+
+# A 1 x 1 canvas and `frames` frames of 32768 x 2048 indices, all but one
+# index of each off the canvas.
+[[test_helper]]
+fn overhanging_frames(frames: i64) -> Vec<u8>
+    var file: Vec<u8> = vec_new<u8>()
+    let header: StrView = "GIF89a"
+    assert file.push_span(header.as_bytes()), "the file fits in memory"
+    assert file.push_span([1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]), "the file fits"
+    let data: Vec<u8> = longest_strings()
+    for _ in 0..frames
+        assert file.push_span([0x2C, 0, 0, 0, 0, 0, 0x80, 0, 8, 0, 2]), "the file fits"
+        var at: i64 = 0
+        while at < data.len()
+            let left: i64 = data.len() - at
+            let n: i64 = if left < SUB_BLOCK then left else SUB_BLOCK
+            assert file.push(n as u8), "the file fits"
+            assert file.push_span(data[at..(at + n)]), "the file fits"
+            at += n
+        assert file.push(0), "the file fits"
+    assert file.push(0x3B), "the file fits"
+    file
+
+
+# The frames `frames` overhanging ones decode to.
+[[test_helper]]
+fn kept(frames: i64) -> i64
+    let file: Vec<u8> = overhanging_frames(frames)
+    match decode_frames(file[0..file.len()], VIEWER_LIMITS)
+        Ok(picture) => picture.frames.len()
+        Err(_) =>
+            assert false, "the first frame decodes"
+            0
+
+
+[[test]]
+fn test_decode_frames_reads_an_overhanging_frame() -> i32
+    assert kept(1) == 1, "one frame"
+    0
+
+
+# Each 27 KB frame is 67108864 indices to decode and four bytes of canvas.
+# The first is the viewer's whole budget; the test's deadline asserts that
+# the rest are not decoded.
+[[test]]
+fn test_decode_frames_caps_the_work_of_frames_off_the_canvas() -> i32
+    assert kept(FLOOD_FRAMES) == 1, "the first frame alone is kept"
+    0

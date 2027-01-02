@@ -38,7 +38,7 @@ fn show_splash(file: [u8])
 | `imaging.mjpeg` | `MjpegDecoder` (`new()`, `decode_into(packet, @&frame)`); `field_order(bytes) -> FieldOrder` |
 | `imaging.bmp_decode` | `bmp_decode(bytes) -> Result<Image, ImageError>` |
 | `imaging.bmp_header` | `is_bmp(bytes)`, `parse_bmp_header(bytes) -> Result<BmpHeader, ImageError>` |
-| `imaging.gif_decode` | `gif_decode(bytes) -> Result<Image, ImageError>` (the first frame), `is_gif(bytes)`, `Animation.new(bytes)` (`width`, `height`, `looping`, `next() -> Result<Option<GifFrame>, ImageError>`), `GifFrame` (`image`, `delay_ms`), `Looping` |
+| `imaging.gif_decode` | `gif_decode(bytes) -> Result<Image, ImageError>` (the first frame), `is_gif(bytes)`, `Animation.new(bytes)` (`width`, `height`, `looping`, `next() -> Result<Option<GifFrame>, ImageError>`, `next_within(max_pixels)`), `GifFrame` (`image`, `delay_ms`), `Looping` |
 | `imaging.vp8_decode` | `Vp8Decoder` (`new()`, `decode(frame) -> Result<bool, ImageError>`, true when the frame is shown; `write_i420(@&out)`, `picture_into(@&image)`, `width()`, `height()`) |
 | `imaging.vp8_header` | `parse_frame_tag(frame) -> Result<FrameTag, ImageError>` |
 | `imaging.vp8_bool` | `BoolDecoder` (`new(bytes)`, `read(prob)`, `literal(bits)`, `tree(tree, probs)`, `ran_out()`) |
@@ -128,8 +128,11 @@ was under the frame. Comments, plain text and other application extensions
 are skipped; a file that ends after a whole frame without its trailer ends
 the animation there. `decode_frames` is for a viewer: a still is one
 frame, an animated GIF its frames up to `limits.max_frames` and
-`limits.max_bytes` of pixels (the first always), and a frame that fails to decode after the first ends the
-animation there instead of failing the file.
+`limits.max_bytes` of pixels (the first always), and a frame that fails to
+decode after the first ends the animation there instead of failing the file.
+A frame may be larger than its canvas, so `max_bytes` bounds the frames' own
+pixels too, and `Animation.next_within` refuses, before decoding it, a frame
+that takes them past a total.
 
 ```ritz
 import imaging.gif_decode { Animation, GifFrame }
