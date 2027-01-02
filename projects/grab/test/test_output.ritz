@@ -1,17 +1,18 @@
 # test/test_output.ritz - where a body goes, how -O/-J name the file, and
 # the text of the download meter.
 
+import ritzlib.errno { Errno }
 import ritzlib.fs { read_file, unlink }
 import ritzlib.gvec { vec_new }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { sandbox_path }
+import ritzlib.testlib { expect_read, sandbox_path }
 import ritzlib.url { Url }
 
 import lib.options { BodyKind, Header, Options, Output, UsageError }
 import lib.output {
-    Destination, content_disposition_name, destination, meter_enabled,
+    Destination, WriteError, content_disposition_name, destination, meter_enabled,
     render_progress, sanitise_name,
 }
 
@@ -40,11 +41,11 @@ fn default_opts() -> Options
 fn test_destination_defaults_to_stdout() -> i32
     let opts = default_opts()
     let url = url_of("http://127.0.0.1/a")
-    match destination(@opts, @url, None)
+    match destination(@opts, @url, @url, None)
         Ok(place) =>
             match place
                 Destination.Stdout => pass
-                Destination.File(_) =>
+                _ =>
                     assert false, "no -o or -O means stdout"
                     pass
         Err(_) =>
@@ -57,13 +58,13 @@ fn test_destination_takes_the_o_path() -> i32
     var opts = default_opts()
     opts.output = Output.Path("out.bin")
     let url = url_of("http://127.0.0.1/a")
-    match destination(@opts, @url, None)
+    match destination(@opts, @url, @url, None)
         Ok(place) =>
             match place
                 Destination.File(path) =>
                     assert path.eq("out.bin"), "the -o path"
                     pass
-                Destination.Stdout =>
+                _ =>
                     assert false, "-o is a file"
                     pass
         Err(_) =>
@@ -76,13 +77,13 @@ fn test_destination_derives_the_O_name() -> i32
     var opts = default_opts()
     opts.output = Output.FromUrl
     let url = url_of("http://127.0.0.1/a/b.txt")
-    match destination(@opts, @url, None)
+    match destination(@opts, @url, @url, None)
         Ok(place) =>
             match place
                 Destination.File(path) =>
                     assert path.eq("b.txt"), "the URL's last segment"
                     pass
-                Destination.Stdout =>
+                _ =>
                     assert false, "-O is a file"
                     pass
         Err(_) =>
@@ -96,14 +97,14 @@ fn test_destination_prefers_the_header_name_for_O() -> i32
     opts.output = Output.FromUrl
     let url = url_of("http://127.0.0.1/download")
     let header: StrView = "attachment; filename=\"report.csv\""
-    match destination(@opts, @url, Some(header))
+    match destination(@opts, @url, @url, Some(header))
         Ok(place) =>
             match place
-                Destination.File(path) =>
-                    assert path.eq("report.csv"), "the header's name beats the URL"
+                Destination.NewFile(name) =>
+                    assert name.eq("report.csv"), "the header's name beats the URL"
                     pass
-                Destination.Stdout =>
-                    assert false, "-O is a file"
+                _ =>
+                    assert false, "a name the peer chose is a new file"
                     pass
         Err(_) =>
             assert false, "the header names a destination"
@@ -115,7 +116,7 @@ fn test_destination_O_without_a_name_is_refused() -> i32
     var opts = default_opts()
     opts.output = Output.FromUrl
     let url = url_of("http://127.0.0.1/")
-    match destination(@opts, @url, None)
+    match destination(@opts, @url, @url, None)
         Ok(_) =>
             assert false, "/ has no file name for -O"
             pass
@@ -132,7 +133,7 @@ fn test_destination_J_requires_the_header() -> i32
     var opts = default_opts()
     opts.output = Output.FromHeader
     let url = url_of("http://127.0.0.1/picture.png")
-    match destination(@opts, @url, None)
+    match destination(@opts, @url, @url, None)
         Ok(_) =>
             assert false, "-J without Content-Disposition is refused"
             pass
@@ -150,7 +151,7 @@ fn test_destination_refuses_a_traversal_name() -> i32
     opts.output = Output.FromHeader
     let url = url_of("http://127.0.0.1/x")
     let header: StrView = "attachment; filename=\"../escape\""
-    match destination(@opts, @url, Some(header))
+    match destination(@opts, @url, @url, Some(header))
         Ok(_) =>
             assert false, "a name with a separator is refused"
             pass
@@ -284,3 +285,48 @@ fn test_write_to_a_device_writes_in_place() -> i32
             pass
     0
 
+[[test]]
+fn test_destination_takes_a_redirected_name_as_the_peers() -> i32
+    var opts = default_opts()
+    opts.output = Output.FromUrl
+    let typed = url_of("http://127.0.0.1/data.bin")
+    let moved = url_of("http://127.0.0.1/Makefile")
+    match destination(@opts, @typed, @moved, None)
+        Ok(place) =>
+            match place
+                Destination.NewFile(name) =>
+                    assert name.eq("Makefile"), "the final URL's last segment"
+                _ =>
+                    assert false, "a name the redirect chose is a new file"
+        Err(_) =>
+            assert false, "the final URL names a destination"
+    0
+
+[[test]]
+fn test_write_new_file_keeps_what_is_there() -> i32
+    let path: String = sandbox_path("grab_new", ".bin")
+    unlink(path.as_view())
+    assert Destination.NewFile(path.clone()).write("abc".as_bytes()).is_ok(), "a free name"
+    let again = Destination.NewFile(path.clone()).write("xyz".as_bytes())
+    let kept: String = expect_read(path.as_view())
+    unlink(path.as_view())
+    assert kept.eq("abc"), "the first body stays"
+    match again
+        Ok(_) =>
+            assert false, "a taken name is refused"
+        Err(why) =>
+            match why
+                WriteError.Taken(name) =>
+                    assert name.eq_string(@path), "the name is reported"
+                WriteError.Io(_) =>
+                    assert false, "the refusal says the name is taken"
+    0
+
+[[test]]
+fn test_write_error_names_the_file_or_the_cause() -> i32
+    let taken: String = WriteError.Taken(string_from("Makefile")).describe()
+    assert taken.contains("'Makefile'"), "the file"
+    assert taken.contains("-o"), "the way out"
+    let full: String = WriteError.Io(Errno.NoSpc).describe()
+    assert full.contains(Errno.NoSpc.message()), "the cause"
+    0
