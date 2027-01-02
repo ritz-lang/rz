@@ -1,7 +1,8 @@
 # The kernel's exchange rows (fs/link_rows.ritz): which exchange a call on
 # a served path takes, the service that calls its own mount, and what ends
 # a caller parked in a sync: its service's exit, its service letting the
-# exchange go, its own kill. On the real proc table and latches.
+# exchange go, its own kill, its limit; and the wait for a mount whose
+# service has no server. On the real proc table and latches.
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
@@ -9,21 +10,25 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import syscall.errno { Errno }
 import proc.table {
-    BLOCK_INBOX, BLOCK_SERVICE, PROC_BLOCKED, proc_at, proc_block, proc_current_slot, proc_enter_init,
+    BLOCK_INBOX, BLOCK_MOUNT, BLOCK_SERVICE, PROC_BLOCKED, proc_at, proc_block, proc_current_slot, proc_enter_init,
     proc_mark_exit, proc_new_child, proc_set_current, proc_start, proc_state, proc_table_reset,
 }
 import driver_abi.wait { EVENT_ATTACH, WAIT_OUT_CAP }
 import proc.waitset {
     Collected, INBOX_CAP, WaitPlan, shm_latch_create, shm_latch_drop, wait_plan_new,
-    waitset_collect, waitset_forget_pid, waitset_inbox_len, waitset_inbox_post,
+    waitset_any_armed, waitset_collect, waitset_forget_pid, waitset_inbox_len, waitset_inbox_post, waitset_tick,
 }
-import storage_abi.exchange { STORE_REGION_SIZE }
-import storage_abi.ring { StoreClient, StoreServer, store_region }
+import storage_abi.exchange { StoreDone, STORE_REGION_SIZE }
+import storage_abi.request { StoreKind, NO_ARGS, store_req }
+import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
+import storage_abi.client { Waiter }
+import serial { StrView }
+import fs.served { served_table }
 import fs.store_proxy { ProxyEnd }
 import fs.link_rows {
-    LinkRoute, LinkWait, StoreLinkError, link_route, link_row_add, link_row_at, link_row_confirm,
+    LinkRoute, LinkWait, NO_LIMIT, StoreLinkError, link_limit_set, link_route, link_row_add, link_row_at, link_row_confirm,
     link_row_end, link_row_gone, link_rows_count, link_rows_irqsave, link_rows_reset,
-    link_rows_service_exited, link_wait_room,
+    link_rows_mounted, link_rows_service_exited, link_until, link_wait_mount, link_wait_room,
 }
 
 const GOLIATHD: u32 = 40
@@ -31,6 +36,18 @@ const OTHER: u32 = 41
 const CALLER: u32 = 2               # the caller's pid in its row
 const OBJECT: u64 = 7
 const OTHER_OBJECT: u64 = 8
+const STORAGE: u32 = 1              # the registry id of goliathd's service
+const MOUNT: StrView = "/var"
+
+# The time, in us: a wait with a deadline armed passes it a tick at a time.
+const TICK_US: u64 = 1000
+var g_now: u64 = 1
+
+pub fn deadline_after_us(us: u64) -> u64
+    g_now + us
+
+pub fn deadline_passed(deadline: u64) -> bool
+    g_now >= deadline
 
 # proc/table.ritz's and sync/spin.ritz's CPU hooks: one CPU, nothing to kick.
 pub fn cpu_index() -> i32
@@ -67,7 +84,10 @@ var g_drops_while_parked: bool = false
 var g_killed_while_parked: bool = false
 var g_collects_while_parked: u64 = 0
 var g_leaves_while_parked: u64 = 0
+var g_ticks_while_parked: bool = false
+var g_mounts_while_parked: u32 = 0
 
+[[test_helper]]
 pub fn sched_block()
     g_blocks += 1
     if g_exits_while_parked != 0
@@ -80,6 +100,12 @@ pub fn sched_block()
         collect_one(g_collects_while_parked)
     if g_leaves_while_parked != 0
         waitset_forget_pid(g_leaves_while_parked)
+    if g_mounts_while_parked != 0
+        mounted(g_mounts_while_parked)
+    while g_ticks_while_parked and proc_state(proc_current_slot()) == PROC_BLOCKED
+        assert waitset_any_armed(), "a wait with no limit has no end"
+        g_now += TICK_US
+        waitset_tick(g_now)
 
 # A child of init running, holding no row, its slot; goliathd holds OBJECT,
 # as link_make's grant gives it.
@@ -94,6 +120,8 @@ fn fresh() -> i32
     g_killed_while_parked = false
     g_collects_while_parked = 0
     g_leaves_while_parked = 0
+    g_ticks_while_parked = false
+    g_mounts_while_parked = 0
     shm_latch_drop(OBJECT, GOLIATHD as u64)
     assert proc_enter_init(0) == 0, "init enters the table"
     let slot: i32 = proc_new_child()
@@ -109,6 +137,12 @@ fn kill_caller()
     match proc_mark_exit(proc_at(proc_current_slot()).pid)
         Ok(_) => pass
         Err(_) => assert false, "the caller is not init"
+
+# Process `pid` serves the storage service's mount, as ServiceMount has it.
+[[test_helper]]
+fn mounted(pid: u32)
+    assert served_table().add(pid, STORAGE, MOUNT).is_ok(), "the mount"
+    link_rows_mounted(STORAGE)
 
 [[test_helper]]
 fn refusal(slot: i32, caller: u32, service: u32, on_bsp: bool) -> StoreLinkError
@@ -201,11 +235,11 @@ fn rig() -> Rig
     Rig { mem: vec_zeroed<u8>(STORE_REGION_SIZE as i64) }
 
 fn end_on(r: @Rig, slot: i32) -> ProxyEnd<LinkWait>
-    let wait = LinkWait { slot: slot, object: OBJECT, pid: CALLER as u64, service: GOLIATHD as u64 }
+    let wait: LinkWait = LinkWait.new(slot, OBJECT, CALLER, GOLIATHD)
     ProxyEnd.new(StoreClient.new(store_region(r.mem.as_ptr() as u64)), wait)
 
 [[test]]
-fn test_link_rows_sync_parked_on_a_service_that_exits_is_io() -> i32
+fn test_link_rows_sync_parked_on_a_service_that_exits_is_restarted() -> i32
     let slot: i32 = fresh()
     link_row_add(slot, GOLIATHD, CALLER, OBJECT)
     let r: Rig = rig()
@@ -213,7 +247,7 @@ fn test_link_rows_sync_parked_on_a_service_that_exits_is_io() -> i32
     g_exits_while_parked = GOLIATHD
     match end.sync()
         Ok(_) => assert false, "nobody answered"
-        Err(e) => assert e == Errno.Io, "the exit ends the call"
+        Err(e) => assert e == Errno.Restarted, "the exit ends the call"
     assert g_blocks == 1, "it slept once, and the exit woke it"
     assert proc_state(slot) != PROC_BLOCKED, "awake"
     0
@@ -227,7 +261,7 @@ fn test_link_rows_sync_on_a_service_already_gone_never_sleeps() -> i32
     var end: ProxyEnd<LinkWait> = end_on(@r, slot)
     match end.sync()
         Ok(_) => assert false, "nobody answered"
-        Err(e) => assert e == Errno.Io
+        Err(e) => assert e == Errno.Restarted
     assert g_blocks == 0, "the re-check after the block saw the exit"
     assert proc_state(slot) != PROC_BLOCKED
     0
@@ -315,8 +349,123 @@ fn test_link_rows_a_row_made_after_its_service_left_is_gone() -> i32
     var end: ProxyEnd<LinkWait> = end_on(@r, slot)
     match end.sync()
         Ok(_) => assert false, "nobody answered"
-        Err(e) => assert e == Errno.Io
+        Err(e) => assert e == Errno.Restarted
     assert g_blocks == 0, "it never slept"
+    0
+
+# An answer that came before the service exited is the call's answer.
+[[test]]
+fn test_link_rows_an_answer_counts_whatever_came_after_it() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    var client: StoreClient = StoreClient.new(store_region(r.mem.as_ptr() as u64))
+    var server: StoreServer = StoreServer.new(store_region(r.mem.as_ptr() as u64))
+    client.submit(store_req(StoreKind.Sync, 1, @NO_ARGS)).unwrap()
+    match server.take()
+        Ok(t) =>
+            match t
+                Request(seq, req) =>
+                    let done = StoreDone { tag: req.tag, status: 0, value: 0, aux: 0, _pad: 0 }
+                    server.answer(seq, done).unwrap()
+                Empty | Stalled => assert false, "sent"
+        Err(_) => assert false, "a whole ring"
+    link_rows_service_exited(GOLIATHD)
+    assert end.waiter().wait(@client).is_ok()
+    assert g_blocks == 0
+    0
+
+[[test]]
+fn test_link_limit_ends_a_wait_on_a_service_that_never_answers() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    link_limit_set(5)
+    g_ticks_while_parked = true
+    let started: u64 = g_now
+    match end.sync()
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.TimedOut
+    assert g_now - started == 5 * TICK_US, "at its limit, not before"
+    assert g_blocks == 1
+    assert proc_state(slot) != PROC_BLOCKED
+    assert not waitset_any_armed(), "its deadline went with the wait"
+    assert not link_row_gone(slot), "the exchange goes on"
+    0
+
+[[test]]
+fn test_link_limit_is_its_own_processes() -> i32
+    let slot: i32 = fresh()
+    assert link_until() == NO_LIMIT, "none to start with"
+    link_limit_set(5)
+    assert link_until() == g_now + 5 * TICK_US
+    let other: i32 = proc_new_child()
+    proc_start(other)
+    proc_set_current(other)
+    assert link_until() == NO_LIMIT, "a child has none"
+    proc_set_current(slot)
+    link_limit_set(0)
+    assert link_until() == NO_LIMIT, "0 is none again"
+    link_limit_set(5)
+    proc_at(slot).pid += 100
+    assert link_until() == NO_LIMIT, "the slot's next process has none"
+    0
+
+# A caller that finds the mount without a server sleeps until the next one
+# has mounted.
+[[test]]
+fn test_link_wait_mount_sleeps_until_the_next_server_mounts() -> i32
+    let slot: i32 = fresh()
+    mounted(GOLIATHD)
+    assert link_wait_mount(STORAGE, NO_LIMIT).is_ok(), "it has a server"
+    assert g_blocks == 0
+    served_table().vacate(GOLIATHD)
+    g_mounts_while_parked = OTHER
+    assert link_wait_mount(STORAGE, NO_LIMIT).is_ok()
+    assert g_blocks == 1, "it slept once"
+    assert proc_state(slot) != PROC_BLOCKED, "and the mount woke it"
+    served_table().vacate(OTHER)
+    0
+
+[[test]]
+fn test_link_wait_mount_ends_at_the_limit_or_the_kill() -> i32
+    let slot: i32 = fresh()
+    mounted(GOLIATHD)
+    served_table().vacate(GOLIATHD)
+    g_ticks_while_parked = true
+    match link_wait_mount(STORAGE, g_now + 3 * TICK_US)
+        Ok(_) => assert false, "nobody mounted"
+        Err(why) => assert why == StoreLinkError.TimedOut and why.errno() == Errno.TimedOut
+    assert proc_state(slot) != PROC_BLOCKED
+    g_ticks_while_parked = false
+    g_killed_while_parked = true
+    match link_wait_mount(STORAGE, NO_LIMIT)
+        Ok(_) => assert false, "nobody mounted"
+        Err(why) => assert why == StoreLinkError.NoService
+    assert g_blocks == 2
+    0
+
+[[test]]
+fn test_link_rows_mounted_wakes_only_the_services_own_callers() -> i32
+    let slot: i32 = fresh()
+    proc_block(BLOCK_MOUNT, STORAGE as u64)
+    link_rows_mounted(STORAGE + 1)
+    assert proc_state(slot) == PROC_BLOCKED, "another service's"
+    link_rows_mounted(STORAGE)
+    assert proc_state(slot) != PROC_BLOCKED
+    0
+
+[[test]]
+fn test_link_wait_room_ends_at_the_limit() -> i32
+    let slot: i32 = fresh()
+    let service: u32 = crowded_service()
+    g_ticks_while_parked = true
+    match link_wait_room(service, g_now + 3 * TICK_US)
+        Ok(_) => assert false, "it never collected"
+        Err(why) => assert why == StoreLinkError.TimedOut
+    assert proc_state(slot) != PROC_BLOCKED
     0
 
 # The oldest record of `pid`'s inbox, taken.
@@ -341,10 +490,10 @@ fn test_link_wait_room_sleeps_until_the_service_collects() -> i32
     let slot: i32 = fresh()
     let service: u32 = crowded_service()
     g_collects_while_parked = service as u64
-    assert link_wait_room(service).is_ok(), "there is room now"
+    assert link_wait_room(service, NO_LIMIT).is_ok(), "there is room now"
     assert g_blocks == 1, "it slept once"
     assert proc_state(slot) != PROC_BLOCKED, "and the collect woke it"
-    assert link_wait_room(service).is_ok()
+    assert link_wait_room(service, NO_LIMIT).is_ok()
     assert g_blocks == 1, "with room there is no sleep"
     0
 
@@ -353,13 +502,13 @@ fn test_link_wait_room_ends_with_the_service_or_the_caller() -> i32
     let slot: i32 = fresh()
     let service: u32 = crowded_service()
     g_leaves_while_parked = service as u64
-    assert link_wait_room(service).is_ok(), "the next try finds it gone"
+    assert link_wait_room(service, NO_LIMIT).is_ok(), "the next try finds it gone"
     assert g_blocks == 1
     assert proc_state(slot) != PROC_BLOCKED, "its exit woke the caller"
     let again: i32 = fresh()
     let other: u32 = crowded_service()
     g_killed_while_parked = true
-    match link_wait_room(other)
+    match link_wait_room(other, NO_LIMIT)
         Ok(_) => assert false, "a caller told to exit asks no more"
         Err(why) => assert why == StoreLinkError.NoService
     assert g_blocks == 1
@@ -406,7 +555,7 @@ const BIG: i64 = 200_000            # more than one hold of IF copies
 [[test]]
 fn test_link_wait_copies_a_buffer_of_the_callers() -> i32
     let slot: i32 = fresh()
-    var w = LinkWait { slot: slot, object: OBJECT, pid: CALLER as u64, service: GOLIATHD as u64 }
+    var w: LinkWait = LinkWait.new(slot, OBJECT, CALLER, GOLIATHD)
     g_looks = 0
     g_pages_gone_after = 99
     var from: Vec<u8> = vec_zeroed<u8>(BIG)
@@ -421,7 +570,7 @@ fn test_link_wait_copies_a_buffer_of_the_callers() -> i32
 [[test]]
 fn test_link_wait_looks_at_the_callers_pages_before_each_piece() -> i32
     let slot: i32 = fresh()
-    var w = LinkWait { slot: slot, object: OBJECT, pid: CALLER as u64, service: GOLIATHD as u64 }
+    var w: LinkWait = LinkWait.new(slot, OBJECT, CALLER, GOLIATHD)
     g_looks = 0
     g_pages_gone_after = 2          # both ends of the first piece
     var from: Vec<u8> = vec_zeroed<u8>(BIG)

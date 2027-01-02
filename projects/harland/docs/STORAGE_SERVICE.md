@@ -378,7 +378,7 @@ checker only if it fits; `goliathd --check DEVICE` covers the same ground.
 | A name with a state | #7021: a name has a server and at most one standby | a name is serving, frozen or adopting, and everything the kernel holds for it moves in one call | 6.2, 9.2 |
 | Kernel access to a user buffer inside a file mapping | a page that is not present or not writable is `Fault` (`K/mm/uptr.ritz:90-156`); a kernel-mode fault on it is a panic (`K/arch/x86_64/exceptions.ritz:328-332`) | resolved as the program's own fault would be | 4.2 |
 | A wake that is not a tick late | built (ST7): a service class in `K/proc/table.ritz`, set by a manifest's `cpu = "service"` | a request to a service runs the service next | 4.1 |
-| A deadline on a call to a service | none | svcd and init never wait for storage without one | 6.6 |
+| A deadline on a call to a service | built (ST6): `ServiceLimit`, a limit a process sets on each of its waits (`K/fs/link_rows.ritz`) | svcd and init never wait for storage without one | 6.6 |
 | A fault a program can survive | any unresolved fault ends the process with status 128 + vector (`K/arch/x86_64/exceptions.ritz:350-356`) | one registered recovery point a failed pager fault returns to with an errno | 5.6 |
 
 Everything else is already there and already generic: IRQ objects, DMA runs,
@@ -1216,8 +1216,13 @@ nothing that brings storage back may wait for storage (SUPERVISOR.md 23.3):
   `Spawn` of a pool program, it could not restart the service it is waiting
   for. So the kernel takes a deadline for a process's calls to a service
   (4), svcd and init set one, and a call that outlives it returns
-  `Timeout` with its request withdrawn. svcd's loop then does what it
-  would have done: checks the service, restarts it, tries again.
+  `TimedOut` with its request withdrawn. svcd's loop then does what it
+  would have done: checks the service, restarts it, tries again. Both set
+  5 s (`ServiceLimit`). The limit holds for each request, and for each wait
+  for a server or for room in its inbox. A request the service has already
+  taken can't be withdrawn: its answer is collected by the caller's next
+  call, which closes a handle it brings. A service whose program svcd could
+  not read in time is tried again every 8 s, which counts as no crash of it.
 - **A call parked on a server that dies is answered by the kernel,** with
   `Restarted`, at the exit (7). Nobody waits for the next server to be told
   that the last one is gone.
@@ -1375,6 +1380,26 @@ nobody (9.2), and a machine whose root disk is that device cannot go on.
 svcd says so on the console and asks the kernel to restart the machine:
 the outcome the same fault has today, a panic, reached with the reason
 logged.
+
+**As built (ST6),** without the kept memory and the name's states, which are
+ST5's:
+
+- An exchange's generation is the process it is with, whose pid is never
+  used again. The exchanges of a server that exited end with it; the name
+  keeps its mount, vacant, and each client gets a new exchange at its first
+  call on the next server. Nothing the old server could still write is ever
+  read again.
+- A name's mount waits for a server as long as it takes: a call parks
+  (`BLOCK_MOUNT`) until the next `ServiceMount`. sync(2) passes a vacant
+  mount over, since what the last server had not made durable went with it.
+- `Ready` is said once the name, the mount and `/sys/storage/goliathd` are
+  served, before the pool opens. While it opens, the service looks up after
+  each transfer (`goliathd/src/attended.ritz`): it answers svcd's pings and
+  the `/sys` reads, whose `state` is `recovering`, then `open`.
+- `goliathd` exits with `EXIT_DEVICE_UNFIT` when the kernel refuses it a disk
+  whose reset did not read back. svcd then logs it and restarts the machine,
+  for a root-critical service only.
+- `tools/test_storage_crash_boot.sh` kills it five times under load.
 
 The alternative that loses less is on the card. The records of changes
 that are applied and not yet durable are already built in memory, in the
@@ -1970,7 +1995,7 @@ than one CPU.
 | ST3 #7151 | 1 | `goliathd` v0: Goliath 2 in a process; the exchange; the kernel's proxy; a pool on a disk of its own; then requests that overlap (5.1 to 5.3) | ST1, ST2, #7021 |
 | ST4 #7152 | 1 | Goliath: the adopting open that writes nothing, holds taken before any reap, one flush for a sync, the successor's salt and the key-table rules (6.2, 7, 8.5) | |
 | ST5 #7153 | 1 | the swap: the name's states and kept memory in the kernel, the handover record, Prepare to Activate, swap mode, rehearsal, the failure ladder (6) | ST3, ST4, #7021, #7106 |
-| ST6 #7154 | 1 | a crash and a restart: parked calls answered at the exit, handles fail once, the device reset and taken again, deadlines for svcd and init (6.6, 7) | ST3, ST4 |
+| ST6 #7154 (built) | 1 | a crash and a restart: parked calls answered at the exit, handles fail once, the device reset and taken again, deadlines for svcd and init (6.6, 7). What the kernel keeps for a name is ST5's | ST3, ST4 |
 | ST7 #7155 | 1 | kernel: a request to a service runs the service next; `cpu = "service"` (4.1) | #7037 |
 | ST8 #7156 | 2 | kernel: memory objects with a pager, by the rules of 4.2: a model first, then mappings, write tracking, reservations, the recovery point, revoke (4.2, 5.4 to 5.8) | |
 | ST9 #7157 | 2 | the page cache: files as memory objects; `read` by mapping; `mmap`; `Spawn` from the object; the ledger; objects across a swap and a crash (5.4 to 5.9, 7) | ST5, ST6, ST8 |

@@ -998,6 +998,7 @@ learns nothing about who serves.
 | `ServiceConnect` | 0x307 | name, len, patience in ms | a CHANNEL handle, SEND and RECV |
 | `ServiceHold` | 0x308 | name, len, limit in ms | the service's id |
 | `ServiceRelease` | 0x309 | name, len, 1 to let the waiting callers through | 0 |
+| `ServiceLimit` | 0x30A | limit in ms, 0 for none | 0 |
 | `ServiceNarrow` | 0x408 | handle, name, len, rights in the low half and the grant word in the high | a SERVICE handle |
 | `ServiceMount` | 0x409 | name, len, prefix, len | 0 |
 
@@ -1034,10 +1035,18 @@ learns nothing about who serves.
 - **`ServiceMount`** needs the caller to be the name's live active server;
   Perm otherwise. From then on a file call on a path at or below the
   prefix is a request on the caller's exchange with it
-  (docs/STORAGE_SERVICE.md 5.1), until it exits. The prefix is absolute and
+  (docs/STORAGE_SERVICE.md 5.1), until it exits. Then the prefix stays the
+  name's, with nobody to serve it: each call under way gets Restarted, a file
+  opened before gets Restarted at its next call and is closed (BadF from then
+  on), and a call on a path waits for the name's next server to mount the
+  prefix again. The prefix is absolute and
   normal (Inval), at most 128 bytes (NameTooLong), not "/", `/sys`,
   `/boot`, the shipped image, `/booted`, `/dev`, `/run`, `/tmp` or `/staged` (Perm),
   and neither holds nor lies below another's (Exist); four at most (NoSpc).
+- **`ServiceLimit`** needs no capability: it bounds the caller's own waits for
+  the services that serve mounts. Each request, and each wait for a server,
+  then ends TimedOut once the limit passes. At most a day (Inval). A child
+  starts with no limit.
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
   attach, so a server that waits for something else loses no client.
 
@@ -1116,6 +1125,8 @@ this table lists exactly its variants (checked by
 | -39 | ENOTEMPTY | NotEmpty | Directory not empty |
 | -40 | ELOOP | Loop | Too many symbolic links in a path |
 | -75 | EOVERFLOW | Overflow | Value too large (a seek past the largest file position) |
+| -85 | ERESTART | Restarted | The service that holds the open file restarted: the handle is closed, open the path again |
+| -110 | ETIMEDOUT | TimedOut | A mounted service did not answer within the process's ServiceLimit |
 | -256 | ENOTNATIVE | NotNative | ELF has no Harland ABI note, or a note of another version |
 
 The ELF loader's failures are not errnos: `loader/image.ritz` returns an
