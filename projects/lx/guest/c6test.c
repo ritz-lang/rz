@@ -1289,16 +1289,15 @@ static int rows_ascend(const char *text, i64 n) {
 }
 
 /* /proc/self/maps in pieces is whole rows: a mapping gone from above the
-   reader's place moves nothing, and one new below it is there to read. */
+   reader's place moves nothing, and one new below it is there to read. The
+   addresses are above lx's stack, which a list in order has before them. */
 static void test_proc_maps_goes_on_at_a_row(void) {
     static char text[8192];
-    char *gone = (char *)sys6(SYS_mmap, 0x10000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-    char *kept = (char *)sys6(SYS_mmap, 0x20000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-    /* Above lx's stack, which a list in order has before it. */
-    char *high = (char *)sys6(SYS_mmap, 0x540000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *gone = (char *)sys6(SYS_mmap, 0x540000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *kept = (char *)sys6(SYS_mmap, 0x550000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
     i64 fd = sys2(SYS_open, "/proc/self/maps", 0);
     i64 n = 0;
-    while (n + 7 <= (i64)sizeof(text) && !has(text, n, "10000000-10001000 rw-p 00000000 00:00 0")) {
+    while (n + 7 <= (i64)sizeof(text) && !has(text, n, "540000000-540001000 rw-p 00000000 00:00 0")) {
         i64 r = sys3(SYS_read, fd, text + n, 7);
         if (r <= 0) {
             break;
@@ -1306,17 +1305,17 @@ static void test_proc_maps_goes_on_at_a_row(void) {
         n += r;
     }
     sys2(SYS_munmap, gone, 4096);
-    char *fresh = (char *)sys6(SYS_mmap, 0x30000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *fresh = (char *)sys6(SYS_mmap, 0x560000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    check("the maps rows' own mappings",
+          (i64)gone == 0x540000000 && (i64)kept == 0x550000000 && (i64)fresh == 0x560000000, (i64)gone);
     n = read_pieces(fd, text, n, sizeof(text), 7);
     check("/proc/self/maps in pieces is whole rows in order", n > 0 && rows_ascend(text, n), n);
     check("with the one mapped before it was read",
-          has(text, n, "\n20000000-20001000 rw-p 00000000 00:00 0"), n);
-    check("and one mapped since", has(text, n, "\n30000000-30001000 rw-p 00000000 00:00 0"), n);
-    check("and one above 4 GiB", has(text, n, "\n540000000-540001000 rw-p 00000000 00:00 0"), n);
+          has(text, n, "\n550000000-550001000 rw-p 00000000 00:00 0"), n);
+    check("and one mapped since", has(text, n, "\n560000000-560001000 rw-p 00000000 00:00 0"), n);
     sys1(SYS_close, fd);
     sys2(SYS_munmap, kept, 4096);
     sys2(SYS_munmap, fresh, 4096);
-    sys2(SYS_munmap, high, 4096);
 }
 
 /* A thread's children, a byte a read, are those one read gives. */
