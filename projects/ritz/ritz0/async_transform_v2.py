@@ -73,13 +73,15 @@ How a poll answers (Pending / Ready) is PollAbi's alone.
 
 import copy
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
-from typing import Iterator, List, Dict, Set, Optional, Tuple, Union
+from dataclasses import dataclass, field, fields, replace
+from typing import Iterator, List, Dict, NamedTuple, Set, Optional, Tuple, Union
 import ritz_ast as rast
 from const_eval import fold_literal_i64
+from match_place import Matched, place_of, write_reaches
 from monomorph_core import mangle_generic_name
 from tail_value import never_completes
 from move_state import field_path
+from name_resolver import BUILTIN_ENUM_VARIANTS
 
 
 # The names of the items an async fn generates.  `$` is not an identifier
@@ -1330,6 +1332,36 @@ def _pattern_names(pat) -> Set[str]:
     return names
 
 
+def _lends_bound_payload(m: rast.Match) -> bool:
+    """Some arm of `m` takes the address of what its pattern binds."""
+    def lends(node, names: Set[str]) -> bool:
+        if isinstance(node, rast.UnaryOp) and node.op in ('@', '&'):
+            place = place_of(node.operand)
+            if place is not None and place.root in names:
+                return True
+        return any(lends(child, names) for child in _child_nodes(node))
+    return any(lends(arm.body, _pattern_names(arm.pattern)) for arm in m.arms)
+
+
+def _renamed_pattern(pat: rast.Pattern, names: Dict[str, str]) -> rast.Pattern:
+    """`pat` binding each name in `names` as what it maps to, and no other:
+    the match inside binds those."""
+    if isinstance(pat, rast.IdentPattern):
+        return replace(pat, name=names[pat.name]) if pat.name in names else rast.WildcardPattern(pat.span)
+    new = copy.copy(pat)
+    if isinstance(pat, rast.VariantPattern):
+        new.fields = [_renamed_pattern(sub, names) for sub in pat.fields]
+    return new
+
+
+class _ArmPlace(NamedTuple):
+    """What an arm binds of a place its match only borrows (§8.2): a copy,
+    and the payload in the place, which `ref` refers to."""
+    ref: str
+    matched: Matched
+    move_only: bool   # no copy of it is made: every mention is the place's
+
+
 def _is_mut_borrow(p: rast.Param) -> bool:
     """`p` is spelled `name:& T`: `name` is the caller's place (§13.4)."""
     return p.borrow == rast.Borrow.MUTABLE
@@ -1415,6 +1447,12 @@ class SimpleBodyTransformer:
         # An awaited value nothing takes, by its await's id: the poll local
         # that owns it where it is read (_CfgBuilder._bind_awaited).
         self.await_locals: Dict[int, str] = {}
+        # What the arms being lowered bind of a place they only borrow, by
+        # name; the names read in that place while an address is rewritten;
+        # and those some state has to bind there (_CfgBuilder._arm_states).
+        self.arm_places: Dict[str, _ArmPlace] = {}
+        self.in_place: Set[str] = set()
+        self.placed: Set[str] = set()
 
     def self_field(self, name: str, span) -> rast.Field:
         """(*self).name"""
@@ -1483,6 +1521,38 @@ class SimpleBodyTransformer:
             parts = self.parts_of(target.name, stmt.span)
             if parts:
                 new.part_flags = parts
+
+    def _place_written(self, name: str, use: rast.Expr) -> bool:
+        """The place payload `name` is in, or the one that is in, may have
+        been written by `use`."""
+        while name in self.arm_places:
+            matched = self.arm_places[name].matched
+            if write_reaches(matched, use):
+                return True
+            place = place_of(matched.scrutinee)
+            if place is None:
+                return False
+            name = place.root
+        return False
+
+    def _placed_root(self, place: rast.Expr) -> Optional[str]:
+        """The arm's name that `place`, whose address is taken, starts at,
+        when that is the payload in the matched place, not its copy (§8.2)."""
+        root = place
+        while isinstance(root, (rast.Field, rast.Index, rast.Grouped)):
+            root = root.expr
+        if not isinstance(root, rast.Ident) or root.name not in self.arm_places:
+            return None
+        return None if self._place_written(root.name, place) else root.name
+
+    @contextmanager
+    def _reading_place(self, name: str):
+        """While an address is rewritten: `name` is read in the matched place."""
+        outer, self.in_place = self.in_place, self.in_place | {name}
+        try:
+            yield
+        finally:
+            self.in_place = outer
 
     def _enter(self):
         """Code that runs only on some paths (a block, an arm, a
@@ -1661,6 +1731,10 @@ class SimpleBodyTransformer:
                 return self.self_field(self.renames[node.name], node.span)
             if getattr(node, 'moves_binding', False):
                 self._note_move(node)
+            bound = self.arm_places.get(node.name)
+            if bound is not None and (bound.move_only or node.name in self.in_place):
+                self.placed.add(node.name)
+                return rast.UnaryOp(span=node.span, op='*', operand=rast.Ident(span=node.span, name=bound.ref))
             if node.name in self.fields:
                 field = self.self_field(node.name, node.span)
                 if node.name in self.borrows:
@@ -1669,6 +1743,18 @@ class SimpleBodyTransformer:
             return node
         if isinstance(node, rast.Await):
             return self.rewrite(node.expr)
+        if isinstance(node, rast.UnaryOp) and node.op in ('@', '&'):
+            name = self._placed_root(node.operand)
+            if name is not None:
+                with self._reading_place(name):
+                    return self._rewrite_fields(node)
+        if isinstance(node, rast.Match) and _lends_bound_payload(node):
+            name = self._placed_root(node.expr)
+            if name is not None:
+                new = self._rewrite_fields(node)
+                with self._reading_place(name):
+                    new.expr = self.rewrite(node.expr)
+                return new
         if isinstance(node, rast.Field) and getattr(node, 'moves_field', False):
             self._note_part_move(node)
         if isinstance(node, (rast.LetStmt, rast.VarStmt)) and node.name in self.local_fields:
@@ -2076,6 +2162,48 @@ class _CfgBuilder:
         place = rast.UnaryOp(span=m.expr.span, op='*', operand=field)
         return rast.UnaryOp(span=m.expr.span, op=m.expr.op, operand=place)
 
+    def _borrows_enum(self, m: rast.Match, ty: rast.Type) -> bool:
+        """`m`, whose scrutinee is of type `ty`, matches an enum it borrows
+        and binds copies of its payloads (`match @place`, `match r`)."""
+        if m.lends_payload or not isinstance(ty, (rast.RefType, rast.PtrType)):
+            return False
+        name = _receiver_type_name(ty, getattr(self.gen.fn_sigs, 'aliases', {}))
+        if name is None:
+            return False
+        enums = getattr(self.gen.fn_sigs, 'enums', {})
+        family = name.split('$', 1)[0]
+        return name in enums or family in enums or family in BUILTIN_ENUM_VARIANTS
+
+    def _place_bindings(self, m: rast.Match, arm: int, ty: rast.Type,
+                        bound: Dict[str, rast.Type]) -> Dict[str, _ArmPlace]:
+        """What arm number `arm` of `m` binds of the enum `ty` refers to."""
+        pattern = m.arms[arm].pattern
+        whole = {}
+        if isinstance(pattern, rast.IdentPattern):
+            if _variant_fields(ty, pattern.name, self.gen.fn_sigs) is not None:
+                return {}   # a unit variant: it binds nothing
+            whole[pattern.name] = ty.inner
+        return {n: _ArmPlace(f"{n}$at", Matched(m.arms[arm], m.expr),
+                             self.gen._move_only(whole.get(n) or bound.get(n)))
+                for n in _pattern_names(pattern)}
+
+    def _arm_in_place(self, m: rast.Match, slot: str, arm: int, body: List[rast.Stmt],
+                      names: Dict[str, str]) -> List[rast.Stmt]:
+        """`body`, a state of `m`'s arm number `arm`, where each of `names`
+        is also bound, as what it maps to, to an `@&` of the payload in the
+        place the field `slot` refers to.  The arm is taken untested, as a
+        lending match's is (_arm_states)."""
+        if not names:
+            return body
+        lending = copy.copy(m)
+        lending.arms = [replace(a, pattern=_renamed_pattern(a.pattern, names)) if j == arm else a
+                        for j, a in enumerate(m.arms)]
+        place = rast.UnaryOp(span=m.expr.span, op='*', operand=self.rw.self_field(slot, m.span))
+        again = self._rematch(lending, rast.UnaryOp(span=m.expr.span, op='@&', operand=place),
+                              lambda j: body if j == arm else [])
+        again.expr.takes_arm = arm
+        return [again]
+
     def _arm_states(self, m: rast.Match, slot: str, arm: int, body: List[rast.Stmt]) -> rast.Stmt:
         """`body`, a state of `m`'s arm number `arm`, inside the match that
         binds the arm's names.
@@ -2383,6 +2511,12 @@ class _CfgBuilder:
         each state matches `@&*__match_K`, the place lent again, taking its
         arm untested (_arm_states).
 
+        A match of a borrowed enum (`match @place`, `match r`) binds copies,
+        taken as the arm starts, and `@c` is the payload in the place until
+        the arm writes it.  The future keeps both, the borrow in `__match_K`
+        and a copy of the enum, `__copy_K`, which each state matches.  The
+        copy owns nothing, so a move-only payload is read in the place.
+
         A scrutinee the match owns (the move checker's `owns_scrutinee`) is
         the arm's to drop: `__live_match_K` is set with it, cleared where the
         arm moves a name it binds, and the arm's exits drop the scrutinee if
@@ -2406,7 +2540,14 @@ class _CfgBuilder:
                 live = self._add_field(f"__live_match_{self.n_matches}", self._bool())
             self.n_matches += 1
             self.emit(rast.AssignStmt(span=m.span, target=self.rw.self_field(slot, m.span), value=scrut))
-            scrut = self._matched(m, slot)
+            matched = slot
+            borrows = self._borrows_enum(m, ty)
+            if borrows:
+                matched = self._add_field(f"__copy_{self.n_matches - 1}", copy.deepcopy(ty.inner))
+                self.emit(rast.AssignStmt(
+                    span=m.span, target=self.rw.self_field(matched, m.span),
+                    value=rast.UnaryOp(span=m.expr.span, op='*', operand=self.rw.self_field(slot, m.span))))
+            scrut = self._matched(m, matched)
             if owned is None:
                 live = None
             if live is not None:
@@ -2430,10 +2571,17 @@ class _CfgBuilder:
             hidden = names[i] & self.rw.fields
             self.rw.fields -= hidden
             renamed = {n: self.rw.renames.pop(n) for n in names[i] if n in self.rw.renames}
+            outer_places, outer_placed = self.rw.arm_places, self.rw.placed
+            if names[i] and borrows:
+                self.rw.arm_places = {**outer_places, **self._place_bindings(m, i, ty, bound[i])}
+            self.rw.placed = set()
             try:
                 with _bound(self.gen.arm_types, bound[i]):
                     self.lower_value(arm.body, dest, loop)
+                at = {n: self.rw.arm_places[n].ref for n in self.rw.placed & names[i]}
             finally:
+                self.rw.arm_places = outer_places
+                self.rw.placed = outer_placed | (self.rw.placed - names[i])
                 self.rw.fields |= hidden
                 self.rw.renames.update(renamed)
             if held is not None and names[i]:
@@ -2447,7 +2595,8 @@ class _CfgBuilder:
                 # A nested match's states are wrapped already: this match
                 # goes around, so its names are in scope there too.
                 for b in [entries[i]] + list(range(first, len(self.blocks))):
-                    self.blocks[b] = [self._arm_states(m, slot, i, self.blocks[b])]
+                    body = [self._arm_states(m, matched, i, self.blocks[b])]
+                    self.blocks[b] = self._arm_in_place(m, slot, i, body, at)
         self.cur = join
 
     def deliver(self, value: rast.Expr, dest):

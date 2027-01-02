@@ -546,7 +546,7 @@ class Match(Expr):
     # match written in the source.
     try_of: Optional[Type] = None
     # The arm this match takes, untested: a later state of that arm of a
-    # lending match in an async fn (§16.2), which binds the arm's names again
+    # match in an async fn (§16.2), which binds the arm's names again, lent
     # from a place the arm may have written since.  None for any other match.
     takes_arm: Optional[int] = None
 

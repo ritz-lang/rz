@@ -21,6 +21,8 @@ import async_typing   # the module's async fns, a fn's locals and states
 import async_await    # a receiver's type, what an await awaits
 import async_interp   # a print literal's placeholders, parsed before the walk
 import async_names    # a name of its own for each local
+import match_place { Matched }   # the match an arm's name is from
+import ownership { own_type_is_move_only_in }
 
 # ---------------------------------------------------------------------------
 # What an arm binds
@@ -163,6 +165,17 @@ pub fn al_lend(l: *AlLocal, lend: TypeKind) -> bool
     l.lent = lend == TypeKind.Ref
     true
 
+# `l`, of a payload's type, becomes what the arm of a lending match reads the
+# payload through: true; false as al_lend.  `match @place` binds a copy, taken
+# as the arm starts (§8.2).  A copy of a move-only payload would own nothing,
+# so that one is read where it lies.
+pub fn al_lend_binding(lower: *AsyncLower, l: *AlLocal, lend: TypeKind) -> bool
+    let is_struct: bool = l.ty == TypeKind.Struct
+    if lend == TypeKind.Ref and (is_struct or al_prim_name(l.ty).len > 0)
+        if not is_struct or not own_type_is_move_only_in(lower.ctx, lower.module, null, l.type_name)
+            return true
+    al_lend(l, lend)
+
 # `l`, an `[N]T` payload, becomes the `@&[N]T` a `match @&` binds, held as
 # a `*[N]T` field is (ptr_array): true; false for an array of fns.
 fn al_lend_array(l: *AlLocal) -> bool
@@ -299,7 +312,7 @@ fn al_bound(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, name_sv: StrView, at: 
     al_set_struct(l, st.ty)
     if at >= 0 and not al_payload_type(lower, l, st.ty, arm, at)
         return
-    if st.lend != TypeKind.Void and not al_lend(l, st.lend)
+    if st.lend != TypeKind.Void and not al_lend_binding(lower, l, st.lend)
         return
     r.local = l
 
@@ -333,6 +346,71 @@ pub fn al_arm_scope(lower: *AsyncLower, a: *AlFn, arm: *MatchArm, st: *AlScrut) 
     n
 
 # ---------------------------------------------------------------------------
+# Which mentions read the matched place
+# ---------------------------------------------------------------------------
+
+# The rename of the name that the place `e` starts at; None for a place that
+# starts at none.
+pub fn al_root_rename(a: *AlFn, e: *Expr) -> Option<*AlRename>
+    var root: *Expr = e
+    while root.kind == ExprKind.Member and root.left != null
+        root = root.left
+    if root.kind == ExprKind.Ident then al_rename_of(a, root.ident) else None
+
+# The place `r` was matched in, or the one that is in, may have been written
+# by `use`.
+fn al_place_written(a: *AlFn, r: *AlRename, use: *Expr) -> bool
+    if r.matched.write_reaches(use)
+        return true
+    match r.matched.root()
+        Some(root) =>
+            match al_rename_of(a, root)
+                Some(outer) => outer.matched.arm != null and al_place_written(a, outer, use)
+                None => false
+        None => false
+
+# `use` takes the address of the place it names, or matches it to lend it:
+# noted (AlPlaceUse) where that is an arm's payload still in its place.
+fn al_note_place_use(a: *AlFn, use: *Expr)
+    match al_root_rename(a, use)
+        Some(r) =>
+            if r.matched.arm == null or al_place_written(a, r, use)
+                return
+            let noted: *AlPlaceUse = compile_new<AlPlaceUse>()
+            noted.arm = r.matched.arm
+            noted.name = r.name
+            noted.use = use
+            noted.next = a.place_uses
+            a.place_uses = noted
+        None => pass
+
+# `use` is one al_note_place_use noted.
+pub fn al_is_place_use(a: *AlFn, use: *Expr) -> bool
+    var noted: *AlPlaceUse = a.place_uses
+    while noted != null
+        if noted.use == use
+            return true
+        noted = noted.next
+    false
+
+# Some mention reads what `arm` binds to `name` in the matched place.
+pub fn al_reads_place(a: *AlFn, arm: *MatchArm, name: StrView) -> bool
+    var noted: *AlPlaceUse = a.place_uses
+    while noted != null
+        if noted.arm == arm and noted.name.eq(name)
+            return true
+        noted = noted.next
+    false
+
+fn al_arm_reads_place(a: *AlFn, arm: *MatchArm) -> bool
+    var noted: *AlPlaceUse = a.place_uses
+    while noted != null
+        if noted.arm == arm
+            return true
+        noted = noted.next
+    false
+
+# ---------------------------------------------------------------------------
 # Analysis: the await points and the locals of one fn
 # ---------------------------------------------------------------------------
 
@@ -353,9 +431,15 @@ pub fn al_an_arms(lower: *AsyncLower, a: *AlFn, scrut: *Expr, arm: *MatchArm)
         let outer: *AlRename = a.renames
         if scrut != null
             let _: i32 = al_arm_scope(lower, a, cur, told)
+            var r: *AlRename = a.renames
+            while r != outer
+                r.matched = Matched { arm: cur, scrutinee: scrut }
+                r = r.next
         al_an_stmts(lower, a, cur.body_stmts, 0)
         al_an_expr(lower, a, cur.body)
         a.renames = outer
+        if scrut != null and al_arm_reads_place(a, cur)
+            al_note_place_use(a, scrut)
         cur = cur.next
 
 pub fn al_an_decl(lower: *AsyncLower, a: *AlFn, s: *Stmt, top: i32)
@@ -434,6 +518,8 @@ pub fn al_an_expr(lower: *AsyncLower, a: *AlFn, e: *Expr)
                 al_an_expr(lower, a, e.left)
             al_an_expr(lower, a, e.right)
         ExprKind.Unary =>
+            if e.op == OpKind.Addr
+                al_note_place_use(a, e.operand)
             al_an_expr(lower, a, e.operand)
         ExprKind.Call =>
             if e.func_name.ptr == null
