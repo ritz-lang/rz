@@ -141,6 +141,249 @@ ARMS = {
         "    v = E.Zero\n    (await go(@&v)) as i32\n"), 9),
 }
 
+
+TICK = "fn tick() -> Option<i32>\n    Some(1)\n\n"
+
+# An async arm that awaits runs in several states.  `{m}` is the scrutinee.
+# name -> (program, exit code)
+ASYNC_ARMS = {
+    "scalar_and_struct_payloads_read_after_each_write": (_main(TICK + """\
+async fn go(d: @&E) -> i64
+    match {m}
+        One(n) =>
+            *d = E.Two(P { a: 8, b: 8 })
+            let _ = await tick()
+            let first: i64 = n
+            *d = E.Zero
+            let _ = await tick()
+            first * 10 + n
+        Two(p) =>
+            *d = E.Zero
+            let _ = await tick()
+            let first: i64 = p.a * 10 + p.b
+            *d = E.One(6)
+            let second: i64 = p.a * 10 + p.b
+            let _ = await tick()
+            first + second + p.b
+        Zero => 9
+""", """\
+    var v: E = E.One(3)
+    if (await go(@&v)) != 33
+        return 1
+    if (await go(@&v)) != 9
+        return 2
+    v = E.Two(P { a: 2, b: 5 })
+    if (await go(@&v)) != 55
+        return 3
+    (await go(@&v)) as i32
+"""), 66),
+    "address_of_a_payload_is_in_the_enum_until_the_arm_writes_it": (_main(TICK + """\
+fn within(at: u64, start: u64) -> bool
+    at > start and at < start + sizeof(E) as u64
+
+async fn go(d: @&E, start: u64) -> i64
+    match {m}
+        One(n) =>
+            let _ = await tick()
+            if not within(@n as u64, start)
+                return 100
+            *d = E.Zero
+            let _ = await tick()
+            if within(@n as u64, start)
+                return 101
+            read(@n)
+        Two(p) =>
+            let _ = await tick()
+            if not within(@p.b as u64, start)
+                return 102
+            *d = E.One(6)
+            let _ = await tick()
+            if within(@p.b as u64, start)
+                return 103
+            sum(@p) + read(@p.b)
+        Zero => 9
+""", """\
+    var v: E = E.One(3)
+    let start: u64 = @v as u64
+    if (await go(@&v, start)) != 3
+        return 1
+    v = E.Two(P { a: 2, b: 5 })
+    (await go(@&v, start)) as i32
+"""), 30),
+    "catch_all_name_is_a_copy_of_the_enum": (_main(TICK + """\
+async fn go(d: @&E) -> i64
+    match {m}
+        Zero => 9
+        rest =>
+            let _ = await tick()
+            *d = E.Zero
+            let _ = await tick()
+            match rest
+                One(n) => n
+                _ => 8
+""", """\
+    var v: E = E.One(3)
+    let first: i64 = await go(@&v)
+    (first * 10 + (await go(@&v))) as i32
+"""), 39),
+    "reference_into_a_payload_s_payload_is_in_the_enum": (_main(TICK + """\
+enum Outer
+    Has(E)
+    Bare
+
+async fn inner_of(d: @&Outer) -> Option<@P>
+    match {m}
+        Has(slot) =>
+            let _ = await tick()
+            match slot
+                Two(p) => Some(@p)
+                _ => None
+        Bare => None
+""", """\
+    var v: Outer = Outer.Has(E.Two(P { a: 2, b: 5 }))
+    let start: u64 = @v as u64
+    match await inner_of(@&v)
+        Some(p) =>
+            if p as u64 <= start or p as u64 >= start + sizeof(Outer) as u64
+                return 1
+            sum(p) as i32
+        None => 2
+"""), 25),
+    "payloads_of_an_enum_that_can_own": (_main(TICK + """\
+enum Mixed
+    Own(D)
+    Num(i64)
+
+async fn go(d: @&Mixed, start: u64) -> i64
+    match {m}
+        Own(x) =>
+            let _ = await tick()
+            let id: i64 = x.id
+            *d = Mixed.Num(3)
+            let _ = await tick()
+            let at: u64 = @x as u64
+            if at > start and at < start + sizeof(Mixed) as u64 then id else 50
+        Num(n) =>
+            let _ = await tick()
+            *d = Mixed.Own(D { id: 7 })
+            let _ = await tick()
+            n
+
+fn run() -> i64
+    var v: Mixed = Mixed.Own(D { id: 4 })
+    let start: u64 = @v as u64
+    let first: i64 = await go(@&v, start)
+    let second: i64 = await go(@&v, start)
+    first * 10 + second
+""", """\
+    let got: i64 = run()
+    (got * 2 + g_log) as i32
+"""), 133),
+    "payload_read_after_a_call_writes_the_enum": (_main(TICK + """\
+fn clear(d: @&E)
+    *d = E.One(1)
+
+async fn go(d: @&E) -> i64
+    match {m}
+        Two(p) =>
+            clear(d)
+            let _ = await tick()
+            p.a * 10 + p.b
+        _ => 9
+""", """\
+    var v: E = E.Two(P { a: 2, b: 5 })
+    (await go(@&v)) as i32
+"""), 25),
+    "payload_of_a_payload_read_after_the_outer_enum_is_written": (_main(TICK + """\
+enum Outer
+    Has(E)
+    Bare
+
+async fn go(d: @&Outer) -> i64
+    match {m}
+        Has(e) =>
+            let _ = await tick()
+            match @e
+                Two(p) =>
+                    let _ = await tick()
+                    let first: i64 = sum(@p)
+                    *d = Outer.Has(E.Two(P { a: 8, b: 8 }))
+                    let _ = await tick()
+                    first + sum(@p) + p.b
+                _ => 1
+        Bare => 9
+""", """\
+    var v: Outer = Outer.Has(E.Two(P { a: 2, b: 5 }))
+    (await go(@&v)) as i32
+"""), 55),
+    "one_of_two_payloads_lent": (_main(TICK + """\
+enum Pair
+    Both(i64, P)
+    Other(i64, P)
+    Neither
+
+async fn go(d: @&Pair) -> i64
+    match {m}
+        Both(n, p) =>
+            let _ = await tick()
+            let first: i64 = sum(@p)
+            *d = Pair.Neither
+            let _ = await tick()
+            first + n
+        Other(n, p) =>
+            let _ = await tick()
+            sum(@p) - n
+        Neither => 9
+""", """\
+    var v: Pair = Pair.Both(7, P { a: 2, b: 5 })
+    if (await go(@&v)) != 32
+        return 1
+    v = Pair.Other(7, P { a: 2, b: 5 })
+    (await go(@&v)) as i32
+"""), 18),
+    "unit_variant_s_arm_builds_that_variant": (_main(TICK + """\
+fn id_of(h: Held) -> i64
+    match h
+        Full(x) => x.id
+        Empty => 8
+
+async fn go(d: @&Held) -> i64
+    match {m}
+        Full(x) =>
+            let _ = await tick()
+            x.id
+        Empty =>
+            let _ = await tick()
+            *d = Held.Full(D { id: 4 })
+            id_of(Empty)
+""", """\
+    var v: Held = Held.Empty
+    (await go(@&v)) as i32
+"""), 8),
+    "enum_that_owns_in_an_enum": (_main(TICK + """\
+enum Outer
+    Has(Held)
+    Bare
+
+async fn go(d: @&Outer) -> i64
+    match {m}
+        Has(h) =>
+            let _ = await tick()
+            match h
+                Full(x) => x.id
+                Empty => 1
+        Bare => 9
+
+fn run() -> i64
+    var v: Outer = Outer.Has(Held.Full(D { id: 4 }))
+    await go(@&v)
+""", """\
+    let got: i64 = run()
+    (got * 10 + g_log) as i32
+"""), 44),
+}
+
+
 # Each payload read back through `*r`: a reference, a pointer, an `@&` and a
 # user enum's variant.
 REFERENCE_PAYLOADS = """\
@@ -193,6 +436,9 @@ pub fn main() -> i32
 """
 
 ROWS = {f"matched_through_a_{name}": (_shape(*row), 0) for name, row in SHAPES.items()} | ARMS
+ROWS |= {f"{name}_in_an_async_arm_of_{spelled}": (program.replace("{m}", scrutinee), code)
+         for name, (program, code) in ASYNC_ARMS.items()
+         for spelled, scrutinee in {"match_d": "d", "match_at_deref_d": "@*d"}.items()}
 ROWS["payloads_that_refer_to_an_enum"] = (REFERENCE_PAYLOADS, 0)
 
 
