@@ -11,8 +11,8 @@ knows no tagged enum, so the slot stayed i64 and the init emitted
 test_input lost all 13 tests.  The `?` arm (`let x = h.r?`, #2267) already
 read a tagged-enum field by `is_tagged_enum_type`.
 
-Each row takes the field, then clears it, so a slot aliasing the field
-instead of copying it exits wrong.
+Each row that reads a local's field clears it after, so a slot aliasing the
+field instead of copying it exits wrong.
 """
 
 import pytest
@@ -54,6 +54,10 @@ def _main(body):
             f"    var r = R {{ hk: Some(Act.Cu(7)), n: Some(6), res: Ok(5) }}\n{body}")
 
 
+def _literal(body, decls=""):
+    return f"{TYPES}{decls}pub fn main() -> i32\n{body}"
+
+
 # name: (program, exit code).
 ROWS = {
     # prism's shape: a `self:&` method takes an Option<enum> field.
@@ -69,6 +73,18 @@ ROWS = {
     "result_field": (_main(
         "    let t = r.res\n    r.res = Err(4)\n    match t\n"
         "        Ok(v) => v as i32\n        Err(e) => e\n"), 5),
+    # A struct literal's field, in each form that reads its type.
+    "field_of_a_literal": (_literal("    let t = R { hk: None, n: Some(6), res: Ok(5) }.n\n"
+                                    "    t.unwrap_or(1) as i32\n"), 6),
+    "field_of_a_literal_matched": (_literal(
+        "    match R { hk: None, n: Some(6), res: Ok(5) }.n\n        Some(v) => v as i32\n        None => 1\n"), 6),
+    "field_of_a_literal_tried": (_literal(
+        "    tried().unwrap_or(1) as i32\n",
+        "fn tried() -> Option<u32>\n    Some(R { hk: None, n: Some(6), res: Ok(5) }.n? + 1)\n\n"), 7),
+    "field_of_a_generic_literal_matched": (_literal(
+        "    match G<R> { held: Some(R { hk: None, n: Some(6), res: Ok(5) }), e: 2 }.held\n"
+        "        Some(r) => r.n.unwrap_or(1) as i32\n        None => 1\n",
+        "struct G<T>\n    held: Option<T>\n    e: i64\n\n"), 6),
 }
 
 

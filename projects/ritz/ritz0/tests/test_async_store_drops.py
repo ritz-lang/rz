@@ -268,6 +268,7 @@ TEMPORARIES = {
     "option_of_a_temporary_not_bound": (
         _LOCAL, "    match both().held\n        Some(_) => pass\n        None => pass\n" + _T, 12),
     "option_of_a_temporary_given_by_an_arm": (_LOCAL, _given("both().held"), 21),
+    "option_of_a_literal_given_by_an_arm": (_LOCAL, _given("Both { held: Some(d(1)), e: d(2) }.held"), 21),
     "option_of_a_method_result_given_by_an_arm": (
         _LOCAL, "    let m: Makes = Makes { n: 1 }\n" + _given("m.both().held"), 21),
     "option_of_an_unwrapped_value_given_by_an_arm": (_LOCAL, _given("maybe_both(true).unwrap().held"), 21),
