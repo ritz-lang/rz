@@ -33,6 +33,10 @@ import mausoleum.server_async { serve_async }
 const PORT_BASE: i32 = 20000
 const PORT_SPAN: i32 = 30000
 const PORT_ATTEMPTS: i32 = 5
+# A reaped server's port can stay bound while the kernel tears down its
+# io_uring, longer on a busy host: 100 ms apart, at least 10 s in all.
+const RESTART_ATTEMPTS: i32 = 100
+const RESTART_PAUSE_MS: i64 = 100
 const READY_POLLS: i32 = 200        # x 50ms = 10s max wait per attempt
 const POOL_FRAMES: i32 = 1024
 const SIG_KILL: i32 = 9
@@ -217,7 +221,7 @@ pub fn live_db_restart(db: *LiveDb) -> i32
     live_db_stop(db)
     let port: i32 = db.port
     var attempt: i32 = 0
-    while attempt < PORT_ATTEMPTS
+    while attempt < RESTART_ATTEMPTS
         var pid: i32 = 0
         match fork()
             Ok(side) =>
@@ -235,7 +239,7 @@ pub fn live_db_restart(db: *LiveDb) -> i32
         if state == 2
             live_db_stop(db)
             return -2
-        sleep_ms(100)     # the old socket may still hold the port
+        sleep_ms(RESTART_PAUSE_MS)
         attempt += 1
     return -3
 
@@ -311,3 +315,35 @@ pub fn live_db_remove_store(db: *LiveDb)
     if db.has_dir
         rm_dir(live_db_dir(db))
         db.has_dir = false
+
+
+# Bind `sock` to `port` once the last server there has let go of it. False if
+# it never did.
+fn bind_when_free(sock: @&Socket, port: i32) -> bool
+    for _attempt in 0..RESTART_ATTEMPTS
+        if bind_any(sock, port)
+            return true
+        sleep_ms(RESTART_PAUSE_MS)
+    false
+
+
+# Keep `port` bound from a child that exits after `ms`, as the kernel does for
+# a killed server: nobody else can bind it, and a connection is refused. The
+# child's pid, for the caller to reap; None if the port could not be taken.
+pub fn live_db_hold_port(port: i32, ms: i64) -> Option<i32>
+    var sock: Socket = match socket_tcp_nonblock()
+        Ok(s) => s
+        Err(_) => return None
+    # The child's copy alone keeps the port.
+    defer sock.close()
+    if not bind_when_free(@&sock, port)
+        return None
+    match fork()
+        Ok(side) =>
+            match side
+                Child =>
+                    sleep_ms(ms)
+                    sys_exit(0)
+                    None
+                Parent(child) => Some(child)
+        Err(_) => None
