@@ -1,0 +1,132 @@
+# goliathd.swap: one server of the pool leaves, and the next takes its place
+# (docs/STORAGE_SERVICE.md section 6.2, steps 2 to 6)
+#
+#   prepare    a commit that records what the next server will seal under.
+#              The server goes on serving.
+#   leave      everything applied is made durable, and what the next server
+#              needs is written as the handover snapshot. Requests taken and
+#              not answered are named in it. No round may run after this,
+#              until `stay`.
+#   stay       only when nobody took over: the server goes on.
+#   succeed    the next server's half: the pool as the snapshot says it was
+#              left, nothing written and nothing answered.
+#   take_over  the next server serves: its first rounds answer the requests
+#              the last one owed.
+#
+# What the snapshot says of the disk's queue is the caller's (blockdrv), and
+# so are the kernel's calls around these steps (goliathd_main).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter }
+import ritzlib.strview { StrView }
+import goliath.adopt { Adopter, GivenKey, activate, adopt }
+import goliath.combined_writes { CombinedWrites }
+import goliath.handover {
+    Handover, HandoverError, HeldShadows, hand_over, record_successors, thaw,
+}
+import goliath.uberblock_ring { LabelDevice }
+import goliath.volume { VolumeError }
+import goliath.zil { NoSink }
+import blockdrv.blk_labels { Gathering }
+import goliathd.exchange_record { HeldExchange, exchange_schema, exchange_write, exchanges_of }
+import goliathd.handover_record { handover_of, handover_schema, handover_write }
+import goliathd.pool { Clocks, Pool }
+import goliathd.record { RecordRefusal }
+import goliathd.server { Server }
+
+# Why a server did not leave. It serves on.
+pub enum LeaveError
+    Pool(HandoverError)
+    Record(SnapError)           # the snapshot has no room for what is open
+
+# Why the next server did not take the pool. The snapshot is as good as it was.
+pub enum SucceedError
+    Record(RecordRefusal)
+    Pool(HandoverError)
+
+# What the next server starts from: the pool, and the exchanges for
+# `Server.resume`, each once its region is mapped.
+pub struct Succession<D>
+    pool: Pool<D>
+    exchanges: Vec<HeldExchange>
+
+# Describe the snapshot `leave` writes to `w`.
+pub fn swap_schema(w: @&SnapWriter) -> Result<(), SnapError>
+    exchange_schema(w)?
+    handover_schema(w)
+
+# Commit, recording what the next server seals under, its salts drawn from
+# `salt`. The server goes on; `leave` needs this first.
+pub fn prepare<D: LabelDevice + Gathering>(
+    server: @&Server<D>,
+    salt: fn() -> Option<[16]u8>,
+) -> Result<(), HandoverError>
+    record_successors(server.pool().volume(), salt)?
+    server.pool().committed()
+    Ok(())
+
+# Make every change applied durable and write what the next server needs as
+# the next records of `w`. On an error the server may go on as it was.
+pub fn leave<D: LabelDevice + Gathering>(
+    server: @&Server<D>,
+    w: @&SnapWriter,
+) -> Result<(), LeaveError>
+    let left: Handover = match hand_over(server.pool().volume(), HeldShadows.none())
+        Ok(state) => state
+        Err(why) => return Err(LeaveError.Pool(why))
+    match write_all(server, w, @left)
+        Ok(_) => Ok(())
+        Err(why) =>
+            match stay(server)
+                Ok(_) => Err(LeaveError.Record(why))
+                Err(broken) => Err(LeaveError.Pool(HandoverError.Volume(broken)))
+
+fn write_all<D: LabelDevice + Gathering>(
+    server: @Server<D>,
+    w: @&SnapWriter,
+    left: @Handover,
+) -> Result<(), SnapError>
+    for i in 0..server.exchanges.len()
+        if server.exchanges[i].broken
+            continue
+        let owed: Vec<u64> = server.owed(i)
+        exchange_write(
+            w, server.exchanges[i].client, server.exchanges[i].end.marks_owing(),
+            owed[0..owed.len()], @server.exchanges[i].handles,
+        )?
+    handover_write(w, left)
+
+# Serve on after `leave`, nobody having taken over.
+pub fn stay<D: LabelDevice + Gathering>(server: @&Server<D>) -> Result<(), VolumeError>
+    thaw(server.pool().volume())
+
+# The pool on `dev` as the snapshot `snap` says its last server left it,
+# served at `mount`. It reads, and writes nothing until `take_over`.
+pub fn succeed<D: LabelDevice + Gathering>(
+    dev: D,
+    snap: [u8],
+    mount: StrView,
+    clocks: Clocks,
+    adopter: Adopter,
+) -> Result<Succession<D>, SucceedError>
+    let exchanges: Vec<HeldExchange> = match exchanges_of(snap)
+        Ok(found) => found
+        Err(why) => return Err(SucceedError.Record(why))
+    let left: Handover = match handover_of(snap)
+        Ok(found) => found
+        Err(why) => return Err(SucceedError.Record(why))
+    var devs: Vec<CombinedWrites<D>> = vec_new<CombinedWrites<D>>()
+    devs.push(CombinedWrites.new(dev))
+    let keys: Vec<GivenKey> = vec_new<GivenKey>()
+    var sink = NoSink {}
+    match adopt(devs, @left, None, keys[0..0], adopter, @&sink)
+        Ok(vol) => Ok(Succession { pool: Pool.new(vol, mount, clocks), exchanges: exchanges })
+        Err(why) => Err(SucceedError.Pool(why))
+
+# Serve from now on: the name is this process's.
+pub fn take_over<D: LabelDevice + Gathering>(server: @&Server<D>) -> Result<(), VolumeError>
+    activate(server.pool().volume())?
+    server.pool().replayed()
+    Ok(())

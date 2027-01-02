@@ -1,0 +1,190 @@
+# One server of a pool replaced by another under its clients: every handle
+# goes on, every request is answered once, and nothing is written between
+# the last server's sync and the next one's taking over.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapWriter, snap_writer }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.adopt { Adopter }
+import goliathd.exchange_record { HeldExchange }
+import goliathd.grants { Grants }
+import goliathd.pool { Pool }
+import goliathd.server { Server }
+import goliathd.swap { Succession, leave, prepare, stay, succeed, take_over }
+import storage_abi.exchange { StoreDone }
+import storage_abi.request { NO_ARGS, StoreKind }
+import storage_abi.ring { store_region }
+import test.support.peer { Peer, attached, create_rw, next_answer, on, trusted }
+import test.support.ram_disk { DiskRef, RamDisk, ram_disk }
+import test.support.served { MOUNT, pool_on, served_clocks, served_wall }
+
+const SNAP_BYTES: i64 = 262144
+const CLIENT: u64 = 21
+const COLD: u8 = 0xC0
+const COLD_BYTES: i64 = 20000
+
+fn salt() -> Option<[16]u8>
+    var fresh: [16]u8 = [0; 16]
+    match random_fill(@fresh)
+        Ok(_) => Some(fresh)
+        Err(_) => None
+
+# `p`'s request answered with success: its answer.
+[[test_helper]]
+fn good(server: @&Server<DiskRef>, p: @&Peer) -> StoreDone
+    server.round()
+    let done: StoreDone = next_answer(p)
+    assert done.status == 0, "the request succeeds"
+    done
+
+[[test_helper]]
+fn write(server: @&Server<DiskRef>, p: @&Peer, handle: u64, at: u64, text: StrView)
+    p.send(StoreKind.Write, 1, on(handle, at), "", text.len, text.as_bytes())
+    good(server, p)
+
+[[test_helper]]
+fn assert_reads(server: @&Server<DiskRef>, p: @&Peer, handle: u64, want: StrView)
+    let none: [0]u8 = []
+    p.send(StoreKind.Read, 2, on(handle, 0), "", 64, @none)
+    let done: StoreDone = good(server, p)
+    assert done.value == want.len as u64, "the whole file"
+    let arena: Span<u8> = p.end.arena()
+    assert strview_from_bytes(arena[0..want.len]).eq(want), "its bytes"
+
+# `server` leaves: the length of its snapshot in `snap`.
+[[test_helper]]
+fn left(server: @&Server<DiskRef>, snap: @&Vec<u8>) -> i64
+    assert prepare(server, salt).is_ok(), "prepared"
+    frozen(server, snap)
+
+[[test_helper]]
+fn frozen(server: @&Server<DiskRef>, snap: @&Vec<u8>) -> i64
+    var w: SnapWriter = snap_writer(snap[0..SNAP_BYTES], 1).unwrap()
+    assert leave(server, @&w).is_ok(), "left"
+    w.finish().unwrap()
+
+# The server that takes over from `snap` for `p`, on a disk that refuses
+# every write until it has.
+[[test_helper]]
+fn successor(disk: @&RamDisk, snap: [u8], adopter: Adopter, p: @&Peer) -> Server<DiskRef>
+    disk.failing = true
+    var next: Succession<DiskRef> = match succeed(disk.share(), snap, MOUNT, served_clocks(), adopter)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the pool is taken"
+            unreachable("the assert stops the test")
+    assert next.exchanges.len() == 1, "one client"
+    let held: HeldExchange = next.exchanges.remove(0)
+    var server: Server<DiskRef> = Server.new(next.pool)
+    let region = store_region(p.region.as_ptr() as u64)
+    assert server.resume(CLIENT + 1, held, region, @p.auth, Grants.at(@&p.grants)), "its exchange"
+    disk.failing = false
+    server
+
+[[test]]
+fn test_a_swap_keeps_an_open_file_and_what_was_written_through_it() -> i32
+    var disk: RamDisk = ram_disk()
+    var p: Peer = trusted()
+    var snap: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    var a: Server<DiskRef> = Server.new(pool_on(@&disk, true))
+    attached(@&a, @&p, CLIENT)
+    p.sent(StoreKind.Open, 1, create_rw(), "/store/f")
+    let f: u64 = good(@&a, @&p).value
+    write(@&a, @&p, f, 0, "before")
+    assert prepare(@&a, salt).is_ok(), "prepared"
+    write(@&a, @&p, f, 6, " after")
+    p.sent(StoreKind.Remove, 3, NO_ARGS, "/store/f")
+    good(@&a, @&p)
+    let len: i64 = frozen(@&a, @&snap)
+    var b: Server<DiskRef> = successor(@&disk, snap[0..len], Adopter.First, @&p)
+    assert take_over(@&b).is_ok(), "it serves"
+    assert_reads(@&b, @&p, f, "before after")
+    write(@&b, @&p, f, 12, ", b")
+    assert b.pool().commit().is_ok(), "committed"
+    assert_reads(@&b, @&p, f, "before after, b")
+    p.sent(StoreKind.Close, 4, on(f, 0), "")
+    good(@&b, @&p)
+    0
+
+# /f on `disk`, too long to come with its inode, by a pool that is then gone:
+# the next pool has none of it cached.
+[[test_helper]]
+fn write_cold(disk: @&RamDisk)
+    var first: Pool<DiskRef> = pool_on(disk, true)
+    var bytes: Vec<u8> = vec_zeroed<u8>(COLD_BYTES)
+    for i in 0..COLD_BYTES
+        bytes[i] = COLD
+    assert first.volume().write("/f", bytes[0..COLD_BYTES], None, false, served_wall()).is_ok(), "written"
+    assert first.commit().is_ok(), "committed"
+
+[[test]]
+fn test_a_request_waiting_for_the_disk_is_answered_by_the_next_server() -> i32
+    var disk: RamDisk = ram_disk()
+    var q: Peer = trusted()
+    var snap: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    write_cold(@&disk)
+    var a: Server<DiskRef> = Server.new(pool_on(@&disk, false))
+    attached(@&a, @&q, CLIENT)
+    q.sent(StoreKind.Open, 1, NO_ARGS, "/store/f")
+    let f: u64 = good(@&a, @&q).value
+    assert prepare(@&a, salt).is_ok(), "prepared"
+    disk.slow = true
+    let none: [0]u8 = []
+    q.send(StoreKind.Read, 7, on(f, 10000), "", 64, @none)
+    a.round()
+    assert a.waiting() == 1 and q.answer().is_none(), "it waits for its read"
+    disk.slow = false
+    let len: i64 = frozen(@&a, @&snap)
+    var b: Server<DiskRef> = successor(@&disk, snap[0..len], Adopter.First, @&q)
+    assert q.answer().is_none(), "nothing is answered before it serves"
+    assert take_over(@&b).is_ok(), "it serves"
+    let done: StoreDone = good(@&b, @&q)
+    assert done.tag == 7 and done.value == 64, "the read, answered"
+    assert q.end.arena()[0] == COLD, "with the file's bytes"
+    b.round()
+    assert q.answer().is_none(), "once"
+    0
+
+[[test]]
+fn test_a_second_adopter_takes_what_the_first_died_with() -> i32
+    var disk: RamDisk = ram_disk()
+    var p: Peer = trusted()
+    var snap: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    var a: Server<DiskRef> = Server.new(pool_on(@&disk, true))
+    attached(@&a, @&p, CLIENT)
+    p.sent(StoreKind.Open, 1, create_rw(), "/store/f")
+    let f: u64 = good(@&a, @&p).value
+    write(@&a, @&p, f, 0, "kept")
+    let len: i64 = left(@&a, @&snap)
+    let dead: Server<DiskRef> = successor(@&disk, snap[0..len], Adopter.First, @&p)
+    assert dead.clients() == 1, "it had the client, and never served"
+    var c: Server<DiskRef> = successor(@&disk, snap[0..len], Adopter.Later(salt), @&p)
+    assert take_over(@&c).is_ok(), "the next one serves"
+    assert_reads(@&c, @&p, f, "kept")
+    write(@&c, @&p, f, 4, " on")
+    assert_reads(@&c, @&p, f, "kept on")
+    0
+
+[[test]]
+fn test_a_server_nobody_replaced_serves_on() -> i32
+    var disk: RamDisk = ram_disk()
+    var p: Peer = trusted()
+    var snap: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    var a: Server<DiskRef> = Server.new(pool_on(@&disk, true))
+    attached(@&a, @&p, CLIENT)
+    p.sent(StoreKind.Open, 1, create_rw(), "/store/f")
+    let f: u64 = good(@&a, @&p).value
+    left(@&a, @&snap)
+    assert stay(@&a).is_ok(), "thawed"
+    write(@&a, @&p, f, 0, "still here")
+    assert_reads(@&a, @&p, f, "still here")
+    var small: [128]u8 = [0; 128]
+    assert prepare(@&a, salt).is_ok(), "prepared again"
+    var w: SnapWriter = snap_writer(@small, 1).unwrap()
+    assert leave(@&a, @&w).is_err(), "no room for the record"
+    write(@&a, @&p, f, 0, "not frozen")
+    0
