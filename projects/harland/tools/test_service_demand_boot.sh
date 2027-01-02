@@ -11,6 +11,8 @@
 #     next connect starts it again; connects timed around the stop are all
 #     answered, as are those made while `svc restart` drains, ends and
 #     starts it;
+#   - two services that exit while svcd waits for a third to drain are each
+#     restarted;
 #   - a client waits no longer than its patience, and a service that only
 #     crashes is given up after the crash budget, its clients turned away.
 #
@@ -140,6 +142,12 @@ restart_ms=$(sed -n 's/^\[demand_check\] restarting at \([0-9]*\) ms/\1/p' "$LOG
 for at in $(sed -n 's/^\[demand_probe\] test.demand drained with [1-9][0-9]* client(s) at \([0-9]*\) ms/\1/p' "$LOG"); do
     [ "$at" -ge "${restart_ms:-0}" ] || fail "demand_echo was stopped with a client, at $at ms"
 done
+drained_ms=$(sed -n 's/^\[demand_probe\] test.slow drained with .* at \([0-9]*\) ms/\1/p' "$LOG" | head -n 1)
+for twin in twin_a twin_b; do
+    at=$(sed -n "s/^\[demand_probe\] $twin crashing at \([0-9]*\) ms/\1/p" "$LOG")
+    [ -n "$at" ] && [ "$at" -lt "${drained_ms:-0}" ] || fail "$twin did not exit during demand_slow's drain"
+    has "[demand_probe] $twin steady" || fail "$twin, which exited while svcd was busy, was not restarted"
+done
 has "[svcd] demand_echo hung" && fail "demand_echo was ended for its health"
 
 if [ "$ok" -eq 0 ]; then
@@ -151,5 +159,6 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: a service on demand started at its first connect, not at boot, and ran while it had a client"
 echo "PASS: idle, it was drained and stopped; the next connect started it again, and none was lost around the stop"
+echo "PASS: two services that exited while svcd waited for a third to drain were both restarted"
 echo "PASS: a connect without the capability started nothing; a service that only crashes was given up and its clients turned away"
 exit 0

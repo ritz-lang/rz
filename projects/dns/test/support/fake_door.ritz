@@ -15,7 +15,7 @@ import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import dns.admin { AdminRequest }
@@ -125,6 +125,7 @@ pub enum Act
     Flap(StrView)                   # the link drops and returns: two writes at once
     Administer(AdminRequest)        # an admin changes the live state
     LoseNetd                        # netd ends
+    ReadStatus                      # a program reads /sys/net/dns
     StartNetd                       # the next netd is up, with no lease yet
 
 struct Event
@@ -147,7 +148,9 @@ pub struct FakeDoor
     gone: Vec<u64>                  # the clients that have exited
     answers: Vec<Answered>
     last_look: u64
+    looks: i64                      # how often the desk looked with no work
     joins: Vec<Joined>
+    shown: String                   # `upstreams` as the last status read gave it
 
 # The desk said it uses another network's servers.
 struct Joined
@@ -163,8 +166,8 @@ pub fn fake_door(server: StrView) -> FakeDoor
     FakeDoor {
         script: script, times: vec_new<u64>(), lease_server: server, published: 1,
         leased: true,
-        owed: 0, gone: vec_new<u64>(), answers: vec_new<Answered>(), last_look: 0,
-        joins: vec_new<Joined>(),
+        owed: 0, gone: vec_new<u64>(), answers: vec_new<Answered>(), last_look: 0, looks: 0,
+        joins: vec_new<Joined>(), shown: string_new(),
     }
 
 fn request_for(name: StrView, qtype: RecordType) -> Vec<u8>
@@ -196,6 +199,14 @@ impl FakeDoor
             if self.answers[i].client == client
                 return i
         self.answers.len
+
+    # How often the desk looked at the lease with no work to do.
+    pub fn looked(self: @FakeDoor) -> i64
+        self.looks
+
+    # The servers the last status read gave, one a line.
+    pub fn servers_shown(self: @FakeDoor) -> StrView
+        self.shown.as_view()
 
     # When the desk took up the last network it joined.
     pub fn last_joined_at(self: @FakeDoor) -> Option<u64>
@@ -233,7 +244,7 @@ impl FakeDoor
         Some(event.act)
 
     # The next piece of work due, or None with the task parked.
-    fn due(self: @&FakeDoor, look_ms: u64) -> Option<Work>
+    fn due(self: @&FakeDoor, look_ms: Option<u64>) -> Option<Work>
         loop
             let client: u64 = (self.times.len - self.script.len()) as u64
             let ticket: Ticket = Ticket { client: client, seq: 1 }
@@ -266,6 +277,7 @@ impl FakeDoor
                     g_netd_up = false
                     self.leased = false
                     return Some(Work.NetdGone)
+                ReadStatus => return Some(Work.Status(client))
                 StartNetd =>
                     g_netd_up = true
                     self.published = 1
@@ -283,9 +295,13 @@ impl FakeDoor
                     }))
         if self.script.is_empty() and self.owed == 0
             return Some(Work.Close)
-        if g_now - self.last_look >= look_ms
-            self.last_look = g_now
-            return Some(Work.Look)
+        match look_ms
+            Some(ms) =>
+                if g_now - self.last_look >= ms
+                    self.last_look = g_now
+                    self.looks += 1
+                    return Some(Work.Look)
+            None => pass
         park_outside(None)
         None
 
@@ -304,7 +320,7 @@ fn address_in(body: [u8]) -> Option<u8>
         Err(_) => None
 
 impl Door for FakeDoor
-    async fn next(self: @&FakeDoor, look_ms: u64) -> Work
+    async fn next(self: @&FakeDoor, look_ms: Option<u64>) -> Work
         await self.due(look_ms)
 
     fn waits(self: @FakeDoor, client: Ticket) -> bool
@@ -324,7 +340,9 @@ impl Door for FakeDoor
         })
 
     fn show_status(self: @&FakeDoor, read: u64, status: @DnsStatus)
-        pass
+        match status.read("upstreams")
+            Ok(text) => self.shown = text
+            Err(_) => unreachable("the status tree has `upstreams`")
 
     fn joined(self: @&FakeDoor, servers: @Vec<SocketAddr>)
         self.joins.push(Joined { at: g_now, replies: self.answers.len })

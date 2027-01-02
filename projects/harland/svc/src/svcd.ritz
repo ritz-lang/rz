@@ -1689,7 +1689,18 @@ impl Supervisor
             states.push(self.services[i].state)
         states
 
-    # Move each service on, dependencies first: notice an exit, or start it
+    # A child of svcd's has exited: notice each service whose program has.
+    fn collect_exits(self: @&Supervisor, now_ms: i64)
+        for i in 0..self.services.len()
+            match self.services[i].state
+                Starting | Ready =>
+                    self.services[i].poll(now_ms)
+                    if self.services[i].has_finished()
+                        self.graph.note_finished(i)
+                    self.log_crash(i)
+                Inactive | Listening | Waiting | Stopping | Failed => pass
+
+    # Move each service on, dependencies first: look at its health, or start it
     # once its wait is over and its dependencies are settled.
     fn round(self: @&Supervisor, now_ms: i64)
         self.settle_names()
@@ -1700,7 +1711,6 @@ impl Supervisor
                     if now_ms >= at_ms
                         self.try_start(i, now_ms)
                 Starting | Ready =>
-                    self.services[i].poll(now_ms)
                     # Before the next Ping, whose Pong would count a client
                     # that stop_idle has to see.
                     if self.services[i].found_idle(now_ms)
@@ -1708,8 +1718,6 @@ impl Supervisor
                     let seated: bool = self.is_seated(i)
                     self.services[i].check_health(seated, now_ms)
                     self.services[i].check_run_limit(now_ms)
-                    if self.services[i].has_finished()
-                        self.graph.note_finished(i)
                     self.log_crash(i)
                 Stopping(_) => self.services[i].look_at_drain(now_ms)
                 Failed(_) => self.services[i].try_end_again(now_ms)
@@ -4054,12 +4062,17 @@ impl Users
                     None => pass
         false
 
+    # A child of svcd's has exited: collect those of every account's services.
+    fn collect_exits(self: @&Users, now_ms: i64)
+        for i in 0..self.sets.len()
+            self.sets[i].sup.collect_exits(now_ms)
+            self.sets[i].reap_collectors()
+
     # Move every account's services on, and answer whom that lets svcd answer.
     fn go_on(self: @&Users, now_ms: i64)
         for i in 0..self.sets.len()
             self.sets[i].sup.round(now_ms)
             self.sets[i].sup.carry_on(now_ms)
-            self.sets[i].reap_collectors()
         var a: i64 = 0
         while a < self.asks.len()
             if self.is_held_up(@self.asks[a])
@@ -4396,9 +4409,14 @@ pub fn main(args: Span<StrView>) -> i32
     var accounts: Users = users_new(@sup.holdings)
     let clock: Instant = Instant.now()
     var ready: Readiness = Readiness.Starting
+    var exits: bool = false         # a child may have exited since it was last looked for
     loop
         let now_ms: i64 = clock.elapsed().as_millis()
         let clocks: Clocks = clocks_at(now_ms)
+        if exits
+            sup.collect_exits(now_ms)
+            sup.logs.collect_exits(now_ms)
+            accounts.collect_exits(now_ms)
         sup.round(now_ms)
         sup.run_timers(clocks)
         if ready.came_up(sup.all_up(), now_ms) and sup.holdings.dataset.is_some()
@@ -4421,6 +4439,7 @@ pub fn main(args: Span<StrView>) -> i32
         if desk.callers.is_asking(@busy) and not rehearsing
             due = Some(now_ms)
         let arrivals: Arrivals = park(@desk.callers, @sup.logs, park_ms(now_ms, due, rehearsing))
+        exits = arrivals.exits
         let arrived_ms: i64 = clock.elapsed().as_millis()
         for i in 0..arrivals.clients.len()
             desk.callers.admit(@arrivals.clients[i], arrived_ms)
@@ -4473,4 +4492,4 @@ fn park(callers: @Callers, logs: @Logs, ms: i64) -> Arrivals
         Err(e) =>
             print("[svcd] cannot wait: {e.name()}\n")
             sleep_ms(if ms < REFUSED_WAIT_MS then ms else REFUSED_WAIT_MS)
-            Arrivals { clients: vec_new<Client>(), names: vec_new<NameEvent>() }
+            Arrivals { clients: vec_new<Client>(), names: vec_new<NameEvent>(), exits: true }

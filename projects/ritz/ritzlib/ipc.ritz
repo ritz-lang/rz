@@ -241,10 +241,13 @@ pub struct NameServer
     pid: u32
 
 # What a supervisor's wait gave: the clients of the services it serves, and
-# what became of the names it holds, each in order.
+# what became of the names it holds, each in order; and whether a child may
+# have exited since the last wait that said so (Watch.add_children). False
+# means none has: Child.try_wait would find every child running.
 pub struct Arrivals
     clients: Vec<Client>
     names: Vec<NameEvent>
+    exits: bool
 
 # What a wait watches: channel endpoints this process receives on, its pipe
 # and pty fds, shared memory it holds, a virtual machine it made, a device
@@ -468,9 +471,10 @@ const WAIT_INPUT: u32 = 1
 const WAIT_STDIN: u32 = 2
 const WAIT_CHILD: u32 = 4
 const WAIT_KEEP_INBOX: u32 = 8
-# WaitEvent.bits: a client connected, and `handle` is its channel; a held
-# name is wanted; the process `grant` serves a held name.
+# WaitEvent.bits: a client connected, and `handle` is its channel; a child
+# exited; a held name is wanted; the process `grant` serves a held name.
 const EVENT_ATTACH: u32 = 64
+const EVENT_CHILD: u32 = 512
 const EVENT_WANTED: u32 = 2048
 const EVENT_SERVED: u32 = 4096
 # Where such a record's bits hold the service's id.
@@ -533,7 +537,9 @@ struct Woke
 fn woke_by_nothing() -> Woke
     Woke {
         by: WokenBy { vm: false, fd: false, posted: false },
-        arrivals: Arrivals { clients: vec_new<Client>(), names: vec_new<NameEvent>() },
+        arrivals: Arrivals {
+            clients: vec_new<Client>(), names: vec_new<NameEvent>(), exits: false,
+        },
     }
 
 # `timeout` as the kernel's deadline: one below zero checks once.
@@ -559,6 +565,9 @@ fn platform_wait(watch: @Watch, deadline_ms: i64, flags: u32) -> Result<Woke, Er
     for i in 0..(req.out_count as i64)
         note_event(watch, out[i], @&woke.by)
         note_arrival(out[i], @&woke.arrivals)
+    # The kernel reports an exit once, and drops the record when `out` is full.
+    if req.out_count as i64 == WAIT_RECORDS_MAX
+        woke.arrivals.exits = true
     Ok(woke)
 
 # Keep the kernel's record `event` when it is one of the inbox's.
@@ -567,6 +576,8 @@ fn note_arrival(event: WaitEvent, arrivals: @&Arrivals)
     if (event.bits & EVENT_ATTACH) != 0
         let channel: CapHandle = CapHandle.from_packed(event.handle)
         arrivals.clients.push(Client { channel: channel, grant: event.grant, service: service })
+    else if (event.bits & EVENT_CHILD) != 0
+        arrivals.exits = true
     else if (event.bits & EVENT_WANTED) != 0
         arrivals.names.push(NameEvent.Wanted(service))
     else if (event.bits & EVENT_SERVED) != 0

@@ -195,6 +195,11 @@ Everything a server sends is untrusted input:
   A link that drops and returns is another network even when both name the
   same server: netd then writes the lease record more than once between two
   looks, and a renewal writes it once.
+- **Looks at the lease.** resolvd reads the lease before each request and
+  each read of its status, and each second while a lookup is under way or
+  netd has no lease. With a lease and nothing asked it rests, so renewals
+  that pass unseen in a long rest count as another network too: the next
+  request finds the cache empty.
 - **Time.** One lookup ends within 7 seconds, over every server, try and
   CNAME hop, whatever `timeout` and `tries` say, and a TCP connect nobody
   answers holds up no other request. A client waits 15 seconds for its reply.

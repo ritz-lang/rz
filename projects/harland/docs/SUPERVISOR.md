@@ -482,8 +482,12 @@ so svcd sends no `Ping` while another op is unanswered, asks no op over an
 unanswered `Ping` (the service may be reading it; svcd waits for its answer
 within the op's own limit), and an answer to a later op counts as the Pong.
 A refused `Ping` is no Pong: a frozen netd refuses it `WrongState`, and
-serves nothing. A service without a control page is not pinged
-or drained; §15.3 says when it is ready. A service answers through
+serves nothing. Every service is pinged on one beat, each whole second of
+svcd's clock, so svcd wakes once a second however many there are; a `Ping`
+is never more than a second after the last. svcd collects exits only when
+its wait says a child may have exited (`Arrivals.exits`), so a service with
+no control page costs a resting svcd nothing. A service without a control
+page is not pinged or drained; §15.3 says when it is ready. A service answers through
 `Supervised` (`say_ready`, then `answer(clients)` each turn of its loop);
 netd, authd and resolvd do. Built (O3): `Ready`, `Ping` and `health_ms`
 (`svc/src/svc_health.ritz`). Built (S3): `Activate` and `Drain`, for

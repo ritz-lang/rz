@@ -3,13 +3,16 @@
 # what it does:
 #
 #     echo   serve the name and answer every message with this run's pid
+#     slow   as echo, and take DRAIN_WORK_MS to drain, with DRAINING_MARK made first
 #     crash  exit 3 at once
+#     twin   exit 3 once DRAINING_MARK is there, the first run only
 #     mute   run, and never take the name or say Ready
 #
 # Each run prints `[demand_probe] NAME run PID`.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists, write_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Client, Message, Watch, recv, send }
 import ritzlib.option { Option }
@@ -29,6 +32,9 @@ const EXIT_CRASH: i32 = 3
 const WAIT_SECS: i64 = 60
 const PAUSE_MS: i64 = 1000
 const NS_PER_MS: i64 = 1_000_000
+const DRAINING_MARK: StrView = "/tmp/demand_probe.draining"
+const DRAIN_WORK_MS: i64 = 1500
+const MARK_LOOK_MS: i64 = 20
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 3
@@ -36,8 +42,10 @@ pub fn main(args: Span<StrView>) -> i32
     let name: StrView = args[1]
     print("[demand_probe] {name} run {process_id()}\n")
     match args[2]
-        "echo" => echo(name, args)
+        "echo" => echo(name, args, 0)
+        "slow" => echo(name, args, DRAIN_WORK_MS)
         "crash" => EXIT_CRASH
+        "twin" => twin(name)
         "mute" => mute()
         _ => EXIT_USAGE
 
@@ -45,7 +53,24 @@ fn mute() -> i32
     loop
         sleep_ms(PAUSE_MS)
 
-fn echo(name: StrView, args: Span<StrView>) -> i32
+# Wait for a service's drain to begin, and crash in it.
+fn twin(name: StrView) -> i32
+    if path_exists(DRAINING_MARK)
+        print("[demand_probe] {name} steady\n")
+        return mute()
+    while not path_exists(DRAINING_MARK)
+        sleep_ms(MARK_LOOK_MS)
+    print("[demand_probe] {name} crashing at {now_nanos() / NS_PER_MS} ms\n")
+    EXIT_CRASH
+
+# Be busy for `work_ms` as a service that drains is, and say so first.
+fn finish_work(name: StrView, work_ms: i64)
+    match write_file(DRAINING_MARK, "1\n")
+        Ok(_) => pass
+        Err(e) => print("[demand_probe] {name}: no mark: {e.name()}\n")
+    sleep_ms(work_ms)
+
+fn echo(name: StrView, args: Span<StrView>, work_ms: i64) -> i32
     let svcd: Supervised = match supervised(args)
         Some(s) => s
         None =>
@@ -68,6 +93,8 @@ fn echo(name: StrView, args: Span<StrView>) -> i32
         channels = answered(channels)
         match svcd.serve(channels.len() as u64)
             Some(order) =>
+                if work_ms > 0
+                    finish_work(name, work_ms)
                 let left: i64 = channels.len()
                 let now_ms: i64 = now_nanos() / NS_PER_MS
                 print("[demand_probe] {name} drained with {left} client(s) at {now_ms} ms\n")
