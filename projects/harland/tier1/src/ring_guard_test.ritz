@@ -1,0 +1,66 @@
+# ring_guard_test: a process that has its storage ring mapped can write its
+# requests and neither page that says what it may do.
+#
+# The storage service judges a client by the exchange's authority page, which
+# the kernel writes, and the kernel takes a handle's rights from its grant
+# page, which the service writes (docs/STORAGE_SERVICE.md section 5.2). Both
+# are mapped with the ring, to read. A child per page maps the ring and
+# stores to it: the store must end the child. One that stores to the arena,
+# the client's own, must live, or the others would prove nothing.
+#
+#     ring_guard_test DIR            DIR on a mount a service serves
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { stat }
+import ritzlib.harland.store_exchange { STORE_ARENA_OFF, STORE_AUTH_OFF, STORE_GRANT_OFF }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+
+const SELF: StrView = "/test/ring_guard_test"
+# In StoreRing's answer: one CPU with the service.
+const SHARES_CPU: i64 = 1
+# A process killed by a page fault, vector 14.
+const KILLED_BY_FAULT: i32 = 142
+const EXIT_SETUP: i32 = 2
+
+fn offset_of(page: StrView) -> u64
+    if page.eq("authority")
+        return STORE_AUTH_OFF
+    if page.eq("grant") then STORE_GRANT_OFF else STORE_ARENA_OFF
+
+# The child: a file call to have an exchange, the ring, and one store.
+fn store_to(dir: StrView, page: StrView) -> i32
+    match stat(dir)
+        Ok(_) => pass
+        Err(_) => return EXIT_SETUP
+    let ring: i64 = syscall0(SYS_STORE_RING)
+    if ring <= 0
+        return EXIT_SETUP
+    let at: *u64 = ((ring & ~SHARES_CPU) as u64 + offset_of(page)) as *u64
+    volatile_store(at, volatile_load(at))
+    0
+
+fn exit_of(dir: StrView, page: StrView) -> Result<i32, Errno>
+    var cmd: Command = Command.new(SELF)
+    cmd.arg(dir)
+    cmd.arg(page)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len == 3
+        return store_to(args[1], args[2])
+    if args.len != 2
+        return EXIT_SETUP
+    let pages: [3]StrView = ["arena", "authority", "grant"]
+    let wants: [3]i32 = [0, KILLED_BY_FAULT, KILLED_BY_FAULT]
+    for i in 0..3
+        let exit: i32 = exit_of(args[1], pages[i]).unwrap_or(-1)
+        if exit != wants[i]
+            print("[ring_guard_test] FAIL: a store to the {pages[i]} page: exit {exit}, not {wants[i]}\n")
+            return 1
+    print("[ring_guard_test] the ring is the client's, its authority and its grants are not: ok\n")
+    0
