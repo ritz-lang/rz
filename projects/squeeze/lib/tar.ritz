@@ -3,9 +3,21 @@
 # `TarReader.new(bytes)` walks the archive one entry at a time. It reads POSIX
 # ustar headers (the name joined to the 155-byte prefix), GNU long names and
 # long link targets ('L', 'K'), and pax extended headers ('x': `path`,
-# `linkpath`, `uid` and `gid`; the global 'g' header is read past). The archive is untrusted:
-# every size and offset a header gives is checked against the bytes that are
-# left before it is used, and every header's checksum is verified.
+# `linkpath`, `size`, `uid` and `gid`; of a global 'g' header, `size` only).
+# The archive is untrusted: every size and offset a header gives is checked
+# against the bytes that are left before it is used, and every header's
+# checksum is verified.
+#
+# What an entry says is passed on as it stands. A caller that unpacks checks:
+# - `path`, and a hard link's `link`: absolute, empty, with a `..` or a NUL in
+#   it, or a name the caller keeps for itself;
+# - a symlink's `link`, and every path that goes through a symlink an earlier
+#   entry made, for leaving the destination;
+# - a path that comes twice, and a file where a directory was, or the reverse;
+# - how many entries there are, and how many bytes they make in all;
+# - `kind`: a device, a fifo or an unknown type is `Other`, not an error;
+# - `mode`, which keeps the set-uid, set-gid and sticky bits;
+# - `uid` and `gid`, which can be any i64 from 0, before narrowing them.
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -109,13 +121,15 @@ pub struct TarReader
     long_link: Option<StrView>  # a pending 'K' or pax `linkpath`
     pax_uid: Option<i64>        # a pending pax `uid`
     pax_gid: Option<i64>        # a pending pax `gid`
+    pax_size: Option<i64>       # a pending pax `size`
+    global_size: Option<i64>    # the last global pax `size`, for every entry after it
     pending_at: i64             # the header that left them pending
 
 impl TarReader
     pub fn new(bytes: [u8]) -> TarReader
         TarReader {
             bytes: bytes, at: 0, done: false, long_path: None, long_link: None,
-            pax_uid: None, pax_gid: None, pending_at: 0,
+            pax_uid: None, pax_gid: None, pax_size: None, global_size: None, pending_at: 0,
         }
 
     # The next entry, or None after the end-of-archive blocks: two zero
@@ -131,7 +145,9 @@ impl TarReader
                 return Ok(None)
             if not checksum_matches(header)
                 return Err(TarError { kind: TarErrorKind.BadChecksum, at: at })
-            let size: i64 = number_field(header, SIZE_AT, SIZE_LEN, "size", at)?
+            let flag: u8 = header[TYPEFLAG_AT]
+            let header_size: i64 = number_field(header, SIZE_AT, SIZE_LEN, "size", at)?
+            let size: i64 = self.size_of(flag, header_size)
             let data_at: i64 = at + TAR_BLOCK
             if size > self.bytes.len - data_at
                 return Err(TarError { kind: TarErrorKind.TruncatedData, at: at })
@@ -139,7 +155,6 @@ impl TarReader
             let padded: i64 = (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
             # Padding the archive leaves off its last entry shows as MissingEnd.
             self.at = if padded > self.bytes.len - data_at then self.bytes.len else data_at + padded
-            let flag: u8 = header[TYPEFLAG_AT]
             match flag
                 TYPE_GNU_LONG_NAME =>
                     self.long_path = Some(text_until_nul(data))
@@ -150,7 +165,7 @@ impl TarReader
                 TYPE_PAX =>
                     self.read_pax(data, at)?
                     self.pending_at = at
-                TYPE_PAX_GLOBAL => pass
+                TYPE_PAX_GLOBAL => self.read_global_pax(data, at)?
                 _ =>
                     let mode: i64 = number_field(header, MODE_AT, MODE_LEN, "mode", at)?
                     let uid: i64 = number_field(header, UID_AT, ID_LEN, "uid", at)?
@@ -158,6 +173,13 @@ impl TarReader
                     let pax_uid: i64 = self.pax_uid.unwrap_or(uid)
                     let owner = Owner { uid: pax_uid, gid: self.pax_gid.unwrap_or(gid) }
                     return Ok(Some(self.entry(header, flag, mode, owner, data)))
+
+    # How many bytes follow a header that gives `header_size`: for an entry, a
+    # pax `size` comes first; an extension header has only its own.
+    fn size_of(self: @TarReader, flag: u8, header_size: i64) -> i64
+        match flag
+            TYPE_GNU_LONG_NAME | TYPE_GNU_LONG_LINK | TYPE_PAX | TYPE_PAX_GLOBAL => header_size
+            _ => self.pax_size.unwrap_or(self.global_size.unwrap_or(header_size))
 
     # The 512 bytes at `at`, or why there are not 512 there.
     fn header_at(self: @TarReader, at: i64) -> Result<[u8], TarError>
@@ -176,7 +198,8 @@ impl TarReader
             if not is_zero_block(second)
                 return Err(TarError { kind: TarErrorKind.LoneZeroBlock, at: at })
         let names_pending: bool = self.long_path.is_some() or self.long_link.is_some()
-        if names_pending or self.pax_uid.is_some() or self.pax_gid.is_some()
+        let ids_pending: bool = self.pax_uid.is_some() or self.pax_gid.is_some()
+        if names_pending or ids_pending or self.pax_size.is_some()
             return Err(TarError { kind: TarErrorKind.DanglingExtension, at: self.pending_at })
         self.done = true
         Ok(())
@@ -195,6 +218,7 @@ impl TarReader
         self.long_link = None
         self.pax_uid = None
         self.pax_gid = None
+        self.pax_size = None
         let kind: TarKind = kind_of(flag)
         let target: StrView = match kind
             HardLink | Symlink => link
@@ -204,36 +228,58 @@ impl TarReader
             gid: owner.gid, data: data,
         }
 
-    # Take `path`, `linkpath`, `uid` and `gid` from a pax header's records, each
-    # "<length> <key>=<value>\n" with <length> counting the whole record.
+    # Take what the next entry needs from a pax header's records.
     fn read_pax(self: @&TarReader, data: [u8], at: i64) -> Result<(), TarError>
-        let bad = TarError { kind: TarErrorKind.BadPax, at: at }
         var rest: StrView = strview_from_bytes(data)
         while rest.len > 0
-            let digits = rest.split_digits()
-            let len: i64 = match digits.before.parse_i64()
-                Some(n) => n
-                None => return Err(bad)
-            # The shortest record is "<length> k=\n".
-            if len < digits.before.len + 3 or len > rest.len
-                return Err(bad)
-            if rest.get(digits.before.len) != ' ' or rest.get(len - 1) != '\n'
-                return Err(bad)
-            let body: StrView = rest.slice(digits.before.len + 1, len - 1)
-            let pair = match body.split_once('=')
-                Some(p) => p
-                None => return Err(bad)
-            match pair.before
-                "path" => self.long_path = Some(pair.after)
-                "linkpath" => self.long_link = Some(pair.after)
-                "uid" => self.pax_uid = Some(pax_id(pair.after, at)?)
-                "gid" => self.pax_gid = Some(pax_id(pair.after, at)?)
+            let record: PaxRecord = first_pax_record(rest, at)?
+            match record.key
+                "path" => self.long_path = Some(record.value)
+                "linkpath" => self.long_link = Some(record.value)
+                "size" => self.pax_size = Some(pax_number(record.value, at)?)
+                "uid" => self.pax_uid = Some(pax_number(record.value, at)?)
+                "gid" => self.pax_gid = Some(pax_number(record.value, at)?)
                 _ => pass
-            rest = rest.skip(len)
+            rest = rest.skip(record.len)
         Ok(())
 
-# A pax `uid` or `gid`: decimal digits that fit in an i64.
-fn pax_id(text: StrView, at: i64) -> Result<i64, TarError>
+    # Take `size` from a global pax header: it says where every later entry
+    # ends, so it can't be read past as the names and owners are.
+    fn read_global_pax(self: @&TarReader, data: [u8], at: i64) -> Result<(), TarError>
+        var rest: StrView = strview_from_bytes(data)
+        while rest.len > 0
+            let record: PaxRecord = first_pax_record(rest, at)?
+            if record.key.eq("size")
+                self.global_size = Some(pax_number(record.value, at)?)
+            rest = rest.skip(record.len)
+        Ok(())
+
+# One record of a pax header, views into the archive.
+struct PaxRecord
+    key: StrView
+    value: StrView
+    len: i64                    # the whole record's bytes
+
+# The record at the front of `rest`: "<length> <key>=<value>\n", with <length>
+# counting all of it.
+fn first_pax_record(rest: StrView, at: i64) -> Result<PaxRecord, TarError>
+    let bad = TarError { kind: TarErrorKind.BadPax, at: at }
+    let digits = rest.split_digits()
+    let len: i64 = match digits.before.parse_i64()
+        Some(n) => n
+        None => return Err(bad)
+    # The shortest record is "<length> k=\n".
+    if len < digits.before.len + 3 or len > rest.len
+        return Err(bad)
+    if rest.get(digits.before.len) != ' ' or rest.get(len - 1) != '\n'
+        return Err(bad)
+    let body: StrView = rest.slice(digits.before.len + 1, len - 1)
+    match body.split_once('=')
+        Some(pair) => Ok(PaxRecord { key: pair.before, value: pair.after, len: len })
+        None => Err(bad)
+
+# A pax `size`, `uid` or `gid`: decimal digits that fit in an i64.
+fn pax_number(text: StrView, at: i64) -> Result<i64, TarError>
     if text.is_empty() or text.get(0) < '0' or text.get(0) > '9'
         return Err(TarError { kind: TarErrorKind.BadPax, at: at })
     match text.parse_i64()

@@ -16,7 +16,7 @@
 #   INFLATE_ERR_*: the fixed-buffer form the streaming readers use.
 
 import ritzlib.crc32 { Crc32 }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 
@@ -35,6 +35,7 @@ pub enum DeflateError
     OutputFull                  # the output would pass the caller's limit
     InvalidCode                 # a Huffman table or code is invalid
     InvalidDistance             # a back-reference points before the output
+    TrailingBytes               # the input runs on past the last block
     OutOfMemory                 # the output buffer could not be grown
 
 # The codes `inflate` returns, one per DeflateError.
@@ -45,6 +46,7 @@ pub const INFLATE_ERR_NLEN_MISMATCH: i64 = -3
 pub const INFLATE_ERR_OUTPUT_FULL: i64 = -4
 pub const INFLATE_ERR_INVALID_CODE: i64 = -5
 pub const INFLATE_ERR_INVALID_DISTANCE: i64 = -6
+pub const INFLATE_ERR_TRAILING_BYTES: i64 = -7
 
 impl DeflateError
     # The INFLATE_ERR_* code `inflate` reports for this failure. A buffer
@@ -57,6 +59,7 @@ impl DeflateError
             DeflateError.OutputFull => INFLATE_ERR_OUTPUT_FULL
             DeflateError.InvalidCode => INFLATE_ERR_INVALID_CODE
             DeflateError.InvalidDistance => INFLATE_ERR_INVALID_DISTANCE
+            DeflateError.TrailingBytes => INFLATE_ERR_TRAILING_BYTES
             DeflateError.OutOfMemory => INFLATE_ERR_OUTPUT_FULL
 
 
@@ -72,6 +75,8 @@ const END_OF_BLOCK: i32 = 256
 const FIRST_LENGTH_SYMBOL: i32 = 257
 const LENGTH_CODES: i32 = 29
 const DISTANCE_CODES: i32 = 30
+# The literals, the end of block and the length codes together.
+const LITLEN_CODES: i32 = 286
 
 # The first output buffer is EXPECTED_RATIO times the input, at least
 # MIN_OUTPUT_CAPACITY bytes.
@@ -158,10 +163,15 @@ fn init_fixed_huffman_tables()
     if g_fixed_tables_init
         return
     huffman_fixed_litlen_lengths(@g_fixed_litlen_lengths[0])
-    huffman_build_decode_table(@g_fixed_litlen_table, @g_fixed_litlen_lengths[0], 288)
+    build_fixed_table(@&g_fixed_litlen_table, @g_fixed_litlen_lengths)
     huffman_fixed_dist_lengths(@g_fixed_dist_lengths[0])
-    huffman_build_decode_table(@g_fixed_dist_table, @g_fixed_dist_lengths[0], 32)
+    build_fixed_table(@&g_fixed_dist_table, @g_fixed_dist_lengths)
     g_fixed_tables_init = true
+
+fn build_fixed_table(table: @&HuffmanTable, lengths: [u8])
+    match huffman_build_decode_table(table, lengths)
+        Ok(_) => pass
+        Err(_) => unreachable("the fixed code sets are complete")
 
 
 # ============================================================================
@@ -330,15 +340,16 @@ fn copy_into_new(kept: [u8], cap: i64) -> Result<Vec<u8>, DeflateError>
 # Entry points
 # ============================================================================
 
-# Decodes the raw deflate stream in `input`. The bytes are the caller's and
-# never pass `limit`. An empty input is an empty stream.
+# Decodes the raw deflate stream that is the whole of `input`: TrailingBytes
+# when its last block ends before the input does. The bytes are the caller's
+# and never pass `limit`. An empty input is an empty stream.
 pub fn inflate_bytes(input: [u8], limit: i64) -> Result<Vec<u8>, DeflateError>
-    let buffer: Vec<u8> = vec_zeroed<u8>(first_capacity(input, limit))
-    var out: Inflated = Inflated { bytes: buffer, len: 0, limit: limit }
-    if input.len > 0
-        decode_blocks(@&BitWindow.new(input), @&out)?
-    out.bytes.truncate(out.len)
-    Ok(out.bytes)
+    if input.len == 0
+        return Ok(vec_new<u8>())
+    let found: InflatedPrefix = inflate_from(input, limit, first_capacity(input, limit))?
+    if found.consumed < input.len
+        return Err(DeflateError.TrailingBytes)
+    Ok(found.bytes)
 
 
 # A deflate stream decoded from the front of a longer input.
@@ -351,7 +362,12 @@ pub struct InflatedPrefix
 # `limit` taken from untrusted input is never allocated up front.
 pub fn inflate_prefix(input: [u8], limit: i64) -> Result<InflatedPrefix, DeflateError>
     let first: i64 = if limit < MIN_OUTPUT_CAPACITY then limit else MIN_OUTPUT_CAPACITY
-    let buffer: Vec<u8> = vec_zeroed<u8>(if first < 0 then 0 else first)
+    inflate_from(input, limit, if first < 0 then 0 else first)
+
+
+# The stream at the front of `input`, in a buffer that starts at `capacity`.
+fn inflate_from(input: [u8], limit: i64, capacity: i64) -> Result<InflatedPrefix, DeflateError>
+    let buffer: Vec<u8> = vec_zeroed<u8>(capacity)
     var out: Inflated = Inflated { bytes: buffer, len: 0, limit: limit }
     var window: BitWindow = BitWindow.new(input)
     decode_blocks(@&window, @&out)?
@@ -373,8 +389,8 @@ fn first_capacity(input: [u8], limit: i64) -> i64
     if cap < 0 then 0 else cap
 
 
-# Decompresses a raw deflate stream into `output_cap` bytes at `output`.
-# Returns the bytes written, or an INFLATE_ERR_* code.
+# Decompresses the raw deflate stream that is the whole of `input` into
+# `output_cap` bytes at `output`. Returns the bytes written, or an INFLATE_ERR_* code.
 pub fn inflate(input: *u8, input_len: i64, output: *u8, output_cap: i64) -> i64
     match inflate_bytes(span_from_ptr<u8>(input, input_len), output_cap)
         Ok(out) =>
@@ -464,28 +480,62 @@ fn read_code_lens(window: @&BitWindow, cl: @HuffmanTable, lens: [u8]) -> Result<
     Ok(())
 
 
+# Refuses a dynamic block that declares more codes than deflate defines. The
+# 5-bit counts reach 288 and 32; the codes past these never mean anything.
+fn check_code_counts(hlit: i32, hdist: i32) -> Result<(), DeflateError>
+    if hlit > LITLEN_CODES or hdist > DISTANCE_CODES
+        return Err(DeflateError.InvalidCode)
+    Ok(())
+
+
+# The table of the code-length code, which has to be complete.
+fn code_length_table(table: @&HuffmanTable, lengths: [u8]) -> Result<(), DeflateError>
+    match huffman_build_decode_table(table, lengths)
+        Ok(shape) => match shape
+            CodeSet.Complete => Ok(())
+            CodeSet.Lone | CodeSet.Empty => Err(DeflateError.InvalidCode)
+        Err(_) => Err(DeflateError.InvalidCode)
+
+
+# The two tables of a dynamic block, from its `hlit` literal/length code
+# lengths and the distance ones after them. A set of one 1-bit code is
+# allowed, as is a block with no distance codes, which has no matches. The end
+# of block must have a code.
+fn block_tables(
+    litlen: @&HuffmanTable, dist: @&HuffmanTable, lengths: [u8], hlit: i64
+) -> Result<(), DeflateError>
+    if lengths[END_OF_BLOCK] == 0
+        return Err(DeflateError.InvalidCode)
+    if huffman_build_decode_table(litlen, lengths.slice(0, hlit)).is_err()
+        return Err(DeflateError.InvalidCode)
+    if huffman_build_decode_table(dist, lengths.slice(hlit, lengths.len)).is_err()
+        return Err(DeflateError.InvalidCode)
+    Ok(())
+
+
 # A dynamic block: HLIT, HDIST and HCLEN, the code-length code, the
 # literal/length and distance code lengths it encodes, then the data.
 fn decode_dynamic(window: @&BitWindow, out: @&Inflated) -> Result<(), DeflateError>
     let hlit: i32 = window.take(5)? as i32 + 257
     let hdist: i32 = window.take(5)? as i32 + 1
     let hclen: i32 = window.take(4)? as i32 + 4
+    check_code_counts(hlit, hdist)?
 
     var cl_lengths: [19]u8 = [0; 19]
     for i in 0..hclen
         cl_lengths[CODE_LENGTH_ORDER[i]] = window.take(3)? as u8
     var cl_table: HuffmanTable
-    huffman_build_decode_table(@cl_table, @cl_lengths[0], 19)
+    code_length_table(@&cl_table, @cl_lengths)?
 
     var lengths: [320]u8 = [0; 320]
     let total: i64 = (hlit + hdist) as i64
     let all: [u8] = @lengths
-    read_code_lens(window, @cl_table, all.slice(0, total))?
+    let lens: [u8] = all.slice(0, total)
+    read_code_lens(window, @cl_table, lens)?
 
     var litlen_table: HuffmanTable
     var dist_table: HuffmanTable
-    huffman_build_decode_table(@litlen_table, @lengths[0], hlit)
-    huffman_build_decode_table(@dist_table, @lengths[hlit], hdist)
+    block_tables(@&litlen_table, @&dist_table, lens, hlit as i64)?
     decode_huffman(window, @litlen_table, @dist_table, out)
 
 
@@ -569,6 +619,11 @@ pub trait ByteSink
 pub enum StreamFail
     Deflate(DeflateError)
     Halted(Halt)
+
+fn of_deflate(result: Result<(), DeflateError>) -> Result<(), StreamFail>
+    match result
+        Ok(_) => Ok(())
+        Err(e) => Err(StreamFail.Deflate(e))
 
 # A source over bytes the caller already holds, read in STREAM_CHUNK pieces.
 pub struct SpanSource
@@ -788,12 +843,13 @@ fn stream_dynamic<S: ByteSource, K: ByteSink>(
     let hlit: i32 = stream_take(bits, src, 5)? as i32 + 257
     let hdist: i32 = stream_take(bits, src, 5)? as i32 + 1
     let hclen: i32 = stream_take(bits, src, 4)? as i32 + 4
+    of_deflate(check_code_counts(hlit, hdist))?
 
     var cl_lengths: [19]u8 = [0; 19]
     for i in 0..hclen
         cl_lengths[CODE_LENGTH_ORDER[i]] = stream_take(bits, src, 3)? as u8
     var cl_table: HuffmanTable
-    huffman_build_decode_table(@cl_table, @cl_lengths[0], 19)
+    of_deflate(code_length_table(@&cl_table, @cl_lengths))?
 
     var lengths: [320]u8 = [0; 320]
     let total: i64 = (hlit + hdist) as i64
@@ -827,8 +883,7 @@ fn stream_dynamic<S: ByteSource, K: ByteSink>(
 
     var litlen_table: HuffmanTable
     var dist_table: HuffmanTable
-    huffman_build_decode_table(@litlen_table, @lengths[0], hlit)
-    huffman_build_decode_table(@dist_table, @lengths[hlit], hdist)
+    of_deflate(block_tables(@&litlen_table, @&dist_table, lens, hlit as i64))?
     stream_huffman(bits, src, @litlen_table, @dist_table, out, sink)
 
 

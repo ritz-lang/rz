@@ -1,0 +1,118 @@
+# Bytes hidden between the end of a compressed stream and its trailer, which
+# gzip and zlib refuse: they read the trailer where the stream ends.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.compress { Level, gzip_encode, zlib_encode }
+import lib.decompress { SqueezeError, gzip_decode, zlib_decode }
+import lib.inflate { DeflateError, inflate_bytes }
+import lib.inflate_stream_idiom { InflateError, InflateKind, Inflater }
+
+const GZIP_TRAILER: i64 = 8
+const ZLIB_TRAILER: i64 = 4
+const LIMIT: i64 = 64
+const SHOWN: StrView = "hello"
+const HIDDEN: StrView = "goodbye"
+
+[[test_helper]]
+fn gzipped(text: StrView) -> Vec<u8>
+    match gzip_encode(text.as_bytes(), Level.Default)
+        Ok(gz) => gz
+        Err(_) =>
+            assert false, "the text encodes"
+            vec_new<u8>()
+
+[[test_helper]]
+fn zlibbed(text: StrView) -> Vec<u8>
+    match zlib_encode(text.as_bytes(), Level.Default)
+        Ok(packed) => packed
+        Err(_) =>
+            assert false, "the text encodes"
+            vec_new<u8>()
+
+# `stream` with `extra` put just before its last `trailer` bytes.
+fn with_hidden(stream: [u8], trailer: i64, extra: [u8]) -> Vec<u8>
+    let body: i64 = stream.len - trailer
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(stream.slice(0, body))
+    out.push_span(extra)
+    out.push_span(stream.slice(body, stream.len))
+    out
+
+[[test_helper]]
+fn expect_trailing(result: Result<Vec<u8>, SqueezeError>)
+    match result
+        Ok(_) =>
+            assert false, "the hidden bytes are refused"
+        Err(e) =>
+            assert e == SqueezeError.TrailingBytes, "TrailingBytes"
+
+# The incremental decoder refuses `stream` for its hidden bytes too.
+[[test_helper]]
+fn expect_inflater_trailing(kind: InflateKind, stream: [u8])
+    var inflater = Inflater.new(kind)
+    assert inflater.push(stream).is_ok(), "the input is taken"
+    assert inflater.finish().is_ok(), "the input is long enough"
+    var out: [64]u8 = [0; 64]
+    match inflater.pull(@out)
+        Ok(_) =>
+            assert false, "the hidden bytes are refused"
+        Err(e) =>
+            assert e == InflateError.TrailingBytes, "TrailingBytes"
+
+[[test]]
+fn test_gzip_decode_refuses_bytes_between_the_stream_and_its_trailer() -> i32
+    let gz: Vec<u8> = gzipped(SHOWN)
+    assert gzip_decode(span_from_vec<u8>(@gz), LIMIT).is_ok(), "the stream alone decodes"
+    let junk: Vec<u8> = with_hidden(span_from_vec<u8>(@gz), GZIP_TRAILER, "junk".as_bytes())
+    expect_trailing(gzip_decode(span_from_vec<u8>(@junk), LIMIT))
+    let one: Vec<u8> = with_hidden(span_from_vec<u8>(@gz), GZIP_TRAILER, "\0".as_bytes())
+    expect_trailing(gzip_decode(span_from_vec<u8>(@one), LIMIT))
+    0
+
+[[test]]
+fn test_gzip_decode_refuses_a_member_hidden_before_the_trailer() -> i32
+    let gz: Vec<u8> = gzipped(SHOWN)
+    let whole: [u8] = span_from_vec<u8>(@gz)
+    # The first member complete, a second one, then the first one's trailer
+    # again, so the last eight bytes still match what is shown.
+    var extra: Vec<u8> = vec_new<u8>()
+    extra.push_span(whole.slice(whole.len - GZIP_TRAILER, whole.len))
+    let second: Vec<u8> = gzipped(HIDDEN)
+    extra.push_span(span_from_vec<u8>(@second))
+    let hidden: Vec<u8> = with_hidden(whole, GZIP_TRAILER, span_from_vec<u8>(@extra))
+    expect_trailing(gzip_decode(span_from_vec<u8>(@hidden), LIMIT))
+    0
+
+[[test]]
+fn test_zlib_decode_refuses_bytes_between_the_stream_and_its_trailer() -> i32
+    let packed: Vec<u8> = zlibbed(SHOWN)
+    assert zlib_decode(span_from_vec<u8>(@packed), LIMIT).is_ok(), "the stream alone decodes"
+    let junk: Vec<u8> = with_hidden(span_from_vec<u8>(@packed), ZLIB_TRAILER, "junk".as_bytes())
+    expect_trailing(zlib_decode(span_from_vec<u8>(@junk), LIMIT))
+    0
+
+[[test]]
+fn test_inflater_refuses_bytes_between_the_stream_and_its_trailer() -> i32
+    let gz: Vec<u8> = gzipped(SHOWN)
+    let bad_gzip: Vec<u8> = with_hidden(span_from_vec<u8>(@gz), GZIP_TRAILER, "junk".as_bytes())
+    expect_inflater_trailing(InflateKind.Gzip, span_from_vec<u8>(@bad_gzip))
+    let packed: Vec<u8> = zlibbed(SHOWN)
+    let bad_zlib: Vec<u8> = with_hidden(span_from_vec<u8>(@packed), ZLIB_TRAILER, "junk".as_bytes())
+    expect_inflater_trailing(InflateKind.Zlib, span_from_vec<u8>(@bad_zlib))
+    0
+
+[[test]]
+fn test_inflate_bytes_refuses_bytes_after_the_last_block() -> i32
+    # "hello" in one fixed block, then one byte more
+    let stream: [8]u8 = [0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0xff]
+    let whole: [u8] = @stream
+    assert inflate_bytes(whole.slice(0, 7), LIMIT).is_ok(), "the stream alone decodes"
+    match inflate_bytes(whole, LIMIT)
+        Ok(_) =>
+            assert false, "the extra byte is refused"
+        Err(e) =>
+            assert e == DeflateError.TrailingBytes, "TrailingBytes"
+    0

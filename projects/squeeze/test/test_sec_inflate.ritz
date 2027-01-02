@@ -1,0 +1,170 @@
+# The code sets zlib refuses in a dynamic block (RFC 1951 Section 3.2.7), and
+# the unusual ones it accepts, through the one-shot and the streamed decoder.
+# Every stream was built by hand and its verdict checked against zlib 1.3.1.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.inflate {
+    ByteSink, DeflateError, Halt, SpanSource, StreamBits, StreamFail, StreamOut, inflate_bytes,
+    inflate_stream, stream_flush,
+}
+
+const LIMIT: i64 = 64
+
+# A sink that keeps what it is sent.
+struct Kept
+    bytes: Vec<u8>
+
+impl ByteSink for Kept
+    fn write(self: @&Kept, data: [u8]) -> Result<(), Halt>
+        self.bytes.push_span(data)
+        Ok(())
+
+# `stream` through the streamed decoder.
+[[test_helper]]
+fn streamed(stream: [u8]) -> Result<Vec<u8>, DeflateError>
+    var src = SpanSource.new(stream)
+    var sink = Kept { bytes: vec_new<u8>() }
+    var bits = StreamBits.new()
+    var out = StreamOut.new(LIMIT)
+    match inflate_stream(@&bits, @&src, @&out, @&sink)
+        Ok(_) => pass
+        Err(fail) => match fail
+            StreamFail.Deflate(e) => return Err(e)
+            StreamFail.Halted(_) =>
+                assert false, "the source and the sink never halt"
+    assert stream_flush(@&out, @&sink).is_ok(), "the last piece is sent"
+    Ok(sink.bytes)
+
+[[test_helper]]
+fn expect_invalid_code(result: Result<Vec<u8>, DeflateError>)
+    match result
+        Ok(_) =>
+            assert false, "the block is refused"
+        Err(e) =>
+            assert e == DeflateError.InvalidCode, "InvalidCode"
+
+# Both decoders refuse `stream` for its codes.
+[[test_helper]]
+fn refused(stream: [u8])
+    expect_invalid_code(inflate_bytes(stream, LIMIT))
+    expect_invalid_code(streamed(stream))
+
+[[test_helper]]
+fn expect_text(result: Result<Vec<u8>, DeflateError>, want: StrView)
+    match result
+        Ok(out) =>
+            assert strview_from_bytes(span_from_vec<u8>(@out)).eq(want), "the decoded bytes"
+        Err(_) =>
+            assert false, "the block decodes"
+
+# Both decoders read `stream` as `want`.
+[[test_helper]]
+fn accepted(stream: [u8], want: StrView)
+    expect_text(inflate_bytes(stream, LIMIT), want)
+    expect_text(streamed(stream), want)
+
+[[test]]
+fn test_inflate_refuses_an_over_subscribed_code() -> i32
+    # Three literal/length codes of one bit
+    let litlen: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xd5, 0xff, 0x23, 0x04
+    ]
+    refused(@litlen)
+    # Five code-length codes of two bits
+    let lengths: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x82, 0x20, 0x60, 0x95, 0x3f, 0x09, 0x11
+    ]
+    refused(@lengths)
+    0
+
+[[test]]
+fn test_inflate_refuses_an_over_subscribed_distance_code() -> i32
+    # Three distance codes of one bit, which the data never uses
+    let stream: [15]u8 = [
+        0x05, 0xe2, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0x55, 0x01
+    ]
+    refused(@stream)
+    0
+
+[[test]]
+fn test_inflate_refuses_an_incomplete_code() -> i32
+    # Two literal/length codes of two bits
+    let litlen: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xed, 0xff, 0x89, 0x40
+    ]
+    refused(@litlen)
+    # Two distance codes of two bits, which the data never uses
+    let dist: [14]u8 = [
+        0x05, 0xe1, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0x4b
+    ]
+    refused(@dist)
+    # Three code-length codes of two bits
+    let lengths: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x00, 0x20, 0x64, 0xb5, 0x7f, 0x09, 0x11
+    ]
+    refused(@lengths)
+    0
+
+[[test]]
+fn test_inflate_refuses_more_codes_than_the_format_has() -> i32
+    let litlen_287: [15]u8 = [
+        0xf5, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0xa7, 0x08
+    ]
+    refused(@litlen_287)
+    let litlen_288: [15]u8 = [
+        0xfd, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0xaf, 0x08
+    ]
+    refused(@litlen_288)
+    let dist_31: [15]u8 = [
+        0x05, 0xfe, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0xa7, 0x08
+    ]
+    refused(@dist_31)
+    0
+
+[[test]]
+fn test_inflate_refuses_a_block_with_no_end_of_block_code() -> i32
+    let stream: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xd5, 0xff, 0x2b, 0x04
+    ]
+    refused(@stream)
+    0
+
+[[test]]
+fn test_inflate_accepts_one_distance_code_of_one_bit() -> i32
+    # A literal, then a match of length 3 at distance 1
+    let stream: [15]u8 = [
+        0x0d, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x89, 0xd2, 0x02
+    ]
+    accepted(@stream, "aaaa")
+    0
+
+[[test]]
+fn test_inflate_accepts_a_block_with_no_distance_codes() -> i32
+    let stream: [14]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0x11
+    ]
+    accepted(@stream, "a")
+    0
+
+[[test]]
+fn test_inflate_accepts_a_lone_end_of_block_code() -> i32
+    let stream: [13]u8 = [
+        0x05, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0xfc, 0x7f, 0x2d, 0x00
+    ]
+    accepted(@stream, "")
+    0
+
+[[test]]
+fn test_inflate_accepts_every_code_deflate_defines() -> i32
+    let litlen_286: [15]u8 = [
+        0xed, 0xe0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0x9f, 0x08
+    ]
+    accepted(@litlen_286, "a")
+    let dist_30: [15]u8 = [
+        0x05, 0xfd, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0x20, 0x6c, 0xf5, 0xff, 0x09, 0x9f, 0x08
+    ]
+    accepted(@dist_30, "a")
+    0
