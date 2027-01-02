@@ -1,0 +1,415 @@
+# crash_check: the services of the boot test tools/test_storage_crash_boot.sh,
+# whose svcd supervises goliathd (docs/STORAGE_SERVICE.md section 7). Its
+# first argument is what it does:
+#
+#     check MOUNT          kill goliathd KILLS times while clients and
+#                          diskperf work its pool, and look after each at
+#                          what its callers were told and what the pool kept
+#     client FILE STOP     append lines to FILE, each synced before the next,
+#                          until STOP exists; open FILE again each time the
+#                          service restarted, and find every synced line
+#     mute MOUNT           serve MOUNT and answer nothing, as a hung service
+#     nothing              exit 0
+#
+# check prints a line for each thing that went as it should, and ends with
+# "done"; what did not is a FAIL line, and ends it.
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, SEEK_END, fd_open }
+import ritzlib.fs { copy_file, path_exists, path_join, read_file, sync, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.option { Option }
+import ritzlib.process { kill }
+import ritzlib.result { Result }
+import ritzlib.service { service_mount, service_serve }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.sys { O_APPEND, O_CREAT, O_RDONLY, O_WRONLY }
+import ritzlib.time { sleep_ms }
+import run_svc { SvcSaid, begin_svc, run_svc_said }
+
+const SELF: StrView = "/test/crash_check"
+const MUTE_NAME: StrView = "mute_store"
+const DISKPERF: StrView = "/bin/diskperf"
+const POOL_PROGRAM: StrView = "/var/pool_program"      # pool_program.toml's exec
+const STATE_FILE: StrView = "/sys/storage/goliathd/state"
+const STOP_FILE: StrView = "/run/crash_check.stop"
+const PID_KEY: StrView = "pid = "           # the line of svc status with the process
+const HELD: StrView = "held before the crash, and synced\n"
+
+const KILLS: i64 = 5
+const CLIENTS: i64 = 3
+const LINE_BYTES: i64 = 8                   # seven digits and a newline
+const FIRST_LINE: i64 = 1000000          # line 0, so that every line has seven digits
+const SIGKILL: i32 = 9
+const FILE_MODE: i32 = 384                  # 0600
+const PROGRAM_MODE: i32 = 448               # 0700
+
+const POLL_MS: i64 = 50
+const OPEN_WAIT_MS: i64 = 60000
+# A try is at most 8 s after the last; the rest is a loaded host's.
+const BACK_LIMIT_MS: i64 = 30000
+# How long the load runs between two kills.
+const WORK_MS: i64 = 1500
+# A start waits once for a service that answers nothing, for 5 s (svcd's
+# limit, src/svc_critical.ritz storage_limit), and not a second time.
+const SVCD_HELD_MS: i64 = 9000
+
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+const SVC_PASSED: i32 = 0
+
+# What did not go as it should, and how.
+struct Fault
+    what: String
+    why: String
+
+impl Fault
+    fn new(what: StrView, why: StrView) -> Fault
+        Fault { what: string_from(what), why: string_from(why) }
+
+pub fn main(args: Span<StrView>) -> i32
+    stdout_line_buffered()          # its log is read while it runs
+    if args.len < 2
+        return EXIT_USAGE
+    match args[1]
+        "nothing" => 0
+        "mute" => if args.len == 3 then mute(args[2]) else EXIT_USAGE
+        "check" => if args.len == 3 then check(args[2]) else EXIT_USAGE
+        "client" => if args.len == 4 then client(args[2], args[3]) else EXIT_USAGE
+        _ => EXIT_USAGE
+
+fn done<T>(what: StrView, result: Result<T, Errno>) -> Result<T, Fault>
+    match result
+        Ok(v) => Ok(v)
+        Err(e) => Err(Fault.new(what, e.name()))
+
+# ============================================================================
+# A service that hung
+# ============================================================================
+
+fn mute(mount: StrView) -> i32
+    match service_serve(MUTE_NAME)
+        Ok(_) => pass
+        Err(e) =>
+            print("[crash_check] FAIL: serve {MUTE_NAME}: {e.name()}\n")
+            return EXIT_FAIL
+    match service_mount(MUTE_NAME, mount)
+        Ok(_) => pass
+        Err(e) =>
+            print("[crash_check] FAIL: mount {mount}: {e.name()}\n")
+            return EXIT_FAIL
+    loop
+        sleep_ms(POLL_MS)
+
+# ============================================================================
+# A client that syncs each line
+# ============================================================================
+
+# What a client knows of its file.
+struct Writing
+    path: String
+    synced: i64                     # lines the service said are durable
+    restarts: i64                   # times it was told that the service restarted
+
+fn client(path: StrView, stop: StrView) -> i32
+    var w = Writing { path: string_from(path), synced: 0, restarts: 0 }
+    match w.run(stop)
+        Ok(_) =>
+            print("[crash_client] {path}: {w.synced} lines, {w.restarts} restarts\n")
+            if w.restarts == KILLS then 0 else EXIT_FAIL
+        Err(f) =>
+            print("[crash_client] FAIL: {path}: {f.what.as_view()}: {f.why.as_view()}\n")
+            EXIT_FAIL
+
+impl Writing
+    fn run(self: @&Writing, stop: StrView) -> Result<(), Fault>
+        loop
+            let file: Fd = match self.reopened()?
+                Some(f) => f
+                None => continue
+            if self.append_until(file, stop)?
+                return self.check_lines()
+
+    # The file open to append, holding every line synced so far; None when
+    # the service restarted under one of the calls.
+    fn reopened(self: @&Writing) -> Result<Option<Fd>, Fault>
+        let text: String = match told(@&self.restarts, read_or_empty(self.path.as_view()))?
+            Some(t) => t
+            None => return Ok(None)
+        self.expect_lines(text.as_view())?
+        self.synced = text.len() / LINE_BYTES
+        let flags: i32 = O_CREAT | O_WRONLY | O_APPEND
+        told(@&self.restarts, fd_open(self.path.as_view(), flags, FILE_MODE))
+
+    # Append and sync lines: true once `stop` exists, false when the service
+    # restarted.
+    fn append_until(self: @&Writing, file: Fd, stop: StrView) -> Result<bool, Fault>
+        var f: Fd = file
+        loop
+            if path_exists(stop)
+                done("close", f.close())?
+                return Ok(true)
+            let line: String = line_of(self.synced)
+            let put: Result<(), Errno> = f.write_str(line.as_view())
+            if told(@&self.restarts, put)?.is_none() or told(@&self.restarts, f.fsync())?.is_none()
+                return self.lost(@&f)
+            self.synced += 1
+
+    # The handle is the last service's: it says no more, and its close says
+    # nothing.
+    fn lost(self: @&Writing, f: @&Fd) -> Result<bool, Fault>
+        match f.fsync()
+            Ok(_) => return Err(Fault.new("a sync after Restarted", "was answered"))
+            Err(e) =>
+                if e.code() != Errno.BadF.code()
+                    return Err(Fault.new("a sync after Restarted", e.name()))
+        done("the close after Restarted", f.close())?
+        Ok(false)
+
+    fn check_lines(self: @Writing) -> Result<(), Fault>
+        let text: String = done("the last read", read_file(self.path.as_view()))?
+        self.expect_lines(text.as_view())
+
+    # Every line that was synced, each whole and in its place. Lines after
+    # them, written and not synced, may be there.
+    fn expect_lines(self: @Writing, text: StrView) -> Result<(), Fault>
+        let lines: i64 = text.len / LINE_BYTES
+        if text.len % LINE_BYTES != 0 or lines < self.synced
+            var why: String = string_new()
+            format_into(@&why, "{text.len} bytes, with {self.synced} lines synced")
+            return Err(Fault.new("what the pool kept", why.as_view()))
+        for n in 0..lines
+            let want: String = line_of(n)
+            if not text.slice(n * LINE_BYTES, (n + 1) * LINE_BYTES).eq(want.as_view())
+                return Err(Fault.new("a line", want.as_view().trim_end()))
+        Ok(())
+
+# A call's value, or None when it was told Restarted, which `restarts` counts.
+fn told<T>(restarts: @&i64, answer: Result<T, Errno>) -> Result<Option<T>, Fault>
+    match answer
+        Ok(v) => Ok(Some(v))
+        Err(e) =>
+            if e.code() != Errno.Restarted.code()
+                return Err(Fault.new("a call", e.name()))
+            *restarts += 1
+            Ok(None)
+
+fn read_or_empty(path: StrView) -> Result<String, Errno>
+    match read_file(path)
+        Ok(text) => Ok(text)
+        Err(e) => if e.code() == Errno.NoEnt.code() then Ok(string_new()) else Err(e)
+
+# Line `n`, LINE_BYTES long.
+fn line_of(n: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{FIRST_LINE + n}\n")
+    out
+
+# ============================================================================
+# The check
+# ============================================================================
+
+fn check(mount: StrView) -> i32
+    match checked(mount)
+        Ok(_) => print("[crash_check] done\n")
+        Err(f) =>
+            print("[crash_check] FAIL: {f.what.as_view()}: {f.why.as_view()}\n")
+    loop
+        sleep_ms(POLL_MS)
+
+fn checked(mount: StrView) -> Result<(), Fault>
+    pool_opens()?
+    done("the pool program", copy_file(SELF, POOL_PROGRAM, PROGRAM_MODE))?
+    let held: String = path_join(mount, "held.txt")
+    done("held.txt", write_file(held.as_view(), HELD))?
+    done("sync", sync())?
+    var clients: Vec<Child> = start_clients(mount)?
+    for n in 1..KILLS + 1
+        # It has files open at the kill, so it is told, and ends.
+        var load: Child = start_diskperf(mount)?
+        sleep_ms(WORK_MS)
+        crash(n, held.as_view())?
+        let _ = load.wait()
+    sleep_ms(WORK_MS)
+    done(STOP_FILE, write_file(STOP_FILE, "stop\n"))?
+    for i in 0..clients.len()
+        if done("a client's exit", clients[i].wait())? != 0
+            return Err(Fault.new("a client", "failed"))
+    print("[crash_check] {CLIENTS} clients were told of each restart once, ")
+    print("and lost nothing synced\n")
+    run_pool_program()?
+    hung_service()?
+    load_exits_well(mount)?
+    done("the last sync", sync())?
+    Ok(())
+
+fn pool_opens() -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < OPEN_WAIT_MS
+        match read_file(STATE_FILE)
+            Ok(state) =>
+                if state.as_view().trim().eq("open")
+                    return Ok(())
+            Err(_) => pass
+        sleep_ms(POLL_MS)
+    Err(Fault.new("goliathd", "its pool did not open"))
+
+fn start_clients(mount: StrView) -> Result<Vec<Child>, Fault>
+    var out: Vec<Child> = vec_new<Child>()
+    for i in 0..CLIENTS
+        var name: String = string_new()
+        format_into(@&name, "client{i}.txt")
+        let file: String = path_join(mount, name.as_view())
+        var cmd: Command = Command.new(SELF)
+        cmd.arg("client")
+        cmd.arg(file.as_view())
+        cmd.arg(STOP_FILE)
+        out.push(done("a client", cmd.spawn())?)
+    Ok(out)
+
+fn start_diskperf(mount: StrView) -> Result<Child, Fault>
+    var cmd: Command = Command.new(DISKPERF)
+    cmd.arg(mount)
+    cmd.arg("--size")
+    cmd.arg("16M")
+    cmd.arg("--files")
+    cmd.arg("50")
+    cmd.arg("--sync-ops")
+    cmd.arg("8")
+    done("diskperf", cmd.spawn())
+
+# Kill goliathd, the `n`th time, with `held` open: the next use of that
+# handle is told Restarted and every later one BadF, an open made while there
+# is no service waits for the next, and the file is as it was synced.
+fn crash(n: i64, held: StrView) -> Result<(), Fault>
+    var file: Fd = done("open", fd_open(held, O_RDONLY, 0))?
+    let old: i32 = running_pid()?
+    # svcd reads a program from the pool while it has to start the service:
+    # asked before the kill at the odd ones, after it at the others.
+    var ask: Child
+    if n % 2 == 1
+        ask = ask_pool_program()?
+        done("kill", kill(old, SIGKILL))?
+    else
+        done("kill", kill(old, SIGKILL))?
+        ask = ask_pool_program()?
+    let clock: Instant = Instant.now()
+    is_told_once(@&file)?
+    let back: String = done("an open during the outage", read_file(held))?
+    let ms: i64 = clock.elapsed().as_millis()
+    if not back.as_view().eq(HELD)
+        return Err(Fault.new("held.txt", "is not what was synced"))
+    let _ = ask.wait()
+    let pid: i32 = comes_back(old)?
+    print("[crash_check] kill {n}: pid {old}, then pid {pid}; an open waited {ms} ms\n")
+    pool_opens()
+
+fn ask_pool_program() -> Result<Child, Fault>
+    let asks: [3]StrView = ["svc", "start", "pool_program"]
+    match begin_svc(@asks)
+        Ok(c) => Ok(c)
+        Err(why) => Err(Fault.new("svc start pool_program", why))
+
+# `file` is good until its service dies; the next use is told Restarted,
+# every later one BadF, and its close says nothing.
+fn is_told_once(file: @&Fd) -> Result<(), Fault>
+    while true
+        match file.seek(0, SEEK_END)
+            Ok(_) => sleep_ms(1)
+            Err(e) =>
+                if e.code() != Errno.Restarted.code()
+                    return Err(Fault.new("a handle from before the kill", e.name()))
+                break
+    expect_error(file.seek(0, SEEK_END), Errno.BadF, "its second use after the kill")?
+    done("its close", file.close())
+
+fn expect_error(answer: Result<i64, Errno>, want: Errno, what: StrView) -> Result<(), Fault>
+    match answer
+        Ok(_) => Err(Fault.new(what, "was answered"))
+        Err(e) => if e.code() == want.code() then Ok(()) else Err(Fault.new(what, e.name()))
+
+# The process svcd started after `old`.
+fn comes_back(old: i32) -> Result<i32, Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < BACK_LIMIT_MS
+        match pid_now()?
+            Some(pid) =>
+                if pid != old
+                    return Ok(pid)
+            None => pass
+        sleep_ms(POLL_MS)
+    Err(Fault.new("goliathd", "did not come back from a kill"))
+
+# The program on the pool runs once there is a service.
+fn run_pool_program() -> Result<(), Fault>
+    let said: SvcSaid = svc("start pool_program")?
+    if said.code != SVC_PASSED
+        return Err(Fault.new("svc start pool_program", said.text.as_view().trim_end()))
+    done("rm pool_program", unlink(POOL_PROGRAM))?
+    print("[crash_check] svcd ran a program from the pool\n")
+    Ok(())
+
+# svcd's start of a program that a hung service holds ends, and svcd goes on.
+fn hung_service() -> Result<(), Fault>
+    let up: SvcSaid = svc("start mute_store")?
+    if up.code != SVC_PASSED
+        return Err(Fault.new("svc start mute_store", up.text.as_view().trim_end()))
+    let clock: Instant = Instant.now()
+    let said: SvcSaid = svc("start mute_program")?
+    let ms: i64 = clock.elapsed().as_millis()
+    if said.code == SVC_PASSED
+        return Err(Fault.new("svc start mute_program", "passed"))
+    if ms > SVCD_HELD_MS
+        return Err(Fault.new("svc start mute_program", "held svcd too long"))
+    print("[crash_check] a hung service held svcd {ms} ms: {said.text.as_view().trim_end()}\n")
+    running_pid()?
+    let _ = svc("stop mute_store")?
+    Ok(())
+
+# diskperf runs to its end on the pool that was crashed.
+fn load_exits_well(mount: StrView) -> Result<(), Fault>
+    var load: Child = start_diskperf(mount)?
+    let code: i32 = done("diskperf's exit", load.wait())?
+    if code != 0
+        return Err(Fault.new("diskperf", "failed on the crashed pool"))
+    print("[crash_check] diskperf ran on the pool after {KILLS} crashes\n")
+    Ok(())
+
+# goliathd's process, which runs; an Err when none does.
+fn running_pid() -> Result<i32, Fault>
+    match pid_now()?
+        Some(pid) => Ok(pid)
+        None => Err(Fault.new("goliathd", "has no process"))
+
+# goliathd's process as `svc status` gives it.
+fn pid_now() -> Result<Option<i32>, Fault>
+    let said: SvcSaid = svc("status goliathd")?
+    if said.code != SVC_PASSED
+        return Err(Fault.new("status", said.text.as_view().trim_end()))
+    var lines: SplitIter = said.text.as_view().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => return Ok(None)
+        if line.starts_with(PID_KEY)
+            match line.skip(PID_KEY.len).parse_i64()
+                Some(pid) => return Ok(Some(pid as i32))
+                None => return Err(Fault.new("status", line))
+
+# What `svc REQUEST` said; no word of `request` has a space in it.
+fn svc(request: StrView) -> Result<SvcSaid, Fault>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("svc")
+    var words: SplitIter = request.split(' ')
+    while true
+        match words.next()
+            Some(word) => argv.push(word)
+            None => break
+    match run_svc_said(@argv)
+        Ok(said) => Ok(said)
+        Err(why) => Err(Fault.new(request, why))

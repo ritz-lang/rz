@@ -6,15 +6,16 @@
 #
 # The supervised service is /test/svc_probe, whose manifest grants the
 # filesystem and nothing else. It prints its job and its capabilities,
-# tries to make a channel, reach the resolver, start a program and submit a
-# GPU command, and prints each refusal; its first run then crashes. The
-# checks:
+# tries to make a channel, reach the resolver, start a program, submit a GPU
+# command and restart the machine, and prints each refusal; its first run then
+# crashes. The checks:
 #
 #   - each run of the probe holds exactly the manifest's one capability
 #     (NAMESPACE, read/write/create/list plus the seed's GRANT), and both
 #     runs hold the same, each in a different job;
-#   - each run is refused all four things its manifest does not grant: a
-#     service holds no GPU, which only a user session inherits;
+#   - each run is refused all five things its manifest does not grant: a
+#     service holds no GPU, which only a user session inherits, and no POWER,
+#     which svcd holds and lends to no service but sshd;
 #   - each run is a marked service, as the manifest's `cpu = "service"` asks,
 #     and homed off the boot CPU;
 #   - svcd saw the crash and restarted the probe after 250 ms;
@@ -235,7 +236,7 @@ fi
 marked=$(grep -acE "^\[svc_probe\] class service home [1-9]" "$LOG")
 [ "$marked" -ge 2 ] || fail "$marked of the two runs were a marked service off the boot CPU"
 
-for what in channel resolver spawn gpu; do
+for what in channel resolver spawn gpu reboot; do
     n=$(grep -ac "^\[svc_probe\] refused $what: EPERM" "$LOG")
     [ "$n" -ge 2 ] || fail "$what was refused EPERM in $n of the two runs"
 done

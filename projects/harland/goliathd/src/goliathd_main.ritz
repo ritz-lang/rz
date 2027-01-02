@@ -4,10 +4,17 @@
 #     goliathd [--format] MOUNT
 #
 # It takes the disk `service-disk=` leaves for a service (a CAP_TYPE_DEVICE
-# capability svcd gives it), mounts the pool on it (formatting a blank disk
-# with --format), serves the name `storage`, and asks the kernel to send it
-# every file call on a path at or below MOUNT. /sys/storage/goliathd is its
-# counters.
+# capability svcd gives it), serves the name `storage`, and asks the kernel
+# to send it every file call on a path at or below MOUNT. Then it says Ready
+# on svcd's control page, if it has one, and opens the pool on the disk
+# (formatting a blank disk with --format). /sys/storage/goliathd is its
+# state and its counters.
+#
+# Opening the pool is the recovery from whatever the last goliathd left, by
+# a crash or a power cut, and may be long. Between its transfers
+# (goliathd.attended) the service answers svcd's pings and /sys reads, and
+# keeps the exchanges it is given; their requests wait in them until the pool
+# is open.
 #
 # The loop: a round over every exchange, the notifies it owes, the commit
 # if the open group is due, then one wait on the exchanges, the disk's
@@ -20,7 +27,7 @@
 import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
 import ritzlib.driver { device_assign, drv_notify_wait }
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.instant { Instant }
 import ritzlib.io { stdout_line_buffered }
@@ -30,10 +37,11 @@ import ritzlib.service { service_mount, service_serve }
 import ritzlib.shm { shm_map_handle, shm_notify }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.strview { StrView }
+import ritzlib.svc_control { CONTROL_FLAG, EXIT_DEVICE_UNFIT, Supervised, supervised }
 import ritzlib.time { now_unix_ns }
 import blockdrv.arena { ARENA_RUNS_DEFAULT }
 import blockdrv.blk_bringup { blk_up }
-import blockdrv.blk_labels { BlkLabels }
+import blockdrv.blk_labels { BlkIo, BlkLabels, BlkTally }
 import blockdrv.blk_pci { PciDisk, PciDiskError }
 import blockdrv.disk { Disk }
 import blockdrv.takeover { UpError }
@@ -45,21 +53,25 @@ import driver_abi.wait {
 }
 import sys_abi.serve { SysAnswer, sys_reply, sys_reply_region, sys_request }
 import sys_abi.sys { SYS_E_INVAL }
-import storage_abi.exchange { AuthPage, STORE_AUTH_OFF, STORE_GRANT_OFF }
+import storage_abi.exchange { AuthPage, SpaceRecord, STORE_AUTH_OFF, STORE_GRANT_OFF }
 import storage_abi.ring { store_region }
+import goliathd.attended { Attendant, Attended }
 import goliathd.bringup { Format, PoolUpError, pool_up }
 import goliathd.grants { GrantPage, Grants }
-import goliathd.pool { Pool, Clocks }
+import goliathd.pool { Pool, PoolStats, Clocks }
 import goliathd.server { Round, Server, wait_ms }
-import goliathd.sys_storage { Snapshot, SYS_STORAGE_PREFIX, sys_answer }
+import goliathd.sys_storage { PoolState, Snapshot, SYS_STORAGE_PREFIX, sys_answer }
 
 const STORAGE_NAME: StrView = "storage"
 const FORMAT_FLAG: StrView = "--format"
 # DrvNotifyWait's notes per call (ritzlib.driver); the rest go one by one.
 const NOTES_MAX: i64 = 8
 const EXIT_FAIL: i32 = 1
+# How often it looks up while it opens the pool.
+const LOOK_NS: i64 = 5_000_000
+const NS_PER_MS: i64 = 1_000_000
 
-type PoolDisk = BlkLabels<VirtioQueue<PciDisk>>
+type PoolDisk = Attended<BlkLabels<VirtioQueue<PciDisk>>, Looper>
 
 enum MainError
     Usage
@@ -99,18 +111,29 @@ fn report(e: MainError)
 fn clock_ns() -> i64
     Instant.now().nanos
 
-
 # What the command line asks for: the mount, and whether to format.
-struct Asked
+struct CommandLine
     mount: StrView
     format: bool
 
-fn asked_of(args: Span<StrView>) -> Result<Asked, MainError>
-    if args.len == 2
-        return Ok(Asked { mount: args[1], format: false })
-    if args.len == 3 and args[1].eq(FORMAT_FLAG)
-        return Ok(Asked { mount: args[2], format: true })
-    Err(MainError.Usage)
+# svcd adds `--control SEED`, which ritzlib.svc_control reads.
+fn asked_of(args: Span<StrView>) -> Result<CommandLine, MainError>
+    var mount: Option<StrView> = None
+    var format: bool = false
+    var i: i64 = 1
+    while i < args.len
+        if args[i].eq(CONTROL_FLAG)
+            i += 1
+        else if args[i].eq(FORMAT_FLAG)
+            format = true
+        else if mount.is_none()
+            mount = Some(args[i])
+        else
+            return Err(MainError.Usage)
+        i += 1
+    match mount
+        Some(path) => Ok(CommandLine { mount: path, format: format })
+        None => Err(MainError.Usage)
 
 # The disk, up, and its interrupt's handle.
 struct OpenedDisk
@@ -132,7 +155,7 @@ fn open_disk() -> Result<OpenedDisk, MainError>
         Ok(d) => Ok(OpenedDisk { disk: d, irq: boot.irq })
         Err(why) => Err(MainError.Up(why))
 
-fn format_of(asked: @Asked) -> Result<Format, MainError>
+fn format_of(asked: @CommandLine) -> Result<Format, MainError>
     if not asked.format
         return Ok(Format.Never)
     var id: [16]u8 = [0; 16]
@@ -140,14 +163,75 @@ fn format_of(asked: @Asked) -> Result<Format, MainError>
         Ok(_) => Ok(Format.IfBlank(id))
         Err(e) => Err(MainError.Random(e))
 
-# The loop's state beside the server: the irq, and what one wait gives.
+# An exchange that came while the pool was not open yet.
+struct Early
+    handle: u64
+    client: u32
+
+# The loop's state beside the server: the interrupt, svcd's page, and what
+# one wait gives.
 struct Looper
     irq: u64
     mount: StrView
+    svcd: Option<Supervised>
     sources: [WAIT_SOURCE_CAP]WaitSource
     events: [WAIT_OUT_CAP]WaitEvent
+    early: Vec<Early>
+    looked_ns: i64
+
+# While the pool is opened: read the inbox and the control page. No transfer
+# is in flight between two of them, so an interrupt this wait takes is spent.
+impl Attendant for Looper
+    fn look(self: @&Looper)
+        let now: i64 = clock_ns()
+        if now - self.looked_ns < LOOK_NS
+            return
+        self.looked_ns = now
+        let none: Vec<u64> = vec_new<u64>()
+        match self.wait(@none, @none, 0)
+            Ok(n) =>
+                for i in 0..n
+                    self.take_early(self.events[i])
+            # Nothing came, or the loop will say what is wrong.
+            Err(_) => pass
+        self.answer_svcd(0)
 
 impl Looper
+    fn new(irq: u64, mount: StrView, svcd: Option<Supervised>) -> Looper
+        Looper {
+            irq: irq, mount: mount, svcd: svcd,
+            sources: [WaitSource.of(0, 0); WAIT_SOURCE_CAP],
+            events: [WaitEvent { handle: 0, bits: 0, grant: 0 }; WAIT_OUT_CAP],
+            early: vec_new<Early>(), looked_ns: clock_ns(),
+        }
+
+    # The pool is open: serve the clients that came before it was.
+    fn attach_early(self: @&Looper, server: @&Server<PoolDisk>)
+        for i in 0..self.early.len()
+            attach(server, self.early[i].handle, self.early[i].client)
+        self.early.clear()
+
+    # svcd's ping, if it sent one, is answered.
+    fn answer_svcd(self: @&Looper, clients: i64)
+        match @self.svcd
+            Some(page) => page.answer(clients as u64)
+            None => pass
+
+    fn take_early(self: @&Looper, ev: WaitEvent)
+        if (ev.bits & EVENT_ATTACH) != 0
+            self.early.push(Early { handle: ev.handle, client: ev.grant as u32 })
+        else if (ev.bits & EVENT_SYS) != 0
+            let none = BlkTally { calls: 0, sectors: 0, ns: 0 }
+            serve_sys(ev.handle, @Snapshot {
+                state: PoolState.Recovering,
+                io: BlkIo { reads: none, writes: none, flushes: none, failures: 0 },
+                pool: PoolStats {
+                    requests: 0, refused: 0, commits: 0, syncs: 0, failed_commits: 0, waits: 0,
+                },
+                clients: self.early.len(), space: SpaceRecord { total: 0, free: 0, writable: 0 },
+                mount: self.mount,
+            })
+
     # Serve until the wait fails.
     fn run(self: @&Looper, server: @&Server<PoolDisk>) -> Result<(), MainError>
         loop
@@ -167,7 +251,7 @@ impl Looper
                 server.unpark()
                 server.pool().disk().disarm()
             let ms: u64 = wait_ms(busy, server.pool().commit_deadline(), clock_ns())
-            let waited: Result<i64, Errno> = self.wait(server, @r.notify, ms)
+            let waited: Result<i64, Errno> = self.wait(@server.ids(), @r.notify, ms)
             if not busy
                 server.unpark()
                 if reading
@@ -178,14 +262,18 @@ impl Looper
                     match e
                         Errno.Again => pass
                         _ => return Err(MainError.Wait(e))
+            self.answer_svcd(server.clients())
 
     # One DrvNotifyWait: post the first notifies, then sleep on the
-    # exchanges, the interrupt and the inbox for `ms` (0 looks once).
-    fn wait(
-        self: @&Looper, server: @&Server<PoolDisk>, notify: @Vec<u64>, ms: u64,
-    ) -> Result<i64, Errno>
-        let ids: Vec<u64> = server.ids()
+    # exchanges `ids`, the control page, the interrupt and the inbox for `ms`
+    # (0 looks once).
+    fn wait(self: @&Looper, ids: @Vec<u64>, notify: @Vec<u64>, ms: u64) -> Result<i64, Errno>
         var count: i64 = 0
+        match @self.svcd
+            Some(page) =>
+                self.sources[0] = WaitSource.of(page.handle, EVENT_DATA)
+                count = 1
+            None => pass
         for i in 0..ids.len()
             if count < WAIT_SOURCE_CAP as i64
                 self.sources[count] = WaitSource.of(ids[i], EVENT_DATA)
@@ -212,7 +300,7 @@ impl Looper
             if (ev.bits & EVENT_ATTACH) != 0
                 attach(server, ev.handle, ev.grant as u32)
             else if (ev.bits & EVENT_SYS) != 0
-                serve_sys(server, ev.handle, self.mount)
+                serve_sys(ev.handle, @open_snapshot(server, self.mount))
             else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
                 drop_exchange(server, ev.handle)
 
@@ -244,51 +332,72 @@ fn revoke(handle: u64)
         # Already gone with the client's exit.
         Err(_) => pass
 
+# The service as it is with its pool open.
+fn open_snapshot(server: @&Server<PoolDisk>, mount: StrView) -> Snapshot
+    let pool: @&Pool<PoolDisk> = server.pool()
+    Snapshot {
+        state: PoolState.Open, io: pool.disk().device().io(), pool: pool.stats(),
+        clients: server.clients(), space: pool.space(), mount: mount,
+    }
+
 # One /sys/storage/goliathd read: answer it from the counters as they are.
-fn serve_sys(server: @&Server<PoolDisk>, handle: u64, mount: StrView)
+fn serve_sys(handle: u64, snap: @Snapshot)
     let page: u64 = match shm_map_handle(handle)
         Ok(va) => va
         Err(_) => return
-    let pool: @&Pool<PoolDisk> = server.pool()
-    let snap = Snapshot {
-        io: pool.disk().io(), pool: pool.stats(), clients: server.clients(), space: pool.space(),
-        mount: mount,
-    }
     match sys_request(page)
-        Request(req) => sys_reply(page, sys_answer(req.op, req.path, @snap, sys_reply_region(page)))
+        Request(req) => sys_reply(page, sys_answer(req.op, req.path, snap, sys_reply_region(page)))
         Malformed => sys_reply(page, SysAnswer.failed(SYS_E_INVAL))
         Idle => pass
 
 fn run(args: Span<StrView>) -> Result<(), MainError>
-    let asked: Asked = asked_of(args)?
+    let asked: CommandLine = asked_of(args)?
     let format: Format = format_of(@asked)?
+    let svcd: Option<Supervised> = supervised(args)
     var opened: OpenedDisk = open_disk()?
     let irq: u64 = opened.irq
     opened.disk.activate()
+    claim_mount(asked.mount)?
+    match @svcd
+        Some(page) => page.say_ready()
+        None => pass
+    print("[goliathd] serving {asked.mount}\n")
     # Changes are stamped with the kernel's real-time clock, as the kernel's
     # own pool stamps them.
     let clocks = Clocks { since_boot: clock_ns, wall: now_unix_ns }
-    let disk: PoolDisk = BlkLabels.new(opened.disk)
+    let waiting: Looper = Looper.new(irq, asked.mount, svcd)
+    let disk: PoolDisk = Attended.new(BlkLabels.new(opened.disk), waiting)
+    let started: i64 = clock_ns()
     let pool: Pool<PoolDisk> = match pool_up<PoolDisk>(disk, asked.mount, clocks, format)
         Ok(p) => p
         Err(why) => return Err(MainError.Pool(why))
+    print("[goliathd] the pool is open after {(clock_ns() - started) / NS_PER_MS} ms\n")
     var server: Server<PoolDisk> = Server.new(pool)
+    var looper: Looper = match server.pool().disk().relieve()
+        Some(l) => l
+        None => unreachable("the pool opened on an attended disk")
+    looper.attach_early(@&server)
+    looper.run(@&server)
+
+# Serve the name, the /sys prefix and the paths: from here on each call on a
+# path at or below `mount` is a request to this process.
+fn claim_mount(mount: StrView) -> Result<(), MainError>
     match service_serve(STORAGE_NAME)
         Ok(_) => pass
         Err(e) => return Err(MainError.Serve(e))
     match sysfs_register(SYS_STORAGE_PREFIX)
         Ok(_) => pass
         Err(e) => return Err(MainError.Sysfs(e))
-    match service_mount(STORAGE_NAME, asked.mount)
-        Ok(_) => pass
-        Err(e) => return Err(MainError.Mount(e))
-    print("[goliathd] serving {asked.mount}\n")
-    var looper = Looper {
-        irq: irq, mount: asked.mount,
-        sources: [WaitSource.of(0, 0); WAIT_SOURCE_CAP],
-        events: [WaitEvent { handle: 0, bits: 0, grant: 0 }; WAIT_OUT_CAP],
-    }
-    looper.run(@&server)
+    match service_mount(STORAGE_NAME, mount)
+        Ok(_) => Ok(())
+        Err(e) => Err(MainError.Mount(e))
+
+# The exit for failure `e`. A device the kernel could not reset after the
+# last driver of it is given to nobody, and no later try finds it better.
+fn exit_of(e: MainError) -> i32
+    match e
+        Assign(errno) => if errno.code() == Errno.Io.code() then EXIT_DEVICE_UNFIT else EXIT_FAIL
+        _ => EXIT_FAIL
 
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log has a line as soon as it is printed
@@ -296,4 +405,4 @@ pub fn main(args: Span<StrView>) -> i32
         Ok(_) => 0
         Err(e) =>
             report(e)
-            EXIT_FAIL
+            exit_of(e)

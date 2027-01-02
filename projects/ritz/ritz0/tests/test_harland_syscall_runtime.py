@@ -186,7 +186,7 @@ AREAS = {
     "service": ["sys_service_serve_handler", "sys_service_handover_handler",
                 "sys_service_connect_handler", "sys_service_narrow_handler",
                 "sys_service_hold_handler", "sys_service_release_handler",
-                "sys_service_mount_handler"],
+                "sys_service_mount_handler", "sys_service_limit_handler"],
     # ResolverNarrow (239): a process narrows its own resolver capability.
     "resolver_narrow": ["sys_resolver_narrow_handler"],
     # BlockKeyInstall (240) and BlockKeyWipe (241): the cipher key into the
@@ -447,8 +447,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # name and let them go; 188 with
     # TpmTransact and PoolTpmStore (0xB1A, 0xB1B, a sealed pool opened by the
     # machine's TPM); 189 with TtyHold (0x608, the console read by one
-    # process); 190 with ServiceMount (0x409, a served name's path prefix).
-    assert len(regs) == 190, regs
+    # process); 190 with ServiceMount (0x409, a served name's path prefix);
+    # 191 with ServiceLimit (0x30A, how long a caller waits for a service).
+    assert len(regs) == 191, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
