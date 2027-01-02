@@ -30,7 +30,7 @@ import libnet.client {
 import libnet.error { NetError, ERRNO_NODEV, ERRNO_NFILE, ERRNO_UNREACHABLE }
 import libnet.records { link_mtu }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
-import libnet.tcp { TcpStream }
+import libnet.tcp { TcpConnect, TcpStream }
 import libnet.session { Session }
 import libnet.attach { wait_data, wait_space }
 import dns.stream { next_reply, query_frame }
@@ -97,15 +97,19 @@ impl<M: Meanwhile> HarlandTransport<M>
     pub fn new(meanwhile: M) -> HarlandTransport<M>
         HarlandTransport { meanwhile: meanwhile }
 
-    # A bound UDP endpoint on a port the service picks.
-    fn bind(self: @&HarlandTransport<M>) -> Result<u32, DnsTransportError>
+    # A bound UDP endpoint on a port the service picks, before `deadline`.
+    fn bind(self: @&HarlandTransport<M>, deadline: u64) -> Result<u32, DnsTransportError>
         loop
             let r = g_exchange.net_bind(0)
             wake_netd()
             match r
                 BindResult.Bound(handle) => return Ok(handle)
                 BindResult.Err(e) => return Err(DnsTransportError.Io(errno_from_raw(e)))
-                BindResult.Pending => wait_reply<M>(@&self.meanwhile, RETRY_MS)
+                BindResult.Pending =>
+                    if now_millis() as u64 >= deadline
+                        g_exchange.abandon_bind()
+                        return Err(DnsTransportError.Timeout)
+                    wait_reply<M>(@&self.meanwhile, RETRY_MS)
 
     # Publish the query to `server`, retrying while the request ring is full.
     fn send(
@@ -161,7 +165,7 @@ impl<M: Meanwhile> DnsTransport for HarlandTransport<M>
     async fn exchange(
         self: @&HarlandTransport<M>, query: [u8], server: SocketAddr, deadline: u64
     ) -> Result<Reply, DnsTransportError>
-        let handle: u32 = self.bind()?
+        let handle: u32 = self.bind(deadline)?
         defer self.close(handle)
         self.send(handle, query, server)?
         self.receive(handle, query, server, deadline)
@@ -190,15 +194,29 @@ impl<M: Meanwhile> HarlandTcpTransport<M>
         wait_reply<M>(@&self.meanwhile, deadline - now)
         Ok(())
 
-    # A stream to `server` once the handshake completes, before `deadline`.
-    fn connect(
+    # A connect to `server` under way, once the request ring has room.
+    fn start_connect(
         self: @&HarlandTcpTransport<M>, server: SocketAddr, deadline: u64
-    ) -> Result<TcpStream, DnsTransportError>
+    ) -> Result<TcpConnect, DnsTransportError>
         loop
-            let pending: Option<TcpStream> = match TcpStream.connect(@&g_exchange, server)
+            let started: Option<TcpConnect> = match TcpConnect.start(@&g_exchange, server)
                 Ok(v) => v
                 Err(e) => return Err(stream_error(e))
             wake_netd()
+            match started
+                Some(connect) => return Ok(connect)
+                None => self.park(deadline)?
+
+    # A stream to `server` once the handshake completes, before `deadline`;
+    # past it the connect is abandoned.
+    fn connect(
+        self: @&HarlandTcpTransport<M>, server: SocketAddr, deadline: u64
+    ) -> Result<TcpStream, DnsTransportError>
+        let connect: TcpConnect = self.start_connect(server, deadline)?
+        loop
+            let pending: Option<TcpStream> = match connect.poll()
+                Ok(v) => v
+                Err(e) => return Err(stream_error(e))
             match pending
                 Some(stream) => return Ok(stream)
                 None => self.park(deadline)?

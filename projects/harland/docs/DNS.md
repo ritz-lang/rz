@@ -193,7 +193,8 @@ Everything a server sends is untrusted input:
   lease names others, or a reload does), the whole cache is dropped; a
   renewal with the same servers keeps it.
 - **Time.** One lookup ends within 7 seconds, over every server, try and
-  CNAME hop, whatever `timeout` and `tries` say. resolvd serves one client at
+  CNAME hop, whatever `timeout` and `tries` say, and a TCP connect nobody
+  answers holds up no other request. resolvd serves one client at
   a time, and a client waits 15 seconds for its reply.
 
 ## Configuration: `/etc/resolve.toml`

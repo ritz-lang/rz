@@ -6,8 +6,9 @@
 # calls (tcp_connect, tcp_listen, tcp_accept, tcp_read, tcp_write,
 # tcp_shutdown, tcp_release) of docs/TCP.md "App ABI", and the lx0 bridge
 # calls (lx0_port, lx0_publish) of docs/OCI.md section 5. All use the same
-# exchange, pump and one-outstanding-reply rule; libnet.tcp is the typed
-# face of the stream calls. Each call is non-blocking:
+# exchange and pump, and one reply is outstanding at a time, a ping's and
+# up to CONNECTS_MAX connects' apart: those wait on a peer. libnet.tcp is
+# the typed face of the stream calls. Each call is non-blocking:
 # a reply-producing call (net_bind, net_ping, net_close) returns Pending
 # until the matching event has arrived, and the caller is the one who
 # waits (ShmWait, 229) and calls again. NetAttach, ShmMap and the
@@ -52,6 +53,7 @@ import libnet.error {
 }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
+import ritzlib.result { Result }
 
 pub const ERRNO_IO: i32 = -5
 pub const ERRNO_BADF: i32 = -9
@@ -93,6 +95,10 @@ enum StreamHold
 # a UDP socket does not take a row for every ring slot, and the arena
 # stays 1 MiB.
 pub const QUEUE_DEPTH: u64 = 32
+# APP_CONNECTs that may wait for netd's answer at once, the abandoned ones
+# included: netd sends an unanswered SYN again for about a minute, and its
+# connection table is every app's.
+pub const CONNECTS_MAX: i64 = 16
 pub const QUEUE_DEPTH_MASK: u64 = QUEUE_DEPTH - 1
 # MAX_ENDPOINTS (16) * QUEUE_DEPTH rows of queue metadata, one per
 # (handle slot, queue slot) pair. Written out, not as a product of the
@@ -165,6 +171,20 @@ struct AcceptEvent
     status: i16
     addr: AppAddr
     port: u16
+
+# Who takes the answer to a connect.
+enum ConnectFor
+    Nobody                           # the slot is free
+    Holder                           # the TcpConnect that holds its id
+    Peer                             # the next tcp_connect to the same peer
+    Abandoned                        # no one: a stream it makes is closed
+
+# One APP_CONNECT and its answer, EV_CONNECTED or EV_ERROR.
+struct Connecting
+    waiter: ConnectFor
+    id: u32
+    peer: SocketAddr
+    answer: Option<AcceptEvent>
 
 # The exchange's wire address of `d` (a request or event descriptor).
 fn desc_addr(d: AppDesc) -> AppAddr
@@ -316,9 +336,9 @@ enum Pump
 
 # One app's attachment: the two rings plus every bit of state the five
 # calls share. One outstanding reply-producing call at a time (net_abi:
-# "One attachment has one outstanding reply"), and beside it one echo,
-# whose answer a peer may never send; `outstanding_id` is 0 when none is
-# in flight. `pending_reply` is the event drain() found for it,
+# "One attachment has one outstanding reply"), and beside it what a peer may
+# never answer: one echo, and the connects. `outstanding_id` is 0 when none
+# is in flight. `pending_reply` is the event drain() found for it,
 # held here until the call that is waiting on it consumes it, so a
 # net_recv_from that drains the ring in between does not lose it.
 pub struct NetExchange
@@ -335,6 +355,7 @@ pub struct NetExchange
     stall_at: u64                    # the ring's read index when unblock last found it moved
     stall_since: u64                 # and when that was
     pending_reply: Option<ReplyEvent>
+    connects: [CONNECTS_MAX]Connecting
     handles: [MAX_ENDPOINTS]HandleQueue
     meta: [QUEUE_ROWS]QueueMeta
     arena: [DATAGRAM_ARENA_SIZE]u8
@@ -365,6 +386,9 @@ impl NetExchange
         self.stall_at = 0
         self.stall_since = 0
         self.pending_reply = None
+        for i in 0..CONNECTS_MAX
+            self.connects[i].waiter = ConnectFor.Nobody
+            self.connects[i].answer = None
         for i in 0..MAX_ENDPOINTS as u64
             self.free_slot(i)
 
@@ -736,19 +760,65 @@ impl NetExchange
             })
         true
 
+    # The answer to a connect, kept for whoever waits for it. False when `d`
+    # answers none.
+    fn route_connect(self: @&NetExchange, d: AppDesc) -> bool
+        if d.kind != EV_CONNECTED and d.kind != EV_ERROR
+            return false
+        let at: i64 = match self.connect_at(d.id)
+            Some(i) => i
+            None => return false
+        match self.connects[at].waiter
+            ConnectFor.Abandoned =>
+                self.connects[at].waiter = ConnectFor.Nobody
+                if d.kind == EV_CONNECTED
+                    self.publish_close(d.handle)
+            ConnectFor.Holder | ConnectFor.Peer =>
+                if d.kind == EV_CONNECTED
+                    self.claim_stream(d)
+                self.connects[at].answer = Some(AcceptEvent {
+                    kind: d.kind, handle: d.handle, status: d.status, addr: desc_addr(d),
+                    port: d.port,
+                })
+            ConnectFor.Nobody => unreachable("connect_at finds only connects in use")
+        true
+
+    # The connect whose request is `id`, or None.
+    fn connect_at(self: @NetExchange, id: u32) -> Option<i64>
+        for i in 0..CONNECTS_MAX
+            match self.connects[i].waiter
+                ConnectFor.Nobody => pass
+                ConnectFor.Holder | ConnectFor.Peer | ConnectFor.Abandoned =>
+                    if self.connects[i].id == id
+                        return Some(i)
+        None
+
+    # APP_CLOSE for `handle`, with nobody waiting for its EV_CLOSED. Best
+    # effort: a full ring drops it, and the service reaps every handle when
+    # the attachment detaches.
+    fn publish_close(self: @&NetExchange, handle: u32)
+        if self.peer_closed
+            return
+        let id = self.alloc_id()
+        let empty: [0]u8 = []
+        match self.req.publish(APP_CLOSE, id, handle, 0, 0, app_addr_none(), @empty)
+            AppPublish.Done =>
+                self.published += 1
+            AppPublish.Full | AppPublish.BadLength => pass
+            AppPublish.Close(_) =>
+                self.peer_closed = true
+
     # One validated event: queue its payload or record its stream signal,
     # and cache it when it is the reply the one outstanding call waits for.
     fn route_event(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
         if d.kind == EV_DATAGRAM
             self.route_datagram(d, bytes, len)
             return
-        if self.route_accept(d) or self.route_echo(d, bytes, len)
+        if self.route_accept(d) or self.route_echo(d, bytes, len) or self.route_connect(d)
             return
         if self.outstanding_id != 0 and d.id == self.outstanding_id
             match self.pending_reply
                 None =>
-                    if d.kind == EV_ACCEPTED or d.kind == EV_CONNECTED
-                        self.claim_stream(d)
                     self.pending_reply = Some(ReplyEvent {
                         kind: d.kind, handle: d.handle, status: d.status,
                         addr: desc_addr(d), port: d.port, length: len, bytes: *bytes
@@ -765,6 +835,8 @@ impl NetExchange
             self.mark_eof(d.handle)
         else if d.kind == EV_ERROR
             self.mark_reset(d.handle)
+        else if d.kind == EV_BOUND
+            self.publish_close(d.handle)     # its bind was abandoned
 
     # `net_bind(port)`: publish APP_BIND once, then drain until EV_BOUND
     # or EV_ERROR for it arrives. Port 0 asks the service to assign one;
@@ -802,6 +874,18 @@ impl NetExchange
             BindResult.Err(ev.status as i32)
         else
             BindResult.Err(ERRNO_IO)
+
+    # Stop waiting for the bind in flight, if one is: the next call that
+    # takes a reply publishes its own request, and an endpoint that still
+    # comes of this one is closed.
+    pub fn abandon_bind(self: @&NetExchange)
+        match self.pending_reply
+            Some(ev) =>
+                if ev.kind == EV_BOUND
+                    self.publish_close(ev.handle)
+            None => pass
+        self.pending_reply = None
+        self.outstanding_id = 0
 
     # `net_send_to(handle, bytes, address, port)`: the IPv4 form. See
     # `net_send_addr` for the shared body.
@@ -986,40 +1070,109 @@ impl NetExchange
     # not. A stream and a listener are handles in the same table as a UDP
     # endpoint; a caller waits for DATA and calls again.
 
-    # `APP_CONNECT` to `peer`. Connected(handle) once the handshake
-    # finished; the stream's peer is the address asked for.
+    # `APP_CONNECT` to `peer`, asked once however often this is called while
+    # it is in flight. Connected(handle) once the handshake finished; the
+    # stream's peer is the address asked for. A caller that may give up
+    # holds a libnet.tcp TcpConnect instead.
     pub fn tcp_connect(self: @&NetExchange, peer: SocketAddr) -> TcpConnectOutcome
+        let id: u32 = match self.connect_to(peer)
+            Some(in_flight) => in_flight
+            None =>
+                match self.publish_connect(peer, ConnectFor.Peer)
+                    Ok(published) =>
+                        match published
+                            Some(new) => new
+                            None => return TcpConnectOutcome.Pending
+                    Err(e) => return TcpConnectOutcome.Failed(e)
+        self.connect_poll(id)
+
+    # The connect to `peer` a tcp_connect has in flight.
+    fn connect_to(self: @NetExchange, peer: SocketAddr) -> Option<u32>
+        for i in 0..CONNECTS_MAX
+            match self.connects[i].waiter
+                ConnectFor.Peer =>
+                    if self.connects[i].peer.equals(@peer)
+                        return Some(self.connects[i].id)
+                ConnectFor.Nobody | ConnectFor.Holder | ConnectFor.Abandoned => pass
+        None
+
+    # Publish an `APP_CONNECT` to `peer` for connect_poll to follow by the id
+    # returned; end it with connect_abandon. Ok(None) while the request ring
+    # is full. Err(Full) with CONNECTS_MAX unanswered.
+    pub fn connect_start(self: @&NetExchange, peer: SocketAddr) -> Result<Option<u32>, NetError>
+        self.publish_connect(peer, ConnectFor.Holder)
+
+    fn publish_connect(
+        self: @&NetExchange, peer: SocketAddr, waiter: ConnectFor
+    ) -> Result<Option<u32>, NetError>
         if self.peer_closed
-            return TcpConnectOutcome.Failed(NetError.ServiceGone)
-        if self.outstanding_id == 0
-            let id = self.alloc_id()
-            let empty: [0]u8 = []
-            match self.req.publish(APP_CONNECT, id, 0, peer.port(), 0, socket_addr(peer), @empty)
-                AppPublish.Done =>
-                    self.published += 1
-                AppPublish.Full => return TcpConnectOutcome.Pending
-                AppPublish.BadLength => return TcpConnectOutcome.Failed(NetError.Io)
-                AppPublish.Close(_) =>
-                    self.peer_closed = true
-                    return TcpConnectOutcome.Failed(NetError.ServiceGone)
-            self.outstanding_id = id
-        if not self.drain()
-            return TcpConnectOutcome.Pending
-        let ev = match self.pending_reply
+            return Err(NetError.ServiceGone)
+        self.drain()
+        let at: i64 = match self.free_connect()
+            Some(i) => i
+            None => return Err(NetError.Full)
+        let id = self.alloc_id()
+        let empty: [0]u8 = []
+        match self.req.publish(APP_CONNECT, id, 0, peer.port(), 0, socket_addr(peer), @empty)
+            AppPublish.Done =>
+                self.published += 1
+            AppPublish.Full => return Ok(None)
+            AppPublish.BadLength => return Err(NetError.Io)
+            AppPublish.Close(_) =>
+                self.peer_closed = true
+                return Err(NetError.ServiceGone)
+        self.connects[at].waiter = waiter
+        self.connects[at].id = id
+        self.connects[at].peer = peer
+        self.connects[at].answer = None
+        Ok(Some(id))
+
+    fn free_connect(self: @NetExchange) -> Option<i64>
+        for i in 0..CONNECTS_MAX
+            match self.connects[i].waiter
+                ConnectFor.Nobody => return Some(i)
+                ConnectFor.Holder | ConnectFor.Peer | ConnectFor.Abandoned => pass
+        None
+
+    # How connect `id` stands. Anything but Pending ends it.
+    pub fn connect_poll(self: @&NetExchange, id: u32) -> TcpConnectOutcome
+        self.drain()
+        let at: i64 = match self.connect_at(id)
+            Some(i) => i
+            None => return TcpConnectOutcome.Failed(NetError.Io)
+        let ev: AcceptEvent = match self.connects[at].answer
             Some(e) => e
-            None => return TcpConnectOutcome.Pending
-        self.pending_reply = None
-        self.outstanding_id = 0
-        if ev.kind == EV_CONNECTED
-            match self.find_handle(ev.handle)
-                None => return TcpConnectOutcome.Failed(NetError.Io)
-                Some(idx) =>
-                    self.handles[idx as u64].peer = socket_addr(peer)
-                    self.handles[idx as u64].peer_port = peer.port()
-                    return TcpConnectOutcome.Connected(ev.handle)
+            None =>
+                if self.peer_closed
+                    self.connects[at].waiter = ConnectFor.Nobody
+                    return TcpConnectOutcome.Failed(NetError.ServiceGone)
+                return TcpConnectOutcome.Pending
+        self.connects[at].waiter = ConnectFor.Nobody
+        self.connects[at].answer = None
         if ev.kind == EV_ERROR
             return TcpConnectOutcome.Failed(net_error(ev.status as i32))
-        TcpConnectOutcome.Failed(NetError.Io)
+        let peer: SocketAddr = self.connects[at].peer
+        match self.find_handle(ev.handle)
+            None => TcpConnectOutcome.Failed(NetError.Io)
+            Some(idx) =>
+                self.handles[idx as u64].peer = socket_addr(peer)
+                self.handles[idx as u64].peer_port = peer.port()
+                TcpConnectOutcome.Connected(ev.handle)
+
+    # Stop waiting for connect `id`. A stream it has made, or still makes,
+    # is closed. Nothing when the connect has ended.
+    pub fn connect_abandon(self: @&NetExchange, id: u32)
+        let at: i64 = match self.connect_at(id)
+            Some(i) => i
+            None => return
+        match self.connects[at].answer
+            Some(ev) =>
+                self.connects[at].waiter = ConnectFor.Nobody
+                self.connects[at].answer = None
+                if ev.kind == EV_CONNECTED
+                    self.net_release(ev.handle)
+            None =>
+                self.connects[at].waiter = ConnectFor.Abandoned
 
     # `APP_LISTEN` on `peer` (port 0 asks the service to assign one).
     # Bound(handle, addr) once EV_BOUND arrives; the handle is the listener
@@ -1336,25 +1489,21 @@ impl NetExchange
                 self.peer_closed = true
                 TcpRequestOutcome.Failed(NetError.ServiceGone)
 
-    # Close `handle` locally and tell the service, best effort. Drop cannot
-    # wait, so a full request ring loses the APP_CLOSE; the service reaps
-    # every handle when the attachment detaches anyway.
-    pub fn tcp_release(self: @&NetExchange, handle: u32)
+    # Close `handle` and free its slot at once, without waiting for the
+    # answer as net_close does: for a Drop, which cannot wait.
+    pub fn net_release(self: @&NetExchange, handle: u32)
         let idx = match self.find_handle(handle)
             None => return
             Some(i) => i
         let hidx = idx as u64
         if self.handles[hidx].kind == EP_FREE
             return
-        if not self.peer_closed
-            let id = self.alloc_id()
-            let empty: [0]u8 = []
-            let none = app_addr_none()
-            match self.req.publish(APP_CLOSE, id, handle, 0, 0, none, @empty)
-                AppPublish.Done =>
-                    self.published += 1
-                _ => pass
+        self.publish_close(handle)
         self.free_slot(hidx)
+
+    # net_release, for a stream or a listener.
+    pub fn tcp_release(self: @&NetExchange, handle: u32)
+        self.net_release(handle)
 
     # ---- The lx0 bridge (docs/OCI.md section 5) ------------------------
 
