@@ -45,8 +45,10 @@ RESET_VECTOR = 0xFFF0
 KVM_AMD = Path("/sys/module/kvm_amd")
 # mov dx, 604h (the PM1a control port); mov ax, 2000h (SLP_EN); out dx, ax; hlt
 POWER_OFF = bytes([0xBA, 0x04, 0x06, 0xB8, 0x00, 0x20, 0xEF, 0xF4])
-# jmp to itself
-SPIN = bytes([0xEB, 0xFE])
+# cli; jmp to itself. Interrupts are off, or a register read can land in the
+# BIOS's timer handler.
+SPIN = bytes([0xFA, 0xEB, 0xFE])
+SPINS_AT = LOADED_AT + SPIN.index(0xEB)
 # timeout(1)'s exit when it ended QEMU
 TIMED_OUT = 124
 
@@ -70,15 +72,17 @@ def qmp_socket() -> Iterator[str]:
         shutil.rmtree(where, ignore_errors=True)
 
 
-def run_guest(tmp_path: Path, code: bytes, accel: str, seconds: int = 60):
-    """Boot `code` with the watcher beside it: QEMU's exit, then the watcher."""
+def run_guest(tmp_path: Path, code: bytes, accel: str, seconds: int = 60, late: int = 0):
+    """Boot `code` with the watcher beside it, `late` seconds behind: QEMU's
+    exit, then the watcher."""
     disk = tmp_path / "floppy.img"
     disk.write_bytes(code.ljust(SECTOR - 2, b"\0") + b"\x55\xaa" + bytes(FLOPPY - SECTOR))
     with qmp_socket() as sock:
         extra = subprocess.run([sys.executable, str(WATCH), "--args", sock], check=True,
                                capture_output=True, text=True).stdout.splitlines()
         watcher = subprocess.Popen(
-            [sys.executable, str(WATCH), "/nonexistent.elf", sock, "--cpus", "1"],
+            ["sh", "-c", 'sleep "$0"; exec "$@"', str(late),
+             sys.executable, str(WATCH), "/nonexistent.elf", sock, "--cpus", "1"],
             stdout=subprocess.PIPE, text=True)
         try:
             qemu = subprocess.run(
@@ -106,6 +110,12 @@ def _a_triple_fault_is_a_reset_with_its_registers(tmp_path, accel):
     assert "XMM" not in out and "FPR" not in out
 
 
+def _a_watcher_that_is_late_still_sees_the_reset(tmp_path):
+    """QMP repeats no event for a client that connects after it."""
+    qemu, watcher, out = run_guest(tmp_path, TRIPLE_FAULT, "tcg", seconds=20, late=3)
+    assert (qemu, watcher) == (0, 1), out
+
+
 def _an_unreadable_kernel_still_leaves_the_registers(tmp_path):
     _, _, out = run_guest(tmp_path, TRIPLE_FAULT, "tcg")
     assert "EIP=" in out
@@ -128,14 +138,14 @@ def _each_cpu_is_read_as_itself(tmp_path):
         try:
             qmp = Qmp(sock, time.monotonic() + 30, qemu, said)
             deadline = time.monotonic() + 30
-            while f"EIP={LOADED_AT:08x}" not in qmp.hmp("info registers"):
+            while f"EIP={SPINS_AT:08x}" not in qmp.hmp("info registers"):
                 assert time.monotonic() < deadline, "the boot sector never ran"
                 time.sleep(0.1)
             mon = QmpHmp(qmp)
             mon.run("cpu 1")
-            assert f"EIP={LOADED_AT:08x}" not in mon.run("info registers")
+            assert f"EIP={SPINS_AT:08x}" not in mon.run("info registers")
             mon.run("cpu 0")
-            assert f"EIP={LOADED_AT:08x}" in mon.run("info registers")
+            assert f"EIP={SPINS_AT:08x}" in mon.run("info registers")
             qmp.call("quit")
         finally:
             qemu.terminate()
@@ -164,6 +174,7 @@ def _the_rz_test_boot_fails_a_reset(_tmp_path):
 
 
 CHECKS = [
+    ("a watcher that is late still sees the reset", _a_watcher_that_is_late_still_sees_the_reset),
     ("an unreadable kernel still leaves the registers", _an_unreadable_kernel_still_leaves_the_registers),
     ("each CPU is read as itself", _each_cpu_is_read_as_itself),
     ("a power-off is no reset", _a_power_off_is_no_reset),
