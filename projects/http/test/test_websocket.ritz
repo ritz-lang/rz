@@ -1,0 +1,286 @@
+# test/test_websocket.ritz - the WebSocket opening handshake
+#
+# A PeerStream is the server: it answers once the request has been written,
+# so an accept value can be made from the key the client really sent.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.errno { Errno }
+import ritzlib.hex { hex_decode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.message { Headers, HttpError }
+import lib.stream { Stream, StreamError }
+import lib.websocket {
+    MAX_REFUSAL_BODY, Refusal, UpgradeError, Upgraded, accept_value, upgrade,
+}
+import lib.websocket_frame { Frame, Opcode }
+
+const HOST: StrView = "ssm.example"
+const TARGET: StrView = "/v1/control-channel/i-0?role=x"
+const KEY_FIELD: StrView = "Sec-WebSocket-Key: "
+const KEY_LEN: i64 = 24                     # base64 of 16 bytes
+const MAX_PAYLOAD: i64 = 1024
+const FORBIDDEN: StrView = "HTTP/1.1 403 Forbidden\r\n"
+const LONG: StrView = "HTTP/1.1 403 Forbidden\r\nContent-Length: 4097\r\n\r\n"
+const SWITCHING: StrView = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+
+# How the server answers the handshake.
+enum Answer
+    Accept(StrView)             # a true accept value, then the bytes this hex spells
+    Fixed(StrView, StrView)     # this head, then this body, whatever was asked
+    Refill(StrView, i64)        # this head, then that many bytes of body
+    Reset                       # the write fails
+
+struct PeerStream
+    answer: Answer
+    wire: Vec<u8>
+    sent: i64
+    step: i64                   # most bytes one read gives
+    asked: @&String             # the test's record of what was written
+
+fn peer(answer: Answer, asked: @&String) -> PeerStream
+    PeerStream { answer: answer, wire: vec_new<u8>(), sent: 0, step: 4096, asked: asked }
+
+fn key_in(request: StrView) -> StrView
+    request.skip(request.find(KEY_FIELD) + KEY_FIELD.len).take(KEY_LEN)
+
+impl PeerStream
+    fn reply(self: @&PeerStream)
+        match self.answer
+            Accept(after) =>
+                self.wire.push_view(SWITCHING)
+                self.wire.push_view("Connection: Upgrade\r\nSec-WebSocket-Accept: ")
+                let accept: String = accept_value(key_in(self.asked.as_view()))
+                self.wire.push_view(accept.as_view())
+                self.wire.push_view("\r\n\r\n")
+                match hex_decode(after)
+                    Ok(bytes) => self.wire.push_span(@bytes)
+                    Err(_) => pass
+            Fixed(head, body) =>
+                self.wire.push_view(head)
+                self.wire.push_view(body)
+            Refill(head, count) =>
+                self.wire.push_view(head)
+                for _i in 0..count
+                    self.wire.push('x')
+            Reset => pass
+
+impl Stream for PeerStream
+    async fn read(self: @&PeerStream, buf: [u8]) -> Result<i64, StreamError>
+        var n: i64 = 0
+        while n < self.step and n < buf.len and self.sent < self.wire.len
+            buf[n] = self.wire[self.sent]
+            self.sent += 1
+            n += 1
+        Ok(n)
+
+    async fn write_all(self: @&PeerStream, data: [u8]) -> Result<(), StreamError>
+        match self.answer
+            Reset => return Err(StreamError.Failed(Errno.ConnReset))
+            _ => pass
+        self.asked.push_str(data.as_strview())
+        self.reply()
+        Ok(())
+
+fn upgraded(
+    answer: Answer, extra: @Headers, asked: @&String
+) -> Result<Upgraded<PeerStream>, UpgradeError>
+    await upgrade(peer(answer, asked), HOST, TARGET, extra, MAX_PAYLOAD)
+
+# The refusal `answer` is reported as. Fails the calling test otherwise.
+[[test_helper]]
+fn refusal(answer: Answer) -> Refusal
+    var asked: String = string_new()
+    let none: Headers = Headers.new()
+    match upgraded(answer, @none, @&asked)
+        Ok(_) =>
+            assert false, "the upgrade is refused"
+        Err(why) =>
+            match why
+                Refused(got) => return got
+                _ =>
+                    assert false, "refused with a status"
+    Refusal { status: 0, body: vec_new<u8>() }
+
+# Why the upgrade failed, in words. Fails the calling test if it did not.
+[[test_helper]]
+fn failure(answer: Answer) -> String
+    var asked: String = string_new()
+    let none: Headers = Headers.new()
+    match upgraded(answer, @none, @&asked)
+        Ok(_) =>
+            assert false, "the upgrade fails"
+            string_new()
+        Err(why) => why.describe()
+
+# The four headers a SigV4 upgrade carries.
+fn signed() -> Headers
+    var extra: Headers = Headers.new()
+    extra.add("X-Amz-Date", "20270102T000000Z")
+    extra.add("X-Amz-Security-Token", "session/token==")
+    extra.add("X-Amz-Content-Sha256", "e3b0c442")
+    extra.add("Authorization", "AWS4-HMAC-SHA256 Credential=AKID/x, Signature=ab")
+    extra
+
+[[test]]
+fn test_accept_value_matches_the_rfc() -> i32
+    let got: String = accept_value("dGhlIHNhbXBsZSBub25jZQ==")
+    assert got.eq("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC 6455 section 1.3"
+    0
+
+[[test]]
+fn test_upgrade_writes_the_request_with_the_callers_headers() -> i32
+    var asked: String = string_new()
+    let extra: Headers = signed()
+    assert upgraded(Answer.Accept(""), @extra, @&asked).is_ok(), "the upgrade is taken"
+    let sent: StrView = asked.as_view()
+    var want: String = string_from("GET /v1/control-channel/i-0?role=x HTTP/1.1\r\n")
+    want.push_str("Host: ssm.example\r\n")
+    want.push_str("Upgrade: websocket\r\n")
+    want.push_str("Connection: Upgrade\r\n")
+    want.push_str("Sec-WebSocket-Key: ")
+    want.push_str(key_in(sent))
+    want.push_str("\r\nSec-WebSocket-Version: 13\r\n")
+    want.push_str("X-Amz-Date: 20270102T000000Z\r\n")
+    want.push_str("X-Amz-Security-Token: session/token==\r\n")
+    want.push_str("X-Amz-Content-Sha256: e3b0c442\r\n")
+    want.push_str("Authorization: AWS4-HMAC-SHA256 Credential=AKID/x, Signature=ab\r\n\r\n")
+    assert sent.eq(want.as_view()), "byte for byte"
+    0
+
+[[test]]
+fn test_upgrade_draws_a_new_key_each_time() -> i32
+    var first: String = string_new()
+    var second: String = string_new()
+    let none: Headers = Headers.new()
+    assert upgraded(Answer.Accept(""), @none, @&first).is_ok(), "the first"
+    assert upgraded(Answer.Accept(""), @none, @&second).is_ok(), "the second"
+    let key: StrView = key_in(first.as_view())
+    assert not key.eq(key_in(second.as_view())), "RFC 6455 4.1: chosen at random"
+    0
+
+# Fails the calling test unless `value` is refused before a byte is written.
+[[test_helper]]
+fn expect_unsent(value: StrView)
+    var asked: String = string_new()
+    var extra: Headers = Headers.new()
+    extra.add("X-Amz-Date", value)
+    match upgraded(Answer.Accept(""), @extra, @&asked)
+        Ok(_) =>
+            assert false, "the header is refused"
+        Err(why) =>
+            match why
+                Http(e) =>
+                    match e
+                        HttpError.InvalidRequest => pass
+                        _ =>
+                            assert false, "as an invalid request"
+                _ =>
+                    assert false, "by the request's own check"
+    assert asked.is_empty(), "nothing was written"
+
+[[test]]
+fn test_upgrade_refuses_a_header_value_with_cr_or_lf() -> i32
+    expect_unsent("x\r\nHost: evil")
+    expect_unsent("x\ry")
+    expect_unsent("x\ny")
+    0
+
+[[test]]
+fn test_upgrade_keeps_the_frames_read_past_the_response() -> i32
+    var asked: String = string_new()
+    let none: Headers = Headers.new()
+    match upgraded(Answer.Accept("81026869"), @none, @&asked)
+        Ok(up) =>
+            var open: Upgraded<PeerStream> = up
+            match open.frames.next()
+                Ok(found) =>
+                    match found
+                        Some(frame) =>
+                            assert frame.payload.as_view().eq("hi"), "the server's first frame"
+                        None =>
+                            assert false, "the frame came with the response"
+                Err(_) =>
+                    assert false, "the frame is whole"
+        Err(_) =>
+            assert false, "the upgrade is taken"
+    0
+
+[[test]]
+fn test_upgrade_gives_the_frames_the_callers_bound() -> i32
+    var asked: String = string_new()
+    let none: Headers = Headers.new()
+    # 1025 bytes declared: one over MAX_PAYLOAD.
+    match upgraded(Answer.Accept("827e0401"), @none, @&asked)
+        Ok(up) =>
+            var open: Upgraded<PeerStream> = up
+            assert open.frames.next().is_err(), "refused from its header"
+        Err(_) =>
+            assert false, "the upgrade is taken"
+    0
+
+[[test]]
+fn test_upgrade_refuses_a_wrong_or_missing_accept() -> i32
+    let other: StrView = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    let wrong: String = failure(Answer.Fixed(SWITCHING, other))
+    assert wrong.eq("the Sec-WebSocket-Accept value was wrong"), "another key's value"
+    let missing: String = failure(Answer.Fixed(SWITCHING, "\r\n"))
+    assert missing.eq("the Sec-WebSocket-Accept value was missing"), "no value"
+    0
+
+[[test]]
+fn test_a_chunked_refusal_gives_the_status_and_the_decoded_body() -> i32
+    let chunked: StrView = "Transfer-Encoding: chunked\r\n\r\n4\r\nSign\r\n6\r\nature!\r\n0\r\n\r\n"
+    let got: Refusal = refusal(Answer.Fixed(FORBIDDEN, chunked))
+    assert got.status == 403, "the status"
+    assert got.body.as_view().eq("Signature!"), "the body, without its chunk sizes"
+    0
+
+[[test]]
+fn test_a_refusal_with_a_length_gives_that_body() -> i32
+    let sized: StrView = "Content-Length: 3\r\n\r\nbadXX"
+    let got: Refusal = refusal(Answer.Fixed("HTTP/1.1 400 Bad Request\r\n", sized))
+    assert got.status == 400, "the status"
+    assert got.body.as_view().eq("bad"), "no more than the length"
+    0
+
+[[test]]
+fn test_a_refusal_keeps_its_status_when_the_body_is_cut_short() -> i32
+    let got: Refusal = refusal(Answer.Fixed(FORBIDDEN, "Content-Length: 9\r\n\r\ncut"))
+    assert got.status == 403, "the status"
+    assert got.body.as_view().eq("cut"), "what did arrive"
+    0
+
+[[test]]
+fn test_a_refusal_body_is_cut_at_its_bound() -> i32
+    let endless: Refusal = refusal(Answer.Refill("HTTP/1.1 503 Busy\r\n\r\n", MAX_REFUSAL_BODY * 4))
+    assert endless.status == 503, "the status"
+    assert endless.body.len == MAX_REFUSAL_BODY, "until close, cut"
+    let declared: Refusal = refusal(Answer.Refill(LONG, 4097))
+    assert declared.status == 403, "a declared length over the bound keeps the status"
+    assert declared.body.len == MAX_REFUSAL_BODY, "declared, cut"
+    0
+
+[[test]]
+fn test_a_success_that_is_not_101_is_a_refusal() -> i32
+    let got: Refusal = refusal(Answer.Fixed("HTTP/1.1 200 OK\r\n", "Content-Length: 2\r\n\r\nok"))
+    assert got.status == 200, "only 101 switches protocols"
+    0
+
+[[test]]
+fn test_upgrade_reports_what_the_stream_or_the_response_did() -> i32
+    let reset: String = failure(Answer.Reset)
+    assert reset.eq(Errno.ConnReset.message()), "the write's errno"
+    let cut: String = failure(Answer.Fixed("HTTP/1.1 101 Swi", ""))
+    assert cut.eq("connection closed inside the message"), "a head cut short"
+    0
+
+[[test]]
+fn test_a_refusal_is_described_by_its_status_alone() -> i32
+    let text: String = failure(Answer.Fixed(FORBIDDEN, "Content-Length: 6\r\n\r\nsecret"))
+    let want: StrView = "the server refused the websocket upgrade with status 403"
+    assert text.eq(want), "the body may echo a credential"
+    0

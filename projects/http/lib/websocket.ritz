@@ -1,0 +1,136 @@
+# lib/websocket.ritz - the WebSocket opening handshake, as a client (RFC 6455
+# section 4).
+#
+# `upgrade` takes a connected Stream and gives it back with a reader of the
+# server's frames (lib.websocket_frame). From there the stream is the
+# caller's: one task may read it while another writes.
+
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.sha1 { sha1_plain }
+
+import lib.client { Client, Detached, client_new }
+import lib.message { Headers, HttpError, Method, Request, Response }
+import lib.stream { Stream }
+import lib.websocket_frame { FrameReader }
+
+# The most of a refusal's body that is kept, in bytes.
+pub const MAX_REFUSAL_BODY: i64 = 4096
+
+const SWITCHING_PROTOCOLS: u16 = 101
+const ACCEPT_GUID: StrView = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# The server's answer when it did not switch protocols.
+pub struct Refusal
+    status: u16
+    body: Vec<u8>               # decoded; its first MAX_REFUSAL_BODY bytes
+
+# Why a connection did not become a WebSocket.
+pub enum UpgradeError
+    NoRandom(Errno)             # no key could be drawn
+    Http(HttpError)             # the request was not sent, or its answer not read
+    Refused(Refusal)
+    NoAccept                    # a 101 without Sec-WebSocket-Accept
+    WrongAccept                 # one that does not answer this request's key
+
+impl UpgradeError
+    # The failure as one line. A refusal's body is left out: a server may
+    # quote the request, and its credentials, in it.
+    pub fn describe(self: @UpgradeError) -> String
+        match self
+            NoRandom(e) => string_from(e.message())
+            Http(e) => e.describe()
+            Refused(answer) =>
+                var out: String = string_new()
+                out.push_str("the server refused the websocket upgrade with status ")
+                format_into(@&out, "{answer.status}")
+                out
+            NoAccept => string_from("the Sec-WebSocket-Accept value was missing")
+            WrongAccept => string_from("the Sec-WebSocket-Accept value was wrong")
+
+# An open WebSocket.
+pub struct Upgraded<S: Stream>
+    stream: S
+    frames: FrameReader         # holds what was read past the response
+
+# Ask the server on `stream` for a WebSocket at `target`, in origin form.
+# `extra` goes out after the handshake's own fields, in order, and must not
+# repeat one of them. A frame over `max_payload` bytes will be refused. On
+# Err the stream is closed. Nothing is sent when a field, the host or the
+# target would split the request.
+pub async fn upgrade<S: Stream>(
+    stream: S, host: StrView, target: StrView, extra: @Headers, max_payload: i64
+) -> Result<Upgraded<S>, UpgradeError>
+    let key: String = new_key()?
+    var client: Client<S> = client_new(stream)
+    match await ask(@&client, host, target, key.as_view(), extra)
+        Ok(_) => pass
+        Err(e) => return Err(UpgradeError.Http(e))
+    let answer: Response = match await client.receive_upgrade()
+        Ok(head) => head
+        Err(e) => return Err(UpgradeError.Http(e))
+    if answer.status() != SWITCHING_PROTOCOLS
+        let body: Vec<u8> = await refusal_body(@&client)
+        return Err(UpgradeError.Refused(Refusal { status: answer.status(), body: body }))
+    let want: String = accept_value(key.as_view())
+    match answer.header("Sec-WebSocket-Accept")
+        Some(got) =>
+            if not got.eq(want.as_view())
+                return Err(UpgradeError.WrongAccept)
+        None => return Err(UpgradeError.NoAccept)
+    let parts: Detached<S> = client.detach()
+    Ok(Upgraded<S> {
+        stream: parts.stream,
+        frames: FrameReader.new(parts.rest, max_payload),
+    })
+
+# Send the opening request, and wipe it: its target or a field may be a
+# credential.
+async fn ask<S: Stream>(
+    client: @&Client<S>, host: StrView, target: StrView, key: StrView, extra: @Headers
+) -> Result<(), HttpError>
+    var request: Request = Request.new(Method.Get, target)
+    defer request.secure_clear()
+    request.add_header("Host", host)
+    request.add_header("Upgrade", "websocket")
+    request.add_header("Connection", "Upgrade")
+    request.add_header("Sec-WebSocket-Key", key)
+    request.add_header("Sec-WebSocket-Version", "13")
+    for i in 0..extra.len()
+        request.add_header(extra.name_at(i), extra.value_at(i))
+    await client.send(@request)
+
+# What the server said with its refusal. A body that ends early or is
+# malformed is kept up to there: the status already says the upgrade failed.
+async fn refusal_body<S: Stream>(client: @&Client<S>) -> Vec<u8>
+    var body: Vec<u8> = vec_new<u8>()
+    while body.len < MAX_REFUSAL_BODY
+        let more: i64 = match await client.read_body(@&body)
+            Ok(n) => n
+            Err(_) => 0
+        if more == 0
+            break
+    if body.len > MAX_REFUSAL_BODY
+        body.truncate(MAX_REFUSAL_BODY)
+    body
+
+# A Sec-WebSocket-Key: 16 random bytes in base64.
+fn new_key() -> Result<String, UpgradeError>
+    var nonce: [16]u8 = [0; 16]
+    match random_fill(@nonce)
+        Ok(_) => Ok(base64_encode(@nonce, Alphabet.Standard))
+        Err(e) => Err(UpgradeError.NoRandom(e))
+
+# The Sec-WebSocket-Accept that answers `key`: base64(sha1(key + the GUID)).
+pub fn accept_value(key: StrView) -> String
+    var material: String = string_from(key)
+    material.push_str(ACCEPT_GUID)
+    let digest: [20]u8 = sha1_plain(material.as_view().as_bytes())
+    base64_encode(@digest, Alphabet.Standard)

@@ -1,0 +1,218 @@
+# test/test_websocket_frame.ritz - WebSocket frames, both ways
+#
+# The byte strings are RFC 6455 section 5.7's where it has one.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_decode, hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.websocket_frame {
+    Frame, FrameError, FrameReader, Opcode, client_frame, describe_head, try_server_frame,
+}
+
+const MAX_PAYLOAD: i64 = 1000
+const MASK: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+
+# The bytes `hex` spells. Fails the calling test when it spells none.
+[[test_helper]]
+fn bytes_of(hex: StrView) -> Vec<u8>
+    match hex_decode(hex)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the test's hex is whole"
+            vec_new<u8>()
+
+fn is_hex(bytes: [u8], hex: StrView) -> bool
+    let shown: String = hex_encode(bytes)
+    shown.eq(hex)
+
+# The whole frame `hex` starts with. Fails the calling test otherwise.
+[[test_helper]]
+fn frame_of(hex: StrView) -> Frame
+    let wire: Vec<u8> = bytes_of(hex)
+    match try_server_frame(@wire, MAX_PAYLOAD)
+        Ok(found) =>
+            match found
+                Some(frame) => return frame
+                None =>
+                    assert false, "every byte is there"
+        Err(_) =>
+            assert false, "the frame breaks no rule"
+    Frame { opcode: Opcode.Close, fin: false, payload: vec_new<u8>() }
+
+# Fails the calling test unless `hex` is refused, for the reason that
+# contains `why`.
+[[test_helper]]
+fn expect_refused(hex: StrView, why: StrView)
+    let wire: Vec<u8> = bytes_of(hex)
+    match try_server_frame(@wire, MAX_PAYLOAD)
+        Ok(_) =>
+            assert false, "the frame is refused"
+        Err(e) =>
+            assert e.reason().contains(why), "for that reason"
+
+# Fails the calling test unless more bytes are wanted after `hex`.
+[[test_helper]]
+fn expect_unfinished(hex: StrView)
+    let wire: Vec<u8> = bytes_of(hex)
+    match try_server_frame(@wire, MAX_PAYLOAD)
+        Ok(found) =>
+            assert found.is_none(), "more is wanted"
+        Err(_) =>
+            assert false, "part of a frame breaks no rule"
+
+[[test]]
+fn test_server_text_binary_and_continuation_are_read() -> i32
+    let text: Frame = frame_of("810548656c6c6f")
+    assert text.opcode as u8 == 1 and text.fin, "a whole text message"
+    assert text.payload.as_view().eq("Hello"), "its payload"
+    let part: Frame = frame_of("010348656c")
+    assert part.opcode as u8 == 1 and not part.fin, "the first part of one"
+    let rest: Frame = frame_of("80026c6f")
+    assert rest.opcode as u8 == 0 and rest.fin, "the last"
+    let binary: Frame = frame_of("820100")
+    assert binary.opcode as u8 == 2 and binary.payload.len == 1, "binary"
+    0
+
+[[test]]
+fn test_ping_pong_and_close_are_read() -> i32
+    let ping: Frame = frame_of("890548656c6c6f")
+    assert ping.opcode as u8 == 9 and ping.payload.as_view().eq("Hello"), "a ping, with its payload"
+    let pong: Frame = frame_of("8a00")
+    assert pong.opcode as u8 == 10 and pong.payload.is_empty(), "a pong"
+    let close: Frame = frame_of("880203e8")
+    assert close.opcode as u8 == 8 and close.payload.len == 2, "a close, with its code"
+    0
+
+[[test]]
+fn test_a_frame_that_breaks_a_rule_is_refused() -> i32
+    expect_refused("818537fa213d", "masked")
+    expect_refused("c100", "reserved")
+    expect_refused("8300", "opcode")
+    expect_refused("8b00", "opcode")
+    expect_refused("0900", "control")                       # a split ping
+    expect_refused("897e007e", "control")               # a ping of 126 bytes
+    expect_refused("817e007d", "minimal")               # 125 in 16 bits
+    expect_refused("817f000000000000ffff", "minimal")   # 65535 in 64 bits
+    0
+
+[[test]]
+fn test_a_frame_over_the_bound_is_refused_from_its_header() -> i32
+    expect_unfinished("827e03e8")                       # 1000, the bound
+    expect_refused("827e03e9", "limit")
+    expect_refused("827f0000000000010000", "limit")
+    expect_refused("827f7fffffffffffffff", "limit")
+    expect_refused("827fffffffffffffffff", "limit")
+    0
+
+[[test]]
+fn test_a_bound_near_the_largest_length_does_not_overflow() -> i32
+    let wire: Vec<u8> = bytes_of("827f7fffffffffffffff6162")
+    match try_server_frame(@wire, 9223372036854775807)
+        Ok(found) =>
+            assert found.is_none(), "it waits for the payload"
+        Err(_) =>
+            assert false, "the length is the bound"
+    0
+
+[[test]]
+fn test_part_of_a_frame_waits_for_the_rest() -> i32
+    expect_unfinished("")
+    expect_unfinished("81")
+    expect_unfinished("817e01")
+    expect_unfinished("817f00000000000000")
+    expect_unfinished("810548656c6c")
+    0
+
+[[test]]
+fn test_a_reader_gives_frames_whatever_the_reads_were() -> i32
+    var frames: FrameReader = FrameReader.new(vec_new<u8>(), MAX_PAYLOAD)
+    let wire: Vec<u8> = bytes_of("810261628900810163")
+    var heard: String = string_new()
+    for b in @wire
+        let one: []u8 = [b]
+        assert frames.push(@one), "held"
+        loop
+            let found: Option<Frame> = match frames.next()
+                Ok(got) => got
+                Err(_) =>
+                    assert false, "no rule is broken"
+                    None
+            match found
+                Some(frame) =>
+                    heard.push_str(frame.payload.as_view())
+                    heard.push('.')
+                None => break
+    assert heard.eq("ab..c."), "each once, in order"
+    assert frames.pending().len == 0, "and nothing left"
+    0
+
+[[test]]
+fn test_a_reader_keeps_part_of_a_frame_behind_a_whole_one() -> i32
+    var frames: FrameReader = FrameReader.new(bytes_of("81026162810363"), MAX_PAYLOAD)
+    assert frames.next().is_ok(), "the whole one"
+    assert is_hex(frames.pending(), "810363"), "the part"
+    assert frames.push("de"), "held"
+    match frames.next()
+        Ok(found) =>
+            match found
+                Some(frame) =>
+                    assert frame.payload.as_view().eq("cde"), "joined to what came after"
+                None =>
+                    assert false, "every byte is there"
+        Err(_) =>
+            assert false, "no rule is broken"
+    0
+
+[[test]]
+fn test_a_refused_frame_stays_at_the_front() -> i32
+    var frames: FrameReader = FrameReader.new(bytes_of("c100"), MAX_PAYLOAD)
+    assert frames.next().is_err(), "refused"
+    assert frames.next().is_err(), "and never skipped"
+    let head: String = describe_head(frames.pending())
+    assert head.eq("opcode 1, fin true, rsv 4, masked false, length 0"), "still there to describe"
+    0
+
+[[test]]
+fn test_a_client_frame_is_masked() -> i32
+    match client_frame(Opcode.Text, "Hello", MASK)
+        Ok(wire) =>
+            assert is_hex(@wire, "818537fa213d7f9f4d5158"), "RFC 6455 section 5.7"
+        Err(_) =>
+            assert false, "five bytes fit"
+    0
+
+# The first bytes of a client frame of `len` bytes, up to its mask.
+[[test_helper]]
+fn expect_head(len: i64, hex: StrView)
+    let head: Vec<u8> = bytes_of(hex)
+    var payload: Vec<u8> = vec_new<u8>()
+    for _i in 0..len
+        payload.push('a')
+    match client_frame(Opcode.Binary, @payload, MASK)
+        Ok(wire) =>
+            assert wire.len == head.len + 4 + len, "the head, the mask and the payload"
+            assert is_hex(wire[0..head.len], hex), "the head"
+        Err(_) =>
+            assert false, "a data frame may be any length"
+
+[[test]]
+fn test_a_client_frame_writes_the_shortest_length() -> i32
+    expect_head(125, "82fd")
+    expect_head(126, "82fe007e")
+    expect_head(65535, "82feffff")
+    expect_head(65536, "82ff0000000000010000")
+    0
+
+[[test]]
+fn test_a_client_control_frame_over_125_bytes_is_refused() -> i32
+    var payload: Vec<u8> = vec_new<u8>()
+    for _i in 0..125
+        payload.push('a')
+    assert client_frame(Opcode.Pong, @payload, MASK).is_ok(), "125 is allowed"
+    payload.push('a')
+    assert client_frame(Opcode.Pong, @payload, MASK).is_err(), "126 is not"
+    0
