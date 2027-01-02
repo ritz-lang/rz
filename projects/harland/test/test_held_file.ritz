@@ -1,20 +1,27 @@
-# The copy of a small pool file an fd holds, and the budget all copies
-# share (kernel/src/fs/held_file.ritz).
+# The copies of small pool files that fds share (kernel/src/fs/held_file.ritz).
 
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.span { span_from_strview }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { Span, span_empty, span_from_strview }
 import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.option { Option }
 import goliath.namespace { NsStat }
 import fs.file_gens { FileGens }
-import fs.held_file { HeldFile, HeldFiles, HELD_FILE_MAX, HELD_BYTES_MAX, HELD_COUNT_MAX }
+import fs.held_file {
+    FileId, HeldFile, HeldFiles, Keep, held_budget_for, HELD_COUNT_MAX, HELD_FILE_MAX
+}
+import fs.route { Tree }
 
 const FILE: u64 = 5
 
 var g_gens: FileGens
 var g_held: HeldFiles
 
+fn file_id(ino: u64) -> FileId
+    FileId { tree: Tree.Persist, dataset: 0, ino: ino }
+
 fn held(text: StrView) -> HeldFile
     HeldFile {
+        id: file_id(FILE),
         bytes: span_from_strview(text),
         st: NsStat {
             is_dir: false, is_link: false, size: text.len as u64, modified: 0,
@@ -59,57 +66,211 @@ fn test_held_file_that_changed_answers_no_read() -> i32
     assert count_of(@again, 7, @buf) == -1, "even at the end"
     0
 
-[[test]]
-fn test_held_files_refuse_a_file_over_one_record() -> i32
-    assert g_held.take(HELD_FILE_MAX + 1).is_none(), "one byte too many"
-    assert g_held.take(0xFFFF_FFFF_FFFF_FFFF).is_none(), "a size that would wrap"
-    assert g_held.used == 0, "a refusal counts nothing"
-    match g_held.take(HELD_FILE_MAX)
-        Some(place) => g_held.give(place)
+const BUDGET: u64 = 4 * 1024 * 1024
+
+# Copies the table holds go back to none: what each test starts from.
+fn emptied()
+    while g_held.next_idle().is_some()
+        pass
+
+# A copy of file `id`, `bytes` of it, made and published: the maker's fd
+# shares it.
+[[test_helper]]
+fn made(id: FileId, bytes: Span<u8>, keep: Keep) -> HeldFile
+    let size: u64 = bytes.len as u64
+    let st = NsStat {
+        is_dir: false, is_link: false, size: size, modified: 0, mode: 420, file: id.ino, links: 1
+    }
+    match g_held.take(size, BUDGET)
+        Some(place) =>
+            let copy = HeldFile {
+                id: id, bytes: bytes, st: st, stamp: g_gens.stamp(id.ino), place: place
+            }
+            g_held.publish(@copy, keep)
+            copy
         None =>
-            assert false, "a full record is held"
+            assert false, "there is room"
+            HeldFile { id: id, bytes: bytes, st: st, stamp: g_gens.stamp(id.ino), place: 0 }
+
+fn shared(id: FileId) -> Option<HeldFile>
+    g_held.share(@id, @g_gens)
+
+fn let_go(copy: @HeldFile) -> bool
+    g_held.let_go(copy, @g_gens)
+
+# The number of the file whose ended copy is taken away, or 0 for none.
+fn ended() -> u64
+    match g_held.next_ended(@g_gens)
+        Some(copy) => copy.id.ino
+        None => 0
+
+[[test]]
+fn test_held_files_one_copy_serves_every_open_and_outlives_them() -> i32
+    emptied()
+    let none: [u8] = span_empty<u8>()
+    let first: HeldFile = made(file_id(7), none, Keep.UntilChanged)
+    let second: HeldFile = shared(file_id(7)).unwrap()
+    assert second.place == first.place, "the same copy"
+    assert not let_go(@first), "another fd shares it"
+    assert not let_go(@second), "the last close leaves it"
+    assert ended() == 0, "nothing is to be freed"
+    assert shared(file_id(7)).is_some(), "the next open finds it"
+    assert shared(file_id(8)).is_none(), "no other file's does"
     0
 
-# Copies of `size` bytes held until one is refused, then all given back.
+[[test]]
+fn test_held_files_of_two_datasets_or_trees_are_told_apart() -> i32
+    emptied()
+    let _ = made(file_id(7), span_empty<u8>(), Keep.UntilChanged)
+    let other_set = FileId { tree: Tree.Persist, dataset: 1, ino: 7 }
+    let other_tree = FileId { tree: Tree.Staged, dataset: 0, ino: 7 }
+    assert shared(other_set).is_none(), "a home's file of the same number"
+    assert shared(other_tree).is_none(), "another tree's"
+    assert shared(file_id(7)).is_some(), "the refusals kept no count"
+    0
+
+[[test]]
+fn test_held_files_a_changed_file_is_not_shared_and_its_copy_ends() -> i32
+    emptied()
+    let open: HeldFile = made(file_id(7), span_empty<u8>(), Keep.UntilChanged)
+    g_gens.changed(7)
+    g_held.changed(7)
+    assert shared(file_id(7)).is_none(), "its bytes are old"
+    assert ended() == 0, "an fd still has it"
+    assert let_go(@open), "the last close ends it"
+    assert g_held.is_due(), "for the BSP to free"
+    assert ended() == 7, "once"
+    assert ended() == 0 and not g_held.is_due(), "and no more"
+    assert g_held.used == 0 and g_held.count == 0, "its room is back"
+    0
+
+[[test]]
+fn test_held_files_a_change_ends_a_copy_no_fd_shares() -> i32
+    emptied()
+    let copy: HeldFile = made(file_id(7), span_empty<u8>(), Keep.UntilChanged)
+    let_go(@copy)
+    g_gens.changed(7)
+    g_held.changed(7)
+    assert ended() == 7, "nobody will ask for it again"
+    0
+
+[[test]]
+fn test_held_files_a_copy_an_fd_shares_is_never_taken_away() -> i32
+    emptied()
+    var text: [3]u8 = [1, 2, 3]
+    let copy: HeldFile = made(file_id(7), @text, Keep.UntilChanged)
+    assert g_held.next_idle().is_none(), "room was wanted"
+    assert g_held.next_spare(0).is_none(), "and again"
+    g_gens.changed(7)
+    g_held.changed(7)
+    assert ended() == 0, "the file changed"
+    assert let_go(@copy), "its last fd ends it"
+    assert ended() == 7
+    0
+
+[[test]]
+fn test_held_files_a_sealed_copy_goes_with_its_last_fd() -> i32
+    emptied()
+    var text: [3]u8 = [1, 2, 3]
+    let bytes: [u8] = @&text
+    let copy: HeldFile = made(file_id(7), bytes, Keep.WhileOpen)
+    let second: HeldFile = shared(file_id(7)).unwrap()
+    assert not let_go(@copy), "one fd is left"
+    assert let_go(@second), "the last is not"
+    assert ended() == 7, "the unchanged file's copy ends"
+    assert bytes.is_zero(), "and no byte of it is left"
+    0
+
+[[test]]
+fn test_held_files_a_copy_the_index_lost_goes_with_its_last_fd() -> i32
+    emptied()
+    let old: HeldFile = made(file_id(7), span_empty<u8>(), Keep.UntilChanged)
+    let idle: HeldFile = made(file_id(9), span_empty<u8>(), Keep.UntilChanged)
+    let_go(@idle)
+    # Files 8192 apart share a word of the index.
+    let _ = made(file_id(7 + 8192), span_empty<u8>(), Keep.UntilChanged)
+    let _ = made(file_id(9 + 8192), span_empty<u8>(), Keep.UntilChanged)
+    assert ended() == 9, "one no fd shared goes at once"
+    assert shared(file_id(7)).is_none(), "the other can't be found"
+    assert let_go(@old), "so its last close ends it"
+    assert ended() == 7, "though its file did not change"
+    assert shared(file_id(7 + 8192)).is_some(), "the newer copy is found still"
+    0
+
+[[test]]
+fn test_held_files_refuse_what_passes_a_bound() -> i32
+    emptied()
+    assert g_held.take(HELD_FILE_MAX + 1, BUDGET).is_none(), "over one record"
+    assert g_held.take(0xFFFF_FFFF_FFFF_FFFF, BUDGET).is_none(), "a size that would wrap"
+    assert g_held.used == 0 and g_held.count == 0, "a refusal counts nothing"
+    let most: i64 = (BUDGET / HELD_FILE_MAX) as i64
+    assert taken_and_cancelled(HELD_FILE_MAX) == most, "as many bytes as the budget"
+    assert taken_and_cancelled(HELD_FILE_MAX) == most, "and again once they are given back"
+    assert taken_and_cancelled(0) == HELD_COUNT_MAX, "empty files are bounded by their number"
+    0
+
+# How many places for `size` bytes there are; all are given back.
 [[test_helper]]
-fn fill_up(size: u64) -> i64
+fn taken_and_cancelled(size: u64) -> i64
     var places: Vec<i64> = vec_new()
     var full: bool = false
     while not full
-        match g_held.take(size)
+        match g_held.take(size, BUDGET)
             Some(place) => places.push(place)
             None => full = true
-    assert g_held.used <= HELD_BYTES_MAX, "never past the bound"
-    let held: i64 = places.len()
+    let n: i64 = places.len()
     for place in places
-        g_held.give(place)
-    assert g_held.used == 0, "all given back"
-    held
+        g_held.cancel(place)
+    assert g_held.used == 0 and g_held.count == 0, "all given back"
+    n
 
 [[test]]
-fn test_held_files_bound_what_many_fds_hold() -> i32
-    let most: i64 = (HELD_BYTES_MAX / HELD_FILE_MAX) as i64
-    assert fill_up(HELD_FILE_MAX) == most, "as many bytes as the bound"
-    assert fill_up(HELD_FILE_MAX) == most, "and again once they are closed"
-    assert fill_up(0) == HELD_COUNT_MAX, "empty files are bounded by their number"
+fn test_held_files_make_room_from_copies_nobody_asked_for_again() -> i32
+    emptied()
+    var bytes: Vec<u8> = vec_zeroed<u8>(HELD_FILE_MAX as i64)
+    let all: [u8] = bytes[0..bytes.len()]
+    for ino in 1..32
+        let copy: HeldFile = made(file_id(ino as u64), all, Keep.UntilChanged)
+        if ino != 1
+            let_go(@copy)
+    assert g_held.is_crowded(BUDGET), "31 of 32 records' room"
+    # The first turn of the hand ends each copy's grace; file 5 is asked for
+    # again after it.
+    assert g_held.next_spare(BUDGET).is_some(), "one goes"
+    match shared(file_id(5))
+        Some(copy) => let_go(@copy)
+        None =>
+            assert false, "file 5 is still held"
+    while g_held.next_spare(BUDGET).is_some()
+        pass
+    assert g_held.used == BUDGET / 4 * 3, "down to three quarters"
+    assert not g_held.is_crowded(BUDGET), "so the next opens have room"
+    assert shared(file_id(1)).is_some(), "an open file's copy stays"
+    assert shared(file_id(5)).is_some(), "and one asked for since"
     0
 
 [[test]]
-fn test_held_files_leave_no_byte_of_a_closed_or_locked_file() -> i32
+fn test_held_files_lock_leaves_no_byte_and_ends_every_copy() -> i32
+    emptied()
     var first: [3]u8 = [1, 2, 3]
     var second: [2]u8 = [4, 5]
-    let closed: [u8] = @first
-    let open: [u8] = @second
-    let a: i64 = g_held.take(3).unwrap()
-    g_held.fill(a, closed)
-    let b: i64 = g_held.take(2).unwrap()
-    g_held.fill(b, open)
-    g_held.give(a)
-    assert closed.is_zero(), "a closed file's copy is zeroed"
-    assert not open.is_zero(), "the other fd's is not"
+    let open: HeldFile = made(file_id(7), @&first, Keep.UntilChanged)
+    let idle: HeldFile = made(file_id(8), @&second, Keep.UntilChanged)
+    let_go(@idle)
+    g_gens.changed_every()
     g_held.wipe_every()
-    assert open.is_zero(), "a lock zeroes what is still open"
-    assert g_held.used == 2, "which is held until its close"
-    g_held.give(b)
-    assert g_held.used == 0, "then given back"
+    assert first[0] == 0 and first[2] == 0, "a copy an fd shares"
+    assert second[0] == 0 and second[1] == 0, "and one kept"
+    assert shared(file_id(7)).is_none() and shared(file_id(8)).is_none(), "neither is served"
+    assert ended() == 8, "the kept one ends"
+    assert let_go(@open), "the other at its close"
+    assert ended() == 7, "then it ends too"
+    0
+
+[[test]]
+fn test_held_budget_follows_the_free_memory_between_its_bounds() -> i32
+    let mib: u64 = 1024 * 1024
+    assert held_budget_for(0) == 4 * mib, "never less"
+    assert held_budget_for(256 * mib) == 8 * mib, "a share of what is free"
+    assert held_budget_for(64 * 1024 * mib) == 16 * mib, "never more"
     0

@@ -2,17 +2,19 @@
 # pool formatted on simulated devices, what survives a commit and a remount,
 # and each refusal.
 
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { vec_zeroed, Vec }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
+import goliath.file_data { inode_remove }
 import goliath.inode { InodeKind }
 import goliath.lost { InoRange }
 import goliath.pool_mount { PoolDevices }
 import goliath.pool_space { PoolSpace }
 import goliath.txg { Groups }
 import goliath.volume {
-    LostNames, NameLimits, Volume, VolumeError, VolumeStat, MODE_DIR, MODE_FILE, MODE_LINK
+    FileHandle, LostNames, NameLimits, Volume, VolumeError, VolumeStat, Walked, MODE_DIR, MODE_FILE,
+    MODE_LINK
 }
 import test.support.file_volume { bytes_of, same }
 import test.support.sim_labels { SimLabels }
@@ -299,6 +301,64 @@ fn test_volume_symlink_reads_back_and_is_found_by_first_link() -> i32
             assert false, "a link unlinks"
     var again: Vol = reopened(v)
     refused(again.stat("/real/l"), VolumeError.NotFound, "gone after a remount")
+    0
+
+# What walk says of `path`, as one letter and the inode it found.
+struct Told
+    what: u8
+    ino: u64
+
+[[test_helper]]
+fn walked(v: @&Vol, path: StrView, follow_last: bool) -> Told
+    match v.walk(path, follow_last)
+        Ok(w) =>
+            match w
+                Link(_) => Told { what: 'l', ino: 0 }
+                Found(st) => Told { what: 'f', ino: st.ino }
+                Unread => Told { what: 'u', ino: 0 }
+                Missing => Told { what: 'm', ino: 0 }
+                UnderFile => Told { what: 'b', ino: 0 }
+        Err(_) =>
+            assert false, "the path walks"
+            Told { what: 0, ino: 0 }
+
+[[test]]
+fn test_volume_walk_says_what_first_link_and_stat_say() -> i32
+    var v: Vol = fresh()
+    made(@&v, "/real")
+    wrote(@&v, "/real/f", @bytes_of(10, 1))
+    assert v.make_symlink("/real/l", "f", T1).is_ok(), "symlink"
+    let file: Told = walked(@&v, "/real/f", true)
+    assert file.what == 'f' and file.ino == stat_at(@&v, "/real/f").ino, "the file"
+    assert walked(@&v, "/", true).ino == stat_at(@&v, "/").ino, "the root"
+    assert walked(@&v, "/real/l", true).what == 'l', "the last name is followed on request"
+    let link: Told = walked(@&v, "/real/l", false)
+    assert link.what == 'f' and link.ino == stat_at(@&v, "/real/l").ino, "the link itself"
+    assert walked(@&v, "/real/l/more", false).what == 'l', "a link on the way"
+    assert walked(@&v, "/real/none", true).what == 'm', "a missing name"
+    assert walked(@&v, "/real/f/below", true).what == 'b', "a name below a file"
+    refused(v.walk("relative", true), VolumeError.BadPath, "relative path")
+    assert inode_remove(v.groups(), file.ino).is_ok(), "the file's inode is lost"
+    assert walked(@&v, "/real/f", true).what == 'u', "its name is there and does not read"
+    0
+
+[[test]]
+fn test_volume_open_found_holds_the_file_past_its_last_name() -> i32
+    var v: Vol = fresh()
+    made(@&v, "/d")
+    let data: Vec<u8> = bytes_of(6000, 3)
+    wrote(@&v, "/d/f", @data)
+    let dir: VolumeStat = stat_at(@&v, "/d")
+    refused(v.open_found(@dir), VolumeError.IsADirectory, "a directory")
+    let st: VolumeStat = stat_at(@&v, "/d/f")
+    let h: FileHandle = v.open_found(@st).unwrap()
+    assert v.remove("/d/f", T2).is_ok(), "its name goes"
+    var out: Vec<u8> = vec_zeroed<u8>(6000)
+    assert v.read_at(@h, 0, out[0..6000]).unwrap_or(0) == 6000, "the handle still reads"
+    same(@out, @data)
+    assert v.close_file(h).is_ok(), "one handle was taken"
+    let gone = FileHandle { dataset: v.dataset(), ino: st.ino }
+    refused(v.read_at(@gone, 0, out[0..1]), VolumeError.NotOpen, "and no more")
     0
 
 [[test]]

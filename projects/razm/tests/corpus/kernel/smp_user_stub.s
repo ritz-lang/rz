@@ -44,11 +44,13 @@
 # MODE_POOL_READ: Lstats /home/smp-fs and then /home/smp-no, which is not
 # there, four times each, opens the first, and Reads four bytes of it and
 # Fstats it four times. It FirstLinks the missing /home/smp-ln and
-# /home/smp-mv four times each, for no link. Then it is done (OP_DONE as
-# role 0) and waits for the writer. Its next Read must return 9 bytes, what the writer appended,
-# and its next Fstat a size of 25, and FirstLink must find a link of two
-# bytes at each of the two names. It Closes the file and exits 0, or 1 at
-# the first call that did otherwise.
+# /home/smp-mv four times each, for no link, and opens, Reads and Closes the
+# first file four times more. Then it is done (OP_DONE as role 0) and waits
+# for the writer. Its next Read must return 9 bytes, what the writer
+# appended, and its next Fstat a size of 25. It opens, Reads and Closes the
+# file twice more, and FirstLink must find a link of two bytes at each of the
+# two names. It Closes the first fd and exits 0, or 1 at the first call that
+# did otherwise.
 #
 # MODE_POOL_WRITE: waits for the reader, appends 9 bytes to /home/smp-fs,
 # closes it, makes a link at /home/smp-ln and renames another to
@@ -657,6 +659,11 @@ smp_user_stub_start:
     decq %r13
     jnz .Lsmp_pool_four
     movl $FS_N, %r13d
+.Lsmp_pool_again:
+    call .Lsmp_pool_reopen
+    decq %r13
+    jnz .Lsmp_pool_again
+    movl $FS_N, %r13d
 .Lsmp_pool_no_link:
     xorl %ebx, %ebx              # what each FirstLink must answer
     call .Lsmp_pool_first_links
@@ -674,6 +681,8 @@ smp_user_stub_start:
     jnz .Lsmp_fs_bad
     cmpq $POOL_SIZE_AFTER, STAT_SIZE(%rbp)
     jne .Lsmp_fs_bad
+    call .Lsmp_pool_reopen
+    call .Lsmp_pool_reopen
     movabsq $((POOL_PATH_LEN << 32) | POOL_LINK_TARGET), %rbx
     call .Lsmp_pool_first_links
     call .Lsmp_pool_close
@@ -725,6 +734,24 @@ smp_user_stub_start:
 .Lsmp_pool_written:
     call .Lsmp_pool_done
     jmp .Lsmp_user_exit
+
+.Lsmp_pool_reopen:               # open, read and close the file; r12 is kept
+    pushq %r12
+    call .Lsmp_pool_path
+    xorl %edx, %edx
+    call .Lsmp_pool_open
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movq %rax, %r12
+    movl $POOL_READ, %edx
+    call .Lsmp_pool_read_fd
+    cmpq $POOL_READ, %rax
+    jne .Lsmp_fs_bad
+    call .Lsmp_pool_close
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    popq %r12
+    ret
 
 .Lsmp_pool_path:                 # r15: the file's path
     call .Lsmp_pool_path_after

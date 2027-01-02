@@ -4,8 +4,9 @@
 # docs/PERSISTENT_TREE.md §1. The pool is the only copy of the tree, so an
 # fd holds a goliath FileHandle (or a DirHandle), and the tree it came from,
 # and every read, write and stat goes to that pool through fs/kfs.ritz's
-# kfs_pool_* calls. A read-only fd on a small file also holds a copy of it
-# (fs/held_file.ritz), which answers while the file has not changed. In the
+# kfs_pool_* calls. A read-only fd on a small file shares a copy of it instead
+# (fs/held_file.ritz), which answers while the file has not changed and has a
+# handle for when it has. In the
 # root pool only the staged clone's fds write, in place: only the storage
 # pool's have shadows.
 #
@@ -20,7 +21,6 @@
 # module the handles.
 
 import serial { StrView }
-import mm.heap { kfree }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
@@ -29,7 +29,6 @@ import goliath.namespace { NsStat }
 import goliath.volume { FileHandle, DirHandle, EntriesPage }
 import fs.persist { Shadow, SyncMark, PublishAs }
 import fs.held_file { HeldFile }
-import fs.parked { ParkedPool }
 import fs.open_plan { open_plan }
 import fs.pool_list { PoolDir }
 import fs.route { Tree }
@@ -39,8 +38,8 @@ import fs.kfs {
     kfs_pool_write, kfs_pool_truncate, kfs_pool_chmod_handle, kfs_pool_chmod_dir, kfs_pool_create,
     kfs_pool_shadow,
     kfs_pool_publish, kfs_pool_discard, kfs_pool_open_dir, kfs_pool_entries, kfs_fsync,
-    kfs_save_later, kfs_pool_tree, kfs_pool_hold, kfs_held_free, kfs_held_is_current, kfs_held_read,
-    kfs_reaches_pool
+    kfs_save_later, kfs_pool_tree, kfs_held_let_go, kfs_held_is_current, kfs_held_read,
+    kfs_reaches_pool, kfs_pool_take, PoolFile, PoolWant
 }
 
 # What a pool fd has open.
@@ -52,12 +51,12 @@ pub enum PoolFd
 # A file fd: the file itself, or a truncating open's shadow.
 pub struct PoolOpen
     tree: Tree                  # the pool the handles are from
-    target: Option<FileHandle>  # the file, for an fd that writes in place or only reads
+    target: Option<FileHandle>  # the file, for an fd that shares no copy and has no shadow
     shadow: Option<Shadow>      # a truncating open's new contents, published at close
     deferred: bool              # an O_SYNC create: the path has no file until the close
     excl: bool                  # the deferred create was O_EXCL: the close re-checks it
     wrote: bool                 # a byte written, or a truncate: the close commits
-    held: Option<HeldFile>      # a read-only fd's copy of a small file, freed at close
+    held: Option<HeldFile>      # the copy a read-only fd shares, let go at close
 
 # What one write did: its offset and the bytes it wrote.
 pub struct PoolWrite
@@ -79,6 +78,30 @@ fn is_sync(flags: i32) -> bool
 # Whether an open with `flags` replaces the file at its close.
 fn truncates(flags: i32) -> bool
     (flags & O_TRUNC) != 0 and (flags & (O_WRONLY | O_RDWR)) != 0
+
+# What the walk of an open's path with `flags` is to take of a file there: no
+# more than an open of a file that exists is sure to keep.
+pub fn pool_fd_wants(flags: i32) -> PoolWant
+    if truncates(flags) or (flags & (O_DIRECTORY | O_EXCL)) != 0
+        return PoolWant.Look
+    if writes(flags) then PoolWant.Handle else PoolWant.Copy
+
+# The open file of an fd on `file`, which the walk of its path took as
+# pool_fd_wants asked.
+pub fn pool_fd_on(file: PoolFile) -> PoolOpen
+    match file
+        Own(own) => on_target(own.tree, own.h)
+        Shared(copy) =>
+            PoolOpen {
+                tree: copy.id.tree, target: None, shadow: None, deferred: false, excl: false,
+                wrote: false, held: Some(copy)
+            }
+
+fn on_target(tree: Tree, h: FileHandle) -> PoolOpen
+    PoolOpen {
+        tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false,
+        held: None
+    }
 
 # Open `path` in the pool for `flags`, creating it with `mode` as
 # fs/open_plan.ritz decides: what the fd holds. NoEnt for a missing path
@@ -129,14 +152,12 @@ fn open_list(path: StrView) -> Result<PoolFd, Errno>
     Ok(PoolFd.Dir(PoolList { tree: tree, d: d }))
 
 fn open_target(path: StrView, flags: i32) -> Result<PoolFd, Errno>
+    if not writes(flags)
+        match kfs_pool_take(path)?
+            Some(file) => return Ok(PoolFd.File(pool_fd_on(file)))
+            None => pass
     let h: FileHandle = kfs_pool_open(path)?
-    let tree: Tree = kfs_pool_tree(path)
-    let held: Option<HeldFile> = if writes(flags) then None else kfs_pool_hold(tree, @h)
-    let open: PoolOpen = PoolOpen {
-        tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false,
-        held: held
-    }
-    Ok(PoolFd.File(open))
+    Ok(PoolFd.File(on_target(kfs_pool_tree(path), h)))
 
 # The file at `path` cut to nothing, to be written in place.
 fn open_emptied(path: StrView) -> Result<PoolFd, Errno>
@@ -146,11 +167,7 @@ fn open_emptied(path: StrView) -> Result<PoolFd, Errno>
     if cut.is_err()
         let _ = kfs_pool_close(tree, h)
         cut?
-    let open: PoolOpen = PoolOpen {
-        tree: tree, target: Some(h), shadow: None, deferred: false, excl: false, wrote: false,
-        held: None
-    }
-    Ok(PoolFd.File(open))
+    Ok(PoolFd.File(on_target(tree, h)))
 
 fn open_shadow(path: StrView, mode: u32, deferred: bool, excl: bool) -> Result<PoolFd, Errno>
     let s: Shadow = kfs_pool_shadow(path, mode)?
@@ -165,13 +182,16 @@ impl PoolOpen
     # BadF once a failed fsync took the shadow and left no file.
     fn io(self: @PoolOpen) -> Result<FileHandle, Errno>
         match self.shadow
-            Some(s) => Ok(s.h)
-            None =>
-                match self.target
-                    Some(h) => Ok(h)
-                    None => Err(Errno.BadF)
+            Some(s) => return Ok(s.h)
+            None => pass
+        match self.held
+            Some(copy) => return Ok(copy.handle())
+            None => pass
+        match self.target
+            Some(h) => Ok(h)
+            None => Err(Errno.BadF)
 
-    # Whether a read or stat now is answered by the copy the fd holds, so
+    # Whether a read or stat now is answered by the copy the fd shares, so
     # any CPU may make it.
     pub fn is_local(self: @PoolOpen) -> bool
         match self.held
@@ -183,13 +203,12 @@ impl PoolOpen
     fn answering(self: @PoolOpen) -> Option<HeldFile>
         if self.is_local() or not kfs_reaches_pool() then self.held else None
 
-    # What a close on an AP parks for the BSP, with the fd's own copy of its
-    # path; None for an fd that must be closed by `close`.
-    pub fn parts(self: @PoolOpen, path: *u8) -> Option<ParkedPool>
-        Some(ParkedPool { tree: self.tree, h: self.target?, held: self.held?, path: path })
+    # The copy the fd shares: all that its close has to let go, on any CPU.
+    pub fn shared(self: @PoolOpen) -> Option<HeldFile>
+        self.held
 
     # Bytes from `off` into `out`: the count, short at the end. Again on an
-    # AP when the copy the fd holds is not current: the pool must be asked.
+    # AP when the copy the fd shares is not current: the pool must be asked.
     pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
         match self.held
             Some(copy) =>
@@ -264,7 +283,7 @@ impl PoolOpen
     pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
         var r: Result<(), Errno> = Ok(())
         match self.held
-            Some(copy) => kfs_held_free(copy)
+            Some(copy) => kfs_held_let_go(@copy)
             None => pass
         match self.shadow
             Some(s) =>
@@ -303,13 +322,6 @@ impl PoolList
 impl PoolDir for PoolList
     fn page(self: @&PoolList, from: u64, max: i64) -> Result<EntriesPage, Errno>
         kfs_pool_entries(self.tree, @self.d, from, max)
-
-# Release what an AP's close parked: PoolOpen.close of a read-only fd, whose
-# failure no caller is left to hear.
-pub fn pool_fd_release(file: ParkedPool)
-    kfs_held_free(file.held)
-    kfree(file.path)
-    let _ = kfs_pool_close(file.tree, file.h)
 
 # An open no fd took (the table was full): its shadow dropped, its handle
 # given back.
