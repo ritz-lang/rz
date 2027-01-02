@@ -10,6 +10,8 @@
 #   net-e1000e  DNS on an e1000e, and a traced program no debugger answers for
 #   lan         fakelan, a hermetic LAN with DHCP and DNS
 #   lan-e1000e  the same on an e1000e
+#   shutdown    a poweroff and a reboot, and the order the services stop in
+#   shutdown-busy  a poweroff under a login, a check for updates and a write
 #
 #   SKIP_BUILD=1    consume the existing out/<compiler>/<profile>/ image
 #   BOOT_TIMEOUT=N  seconds a boot or one command may take (default 300)

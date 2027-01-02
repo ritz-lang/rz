@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import services_session
+import shutdown_session
 from deckard_session import AUTH_SECRET_ENV, AUTH_USER, git
 from session_guest import free_port
 from ssh_elevation_session import INSTALLED, MANIFEST, SERVICE, SHARED
@@ -38,6 +40,9 @@ DEFAULT_ANSWER = HOST_ADDRESS
 CORP_ANSWER = "192.0.2.2"
 SLIRP = "user,id=net0"
 STORAGE_BYTES = 256 << 20
+# The disk served_pool leaves to a service, and where on the bus it is.
+SERVED_BYTES = 256 << 20
+SERVED_SLOT = "09.0"
 # The accounts ssh logs in to, and the administrator who makes them: each
 # one's name is also its password.
 ACCOUNT = "harland"
@@ -108,6 +113,7 @@ class Host:
         self.netdev = SLIRP
         self.disks: list[str] = []      # QEMU's arguments for more disks
         self.procs: list[subprocess.Popen] = []
+        self.kernel_words: list[str] = []   # of the command line, before its `--`
 
     def server(self, name: str, argv: list, ready: str, cwd: Path | None = None
                ) -> tuple[re.Match, ServerLog]:
@@ -385,6 +391,24 @@ def scheduled(h: Host) -> None:
         h.add_file(manifest, f"/etc/services/{name}.toml")
 
 
+def ending(h: Host) -> None:
+    """The services whose stop shutdown_session.py watches."""
+    for name, text in shutdown_session.MANIFESTS.items():
+        manifest = h.work / f"{name}.toml"
+        manifest.write_text(text)
+        h.add_file(manifest, f"/etc/services/{name}.toml")
+
+
+def silent_channel(h: Host) -> None:
+    """The machine follows a channel whose server takes connections and
+    never answers."""
+    h.silent = socket.create_server(("127.0.0.1", 0))
+    conf = h.work / "repo.toml"
+    conf.write_text(f'url = "https://{HOST_ADDRESS}:{h.silent.getsockname()[1]}"\n'
+                    'channel = "main"\n')
+    h.add_file(conf, "/etc/packages/repo.toml")
+
+
 def storage(h: Host) -> None:
     """A blank disk, which the boot makes its pool: /var and /home are kept."""
     disk = h.work / "storage.img"
@@ -392,6 +416,20 @@ def storage(h: Host) -> None:
         f.truncate(STORAGE_BYTES)
     h.disks += ["-drive", f"file={disk},format=raw,if=none,id=storage",
                 "-device", "virtio-blk-pci,drive=storage,disable-legacy=on"]
+
+
+def served_pool(h: Host) -> None:
+    """A blank disk the kernel leaves to goliathd, a service of the image
+    that makes a pool on it and serves that."""
+    disk, manifest = h.work / "service.img", h.work / f"{shutdown_session.STORE}.toml"
+    with open(disk, "wb") as f:
+        f.truncate(SERVED_BYTES)
+    h.disks += ["-drive", f"file={disk},format=raw,if=none,id=service", "-device",
+                f"virtio-blk-pci,drive=service,addr={SERVED_SLOT},disable-legacy=on,"
+                "iommu_platform=on"]
+    h.kernel_words.append(f"service-disk=00:{SERVED_SLOT}")
+    manifest.write_text(shutdown_session.STORE_MANIFEST)
+    h.add_file(manifest, f"/etc/services/{shutdown_session.STORE}.toml")
 
 
 def installable(h: Host) -> None:

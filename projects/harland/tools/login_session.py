@@ -12,7 +12,7 @@
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a line at once). The session:
 
-  1. `login: ` appears: init started authd's svcd and /bin/login.
+  1. `login: ` appears: init started svcd, which runs authd, and /bin/login.
   2. The user (harland, unless --user) with a wrong password: `Login incorrect`, no sooner than
      authd's refusal delay (REJECT_DELAY_MS, 1 s) after Enter, and the
      prompt comes back.

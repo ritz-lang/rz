@@ -18,7 +18,7 @@ import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 import svc_abi.svc_admin { DEFAULT_SERVICES_DIR }
 import svc_collect { stamp_now, tail_path }
@@ -77,7 +77,12 @@ struct Reading
 enum Store
     Elsewhere                   # another svcd's to run
     LookAt(i64)                 # not now: look again at this time
-    Running(Child)
+    Running(Storing)
+
+# svcstore running. It stores all there is and ends once `go_on` is closed.
+struct Storing
+    child: Child
+    go_on: Fd
 
 # Where one run of a service writes.
 pub struct RunOutput
@@ -247,9 +252,11 @@ impl Logs
     pub fn collect_exits(self: @&Logs, now_ms: i64)
         self.reap_collectors()
         match self.store
-            Running(started) =>
-                var child: Child = started
+            Running(storing) =>
+                var child: Child = storing.child
                 if has_ended(@&child)
+                    var go_on: Fd = storing.go_on
+                    go_on.close_quiet()
                     print("[svcd] svcstore ended: the logs stay in RAM for {NO_STORE_MS} ms\n")
                     self.store = Store.LookAt(now_ms + NO_STORE_MS)
             Elsewhere => pass
@@ -258,10 +265,7 @@ impl Logs
     # Do what is due by `now_ms`: finish crash records, move the readers'
     # lines on and see to svcstore.
     pub fn round(self: @&Logs, now_ms: i64)
-        for i in 0..self.crashes.len()
-            let crash: @&Crashed = @&self.crashes[i]
-            if not crash.complete and not is_collecting(@self.collecting, crash)
-                finish(crash)
+        self.finish_crashes()
         var i: i64 = 0
         while i < self.readings.len()
             if self.readings[i].is_over()
@@ -330,6 +334,42 @@ impl Logs
             else
                 i += 1
 
+    fn finish_crashes(self: @&Logs)
+        for i in 0..self.crashes.len()
+            let crash: @&Crashed = @&self.crashes[i]
+            if not crash.complete and not is_collecting(@self.collecting, crash)
+                finish(crash)
+
+    # No service but those of `running` runs any more: whether every line the
+    # others wrote is in RAM.
+    pub fn is_collected(self: @&Logs, running: @Vec<String>) -> bool
+        self.reap_collectors()
+        self.finish_crashes()
+        for i in 0..self.collecting.len()
+            if not contains_text(running, self.collecting[i].service.as_view())
+                return false
+        true
+
+    # Have svcstore store what is in RAM and end, for good: one is started for
+    # that where none runs and there is a disk to store on.
+    pub fn store_rest(self: @&Logs, now_ms: i64)
+        match self.store
+            LookAt(_) => self.store = self.next_store(now_ms)
+            Elsewhere | Running => pass
+        match self.store
+            Running(storing) =>
+                var go_on: Fd = storing.go_on
+                go_on.close_quiet()
+            Elsewhere | LookAt => pass
+
+    # Whether svcstore has ended, after store_rest.
+    pub fn is_stored(self: @Logs) -> bool
+        match self.store
+            Running(storing) =>
+                var child: Child = storing.child
+                has_ended(@&child)
+            Elsewhere | LookAt => true
+
     # Start svcstore once the pool is mounted, and again when it ended.
     fn look_at_store(self: @&Logs, now_ms: i64)
         match self.store
@@ -344,13 +384,25 @@ impl Logs
             Kept => pass
             Settling => return Store.LookAt(now_ms + SETTLING_MS)
             Lost => return Store.LookAt(now_ms + NO_STORE_MS)
-        var args: Vec<String> = vec_new<String>()
-        args.push(string_from(SVCSTORE_PATH))
-        match self.start(SVCSTORE_PATH, @args, WRITER_RIGHTS, None, None)
-            Ok(child) => Store.Running(child)
+        match self.start_store()
+            Ok(storing) => Store.Running(storing)
             Err(e) =>
                 print("[svcd] svcstore did not start: {e.name()}\n")
                 Store.LookAt(now_ms + NO_STORE_MS)
+
+    fn start_store(self: @Logs) -> Result<Storing, Errno>
+        var args: Vec<String> = vec_new<String>()
+        args.push(string_from(SVCSTORE_PATH))
+        var p: Pipe = pipe()?
+        let started: Result<Child, Errno> = self.start(
+            SVCSTORE_PATH, @args, WRITER_RIGHTS, Some(p.read), None,
+        )
+        p.read.close_quiet()
+        match started
+            Ok(child) => Ok(Storing { child: child, go_on: p.write })
+            Err(e) =>
+                p.write.close_quiet()
+                Err(e)
 
 # Whether the run that `crash` is of still has its collector.
 fn is_collecting(list: @Vec<Collecting>, crash: @Crashed) -> bool

@@ -4,8 +4,8 @@
 returns once rzsh prompts. A session then types commands with `run` and
 reports what the host saw with `verdict`; each prints one PASS or FAIL line,
 and `failed` counts the FAILs. A command after which no prompt comes back
-raises NoPrompt: nothing typed behind it would be answered. `cut_power` and
-`power_on` restart the machine on the disks it has.
+raises NoPrompt: nothing typed behind it would be answered. `power_on` starts
+a machine that has ended again, on the disks it has.
 """
 
 from __future__ import annotations
@@ -89,8 +89,9 @@ def free_port() -> int:
 class Guest:
     """The guest, its console and its monitor."""
 
-    def __init__(self, proc: subprocess.Popen, con: Console, monitor: Monitor, timeout: float,
-                 log_path: Path):
+    def __init__(self, qemu: Sequence[str], proc: subprocess.Popen, con: Console, monitor: Monitor,
+                 timeout: float, log_path: Path):
+        self.qemu = qemu
         self.proc = proc
         self.con = con
         self.monitor = monitor
@@ -98,19 +99,32 @@ class Guest:
         self.log_path = log_path
         self.failed = 0
         self.services_on_console = False    # whether they also write there
+        self.boot_at = 0            # where in con.seen this boot starts
 
     @classmethod
     def boot(cls, qemu: Sequence[str], log_path: Path, timeout: float) -> Guest:
         """Start `qemu` and wait for rzsh's first prompt. The serial log goes
         to `log_path` as it arrives. Raises QemuMissing or BootFailed."""
         proc, conn, monitor = _start(qemu)
-        guest = cls(proc, Console(conn, open(log_path, "wb")), monitor, timeout, log_path)
+        guest = cls(qemu, proc, Console(conn, open(log_path, "wb")), monitor, timeout, log_path)
         try:
             guest._first()
         except BootFailed:
             guest.close()
             raise
         return guest
+
+    def power_on(self) -> None:
+        """Start the machine again once it has ended, and wait for rzsh's
+        first prompt. The console and its log go on."""
+        _stop(self.proc)
+        self.monitor.close()
+        self.con.conn.close()
+        self.proc, conn, self.monitor = _start(self.qemu)
+        before, self.con = self.con, Console(conn, self.con.log)
+        self.con.seen = before.seen
+        self.boot_at = len(before.seen)
+        self._first()
 
     def _first(self) -> None:
         if self.con.expect(PROMPT, self.timeout) is None:
@@ -131,9 +145,9 @@ class Guest:
         self.con.drain(SETTLE)
 
     def wait_for(self, line: bytes, what: str) -> None:
-        """Wait for `line`, which a service logs once a boot: seen already,
-        or to come."""
-        if line not in self.con.seen and self.con.expect(line, self.timeout) is None:
+        """Wait for `line`, which a service logs once a boot: seen already
+        in this one, or to come."""
+        if line not in self.con.seen[self.boot_at:] and self.con.expect(line, self.timeout) is None:
             raise NoPrompt(f"{what} within {self.timeout:.0f}s")
 
     def typed(self, command: str, wait: float | None = None) -> bytes:

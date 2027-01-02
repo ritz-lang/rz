@@ -19,6 +19,7 @@
 #     boot = false                # logs: none from before this boot
 #     user = false                # the caller's own service, not the system's
 #     rights = "view control"     # mint: what the capability is to allow
+#     limit_ms = 10000            # shutdown: how long the services have to stop
 #
 # An install names its `manifest` and `binary` and no service, which the
 # manifest names; an approve names the service.
@@ -59,6 +60,10 @@
 # this boot: svcd then starts what it held back (docs/SUPERVISOR.md 23.2).
 # `svc` has no word for it.
 #
+# A shutdown is init's too: svcd stops every service for good, in reverse
+# start order, and answers once all have ended, or at `limit_ms` once it has
+# ended those that had not (docs/SUPERVISOR.md 16.3).
+#
 # svcd's verdict is one line that starts with its outcome word.
 #
 # A binary is known by the SHA-256 of its bytes, so a rebuild at the same
@@ -78,8 +83,8 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import svc_abi.svc_logs { LINES_DEFAULT, LINES_LIMIT, LOGS_DEFAULT, LogsAsk }
 import svc_abi.svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_INSTANCES, ADMIN_MINT, ADMIN_STORAGE,
-    ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, rights_named, rights_text,
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_INSTANCES, ADMIN_MINT, ADMIN_SHUTDOWN,
+    ADMIN_STORAGE, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, rights_named, rights_text,
 }
 import svc_abi.svc_instance {
     InstanceSpec, Param, SpecError, instance_parts, is_supervised_name, spec_in,
@@ -89,10 +94,12 @@ import svc_abi.svc_instance {
 const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback, instance or install"
 
 # Any one right will do. Only an approval lets an install take effect.
-const EVERY_RIGHT: u32 = 0xffff ^ ADMIN_STORAGE
+const EVERY_RIGHT: u32 = 0xffff ^ ADMIN_STORAGE ^ ADMIN_SHUTDOWN
 
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
+# The longest a shutdown may give the services, in ms.
+pub const SHUTDOWN_MS_MAX: i64 = 10000
 
 # How an enable or a disable is made.
 pub struct EnableAsk
@@ -136,6 +143,7 @@ pub enum Action
     Approve                     # the pending install, and so installed
     StorageSettled              # the services that waited for storage may start
     Instance(InstanceOp)        # an instance of a template is made or removed
+    Shutdown(i64)               # every service stops for good, within this many ms
 
 impl Action
     # The action's word in a request and on svc's command line.
@@ -159,6 +167,7 @@ impl Action
             Approve => "approve"
             StorageSettled => "storage-settled"
             Instance(_) => "instance"
+            Shutdown(_) => "shutdown"
 
     # Whether it changes what its service runs or whether it is enabled: two
     # such requests about one service are carried out one after the other.
@@ -174,10 +183,16 @@ impl Action
             Status | List | Handover | Describe => false
             Mint(_) => false
             Install | Approve | StorageSettled => false
+            Shutdown(_) => false
 
     fn is_an_approval(self: Action) -> bool
         match self
             Approve => true
+            _ => false
+
+    pub fn is_shutdown(self: Action) -> bool
+        match self
+            Shutdown(_) => true
             _ => false
 
     # The rights that let a caller ask this of a system service: any one of
@@ -199,6 +214,7 @@ impl Action
             Approve => ADMIN_INSTALL
             StorageSettled => ADMIN_STORAGE
             Instance(_) => ADMIN_INSTANCES
+            Shutdown(_) => ADMIN_SHUTDOWN
 
 # A signed package on disk: its directory, and the SHA-256 of the signed index
 # the asker read there.
@@ -208,7 +224,7 @@ pub struct PackageRef
 
 pub struct Request
     action: Action
-    service: Option<String>     # None only for a list, an install and a storage-settled
+    service: Option<String>     # None for an action that names none
     binary: Option<String>      # a rehearsal's, a swap's, or a restart's that names one
     package: Option<PackageRef> # a swap's, in place of its binary and manifest
     stop_start: bool            # a swap that carries no state: connections drop
@@ -339,8 +355,8 @@ fn instance_asked(doc: @TomlDocument) -> Result<Request, RequestError>
         Ok(spec) => Ok(instance_request(op, spec))
         Err(e) => Err(RequestError.BadInstance(e))
 
-# The service a request for `action` names, which a list and a
-# storage-settled leave out, and an install, whose manifest names it.
+# The service a request for `action` names, which init's own and a list leave
+# out, and an install, whose manifest names it.
 fn service_of(doc: @TomlDocument, action: Action) -> Result<Option<StrView>, RequestError>
     if not takes_key(action.word(), "service")
         return Ok(None)
@@ -361,6 +377,10 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
         Install | Approve | StorageSettled => Ok(action)
         Instance(_) => Ok(action)
+        Shutdown(_) =>
+            match number_to(doc, "limit_ms", SHUTDOWN_MS_MAX)?
+                Some(ms) => Ok(Action.Shutdown(ms))
+                None => Err(RequestError.Missing("limit_ms"))
 
 fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
     let words: StrView = required_text(doc, "rights")?
@@ -429,6 +449,7 @@ const REQUEST_KEYS: []StrView = [
     "service", "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
     "package", "index", "now", "until_reboot", "user", "lines", "follow", "boot", "rights",
     "template", "op", "instance", "memory_mib", "cpu_weight", "procs_max", "params",
+    "limit_ms",
 ]
 # What a template is filled in with to make an instance.
 const MAKING_KEYS: []StrView = ["memory_mib", "cpu_weight", "procs_max", "params"]
@@ -448,8 +469,8 @@ fn is_request_key(key: StrView) -> bool
 fn takes_key(word: StrView, key: StrView) -> bool
     match key
         "service" =>
-            not word.eq("list") and not word.eq("install") and
-                not word.eq("storage-settled") and not word.eq("instance")
+            not word.eq("list") and not word.eq("install") and not is_inits(word) and
+                not word.eq("instance")
         "binary" =>
             word.eq("rehearse") or word.eq("swap") or word.eq("restart") or word.eq("install")
         "state" => word.eq("rehearse")
@@ -477,6 +498,7 @@ fn takes_key(word: StrView, key: StrView) -> bool
         "cpu_weight" => word.eq("instance")
         "procs_max" => word.eq("instance")
         "params" => word.eq("instance")
+        "limit_ms" => word.eq("shutdown")
         _ => false
 
 impl Request
@@ -515,6 +537,7 @@ impl Request
             Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
             Install | Approve | StorageSettled => pass
             Instance(_) => pass
+            Shutdown(limit_ms) => format_into(@&out, "limit_ms = {limit_ms}\n")
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -532,7 +555,7 @@ impl Request
             Restart => if self.binary.is_some() then ADMIN_SWAP else self.action.rights()
             _ => self.action.rights()
 
-    # The service the request names; None for a list and a storage-settled.
+    # The service the request names; None for an action that names none.
     pub fn service_name(self: @Request) -> Option<StrView>
         match self.service
             Some(s) => Some(s.as_view())
@@ -754,12 +777,17 @@ fn action_named(word: StrView) -> Option<Action>
         "approve" => Some(Action.Approve)
         "storage-settled" => Some(Action.StorageSettled)
         "instance" => Some(Action.Instance(InstanceOp.Create))
+        "shutdown" => Some(Action.Shutdown(0))
         _ => None
 
 # Whether the action `word` is one a service or init asks for and `svc` does
 # not.
 fn is_for_services(word: StrView) -> bool
-    word.eq("describe") or word.eq("mint") or word.eq("storage-settled")
+    word.eq("describe") or word.eq("mint") or is_inits(word)
+
+# Whether the action `word` is init's alone. Neither is about one service.
+fn is_inits(word: StrView) -> bool
+    word.eq("storage-settled") or word.eq("shutdown")
 
 # A flag of `svc` and the request key it sets.
 struct FlagKey
@@ -884,7 +912,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         Logs(_) => request.action = Action.Logs(logs)
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         Mint(_) => pass
-        Approve | StorageSettled => pass
+        Approve | StorageSettled | Shutdown => pass
         Instance(_) => pass
         Install =>
             if not request.action.is_an_approval()

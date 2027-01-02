@@ -298,7 +298,8 @@ has "[order_probe] start exited 2" || fail "a start of nothing did not exit 2"
 
 # What verb_check read back, from one of its requests to the next.
 between() { sed -n "/^\[order_probe\] $1 exited/,/^\[order_probe\] $2 exited/p" "$LOG"; }
-listed() { grep -aE "^$1 " <<<"$2" | sed 's/ [0-9]*s$//'; }
+# room_watch lists them too, and its list may come before verb_check's own.
+listed() { grep -aE "^$1 " <<<"$2" | tail -n 1 | sed 's/ [0-9]*s$//'; }
 has "[svcd] verb_off is disabled" || fail "svcd did not say verb_off is disabled"
 before=$(sed '/^\[order_probe\] list exited/q' "$LOG")
 for name in verb_off verb_off_want; do

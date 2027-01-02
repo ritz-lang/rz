@@ -1267,6 +1267,10 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/session_suite.sh lan",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/lan-e1000e" SKIP_BUILD=1 '
         "bash projects/harland/tools/session_suite.sh lan-e1000e",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/shutdown" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh shutdown",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/shutdown-busy" SKIP_BUILD=1 '
+        "bash projects/harland/tools/session_suite.sh shutdown-busy",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "ADELE_SCENARIO=live bash projects/indium/tools/test_adele_boot.sh",
         'STAGES=install,reboot,storm,serve KEEP_WORK="$PWD/projects/harland/build/boot-logs/lx-vmx-install" '
@@ -2407,7 +2411,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 95, names
+    assert len(names) == 97, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4171,6 +4175,8 @@ BOOT_STAGE_BOOTS = [
     'Boot the net-e1000e suite (link up, dig, resolvd, no debugger)',
     'Boot the lan suite (dig and DNS end to end on fakelan)',
     'Boot the lan-e1000e suite (DNS end to end on fakelan)',
+    'Boot the shutdown suite (a poweroff, the boot after it, and a reboot)',
+    'Boot the shutdown-busy suite (a poweroff under a login, a check for updates and a write)',
     "Boot harland and keep an adele room's session past a killed steven and a killed adele",
     "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm, nginx)",
     'Boot harland and run apk, curl, wget, git, nc -l and a Prism build under lx on VMX',

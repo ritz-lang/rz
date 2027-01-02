@@ -3232,6 +3232,19 @@ fn scope_of(address: StrView, class: StrView) -> Option<DeviceScope>
 | `DeviceScope.covers` | `fn(self, DeviceClass, u32) -> bool` | Whether the device of that class at that requester id is in the scope |
 | `DeviceScope.contains` | `fn(self, DeviceScope, Option<DeviceClass>) -> bool` | Whether every device of the inner scope is in this one. The class is that of the device an inner `Function` names, `None` when there is none |
 
+### harland.power
+
+**Module**: `ritzlib.harland.power`
+
+How the machine can be asked to end: what `ask_shutdown` takes and
+`shutdown_asked` gives (`ritzlib.os.power`).
+
+**Targets**: hosted and freestanding; the module makes no system call.
+
+| Type | Description |
+|------|-------------|
+| `PowerEnd` | `enum : u64`. `Poweroff` 1, `Reboot` 2 |
+
 ### harland.stat
 
 **Module**: `ritzlib.harland.stat`
@@ -7531,6 +7544,8 @@ forked child (AGAST #4648).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `ask_shutdown` | `fn(end: PowerEnd) -> Result<(), Errno>` | Ask init to stop the services and then end the machine (`PowerEnd.Poweroff` or `PowerEnd.Reboot`, `ritzlib.harland.power`). Ok once init is told; the first ask stands. `Perm` without POWER, `NoDev` when this boot's init takes no ask, `NoSys` on Linux |
+| `shutdown_asked` | `fn() -> Result<Option<PowerEnd>, Errno>` | init's look for an ask; a later one ends its wait for its children. `Perm` for any other process, `NoSys` on Linux |
 | `poweroff` | `fn() -> Errno` | Commit pending changes and request ACPI S5. Returns only on failure, including `Perm` without POWER and `NoSys` on Linux. |
 | `reboot` | `fn() -> Errno` | Restart the machine: Harland's kernel saves what waits for the disk, wipes its cipher keys and resets. Returns only when it did not: `Perm` without the POWER capability (init, and the sessions of accounts granted `power`, hold it); `NoSys` on Linux, whose programs do not restart their host |
 

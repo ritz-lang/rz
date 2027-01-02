@@ -68,6 +68,7 @@ import resolve_session  # noqa: E402
 import services_session  # noqa: E402
 import session_fixtures as fixtures  # noqa: E402
 import shell_session  # noqa: E402
+import shutdown_session  # noqa: E402
 import ssh_elevation_session  # noqa: E402
 import ssh_logins_session  # noqa: E402
 import sshd_session  # noqa: E402
@@ -163,6 +164,18 @@ def play_silent_debugger(guest: Guest, _host: Host) -> None:
 
 def play_reboot(guest: Guest, _host: Host) -> None:
     guest.failed += shell_session.reboot_session(guest.con, guest.proc, guest.timeout)
+
+
+def play_orderly_poweroff(guest: Guest, _host: Host) -> None:
+    shutdown_session.poweroff_checks(guest)
+
+
+def play_orderly_reboot(guest: Guest, _host: Host) -> None:
+    shutdown_session.ends_in_order(guest, "reboot")
+
+
+def play_busy_poweroff(guest: Guest, host: Host) -> None:
+    shutdown_session.busy_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key)
 
 
 def play_exit(guest: Guest, _host: Host) -> None:
@@ -369,7 +382,8 @@ class Suite:
     whose NIC no driver takes, so no network service runs. `com2`: a second
     serial port with nobody on it. `words` leave the services' lines in their
     own logs, as a shipped boot does: the tests read commands' answers off
-    the console (Guest.service_log reads a log)."""
+    the console (Guest.service_log reads a log). A suite that ends the machine
+    has them on the console, as no log can be read while it ends."""
     tests: tuple[Test, ...]
     nic: str | None = None
     com2: bool = False
@@ -418,6 +432,18 @@ SUITES: dict[str, Suite] = {
     )),
     "lan-e1000e": Suite(nic="e1000e", tests=(
         Test("dns-acceptance", play_dns_acceptance, (fixtures.lan,)),
+    )),
+    # The poweroff leaves the machine started again, for the reboot.
+    "shutdown": Suite(nic="virtio", words=f"mode=shell {ON_CONSOLE}", tests=(
+        Test("orderly-poweroff", play_orderly_poweroff, (fixtures.ending, fixtures.storage),
+             console=True),
+        Test("orderly-reboot", play_orderly_reboot, (fixtures.ending,), console=True, last=True),
+    )),
+    # Its root-critical service would stop after the ones `shutdown` has last.
+    "shutdown-busy": Suite(nic="e1000e", words=f"mode=shell {ON_CONSOLE} sshd=on", tests=(
+        Test("busy-poweroff", play_busy_poweroff,
+             (fixtures.account, fixtures.served_pool, fixtures.silent_channel),
+             console=True, last=True),
     )),
 }
 
@@ -496,7 +522,7 @@ def stage(image: Image, suite: Suite, host: Host) -> None:
     (esp / "harland").mkdir()
     shutil.copyfile(image.loader, esp / "EFI/BOOT/BOOTX64.EFI")
     shutil.copyfile(image.kernel, esp / "harland/kernel.elf")
-    (esp / "harland/cmdline").write_text(f"-- {suite.words}\n")
+    (esp / "harland/cmdline").write_text(" ".join([*host.kernel_words, "--", suite.words]) + "\n")
 
 
 def complaints(text: str) -> list[str]:
@@ -631,7 +657,7 @@ def boot_and_play(image: Image, name: str, tests: Sequence[Test], work: Path, se
         stage(image, suite, host)
         began = time.monotonic()
         guest = Guest.boot(machine(image, suite, host), serial, timeout)
-        guest.services_on_console = repeat
+        guest.services_on_console = ON_CONSOLE in suite.words
         if suite.nic:
             network_up(guest, sshd="sshd=on" in suite.words)
         guest.settle()

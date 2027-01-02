@@ -17,7 +17,9 @@ on the line joins the table.
 The session suites are the other way round: a host types at that console
 and reads each command's answer there, so a service's line would be read as
 part of it, whole or cut into it. Their services write to their logs alone,
-as in a shipped boot, and the suites read those with `svc logs`.
+as in a shipped boot, and the suites read those with `svc logs`. ENDING has
+the exceptions: what their tests check is said while the machine ends, when
+no command is answered any more.
 
 A mode=login session waits for no such line: init lets nobody log in before
 svcd's netd has its lease (NO_NETWORK in login_session.py).
@@ -58,9 +60,13 @@ BOOTS = {
 }
 
 
+# The session suites whose every test ends the machine.
+ENDING = {"shutdown", "shutdown-busy"}
+
+
 def test_boots_keep_services_on_the_console():
     """One table: every BOOTS row writes the word into each command line,
-    and no session suite does."""
+    and of the session suites ENDING alone does."""
     bad = []
     for boot, session in sorted(BOOTS.items()):
         lines = WRITTEN_CMDLINE.findall((ROOT / boot).read_text())
@@ -74,7 +80,10 @@ def test_boots_keep_services_on_the_console():
     sys.path.insert(0, str(ROOT / "projects/harland/tools"))
     import session_suite
     bad += [f"session suite {name} types at the console: drop `{CONSOLE_WORD}`"
-            for name, suite in session_suite.SUITES.items() if CONSOLE_WORD in suite.words]
+            for name, suite in session_suite.SUITES.items()
+            if CONSOLE_WORD in suite.words and name not in ENDING]
+    bad += [f"session suite {name} reads what svcd says as the machine ends: add `{CONSOLE_WORD}`"
+            for name in sorted(ENDING) if CONSOLE_WORD not in session_suite.SUITES[name].words]
     bad += [f"{tool.relative_to(ROOT)} boots mode=login: look for login_session.NO_NETWORK, "
             f"not `[netd] configured`"
             for tool in sorted(ROOT.glob("projects/*/tools/*.sh"))

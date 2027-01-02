@@ -41,8 +41,10 @@ their order. Results, reruns and logs are `boot_suite.py`'s. The services
 write to their own logs, not to the console the host types at: a test reads
 one with `Guest.service_log`, and a failed test prints svcd's, netd's,
 resolvd's and sshd's. A guest that hangs can't, so a repeat boot, of a failed
-test alone or of a boot that never came up, has `services-log=console`. sshd alone has the console in every boot, and has said it listens
-before the first test.
+test alone or of a boot that never came up, has `services-log=console`. So
+have the `shutdown` suites, whose tests check what svcd says while the machine
+ends and no command is answered. sshd alone has the console in every boot, and
+has said it listens before the first test.
 
 | Suite | Machine | Tests |
 |---|---|---|
@@ -51,6 +53,8 @@ before the first test.
 | `net-e1000e` | an e1000e, a COM2 with nobody on it | the link coming up, dig, resolvd, a traced program with no debugger |
 | `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end |
 | `lan-e1000e` | an e1000e on fakelan | DNS end to end |
+| `shutdown` | virtio-net on QEMU's user network, a blank storage disk | `poweroff` with services that stop in order and one that won't, whose logs the next boot has, then `reboot` with the same services |
+| `shutdown-busy` | an e1000e on the same network, a blank disk for `goliathd`, `sshd=on` | `poweroff` under an ssh login, a check for updates and a write to the pool `goliathd` serves, which the next boot has |
 
 These scripts each run their own test of a suite and nothing else, for
 debugging; no gate step calls them: `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`,

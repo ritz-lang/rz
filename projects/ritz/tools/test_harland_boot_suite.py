@@ -1430,6 +1430,61 @@ def test_a_session_suite_reads_its_services_logs(capsys):
     ])
 
 
+@pytest.mark.unit
+def test_a_guest_waits_for_a_line_of_this_boot(monkeypatch):
+    """power_on keeps what the console said before it, for the log: a line a
+    service logs once a boot is then still to come."""
+    import session_guest
+
+    class Con:
+        def __init__(self, _conn=None, log=None):
+            self.conn, self.log, self.seen, self.coming = types.SimpleNamespace(close=lambda: None), log, b"", b""
+
+        def expect(self, _marker, _timeout):
+            self.seen, self.coming = self.seen + self.coming, b""
+            return b"" if _marker is session_guest.PROMPT or _marker in self.seen else None
+
+    monitor = types.SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(session_guest, "Console", Con)
+    monkeypatch.setattr(session_guest, "_stop", lambda _proc: "")
+    monkeypatch.setattr(session_guest, "_start", lambda _qemu: (None, None, monitor))
+    guest = session_guest.Guest([], None, Con(), monitor, 1.0, None)
+    asked = []
+    guest.con.seen = b"[svcd] a is ready\n"
+    guest.wait_for(b"a is ready", "a is not ready")
+    guest.power_on()
+    assert guest.con.seen == b"[svcd] a is ready\n", "the log goes on"
+    guest.con.expect = lambda marker, _timeout: asked.append(marker)
+    with pytest.raises(session_guest.NoPrompt):
+        guest.wait_for(b"a is ready", "a is not ready")
+    assert asked == [b"a is ready"]
+    guest.con.seen += b"[svcd] a is ready\n"
+    guest.wait_for(b"a is ready", "a is not ready")
+
+
+@pytest.mark.integration
+def test_a_guest_knows_whether_its_services_are_on_the_console(tmp_path, monkeypatch):
+    """By its suite's words, or as a repeat: a test that counts a line of
+    theirs there and in a log would count it twice."""
+    monkeypatch.setattr(session_suite, "machine", lambda *_: [])
+    monkeypatch.setattr(session_suite, "stage", lambda *_: None)
+    monkeypatch.setattr(session_suite.Guest, "boot", lambda _qemu, log, _timeout: StubGuest(log))
+    image = session_suite.Image(*[tmp_path] * 5, None, [])
+
+    def check(words, repeat, want):
+        told = []
+        tests = (session_suite.Test("t", lambda guest, _host: told.append(guest.services_on_console)),)
+        monkeypatch.setitem(session_suite.SUITES, "stub", session_suite.Suite(tests, words=words))
+        session_suite.boot_and_play(image, "stub", tests, tmp_path, tmp_path / "log", 1.0, repeat)
+        assert told == [want]
+
+    assert_rows(check, [
+        ("in-their-logs", ("mode=shell", False, False)),
+        ("the-suites-words", ("mode=shell services-log=console", False, True)),
+        ("a-repeat", ("mode=shell", True, True)),
+    ])
+
+
 @pytest.mark.integration
 def test_a_failure_shows_what_the_services_said(tmp_path, monkeypatch, capsys):
     """In the gate's output, as the console has none of it: their logs where

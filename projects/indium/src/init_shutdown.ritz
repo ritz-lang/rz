@@ -1,0 +1,106 @@
+# init_shutdown: an orderly end of the machine (harland docs/SUPERVISOR.md
+# 16.3). `poweroff` and `reboot` ask for one (ritzlib.os.power); init hears
+# it wherever it waits for long (SvcdKeeper.rest), asks svcd to stop its
+# services, syncs, and has the kernel end the machine.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT }
+import ritzlib.errno { Errno }
+import ritzlib.fs { sync }
+import ritzlib.harland.power { PowerEnd }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.os.power { poweroff, reboot, shutdown_asked }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+import init_caps { SHUTDOWN_WORD_GRANT }
+import init_lent { LentCap }
+import svc_abi.svc_admin { DEFAULT_SERVICES_DIR, MSG_REQUEST, admin_service }
+import svc_abi.svc_rehearse { Action, request_new }
+
+# How long all the services have to stop.
+const SERVICES_MS: i64 = 10000
+# How much earlier than init stops waiting svcd is to answer.
+const ANSWER_MS: i64 = 200
+# How soon init asks the kernel again to end a machine it would not end.
+const AGAIN_MS: i64 = 5000
+
+# End the machine in order if someone has asked for that; it does not return
+# then.
+pub fn end_if_asked()
+    let asked: Option<PowerEnd> = match shutdown_asked()
+        Ok(a) => a
+        Err(e) =>
+            print("[init] can't hear a poweroff or a reboot (errno {e.code()})\n")
+            return
+    match asked
+        Some(end) => end_machine(end)
+        None => pass
+
+fn end_machine(end: PowerEnd)
+    let word: StrView = match end
+        Poweroff => "poweroff"
+        Reboot => "reboot"
+    print("[init] {word}: stopping the services\n")
+    stop_services()
+    match sync()
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                NoDev => pass           # a machine with no disk
+                _ => print("[init] {word}: the last changes are not saved (errno {e.code()})\n")
+    loop
+        let refused: Errno = match end
+            Poweroff => poweroff()
+            Reboot => reboot()
+        print("[init] {word} refused (errno {refused.code()}); trying again\n")
+        sleep_ms(AGAIN_MS)
+
+# Have svcd stop its services, for SERVICES_MS at most, if it runs. One that
+# can't be asked or does not answer in time is logged, and the machine ends
+# all the same.
+pub fn stop_services()
+    let clock: Instant = Instant.now()
+    let svcd: CapHandle = match send_shutdown(SERVICES_MS - ANSWER_MS)
+        Ok(channel) => channel
+        Err(e) =>
+            match e
+                NoDev => pass
+                _ => print("[init] svcd was not asked to stop its services (errno {e.code()})\n")
+            return
+    hear_stopped(@svcd, SERVICES_MS - clock.elapsed().as_millis())
+    let _ = svcd.close()
+
+# Ask svcd to stop its services within `limit_ms`: the channel it answers on.
+# Errno.NoDev when no svcd runs.
+fn send_shutdown(limit_ms: i64) -> Result<CapHandle, Errno>
+    let name: String = match admin_service(DEFAULT_SERVICES_DIR)
+        Some(n) => n
+        None => return Err(Errno.Inval)
+    # The connection carries this capability's grant.
+    let _word: LentCap = LentCap.service_with(
+        name.as_view(), CAP_RIGHT_CONNECT, SHUTDOWN_WORD_GRANT,
+    )?
+    let request: String = request_new(Action.Shutdown(limit_ms), None).text()
+    var msg: Message = Message.new(MSG_REQUEST)
+    if not msg.set_text(request.as_view())
+        return Err(Errno.Inval)
+    let channel: CapHandle = service_connect(name.as_view())?
+    match send(@channel, @msg)
+        Ok(_) => Ok(channel)
+        Err(e) =>
+            let _ = channel.close()
+            Err(e)
+
+# Wait up to `within_ms` for svcd's answer and say it: the machine ends before
+# what svcd itself says of it has come through its log.
+fn hear_stopped(svcd: @CapHandle, within_ms: i64)
+    var msg: Message = Message.new(0)
+    match recv_within(svcd, @&msg, duration_ms(within_ms))
+        Ok(_) =>
+            let said: StrView = msg.text().unwrap_or("").trim()
+            print("[init] svcd {said}\n")
+        Err(e) => print("[init] svcd did not stop its services in time (errno {e.code()})\n")

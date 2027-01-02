@@ -1217,8 +1217,8 @@ the swap (§7-9). Section 25 lists the decisions and which card builds what.
 None of it is built yet unless a section says so. Built (O6): section 20,
 but for what §20.3 says is still direct. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
-Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`;
-shutdown is O7's. Built (O2): the verbs of §21.2 but `install`,
+Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`.
+Built (O7): the shutdown of §16.3. Built (O2): the verbs of §21.2 but `install`,
 `remove` and `instance`, for system services, with their rights (§21.3); a
 stop's `Drain`; and the record of §17.2. Not built from §17.2: a manifest is
 read once, when svcd starts, not at each start of its service. Built (O4):
@@ -1375,10 +1375,40 @@ too. Their connects get `NoDev`, and their `svc status` says
 `requires netd: failed`. Only a request to stop cascades. (O-D1, #7120, is
 open; this is the recommendation.)
 
-**Shutdown.** init asks svcd over its channel (§3.1) to stop everything, on
-an orderly `poweroff` or `reboot`. svcd stops every service in reverse order,
-at most 10 s in all, flushes the logs (§20.3) and answers. A process that
-holds POWER and calls the kernel directly skips this, as a power cut does.
+**Shutdown.** rzsh's `poweroff` and `reboot` ask the kernel for an orderly end
+(`PowerAsk`, which needs POWER; `ritzlib.os.power` `ask_shutdown`). That wakes
+init, which takes the ask (`PowerAsked`) wherever it waits beside svcd, and asks
+svcd to stop everything, 10 s at most in all. It then syncs, and powers off or
+restarts. From the ask on it starts no svcd again (§3.3). init does the same
+when the shell of `mode=shell` exits. The first ask of a boot stands.
+
+init asks with one `svcd.admin` request, `action = "shutdown"`, whose
+`limit_ms` says how long svcd has, on a connection that carries the `shutdown`
+right (§21.3, `indium/src/init_shutdown.ritz`). svcd takes it ahead of every
+other request, and from then on starts nothing, runs no timer and answers
+nobody else. In order, each part with a share of the time
+(`harland/svc/src/svc_shutdown.ritz`) and what one leaves for the next:
+
+1. the users' own services (§22);
+2. the system's. A service is stopped once every service that depends on it,
+   by any of the three keys, has ended. So a chain stops last started first,
+   and what is independent stops together: a service that is slow to stop
+   holds up only what it depends on. Each gets its `Drain` and `drain_ms`;
+3. the logs: the last lines of those reach RAM, and svcstore stores them,
+   syncs and ends (§20.3);
+4. the root-critical services (§23.1), after a `sync`: one that serves files
+   loses what it has not made durable when it ends. Their own last lines are
+   not stored.
+
+What has not ended when its part is over is ended then and there, so a
+service that ignores its `Drain` delays the machine by no more than the limit.
+svcd then answers. init goes on without an answer that does not come in time.
+rzsh ends the machine itself when init takes no ask, as in a boot with
+`run=`, or has not ended it in 20 s.
+
+A process that holds POWER and calls `AcpiPoweroff` or `Reboot` directly skips
+all this, as a power cut does. The `orderly-poweroff` and `orderly-reboot`
+tests of the `shutdown` session suite (`tools/shutdown_session.py`) play it.
 
 ## 17. Enabled and started
 
@@ -1713,6 +1743,8 @@ them.
   first line of `svc logs` say the log is lost at reboot.
 - **A full pool.** svcstore keeps the segments in RAM and tries again each
   minute; the RAM bound drops the oldest.
+- **A shutdown.** svcstore's standard input is a pipe from svcd. When svcd
+  closes it (§16.3), svcstore moves what is left, syncs and ends.
 
 svcstore is to do all of svcd's reads and writes of the pool: logs, `.state`
 files, timer records and overriding manifests. svcd must be able to restart
@@ -1790,8 +1822,9 @@ restarted svcd keeps. A refusal names the right that is missing.
 | 3 | `enable` | 7 | `mint` |
 | | | 8 | `instances` (§26.3) |
 
-Bit 9 is `storage`: saying that storage has settled (§23.2). It is init's
-alone, so it has no word in a manifest and `svc` has no verb for it.
+Bit 9 is `storage`: saying that storage has settled (§23.2). Bit 10 is
+`shutdown`: stopping every service for good (§16.3). Both are init's alone, so
+they have no word in a manifest and `svc` has no verb for them.
 
 A manifest may name any of the others for `service = "svcd.admin"`. The kernel
 takes the first capability a process holds for a name, so a service with two
@@ -2081,8 +2114,7 @@ refused beside it, and so is the key in an installed or user manifest. Every ser
 that is not root-critical depends on them all without saying so.
 
 **Built** (`harland/svc/src/svc_critical.ritz`;
-`tools/test_svcd_critical_boot.sh`), but for the order at shutdown, since svcd does
-not stop its services at one. Four rules are more exact than the table:
+`tools/test_svcd_critical_boot.sh`). Four rules are more exact than the table:
 
 - A try starts at least 8 s after the last one did, so a service that ran
   longer than that is started again at once.
