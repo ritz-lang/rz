@@ -1,0 +1,147 @@
+# process: a program's PEB, process parameters, module lists and TEB. Offsets
+# are 64-bit Windows 10's, read from Wine's headers with MinGW.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import ntk.block { Block }
+import ntk.image { Image }
+import ntk.layout { PEB_ADDRESS }
+import ntk.modules { Module, Modules }
+import ntk.process { Loaded, Thread, write_process, write_teb }
+
+import test.support.space {
+    FakeSpace, Files, image_of, load_files, module_storage, read_files, space_of
+}
+import test.support.wide { counted_text }
+
+const BLOCK_ADDRESS: u64 = 0x7FFD_4000
+const TEB: u64 = 0x7FFD_2000
+const HELLO_BASE: u64 = 0x1_4000_0000
+const NTDLL_BASE: u64 = 0x1_8000_0000
+const PATH: StrView = "Z:\\test\\hello.exe"
+
+# The two pages of memory a process's records go to.
+struct Records
+    peb: Vec<u8>
+    block: Vec<u8>
+
+impl Records
+    # The word at the program's `address`, in the block.
+    fn word(self: @Records, address: u64) -> u64
+        endian_read_u64_le(@self.block, (address - BLOCK_ADDRESS) as i64)
+
+    fn text(self: @Records, address: u64) -> String
+        counted_text(@self.block, BLOCK_ADDRESS, (address - BLOCK_ADDRESS) as i64)
+
+# The records for hello.exe and ntdll.dll in a block of `room` bytes, or None
+# when they do not fit.
+[[test_helper]]
+fn records_in(room: i64) -> Option<Records>
+    let files: Files = read_files()
+    var space: FakeSpace = space_of(0x20000)
+    var storage: [4]Module = module_storage()
+    var modules: Modules = Modules.new(@storage)
+    load_files(@&space, @&modules, @files)
+    let records = Records { peb: vec_zeroed<u8>(4096), block: vec_zeroed<u8>(room) }
+    var block: Block = Block.new(@records.block, BLOCK_ADDRESS)
+    let hello = Loaded { path: PATH, image: image_of(@modules, "hello.exe") }
+    let ntdll = Loaded {
+        path: "C:\\windows\\system32\\ntdll.dll", image: image_of(@modules, "ntdll.dll")
+    }
+    write_process(@records.peb, @&block, @hello, @ntdll, "hello.exe one")?
+    Some(records)
+
+[[test_helper]]
+fn records() -> Records
+    match records_in(0x2000)
+        Some(made) => made
+        None =>
+            assert false, "the records fit"
+            unreachable("the assert ended the test")
+
+[[test]]
+fn test_the_peb_names_the_program_and_the_version() -> i32
+    let made: Records = records()
+    assert endian_read_u64_le(@made.peb, 0x10) == HELLO_BASE, "ImageBaseAddress"
+    assert endian_read_u32_le(@made.peb, 0xB8) == 1, "NumberOfProcessors"
+    assert endian_read_u32_le(@made.peb, 0x118) == 10, "OSMajorVersion"
+    assert endian_read_u16_le(@made.peb, 0x120) == 19045, "OSBuildNumber"
+    assert endian_read_u32_le(@made.peb, 0x124) == 2, "OSPlatformId"
+    assert endian_read_u32_le(@made.peb, 0x128) == 3, "ImageSubsystem: a console program"
+    assert endian_read_u32_le(@made.peb, 0x12C) == 6, "its major version"
+    let heaps: u64 = endian_read_u64_le(@made.peb, 0xF0)
+    let most: u64 = endian_read_u32_le(@made.peb, 0xEC) as u64
+    assert heaps == PEB_ADDRESS + 0x7C8, "ProcessHeaps, past the PEB"
+    assert heaps + most * 8 <= PEB_ADDRESS + 4096, "and inside its page"
+    0
+
+[[test]]
+fn test_the_parameters_hold_the_path_and_the_command_line() -> i32
+    let made: Records = records()
+    let at: u64 = endian_read_u64_le(@made.peb, 0x20)
+    assert made.text(at + 0x60).eq(PATH), "ImagePathName"
+    assert made.text(at + 0x70).eq("hello.exe one"), "CommandLine"
+    assert made.text(at + 0x38).eq("Z:\\"), "CurrentDirectory"
+    assert (made.word(at + 0x08) as u32) == 1, "Flags: normalized"
+    assert (made.word(at) as u32) >= 0x410, "MaximumLength"
+    0
+
+[[test]]
+fn test_the_environment_ends_in_an_empty_variable() -> i32
+    let made: Records = records()
+    let at: u64 = endian_read_u64_le(@made.peb, 0x20)
+    let size: u64 = made.word(at + 0x3F0)
+    let last: u64 = made.word(at + 0x80) + size - 4
+    assert (made.word(last) as u32) == 0, "two NULs at its end"
+    assert (made.word(last - 2) as u16) == 's' as u16, "after C:\\windows"
+    0
+
+[[test]]
+fn test_the_loader_lists_both_modules_and_initializes_ntdll_alone() -> i32
+    let made: Records = records()
+    let ldr: u64 = endian_read_u64_le(@made.peb, 0x18)
+    let first: u64 = made.word(ldr + 0x10)
+    assert made.word(first + 0x30) == HELLO_BASE, "the program is first"
+    assert made.text(first + 0x48).eq(PATH), "FullDllName"
+    assert made.text(first + 0x58).eq("hello.exe"), "BaseDllName"
+    assert made.word(first + 0x38) == HELLO_BASE + 0x1000, "EntryPoint"
+    let second: u64 = made.word(first)
+    assert made.word(second + 0x30) == NTDLL_BASE, "then ntdll"
+    assert made.text(second + 0x58).eq("ntdll.dll"), "by its name alone"
+    assert made.word(second) == ldr + 0x10, "and no more"
+    assert made.word(made.word(ldr + 0x20) - 0x10 + 0x30) == HELLO_BASE, "the same in memory order"
+    assert made.word(ldr + 0x30) == second + 0x20, "ntdll is initialized"
+    assert made.word(second + 0x20) == ldr + 0x30, "and the program is not"
+    assert made.word(second + 0x70) == second + 0x70, "HashLinks is an empty list"
+    0
+
+[[test]]
+fn test_records_that_do_not_fit_are_refused() -> i32
+    for room in [0, 0x400, 0x600, 0x800]
+        assert records_in(room).is_none(), "too small"
+    0
+
+[[test]]
+fn test_the_teb_names_the_thread_and_its_stack() -> i32
+    let teb: Vec<u8> = vec_zeroed<u8>(0x2000)
+    let thread = Thread {
+        teb: TEB, process_id: 4, thread_id: 8, stack_base: 0x7FF0_0000, stack_limit: 0x7FE0_0000
+    }
+    write_teb(@teb, @thread)
+    assert endian_read_u64_le(@teb, 0x08) == 0x7FF0_0000, "StackBase"
+    assert endian_read_u64_le(@teb, 0x10) == 0x7FE0_0000, "StackLimit"
+    assert endian_read_u64_le(@teb, 0x1478) == 0x7FE0_0000, "DeallocationStack"
+    assert endian_read_u64_le(@teb, 0x30) == TEB, "Self"
+    assert endian_read_u64_le(@teb, 0x60) == PEB_ADDRESS, "ProcessEnvironmentBlock"
+    assert endian_read_u64_le(@teb, 0x40) == 4, "ClientId.UniqueProcess"
+    assert endian_read_u64_le(@teb, 0x48) == 8, "ClientId.UniqueThread"
+    assert endian_read_u64_le(@teb, 0x7D8) == 4, "RealClientId.UniqueProcess"
+    assert endian_read_u64_le(@teb, 0x7E0) == 8, "RealClientId.UniqueThread"
+    assert endian_read_u64_le(@teb, 0x2C8) == TEB + 0x290, "ActivationContextStackPointer"
+    assert endian_read_u64_le(@teb, 0x298) == TEB + 0x298, "its empty FrameListCache"
+    assert endian_read_u16_le(@teb, 0x125A) == 522, "StaticUnicodeString.MaximumLength"
+    assert endian_read_u64_le(@teb, 0x1260) == TEB + 0x1268, "and its buffer"
+    0

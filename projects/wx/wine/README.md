@@ -42,7 +42,8 @@ third column says which of Wine's DLLs call it: `native`, `wow64` (the 32-bit
 DLL alone, served by `wow64.dll` and never seen by the kernel) or `-`.
 
 `wx-syscalls` writes it into Wine's two headers and into `../lib/`, as the
-enums `NtCall` and `Win32kCall` that ntk matches on.
+enums `NtCall` and `Win32kCall` that ntk matches on, each with a `name()` for
+its log.
 
 22H2 and 21H2 share a table. 2004 to 21H1 do not: 21H2 added
 `NtCopyFileChunk` at 0xa3 and `NtQueueApcThreadEx2`, and the calls after them

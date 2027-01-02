@@ -554,10 +554,12 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
     host's `/home`, which a login cannot reach.
 - **Running Windows programs on Harland.** [`../../wx`](../../wx) is the
   start of the personality: `wx` creates a VM on `libvm` and runs `ntk`, a
-  guest kernel written in Ritz, which prints one line and exits
-  (`tools/test_wx_boot.sh`). `ntk/loader.ritz` maps and links PE32+ images
-  (sections, relocations, imports) in host tests; ntk starts no Windows
-  program with it yet.
+  guest kernel written in Ritz. ntk loads a PE32+ program and
+  `/lib/wx/ntdll.dll`, makes its PEB, TEB and `KUSER_SHARED_DATA`, and enters
+  ntdll's `LdrInitializeThunk` at guest ring 3 (`tools/test_wx_boot.sh`). Its
+  syscalls come in through `ntk/traps.ritz`: `NtTerminateProcess` is there,
+  and each other one is named once on the console and returns
+  `STATUS_NOT_IMPLEMENTED`, so no Windows program runs to its own code yet.
 
 ## 6. Indium, the distribution
 

@@ -92,7 +92,7 @@ In the gate:
 | `test_service_sched_boot.sh` | 4 CPUs with nothing else on them: it compares latencies |
 | `test_msix_boot.sh`, `test_irq_dest_boot.sh` | the interrupt routing the kernel sets up as it boots, on several machines (e1000e, APIC ID 256, VT-d, AMD-Vi) |
 | `test_vm_boot.sh` | VMX needs KVM, and the SVM suite needs TCG |
-| `test_wx_boot.sh` | the test is `/bin/init`, on VMX |
+| `test_wx_boot.sh` | VMX needs KVM, and its `/lib/wx/ntdll.dll` is a fixture |
 | `test_usb_boot.sh` (enumerate, `keyboard-msi`, `keyboard-poll`) | kernel options: `fault-usb`, `usb-no-msix`, `usb-poll` |
 | `test_lx_linux_boot.sh` | installs Alpine on a disk, then reboots on it |
 | `test_linux_boot.sh` | an image that carries Alpine |

@@ -1,0 +1,310 @@
+# traps: every way from ring 3 into ntk, and the way back.
+#
+# A syscall, a fault and the timer all leave the same Frame on the kernel
+# stack and call a function of ntk.ritz with it. resume_frame puts it back, so
+# what a handler stores in the Frame is what the program finds.
+#
+# ntk runs with interrupts off. GS is the vCPU's page in ring 0 and the
+# thread's TEB in ring 3; swapgs exchanges them on each crossing.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.span
+
+import libvm.machine { PERCPU_GPA, TSS_BYTES, TSS_IOMAP, TSS_RSP0 }
+
+import ntk.layout { KERNEL_STACK_TOP }
+
+# What a Frame was made by: the processor's vectors, ntk's timer, and a number
+# past them for a syscall.
+pub const VECTOR_DIVIDE: u64 = 0
+pub const VECTOR_DEBUG: u64 = 1
+pub const VECTOR_BREAKPOINT: u64 = 3
+pub const VECTOR_INVALID_OPCODE: u64 = 6
+pub const VECTOR_STACK: u64 = 12
+pub const VECTOR_PROTECTION: u64 = 13
+pub const VECTOR_PAGE_FAULT: u64 = 14
+pub const VECTOR_X87: u64 = 16
+pub const VECTOR_ALIGNMENT: u64 = 17
+pub const VECTOR_SIMD: u64 = 19
+pub const VECTOR_TIMER: u64 = 32
+
+const VECTORS: i64 = 256
+
+# ntk's fields in the vCPU's page (libvm.machine), which the entries below
+# address as %gs:0x08 and %gs:0x10.
+const PC_KERNEL_STACK: u64 = 0x08
+
+const MSR_STAR: u32 = 0xC000_0081
+const MSR_LSTAR: u32 = 0xC000_0082
+const MSR_SFMASK: u32 = 0xC000_0084
+const MSR_GS_BASE: u32 = 0xC000_0101
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102
+
+# syscall loads CS 0x10 and SS 0x18. ntk returns with iretq, so the selectors
+# of sysret, in the top 16 bits, are not used.
+const STAR: u64 = 0x0023_0010_0000_0000
+# The flags a syscall clears: TF, IF, DF, NT and AC.
+const SYSCALL_FLAG_MASK: u64 = 0x4_4700
+
+# An interrupt gate to the kernel's code segment. `int3` is ring 3's to use.
+const GATE_KERNEL: u64 = 0x8E00
+const GATE_USER: u64 = 0xEE00
+const KERNEL_CODE: u64 = 0x10
+
+struct Gate
+    low: u64
+    high: u64
+
+var g_idt: [VECTORS]Gate
+
+# A gate to `handler`.
+fn gate(handler: u64, kind: u64) -> Gate
+    let low: u64 = (handler & 0xFFFF) | (KERNEL_CODE << 16) |
+        (kind << 32) | ((handler & 0xFFFF_0000) << 32)
+    Gate { low: low, high: handler >> 32 }
+
+fn write_msr(msr: u32, value: u64)
+    asm x86_64 (in msr: rcx, in value: rax, clobber rdx):
+        movq %rax, %rdx
+        shrq $32, %rdx
+        wrmsr
+
+fn load_idt()
+    var pointer: [10]u8 = [0; 10]
+    endian_write_u16_le(@pointer, 0, (sizeof([VECTORS]Gate) - 1) as u16)
+    endian_write_u64_le(@pointer, 2, @g_idt[0] as u64)
+    let at: *u8 = @pointer[0]
+    asm x86_64 (in at: rax):
+        lidt (%rax)
+
+# The task state at PC_TSS, and ring 3's data selector in the segment
+# registers, before GS gets a base: loading a selector would clear it.
+fn load_task_and_segments()
+    asm x86_64 (clobber rax):
+        movw $0x38, %ax
+        ltr %ax
+        movw $0x2B, %ax
+        movw %ax, %ds
+        movw %ax, %es
+        movw %ax, %gs
+
+# Make vCPU 0 ready to run a thread whose TEB is at `teb`. `task` is the
+# vCPU's task state, at PC_TSS of its page.
+pub fn arm_cpu(task: [u8], teb: u64)
+    g_idt[VECTOR_DIVIDE] = gate(divide_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_DEBUG] = gate(debug_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_BREAKPOINT] = gate(breakpoint_entry as u64, GATE_USER)
+    g_idt[VECTOR_INVALID_OPCODE] = gate(invalid_opcode_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_STACK] = gate(stack_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_PROTECTION] = gate(protection_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_PAGE_FAULT] = gate(page_fault_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_X87] = gate(x87_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_ALIGNMENT] = gate(alignment_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_SIMD] = gate(simd_entry as u64, GATE_KERNEL)
+    g_idt[VECTOR_TIMER] = gate(timer_entry as u64, GATE_KERNEL)
+    load_idt()
+    endian_write_u64_le(task, TSS_RSP0 as i64, KERNEL_STACK_TOP)
+    endian_write_u16_le(task, TSS_IOMAP as i64, TSS_BYTES as u16)
+    volatile_store((PERCPU_GPA + PC_KERNEL_STACK) as *u64, KERNEL_STACK_TOP)
+    load_task_and_segments()
+    write_msr(MSR_GS_BASE, PERCPU_GPA)
+    write_msr(MSR_KERNEL_GS_BASE, teb)
+    write_msr(MSR_STAR, STAR)
+    write_msr(MSR_LSTAR, syscall_entry as u64)
+    write_msr(MSR_SFMASK, SYSCALL_FLAG_MASK)
+
+# Use the page tables whose root is at `root`.
+pub fn load_tables(root: u64)
+    asm x86_64 (in root: rax):
+        movq %rax, %cr3
+
+# The address the last page fault was on.
+pub fn fault_address() -> u64
+    var address: u64 = 0
+    asm x86_64 (out address: rax):
+        movq %cr2, %rax
+    address
+
+# Run the thread in the Frame at `frame`, which must be in memory of its own
+# and not on the running stack. Never returns.
+[[naked]]
+pub fn enter_frame(frame: u64)
+    asm x86_64:
+        movq %rdi, %rsp
+        jmp resume_frame
+
+# The Frame at %rsp back into the registers, and on to where it was.
+[[naked]]
+pub fn resume_frame()
+    asm x86_64:
+        fxrstor64 (%rsp)
+        addq $512, %rsp
+        popq %r15
+        popq %r14
+        popq %r13
+        popq %r12
+        popq %r11
+        popq %r10
+        popq %r9
+        popq %r8
+        popq %rdi
+        popq %rsi
+        popq %rbp
+        popq %rbx
+        popq %rdx
+        popq %rcx
+        popq %rax
+        testb $3, 24(%rsp)
+        jz 1f
+        swapgs
+        1:
+        addq $16, %rsp
+        iretq
+
+# The registers below a vector, an error code and the processor's own five
+# words, and then the SIMD state: a Frame.
+[[naked]]
+pub fn save_syscall()
+    asm x86_64:
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rbx
+        pushq %rbp
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        subq $512, %rsp
+        fxsave64 (%rsp)
+        movq %rsp, %rdi
+        call on_syscall
+        jmp resume_frame
+
+# `syscall` leaves the return address in rcx, the flags in r11 and the stack
+# as it was, so the words an interrupt pushes are made here.
+[[naked]]
+pub fn syscall_entry()
+    asm x86_64:
+        swapgs
+        movq %rsp, %gs:0x10
+        movq %gs:0x08, %rsp
+        pushq $0x2B
+        pushq %gs:0x10
+        pushq %r11
+        pushq $0x33
+        pushq %rcx
+        pushq $0
+        pushq $256
+        jmp save_syscall
+
+# As save_syscall, for what interrupts ring 3 or ntk itself.
+[[naked]]
+pub fn save_trap()
+    asm x86_64:
+        cld
+        testb $3, 24(%rsp)
+        jz 1f
+        swapgs
+        1:
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rbx
+        pushq %rbp
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        pushq %r12
+        pushq %r13
+        pushq %r14
+        pushq %r15
+        subq $512, %rsp
+        fxsave64 (%rsp)
+        movq %rsp, %rdi
+        call on_trap
+        jmp resume_frame
+
+# One entry for each vector: 0 where the processor pushes no error code, then
+# the vector.
+[[naked]]
+pub fn divide_entry()
+    asm x86_64:
+        pushq $0
+        pushq $0
+        jmp save_trap
+
+[[naked]]
+pub fn debug_entry()
+    asm x86_64:
+        pushq $0
+        pushq $1
+        jmp save_trap
+
+[[naked]]
+pub fn breakpoint_entry()
+    asm x86_64:
+        pushq $0
+        pushq $3
+        jmp save_trap
+
+[[naked]]
+pub fn invalid_opcode_entry()
+    asm x86_64:
+        pushq $0
+        pushq $6
+        jmp save_trap
+
+[[naked]]
+pub fn stack_entry()
+    asm x86_64:
+        pushq $12
+        jmp save_trap
+
+[[naked]]
+pub fn protection_entry()
+    asm x86_64:
+        pushq $13
+        jmp save_trap
+
+[[naked]]
+pub fn page_fault_entry()
+    asm x86_64:
+        pushq $14
+        jmp save_trap
+
+[[naked]]
+pub fn x87_entry()
+    asm x86_64:
+        pushq $0
+        pushq $16
+        jmp save_trap
+
+[[naked]]
+pub fn alignment_entry()
+    asm x86_64:
+        pushq $17
+        jmp save_trap
+
+[[naked]]
+pub fn simd_entry()
+    asm x86_64:
+        pushq $0
+        pushq $19
+        jmp save_trap
+
+[[naked]]
+pub fn timer_entry()
+    asm x86_64:
+        pushq $0
+        pushq $32
+        jmp save_trap

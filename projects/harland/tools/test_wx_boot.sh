@@ -1,10 +1,13 @@
 #!/bin/bash
-# W0: wx boots ntk, the Windows personality's guest kernel, in a VM
-# (projects/wx).
+# wx runs a Windows program under ntk, the Windows personality's guest kernel,
+# up to ntdll's LdrInitializeThunk (projects/wx).
 #
-# wx is init. It loads /bin/ntk.elf, and ntk prints one line at guest ring 0
-# through a Write hypercall, leaves exit code 0 and halts. Init is pid 1, so
-# its exit powers the machine off. Both programs are the OS image's own.
+# init runs `/bin/wx /test/hello.exe one two`. ntk loads hello.exe and
+# /lib/wx/ntdll.dll, makes the process and enters LdrInitializeThunk at guest
+# ring 3. The ntdll.dll is wx's fixture startup.dll, which checks the TEB, the
+# PEB, the CONTEXT, KUSER_SHARED_DATA and the syscalls from there, and ends the
+# process with 0 or the number of the check that failed (startup.c). ntk names
+# each syscall it does not have, once.
 #
 # `vmx` (the default) runs harland's VMX backend under KVM with the host
 # CPU, and skips without KVM or VMX. `svm` runs its SVM backend on TCG's
@@ -14,6 +17,10 @@
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
 #        BOOT_TIMEOUT=N seconds the boot may take (default 120; TCG: x4)
 #        KEEP_WORK=DIR  copy the serial log there
+#        NTDLL=F        boot with F as ntdll.dll, such as our Wine's own, built
+#                       by projects/wx/wine/build.sh. Until ntk has what it
+#                       calls it fails on its own, so the boot passes once a
+#                       syscall is named and wx has ended.
 #        OVMF_CODE=F    OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass; 1 a check or a build failed; 3 a required tool is missing.
@@ -55,8 +62,12 @@ os_out_build
 # The image names a staged file <name>.elf, so /bin/ntk.elf is ntk.elf.elf.
 WX_ELF="$INITRAMFS_BIN/wx.elf"
 NTK_ELF="$INITRAMFS_BIN/ntk.elf.elf"
-for f in "$WX_ELF" "$NTK_ELF"; do
-    [ -f "$f" ] || { echo "FAIL: not in the image: $f"; exit 1; }
+INIT_ELF="$INITRAMFS_BIN/init.elf"
+PE_DIR="$PROJECTS_DIR/wx/test/fixtures/pe"
+STARTUP_DLL="$PE_DIR/startup.dll"
+NTDLL="${NTDLL:-$STARTUP_DLL}"
+for f in "$INIT_ELF" "$WX_ELF" "$NTK_ELF" "$PE_DIR/hello.exe" "$NTDLL"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
 WORK="$(mktemp -d)"
@@ -74,12 +85,14 @@ trap cleanup EXIT
 BINDIR="$WORK/bindir"
 ESP="$WORK/esp"
 mkdir -p "$BINDIR" "$ESP/EFI/BOOT" "$ESP/harland"
-cp "$WX_ELF" "$BINDIR/wx.elf"
-python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$BINDIR" --init wx \
-    --file "$NTK_ELF:/bin/ntk.elf" \
+cp "$INIT_ELF" "$WX_ELF" "$BINDIR/"
+python3 "$SCRIPT_DIR/mkinitramfs.py" --bin-dir "$BINDIR" \
+    --file "$NTK_ELF:/bin/ntk.elf" --file "$NTDLL:/lib/wx/ntdll.dll" \
+    --file "$PE_DIR/hello.exe:/test/hello.exe" \
     --output "$ESP/harland/initramfs.tar" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+printf '%s\n' '-- run=/bin/wx /test/hello.exe one two' > "$ESP/harland/cmdline"
 esp_disk "$ESP" || exit 1
 
 VARS=()
@@ -107,10 +120,23 @@ for died in "KERNEL PANIC" "EXCEPTION" "[vm] exit"; do
     ! grep -aqF "$died" "$LOG" || check_failed "the guest or the kernel died: $died"
 done
 grep -aqF "ntk: running at guest ring 0" "$LOG" || check_failed "ntk's line is not on the console"
-grep -aqF "[exit] init exited with code 0" "$LOG" || check_failed "wx did not exit with ntk's code 0"
+if [ "$NTDLL" = "$STARTUP_DLL" ]; then
+    ! grep -aqF "ntk: the program stopped on exception" "$LOG" || check_failed "the program faulted"
+    for line in "NtOpenKey is not implemented" "NtUserGetThreadState is not implemented" \
+                "0x1ffe is no Windows syscall"; do
+        times=$(grep -acF "ntk: $line" "$LOG")
+        [ "$times" -eq 1 ] || check_failed "'ntk: $line' is on the console $times times, not once"
+    done
+    grep -aqF "[init] run /bin/wx exited 0" "$LOG" \
+        || check_failed "startup.dll did not end with 0: $(grep -aoE "run /bin/wx exited [0-9]+" "$LOG")"
+else
+    grep -aqE "ntk: Nt[A-Za-z0-9]+ is not implemented" "$LOG" || check_failed "no syscall is named"
+    grep -aqF "[init] run /bin/wx exited" "$LOG" || check_failed "the program did not end"
+fi
 if [ "$fail" -ne 0 ]; then
     echo "----- serial -----"
     tail -n 80 "$LOG"
     exit 1
 fi
-echo "PASS: ntk printed its line under wx on $BACKEND and exited 0"
+echo "PASS: ntk entered LdrInitializeThunk under wx on $BACKEND"
+grep -aoE "ntk: .* (is not implemented|is no Windows syscall)" "$LOG"

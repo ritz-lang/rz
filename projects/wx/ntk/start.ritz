@@ -1,0 +1,181 @@
+# start: a program's file to a process ready to run.
+
+import ritzlib.fmt.fill { Fill, fill_into }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.launch { Launch }
+
+import ntk.block { Block }
+import ntk.context { ThreadStart, write_context }
+import ntk.frame { Frame }
+import ntk.frames { Run }
+import ntk.hypercall { HostError, HostFile }
+import ntk.image { Budget, Image }
+import ntk.layout {
+    PARAMETERS_ADDRESS, PARAMETERS_BYTES, PEB_ADDRESS, SHARED_DATA_ADDRESS, STACK_ADDRESS,
+    STACK_BYTES, TEB_ADDRESS
+}
+import ntk.load_error { LoadError, Symbol }
+import ntk.loader { load_module, protect_modules }
+import ntk.modules { Modules }
+import ntk.pe { Protection }
+import ntk.process { Loaded, TEB_BYTES, Thread, write_process, write_teb }
+import ntk.space { UserSpace }
+
+# Our Wine's ntdll.dll on the host, and where a program believes it is.
+const NTDLL_FILE: StrView = "/lib/wx/ntdll.dll"
+const NTDLL_PATH: StrView = "C:\\windows\\system32\\ntdll.dll"
+const NTDLL: StrView = "ntdll.dll"
+
+# The host's root is drive Z:, as Wine has it.
+const HOST_DRIVE: StrView = "Z:"
+const PATH_LEN: i64 = 4096
+# More names than a search of any real export table reads.
+const LOOKUP_BUDGET: i64 = 0x1_0000
+
+# Windows hands out process and thread ids in steps of 4.
+const PROCESS_ID: u64 = 4
+const THREAD_ID: u64 = 8
+
+# Why a program did not start. The views are the launch's, or constants.
+pub enum StartError
+    LongPath
+    File(StrView, HostError)       # the file, and why it could not be read
+    Image(StrView, LoadError)   # the file, and why it is no image ntk runs
+    NoEntry(StrView)            # a program with no code to start at
+    LongCommandLine
+    NoMemory
+
+impl StartError
+    # The failure as one line of text, without a newline.
+    pub fn describe(self: StartError, out: @&Fill)
+        match self
+            LongPath => format_into(out, "the program's path is too long")
+            File(path, e) => format_into(out, "cannot read {path}: the host's error {e.errno}")
+            Image(path, e) => format_into(out, "{path} {e.describe()}")
+            NoEntry(path) => format_into(out, "{path} has no entry point")
+            LongCommandLine => format_into(out, "the command line is too long")
+            NoMemory => format_into(out, "there is no memory for the program")
+
+# A process whose first thread can run.
+pub struct Started
+    frame: u64                  # the address of the thread's Frame, in a page of its own
+    teb: u64
+    shared_page: [u8]           # KUSER_SHARED_DATA's, still zero
+
+# A host path as Windows spells it, in `buffer`. None when it does not fit.
+pub fn windows_path(path: StrView, buffer: [u8]) -> Option<StrView>
+    if path.len > buffer.len - HOST_DRIVE.len
+        return None
+    buffer[0..HOST_DRIVE.len].copy_from(HOST_DRIVE.as_bytes())
+    var at: i64 = HOST_DRIVE.len
+    for b in path
+        buffer[at] = if b == '/' then '\\' else b
+        at += 1
+    Some(buffer.as_strview().take(at))
+
+# All of `file`, which is `path`, in memory of `space`'s.
+fn read_open(space: @&UserSpace, file: @HostFile, path: StrView) -> Result<[u8], StartError>
+    let len: u64 = match file.len()
+        Ok(n) => n
+        Err(e) => return Err(StartError.File(path, e))
+    if len == 0
+        return Err(StartError.Image(path, LoadError.Truncated))
+    if len > space.frames.end
+        return Err(StartError.NoMemory)
+    let bytes: [u8] = match space.frames.take(len as i64)
+        Some(run) => run.bytes[0..(len as i64)]
+        None => return Err(StartError.NoMemory)
+    var have: i64 = 0
+    while have < bytes.len
+        let got: i64 = match file.read(bytes[have..bytes.len])
+            Ok(n) => n
+            Err(e) => return Err(StartError.File(path, e))
+        if got == 0
+            return Ok(bytes[0..have])
+        have += got
+    Ok(bytes)
+
+fn read_file(space: @&UserSpace, path: StrView) -> Result<[u8], StartError>
+    let file: HostFile = match HostFile.open(path)
+        Ok(opened) => opened
+        Err(e) => return Err(StartError.File(path, e))
+    let read: Result<[u8], StartError> = read_open(space, @file, path)
+    file.close()
+    read
+
+# Load the image file `path` as module `name`.
+fn load_file(
+    space: @&UserSpace, modules: @&Modules, name: StrView, path: StrView
+) -> Result<Image, StartError>
+    let file: [u8] = read_file(space, path)?
+    match load_module(space, modules, name, file)
+        Ok(_) => Ok(modules.storage[modules.count - 1].image)
+        Err(e) => Err(StartError.Image(path, e))
+
+# Zeroed memory for the program at `base`.
+fn map_data(space: @&UserSpace, base: u64, size: i64) -> Result<[u8], StartError>
+    match space.map(base, size, Protection.ReadWrite)
+        Some(bytes) => Ok(bytes)
+        None => Err(StartError.NoMemory)
+
+# The address of ntdll's `name`.
+fn ntdll_export(modules: @Modules, name: StrView) -> Result<u64, StartError>
+    var budget = Budget { left: LOOKUP_BUDGET }
+    match modules.resolve(NTDLL, Symbol.Name(name), @&budget)
+        Ok(address) => Ok(address)
+        Err(e) => Err(StartError.Image(NTDLL_FILE, e))
+
+# Load `launch`'s program and ntdll.dll into `space`, a new one, and make the
+# process and the thread that will run ntdll's LdrInitializeThunk. ntdll loads
+# the program's other DLLs.
+pub fn start(
+    space: @&UserSpace, modules: @&Modules, launch: @Launch
+) -> Result<Started, StartError>
+    var buffer: [PATH_LEN]u8 = [0; PATH_LEN]
+    let path: StrView = match windows_path(launch.program, @buffer)
+        Some(text) => text
+        None => return Err(StartError.LongPath)
+    let shared_page: [u8] = match space.map(SHARED_DATA_ADDRESS, 1, Protection.Read)
+        Some(bytes) => bytes
+        None => return Err(StartError.NoMemory)
+    let stack: [u8] = map_data(space, STACK_ADDRESS, STACK_BYTES)?
+    let peb: [u8] = map_data(space, PEB_ADDRESS, 1)?
+    let teb: [u8] = map_data(space, TEB_ADDRESS, TEB_BYTES)?
+    let parameters: [u8] = map_data(space, PARAMETERS_ADDRESS, PARAMETERS_BYTES)?
+
+    let program: Image = load_file(space, modules, launch.program, launch.program)?
+    let ntdll: Image = load_file(space, modules, NTDLL, NTDLL_FILE)?
+    match protect_modules(space, modules)
+        Ok(_) => pass
+        Err(e) => return Err(StartError.Image(launch.program, e))
+    let entry: u64 = match program.entry()
+        Some(address) => address
+        None => return Err(StartError.NoEntry(launch.program))
+
+    var block: Block = Block.new(parameters, PARAMETERS_ADDRESS)
+    let exe = Loaded { path: path, image: program }
+    let dll = Loaded { path: NTDLL_PATH, image: ntdll }
+    if write_process(peb, @&block, @exe, @dll, launch.command_line).is_none()
+        return Err(StartError.LongCommandLine)
+    let thread = Thread {
+        teb: TEB_ADDRESS, process_id: PROCESS_ID, thread_id: THREAD_ID,
+        stack_base: STACK_ADDRESS + (STACK_BYTES as u64), stack_limit: STACK_ADDRESS
+    }
+    write_teb(teb, @thread)
+
+    let first = ThreadStart {
+        thunk: ntdll_export(modules, "RtlUserThreadStart")?, routine: entry, argument: PEB_ADDRESS
+    }
+    let context: u64 = match write_context(stack, STACK_ADDRESS, first)
+        Some(address) => address
+        None => unreachable("STACK_BYTES holds a CONTEXT")
+    let initialize: u64 = ntdll_export(modules, "LdrInitializeThunk")?
+    let home: Run = match space.frames.take(sizeof(Frame))
+        Some(run) => run
+        None => return Err(StartError.NoMemory)
+    let frame: *Frame = home.bytes.ptr as *Frame
+    *frame = Frame.entering(initialize, context - 8, context, ntdll.base)
+    Ok(Started { frame: frame as u64, teb: TEB_ADDRESS, shared_page: shared_page })

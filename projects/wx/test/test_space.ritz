@@ -1,0 +1,229 @@
+# space and frames: a process's pages, and what ring 3 may do with each.
+import ritzlib.option { Option }
+
+import libvm.machine { PAGE }
+import libvm.pt { PTE_ADDR, PTE_NX }
+
+import ntk.frames { Frames, Run }
+import ntk.layout { DIRECT_MAP, MOVED_IMAGES, USER_END, USER_START, guest_physical }
+import ntk.loader { Room }
+import ntk.pe { Protection }
+import ntk.space { UserSpace }
+
+import test.support.guest { FakeGuest, GUEST_BYTES, fake_guest, space_in, space_up_to }
+
+const PAGE_BYTES: i64 = 4096
+const BASE: u64 = 0x1_4000_0000
+const WRITABLE: u64 = 2
+const USER: u64 = 4
+# The first page after UserSpace.new's tables, which start at the second.
+const AFTER_TABLES: u64 = PAGE * 545
+
+[[test_helper]]
+fn expect_run(run: Option<Run>) -> Run
+    match run
+        Some(taken) => taken
+        None =>
+            assert false, "there are pages left"
+            unreachable("the assert ended the test")
+
+[[test_helper]]
+fn expect_mapped(space: @&UserSpace, base: u64, size: i64, protection: Protection) -> [u8]
+    match space.map(base, size, protection)
+        Some(bytes) => bytes
+        None =>
+            assert false, "the pages map"
+            unreachable("the assert ended the test")
+
+[[test_helper]]
+fn expect_room(room: Option<Room>) -> Room
+    match room
+        Some(found) => found
+        None =>
+            assert false, "there is room"
+            unreachable("the assert ended the test")
+
+[[test]]
+fn test_take_gives_whole_zeroed_pages_in_order() -> i32
+    var guest: FakeGuest = fake_guest()
+    guest.soil(PAGE)
+    guest.soil(3 * PAGE - 1)
+    var frames: Frames = guest.frames(PAGE, 4 * PAGE)
+    let first: Run = expect_run(frames.take(PAGE_BYTES + 1))
+    assert first.gpa == PAGE, "the lowest"
+    assert first.bytes.len == 2 * PAGE_BYTES, "whole pages"
+    for b in first.bytes
+        assert b == 0, "zeroed"
+    assert expect_run(frames.take(1)).gpa == 3 * PAGE, "what follows"
+    assert frames.take(1).is_none(), "none is left"
+    0
+
+[[test]]
+fn test_take_refuses_what_does_not_fit_and_keeps_the_rest() -> i32
+    let guest: FakeGuest = fake_guest()
+    var frames: Frames = guest.frames(PAGE, 3 * PAGE)
+    assert frames.take(2 * PAGE_BYTES + 1).is_none(), "three pages of two"
+    assert frames.take(0).is_none(), "nothing"
+    assert frames.take(-1).is_none(), "a negative length"
+    assert frames.take(0x7FFF_FFFF_FFFF_FFFF).is_none(), "one that would wrap"
+    assert expect_run(frames.take(2 * PAGE_BYTES)).gpa == PAGE, "both are still there"
+    0
+
+[[test]]
+fn test_give_back_returns_only_the_last_run() -> i32
+    let guest: FakeGuest = fake_guest()
+    var frames: Frames = guest.frames(PAGE, 8 * PAGE)
+    let first: Run = expect_run(frames.take(1))
+    let second: Run = expect_run(frames.take(1))
+    frames.give_back(first)
+    assert frames.next == 3 * PAGE, "the first is below the second"
+    frames.give_back(second)
+    assert frames.next == 2 * PAGE, "the second is the last"
+    0
+
+[[test]]
+fn test_a_new_space_maps_memory_for_ntk_alone() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    assert (space.tables.leaf(DIRECT_MAP) & PTE_ADDR) == 0, "guest-physical 0"
+    let last: u64 = space.tables.leaf(DIRECT_MAP + GUEST_BYTES - PAGE)
+    assert (last & PTE_ADDR) == GUEST_BYTES - PAGE, "and the last page"
+    assert (last & USER) == 0, "not ring 3's"
+    assert space.tables.leaf(DIRECT_MAP + GUEST_BYTES) == 0, "nothing past memory"
+    assert space.root() == PAGE, "CR3 is the first frame"
+    0
+
+[[test]]
+fn test_guest_physical_undoes_both_of_ntks_maps() -> i32
+    assert guest_physical(DIRECT_MAP + 0x1234) == 0x1234, "guest memory"
+    assert guest_physical(0x20_1234) == 0x20_1234, "ntk's own image, mapped where it is"
+    0
+
+[[test]]
+fn test_a_space_needs_memory_for_its_tables() -> i32
+    let guest: FakeGuest = fake_guest()
+    let short: Frames = guest.frames(PAGE, AFTER_TABLES - PAGE)
+    assert UserSpace.new(short, GUEST_BYTES).is_none(), "one page short"
+    let enough: Frames = guest.frames(PAGE, AFTER_TABLES)
+    assert UserSpace.new(enough, GUEST_BYTES).is_some(), "just enough"
+    0
+
+[[test]]
+fn test_each_protection_is_its_own_page_bits() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    let kinds: [Protection] = [
+        Protection.NoAccess, Protection.Read, Protection.ReadWrite, Protection.Execute,
+        Protection.ExecuteWrite
+    ]
+    let want: [u64] = [
+        WRITABLE | PTE_NX, USER | PTE_NX, USER | WRITABLE | PTE_NX, USER, USER | WRITABLE
+    ]
+    for i in 0..kinds.len
+        let base: u64 = BASE + (i as u64) * PAGE
+        expect_mapped(@&space, base, 1, kinds[i])
+        let bits: u64 = space.tables.leaf(base) & (USER | WRITABLE | PTE_NX)
+        assert bits == want[i], "user, writable and no-execute"
+    0
+
+[[test]]
+fn test_map_refuses_a_place_that_is_taken_or_not_ring_3s() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    expect_mapped(@&space, BASE + PAGE, 1, Protection.Read)
+    let free: u64 = space.frames.next
+    assert space.map(BASE, 2 * PAGE_BYTES, Protection.Read).is_none(), "its second page is taken"
+    assert space.map(BASE + 1, 1, Protection.Read).is_none(), "not a page's address"
+    assert space.map(BASE, 0, Protection.Read).is_none(), "nothing"
+    assert space.map(USER_START - PAGE, 1, Protection.Read).is_none(), "the first 64 KiB"
+    assert space.map(USER_END - PAGE, PAGE_BYTES + 1, Protection.Read).is_none(), "past the end"
+    assert space.map(DIRECT_MAP + 0x1_0000_0000, 1, Protection.Read).is_none(), "ntk's half"
+    assert space.frames.next == free, "and no memory went"
+    assert space.tables.leaf(BASE) == 0, "nor was a page mapped"
+    expect_mapped(@&space, USER_END - PAGE, 1, Protection.Read)
+    0
+
+[[test]]
+fn test_read_u64_reads_what_ring_3_can_and_no_more() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    let low: [u8] = expect_mapped(@&space, BASE, 1, Protection.Read)
+    let high: [u8] = expect_mapped(@&space, BASE + PAGE, 1, Protection.Read)
+    low[PAGE_BYTES - 1] = 0x11
+    high[0] = 0x22
+    assert space.read_u64(BASE + PAGE - 1).unwrap_or(0) == 0x2211, "across two pages"
+    assert space.read_u64(BASE + 2 * PAGE - 8).is_some(), "the last word"
+    assert space.read_u64(BASE + 2 * PAGE - 7).is_none(), "one byte past it"
+    expect_mapped(@&space, BASE + 2 * PAGE, 1, Protection.NoAccess)
+    assert space.read_u64(BASE + 2 * PAGE).is_none(), "a page without access"
+    assert space.read_u64(DIRECT_MAP).is_none(), "ntk's own memory"
+    let alias: u64 = BASE + 0x1_0000_0000_0000
+    assert space.read_u64(alias).is_none(), "one the page walk would cut to a mapped one"
+    assert space.read_u64(0xFFFF_FFFF_FFFF_FFFF).is_none(), "an address that would wrap"
+    0
+
+[[test]]
+fn test_reserve_moves_an_image_whose_place_is_taken() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    assert expect_room(space.reserve(BASE, 100)).base == BASE, "its own place"
+    let moved: Room = expect_room(space.reserve(BASE, 100))
+    assert moved.base == MOVED_IMAGES, "elsewhere"
+    assert moved.bytes.len == 100, "the size asked for"
+    assert expect_room(space.reserve(BASE, 100)).base == MOVED_IMAGES + 0x1_0000, "64 KiB on"
+    0
+
+[[test]]
+fn test_release_gives_the_place_and_the_memory_back() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    let free: u64 = space.frames.next
+    let room: Room = expect_room(space.reserve(BASE, 2 * PAGE_BYTES))
+    space.release(room)
+    assert space.frames.next == free, "the memory"
+    assert space.tables.leaf(BASE) == 0, "the first page"
+    assert space.tables.leaf(BASE + PAGE) == 0, "and the last"
+    0
+
+[[test]]
+fn test_release_gives_back_a_room_that_ends_inside_a_page() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    let free: u64 = space.frames.next
+    let room: Room = expect_room(space.reserve(BASE, 100))
+    space.release(room)
+    assert space.frames.next == free, "the whole page"
+    0
+
+[[test]]
+fn test_protect_needs_every_page_mapped() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    expect_mapped(@&space, BASE, 1, Protection.ReadWrite)
+    assert space.protect(BASE, PAGE_BYTES, Protection.Execute), "one page"
+    assert not space.protect(BASE, 2 * PAGE_BYTES, Protection.Execute), "its neighbour is not there"
+    0
+
+[[test]]
+fn test_map_undoes_itself_when_memory_runs_out() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_up_to(@guest, AFTER_TABLES + PAGE)
+    assert space.map(BASE, 2 * PAGE_BYTES, Protection.Read).is_none(), "one page is left"
+    expect_mapped(@&space, BASE, 1, Protection.Read)
+    0
+
+[[test]]
+fn test_map_undoes_itself_when_page_tables_run_out() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    # A page in each gibibyte takes two tables.
+    var at: u64 = BASE
+    while space.map(at, 1, Protection.Read).is_some()
+        at += 0x4000_0000
+    let free: u64 = space.frames.next
+    assert free < GUEST_BYTES, "it was not the frames that ran out"
+    let edge: u64 = BASE + 0x20_0000 - PAGE
+    assert space.map(edge, 2 * PAGE_BYTES, Protection.Read).is_none(), "one page needs a table"
+    assert space.tables.leaf(edge) == 0, "the first is unmapped"
+    assert space.frames.next == free, "and the memory is back"
+    0
