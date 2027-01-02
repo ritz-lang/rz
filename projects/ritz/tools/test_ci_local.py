@@ -1397,6 +1397,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_scaling_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/rz-test-native" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_rz_test_boot.sh --set',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/package-bytes" REQUIRE_KVM=1 '
+        "SKIP_BUILD=1 bash projects/harland/tools/test_package_bytes_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_restart_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-edit-swap" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2399,7 +2401,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 91, names
+    assert len(names) == 92, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4216,6 +4218,8 @@ BOOT_STAGE_BOOTS = [
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
     "Boot the dev box on 16, 8, 4, 2 and 1 CPUs and hold the build's scaling to its stored limits",
     'Boot the dev box and run rz test on each package of the native-passing set',
+    ("Boot the dev box and package the reproducible set on the guest, "
+     "byte-identical to Linux's packages"),
     'Boot the dev box, build netd on the guest and restart netd with it signed',
     'Boot the dev box, edit netd on the guest and swap it live under an ssh session',
 ]
