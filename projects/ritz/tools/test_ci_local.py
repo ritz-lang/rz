@@ -1243,6 +1243,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/boot_suite.sh lx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_vm_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 LX_BACKEND=svm-kvm '
+        "bash projects/harland/tools/test_vm_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_wx_boot.sh vmx",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2403,7 +2405,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 93, names
+    assert len(names) == 94, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4156,6 +4158,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland on 2 CPUs (AP-issued NVMe command, per-CPU MSI-X)',
     "Boot harland on an SVM CPU and run the vm self-tests and lx's suite (a result per test)",
     'Boot harland with a VMX guest (hypercalls, timer, EPT)',
+    'Boot harland with an SVM guest on KVM (hypercalls, timer, NPT, exception loops)',
     'Boot harland and run ntk under wx on VMX',
     'Boot harland with the initramfs on the ESP (no virtio-blk)',
     'Boot harland and run the smoke, core and crash suites (a result per test)',

@@ -218,7 +218,7 @@ The kernel is also a hypervisor (`Vm*` calls,
 [`K/vm/`](../kernel/src/vm/)). The SVM (AMD) and VMX
 (Intel) backends run the same guest, chosen by CPUID at the first vCPU (SVM
 wins when both exist); the boot test passes on each
-(`tools/boot_suite.sh lx` for SVM, under TCG; `tools/test_vm_boot.sh` for VMX, under KVM). A guest's
+(`tools/boot_suite.sh lx` for SVM, under TCG; `tools/test_vm_boot.sh` for VMX, and with `LX_BACKEND=svm-kvm` for SVM, under KVM). A guest's
 hypercalls run as syscalls of the process that owns it. An SVM vCPU runs on the CPU that
 calls it, the process's home, several at once; a VMX one moves to the BSP. A host interrupt
 or NMI never reaches a guest: it exits the guest, the run loop takes it in a host interrupt

@@ -275,8 +275,11 @@ STRACE = ["10", "pipe-exit 0", "10", "traced-pipe-exit 0", "three-exit 3", "trac
           DOCKER, "go-exit 0", DOCKER, "traced-go-exit 0", TERRAFORM_SUM, *TERRAFORM, "tf-exit 0",
           *TERRAFORM, "traced-tf-exit 0", "3", "strace-saw-exit", "strace-saw-three",
           "clock-calls 0", "strace-complete"]
-VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
+# On a host's SVM every vm-contain guest runs; on TCG the #DB loop is skipped.
+VM_KVM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
+DB_SKIPPED = "[ 1.0] [vm-contain] #DB loop: skipped: QEMU's TCG can abort on it"
+VM_LOG = [*VM_KVM_LOG[:-1], DB_SKIPPED, VM_KVM_LOG[-1]]
 # On VMX the kernel runs only the vm tests both backends have.
 VMX_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-contain")] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
@@ -547,7 +550,10 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("the owner died", (_svm, VM_LOG[:-1], "owner survived")),
         ("a self-test failed", (_svm, [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
         ("svm still runs its own vm tests", (_svm, VMX_LOG, "PASS vm-masked")),
-        ("svm under kvm runs every vm test", (_svm_kvm, VM_LOG, "")),
+        ("svm under kvm runs every vm test", (_svm_kvm, VM_KVM_LOG, "")),
+        ("tcg ran the #DB loop, which can abort it", (_svm, VM_KVM_LOG, "#DB loop: skipped")),
+        ("svm under kvm skipped the #DB loop", (_svm_kvm, VM_LOG, "#DB loop: skipped")),
+        ("vmx skipped the #DB loop", (_vmx, [*VMX_LOG, DB_SKIPPED], "#DB loop: skipped")),
         ("svm under kvm skipped its own tests", (_svm_kvm, VMX_LOG, "PASS vm-smp")),
         ("threads on svm under kvm", (_threads_svm_kvm, THREADS_LOG, "")),
         ("vmx runs the vm tests both backends have", (_vmx, VMX_LOG, "")),

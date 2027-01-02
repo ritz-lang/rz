@@ -178,7 +178,8 @@ before the CPU would take one. Without that, a looping guest left the host
 under Harland may intercept both for its own guests, which hides the lost
 ticks but still never ends the run.
 
-Boot test `vm-contain` runs a guest for each on the machine's backend. CR8
+Boot test `vm-contain` runs a guest for each on the machine's backend, but
+skips the `#DB` loop on QEMU's TCG, which can abort on it. CR8
 has no 32-bit encoding on Intel, so only the host tests cover it.
 
 ## 4. lxk (the lx kernel)
