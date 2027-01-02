@@ -1,17 +1,24 @@
 # resolvd_probe: one lookup through resolvd, for the boot tests
 #
 #   resolvd_probe NAME [TYPE]
+#   resolvd_probe --crowd NAME
 #
 # Attaches to resolvd over this process's resolver capability, sends one
 # Resolve request and prints each answer record as
 # `answer: NAME TYPE RDATA`, or `status: WHY` when the lookup fails. Exit 0
 # answered, 1 the lookup failed (the status line says why), 2 usage, 3 the
-# exchange with resolvd failed (`resolvd: WHY`).
+# exchange with resolvd failed (`resolvd: WHY`). With --crowd it first takes
+# every exchange it can (`held: N`), closes one and takes it again, and has
+# another process do the lookup.
 
-import ritzlib.gvec { Vec }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 
 import dns.protocol { Request, Response, decode_response, encode_request }
 import dns.text { message_name_text, rdata_text }
@@ -27,6 +34,12 @@ const EXIT_CHANNEL: i32 = 3
 # How long one call may take: more than resolvd needs to begin a lookup
 # (dns.desk).
 const CALL_TIMEOUT_MS: u64 = 15000
+
+# `--crowd`: how many exchanges to try for, more than resolvd has places for,
+# and the pause while resolvd's inbox is full.
+const CROWD: StrView = "--crowd"
+const CROWD_MOST: i64 = 80
+const CROWD_PAUSE_MS: i64 = 20
 
 # Print each answer record of `message`.
 fn print_answers(message: @Message)
@@ -64,9 +77,50 @@ fn channel_failed(e: ChannelError) -> i32
     print("resolvd: {e.describe()}\n")
     EXIT_CHANNEL
 
+# Take exchanges into `held` until one is refused, and say why.
+fn hold_all(held: @&Vec<ResolverExchange>)
+    while held.len < CROWD_MOST
+        let why: ChannelError = match resolver_attach(false)
+            Ok(exchange) =>
+                held.push(exchange)
+                continue
+            Err(e) => e
+        match why
+            # resolvd has yet to take the last ones off its inbox.
+            Busy => sleep_ms(CROWD_PAUSE_MS)
+            _ =>
+                print("refused: {why.describe()}\n")
+                break
+    print("held: {held.len}\n")
+
+# Hold every exchange this process may have, close one and take it again,
+# then ask for `name` from another process; that one's exit status. What is
+# held is left for this process's exit to close.
+fn crowd(program: StrView, name: StrView) -> i32
+    var held: Vec<ResolverExchange> = vec_new<ResolverExchange>()
+    hold_all(@&held)
+    if held.len > 0
+        held[0].close()
+        held.remove(0)
+        hold_all(@&held)
+    match run_probe(program, name)
+        Ok(code) => code
+        Err(e) =>
+            print("resolvd_probe: {program}: {e.message()}\n")
+            EXIT_USAGE
+
+# The exit status of `program` asked for `name`.
+fn run_probe(program: StrView, name: StrView) -> Result<i32, Errno>
+    let args: []StrView = [program, name]
+    let probe: Command = command(program, @args)
+    var child: Child = probe.spawn()?
+    child.wait()
+
 pub fn main(args: Span<StrView>) -> i32
+    if args.len == 3 and args[1].eq(CROWD)
+        return crowd(args[0], args[2])
     if args.len < 2 or args.len > 3
-        eprint("usage: resolvd_probe NAME [TYPE]\n")
+        eprint("usage: resolvd_probe NAME [TYPE] | --crowd NAME\n")
         return EXIT_USAGE
     var qtype: RecordType = RecordType.A
     if args.len == 3

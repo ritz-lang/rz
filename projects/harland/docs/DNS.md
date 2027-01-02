@@ -205,7 +205,7 @@ Everything a server sends is untrusted input:
   the last of 70 clients has its turn within 11 seconds. Clients of one
   profile that want the same name and type share one lookup, so none can have
   many queries in flight for a forged answer to match. Each client exchange
-  has one request in flight, and a process may hold several exchanges.
+  has one request in flight, and a process may hold 8 exchanges.
 - **Changes under a lookup.** When the lease, a rule, the file or the cache is
   changed while a lookup is in flight, it starts again within its 7 seconds,
   and what it was told before is neither answered nor cached.
@@ -296,7 +296,9 @@ client.
   kernel makes a two-page shared object, gives the client a handle, and
   posts `EVENT_ATTACH` on resolvd's inbox with resolvd's handle and, in the
   event's `grant` word, the capability's profile and admin right. No
-  process can write that word.
+  process can write that word. One process may have 8 exchanges open to a
+  service (`EXCHANGES_PER_CLIENT`) and is refused more with `MFile`, so it
+  cannot take all 70 of resolvd's places. Nine processes still can.
 - **Exchanging.** The request slot (page 0) and the reply slot (page 1)
   each carry a seq, a length and the body
   (`driver_abi/src/exchange.ritz`). The body is `projects/dns`'s

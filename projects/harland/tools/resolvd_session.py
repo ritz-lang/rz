@@ -28,6 +28,11 @@ then changes resolvd's live state with /bin/resolvctl:
   confine --resolver 0 -- resolvctl status
                                     a READ-only capability: permission
                                     denied, exit 1
+  resolvd_probe --crowd example.test
+                                    one process takes 8 channels, is refused
+                                    more until it closes one, and another's
+                                    lookup is answered; ten in a row that exit
+                                    holding theirs
 
 `stalled_checks` then adds a rule for stalled.test to a server that truncates
 over UDP and never answers a SYN (stalled_dns.py):
@@ -53,6 +58,10 @@ PROBE = "/test/resolvd_probe"
 MANY_CLIENTS = 10
 CLIENTS_PER_LINE = 5
 CTL = "/bin/resolvctl"
+# driver_abi/src/exchange.ritz.
+EXCHANGES_PER_CLIENT = 8
+# Enough processes that take as many to fill resolvd's 70 places over.
+CROWDS_PER_LINE, CROWD_LINES = 5, 2
 STALLED_ASKED = "stalled: query answered TC"
 STALLED_CLIENTS = 4
 CONFINE = "/bin/confine"
@@ -164,6 +173,20 @@ def resolvd_checks(guest: Guest, dns_port: int, split_port: int,
     run(f"{CONFINE} --resolver 0 -- {CTL} status ; echo $?",
         "resolvctl without the admin right: permission denied, exit 1",
         lambda ls: (_has(ls, "resolvctl: permission denied") and _last(ls, "1")))
+    run(f"{PROBE} --crowd example.test ; echo $?",
+        f"one process is refused more than {EXCHANGES_PER_CLIENT} channels, until it closes one, "
+        f"and another still resolves",
+        lambda ls: (ls.count(f"held: {EXCHANGES_PER_CLIENT}") == 2
+                    and ls.count("refused: Too many open files") == 2
+                    and _answered(ls, default) and _last(ls, "0")))
+    for turn in range(CROWD_LINES):
+        crowds = " ; ".join([f"{PROBE} --crowd example.test"] * CROWDS_PER_LINE)
+        run(f"{crowds} ; echo $?",
+            f"{CROWDS_PER_LINE} more that exit holding theirs ({turn + 1} of {CROWD_LINES}): "
+            f"an exit gives the places back",
+            lambda ls: (ls.count(f"held: {EXCHANGES_PER_CLIENT}") == 2 * CROWDS_PER_LINE
+                        and ls.count(f"answer: example.test A {default}") == CROWDS_PER_LINE
+                        and _last(ls, "0")))
 
 
 def _mx_before_failures(lines: list[str]) -> bool:
