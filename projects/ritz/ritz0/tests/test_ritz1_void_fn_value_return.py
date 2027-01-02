@@ -45,5 +45,5 @@ def test_value_return_in_void_fn_refused(request, tmp_path, compiler, row):
     line = source.split("\n").index(next(t for t in source.split("\n") if "return" in t)) + 1
     assert proc.returncode == 1, proc.stderr
     assert f"unit.ritz:{line}:5: error:" in proc.stderr, proc.stderr
-    assert "`return <value>` in a fn with no return type" in proc.stderr, proc.stderr
+    assert "error: `return <value>` in a fn with no return type" in proc.stderr, proc.stderr
     assert not ll.exists()
