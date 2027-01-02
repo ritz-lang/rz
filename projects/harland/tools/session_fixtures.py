@@ -331,20 +331,22 @@ def git_ssh(h: Host) -> None:
 
 
 def account(h: Host) -> None:
-    """The accounts, and three keys: `good`, which ACCOUNT authorizes,
-    `second`, which SECOND does, and `bad`, which nobody does."""
+    """The accounts, and a key each: `good`, which ACCOUNT authorizes,
+    `second`, which SECOND does, `admin`, which ADMIN does, and `bad`, which
+    nobody does."""
     adduser = built(PROJECTS / "authd/build/debug/adduser")
     store = h.work / "authd"
     store.mkdir()
     h.run([adduser, "--store", store, "--admin", ADMIN], stdin=f"{ADMIN}\n")
     for name in (ACCOUNT, SECOND):
         h.run([adduser, "--store", store, "--as", ADMIN, name], stdin=f"{name}\n{ADMIN}\n")
-    h.good_key, h.second_key, h.bad_key = (h.work / name for name in ("good", "second", "bad"))
-    for key in (h.good_key, h.second_key, h.bad_key):
+    h.good_key, h.second_key, h.admin_key, h.bad_key = (
+        h.work / name for name in ("good", "second", "admin", "bad"))
+    for key in (h.good_key, h.second_key, h.admin_key, h.bad_key):
         h.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", key.name, "-f", key])
     h.add_dir(store, "/etc/authd")
     # init copies it into the home, which a storage disk would hide.
-    for key, name in ((h.good_key, ACCOUNT), (h.second_key, SECOND)):
+    for key, name in ((h.good_key, ACCOUNT), (h.second_key, SECOND), (h.admin_key, ADMIN)):
         h.add_file(key.with_suffix(".pub"), f"/etc/sshd/authorized_keys/{name}")
 
 

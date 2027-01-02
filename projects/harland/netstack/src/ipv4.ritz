@@ -52,6 +52,7 @@ const IPV4_GROUP_PREFIX: u32 = 0xE0000000
 const IPV4_FLAG_DF: u16 = 0x4000
 const IPV4_FLAG_MF: u16 = 0x2000
 const IPV4_FRAG_OFFSET_MASK: u16 = 0x1FFF
+const IPV4_FRAG_UNIT: i64 = 8
 
 # The service's address record, as receive and send read it.
 pub struct Ipv4Config
@@ -105,11 +106,22 @@ pub struct Ipv4Rx
     ttl: u8
     body: [u8]
 
-pub fn ipv4_unconfigured() -> Ipv4Config
-    Ipv4Config { addr: None, netmask: None, gateway: None }
+# A packet's header as it stands: no checksum or address is checked, and
+# the packet may be cut short, as a capture keeps one.
+pub struct Ipv4Header
+    header_len: i64                  # IPV4_HEADER_MIN..=total_len
+    total_len: i64                   # what the packet measured on the wire
+    fragment_offset: i64             # in bytes
+    more_fragments: bool
+    ttl: u8
+    protocol: u8
+    src: u32
+    dst: u32
+    body: [u8]                       # header to total length, less what was cut off
 
-# Check one received packet (an Ethernet payload) against `cfg`.
-pub fn ipv4_parse(packet: [u8], cfg: Ipv4Config) -> Result<Ipv4Rx, Ipv4Drop>
+# The header at the start of `packet`. Short, Version and HeaderLength are
+# its only drops.
+pub fn ipv4_header_parse(packet: [u8]) -> Result<Ipv4Header, Ipv4Drop>
     if packet.len < IPV4_HEADER_MIN
         return Err(Ipv4Drop.Short)
     if packet[0] >> 4 != 4
@@ -118,34 +130,45 @@ pub fn ipv4_parse(packet: [u8], cfg: Ipv4Config) -> Result<Ipv4Rx, Ipv4Drop>
     let total = endian_read_u16_be(packet, 2) as i64
     if header_len < IPV4_HEADER_MIN or header_len > total
         return Err(Ipv4Drop.HeaderLength)
-    if total > packet.len
+    let frag = endian_read_u16_be(packet, 6)
+    Ok(Ipv4Header {
+        header_len: header_len,
+        total_len: total,
+        fragment_offset: (frag & IPV4_FRAG_OFFSET_MASK) as i64 * IPV4_FRAG_UNIT,
+        more_fragments: (frag & IPV4_FLAG_MF) != 0,
+        ttl: packet[8],
+        protocol: packet[9],
+        src: endian_read_u32_be(packet, 12),
+        dst: endian_read_u32_be(packet, 16),
+        body: packet.slice(header_len, total),
+    })
+
+pub fn ipv4_unconfigured() -> Ipv4Config
+    Ipv4Config { addr: None, netmask: None, gateway: None }
+
+# Check one received packet (an Ethernet payload) against `cfg`.
+pub fn ipv4_parse(packet: [u8], cfg: Ipv4Config) -> Result<Ipv4Rx, Ipv4Drop>
+    let h: Ipv4Header = ipv4_header_parse(packet)?
+    if h.total_len > packet.len
         return Err(Ipv4Drop.TotalLength)
     # A valid header, its checksum field included, sums to all ones.
-    let header = packet[0..header_len]
-    if inet_checksum(header) != 0
+    if inet_checksum(packet[0..h.header_len]) != 0
         return Err(Ipv4Drop.Checksum)
-    let frag = endian_read_u16_be(packet, 6)
-    if (frag & IPV4_FLAG_MF) != 0 or (frag & IPV4_FRAG_OFFSET_MASK) != 0
+    if h.more_fragments or h.fragment_offset != 0
         return Err(Ipv4Drop.Fragment)
-    let protocol = packet[9]
-    let dst = endian_read_u32_be(packet, 16)
-    let body = packet[header_len..total]
     let admitted = match cfg.addr
-        Some(ours) => ipv4_is_ours(cfg, ours, dst)
-        None => ipv4_is_dhcp_bootstrap(protocol, body)
+        Some(ours) => ipv4_is_ours(cfg, ours, h.dst)
+        None => ipv4_is_dhcp_bootstrap(h.protocol, h.body)
     if not admitted
         return Err(Ipv4Drop.Destination)
-    let src = endian_read_u32_be(packet, 12)
-    if cfg.is_broadcast(src) or ipv4_is_group(src)
+    if cfg.is_broadcast(h.src) or ipv4_is_group(h.src)
         return Err(Ipv4Drop.Source)
-    var proto = IpProto.Udp
-    if protocol == IPPROTO_ICMP
-        proto = IpProto.Icmp
-    else if protocol == IPPROTO_TCP
-        proto = IpProto.Tcp
-    else if protocol != IPPROTO_UDP
-        return Err(Ipv4Drop.Protocol)
-    Ok(Ipv4Rx { protocol: proto, src: src, dst: dst, ttl: packet[8], body: body })
+    let protocol: IpProto = match h.protocol
+        IPPROTO_ICMP => IpProto.Icmp
+        IPPROTO_TCP => IpProto.Tcp
+        IPPROTO_UDP => IpProto.Udp
+        _ => return Err(Ipv4Drop.Protocol)
+    Ok(Ipv4Rx { protocol: protocol, src: h.src, dst: h.dst, ttl: h.ttl, body: h.body })
 
 # Our address, the limited broadcast, or our prefix's directed broadcast.
 fn ipv4_is_ours(cfg: Ipv4Config, ours: u32, dst: u32) -> bool

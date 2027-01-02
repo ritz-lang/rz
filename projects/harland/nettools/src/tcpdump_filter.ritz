@@ -1,0 +1,131 @@
+# tcpdump_filter: tcpdump's EXPR as the filter netd applies.
+#
+#   EXPR: TERM [and TERM]...
+#   TERM: host ADDRESS | port N | tcp | udp | icmp | arp
+#
+# netd's filter holds one host, one port and one protocol, so a second of
+# any is refused rather than dropped. docs/TRACING.md sections 6 and 7.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { parse_int }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+import net_abi.app { AppAddr, APP_ADDR_NONE, app_addr_v4, app_addr_v6 }
+import net_abi.capture { CaptureFilter }
+import netstack.ethernet { ETHERTYPE_ARP }
+import netstack.ipv4 { IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP }
+
+# Why an expression is no filter. The text views the caller's arguments.
+pub enum FilterError
+    UnknownWord(StrView)
+    MissingAnd(StrView)              # the word that stands where `and` should
+    EndsEarly                        # nothing after `and`, `host` or `port`
+    BadHost(StrView)                 # no IPv4 or IPv6 address
+    BadPort(StrView)                 # no number in 1..=65535
+    SecondHost
+    SecondPort
+    SecondProtocol
+    NoPorts                          # `port` with a protocol that has none
+
+impl FilterError
+    pub fn describe(self: FilterError) -> String
+        var out: String = string_new()
+        match self
+            UnknownWord(word) =>
+                format_into(@&out, "'{word}' is not host, port, tcp, udp, icmp or arp")
+            MissingAnd(word) => format_into(@&out, "expected 'and' before '{word}'")
+            EndsEarly => format_into(@&out, "the expression ends early")
+            BadHost(text) => format_into(@&out, "'{text}' is not an IP address")
+            BadPort(text) => format_into(@&out, "'{text}' is not a port")
+            SecondHost => format_into(@&out, "only one host can be given")
+            SecondPort => format_into(@&out, "only one port can be given")
+            SecondProtocol => format_into(@&out, "only one of tcp, udp, icmp and arp can be given")
+            NoPorts => format_into(@&out, "icmp and arp have no ports")
+        out
+
+# The words of `args`: an expression may be one quoted argument or several.
+fn words_of(args: [StrView]) -> Vec<StrView>
+    var words: Vec<StrView> = vec_new<StrView>()
+    for arg in args
+        push_words(@&words, arg)
+    words
+
+fn push_words(words: @&Vec<StrView>, text: StrView)
+    var pieces: SplitIter = text.split(' ')
+    loop
+        match pieces.next()
+            Some(word) =>
+                if not word.is_empty()
+                    words.push(word)
+            None => return
+
+fn operand(words: [StrView], at: i64) -> Result<StrView, FilterError>
+    if at >= words.len
+        return Err(FilterError.EndsEarly)
+    Ok(words[at])
+
+fn host_of(text: StrView) -> Result<AppAddr, FilterError>
+    match IpAddr.parse(text)
+        Ok(ip) =>
+            match ip
+                V4(v4) => Ok(app_addr_v4(v4.octets()))
+                V6(v6) => Ok(app_addr_v6(v6.to_bytes(), 0))
+        Err(_) => Err(FilterError.BadHost(text))
+
+fn port_of(text: StrView) -> Result<u16, FilterError>
+    match parse_int<u16>(text, 10)
+        Ok(port) => if port == 0 then Err(FilterError.BadPort(text)) else Ok(port)
+        Err(_) => Err(FilterError.BadPort(text))
+
+fn has_protocol(filter: @CaptureFilter) -> bool
+    filter.protocol != 0 or filter.ethertype != 0
+
+fn set_protocol(filter: @&CaptureFilter, protocol: u8) -> Result<(), FilterError>
+    if has_protocol(filter)
+        return Err(FilterError.SecondProtocol)
+    filter.protocol = protocol
+    Ok(())
+
+# Add the term at `at` to `filter`. Ok is where the next word is.
+fn add_term(filter: @&CaptureFilter, words: [StrView], at: i64) -> Result<i64, FilterError>
+    let word: StrView = operand(words, at)?
+    match word
+        "host" =>
+            if filter.host.family != APP_ADDR_NONE
+                return Err(FilterError.SecondHost)
+            filter.host = host_of(operand(words, at + 1)?)?
+            return Ok(at + 2)
+        "port" =>
+            if filter.port != 0
+                return Err(FilterError.SecondPort)
+            filter.port = port_of(operand(words, at + 1)?)?
+            return Ok(at + 2)
+        "tcp" => set_protocol(filter, IPPROTO_TCP)?
+        "udp" => set_protocol(filter, IPPROTO_UDP)?
+        "icmp" => set_protocol(filter, IPPROTO_ICMP)?
+        "arp" =>
+            if has_protocol(filter)
+                return Err(FilterError.SecondProtocol)
+            filter.ethertype = ETHERTYPE_ARP
+        _ => return Err(FilterError.UnknownWord(word))
+    Ok(at + 1)
+
+# The filter `args` spell; no words at all keep every frame.
+pub fn parse_filter(args: [StrView]) -> Result<CaptureFilter, FilterError>
+    let words: Vec<StrView> = words_of(args)
+    var filter: CaptureFilter = CaptureFilter.all()
+    if words.len == 0
+        return Ok(filter)
+    var at: i64 = add_term(@&filter, @words, 0)?
+    while at < words.len
+        if not words[at].eq("and")
+            return Err(FilterError.MissingAnd(words[at]))
+        at = add_term(@&filter, @words, at + 1)?
+    let portless: bool = filter.ethertype == ETHERTYPE_ARP or filter.protocol == IPPROTO_ICMP
+    if filter.port != 0 and portless
+        return Err(FilterError.NoPorts)
+    Ok(filter)

@@ -136,8 +136,8 @@ The syscall trace is §1's ring, less two things: the ring is the kernel's
 and is read by copy through `TraceRead`, not mapped into the tracer, and it
 records no paths (`TRACE_PATHS`, §3). Its authority is §2's: `TRACE` on the
 job. `strace` (§4, T2) has `-p` and `--`; `-c`, `--paths` and `--json` have
-not landed. dash's column (§5, T3) has landed. So has netd's
-capture ring (§6, T4); `tcpdump` (§7, T5) has not.
+not landed. dash's column (§5, T3) has landed. So have netd's
+capture ring (§6, T4) and `tcpdump` (§7, T5).
 
 The ring, a trace's life and strace's lines are in `trace_abi/`, the pcap
 bytes in `pcap/`; the event's 72 bytes are `ritzlib.harland.trace_event`. The
@@ -442,3 +442,34 @@ Then one 16-byte record per packet: `ts_sec`, `ts_usec`, `incl_len`,
 `incl_len` ≤ `orig_len` and `incl_len` ≤ snaplen. `orig_len` is the full
 frame. Timestamps come from the caller, so the same frames and timestamps
 write the same bytes. A libpcap reader on the host opens the file.
+
+#### tcpdump
+
+`/bin/tcpdump` (`nettools/src/tcpdump.ritz`) is §7's tool: one capture, read
+until `-c COUNT` frames or Ctrl-C.
+
+- **EXPR** becomes the `CaptureFilter`, so netd drops what it does not keep.
+  Each of a host, a port and a protocol is given at most once; `or`, `not`,
+  `src` and `dst` are usage errors.
+- **A line** has the words of Linux's `tcpdump -n -S`, in UTC. Names are
+  never looked up, so `-n` changes nothing. No application protocol is
+  decoded, nor the packet an ICMP error quotes. netstack's header parsers
+  read the frame without judging it: one clipped by `-s`, sent to another
+  station or not yet checksummed is printed, and `[|tcp]` marks a header
+  that was cut.
+- **`-w FILE`** makes the file once the capture is granted, for its owner
+  alone to read. A file that is there is emptied first and keeps its mode.
+  Records are written in batches
+  and whenever the ring is empty, so the file ends with a whole record when
+  the tool is killed.
+- **stderr** has the start, then how many frames were captured and how many
+  the ring dropped. A capture that is killed prints no counts.
+- **Exit:** 0 at COUNT, 1 when the capture is refused (no right, or another
+  is running) or ends early, 2 for a bad command line.
+
+Over ssh, `tcpdump tcp` also captures the ssh connection that carries its
+own output; name a host or a port.
+
+`session_suite.sh net/tcpdump` is the gate (`tools/tcpdump_session.py`): an
+administrator's login saves a ping, and the host copies the file and reads
+it with `struct`, and with its own `tcpdump` when it has one.

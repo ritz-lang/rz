@@ -71,6 +71,7 @@ import shell_session  # noqa: E402
 import ssh_elevation_session  # noqa: E402
 import ssh_logins_session  # noqa: E402
 import sshd_session  # noqa: E402
+import tcpdump_session  # noqa: E402
 from session_fixtures import CORP_ANSWER, DEFAULT_ANSWER, Host  # noqa: E402
 from session_guest import BootFailed, Guest, NoPrompt, QemuMissing, free_port  # noqa: E402
 from shell_session import EXIT_MARKERS, NETD_CONFIGURED, _in_order, kernel_lines_apart  # noqa: E402
@@ -280,6 +281,11 @@ def play_ssh_logins(guest: Guest, host: Host) -> None:
     ssh_logins_session.logins_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key)
 
 
+def play_tcpdump(guest: Guest, host: Host) -> None:
+    tcpdump_session.tcpdump_checks(guest, _sshd_port(guest), (fixtures.ADMIN, host.admin_key),
+                                   (fixtures.ACCOUNT, host.good_key), host.work)
+
+
 def play_ritz1(guest: Guest, _host: Host) -> None:
     program_session.ritz1_checks(guest)
 
@@ -361,6 +367,7 @@ SUITES: dict[str, Suite] = {
              (fixtures.account, fixtures.beacon, fixtures.storage, fixtures.installable)),
         Test("ssh-logins", play_ssh_logins,
              (fixtures.account, fixtures.storage, fixtures.installable, fixtures.loners)),
+        Test("tcpdump", play_tcpdump, (fixtures.account,)),
         Test("deckard", play_deckard, (fixtures.dns, fixtures.git_http)),
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),

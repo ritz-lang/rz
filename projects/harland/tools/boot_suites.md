@@ -42,7 +42,7 @@ their order. Results, reruns and logs are `boot_suite.py`'s.
 | Suite | Machine | Tests |
 |---|---|---|
 | `console` | no network | the shell session, ritz1 and ritz-lsp, the toolchain, the compiler sources, `reboot` |
-| `net` | virtio-net on QEMU's user network, `sshd=on` | dig, resolvd, the image's services under svcd, resolve, tempest, grab, rperf, sshd, `sudo` and two logins over ssh, deckard over HTTP(S) and over ssh, `exit` |
+| `net` | virtio-net on QEMU's user network, `sshd=on` | dig, resolvd, the image's services under svcd, resolve, tempest, grab, rperf, sshd, `sudo` and two logins over ssh, tcpdump, deckard over HTTP(S) and over ssh, `exit` |
 | `net-e1000e` | an e1000e, a COM2 with nobody on it | the link coming up, dig, resolvd, a traced program with no debugger |
 | `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end |
 | `lan-e1000e` | an e1000e on fakelan | DNS end to end |
