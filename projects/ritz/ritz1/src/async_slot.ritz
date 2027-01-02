@@ -6,7 +6,7 @@
 # neither.  This module gives such a value an owner the two can follow.
 #
 # A slot is a field of the future that holds a move-only struct or enum, or
-# an array of them, by value: a param, a local the machine keeps across
+# an array of them (of any rank), by value: a param, a local the machine keeps across
 # states, an await's stored result, the fn's result.  Beside it the future
 # has `__live$<name>: bool`, true while the slot holds a value.  The future
 # does not own a slot through its fields (StructField.unowned): its
@@ -34,6 +34,7 @@ import ritzlib.string
 import ritzlib.strview
 
 import ast
+import ast_expr_syntax { nd_shape_count }
 import async_ast
 import async_scan
 import ownership       # own_type_is_move_only_in
@@ -55,26 +56,47 @@ fn ao_holds_future(ty: StrView) -> bool
     al_ends_with(ty, "$Future") or al_ends_with(ty, "$Awaited")
 
 # Whether `l` holds what a slot holds: a struct or enum by value that some
-# drop must run for, or a one-dimensional array of them.  Not a future, which
-# drops what it holds itself.
+# drop must run for, or an array of them.  Not a future, which drops what it
+# holds itself.
 pub fn ao_slot_type(lower: *AsyncLower, l: *AlLocal) -> bool
-    if l.lent or l.type_name.len <= 0
+    if l.lent
         return false
-    let elems_move: bool = ao_move_only(lower, l.type_name)
+    let ty: AoSlotTy = ao_ty_of(l)
+    if ty.name.is_empty()
+        return false
     match l.ty
-        TypeKind.Struct => elems_move and not ao_holds_future(l.type_name)
-        TypeKind.Array => elems_move and l.elem == TypeKind.Struct and l.shape == null
+        TypeKind.Struct => ao_move_only(lower, ty.name) and not ao_holds_future(ty.name)
+        TypeKind.Array =>
+            let leaf: TypeKind = if l.shape != null then l.shape.leaf_type else l.elem
+            leaf == TypeKind.Struct and ao_move_only(lower, ty.name)
         _ => false
 
 # The type slot `l` holds.
 fn ao_ty_of(l: *AlLocal) -> AoSlotTy
-    AoSlotTy { name: l.type_name, size: if l.ty == TypeKind.Array then l.array_size else 0 }
+    if l.ty != TypeKind.Array
+        return ao_struct_ty(l.type_name)
+    ao_array_ty(l.type_name, l.array_size, l.shape)
 
 fn ao_struct_ty(name: StrView) -> AoSlotTy
-    AoSlotTy { name: name, size: 0 }
+    AoSlotTy { name: name, size: 0, shape: null }
+
+# `[size]name`, or the array of `shape` when that is one.
+fn ao_array_ty(name: StrView, size: i32, shape: *ArrayShape) -> AoSlotTy
+    if shape == null
+        return AoSlotTy { name: name, size: size, shape: null }
+    AoSlotTy { name: shape.leaf_name, size: shape.dims[0], shape: shape }
 
 fn ao_same_ty(x: AoSlotTy, y: AoSlotTy) -> bool
-    x.size == y.size and al_eq(x.name, y.name)
+    if x.size != y.size or not al_eq(x.name, y.name)
+        return false
+    if x.shape == null or y.shape == null
+        return x.shape == y.shape
+    if x.shape.rank != y.shape.rank
+        return false
+    for d in 0..x.shape.rank
+        if x.shape.dims[d] != y.shape.dims[d]
+            return false
+    true
 
 # The slot named `name`: a param or local, or a field the machine added.
 # None when `name` is no slot.
@@ -177,6 +199,12 @@ fn ao_mark_expr(lower: *AsyncLower, a: *AlFn, e: *Expr, whole: bool)
                 fi = fi.next
         ExprKind.ArrayLit =>
             ao_mark_list(lower, a, e.args, whole)
+        ExprKind.StringLit =>
+            # A print literal's placeholders, parsed by now (async_interp).
+            var ip: *InterpParse = e.interp
+            while ip != null
+                ao_mark_expr(lower, a, ip.expr, whole)
+                ip = ip.next
         _ => pass
 
 # Each move-only local's poll_ok, from its declarations: 1 when every one is
@@ -190,6 +218,8 @@ fn ao_mark_stmts(lower: *AsyncLower, a: *AlFn, s: *Stmt, whole: bool)
         match k
             StmtKind.VarDecl =>
                 ao_mark_decl(lower, a, cur, whole)
+                ao_mark_expr(lower, a, cur.var_init, inner)
+            StmtKind.TupleDecl =>
                 ao_mark_expr(lower, a, cur.var_init, inner)
             StmtKind.If =>
                 ao_mark_expr(lower, a, cur.if_cond, inner)
@@ -345,6 +375,9 @@ fn ao_place_param(name: StrView, ty: AoSlotTy, span: SrcSpan) -> *Param
     p.param_pointee_array_size = ty.size
     p.param_pointee_array_elem_type = TypeKind.Struct
     p.param_pointee_array_elem_pointee = TypeKind.Void
+    p.param_pointee_array_shape = ty.shape
+    if ty.shape != null
+        p.param_pointee_array_size = nd_shape_count(ty.shape)
     p.param_ref_ptr_pointee = TypeKind.Void
     p
 
@@ -354,17 +387,27 @@ fn ao_value_param(name: StrView, ty: AoSlotTy, span: SrcSpan) -> *Param
         return ao_param(name, TypeKind.Struct, TypeKind.Void, ty.name, span)
     let p: *Param = ao_param(name, TypeKind.Array, TypeKind.Void, ty.name, span)
     p.param_array_size = ty.size
-    p.param_array_elem_type = TypeKind.Struct
+    p.param_array_elem_type = ao_elem_kind(ty)
     p.param_array_elem_pointee = TypeKind.Void
+    p.param_array_shape = ty.shape
     p
 
-# `<T>$.<verb>`, or `<T>$<N>$.<verb>` for an array.  The IR spells a later `$`
+# What one element of an array slot is: an N-D array's is an array.
+fn ao_elem_kind(ty: AoSlotTy) -> TypeKind
+    if ty.shape == null then TypeKind.Struct else TypeKind.Array
+
+# `<T>$.<verb>`, or `<T>$<N>$.<verb>` for an array, `<T>$<N>$<M>$.<verb>` for
+# an N-D one.  The IR spells a later `$`
 # as `_` (ir_name), so the `.` keeps an instance's from being its own method
 # `<verb>`.
 fn ao_fn_name(ty: AoSlotTy, verb: StrView) -> StrView
     if ty.size == 0
         return compile_join2(ty.name, verb)
-    compile_join2(al_numbered(compile_join2(ty.name, "$"), ty.size), verb)
+    var name: StrView = al_numbered(compile_join2(ty.name, "$"), ty.size)
+    if ty.shape != null
+        for d in 1..ty.shape.rank
+            name = al_numbered(compile_join2(name, "$"), ty.shape.dims[d])
+    compile_join2(name, verb)
 
 fn ao_slot_params(ty: AoSlotTy, span: SrcSpan) -> *Param
     let p: *Param = ao_place_param("p", ty, span)
@@ -381,9 +424,10 @@ fn ao_take_fn(ty: AoSlotTy, span: SrcSpan) -> *FnDef
         return ao_fn(name, ao_slot_params(ty, span), TypeKind.Struct, ty.name, body, span)
     let f: *FnDef = ao_fn(name, ao_slot_params(ty, span), TypeKind.Array, ty.name, body, span)
     let elem: *ArrayElem = compile_new<ArrayElem>()
-    elem.elem = TypeKind.Struct
+    elem.elem = ao_elem_kind(ty)
     elem.pointee = TypeKind.Void
     elem.name = ty.name
+    elem.shape = ty.shape
     f.ret_array = elem
     f.ret_array_param = ao_value_param(strview_empty(), ty, span)
     f
@@ -503,15 +547,17 @@ fn ao_any_gone(holder: StrView, l: *AlLocal, span: SrcSpan) -> *Expr
         part = part.part_next
     gone
 
-# The type of field `f` when it is a one-dimensional array of move-only
-# structs, which is no part: a move never takes it out by itself.
+# The type of field `f` when it is an array of move-only structs, which is no
+# part: a move never takes it out by itself.
 fn ao_array_field_ty(lower: *AsyncLower, f: *StructField) -> Option<AoSlotTy>
-    let flat: bool = f.field_type == TypeKind.Array and f.array_shape == null
-    if not flat or f.array_elem_type != TypeKind.Struct
+    if f.field_type != TypeKind.Array
         return None
-    if f.array_elem_type_name.len <= 0 or not ao_move_only(lower, f.array_elem_type_name)
+    let nd: *ArrayShape = f.array_shape
+    let leaf: TypeKind = if nd != null then nd.leaf_type else f.array_elem_type
+    let ty: AoSlotTy = ao_array_ty(f.array_elem_type_name, f.array_size, f.array_shape)
+    if leaf != TypeKind.Struct or ty.name.is_empty() or not ao_move_only(lower, ty.name)
         return None
-    Some(AoSlotTy { name: f.array_elem_type_name, size: f.array_size })
+    Some(ty)
 
 # Drop what is left of `holder`'s slot `l` once a part of it is moved out,
 # in the fields' order: each part that is still there, and each array of
@@ -657,8 +703,9 @@ pub fn ao_load(lower: *AsyncLower, a: *AlFn, l: *AlLocal, span: SrcSpan) -> *Stm
     let s: *Stmt = al_decl(l.name, l.ty, l.type_name, taken, false, a.file, span)
     if l.ty == TypeKind.Array
         s.var_array_size = l.array_size
-        s.var_array_elem_type = TypeKind.Struct
+        s.var_array_elem_type = l.elem
         s.var_array_elem_pointee = TypeKind.Void
+        s.var_array_shape = l.shape
     s
 
 # ---------------------------------------------------------------------------

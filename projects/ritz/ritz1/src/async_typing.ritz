@@ -57,10 +57,12 @@ pub struct AlAwaitEdge
     next: *AlAwaitEdge
 
 # The type a slot holds: the move-only struct or enum `name`, or with
-# `size` > 0 an array `[size]name` of them.
+# `size` > 0 an array of them: `[size]name`, or the `[N][M]..name` of `shape`,
+# whose N `size` is.
 pub struct AoSlotTy
     name: StrView
     size: i32
+    shape: *ArrayShape
 
 # The fns that move a value of type `ty` out of and into a slot (async_slot).
 # `lift` and `refill` are null for an array, which has no parts.
@@ -459,6 +461,8 @@ pub struct AlFn
     renames: *AlRename  # innermost first
     nfors: i32          # awaiting `for`s lowered so far
     nmatches: i32       # `__match_K` scrutinee fields added so far
+    ntuples: i32        # `__tuple$K` locals named so far (async_tuple)
+    awaits: bool        # an async fn whose body holds an `await`
     defers: *AlDefer    # the defers registered so far, innermost first
     errs: i32
     owner: StrView      # the type whose method `f` is; empty for a free fn
@@ -512,6 +516,8 @@ pub fn al_fn_init(lower: *AsyncLower, a: *AlFn, f: *FnDef, sync: i32)
     a.renames = null
     a.nfors = 0
     a.nmatches = 0
+    a.ntuples = 0
+    a.awaits = false
     a.defers = null
     a.errs = 0
     a.owner = strview_empty()
@@ -887,6 +893,75 @@ pub fn al_type_of_decl(l: *AlLocal, s: *Stmt)
             l.ptr_array = al_ptr_array_of_decl(s).unwrap_or(null)
         _ => pass
     l.unsupported = al_holds_none(l)
+
+# `l` is of field `f`'s type, as al_field_of makes a field of it: true;
+# false for a type no declaration in reach names.
+pub fn al_type_of_field(l: *AlLocal, f: *StructField) -> bool
+    if not al_type_of_field_flat(l, f)
+        return false
+    l.tref = f.field_ty
+    true
+
+fn al_type_of_field_flat(l: *AlLocal, f: *StructField) -> bool
+    if f.field_mut_ref or f.field_shared_ref
+        al_set_scalar(l, if f.field_mut_ref then TypeKind.MutRef else TypeKind.Ref)
+        l.type_name = f.field_type_name
+        if f.ptr_array != null
+            l.ptr_array = f.ptr_array
+            l.pointee = TypeKind.Array
+        else if f.field_ref_ptr_pointee != TypeKind.Void
+            l.ref_inner = TypeKind.Ptr
+            l.ref_ptr_to = f.field_ref_ptr_pointee
+        else if f.field_type_name.len > 0
+            l.ref_inner = TypeKind.Struct
+        else if al_prim_name(f.array_elem_type).len > 0
+            l.ref_inner = f.array_elem_type
+        else
+            return false
+        if l.ref_inner != TypeKind.Void
+            l.pointee = l.ref_inner
+        return true
+    let t: TypeKind = f.field_type
+    match t
+        TypeKind.Struct =>
+            if f.field_type_name.len <= 0
+                return false
+            al_set_struct(l, f.field_type_name)
+            return true
+        TypeKind.Array =>
+            al_set_scalar(l, TypeKind.Array)
+            l.array_size = f.array_size
+            l.elem = f.array_elem_type
+            l.elem_pointee = f.array_elem_pointee
+            l.type_name = f.array_elem_type_name
+            l.shape = f.array_shape
+            l.fn_sig = f.elem_fn_sig
+            return true
+        TypeKind.Ptr =>
+            al_set_scalar(l, TypeKind.Ptr)
+            l.pointee = f.ptr_pointee
+            if f.fn_sig != null
+                l.fn_sig = f.fn_sig
+                return true
+            if f.ptr_array != null
+                l.ptr_array = f.ptr_array
+                return true
+            if f.ptr_pointee == TypeKind.Struct
+                l.type_name = f.field_type_name
+                return f.field_type_name.len > 0
+            return al_prim_name(f.ptr_pointee).len > 0
+        TypeKind.PtrPtr =>
+            al_set_scalar(l, TypeKind.PtrPtr)
+            l.pointee = TypeKind.Ptr
+            l.type_name = f.field_type_name
+            l.inner_pointee = f.inner_pointee_type
+            l.inner_ref = f.field_inner_ref
+            return true
+        _ => pass
+    if al_prim_name(t).len == 0
+        return false
+    al_set_scalar(l, t)
+    true
 
 # The first error only, as ritz0 stops at its first.
 pub fn al_refuse(ctx: @&ParseCtx, a: *AlFn, m: @&String, span: SrcSpan)

@@ -92,6 +92,7 @@ import async_bind     # what an arm of a split match keeps
 import async_moves    # which mentions move a slot's value out
 import async_interp   # a print literal's placeholders, parsed before the walks
 import async_names    # a name of its own for each local
+import async_tuple { al_tuple_untyped }
 import boxed_future { build_boxed_futures }
 import async_source   # each async fn as written, for Sema
 
@@ -690,6 +691,8 @@ fn al_rw_stmt(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> *Stmt
                 None => pass
             al_rw_target(lower, a, s, 0)
             s.assign_value = al_rw_expr(lower, a, s.assign_value)
+        StmtKind.TupleDecl =>
+            s.var_init = al_rw_expr(lower, a, s.var_init)
         StmtKind.Return =>
             s.return_value = al_rw_expr(lower, a, s.return_value)
             if a.sync == 0
@@ -1025,6 +1028,12 @@ fn al_mark_walk_expr(a: *AlFn, e: *Expr, reentered: i32)
                 fi = fi.next
         ExprKind.ArrayLit =>
             al_mark_walk_list(a, e.args, reentered)
+        ExprKind.StringLit =>
+            # A print literal's placeholders, parsed by now (async_interp).
+            var ip: *InterpParse = e.interp
+            while ip != null
+                al_mark_walk_expr(a, ip.expr, reentered)
+                ip = ip.next
         _ => pass
 
 fn al_mark_walk_list(a: *AlFn, e: *Expr, reentered: i32)
@@ -1281,6 +1290,12 @@ fn al_hoist_walk(lower: *AsyncLower, a: *AlFn, e: *Expr, under: StrView)
                 while el != null
                     al_hoist_walk(lower, a, el, under)
                     el = el.next
+            ExprKind.StringLit =>
+                # A print literal's placeholders, parsed by now (async_interp).
+                var ip: *InterpParse = e.interp
+                while ip != null
+                    al_hoist_walk(lower, a, ip.expr, under)
+                    ip = ip.next
             _ => pass
 
 # `l && r` / `l || r` whose `r` awaits: `r`, and its awaits,
@@ -2477,7 +2492,7 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
         # open #7578: al_set_ret has no shape for a reference to a `**[N][M]T`.
         diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", fn_display_name(f), "`'s result type in a future")
         return 1
-    al_note_placeholders(lower.ctx, f.body)
+    a.awaits = al_await_in_stmts(f.body).is_some()
     al_name_locals(f)
     var p: *Param = f.params
     while p != null
@@ -2509,6 +2524,10 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     # type.
     if a.untyped != null
         let s: *Stmt = a.untyped
+        if s.var_name.starts_with("$")
+            # A local the parser split a destructured literal into.
+            al_tuple_untyped(lower, a, s.span)
+            return a.errs
         var m: String = string_new()
         m.push_str("cannot infer the type of `")
         m.push_span(Span<u8> { ptr: s.var_name.ptr, len: (s.var_name.len) as i64 })
@@ -2545,6 +2564,7 @@ fn al_prepare(lower: *AsyncLower, g: *AlAsync) -> i32
     a.entry = g
     g.a = a
     diag_enter_fn(lower.ctx, g.f)
+    al_note_placeholders(lower.ctx, g.f.body)
     al_lower_tries(g.f)
     al_analyse(lower, a)
 
@@ -2605,7 +2625,10 @@ fn al_lower_fn(lower: *AsyncLower, g: *AlAsync) -> i32
 # Awaits in a sync fn: polled to completion in place.
 # Answers the errors it reported (a poll source awaited there).
 fn al_sync_fn(lower: *AsyncLower, f: *FnDef, owner: StrView) -> i32
-    if f.body == null or f.type_params != null or al_await_in_stmts(f.body).is_none()
+    if f.body == null or f.type_params != null
+        return 0
+    al_note_placeholders(lower.ctx, f.body)
+    if al_await_in_stmts(f.body).is_none()
         return 0
     var a: AlFn
     al_fn_init(lower, @a, f, 1)

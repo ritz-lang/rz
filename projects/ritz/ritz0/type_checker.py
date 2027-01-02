@@ -500,7 +500,7 @@ class TypeChecker(OperatorTypes, SlotInferMixin, RefChecksMixin, TypeQueriesMixi
 
         elif isinstance(stmt, rast.ReturnStmt):
             if stmt.value:
-                ret_type = self._infer_into(stmt.value, self._ret_slot())
+                ret_type = self._infer_returned(stmt.value, stmt.span)
                 if self.current_fn and self.current_fn.ret_type:
                     if not self._value_fits(stmt.value, ret_type, self.current_fn.ret_type):
                         self._misfit(stmt.value, ret_type, self.current_fn.ret_type,
@@ -644,7 +644,7 @@ class TypeChecker(OperatorTypes, SlotInferMixin, RefChecksMixin, TypeQueriesMixi
 
         elif isinstance(expr, rast.ReturnExpr):
             if expr.value:
-                self._infer_into(expr.value, self._ret_slot())
+                self._infer_returned(expr.value, expr.span)
             return rast.NamedType(expr.span, 'unknown', [])  # the never type
 
         elif isinstance(expr, rast.AssignExpr):

@@ -75,8 +75,10 @@ import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from typing import Iterator, List, Dict, NamedTuple, Set, Optional, Tuple, Union
+import let_rules
 import operator_rules
 import ritz_ast as rast
+from builtin_types import PRIMITIVES
 from const_eval import fold_literal_i64
 from match_place import Matched, place_of, write_reaches
 from monomorph_core import mangle_generic_name
@@ -624,6 +626,11 @@ class AsyncAnalyzer:
             return None
         if isinstance(expr, rast.Cast):
             return expr.target
+        if isinstance(expr, rast.Field) and expr.field.isdigit():
+            held = self._unaliased(self._infer_type(_ungroup(expr.expr)))
+            index = int(expr.field)
+            known = isinstance(held, rast.TupleType) and index < len(held.elements)
+            return held.elements[index] if known else None
         if isinstance(expr, rast.Match) and expr.try_of is not None:
             # A lowered `e?`: e's Ok / Some payload, as the
             # type checker gives `?` (_check_try_op).
@@ -655,6 +662,39 @@ class AsyncAnalyzer:
             return fn.ret_type
         return None
 
+    def _unaliased(self, ty: Optional[rast.Type]) -> Optional[rast.Type]:
+        """`ty`, or what the type alias it names stands for."""
+        aliases = getattr(self.fn_sigs, 'aliases', {})
+        for _ in aliases:
+            if not (isinstance(ty, rast.NamedType) and not ty.args and ty.name in aliases):
+                break
+            ty = aliases[ty.name]
+        return ty
+
+    def _check_destructured(self, let: rast.LetTupleStmt, ty: Optional[rast.Type]) -> None:
+        """Refuse a `let (a, b) = v` whose value, of type `ty`, is no tuple
+        of as many elements as it has names (None: not known here)."""
+        ty = self._unaliased(ty)
+        if ty is None:
+            raise AsyncLoweringError(let_rules.tuple_untyped(self.fn_def.name), let.span)
+        if isinstance(ty, rast.TupleType):
+            if len(ty.elements) != len(let.names):
+                raise AsyncLoweringError(let_rules.tuple_arity(len(ty.elements), len(let.names)), let.span)
+            return
+        named = isinstance(ty, rast.NamedType) and ty.name not in PRIMITIVES
+        raise AsyncLoweringError(
+            let_rules.tuple_pattern_on_struct(ty.name.split('$', 1)[0]) if named else let_rules.NOT_A_TUPLE,
+            let.paren_span or let.span)
+
+    def _move_part(self, let: rast.LetStmt, ty: Optional[rast.Type]) -> None:
+        """A destructured tuple's element moves into its name, as the move
+        checker marks a field that does."""
+        move_only = getattr(self.fn_sigs, 'move_only', None)
+        if ty is not None and move_only is not None and move_only(ty):
+            let.value.moves_field = True
+            self.fn_def.field_moves = (getattr(self.fn_def, 'field_moves', None) or set()) | {
+                field_path(let.value)}
+
     def _operator_result(self, expr: rast.Expr) -> Optional[rast.Type]:
         """`a * b`'s type when `a` is a struct (§7.13): what its `mul` returns. An
         imported body keeps the operator, this module's own has the call it means."""
@@ -678,6 +718,7 @@ class AsyncAnalyzer:
         if not fn_def.is_async:
             raise ValueError(f"Function {fn_def.name} is not async")
 
+        self.fn_def = fn_def
         self.await_points = []
         self.current_locals = {}
         self.await_index = 0
@@ -699,6 +740,8 @@ class AsyncAnalyzer:
         poll_locals = self._poll_locals(fn_def.body) if self.await_points else set()
         if self.await_points:
             for name, span in self.untyped:
+                if name.startswith(TUPLE_LOCAL):
+                    raise AsyncLoweringError(let_rules.tuple_untyped(fn_def.name), span)
                 if name not in poll_locals:
                     raise UntypedAsyncLocal(fn_def.name, name, span)
 
@@ -747,7 +790,10 @@ class AsyncAnalyzer:
                     # own, which only a field outlives.
                     crosses = stmt.value is not None and _lowered(stmt.value, deferred)
                     if not crosses:
-                        crosses = _crosses_after(stmt.name, block.stmts[i + 1:], block.expr, deferred)
+                        # A tuple's `_` element is read nowhere, and drops
+                        # where the named ones do.
+                        crosses = (getattr(stmt, 'unnamed_part', False)
+                                   or _crosses_after(stmt.name, block.stmts[i + 1:], block.expr, deferred))
                     record(stmt.name, reentered, crosses)
                 walk_node(stmt, reentered, deferred if _lowered(stmt, deferred) else None)
                 if isinstance(stmt, rast.DeferStmt) and deferred is not None:
@@ -818,6 +864,11 @@ class AsyncAnalyzer:
             local_type = stmt.type
             if local_type is None and stmt.value is not None:
                 local_type = self._infer_type(stmt.value)
+            destructures = getattr(stmt, 'destructures', None)
+            if destructures is not None:
+                self._check_destructured(destructures, local_type)
+            if getattr(stmt, 'tuple_part', False):
+                self._move_part(stmt, local_type)
             if local_type is None:
                 self.untyped.append((stmt.name, stmt.span))
             if stmt.value:
@@ -904,9 +955,10 @@ class AsyncAnalyzer:
                     self._analyze_expr(f[1])
                 else:
                     self._analyze_expr(f.value)
-        elif isinstance(expr, rast.ArrayLit):
-            for elem in expr.elements:
-                self._analyze_expr(elem)
+        else:
+            # A literal's elements, a string's placeholders: each in order.
+            for child in _child_nodes(expr):
+                self._analyze_expr(child)
 
 
 @dataclass
@@ -3422,6 +3474,64 @@ def lower_try_ops(fn_def: rast.FnDef, retype=None) -> rast.FnDef:
     return out
 
 
+# The local a destructured tuple is kept in, and the name its `_` elements take.
+TUPLE_LOCAL = '__tuple$'
+
+
+def lower_tuple_lets(fn_def: rast.FnDef) -> rast.FnDef:
+    """`fn_def` with each `let (a, _, b) = v` in an awaiting body a `let` of
+    the tuple and one per element:
+
+        let __tuple$K = v
+        let a = __tuple$K.0
+        let __tuple$K$1 = __tuple$K.1
+        let b = __tuple$K.2
+
+    so each name is a local like any other, which the future holds across an
+    `await`.  A `_` element has a name too: it drops where the others do.  A
+    tuple literal needs no local of its own: each name takes its element."""
+    if fn_def.body is None or not _has_await(fn_def.body):
+        return fn_def
+    count = 0
+
+    def split(let: rast.LetTupleStmt) -> List[rast.Stmt]:
+        nonlocal count
+        held = f"{TUPLE_LOCAL}{count}"
+        count += 1
+        literal = _ungroup(let.value)
+        elements = (literal.elements if isinstance(literal, rast.TupleLit)
+                    and len(literal.elements) == len(let.names) else None)
+        out: List[rast.Stmt] = []
+        if elements is None:
+            whole = rast.LetStmt(span=let.span, name=held, type=None, value=let.value)
+            whole.destructures = let
+            out.append(whole)
+        for i, name in enumerate(let.names):
+            span = let.span
+            if elements is None:
+                span = let.name_spans[i] if i < len(let.name_spans) else span
+                value = rast.Field(span=span, expr=rast.Ident(span=span, name=held), field=str(i))
+            else:
+                value = elements[i]
+            unnamed = name == DISCARD
+            part = rast.LetStmt(span=span, name=f"{held}${i}" if unnamed else name, type=None, value=value)
+            part.tuple_part = elements is None
+            part.unnamed_part = unnamed
+            out.append(part)
+        return out
+
+    def walk(node) -> None:
+        if isinstance(node, rast.Block):
+            node.stmts = [s for stmt in node.stmts
+                          for s in (split(stmt) if isinstance(stmt, rast.LetTupleStmt) else (stmt,))]
+        for child in _child_nodes(node):
+            walk(child)
+
+    # lower_try_ops copied every node of the body, so it is this fn's to change.
+    walk(fn_def.body)
+    return fn_def
+
+
 def analyze_for_lowering(fn_def: rast.FnDef, async_functions: Optional[Set[str]] = None,
                          fn_sigs: Optional[Dict[str, rast.FnDef]] = None) -> AsyncFnAnalysis:
     """An async fn or async method analysed for `generate_from`: its `?`
@@ -3430,8 +3540,8 @@ def analyze_for_lowering(fn_def: rast.FnDef, async_functions: Optional[Set[str]]
 
     Raises UntypedAsyncLocal for an untyped local it cannot type.
     """
-    return analyze_async_function(lower_try_ops(fn_def, getattr(fn_sigs, 'retype', None)),
-                                  fn_sigs, async_functions)
+    lowered = lower_tuple_lets(lower_try_ops(fn_def, getattr(fn_sigs, 'retype', None)))
+    return analyze_async_function(lowered, fn_sigs, async_functions)
 
 
 def generate_from(analysis: AsyncFnAnalysis, async_functions: Optional[Set[str]] = None,

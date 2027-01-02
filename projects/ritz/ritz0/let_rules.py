@@ -61,6 +61,11 @@ def another_struct_return(declared: str, actual: str) -> str:
     return f"the fn is declared `-> {declared}` but its return value is a `{actual}`"
 
 
+VALUE_RETURNED_BY_PROCEDURE = (
+    "`return <value>` in a fn with no return type: declare it (`-> T`), "
+    "or return a call with no value")
+
+
 def another_struct_assign(name: str, declared: str, actual: str) -> str:
     """`name = <a struct of type actual>` into a `declared` local (AGAST #3294)."""
     return f"`{name}` is declared `{declared}` but the value assigned is a `{actual}`"
@@ -90,3 +95,17 @@ def tuple_pattern_on_struct(struct: str) -> str:
     struct's name without type arguments.
     """
     return f"`{struct}` is a struct, not a tuple: read its fields"
+
+
+def tuple_arity(elements: int, names: int) -> str:
+    """`let (a, b) = v` with another number of names than `v` has elements."""
+    return f"Tuple destructuring mismatch: expected {elements} elements, got {names} names"
+
+
+NOT_A_TUPLE = "`let (..) = ..` destructures a tuple, and this value is not one"
+
+
+def tuple_untyped(fn_name: str) -> str:
+    """`let (a, b) = v` in an async fn that awaits, which can't tell v's type."""
+    return (f"cannot infer the type of the tuple `let (..) = ..` destructures, which `{fn_name}`'s future "
+            f"holds across an `await`: bind it to a typed local first (`let t: (A, B) = ..`)")

@@ -1534,6 +1534,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return rast.NamedType(expr.span, future_type_name(symbol))
         if isinstance(expr, EMITTER_READS):
             return self._typed_type(expr)
+        if isinstance(expr, rast.Await):
+            # An ordinary fn's: an async fn's is a field read by now.
+            return self.typed.awaited(expr, within=self.current_fn_def)
         if isinstance(expr, rast.Ident):
             # Look up existing type; a local shadows a const of the same name.
             if expr.name in self.ritz_types:
@@ -3631,8 +3634,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return made
 
     def _part_of_type(self, ty: Optional[rast.Type], name: str) -> Optional[rast.Type]:
-        """The type of field `name` of the struct `ty`, or None."""
+        """The type of field `name` of the struct `ty`, or of element `name`
+        of the tuple `ty`; None if it has none."""
         ty = self.move_types.resolve(ty)
+        if isinstance(ty, rast.TupleType):
+            index = int(name) if name.isdigit() else len(ty.elements)
+            return ty.elements[index] if index < len(ty.elements) else None
         if not isinstance(ty, rast.NamedType):
             return None
         return dict(self.move_types.struct_fields(ty)).get(name)

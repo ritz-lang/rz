@@ -380,6 +380,10 @@ class TestUnitIsOneType:
 
     def test_unit_fn_tail_is_a_void_call(self):
         assert types(self.G + "fn f() -> ()\n    g()\n") == []
+        # And gives no value, `()` written out included.
+        for value in ("    return ()\n", "    match 1\n        1 => return ()\n        _ => return\n"):
+            said = types("fn f() -> ()\n" + value)
+            assert any("`return <value>` in a fn with no return type" in e for e in said), (value, said)
 
     def test_unit_still_differs_from_i32(self):
         src = "fn f(k: i32) -> i32\n    match k\n        1 => 3\n        _ => ()\n"

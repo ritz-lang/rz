@@ -184,8 +184,43 @@ pub fn main() -> i32
 #   eprint_scalars: eprint writes stderr only
 #   interleaved:    print and eprint keep their streams
 #   eprint_plain:   a plain eprint takes a c"..." too
+#   awaits:         an await in a placeholder, in a sync fn and in an async one,
+#                   where it is pending and the placeholders keep their order
 #   strview:        a StrView placeholder prints len bytes, not to a NUL
+AWAITS = """\
+var g_polls: i32 = 0
+
+fn ready() -> Option<i32>
+    g_polls += 1
+    if g_polls % 3 != 0
+        return None
+    Some(g_polls)
+
+async fn slow() -> i32
+    await ready()
+
+async fn add(a: i32, b: i32) -> i32
+    a + b
+
+async fn go() -> i32
+    var total: i32 = 1
+    for i in 0..2
+        print("{total} {await slow()} {total + 1}\\n")
+        total += 1
+    eprint("{if total > 2 then await slow() else 0}\\n")
+    total
+
+fn main() -> i32
+    print("{await add(1, 2)}\\n")
+    var f = go()
+    var pending: i32 = 0
+    while not future_poll(@&f)
+        pending += 1
+    pending - 6
+"""
+
 PARITY = {
+    "awaits": (AWAITS, b"3\n1 3 2\n2 6 3\n", b"9\n"),
     "eprint_scalars": (
         EPRINT_SCALARS,
         b"",

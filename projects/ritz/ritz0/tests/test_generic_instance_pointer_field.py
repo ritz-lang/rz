@@ -94,6 +94,96 @@ _RUN = _HEAD + """fn main() -> i32
 RUNS = {
     "let_and_arg": (_RUN + "    let q: *Point = w.ptr\n    let r: *Point = p.a\n    let h: *Point = u.home\n"
                     "    take_point(q) + take_point(r) + take_point(w.ptr) + take_point(p.a) - 28 + take_byte(u.ptr) + take_point(h) - 7\n", 5),
+    # A `T` field lent, read through and passed on, at an array of arrays, at
+    # pointers to pointers and at a pointer to a pointer to an array.
+    "lends_its_t": ("""\
+struct Point
+    x: i32
+
+struct Head<T>
+    n: i32
+    result: T
+
+struct At<T>
+    at: *T
+
+fn read<T>(p: *T) -> T
+    *p
+
+fn size<T>(p: *T) -> i32
+    sizeof(T) as i32
+
+fn passes_on<T>(p: *T) -> i32
+    let q: *T = p
+    size<T>(p) + size<T>(q)
+
+fn through<T>(a: @At<T>) -> i32
+    size<T>(a.at)
+
+fn by_ref<T>(p: @T) -> T
+    *p
+
+fn take<T>(head: *Head<T>) -> T
+    let r: T = read<T>(@(*head).result)
+    r
+
+fn take_cast<T>(head: *Head<T>) -> T
+    let r: T = read<T>(@head.result as *T)
+    r
+
+fn lent<T>(head: @&Head<T>) -> T
+    by_ref<T>(@head.result)
+
+fn put<T>(head: @&Head<T>, v: T)
+    let slot: @&T = @&head.result
+    *slot = v
+
+fn same<T>(v: T) -> T
+    let w: T = v
+    w
+
+fn main() -> i32
+    let plane: [2][3]u8 = [ [1, 2, 3], [4, 5, 6] ]
+    var h: Head<[2][3]u8> = Head<[2][3]u8> { n: 1, result: plane }
+    let a = take<[2][3]u8>(@&h)
+    let b = take_cast<[2][3]u8>(@&h)
+    let c = lent<[2][3]u8>(@&h)
+    if a[1][2] != 6 or b[1][0] != 4 or c[0][2] != 3
+        return 1
+    let held: At<[2][3]u8> = At<[2][3]u8> { at: @&h.result }
+    if size<[2][3]u8>(@h.result) != 6 or passes_on<[2][3]u8>(@h.result) != 12 or through<[2][3]u8>(@held) != 6
+        return 2
+    put<[2][3]u8>(@&h, [ [7, 7, 7], [7, 7, 9] ])
+    if h.result[1][2] != 9
+        return 3
+    var n: u8 = 5
+    var p: *u8 = @&n
+    var g: Head<**u8> = Head<**u8> { n: 1, result: @&p }
+    let d = take<**u8>(@&g)
+    let e = take_cast<**u8>(@&g)
+    let f = lent<**u8>(@&g)
+    if **d + **e + **f + **g.result + **same<**u8>(@&p) != 25
+        return 4
+    var m: u8 = 8
+    var q: *u8 = @&m
+    put<**u8>(@&g, @&q)
+    if **g.result != 8
+        return 5
+    var pt: Point = Point { x: 4 }
+    var pp: *Point = @&pt
+    var ppp: **Point = @&pp
+    var s: Head<***Point> = Head<***Point> { n: 1, result: @&ppp }
+    let i = take<***Point>(@&s)
+    if (***i).x + (**same<**Point>(ppp)).x != 8
+        return 6
+    var xs: [3]i32 = [1, 2, 3]
+    var px: *[3]i32 = @&xs
+    var k: Head<**[3]i32> = Head<**[3]i32> { n: 1, result: @&px }
+    let j = take<**[3]i32>(@&k)
+    if (**j)[2] != 3
+        return 7
+    0
+""", 0),
     "assign": (_RUN + "    var s: *Point = null\n    s = w.ptr\n    let x: i32 = s.x\n"
                "    s = p.a\n    var c: *u8 = null\n    c = u.ptr\n    x + s.y + *c as i32\n", 21),
 }

@@ -145,6 +145,22 @@ ROWS = {
         "fn size_of<T>() -> i64\n    sizeof(T)\n\n"
         "fn main() -> i32\n"
         "    (size_of<()>() + 6) as i32\n", 6),
+    # `-> ()` and `-> void` declare no result, as leaving the arrow out does:
+    # the body needs no value, and may `return`, end in one or call another.
+    "procedure": (
+        "trait Run\n    fn run(self: @Self) -> ()\n\n"
+        "struct A\n    n: i32\n\n"
+        "impl Run for A\n    fn run(self: @A) -> ()\n        g_n += self.n\n\n"
+        "var g_n: i32 = 0\n\n"
+        "fn nothing() -> ()\n    pass\n\n"
+        "fn void_one() -> void\n    pass\n\n"
+        "fn stops(n: i32) -> ()\n    if n > 0\n        return\n    g_n += 100\n\n"
+        "fn tail() -> ()\n    return nothing()\n\n"
+        "fn takes(f: fn() -> ())\n    f()\n\n"
+        "async fn later() -> ()\n    g_n += 2\n\n"
+        "async fn later_void() -> void\n    await later()\n\n"
+        "fn main() -> i32\n    nothing()\n    void_one()\n    stops(1)\n    tail()\n    takes(nothing)\n"
+        "    let a = A { n: 4 }\n    a.run()\n    await later_void()\n    g_n\n", 6),
 }
 
 

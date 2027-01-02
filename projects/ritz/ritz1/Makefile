@@ -85,6 +85,7 @@ SOURCES = \
 	async_names \
 	async_typing \
 	async_await \
+	async_tuple \
 	async_analysis \
 	async_slot \
 	async_bind \

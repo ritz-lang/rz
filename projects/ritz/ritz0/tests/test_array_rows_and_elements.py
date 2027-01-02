@@ -59,6 +59,9 @@ struct Carrier
 struct Wrap<T>
     p: *T
 
+struct Lend<T>
+    r: @T
+
 enum Shade
     Light
     Dark(i32)
@@ -99,6 +102,9 @@ fn through<T>(p: *T) -> *T
     let w: Wrap<T> = Wrap<T> { p: p }
     let q: *T = w.p
     q
+
+fn twice<T>(p: **T) -> **T
+    p
 
 fn first<T>(a: T, b: T) -> T
     a
@@ -223,6 +229,25 @@ PLANE_FIELD = {
     "a_row_copied": (_main(GRID, "let h: Plane = Plane { pl: @g }", "let r = h.pl[1]", "r[0]"), 3),
     "a_row_lent": (_main(GRID, "let h: Plane = Plane { pl: @g }", "let r: @[2]i32 = @h.pl[1]", "r[1]"), 4),
     "the_plane_copied": (_main(GRID, "let h: Plane = Plane { pl: @g }", "let c = *h.pl", "c[1][0]"), 3),
+}
+
+FLOAT_CUBE = "var g: [2][2][2]f64 = [ [ [1.0, 2.0], [3.0, 4.0] ], [ [5.0, 6.0], [7.0, 8.0] ] ]"
+FLOAT_PLANE = "let p: *[2][2]f64 = @&g[0]"
+
+# A generic's pointer to its `T`, at a `T` that is a plane: its shape and its
+# type as written say the same.
+PLANE_ARGUMENT = {
+    "returned": (_main(FLOAT_CUBE, FLOAT_PLANE, "(*through<[2][2]f64>(p))[1][0] as i32"), 3),
+    "returned_and_stepped": (_main(FLOAT_CUBE, FLOAT_PLANE, "(*(through<[2][2]f64>(p) + 1))[1][0] as i32"), 7),
+    "returned_and_copied": (_main(FLOAT_CUBE, FLOAT_PLANE, "let c = *(through<[2][2]f64>(p) + 1)",
+                                  "c[0][1] as i32"), 6),
+    "returned_twice_pointed": (_main(FLOAT_CUBE, FLOAT_PLANE, "(**twice<[2][2]f64>(@p))[1][1] as i32"), 4),
+    "a_field_stepped": (_main(FLOAT_CUBE, FLOAT_PLANE, "let w: Wrap<[2][2]f64> = Wrap<[2][2]f64> { p: p }",
+                              "(*(w.p + 1))[1][0] as i32"), 7),
+    "a_lent_field": (_main(FLOAT_CUBE, "let w: Lend<[2][2]f64> = Lend<[2][2]f64> { r: @g[1] }",
+                           "w.r[1][0] as i32"), 7),
+    "of_references": (_main("let x: f64 = 7.0", "let a: [2][1]@f64 = [ [@x], [@x] ]",
+                            "*(*through<[2][1]@f64>(@a))[1][0] as i32"), 7),
 }
 
 
@@ -394,7 +419,8 @@ RUNS = {
     f"{table}.{name}": row
     for table, rows in {
         "array_ref": ARRAY_REF_RUNS, "initializer": INITIALIZER_ROWS, "if": IF_ROWS, "stepped": STEPPED,
-        "plane_field": PLANE_FIELD, "ref_element": REF_ELEMENTS, "pointed": POINTED, "untyped": UNTYPED,
+        "plane_field": PLANE_FIELD, "plane_argument": PLANE_ARGUMENT,
+        "ref_element": REF_ELEMENTS, "pointed": POINTED, "untyped": UNTYPED,
         "enum_let": ENUM_LETS, "unwrap": UNWRAPS,
     }.items()
     for name, row in rows.items()

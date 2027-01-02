@@ -1,0 +1,135 @@
+# async_tuple.ritz - `let (a, b) = v` in an async fn
+#
+# Every local of an async fn that awaits is a field of its future.  A
+# destructure's names are made locals like any other before the fn's locals
+# are collected, each a field of the tuple it is taken from:
+#
+#     let (a, _, b) = v   ->   let __tuple$K = v
+#                              let a = __tuple$K.0
+#                              let __tuple$K$1 = __tuple$K.1
+#                              let b = __tuple$K.2
+#
+# A `_` element has a name too, so that it is dropped where the others are.
+# In a body with no await, and in an ordinary fn that awaits, the destructure
+# stays and its names are only typed: `await a.step()` reads `a`'s type.
+# ritz0's twin is async_transform_v2.lower_tuple_lets.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_empty }
+
+import ast
+import ast_type_syntax { tuple_decl_arity }
+import async_ast
+import async_await { al_infer, al_tuple_named }
+import async_typing
+import compile_arena
+import diag { fn_display_name }
+
+# The name that element `i` of the destructure `s` is bound to, and where.
+fn al_tuple_name(s: *Stmt, i: i32) -> TupleName
+    if i == 0
+        return TupleName { name: s.var_name, span: s.name_span, next: null }
+    if i == 1
+        return TupleName { name: s.assign_target, span: s.name2_span, next: null }
+    var more: *TupleName = s.tuple_more
+    for _ in 2..i
+        more = more.next
+    *more
+
+fn al_untyped_let(name: StrView, init: *Expr, span: SrcSpan) -> *Stmt
+    let s: *Stmt = al_decl(name, TypeKind.I64, strview_empty(), init, true, strview_empty(), span)
+    s.var_declared_type = TypeKind.Void
+    s
+
+# `f`'s future can't be laid out: the type of a tuple destructured at `at` is
+# not known.
+pub fn al_tuple_untyped(lower: *AsyncLower, a: *AlFn, at: SrcSpan)
+    var m: String = string_new()
+    let owner: StrView = fn_display_name(a.f)
+    format_into(@&m, "cannot infer the type of the tuple `let (..) = ..` destructures, which ")
+    format_into(@&m, "`{owner}`'s future holds across an `await`: ")
+    format_into(@&m, "bind it to a typed local first (`let t: (A, B) = ..`)")
+    al_refuse(lower.ctx, a, @&m, at)
+
+# The tuple the destructure `s` takes apart; None once it is refused.
+fn al_split_source(lower: *AsyncLower, a: *AlFn, s: *Stmt) -> Option<*StructDef>
+    var held: AlLocal
+    if not al_infer(lower, a, s.var_init, @&held)
+        al_tuple_untyped(lower, a, s.span)
+        return None
+    match al_tuple_named(lower.module, held.type_name)
+        Some(tuple) => return Some(tuple)
+        None => pass
+    var m: String = string_new()
+    if held.ty == TypeKind.Struct
+        let name: StrView = held.type_name.take(held.type_name.find_byte('$'))
+        format_into(@&m, "`{name}` is a struct, not a tuple: read its fields")
+    else
+        m.push_str("`let (..) = ..` destructures a tuple, and this value is not one")
+    al_refuse(lower.ctx, a, @&m, s.paren_span)
+    None
+
+fn al_field_count(st: *StructDef) -> i32
+    var n: i32 = 0
+    var f: *StructField = st.fields
+    while f != null
+        n += 1
+        f = f.next
+    n
+
+# Split the destructure `s` of an awaiting body, in place, into a `let` of
+# its tuple and one for each element; refused if its value is no such tuple.
+fn al_split_tuple(lower: *AsyncLower, a: *AlFn, s: *Stmt)
+    let tuple: *StructDef = match al_split_source(lower, a, s)
+        Some(found) => found
+        None => return
+    let names: i32 = tuple_decl_arity(s)
+    let elements: i32 = al_field_count(tuple)
+    if names != elements
+        var m: String = string_new()
+        format_into(@&m, "Tuple destructuring mismatch: expected {elements} elements, ")
+        format_into(@&m, "got {names} names")
+        al_refuse(lower.ctx, a, @&m, s.span)
+        return
+    let held: StrView = al_numbered("__tuple$", a.ntuples)
+    a.ntuples += 1
+    let whole: *Stmt = al_untyped_let(held, s.var_init, s.span)
+    var last: *Stmt = whole
+    for i in 0..names
+        let bound: TupleName = al_tuple_name(s, i)
+        let unnamed: StrView = compile_join2(held, al_numbered("$", i))
+        let name: StrView = if bound.name.eq("_") then unnamed else bound.name
+        let element: *Expr = al_expr(ExprKind.Member, bound.span)
+        element.left = al_ident(held, bound.span)
+        element.ident = al_numbered("", i)
+        last.next = al_untyped_let(name, element, bound.span)
+        last = last.next
+    last.next = s.next
+    *s = *whole
+
+# The names of a destructure that stays, as locals of their elements' types.
+fn al_type_tuple_names(lower: *AsyncLower, a: *AlFn, s: *Stmt)
+    var held: AlLocal
+    if not al_infer(lower, a, s.var_init, @&held)
+        return
+    let tuple: *StructDef = match al_tuple_named(lower.module, held.type_name)
+        Some(found) => found
+        None => return
+    var f: *StructField = tuple.fields
+    for i in 0..tuple_decl_arity(s)
+        if f == null
+            return
+        var element: AlLocal
+        if al_type_of_field(@&element, f)
+            let bound: TupleName = al_tuple_name(s, i)
+            al_copy_type(al_local(a, bound.name, bound.span), @&element)
+        f = f.next
+
+# The analysis is at the destructure `s`: after this `s` is the `let` of its
+# tuple when the body awaits, and else unchanged.
+pub fn al_an_tuple(lower: *AsyncLower, a: *AlFn, s: *Stmt)
+    if a.awaits
+        al_split_tuple(lower, a, s)
+    else
+        al_type_tuple_names(lower, a, s)
