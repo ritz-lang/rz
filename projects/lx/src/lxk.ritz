@@ -8117,10 +8117,9 @@ fn grow_stack(va: u64) -> bool
     if va < STACK_LO or va >= EXEC_STACK_LO
         return false
     let page: u64 = va & PTE_ADDR
-    if page_present(read_cr3(), page) or not map_user_range(page, PAGE)
+    if page_present(read_cr3(), page)
         return false
-    restrict_leaves(page, page + PAGE, vm_prots().prot_at(page).unwrap_or(PROT_READ | PROT_WRITE))
-    true
+    back_zeroed(page, vm_prots().prot_at(page).unwrap_or(PROT_READ | PROT_WRITE))
 
 # What touching a page of a private anonymous mapping for the first time
 # did. The address space is overcommitted, so the page may find no memory.
@@ -8143,10 +8142,7 @@ fn first_touch(va: u64, wait: DiskWait) -> Touch
     let prot: u64 = match vm_prots().first_touch(page)
         Some(p) => p
         None => return Touch.NotLazy
-    if not map_user_range(page, PAGE) or not clear_mapping(page, PAGE, false)
-        return Touch.NoMemory
-    restrict_leaves(page, page + PAGE, prot)
-    Touch.Backed
+    if back_zeroed(page, prot) then Touch.Backed else Touch.NoMemory
 
 # Read absent image page `page` from the image's files (lib.imagemap), and
 # the absent pages of its fault-around window with it. NotLazy under
@@ -8201,7 +8197,6 @@ var g_miss_waits: bool
 # Fill image page `page` and the absent pages of its window from `run`. What
 # became of `page`; g_miss names the read it waits for, if any.
 fn fill_window(run: @&FileRun, page: u64) -> Touch
-    defer flush_shoot()
     let map: @ImageMap = vm_image()
     let window: Span64 = map.around(page)
     let cr3: u64 = read_cr3()
@@ -8272,27 +8267,21 @@ fn end_fault_wait(slot: i64)
         sleep_to(slot, 0)
     drop_file_call(slot)
 
-# Fill absent image page `page` under its protection. The caller flushes the
-# shootdown.
+# Fill absent image page `page` under its protection.
 fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
-    let prot: u64 = match vm_prots().first_touch(page)
-        Some(p) => p
-        None => return Touch.NotLazy
-    let filled: Touch = fill_image_page(cr3, run, map, page)
-    match filled
-        Touch.Backed => restrict_leaf(cr3, page, prot)
-        Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => pass
-    filled
+    match vm_prots().first_touch(page)
+        Some(prot) => fill_image_page(cr3, run, map, page, prot)
+        None => Touch.NotLazy
 
-# Fill image page `page`: one load's whole page of its file, from the page
+# Fill image page `page` under `prot`: one load's whole page of its file, from the page
 # cache when that may hold the file; else a private page with each load's
 # part of it.
-fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
+fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64, prot: u64) -> Touch
     match whole_part(map, page)
         Some(part) =>
             let file: ImageFile = map.file(part.file)
             let keep: Option<u64> = if file.kept then Some(file.cache_as) else None
-            return match place_file_page(cr3, run, file.host, keep, @page_load(page, @part))
+            return match place_file_page(cr3, run, file.host, keep, @page_load(page, @part, prot))
                 Mapped => Touch.Backed
                 NoMemory => Touch.NoMemory
                 Unread => Touch.Unread
@@ -8300,21 +8289,21 @@ fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
     for i in 0..IMAGE_LOADS
         match map.part(i, page)
             Some(part) =>
-                let placed: Touch = fill_private_part(cr3, run, map, page, @part)
+                let placed: Touch = fill_private_part(cr3, run, map, @page_load(page, @part, prot), part.file)
                 match placed
                     Touch.Backed => pass
                     Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => return placed
             None => pass
     Touch.Backed
 
-# Read one load's part of image page `page` into its private page, which
+# Read `page`, one load's part of an image page, into its private page, which
 # goes again when the file does not read.
-fn fill_private_part(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64, part: @PagePart) -> Touch
-    match place_private(cr3, run, map.file(part.file).host, @page_load(page, part))
+fn fill_private_part(cr3: u64, run: @&FileRun, map: @ImageMap, page: @PageLoad, file: i64) -> Touch
+    match place_private(cr3, run, map.file(file).host, page)
         Mapped => Touch.Backed
         NoMemory => Touch.NoMemory
         Unread =>
-            unmap_pages(AnonRange { start: page, end: page + PAGE })
+            unmap_pages(AnonRange { start: page.va, end: page.va + PAGE })
             Touch.Unread
 
 # The part of page `page` that is one load's whole page of its file.
@@ -8322,8 +8311,8 @@ fn whole_part(map: @ImageMap, page: u64) -> Option<PagePart>
     let load: i64 = map.sole_whole(page)?
     map.part(load, page)
 
-fn page_load(page: u64, part: @PagePart) -> PageLoad
-    PageLoad { va: page, lo: part.lo, hi: part.hi, at: part.at, end: part.end }
+fn page_load(page: u64, part: @PagePart, prot: u64) -> PageLoad
+    PageLoad { va: page, lo: part.lo, hi: part.hi, at: part.at, end: part.end, prot: prot }
 
 # Linux's stack_guard_gap: how near a growing mapping may come to one with
 # access below it.
@@ -8389,7 +8378,13 @@ fn ensure_table(parent: u64, slot: i64) -> u64
     child
 
 fn map_leaf(cr3: u64, va: u64, gpa: u64, user: bool) -> bool
-    if (va & (PAGE - 1)) != 0 or (gpa & (PAGE - 1)) != 0
+    write_leaf(cr3, va, (gpa & PTE_ADDR) | (if user then LEAF_USER else LEAF_SUP), user)
+
+# Map `va` by the whole leaf `raw`. Where nothing was mapped no vCPU's TLB
+# holds the page, so a leaf written with its final access needs no shootdown.
+fn write_leaf(cr3: u64, va: u64, raw: u64, user: bool) -> bool
+    let gpa: u64 = raw & PTE_ADDR
+    if (va & (PAGE - 1)) != 0
         return false
     var table: u64 = cr3 & PTE_ADDR
     let shifts: [3]u64 = [39, 30, 21]
@@ -8401,10 +8396,9 @@ fn map_leaf(cr3: u64, va: u64, gpa: u64, user: bool) -> bool
         s += 1
     if user and (cr3 & PTE_ADDR) != PT_GPA and not in_arena(table)
         return false
-    let flags: u64 = if user then LEAF_USER else LEAF_SUP
     let slot: i64 = va_slot(va, 12)
     let old: u64 = pte_load(table, slot)
-    pte_store(table, slot, (gpa & PTE_ADDR) | flags)
+    pte_store(table, slot, raw)
     if user
         let idx: i64 = ref_slot(gpa)
         if idx >= 0
@@ -8432,17 +8426,43 @@ fn map_identity(start: u64, bytes: u64, first: u64, last: u64) -> bool
 fn map_private(cr3: u64, first: u64, last: u64) -> bool
     var p: u64 = first
     loop
-        let page: u64 = alloc_cow()
-        if page == 0
-            return false
-        if not map_leaf(cr3, p, page, true)
-            free_cow(page)
+        if not map_zeroed(cr3, p, PROT_ALL)
             return false
         if p == last
             return true
         if p > U64_MAX - PAGE
             return false
         p += PAGE
+
+# Every access: what a leaf allows until an mprotect narrows it.
+const PROT_ALL: u64 = PROT_READ | PROT_WRITE | PROT_EXEC
+
+# A private leaf for frame `gpa` with the access `prot` allows.
+fn private_leaf(gpa: u64, prot: u64) -> u64
+    pte_protect(pte_private(gpa), prot)
+
+# Map a zeroed page of the copy pool at `va` under `prot`. False when the
+# pool or the arena is spent.
+fn map_zeroed(cr3: u64, va: u64, prot: u64) -> bool
+    let page: u64 = alloc_cow()
+    if page == 0
+        return false
+    if not write_leaf(cr3, va, private_leaf(page, prot), true)
+        free_cow(page)
+        return false
+    true
+
+# Back absent page `page` with zeros under `prot`. False when no page is left.
+fn back_zeroed(page: u64, prot: u64) -> bool
+    let cr3: u64 = read_cr3()
+    if cr3 != PT_GPA or not g_plan.is_user_memory(page)
+        return map_zeroed(cr3, page, prot)
+    # The first program's low pages are their own frames, where an earlier
+    # mapping may have left its bytes.
+    if not map_user_range(page, PAGE) or not clear_mapping(page, PAGE, false)
+        return false
+    restrict_leaves(page, page + PAGE, prot)
+    true
 
 fn page_present(cr3: u64, va: u64) -> bool
     match find_leaf(cr3, va)
@@ -12395,8 +12415,8 @@ fn path_is(n: i64, text: StrView) -> bool
 
 # The private page that backs `va`: the one already mapped when an earlier
 # load shares this page, a copy of it when that one is the page cache's,
-# else a fresh zeroed one. 0 when the pool or the arena is spent.
-fn private_page(cr3: u64, va: u64) -> u64
+# else a fresh zeroed one, under `prot`. 0 when the pool or the arena is spent.
+fn private_page(cr3: u64, va: u64, prot: u64) -> u64
     var from: u64 = 0
     match find_leaf(cr3, va)
         Some(leaf) =>
@@ -12410,7 +12430,7 @@ fn private_page(cr3: u64, va: u64) -> u64
         return 0
     if from != 0
         copy_page(page, from)
-    if not map_leaf(cr3, va, page, true)
+    if not write_leaf(cr3, va, private_leaf(page, prot), true)
         free_cow(page)
         return 0
     page
@@ -12437,7 +12457,7 @@ fn place_seg_fd(
         let hi: u64 = if p + PAGE < file_end then p + PAGE else file_end
         let at: u64 = offset + (lo - vaddr)
         let whole: bool = aligned and lo == p and hi == p + PAGE and not page_present(cr3, p)
-        let page = PageLoad { va: p, lo: lo, hi: hi, at: at, end: offset + filesz }
+        let page = PageLoad { va: p, lo: lo, hi: hi, at: at, end: offset + filesz, prot: PROT_ALL }
         let placed: Placed = if whole
             place_file_page(cr3, @&run, program.fd, program.cache_as, @page)
         else
@@ -12452,13 +12472,15 @@ fn place_seg_fd(
         p += PAGE
 
 # One page of a load: user page `va`, whose bytes from `lo` to `hi` are the
-# file's from byte `at`, in a load whose file bytes end at byte `end`.
+# file's from byte `at`, in a load whose file bytes end at byte `end`. It is
+# mapped with the access `prot` allows.
 struct PageLoad
     va: u64
     lo: u64
     hi: u64
     at: u64
     end: u64
+    prot: u64
 
 # Place `page` in a private page, read through `run`: Mapped, NoMemory when
 # the pool is spent, or Unread when the file does not read, the page mapped
@@ -12466,7 +12488,7 @@ struct PageLoad
 fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
     if misses(run, fd, page)
         return Placed.Unread
-    let gpa: u64 = private_page(cr3, page.va)
+    let gpa: u64 = private_page(cr3, page.va, page.prot)
     if gpa == 0
         return Placed.NoMemory
     if page.lo >= page.hi
@@ -12477,8 +12499,11 @@ fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
 
 # Map `page`, a whole page of the file at an address with no page yet, in a
 # frame of its own, which nobody zeroed: it is mapped only once the read
-# through `run` filled it. The frame, or why there is none: NoMemory or Unread.
-fn map_filled(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Result<u64, Placed>
+# through `run` filled it, as `holder`'s. The frame, or why there is none:
+# NoMemory or Unread.
+fn map_filled(
+    cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad, holder: Holder
+) -> Result<u64, Placed>
     if misses(run, fd, page)
         return Err(Placed.Unread)
     let gpa: u64 = alloc_cow_for_fill()
@@ -12488,15 +12513,27 @@ fn map_filled(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Result<u64,
     if not filled_or_wiped(span_at(gpa, PAGE as i64), got)
         free_cow(gpa)
         return Err(Placed.Unread)
-    if not map_leaf(cr3, page.va, gpa, true)
+    if not write_leaf(cr3, page.va, holder.leaf(gpa, page.prot), true)
         free_cow(gpa)
         return Err(Placed.NoMemory)
     Ok(gpa)
 
+# Whose a file's page is.
+enum Holder
+    Program             # the program's own
+    Cache               # the page cache's too: a store copies it
+
+impl Holder
+    # The leaf that maps frame `gpa` with the access `prot` allows.
+    fn leaf(self: @Holder, gpa: u64, prot: u64) -> u64
+        match *self
+            Program => private_leaf(gpa, prot)
+            Cache => pte_protect(pte_share(pte_private(gpa)), prot)
+
 # Place `page`, a whole page of the file at an address with no page yet, in a
 # private page. Unread leaves it absent.
 fn place_whole(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
-    match map_filled(cr3, run, fd, page)
+    match map_filled(cr3, run, fd, page, Holder.Program)
         Ok(_) => Placed.Mapped
         Err(why) => why
 
@@ -12518,40 +12555,28 @@ fn place_file_page(
 # Map `page`, a whole page of the file, from the page cache as `file`, or
 # read through `run` and kept there.
 fn place_kept(cr3: u64, run: @&FileRun, fd: i64, file: u64, page: @PageLoad) -> Placed
-    let va: u64 = page.va
     let index: u64 = page.at / PAGE
     match g_pc.find(file, index)
         Some(gpa) =>
-            if not map_leaf(cr3, va, gpa, true)
-                return Placed.NoMemory
-            protect_kept(cr3, va)
-            return Placed.Mapped
+            let mapped: bool = write_leaf(cr3, page.va, Holder.Cache.leaf(gpa, page.prot), true)
+            return if mapped then Placed.Mapped else Placed.NoMemory
         None => pass
-    let gpa: u64 = match map_filled(cr3, run, fd, page)
+    let gpa: u64 = match map_filled(cr3, run, fd, page, Holder.Cache)
         Ok(frame) => frame
         Err(why) => return why
     match g_pc.insert(file, index, gpa)
-        Kept => keep_ref(cr3, va, gpa)
+        Kept => keep_ref(gpa)
         KeptEvicting(gone) =>
-            keep_ref(cr3, va, gpa)
+            keep_ref(gpa)
             let _freed: bool = pc_release(gone)
         Refused => pass
     Placed.Mapped
 
-# The page cache holds frame `gpa`, mapped at `va`, too.
-fn keep_ref(cr3: u64, va: u64, gpa: u64)
+# The page cache holds frame `gpa` too.
+fn keep_ref(gpa: u64)
     let idx: i64 = ref_slot(gpa)
     if idx >= 0
         g_refs[idx] += 1
-    protect_kept(cr3, va)
-
-# The leaf at `va` maps a frame the page cache holds: a store copies it.
-fn protect_kept(cr3: u64, va: u64)
-    match find_leaf(cr3, va)
-        Some(leaf) =>
-            pte_store(leaf.table, leaf.slot, pte_share(leaf.raw))
-            invlpg(va)
-        None => pass
 
 # The top 64 KiB only. A private address space copies each page, and the
 # copy pool cannot hold the initial image's whole mebibyte stack.
