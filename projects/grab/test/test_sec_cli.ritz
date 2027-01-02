@@ -1,6 +1,6 @@
 # test/test_sec_cli.ritz - what a hostile or careless server cannot make grab
 # do: carry a credential or a body to another origin, replace a file the user
-# never named, or spoil a partial download.
+# never named, spoil a partial download, or drive the terminal.
 #
 # The peers are scripted streams behind the dial function, so no socket is
 # opened. Each file test runs in a scratch directory of its own, because -O
@@ -13,7 +13,7 @@ import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { expect_read, expect_write, sandbox_path }
+import ritzlib.testlib { Captured, buf_contains, capture, expect_read, expect_write, sandbox_path }
 
 import dns.lookup { LookupError }
 import http.stream { Stream, StreamError }
@@ -43,6 +43,9 @@ const FIRST_HOST_MIRROR: StrView = "http://192.0.2.7/mirror"
 const OWN_MIRROR: StrView = "/mirror"
 
 const ERROR_PAGE: StrView = "HTTP/1.1 503 Busy\r\nContent-Length: 11\r\n\r\ntry later.\n"
+
+# ESC in the reason phrase and in a field.
+const ESCAPE_HEAD: StrView = "HTTP/1.1 200 \e[2JOK\r\nX-Title: \e]0;owned\x07\r\n\r\n"
 
 # ============================================================================
 # The peers
@@ -140,6 +143,12 @@ fn dial_named_redirect(at: @Endpoint) -> Result<PeerStream, StreamError>
 
 fn dial_error_page(at: @Endpoint) -> Result<PeerStream, StreamError>
     Ok(peer(string_from(ERROR_PAGE)))
+
+fn dial_escape(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(redirect(302, "http://[\e]0;owned\x07")))
+
+fn dial_escape_head(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(string_from(ESCAPE_HEAD)))
 
 # Every URL here names an IP literal, so no name is ever looked up.
 fn lookup_none(name: StrView) -> Result<Vec<IpAddr>, LookupError>
@@ -417,4 +426,50 @@ fn test_cli_refuses_to_start_a_download_with_an_error_page() -> i32
     discard_tree(dir.as_view())
     assert not created, "no file is made from the error page"
     assert code == 22, "the status is the failure"
+    0
+
+# ============================================================================
+# The user's terminal
+# ============================================================================
+
+const ESC: [1]u8 = [27]
+
+# A Location carrying ESC, which a diagnostic would print to the terminal.
+[[test]]
+fn test_fetch_refuses_an_escape_byte_in_a_location() -> i32
+    let args: []StrView = ["-s", "http://192.0.2.7/"]
+    let opts: Options = match parse_options(@args)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "the options parse"
+            return 1
+    match fetch<PeerStream>(opts.url, @opts, dial_escape, lookup_none)
+        Ok(_) =>
+            assert false, "the reply is refused"
+        Err(why) =>
+            for b in why.describe().as_view()
+                assert b != 27, "the diagnostic carries no escape byte"
+    0
+
+fn show_head() -> i32
+    exit_of(["grab", "-I", "http://192.0.2.7/"], dial_escape_head)
+
+fn fetch_verbosely() -> i32
+    exit_of(["grab", "-s", "-v", "http://192.0.2.7/"], dial_escape_head)
+
+# `shown`, what a run printed, has the head's text and no escape byte.
+[[test_helper]]
+fn assert_plain_head(shown: [u8])
+    assert buf_contains(shown, "?[2JOK"), "the reason phrase is shown"
+    assert buf_contains(shown, "X-Title: ?]0;owned?"), "the field is shown"
+    assert not buf_contains(shown, @ESC), "no escape byte is"
+
+[[test]]
+fn test_cli_refuses_to_print_an_escape_byte_in_a_head() -> i32
+    match capture(show_head)
+        Ok(run_i) => assert_plain_head(run_i.output())
+        Err(_) => assert false, "grab -I runs"
+    match capture(fetch_verbosely)
+        Ok(run_v) => assert_plain_head(run_v.err_output())
+        Err(_) => assert false, "grab -v runs"
     0
