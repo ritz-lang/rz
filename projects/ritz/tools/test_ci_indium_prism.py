@@ -1212,10 +1212,33 @@ def test_prism_session_types_each_run_in_the_shell():
     ps = _prism_session()
     commands = [command for command, _ in ps.SHELL_RUNS]
     assert commands == ["echo $HOME $USER $LOGNAME $SHELL", "ssh-keygen -l",
-                        "/bin/deckard --help", "/bin/grab --help", "/bin/ssh-keygen -h"]
+                        "/bin/deckard --help | head -n 1", "/bin/grab --help | head -n 1",
+                        "/bin/ssh-keygen -h | head -n 1"]
     assert ps.output_shown(["~> /bin/grab --help", "usage: grab [OPTIONS] URL", "", "~>"], "usage: grab")
     assert not ps.output_shown(["/> /bin/grab --help", "usage: grab [OPTIONS] URL"], "usage: grab")
     assert not ps.output_shown(["~/src> /bin/grab --help", "~/src>"], "usage: grab")
+
+
+@pytest.mark.unit
+def test_a_tools_help_is_read_by_its_first_line_alone():
+    """A help text as long as the pane scrolls its first line off the screen,
+    so each run that prints one keeps that line only, and waits for the line
+    the tool's source prints first."""
+    ps = _prism_session()
+    first = {
+        "/bin/deckard": (REPO / "projects/deckard/src/cli.ritz", 'USAGE_HEAD: StrView = "'),
+        "/bin/grab": (REPO / "projects/grab/lib/cli.ritz", 'fn print_help()\n    prints("'),
+        "/bin/ssh-keygen": (REPO / "projects/ritz/ritzlib/argspec.ritz",
+                            'fn print_help(self: @ArgSpec)\n        print("'),
+    }
+    helps = {command.split()[0]: (command, head) for command, head in ps.SHELL_RUNS
+             if command.split()[1] in ("-h", "--help")}
+    assert helps.keys() == first.keys()
+    for tool, (command, head) in helps.items():
+        assert command.endswith(" | head -n 1"), command
+        source, opening = first[tool]
+        printed = source.read_text().split(opening, 1)[1].replace("{self.program}", Path(tool).name)
+        assert printed.startswith(head), (tool, head)
 
 
 @pytest.mark.integration
