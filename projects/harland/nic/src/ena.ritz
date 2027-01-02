@@ -24,6 +24,9 @@
 # - RX is a host-memory queue of 16-byte descriptors, each naming a 2 KiB
 #   buffer, and a completion queue of 16-byte entries naming the buffer by
 #   req_id.
+# - The device may write an entry of the ACQ, the AENQ or a completion queue
+#   until it sets the entry's phase, so each is read in one order: the phase
+#   alone, a fence once it is the lap's, then the rest and what it names.
 # - Both completion queues interrupt on one MSI-X entry, which the device
 #   masks each time it fires; irq_arm unmasks it.
 #
@@ -290,12 +293,15 @@ impl EnaUpError
 # One record at `virt`, an address inside a run the driver was given: the
 # caller computes it from the run's base and an index it keeps below the
 # run's depth, and the run outlives the NIC.
+fn ring_slot<T>(virt: u64) -> [T]
+    span_from_ptr<T>(virt as *T, 1)
+
 fn ring_store<C>(virt: u64, entry: C)
-    let slot: [C] = span_from_ptr<C>(virt as *C, 1)
+    let slot: [C] = ring_slot<C>(virt)
     slot[0] = entry
 
 fn ring_load<T>(virt: u64) -> T
-    let slot: [T] = span_from_ptr<T>(virt as *T, 1)
+    let slot: [T] = ring_slot<T>(virt)
     slot[0]
 
 # Buffer `b` (below ENA_RING) of a pool run.
@@ -513,15 +519,14 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.aq_tail = self.aq_tail +% 1
         self.regs.wr(REG_AQ_DB, self.aq_tail & DOORBELL_MASK)
         let slot: u64 = self.acq.virt + ((self.acq_head % ADMIN_DEPTH) * ADMIN_ENTRY_BYTES) as u64
+        let common: [AcqCommon] = ring_slot<AcqCommon>(slot)
         let phase: u32 = lap_phase(self.acq_head, ADMIN_DEPTH)
         for i in 0..self.admin_polls
             if (self.regs.rd(REG_DEV_STS) & DEV_STS_FATAL_ERROR) != 0
                 return Err(EnaUpError.Fatal)
-            # The completion is read after the device wrote it, and anew
-            # each pass.
-            fence()
-            let c: AcqCommon = ring_load<AcqCommon>(slot)
-            if ((c.flags & ACQ_FLAG_PHASE) as u32) == phase
+            if ((volatile_load(@common[0].flags) & ACQ_FLAG_PHASE) as u32) == phase
+                fence()
+                let c: AcqCommon = common[0]
                 self.acq_head = self.acq_head +% 1
                 if ((c.command_id as u32) & AQ_COMMAND_ID_MASK) != id
                     return Err(EnaUpError.AdminMismatch(step))
@@ -781,11 +786,12 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
     # `from`, where the caller's burst began.
     fn rx_one(self: @&EnaNic<R, M>, from: u32) -> Option<RxFrame>
         while self.rx_cq_head -% from < ENA_RING
-            let c: RxCdesc = self.rx_cq[(self.rx_cq_head % ENA_RING) as i64]
-            if c.phase() != lap_phase(self.rx_cq_head, ENA_RING)
+            let at: i64 = (self.rx_cq_head % ENA_RING) as i64
+            let status: u32 = volatile_load(@self.rx_cq[at].status)
+            if rx_cdesc_phase(status) != lap_phase(self.rx_cq_head, ENA_RING)
                 return None
-            # The phase is read before the rest of the entry and the buffer.
             fence()
+            let c: RxCdesc = self.rx_cq[at]
             self.rx_cq_head = self.rx_cq_head +% 1
             let b: u32 = c.req_id as u32
             if b >= ENA_RING or self.rx_state[b] != RxBuf.Posted
@@ -818,12 +824,13 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
     fn tx_reclaim(self: @&EnaNic<R, M>)
         let from: u32 = self.tx_cq_head
         while self.tx_cq_head -% from < ENA_RING
-            let c: TxCdesc = self.tx_cq[(self.tx_cq_head % ENA_RING) as i64]
-            if ((c.flags & TX_CDESC_PHASE) as u32) != lap_phase(self.tx_cq_head, ENA_RING)
+            let at: i64 = (self.tx_cq_head % ENA_RING) as i64
+            let flags: u8 = volatile_load(@self.tx_cq[at].flags)
+            if ((flags & TX_CDESC_PHASE) as u32) != lap_phase(self.tx_cq_head, ENA_RING)
                 return
             fence()
+            let b: u32 = self.tx_cq[at].req_id as u32
             self.tx_cq_head = self.tx_cq_head +% 1
-            let b: u32 = c.req_id as u32
             if b >= ENA_RING or self.tx_state[b] != TxBuf.InFlight
                 self.bad_completions = self.bad_completions + 1
                 continue
@@ -900,12 +907,13 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         let from: u32 = self.aenq_head
         while self.aenq_head -% from < AENQ_DEPTH
             let at: u64 = self.aenq.virt + ((self.aenq_head % AENQ_DEPTH) * AENQ_ENTRY_BYTES) as u64
-            let e: AenqEntry = ring_load<AenqEntry>(at)
+            let slot: [AenqEntry] = ring_slot<AenqEntry>(at)
             # aenq_head started a lap ahead; the phase is the lap's from 0.
             let phase: u32 = lap_phase(self.aenq_head -% AENQ_DEPTH, AENQ_DEPTH)
-            if ((e.flags & AENQ_FLAG_PHASE) as u32) != phase
+            if ((volatile_load(@slot[0].flags) & AENQ_FLAG_PHASE) as u32) != phase
                 break
             fence()
+            let e: AenqEntry = slot[0]
             if e.group == AENQ_LINK_CHANGE
                 self.link_up = (e.data[0] & AENQ_LINK_UP) != 0
             self.aenq_events = self.aenq_events + 1
