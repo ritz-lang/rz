@@ -97,8 +97,8 @@ import lib.iovec { IovSegment, IovSource, VectorForm, check_iovecs, vector_offse
 import lib.pathfd { OpenedFds, opened_fds }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
 import lib.uring {
-    enter_wait, EnterError, EnterWait, IoRing, PendingRead, ring_entries, wait_limit_at,
-    write_probe, ENTRIES_OFFSET, RING_FEATURES, RING_HEADER, SQE_BYTES, CQE_BYTES,
+    enter_wait, EnterError, EnterWait, IoRing, PendingEntry, ring_entries, RingWait,
+    wait_limit_at, write_probe, CQE_MORE, ENTRIES_OFFSET, RING_FEATURES, RING_HEADER, SQE_BYTES, CQE_BYTES,
     PROBE_BYTES_MAX, PROBE_OPS_MAX, WaitArg, WAIT_ARG_BYTES,
 }
 import lib.fifo { FifoFile, FifoOpen, FifoTable, OpenStep, OpenWait, Opening, end_of_flags }
@@ -4685,7 +4685,10 @@ fn map_ring(id: i64, opened: IoRing, placing: Placing, bytes: u64, shared: bool,
     g_objs.set(id, Obj.Uring(ring))
     result
 
+const RING_OP_TIMEOUT: u8 = 11
 const RING_OP_ACCEPT: u8 = 13
+const RING_OP_READ: u8 = 22
+const RING_OP_RECV: u8 = 27
 
 # Where an SQE keeps a send's msg_flags or an accept's flags, and the
 # fixed-file slot an accept installs into.
@@ -4720,6 +4723,11 @@ fn ring_io(sqe: [u8]) -> i64
         return loop_recv(stream, UserBuf.Flat(va, len), PipeWait.Never)
     if op == RING_OP_ACCEPT
         return ring_accept(sqe)
+    if op == RING_OP_TIMEOUT
+        # A good one waits: this is one of more than lx keeps.
+        return match ring_timeout_end(sqe)
+            Ok(_) => EAGAIN
+            Err(e) => e
     if op == 19
         return linux_close(fd)
     if op == 30
@@ -4777,62 +4785,175 @@ fn unstreamed_recv(id: i64) -> i64
         Some(kind) => if kind == SockKind.Stream then ENOTCONN else EOPNOTSUPP
         None => EOPNOTSUPP
 
-const READ_LIMIT: i64 = 256
-var g_reads: [READ_LIMIT]Option<PendingRead>
+# The entries of every ring that wait to complete.
+const PENDING_CAP: i64 = 256
+var g_pending: [PENDING_CAP]Option<PendingEntry>
 
-fn defer_pipe_read(id: i64, sqe: [u8]) -> bool
-    if sqe[0] != 22 or sqe[1] != 0 or i32_at(sqe, 24) == 0
-        return false
-    let slot: i64 = fd_slot(i32_at(sqe, 4) as u64)
-    if g_fds.kind_of(slot) != FdKind.Pipe or g_fds.pipe_end(slot) == PIPE_WRITE
-        return false
-    let pipe: i64 = g_fds.pipe_id(slot)
-    if pipe < 0 or pipe >= PIPE_SLOTS or pipe_revents(slot, EPOLLIN) != 0
-        return false
-    for i in 0..READ_LIMIT
-        if g_reads[i].is_none()
-            hold_pipe(pipe, PIPE_READ)
-            g_reads[i] = Some(PendingRead {
-                owner: id, root: read_cr3(), pipe: pipe, address: u64_at(sqe, 16),
-                length: i32_at(sqe, 24) as u64, token: u64_at(sqe, 32),
+const IORING_ACCEPT_MULTISHOT: u8 = 1
+
+# What entry `sqe` waits for, when it is one that waits and cannot complete
+# now; None for one to run at once, ring_io's. A multishot accept always waits.
+fn ring_waits_for(sqe: [u8]) -> Option<RingWait>
+    let op: u8 = sqe[0]
+    if sqe[1] != 0
+        return None
+    if op == RING_OP_TIMEOUT
+        return match ring_timeout_end(sqe)
+            Ok(end) => Some(RingWait.Until(end))
+            Err(_) => None
+    let fd: u64 = i32_at(sqe, 4) as u64
+    if op == RING_OP_ACCEPT
+        let id: i64 = match sock_id(fd)
+            Ok(n) => n
+            Err(_) => return None
+        if ring_accept_refused(id, sqe).is_some()
+            return None
+        let waits: bool = sqe[2] != 0 or backlog_slot(id).is_none()
+        return if waits then Some(RingWait.Connection(id)) else None
+    if (op != RING_OP_READ and op != RING_OP_RECV) or i32_at(sqe, 24) == 0
+        return None
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Pipe =>
+            let pipe: i64 = g_fds.pipe_id(slot)
+            let reads: bool = op == RING_OP_READ and g_fds.pipe_end(slot) != PIPE_WRITE
+            if not reads or not (0 <= pipe < PIPE_SLOTS)
+                return None
+            if pipe_revents(slot, EPOLLIN) != 0 then None else Some(RingWait.PipeBytes(pipe))
+        FdKind.Socket =>
+            if op == RING_OP_RECV and (i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 & MSG_DONTWAIT) != 0
+                return None
+            let id: i64 = g_fds.sock_of(slot)?
+            let stream: LoopStream = g_loopback[id].stream?
+            let input: i64 = stream.input?
+            if g_pipes[input].revents(PIPE_READ) != 0 then None else Some(RingWait.SockBytes(id))
+        FdKind.Empty | FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Object | FdKind.Epoll => None
+
+# When TIMEOUT entry `sqe`, submitted now, ends. lx runs one that waits for its
+# time alone: neither for a count of completions (off) nor as its flags say.
+fn ring_timeout_end(sqe: [u8]) -> Result<u64, i64>
+    if u64_at(sqe, 8) != 0 or i32_at(sqe, SQE_MSG_FLAGS_AT) != 0
+        return Err(EOPNOTSUPP)
+    if i32_at(sqe, 24) != 1
+        return Err(EINVAL)
+    var raw: [16]u8 = [0; 16]
+    if copy_from_user(u64_at(sqe, 16), @raw, raw.len) < 0
+        return Err(EFAULT)
+    match timespec_ns(@raw, 0)
+        Some(ns) => Ok(checked_add(now_ns(CLOCK_MONOTONIC), ns).unwrap_or(U64_MAX))
+        None => Err(EINVAL)
+
+# Keep `sqe` of ring `id` until what it waits for is there; false when there
+# is no room for it.
+fn keep_pending(id: i64, sqe: [u8], on: RingWait) -> bool
+    for i in 0..PENDING_CAP
+        if g_pending[i].is_none()
+            let accepts: bool = sqe[0] == RING_OP_ACCEPT
+            match on
+                PipeBytes(pipe) => hold_pipe(pipe, PIPE_READ)
+                SockBytes(sock) => g_socks.hold(sock)
+                Connection(listener) => g_socks.hold(listener)
+                Until(_) => pass
+            g_pending[i] = Some(PendingEntry {
+                owner: id, root: read_cr3(), on: on, address: u64_at(sqe, 16),
+                length: if accepts then u64_at(sqe, 8) else i32_at(sqe, 24) as u64,
+                flags: if accepts then i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 else 0,
+                repeats: accepts and sqe[2] != 0, token: u64_at(sqe, 32),
             })
             return true
     false
 
-fn drop_read(i: i64, pipe: i64)
-    g_reads[i] = None
-    let _last: bool = drop_pipe(pipe, PIPE_READ)
+fn drop_pending(i: i64, on: RingWait)
+    g_pending[i] = None
+    match on
+        PipeBytes(pipe) =>
+            let _last: bool = drop_pipe(pipe, PIPE_READ)
+        SockBytes(sock) =>
+            let _freed: bool = drop_sock(sock)
+        Connection(listener) =>
+            let _freed: bool = drop_sock(listener)
+        Until(_) => pass
 
-fn cancel_reads(id: i64)
-    for i in 0..READ_LIMIT
-        match g_reads[i]
-            Some(req) =>
-                if req.owner == id
-                    drop_read(i, req.pipe)
+# Ring `id` is gone: so is all it waits for.
+fn cancel_pending(id: i64)
+    for i in 0..PENDING_CAP
+        match g_pending[i]
+            Some(entry) =>
+                if entry.owner == id
+                    drop_pending(i, entry.on)
             None => pass
 
-fn finish_reads(id: i64, ring: IoRing, tail: u32, room: u64) -> i64
+# Whether this is an entry the current task's call on ring `id` completes.
+fn completes_here(entry: @PendingEntry, id: i64) -> bool
+    entry.owner == id and entry.root == read_cr3()
+
+# `entry`'s result, or None while it waits.
+fn pending_result(entry: @PendingEntry) -> Option<i64>
+    match entry.on
+        PipeBytes(pipe) =>
+            if g_pipes[pipe].revents(PIPE_READ) == 0
+                return None
+            Some(read_pipe_bytes(pipe, entry.address, entry.length))
+        SockBytes(sock) =>
+            let stream: LoopStream = match g_loopback[sock].stream
+                Some(s) => s
+                None => return Some(ENOTCONN)
+            let got: i64 = loop_recv(stream, UserBuf.Flat(entry.address, entry.length), PipeWait.Never)
+            if got == EAGAIN then None else Some(got)
+        Connection(sock) =>
+            let fd: i64 = take_connection(sock, entry.address, entry.length, entry.flags)
+            if fd == EAGAIN then None else Some(fd)
+        Until(end) => if now_ns(CLOCK_MONOTONIC) >= end then Some(ETIME) else None
+
+# When the first of ring `id`'s pending timeouts ends.
+fn next_ring_timer(id: i64) -> Option<u64>
+    var first: Option<u64> = None
+    for i in 0..PENDING_CAP
+        match g_pending[i]
+            Some(entry) =>
+                let end: u64 = entry.on.time().unwrap_or(U64_MAX)
+                if completes_here(@entry, id) and end < first.unwrap_or(U64_MAX)
+                    first = Some(end)
+            None => pass
+    first
+
+# Complete what ring `id` waits for and is there, into the `room`
+# completions from `tail` on. How many, or an errno.
+fn finish_pending(id: i64, ring: IoRing, tail: u32, room: u64) -> i64
     var done: i64 = 0
-    for i in 0..READ_LIMIT
-        if done as u64 >= room
-            break
-        match g_reads[i]
-            Some(req) =>
-                if req.owner != id or req.root != read_cr3()
-                    continue
-                if g_pipes[req.pipe].revents(PIPE_READ) == 0
-                    continue
-                let pos: u32 = tail +% (done as u32)
-                let va: u64 = ring.completion + RING_HEADER + ring.index(pos) * CQE_BYTES
-                let n: i64 = read_pipe_bytes(req.pipe, req.address, req.length)
-                drop_read(i, req.pipe)
-                if store_user_u64(va, req.token) < 0 or store_user_u64(va + 8, (n as u32) as u64) < 0
-                    return EFAULT
-                if store_user_i32(ring.completion + 4, (pos +% 1) as i64) < 0
-                    return EFAULT
-                done += 1
-            None => pass
+    for i in 0..PENDING_CAP
+        let entry: PendingEntry = match g_pending[i]
+            Some(found) => found
+            None => continue
+        if not completes_here(@entry, id)
+            continue
+        while done as u64 < room
+            let result: i64 = match pending_result(@entry)
+                Some(n) => n
+                None => break
+            let more: bool = entry.repeats and result >= 0
+            if not more
+                drop_pending(i, entry.on)
+            let stored: i64 = store_completion(
+                ring, tail +% (done as u32), entry.token, result, if more then CQE_MORE else 0
+            )
+            if stored < 0
+                return stored
+            done += 1
+            if not more
+                break
     done
+
+# Give `ring` its completion number `tail`.
+fn store_completion(ring: IoRing, tail: u32, token: u64, result: i64, flags: u64) -> i64
+    var cqe: [16]u8 = [0; 16]
+    put_u64_bytes(@cqe, token)
+    put_i32(@cqe, 8, result)
+    put_i32(@cqe, 12, flags as i64)
+    let at: u64 = ring.completion + RING_HEADER + ring.index(tail) * CQE_BYTES
+    if copy_to_user_at(at, @cqe, 0, cqe.len) < 0
+        return EFAULT
+    store_user_i32(ring.completion + 4, (tail +% 1) as i64)
 
 fn complete_one(id: i64, ring: IoRing, head: u32, tail: u32) -> i64
     let array: u64 = ring.submission + RING_HEADER
@@ -4844,19 +4965,15 @@ fn complete_one(id: i64, ring: IoRing, head: u32, tail: u32) -> i64
     var sqe: [64]u8
     if copy_from_user(ring.entries + index * SQE_BYTES, @sqe, sqe.len) < 0
         return EFAULT
-    var cqe: [16]u8 = [0; 16]
-    let out: [u8] = @cqe
     let entry: [u8] = @sqe
-    out[0..8].copy_from(entry[32..40])
-    let address: u64 = ring.completion + RING_HEADER + ring.index(tail) * CQE_BYTES
     if store_user_i32(ring.submission, (head +% 1) as i64) < 0
         return EFAULT
-    if defer_pipe_read(id, entry)
-        return 1
-    put_i32(out, 8, ring_io(entry))
-    if copy_to_user_at(address, out, 0, out.len) < 0
-        return EFAULT
-    store_user_i32(ring.completion + 4, (tail +% 1) as i64)
+    match ring_waits_for(entry)
+        Some(on) =>
+            if keep_pending(id, entry, on)
+                return 1
+        None => pass
+    store_completion(ring, tail, u64_at(entry, 32), ring_io(entry), 0)
 
 const LINUX_RING_REGISTER: u64 = 427
 const IORING_REGISTER_PROBE: u64 = 8
@@ -4901,18 +5018,23 @@ fn ring_wait_ms(wait: EnterWait) -> Result<Option<i64>, i64>
 
 # io_uring_enter found too few completions and has submitted `done` entries
 # over its runs. It runs again when something changes, unless its wait of
-# `ms` (ring_wait_ms) is over: then `done`, or ETIME when that is 0.
-fn wait_on_ring(ms: i64, done: u64) -> i64
+# `ms` (ring_wait_ms) is over: then `done`, or ETIME when that is 0. So it
+# does when a timeout of ring `id` ends.
+fn wait_on_ring(id: i64, ms: i64, done: u64) -> i64
     # An entry run above may have named what it alone waited for.
     g_awaits.anything()
-    if ms < 0
-        g_yield = true
-    else
-        let now: u64 = now_ns(CLOCK_MONOTONIC)
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    var wake: u64 = next_ring_timer(id).unwrap_or(U64_MAX)
+    if ms >= 0
         let end: u64 = wait_end(now, ms)
         if now >= end
             return if done > 0 then done as i64 else ETIME
-        sleep_then_rerun(end - now)
+        if end < wake
+            wake = end
+    if wake == U64_MAX
+        g_yield = true
+    else
+        sleep_then_rerun(checked_sub(wake, now).unwrap_or(0))
     g_tasks[g_cur].write_done = done
     done as i64
 
@@ -4948,7 +5070,7 @@ fn enter_ring(
     let ready: u64 = match ring.distance(cq as u32, tail)
         Some(n) => n
         None => return EINVAL
-    let progress: i64 = finish_reads(id, ring, tail, ring.capacity - ready)
+    let progress: i64 = finish_pending(id, ring, tail, ring.capacity - ready)
     if progress < 0
         return progress
     var completed: u64 = progress as u64
@@ -4960,12 +5082,18 @@ fn enter_ring(
         if rc == 0
             completed += 1
         done += 1
+    # A multishot accept may have connections there already.
+    let started: i64 = finish_pending(
+        id, ring, tail +% (completed as u32), ring.capacity - ready - completed
+    )
+    if started > 0
+        completed += started as u64
     let total: u64 = before + done
     let limit: Option<i64> = match ring_wait_ms(wait)
         Ok(ms) => ms
         Err(errno) => return if total > 0 then total as i64 else errno
     match limit
-        Some(ms) => if ready + completed < minimum then wait_on_ring(ms, total) else total as i64
+        Some(ms) => if ready + completed < minimum then wait_on_ring(id, ms, total) else total as i64
         None => total as i64
 
 fn ring_has_completion(ring: IoRing) -> bool
@@ -16326,32 +16454,44 @@ fn take_backlog(slot: i64, stream: LoopStream, into: i64)
     g_loopback[slot].backlog = None
     wake_anything()
 
-# An ACCEPT entry: the next connection from the guest itself, EAGAIN when
-# none is there yet. It opens the socket directly: open_sock's wait for a free
-# id would run the whole io_uring_enter again.
+# Why ACCEPT entry `sqe` on socket `id` is not one lx runs, or None.
+fn ring_accept_refused(id: i64, sqe: [u8]) -> Option<i64>
+    if not g_socks.is_listening(id)
+        return Some(EINVAL)
+    let known: bool = sqe[2] <= IORING_ACCEPT_MULTISHOT and sqe[3] == 0
+    if not local_listener(id) or not known or i32_at(sqe, SQE_FILE_INDEX_AT) != 0
+        return Some(EOPNOTSUPP)
+    None
+
+# An ACCEPT entry on a listener that has a connection waiting.
 fn ring_accept(sqe: [u8]) -> i64
     let id: i64 = match sock_id(i32_at(sqe, 4) as u64)
         Ok(n) => n
         Err(e) => return e
-    if not g_socks.is_listening(id)
-        return EINVAL
-    let one_shot: bool = sqe[2] == 0 and sqe[3] == 0
-    if not local_listener(id) or not one_shot or i32_at(sqe, SQE_FILE_INDEX_AT) != 0
-        return EOPNOTSUPP
+    match ring_accept_refused(id, sqe)
+        Some(e) => e
+        None =>
+            let flags: u64 = i32_at(sqe, SQE_MSG_FLAGS_AT) as u64
+            take_connection(id, u64_at(sqe, 16), u64_at(sqe, 8), flags)
+
+# The next connection from the guest itself at listener `id`, as accept4:
+# its descriptor, EAGAIN when none is there yet. It opens the socket
+# directly: open_sock's wait for a free id would run the whole
+# io_uring_enter again.
+fn take_connection(id: i64, addr_va: u64, len_va: u64, flags: u64) -> i64
     let slot: i64 = match backlog_slot(id)
         Some(n) => n
         None => return EAGAIN
     let req: Backlog = match g_loopback[slot].backlog
         Some(item) => item
         None => return EAGAIN
-    let flags: u64 = i32_at(sqe, SQE_MSG_FLAGS_AT) as u64
     let into: i64 = match g_socks.open(SockKind.Stream, (flags & SOCK_NONBLOCK) != 0)
         Ok(n) => n
         Err(e) => return e.errno()
     fresh_sock(into)
     take_backlog(slot, req.stream, into)
     let from: Dialer = Dialer { addr: req.peer, at: Some(req.at), cred: Some(req.dialer) }
-    accepted(id, into, from, u64_at(sqe, 16), u64_at(sqe, 8), flags)
+    accepted(id, into, from, addr_va, len_va, flags)
 
 # Whether a stream send's bytes are the reader's now or wait for more.
 enum Push
@@ -19847,7 +19987,7 @@ fn release_object(id: i64) -> bool
     match object
         Some(obj) =>
             match obj
-                Uring => cancel_reads(id)
+                Uring => cancel_pending(id)
                 Mqueue(q, _) =>
                     if task_ok(g_cur) and g_queues[q].subscriber == self_tgid()
                         g_queues[q].subscriber = 0
@@ -24282,8 +24422,8 @@ fn boot_guest() -> i64
     match g_fds.reset_stdio()
         Ok(_) => pass
         Err(_) => return stop_at(BootStep.Stdio)
-    for read_index in 0..READ_LIMIT
-        g_reads[read_index] = None
+    for pending_index in 0..PENDING_CAP
+        g_pending[pending_index] = None
     for sock_index in 0..SOCK_CAP
         g_loopback[sock_index] = LoopSock.idle()
         g_netlink[sock_index] = None
