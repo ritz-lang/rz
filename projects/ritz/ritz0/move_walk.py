@@ -652,17 +652,12 @@ class MoveWalk:
         self._restore_borrow_states(borrow_states_before)
         self._mark_temporary(expr, is_move_context)
 
-    def _receiver_is_borrowed(self, place: rast.Expr) -> bool:
-        """Is `place` the referent of an `@T`/`@&T`/`*T`/`name:& T`?"""
-        if self._through_reference(place):
-            return True
-        if not isinstance(place, rast.Ident):
-            return False
-        info = self.scope.lookup(place.name)
-        if info is None:
-            return False
-        return isinstance(self.types.resolve(info.ritz_type),
-                          (rast.PtrType, rast.RefType))
+    def _receiver_is_borrowed(self, receiver: rast.Expr) -> bool:
+        """Does `receiver` name or give what an `@T`/`@&T`/`*T`/`name:& T` refers
+        to? A place behind one does, and so does any value of such a type: a
+        binding, a call's result, `@x`, a cast."""
+        return self._through_reference(receiver) or isinstance(
+            self.types.resolve(self._place_type(receiver)), (rast.PtrType, rast.RefType))
 
     def _intrinsic_consumes_receiver(self, call: rast.MethodCall) -> bool:
         """Does `call` move a move-only payload out of its receiver?
