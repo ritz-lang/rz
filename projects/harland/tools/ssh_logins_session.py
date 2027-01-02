@@ -32,6 +32,7 @@ LONERS = {
 }
 NO_SESSION = "refused: the caller is in no account's session"
 LOCKED = "refused: the home is locked"
+OVER = "passed: session over"        # svcd's answer to sshd as a login ends
 
 
 def loner_manifest(name: str) -> str:
@@ -106,11 +107,9 @@ def logins_checks(guest: Guest, port: int, account: str, key: Path) -> None:
     guest.settle()
 
     for name in LONERS:
-        start = len(guest.con.seen)
         guest.typed(f"svc start {name}")
-        guest.settle()
-        said = _since(guest, start)
-        guest.verdict(NO_SESSION in said, f"{name}, in no login, is refused", said)
+        guest.verdict(_waits(guest, lambda: NO_SESSION in "\n".join(guest.service_log(name))),
+                      f"{name}, in no login, is refused", "\n".join(guest.service_log(name)))
 
     before = _jobs(guest)
     one, started = _login(guest, port, account, key)
@@ -126,41 +125,41 @@ def logins_checks(guest: Guest, port: int, account: str, key: Path) -> None:
     asked = one.run("svc --user list")
     guest.verdict(LOCKED in asked, "a key's login finds its home locked to `svc --user`", asked)
 
-    start = len(guest.con.seen)
+    start = _mark(guest)
     two.leave()
     guest.verdict(_waits(guest, lambda: _jobs(guest) - before == first),
                   "a login's end takes its job, and what it left running", str(_jobs(guest)))
-    said = _since(guest, start)
-    guest.verdict("passed: session over" in said, "and svcd hears of it", said)
+    guest.verdict(_waits(guest, lambda: OVER in _since(guest, start)),
+                  "and svcd hears of it", _since(guest, start))
     asked = one.run("svc --user list")
     guest.verdict(LOCKED in asked, "svcd still knows the other login", asked)
     asleep = _pids(guest, "sleep")
     guest.verdict(len(asleep) == 1, "whose own program runs on", str(asleep))
 
-    start = len(guest.con.seen)
+    start = _mark(guest)
     one.kill()
     guest.verdict(_waits(guest, lambda: _jobs(guest) == before),
                   "a client that is killed leaves no job", f"{before} then {_jobs(guest)}")
-    said = _since(guest, start)
-    guest.verdict("passed: session over" in said, "and svcd hears of it", said)
+    guest.verdict(_waits(guest, lambda: OVER in _since(guest, start)),
+                  "and svcd hears of it", _since(guest, start))
 
     left, started = _login(guest, port, account, key)
     lost = _announced(started, account)
-    start = len(guest.con.seen)
+    start = _mark(guest)
     for verb in ("stop", "start"):
         guest.typed(f"svc {verb} sshd")
     guest.verdict(_waits(guest, lambda: LISTENING.decode() in _since(guest, start)),
                   "sshd is started again", _since(guest, start))
     left.kill()
-    said = _since(guest, start)
-    guest.verdict(all(f"ending a login left running in job {job}" in said for job in lost)
-                  and "passed: session over" in said, "and ends the login it left", said)
+    ended = [f"ending a login left running in job {job}" for job in lost] + [OVER]
+    guest.verdict(_waits(guest, lambda: all(line in _since(guest, start) for line in ended)),
+                  "and ends the login it left", _since(guest, start))
     guest.verdict(not lost & _jobs(guest), "whose job is gone", str(_jobs(guest)))
 
 
 def _login(guest: Guest, port: int, account: str, key: Path) -> tuple[Login, str]:
-    """A login whose shell answers, and what the console said of it."""
-    start = len(guest.con.seen)
+    """A login whose shell answers, and what svcd and sshd said of it."""
+    start = _mark(guest)
     login = Login(guest, port, account, key)
     login.run("true")
     guest.settle()
@@ -182,8 +181,14 @@ def _pids(guest: Guest, program: str) -> list[str]:
     return [row[0] for row in rows if row and row[-1] == program]
 
 
-def _since(guest: Guest, start: int) -> str:
-    return guest.con.seen[start:].decode(errors="replace")
+def _mark(guest: Guest) -> dict[str, int]:
+    """How much svcd and sshd have logged."""
+    return {name: len(guest.service_log(name)) for name in ("svcd", "sshd")}
+
+
+def _since(guest: Guest, start: dict[str, int]) -> str:
+    """What svcd, then sshd, has logged since `start`."""
+    return "\n".join(line for name, n in start.items() for line in guest.service_log(name)[n:])
 
 
 def _waits(guest: Guest, what: Callable[[], bool]) -> bool:

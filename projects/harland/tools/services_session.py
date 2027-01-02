@@ -182,9 +182,9 @@ def _silent_server(guest: Guest) -> None:
 
 
 def _ran(guest: Guest, command: str) -> list[str]:
-    """What `command` prints, and then its status. The services' own lines go
-    to this console as they come, so it is kept in a file and read once they
-    are over."""
+    """What `command` prints, and then its status. sshd's own lines go to this
+    console as they come, so it is kept in a file and read once they are
+    over."""
     guest.typed(f"{command} > {OUT} 2>&1 ; echo $? >> {OUT}")
     guest.settle()
     return [line for line in guest.capture(f"cat {OUT}") if line]
