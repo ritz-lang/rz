@@ -31,6 +31,9 @@ pub struct DeviceRow<H>
     object_id: u64          # its CAP_TYPE_IRQ object
     owner: u64              # the pid it was assigned to, 0 for none
     frozen: u64             # the owner that stopped touching it, so it may move whole
+    # Frozen with its owner's service name (ServiceFreeze): it moves with
+    # the name or not at all.
+    with_name: bool
     told: u64               # the owner last told to exit for another
     boot_va: u64            # where the owner's DriverBoot page is mapped
     hw: H
@@ -54,7 +57,7 @@ pub enum TakePlan
     Held                    # it owns the device already
     HandOver(u64)           # move the device whole from this frozen owner
     Evict(u64)              # tell this live owner to exit; the caller asks again
-    Wait                    # FrozenOnly, and the owner is not frozen
+    Wait                    # FrozenOnly and the owner not frozen, or its name has the device
     Unfit                   # a past quiesce did not confirm the reset
     Fresh                   # nobody owns it: give it, reset
 
@@ -70,7 +73,7 @@ impl<H> DeviceTable<H>
             if not self.rows[i].in_use
                 self.rows[i] = DeviceRow<H> {
                     in_use: true, fit: true, class: class, sid: sid, object_id: object_id,
-                    owner: 0, frozen: 0, told: 0, boot_va: 0, hw: hw,
+                    owner: 0, frozen: 0, with_name: false, told: 0, boot_va: 0, hw: hw,
                 }
                 return true
         false
@@ -134,6 +137,8 @@ impl<H> DeviceTable<H>
         if current == pid
             return TakePlan.Held
         let whole: bool = current != 0 and atomic_load(@self.rows[i].frozen) == current
+        if current != 0 and self.rows[i].with_name
+            return TakePlan.Wait
         if whole and self.rows[i].fit
             return TakePlan.HandOver(current)
         match mode
@@ -146,6 +151,7 @@ impl<H> DeviceTable<H>
     # Row `i` is `pid`'s, live, its boot page still to be made.
     pub fn own(self: @&DeviceTable<H>, i: i32, pid: u64)
         self.rows[i].boot_va = 0
+        self.rows[i].with_name = false
         atomic_store(@self.rows[i].owner, pid)
         atomic_store(@self.rows[i].frozen, 0)
 
@@ -159,6 +165,25 @@ impl<H> DeviceTable<H>
             return false
         atomic_store(@self.rows[i].frozen, pid)
         true
+
+    # Whether `pid` owns row `i`, in use.
+    pub fn is_owned_by(self: @DeviceTable<H>, i: i32, pid: u64) -> bool
+        pid != 0 and self.rows[i].in_use and self.owner(i) == pid
+
+    # `pid` stopped touching every device it owns, until thaw_all: they go
+    # to whoever adopts its service's name, and to no other caller.
+    pub fn freeze_all(self: @&DeviceTable<H>, pid: u64)
+        for i in 0..DEVICE_MAX
+            if self.is_owned_by(i, pid)
+                self.rows[i].with_name = true
+                atomic_store(@self.rows[i].frozen, pid)
+
+    # `pid` drives every device it owns again.
+    pub fn thaw_all(self: @&DeviceTable<H>, pid: u64)
+        for i in 0..DEVICE_MAX
+            if self.is_owned_by(i, pid)
+                self.rows[i].with_name = false
+                atomic_store(@self.rows[i].frozen, 0)
 
     # Note that `owner` is told to exit. False when it was told before.
     pub fn tell_to_exit(self: @&DeviceTable<H>, i: i32, owner: u64) -> bool

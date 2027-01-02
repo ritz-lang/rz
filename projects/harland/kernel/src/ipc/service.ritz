@@ -20,6 +20,10 @@
 # wait is in `parked`; the syscall layer puts the process to sleep and asks
 # service_turn what came of it.
 #
+# A name also has a state (ipc/name_state.ritz): while a swap moves it from
+# its server to the standby, a connect parks as on a held name, and a death
+# of either leaves the name to the next adopter.
+#
 # None of the calls is SYS_LOCAL, so everything here runs on the BSP, one
 # call at a time, and the table needs no lock.
 
@@ -45,6 +49,7 @@ import ipc.channel {
 import proc.table { BLOCK_WAIT, MAX_PROCS, proc_wake_pid }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH, EVENT_SERVED, EVENT_WANTED }
+import ipc.name_state { AdoptFrom, NameState, StateError }
 
 # The longest name, in bytes.
 pub const SERVICE_NAME_MAX: i64 = 64
@@ -67,9 +72,11 @@ pub enum ServiceError
     Taken           # the seat has a live holder
     NoServer        # no live active server, or no live standby to hand over to
     Itself          # the caller is the server it would connect to
-    Busy            # the server's inbox is full
+    Busy            # the server's inbox is full, or a swap has the name
     NoRoom          # no channel, name or capability slot is free
     BadLimit        # a hold for no time, or past HOLD_LIMIT_MAX_MS
+    NotFrozen       # nothing to adopt yet
+    NotYours        # the move is another process's, or came too late
 
 impl ServiceError
     # The errno the syscall answers.
@@ -83,6 +90,20 @@ impl ServiceError
             Busy => Errno.Again
             NoRoom => Errno.NoMem
             BadLimit => Errno.Inval
+            NotFrozen => Errno.Again
+            NotYours => Errno.Perm
+
+    fn of(why: StateError) -> ServiceError
+        match why
+            NotServing => ServiceError.Busy
+            NotFrozen => ServiceError.NotFrozen
+            NotOwner => ServiceError.NotYours
+
+# A move of a name's state, its refusal as the registry's.
+fn stepped(moved: Result<(), StateError>) -> Result<(), ServiceError>
+    match moved
+        Ok(_) => Ok(())
+        Err(why) => Err(ServiceError.of(why))
 
 # A checked service name in the kernel's own memory.
 pub struct ServiceName
@@ -104,13 +125,14 @@ impl ServiceName
             name.bytes[i] = byte
         Ok(name)
 
-    fn view(self: @ServiceName) -> StrView
+    pub fn view(self: @ServiceName) -> StrView
         StrView { ptr: @self.bytes[0], len: self.len }
 
 # One name, the pids in its two seats, and who holds it. A pid is 0 for
 # nobody.
 struct Service
     name: ServiceName
+    state: NameState
     active: u32
     standby: u32
     holder: u32         # who last held it: told of new servers after the release too
@@ -182,7 +204,8 @@ fn intern(name: @ServiceName) -> Result<u32, ServiceError>
     if services_count >= SERVICES_MAX
         return Err(ServiceError.NoRoom)
     services[services_count] = Service {
-        name: *name, active: 0, standby: 0, holder: 0, held: false, wanted: false, limit_ms: 0,
+        name: *name, state: NameState.Serving, active: 0, standby: 0, holder: 0, held: false,
+        wanted: false, limit_ms: 0,
     }
     services_count += 1
     Ok(services_count as u32)
@@ -265,18 +288,25 @@ fn tell_holder(service: u32, event: u32, subject: u32) -> bool
     waitset_inbox_post_grant(holder as u64, 0, event | (service << ATTACH_SERVICE_SHIFT), subject)
 
 # Seat `pid`, which may serve `service`. Busy when the name's holder can't be
-# told: no seat is taken unannounced.
+# told: no seat is taken unannounced. An orphaned name seats a standby, which
+# may adopt it, and a server that would not wait starts it afresh.
 fn take_seat(pid: u32, service: u32, standby: bool) -> Result<Seat, ServiceError>
     let slot: i64 = service as i64 - 1
     let active: u32 = active_of(service).unwrap_or(0)
     if active == pid
         return Ok(Seat.Active(service))
-    if active == 0
+    let to_adopt: bool = standby and not services[slot].state.is_serving()
+    if active == 0 and not to_adopt
+        var state: NameState = services[slot].state
+        stepped(state.start_afresh())?
         if not tell_holder(service, EVENT_SERVED, pid)
             return Err(ServiceError.Busy)
+        services[slot].state = state
         services[slot].active = pid
         if services[slot].standby == pid
             services[slot].standby = 0
+        if not services[slot].held
+            answer_parked(service, true)
         return Ok(Seat.Active(service))
     let waiting: u32 = standby_of(service).unwrap_or(0)
     if not standby or (waiting != 0 and waiting != pid)
@@ -311,15 +341,101 @@ pub fn service_active_resolver() -> Option<u32>
         Err(_) => None
 
 # ServiceHandover: `name`'s standby becomes its active server. NoServer
-# without a live standby, and the active one keeps its seat.
+# without a live standby, and the active one keeps its seat; Busy while a
+# swap has the name.
 pub fn service_handover(pid: u32, name: @ServiceName) -> Result<(), ServiceError>
     let service: u32 = authorized(pid, name, CAP_RIGHT_HANDOVER)?
+    if not services[service as i64 - 1].state.is_serving()
+        return Err(ServiceError.Busy)
     match standby_of(service)
         Some(next) =>
             services[service as i64 - 1].active = next
             services[service as i64 - 1].standby = 0
             Ok(())
         None => Err(ServiceError.NoServer)
+
+# ServiceFreeze: `pid`, `name`'s live active server, serves it no more until
+# it thaws it. NotYours for any other process, Busy when it is frozen
+# already or `pid` has yet to activate it. The service's id.
+pub fn service_freeze(pid: u32, name: @ServiceName) -> Result<u32, ServiceError>
+    let service: u32 = served_name(pid, name)?
+    stepped(services[service as i64 - 1].state.freeze(pid))?
+    Ok(service)
+
+# ServiceThaw: `pid`, which froze `name`, serves it again, and the callers
+# parked meanwhile connect to it. NotYours once it was adopted. The
+# service's id.
+pub fn service_thaw(pid: u32, name: @ServiceName) -> Result<u32, ServiceError>
+    let service: u32 = served_name(pid, name)?
+    stepped(services[service as i64 - 1].state.thaw(pid))?
+    swap_over(service)
+    Ok(service)
+
+# What an adopter takes.
+pub struct Adoption
+    service: u32
+    from: AdoptFrom
+
+# ServiceAdopt, before anything moves: what `pid`, `name`'s live standby,
+# would adopt now. NotYours for any other process, NotFrozen while there is
+# nothing to adopt.
+pub fn service_adoption(pid: u32, name: @ServiceName) -> Result<Adoption, ServiceError>
+    let service: u32 = authorized(pid, name, CAP_RIGHT_SERVE)?
+    if standby_of(service).unwrap_or(0) != pid
+        return Err(ServiceError.NotYours)
+    match services[service as i64 - 1].state.adoptable()
+        Ok(from) => Ok(Adoption { service: service, from: from })
+        Err(why) => Err(ServiceError.of(why))
+
+# What service_adoption found has all moved to `pid`, and the name with it.
+pub fn service_adopted(service: u32, pid: u32)
+    let at: @&Service = @&services[service as i64 - 1]
+    at.state.adopt(pid)
+    at.active = pid
+    at.standby = 0
+
+# ServiceActivate: `pid` serves `name`, which it adopted, and the callers
+# parked meanwhile connect to it. NotYours for any other process. The
+# service's id.
+pub fn service_activate(pid: u32, name: @ServiceName) -> Result<u32, ServiceError>
+    let service: u32 = served_name(pid, name)?
+    stepped(services[service as i64 - 1].state.activate(pid))?
+    swap_over(service)
+    Ok(service)
+
+# The id of `name` when `pid` is its live active server.
+fn served_name(pid: u32, name: @ServiceName) -> Result<u32, ServiceError>
+    match service_served_by(pid, name)
+        Some(service) => Ok(service)
+        None => Err(ServiceError.NotYours)
+
+# `service` has a server again after a swap: whoever waited for it connects,
+# unless its holder keeps them.
+fn swap_over(service: u32)
+    if not services[service as i64 - 1].held
+        answer_parked(service, true)
+
+# A name as /sys shows it, its pids 0 for nobody.
+pub struct NameRow
+    service: u32
+    name: ServiceName
+    state: NameState
+    active: u32
+    standby: u32
+
+# The `index`th name of this boot, or None past the last.
+pub fn service_row(index: i64) -> Option<NameRow>
+    if not (0 <= index < services_count)
+        return None
+    let service: u32 = (index + 1) as u32
+    Some(NameRow {
+        service: service, name: services[index].name, state: services[index].state,
+        active: active_of(service).unwrap_or(0), standby: standby_of(service).unwrap_or(0),
+    })
+
+# Whether `service` has no swap under way.
+pub fn service_is_serving(service: u32) -> bool
+    services[service as i64 - 1].state.is_serving()
 
 # ServiceHold: connects to `name` park for at most `limit_ms` each, until
 # service_release. Holding it again sets the limit, for callers already
@@ -358,9 +474,14 @@ pub fn service_release(pid: u32, name: @ServiceName, open: bool) -> Result<(), S
     let_go(service, open)
     Ok(())
 
-# The hold on `service` ends, and each parked caller has its answer.
+# The hold on `service` ends, and each parked caller has its answer. Those
+# to let through wait on while a swap has the name: its end answers them.
 fn let_go(service: u32, open: bool)
     services[service as i64 - 1].held = false
+    if not open or services[service as i64 - 1].state.is_serving()
+        answer_parked(service, open)
+
+fn answer_parked(service: u32, open: bool)
     loop
         match next_parked(service)
             Some(row) =>
@@ -398,22 +519,24 @@ fn wake_parked(service: u32)
             proc_wake_pid(parked[row].pid as u64, BLOCK_WAIT)
 
 # The process `pid` has exited, and its capability table is freed: a name it
-# held goes to its server, or to nobody, and a wait it was in is over.
+# held goes to its server, or to nobody, a wait it was in is over, and a swap
+# it was in the middle of leaves the name orphaned.
 pub fn service_process_exited(pid: u32)
     service_unpark(pid)
     for k in 0..services_count
+        let _ = services[k].state.died(pid)
         if services[k].holder == pid
             services[k].holder = 0
             if services[k].held
                 let_go((k + 1) as u32, true)
 
-# Park `pid` on `service`, which is held. Busy when the holder can't be told
-# that the name is wanted: nobody would start the server.
+# Park `pid` on `service`, which is held or in a swap. Busy when the holder
+# can't be told that the name is wanted: nobody would start the server.
 fn park(
     pid: u32, service: u32, now_ns: u64, patience_ms: u64, want: Want
 ) -> Result<(), ServiceError>
     let at: @&Service = @&services[service as i64 - 1]
-    if not at.wanted
+    if at.held and not at.wanted
         if not tell_holder(service, EVENT_WANTED, 0)
             return Err(ServiceError.Busy)
         at.wanted = true
@@ -447,8 +570,9 @@ pub fn service_turn(pid: u32, now_ns: u64) -> Turn
     Turn.Refused(ServiceError.NoServer)
 
 fn time_left(caller: @Parked, now_ns: u64) -> Turn
-    let limit_ms: u64 = services[caller.service as i64 - 1].limit_ms
-    let bound_ms: u64 = if caller.patience_ms < limit_ms then caller.patience_ms else limit_ms
+    let at: @Service = @services[caller.service as i64 - 1]
+    let capped: bool = at.held and at.limit_ms < caller.patience_ms
+    let bound_ms: u64 = if capped then at.limit_ms else caller.patience_ms
     let waited_ns: u64 = now_ns -% caller.since_ns
     if waited_ns >= bound_ms * NS_PER_MS
         return Turn.Refused(ServiceError.NoServer)
@@ -476,7 +600,7 @@ pub fn service_resolver_for(pid: u32, now_ns: u64) -> Resolver
                 Some(id) => id
                 None => return Resolver.Absent
         Err(_) => return Resolver.Absent
-    if services[service as i64 - 1].held
+    if is_parking(service)
         return match park(pid, service, now_ns, HOLD_LIMIT_MAX_MS, Want.Exchange)
             Ok(_) => Resolver.Held
             Err(_) => Resolver.Full
@@ -489,15 +613,21 @@ pub enum Connected
     Open(CapHandle)     # the caller's end of the channel
     Parked              # the name is held: service_turn has the answer
 
+# Whether a connect to `service` waits: its holder is not done with it, or
+# the process to connect to is being replaced.
+fn is_parking(service: u32) -> bool
+    let at: @Service = @services[service as i64 - 1]
+    at.held or not at.state.is_serving()
+
 # ServiceConnect: a new channel from `pid` to `name`'s active server. On a
-# held name the caller parks from `now_ns` for up to `patience_ms`, or gets
+# held name, or one in a swap, the caller parks from `now_ns` for up to `patience_ms`, or gets
 # Busy with no patience.
 pub fn service_connect(
     pid: u32, name: @ServiceName, now_ns: u64, patience_ms: u64
 ) -> Result<Connected, ServiceError>
     let service: u32 = authorized(pid, name, CAP_RIGHT_CONNECT)?
     let grant: u32 = grant_for(pid, service, CAP_RIGHT_CONNECT).unwrap_or(0)
-    if services[service as i64 - 1].held and active_of(service).unwrap_or(0) != pid
+    if is_parking(service) and active_of(service).unwrap_or(0) != pid
         park(pid, service, now_ns, patience_ms, Want.Channel(grant))?
         return Ok(Connected.Parked)
     Ok(Connected.Open(connect_now(pid, service, grant)?))

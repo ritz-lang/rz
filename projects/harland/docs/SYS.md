@@ -21,6 +21,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 |------|------|--------|-------|
 | `/sys` | Dir | Dir | the kernel view's root |
 | `/sys/klog` | File | Klog | the whole kernel log ring, oldest first (dmesg) |
+| `/sys/names` | File | Names | one line per service name: the name, its state (serving, frozen, adopting or orphaned), its server's pid and its standby's |
 | `/sys/proc` | Dir | Dir | table, then one directory per live process, named by pid |
 | `/sys/proc/table` | File | ProcTable | one line per process listed: pid, ppid, job, state, cpu_ns, mem_bytes (- when unknown), io_read_bytes, io_write_bytes, syscalls, forwards, name, cmdline, tab-separated; a byte below 0x20 in name or cmdline is a space |
 | `/sys/proc/<pid>` | Dir | Dir | a process's files: name, pid, ppid, state, cwd, cpu, cmdline, job, cpu_ns, mem_bytes, io_read_bytes, io_write_bytes, forwards, home, syscalls, class |

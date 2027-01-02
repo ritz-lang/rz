@@ -17,6 +17,12 @@
 # link_wait_mount), which takes the row by mounting the same prefix. So a
 # path never falls back to the kernel's tree while its service restarts.
 #
+# A row also has a generation: the process whose ServiceMount began it. A
+# swap (ipc/name_state.ritz) keeps it, whoever serves, so the exchanges and
+# the handles of a generation stay good; the exit of its server ends it.
+# While a swap is under way the row is paused: it has a generation and no
+# server, and a call on its paths waits as on a vacant one.
+#
 # Rows are written on the BSP (ServiceMount and the exit path are not
 # SYS_LOCAL), each in full before the fence that publishes it; a proxied
 # call on another CPU reads them, so a published row is never torn.
@@ -55,18 +61,21 @@ pub enum ServedRefusal
 pub struct ServedBy
     service: u32
     pid: u32                # 0 while the service has no server
+    generation: u32         # 0 while the mount is vacant
     mount_len: i64
 
 # A live row: the service, its server and the prefix it serves.
 pub struct ServedMount
     service: u32
     pid: u32                # 0 while the service has no server
+    generation: u32
     prefix: StrView         # a view of the row: good until the row goes
 
 struct ServedRow
     live: bool
     service: u32
-    pid: u32                # 0: vacant
+    pid: u32                # 0: vacant, or paused
+    generation: u32         # 0: vacant
     len: i64
     bytes: [SERVED_PREFIX_MAX]u8
 
@@ -76,7 +85,7 @@ pub struct ServedTable
 impl ServedTable
     pub fn new() -> ServedTable
         let empty = ServedRow {
-            live: false, service: 0, pid: 0, len: 0, bytes: [0; SERVED_PREFIX_MAX],
+            live: false, service: 0, pid: 0, generation: 0, len: 0, bytes: [0; SERVED_PREFIX_MAX],
         }
         ServedTable { rows: [empty; SERVED_MAX] }
 
@@ -92,9 +101,10 @@ impl ServedTable
         let old: Option<i64> = self.row_of(service)
         match old
             Some(i) =>
-                if self.rows[i].pid != 0
+                if self.rows[i].generation != 0
                     return Err(ServedRefusal.Mounted)
                 if self.prefix_at(i).eq(prefix)
+                    atomic_store(@self.rows[i].generation, pid)
                     atomic_store(@self.rows[i].pid, pid)
                     return Ok(())
             None => pass
@@ -106,6 +116,7 @@ impl ServedTable
         self.rows[free].len = prefix.len
         self.rows[free].service = service
         self.rows[free].pid = pid
+        self.rows[free].generation = pid
         fence()
         self.rows[free].live = true
         Ok(())
@@ -147,10 +158,27 @@ impl ServedTable
     pub fn at(self: @ServedTable, path: StrView) -> Option<ServedBy>
         for i in 0..SERVED_MAX
             if self.rows[i].live and route_is_dir(path, self.prefix_at(i))
-                return Some(ServedBy {
-                    service: self.rows[i].service, pid: self.server_at(i),
-                    mount_len: self.rows[i].len,
-                })
+                return Some(self.served_at(i))
+        None
+
+    fn served_at(self: @ServedTable, i: i64) -> ServedBy
+        ServedBy {
+            service: self.rows[i].service, pid: self.server_at(i),
+            generation: atomic_load(@self.rows[i].generation), mount_len: self.rows[i].len,
+        }
+
+    # Who serves generation `generation` now, its pid 0 while a swap has it.
+    # None once the generation has ended, and for 0, which is none.
+    pub fn now_serving(self: @ServedTable, generation: u32) -> Option<ServedBy>
+        let i: i64 = self.row_in(generation)?
+        Some(self.served_at(i))
+
+    fn row_in(self: @ServedTable, generation: u32) -> Option<i64>
+        if generation == 0
+            return None
+        for i in 0..SERVED_MAX
+            if self.rows[i].live and atomic_load(@self.rows[i].generation) == generation
+                return Some(i)
         None
 
     # The process that serves service `service`'s mount: 0 while the mount
@@ -159,29 +187,65 @@ impl ServedTable
         let i: i64 = self.row_of(service)?
         Some(self.server_at(i))
 
-    # The prefix process `pid` serves, or None: no process is 0, a vacant
-    # row's.
-    pub fn mount_of(self: @ServedTable, pid: u32) -> Option<StrView>
-        if pid == 0
-            return None
-        for i in 0..SERVED_MAX
-            if self.rows[i].live and self.server_at(i) == pid
-                return Some(self.prefix_at(i))
-        None
+    # The prefix generation `generation` is of, or None once it has ended.
+    pub fn mount_of(self: @ServedTable, generation: u32) -> Option<StrView>
+        let i: i64 = self.row_in(generation)?
+        Some(self.prefix_at(i))
 
     # Row `i`'s mount, or None when the row is free or `i` is no row.
     pub fn mount_at(self: @ServedTable, i: i64) -> Option<ServedMount>
         if not (0 <= i < SERVED_MAX) or not self.rows[i].live
             return None
         Some(ServedMount {
-            service: self.rows[i].service, pid: self.server_at(i), prefix: self.prefix_at(i),
+            service: self.rows[i].service, pid: self.server_at(i),
+            generation: atomic_load(@self.rows[i].generation), prefix: self.prefix_at(i),
         })
 
-    # Process `pid` exited: the row it served is vacant.
-    pub fn vacate(self: @&ServedTable, pid: u32)
+    # Process `pid` exited: the row it served is vacant, and the generation
+    # that ended with it is the answer. None when it served none, as the
+    # owner of a swap: a paused row outlives it.
+    pub fn vacate(self: @&ServedTable, pid: u32) -> Option<u32>
+        if pid == 0
+            return None
         for i in 0..SERVED_MAX
             if self.rows[i].live and self.rows[i].pid == pid
                 atomic_store(@self.rows[i].pid, 0)
+                return Some(self.end_generation(i))
+        None
+
+    fn end_generation(self: @&ServedTable, i: i64) -> u32
+        let ended: u32 = self.rows[i].generation
+        atomic_store(@self.rows[i].generation, 0)
+        ended
+
+    # Service `service`'s paths wait from here on: a swap has its name.
+    pub fn pause(self: @&ServedTable, service: u32)
+        match self.row_of(service)
+            Some(i) => atomic_store(@self.rows[i].pid, 0)
+            None => pass
+
+    # The generation of `service`'s mount, or 0 when it has none or a vacant
+    # one.
+    pub fn generation_of(self: @ServedTable, service: u32) -> u32
+        match self.row_of(service)
+            Some(i) => self.rows[i].generation
+            None => 0
+
+    # Process `pid` serves the paused mount of `service` on.
+    pub fn resume(self: @&ServedTable, service: u32, pid: u32)
+        match self.row_of(service)
+            Some(i) =>
+                if self.rows[i].generation != 0
+                    atomic_store(@self.rows[i].pid, pid)
+            None => pass
+
+    # The paused mount of `service` is vacant: nobody will adopt it. The
+    # generation that ended, or None when it was not paused.
+    pub fn abandon(self: @&ServedTable, service: u32) -> Option<u32>
+        let i: i64 = self.row_of(service)?
+        if self.rows[i].pid != 0 or self.rows[i].generation == 0
+            return None
+        Some(self.end_generation(i))
 
     fn server_at(self: @ServedTable, i: i64) -> u32
         atomic_load(@self.rows[i].pid)

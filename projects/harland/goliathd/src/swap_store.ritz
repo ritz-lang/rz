@@ -1,0 +1,297 @@
+# The service /test/swap_probe replaces (swap_probe.ritz): two counts, each
+# a file, which live in the name's ledger; the exchanges it answers them on;
+# and the record one of its servers leaves the next.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.driver { drv_notify_wait }
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.harland.abi { KeptKind }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_freeze, service_keep }
+import ritzlib.shm { shm_map_handle, shm_notify }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import ritzlib.span { span_from_strview, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import blockdrv.blk_snapshot { blk_frozen_write }
+import blockdrv.disk { Disk }
+import blockdrv.drive { VirtioPci }
+import blockdrv.frozen { BlkFrozen }
+import driver_abi.wait {
+    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, WAIT_OUT_CAP,
+    WAIT_SOURCE_CAP, WaitEvent, WaitRequest, WaitSource,
+}
+import storage_abi.exchange { StatRecord, StoreDone, StoreReq }
+import storage_abi.request { StoreFileKind, StoreKind }
+import storage_abi.ring { StoreMarks, StoreServer, Take, store_region }
+import goliathd.request { Taken, decode }
+
+pub const NAME: StrView = "test.store"
+const COUNT_PATH: StrView = "/srv/swap/count"          # then the count's digit
+pub const COUNTS: i64 = 2
+
+# The longest anything here is waited for.
+pub const WAIT_MS: i64 = 90000
+# How long a server serves before it looks at what comes next.
+pub const SERVE_MS: i64 = 500
+# The longest sleep of a server's wait.
+const SLEEP_MS: u64 = 20
+
+const FILE_MODE: u32 = 384                 # 0600
+
+# What did not go as it should, and how.
+pub struct Fault
+    what: StrView
+    why: StrView
+
+pub fn fault<T>(what: StrView, why: StrView) -> Result<T, Fault>
+    Err(Fault { what: what, why: why })
+
+pub fn done<T>(what: StrView, result: Result<T, Errno>) -> Result<T, Fault>
+    match result
+        Ok(v) => Ok(v)
+        Err(e) => Err(Fault { what: what, why: e.name() })
+
+# `answer` is `want`, and nothing else.
+pub fn refused<T>(what: StrView, answer: Result<T, Errno>, want: Errno) -> Result<(), Fault>
+    match answer
+        Ok(_) => fault<()>(what, "was allowed")
+        Err(e) => if e.code() == want.code() then Ok(()) else fault<()>(what, e.name())
+
+# The counts, in the ledger: true whoever serves.
+pub struct Ledger
+    counts: [COUNTS]u64
+
+pub const CLIENTS_MAX: i64 = 32
+const SNAPSHOT_BYTES: i64 = 1024
+
+# The handover record: where each exchange stands, by its client, and the
+# disk's queue (blk_snapshot).
+struct ClientMark
+    client: u64
+    marks: StoreMarks
+
+pub struct Record
+    clients: [CLIENTS_MAX]ClientMark
+    count: i64
+    disk_len: i64
+    disk: [SNAPSHOT_BYTES]u8
+
+impl Record
+    # Where client `client`'s exchange stands: its newest, when an earlier one
+    # had not been let go yet. One that is not here came as the server froze,
+    # which never heard of it.
+    pub fn marks_of(self: @Record, client: u32) -> StoreMarks
+        var i: i64 = self.count
+        while i > 0
+            i -= 1
+            if self.clients[i].client == client as u64
+                return self.clients[i].marks
+        StoreMarks { taken: 0, answered: 0 }
+
+pub fn ledger() -> Result<@&Ledger, Fault>
+    let size: i64 = sizeof(Ledger) as i64
+    let kept: CapHandle = done("the ledger", service_keep(NAME, KeptKind.Ledger, size))?
+    let va: u64 = done("the ledger's map", shm_map_handle(kept.packed()))?
+    Ok(@&*(va as *Ledger))
+
+pub fn record() -> Result<@&Record, Fault>
+    let size: i64 = sizeof(Record) as i64
+    let kept: CapHandle = done("the record", service_keep(NAME, KeptKind.Record, size))?
+    let va: u64 = done("the record's map", shm_map_handle(kept.packed()))?
+    Ok(@&*(va as *Record))
+
+struct Exchange
+    handle: u64
+    client: u32
+    end: StoreServer
+
+pub struct Store
+    irq: u64
+    counts: @&Ledger
+    exchanges: Vec<Exchange>
+
+impl Store
+    pub fn new(irq: u64) -> Result<Store, Fault>
+        Ok(Store { irq: irq, counts: ledger()?, exchanges: vec_new<Exchange>() })
+
+    pub fn attach(self: @&Store, handle: u64, client: u32, marks: StoreMarks) -> Result<(), Fault>
+        let va: u64 = done("an exchange's map", shm_map_handle(handle))?
+        self.exchanges.push(Exchange {
+            handle: handle, client: client, end: StoreServer.resume(store_region(va), marks),
+        })
+        Ok(())
+
+    # Serve for SERVE_MS, and then until `until` is there.
+    pub fn serve_until(self: @&Store, until: StrView) -> Result<(), Fault>
+        let clock: Instant = Instant.now()
+        loop
+            self.round()?
+            let ms: i64 = clock.elapsed().as_millis()
+            if ms >= SERVE_MS and path_exists(until)
+                return Ok(())
+            if ms >= WAIT_MS
+                return fault<()>(until, "never appeared")
+            self.sleep()?
+
+    pub fn serve_for(self: @&Store, ms: i64) -> Result<(), Fault>
+        let clock: Instant = Instant.now()
+        while clock.elapsed().as_millis() < ms
+            self.round()?
+            self.sleep()?
+        Ok(())
+
+    # Serve until every client is gone.
+    pub fn serve_clients_out(self: @&Store) -> Result<(), Fault>
+        let clock: Instant = Instant.now()
+        while self.exchanges.len() > 0
+            if clock.elapsed().as_millis() >= WAIT_MS
+                return fault<()>("a client", "does not leave")
+            self.round()?
+            self.sleep()?
+        Ok(())
+
+    # Answer every request that waits.
+    fn round(self: @&Store) -> Result<(), Fault>
+        for i in 0..self.exchanges.len()
+            self.answer_all(@&self.exchanges[i])?
+        Ok(())
+
+    fn answer_all(self: @&Store, ex: @&Exchange) -> Result<(), Fault>
+        loop
+            let took: Take = match ex.end.take()
+                Ok(t) => t
+                Err(_) => return fault<()>("an exchange", "is broken")
+            match took
+                Request(seq, req) =>
+                    let answer: StoreDone = self.counts.answer(req, ex.end.arena())
+                    if ex.end.answer(seq, answer).is_err()
+                        return fault<()>("an exchange", "takes no answer")
+                Empty | Stalled => break
+        if ex.end.client_parked()
+            # The kernel's client has no latch: it is woken, and says nothing.
+            let _ = shm_notify(ex.handle, EVENT_DATA)
+        Ok(())
+
+    # Until a request comes, or a client comes or goes, or SLEEP_MS.
+    fn sleep(self: @&Store) -> Result<(), Fault>
+        var sources: [WAIT_SOURCE_CAP]WaitSource = [WaitSource.of(0, 0); WAIT_SOURCE_CAP]
+        let silence = WaitEvent { handle: 0, bits: 0, grant: 0 }
+        var events: [WAIT_OUT_CAP]WaitEvent = [silence; WAIT_OUT_CAP]
+        var ms: u64 = SLEEP_MS
+        for i in 0..self.exchanges.len()
+            self.exchanges[i].end.park(true)
+            sources[i] = WaitSource.of(self.exchanges[i].handle, EVENT_DATA)
+        for i in 0..self.exchanges.len()
+            if self.exchanges[i].end.has_requests()
+                ms = 0
+        var req = WaitRequest {
+            sources: @sources[0], source_count: self.exchanges.len() as u32, out_cap: WAIT_OUT_CAP,
+            out: @events[0], deadline: ms, out_count: 0, flags: 0,
+        }
+        let none: []WaitEvent = []
+        let waited = drv_notify_wait<WaitEvent>(self.irq, span_of_bytes<WaitRequest>(@&req), @none)
+        done("the wait", waited)?
+        for i in 0..self.exchanges.len()
+            self.exchanges[i].end.park(false)
+        for i in 0..req.out_count as i64
+            self.heard(events[i])?
+        Ok(())
+
+    fn heard(self: @&Store, ev: WaitEvent) -> Result<(), Fault>
+        if (ev.bits & EVENT_ATTACH) != 0
+            return self.attach(ev.handle, ev.grant as u32, StoreMarks { taken: 0, answered: 0 })
+        if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+            for i in 0..self.exchanges.len()
+                if self.exchanges[i].handle == ev.handle
+                    self.exchanges.remove_at(i)
+                    break
+        Ok(())
+
+    # Stop, leave the record, and freeze the name.
+    pub fn freeze(self: @&Store, disk: @&Disk<VirtioPci>) -> Result<@&Record, Fault>
+        let left: @&Record = record()?
+        left.count = self.exchanges.len()
+        for i in 0..self.exchanges.len()
+            match self.exchanges[i].end.marks()
+                Some(marks) =>
+                    let client: u64 = self.exchanges[i].client as u64
+                    left.clients[i] = ClientMark { client: client, marks: marks }
+                None => return fault<@&Record>("an exchange", "holds a request")
+        let frozen: BlkFrozen = match disk.freeze()
+            Ok(f) => f
+            Err(_) => return fault<@&Record>("the disk", "would not freeze")
+        let room: [u8] = @left.disk
+        match snapshot_of(room, @frozen)
+            Ok(n) => left.disk_len = n
+            Err(_) => return fault<@&Record>("the record", "has no room for the disk")
+        done("service_freeze", service_freeze(NAME))?
+        Ok(left)
+
+fn snapshot_of(room: [u8], frozen: @BlkFrozen) -> Result<i64, SnapError>
+    var w: SnapWriter = snap_writer(room, 0)?
+    blk_frozen_write(@&w, frozen)?
+    w.finish()
+
+impl Ledger
+    # The answer to `req`, whose ranges are in `arena`.
+    fn answer(self: @&Ledger, req: StoreReq, arena: [u8]) -> StoreDone
+        let said: Result<u64, Errno> = match decode(req, arena)
+            Ok(t) => self.run(@t, arena)
+            Err(why) => Err(why.errno())
+        match said
+            Ok(value) => StoreDone { tag: req.tag, status: 0, value: value, aux: value, _pad: 0 }
+            Err(e) => StoreDone { tag: req.tag, status: 0 - e.code(), value: 0, aux: 0, _pad: 0 }
+
+    # A count's handle is its index plus one.
+    fn run(self: @&Ledger, t: @Taken, arena: [u8]) -> Result<u64, Errno>
+        let data: [u8] = arena[t.data.off as i64..t.data.off as i64 + t.data.len as i64]
+        match t.kind
+            Open => Ok(count_of(t.path())? as u64 + 1)
+            Close => Ok(0)
+            Stat => self.stat(count_of(t.path())?, data)
+            StatHandle => self.stat(held(t.handle)?, data)
+            Write =>
+                let i: i64 = held(t.handle)?
+                self.counts[i] = self.counts[i] + 1
+                Ok(t.data.len as u64)
+            Read =>
+                let text: String = self.text(held(t.handle)?)
+                let rest: StrView = text.as_view().skip(t.offset as i64)
+                let n: i64 = if rest.len < data.len then rest.len else data.len
+                data[0..n].copy_from(span_from_strview(rest.take(n)))
+                Ok(n as u64)
+            # No path here is a link.
+            _ => Err(Errno.Inval)
+
+    fn text(self: @Ledger, i: i64) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.counts[i]}\n")
+        out
+
+    fn stat(self: @Ledger, i: i64, data: [u8]) -> Result<u64, Errno>
+        if data.len < sizeof(StatRecord) as i64
+            return Err(Errno.Inval)
+        let out: *StatRecord = data.ptr as *StatRecord
+        *out = StatRecord {
+            ino: i as u64 + 1, size: self.text(i).len() as u64, mtime_ns: 0, mode: FILE_MODE,
+            links: 1, kind: StoreFileKind.File as u8, _pad: [0; 7],
+        }
+        Ok(sizeof(StatRecord))
+
+# The count `path` names.
+fn count_of(path: StrView) -> Result<i64, Errno>
+    if not path.starts_with(COUNT_PATH)
+        return Err(Errno.NoEnt)
+    match path.skip(COUNT_PATH.len).parse_i64()
+        Some(i) => if 0 <= i < COUNTS then Ok(i) else Err(Errno.NoEnt)
+        None => Err(Errno.NoEnt)
+
+fn held(handle: u32) -> Result<i64, Errno>
+    if handle == 0 or handle as i64 > COUNTS
+        return Err(Errno.BadF)
+    Ok(handle as i64 - 1)

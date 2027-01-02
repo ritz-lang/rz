@@ -1,0 +1,160 @@
+# What a disk's owner is given (docs/SUPERVISOR.md section 4.3): a boot page it
+# can only read, the IRQ and the register windows; and the move of a
+# process's disks to another, all of them or none.
+#
+# DeviceAssign moves one disk from a frozen owner (syscall/runtime/device.ritz),
+# and ServiceAdopt every disk of a service (syscall/runtime/adopt.ritz).
+
+import klog { KlogLine, klog }
+import serial { StrView }
+import cap.table { cap_kernel_grant_next_irq, cap_kernel_take_back }
+import cap.types {
+    CapHandle, CAP_RIGHT_READ, cap_handle_is_valid, cap_handle_pack, cap_handle_unpack,
+}
+import driver_abi.boot { DriverBoot, driver_boot_at }
+import drivers.device_grant { DeviceGrant }
+import drivers.device_table { DEVICE_MAX }
+import mm.shm { shm_destroy, shm_page }
+import mm.vmm { phys_to_virt }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import syscall.runtime.device_grants {
+    AssignError, BootPage, device_boot, device_boot_page, device_boot_write, device_handles,
+    device_line, device_moved_log, device_windows,
+}
+import syscall.runtime.driver { HandOver, devices, drv_devices_hand_over }
+import syscall.runtime.net { pml4_of }
+
+# The MSI-X entry a disk's request queue raises; entry 0 is a virtio
+# disk's configuration changes and an NVMe controller's admin queue. An AHCI
+# HBA has one MSI message for everything.
+const BLK_MSIX_REQUESTS: u16 = 1
+
+# Give `pid` the disk in row `i`, which nobody owns.
+pub fn disk_take(i: i32, pid: u64) -> Result<(), AssignError>
+    # The owner from here on, grants or not: its exit is what frees the
+    # device, whatever it was given.
+    devices.own(i, pid)
+    match disk_grants(i, pid)
+        Ok(_) => Ok(())
+        Err(why) =>
+            not_granted(i, pid, why)
+            Err(AssignError.Grants)
+
+fn disk_grants(i: i32, pid: u64) -> Result<(), StrView>
+    let g: @DeviceGrant = @devices.rows[i].hw
+    let page: BootPage = device_boot_page(pid, CAP_RIGHT_READ)?
+    var boot: DriverBoot = device_boot(g, @page)
+    device_handles(pid, devices.rows[i].object_id, g, @&boot)?
+    boot.msix_rx = BLK_MSIX_REQUESTS
+    device_boot_write(i, @page, @boot)
+    Ok(())
+
+fn not_granted(i: i32, pid: u64, why: StrView)
+    var line: KlogLine = device_line(i)
+    line.text(" -> pid ")
+    line.dec(pid as i64)
+    line.text(": ")
+    line.text(why)
+    line.text("\n")
+    klog(line.view())
+
+# Move the disk in row `i` whole to `pid`. False, with nothing moved, when
+# a DMA run would not; Grants, with nothing moved either, when `pid` can't be
+# given what a disk's owner has.
+pub fn disk_hand_over(i: i32, owner: u64, pid: u64) -> Result<bool, AssignError>
+    var m: DiskMove = DiskMove.new(owner, pid)
+    if not m.stage(i)
+        m.unstage()
+        return Err(AssignError.Grants)
+    if m.commit()
+        return Ok(true)
+    m.unstage()
+    Ok(false)
+
+# A frozen owner's disks on their way to another process. stage makes all
+# that the taker needs of one disk, and commit moves every disk staged or
+# none of them.
+pub struct DiskMove
+    from: u64
+    to: u64
+    count: i64
+    rows: [DEVICE_MAX]i32
+    pages: [DEVICE_MAX]BootPage
+
+impl DiskMove
+    pub fn new(from: u64, to: u64) -> DiskMove
+        let no_handle: CapHandle = cap_handle_unpack(0)
+        let none = BootPage { object_id: 0, handle: no_handle, va: 0 }
+        DiskMove {
+            from: from, to: to, count: 0, rows: [0; DEVICE_MAX], pages: [none; DEVICE_MAX],
+        }
+
+    # The disk in row `i`, the owner's, is to move too: its boot page and
+    # handles are the taker's now. False, logged, when one was not made: the
+    # caller unstages.
+    pub fn stage(self: @&DiskMove, i: i32) -> bool
+        let g: @DeviceGrant = @devices.rows[i].hw
+        let page: BootPage = match device_boot_page(self.to, CAP_RIGHT_READ)
+            Ok(made) => made
+            Err(why) =>
+                not_granted(i, self.to, why)
+                return false
+        var boot: DriverBoot = device_boot(g, @page)
+        boot.msix_rx = BLK_MSIX_REQUESTS
+        let object: u64 = devices.rows[i].object_id
+        let irq: CapHandle = cap_kernel_grant_next_irq(self.to as u32, self.from as u32, object)
+        let granted: bool = cap_handle_is_valid(irq)
+        if granted
+            boot.irq = cap_handle_pack(irq)
+        let windows: Result<(), StrView> = if granted
+            device_windows(self.to, g, @&boot)
+        else
+            Err("the IRQ capability was not granted")
+        # In the page before anything can fail: unstage reads it back.
+        *record_in(@page) = boot
+        self.rows[self.count] = i
+        self.pages[self.count] = page
+        self.count += 1
+        match windows
+            Ok(_) => true
+            Err(why) =>
+                not_granted(i, self.to, why)
+                false
+
+    # Undo every stage: the taker's handles and boot pages go.
+    pub fn unstage(self: @DiskMove)
+        let pid: u32 = self.to as u32
+        for k in 0..self.count
+            let boot: DriverBoot = *record_in(@self.pages[k])
+            for w in 0..boot.window_count
+                let _ = cap_kernel_take_back(pid, cap_handle_unpack(boot.windows[w].handle))
+            if boot.irq != 0
+                let _ = cap_kernel_take_back(pid, cap_handle_unpack(boot.irq))
+            let _ = cap_kernel_take_back(pid, self.pages[k].handle)
+            shm_destroy(self.pages[k].object_id)
+
+    # The disks are the taker's, with their DMA runs, as they stand. False,
+    # logged, with every one still the owner's.
+    pub fn commit(self: @DiskMove) -> bool
+        var objects: [DEVICE_MAX]u64 = [0; DEVICE_MAX]
+        for k in 0..self.count
+            objects[k] = devices.rows[self.rows[k]].object_id
+        let all: [u64] = @objects
+        let end: HandOver = drv_devices_hand_over(
+            self.from as u32, self.to as u32, pml4_of(self.to as u32), all[0..self.count])
+        let runs: u32 = match end.moved()
+            Some(n) => n
+            None =>
+                for k in 0..self.count
+                    not_granted(self.rows[k], self.to, end.refusal().unwrap_or(""))
+                return false
+        for k in 0..self.count
+            let i: i32 = self.rows[k]
+            devices.own(i, self.to)
+            devices.rows[i].boot_va = self.pages[k].va
+            device_moved_log(i, self.from, self.to, runs)
+        true
+
+fn record_in(page: @BootPage) -> *DriverBoot
+    driver_boot_at(phys_to_virt(shm_page(page.object_id, 0)))

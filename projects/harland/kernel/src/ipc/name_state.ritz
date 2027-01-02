@@ -1,0 +1,120 @@
+# The state of a service's name (docs/STORAGE_SERVICE.md section 6.2)
+#
+# A swap moves everything the kernel holds for a name from its server to
+# the name's standby. Each step is one call by one process, so a swap
+# survives the death of anyone in it, the supervisor included:
+#
+#   Serving    --freeze, by the server-->   Frozen(A)
+#   Frozen(A)  --thaw, by A-->              Serving
+#   Frozen(A)  --adopt, by the standby-->   Adopting(B)
+#   Adopting(B) --activate, by B-->         Serving
+#   the owner of a frozen or an adopting name dies --> Orphaned
+#   Orphaned   --adopt, by the standby-->   Adopting(C)
+#   Orphaned   --a server started afresh--> Serving
+#
+# The module decides and moves nothing: ipc/service.ritz keeps one state a
+# name, and syscall/runtime/adopt.ritz moves what the name has.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+pub enum NameState
+    Serving                 # its server serves it, or it has none
+    Frozen(u32)             # this server stopped and touches nothing of the name's
+    Adopting(u32)           # this process has it all, and has written nothing yet
+    Orphaned                # frozen or adopting when its owner died: kept for an adopter
+
+pub enum StateError
+    NotServing              # the move starts from a serving name, or an orphaned one
+    NotFrozen               # there is nothing to adopt yet
+    NotOwner                # another process's move, or too late for it
+
+# Whom an adopter takes a name from.
+pub enum AdoptFrom
+    Live(u32)               # its frozen server: devices move as they stand
+    Nobody                  # a dead owner, whose exit reset its devices
+
+impl NameState
+    pub fn is_serving(self: @NameState) -> bool
+        match *self
+            Serving => true
+            _ => false
+
+    # The process `self` is frozen by, if it is.
+    fn freezer(self: @NameState) -> Option<u32>
+        match *self
+            Frozen(pid) => Some(pid)
+            _ => None
+
+    # The process that adopted `self` and has yet to activate it, if any.
+    fn adopter(self: @NameState) -> Option<u32>
+        match *self
+            Adopting(pid) => Some(pid)
+            _ => None
+
+    # The process a frozen or an adopting name is with, 0 for the others.
+    pub fn owner(self: @NameState) -> u32
+        match *self
+            Serving => 0
+            Frozen(pid) => pid
+            Adopting(pid) => pid
+            Orphaned => 0
+
+    # The state's name in /sys/names.
+    pub fn label(self: @NameState) -> StrView
+        match *self
+            Serving => "serving"
+            Frozen(_) => "frozen"
+            Adopting(_) => "adopting"
+            Orphaned => "orphaned"
+
+    # `pid`, the name's server, freezes it. NotServing in any other state.
+    pub fn freeze(self: @&NameState, pid: u32) -> Result<(), StateError>
+        if not self.is_serving()
+            return Err(StateError.NotServing)
+        *self = NameState.Frozen(pid)
+        Ok(())
+
+    # `pid` takes its freeze back. NotOwner unless the name is frozen by it.
+    pub fn thaw(self: @&NameState, pid: u32) -> Result<(), StateError>
+        if pid == 0 or self.freezer().unwrap_or(0) != pid
+            return Err(StateError.NotOwner)
+        *self = NameState.Serving
+        Ok(())
+
+    # Whom an adopter would take the name from now, or NotFrozen.
+    pub fn adoptable(self: @NameState) -> Result<AdoptFrom, StateError>
+        match *self
+            Serving => Err(StateError.NotFrozen)
+            Frozen(owner) => Ok(AdoptFrom.Live(owner))
+            Adopting(_) => Err(StateError.NotFrozen)
+            Orphaned => Ok(AdoptFrom.Nobody)
+
+    # `pid` has everything of the name's, which was adoptable.
+    pub fn adopt(self: @&NameState, pid: u32)
+        *self = NameState.Adopting(pid)
+
+    # `pid` serves the name it adopted. NotOwner unless it did.
+    pub fn activate(self: @&NameState, pid: u32) -> Result<(), StateError>
+        if pid == 0 or self.adopter().unwrap_or(0) != pid
+            return Err(StateError.NotOwner)
+        *self = NameState.Serving
+        Ok(())
+
+    # Process `pid` died: whether it was the owner of a swap under way, so
+    # the kernel keeps what the name has for the next adopter.
+    pub fn died(self: @&NameState, pid: u32) -> bool
+        if pid == 0 or self.owner() != pid
+            return false
+        *self = NameState.Orphaned
+        true
+
+    # A server takes an orphaned name without adopting it, as after a
+    # crash: what the kernel kept goes. NotServing while the name has an
+    # owner; a serving name stays as it is.
+    pub fn start_afresh(self: @&NameState) -> Result<(), StateError>
+        if self.owner() != 0
+            return Err(StateError.NotServing)
+        *self = NameState.Serving
+        Ok(())

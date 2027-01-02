@@ -204,7 +204,8 @@ def test_the_link_page_is_netds_first_mapping_and_holds_the_record():
     record = _fn_body(grants, "device_boot")
     assert "magic: DRIVER_BOOT_MAGIC" in record and "frame" not in record
     handles = _fn_body(grants, "device_handles")
-    _in_order(handles, "CAP_TYPE_IRQ", "i >= DRIVER_BOOT_WINDOWS", "CAP_TYPE_MMIO")
+    _in_order(handles, "CAP_TYPE_IRQ", "device_windows(")
+    _in_order(_fn_body(grants, "device_windows"), "i >= DRIVER_BOOT_WINDOWS", "CAP_TYPE_MMIO")
     assert "driver_boot_at(phys_to_virt(shm_page(page.object_id, 0)))" in _fn_body(grants, "device_boot_write")
 
 

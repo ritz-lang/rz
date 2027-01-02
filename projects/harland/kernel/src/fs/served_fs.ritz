@@ -53,13 +53,13 @@ pub struct ServedPath
     served: ServedBy
     path: StrView           # the whole path, as the caller resolved it
 
-# An fd's file or directory in a service: the process that gave the handle,
-# so a call after it exited is Restarted, not a call on another's handle. A
-# spawn
+# An fd's file or directory in a service: the generation of the mount that
+# gave the handle, so a call after that ended is Restarted, not a call on
+# another's handle, and one after a swap goes on. A spawn
 # shares it (served_give): each holder's exchange then has the handle under
 # this one id, and each process's calls take its own exchange.
 pub struct ServedFile
-    service: u32
+    generation: u32
     handle: u32
 
 # What one getdents64 of a served directory wrote, and where the next
@@ -90,9 +90,9 @@ fn path_end(sp: @ServedPath) -> Result<@&ProxyEnd<LinkWait>, Errno>
             match link_wait_mount(at.service, until)
                 Ok(_) => continue
                 Err(why) => return Err(why.errno())
-        match link_made(at.pid, sp.path.take(at.mount_len), until)
+        match link_made(at.generation, sp.path.take(at.mount_len), until)
             Ok(_) =>
-                match store_link_current(at.pid)
+                match store_link_current(at.generation)
                     Some(end) => return Ok(end)
                     None => pass
             Err(why) =>
@@ -100,34 +100,34 @@ fn path_end(sp: @ServedPath) -> Result<@&ProxyEnd<LinkWait>, Errno>
                     return Err(why.errno())
         # Nothing to call: its server left meanwhile, or let the exchange go
         # at once and serves on.
-        if served_table().mount_of(at.pid).is_some()
+        if served_table().mount_of(at.generation).is_some()
             return Err(Errno.Io)
 
-# The caller has an exchange with process `service`, which serves `mount`.
+# The caller has an exchange on generation `generation` of `mount`.
 # On an AP the making moves the caller to the BSP and back.
-fn link_made(service: u32, mount: StrView, until: u64) -> Result<(), StoreLinkError>
-    match store_link_of(service, mount, until)
+fn link_made(generation: u32, mount: StrView, until: u64) -> Result<(), StoreLinkError>
+    match store_link_of(generation, mount, until)
         Ok(_) => return Ok(())
         Err(why) =>
             if why != StoreLinkError.Forward
                 return Err(why)
     sched_forward()
-    let made: Result<@&ProxyEnd<LinkWait>, StoreLinkError> = store_link_of(service, mount, until)
+    let made: Result<@&ProxyEnd<LinkWait>, StoreLinkError> = store_link_of(generation, mount, until)
     sched_return_home()
     match made
         Ok(_) => Ok(())
         Err(why) => Err(why)
 
-# The exchange an fd's handle belongs to. Restarted once the process that
-# gave the handle has exited; Io when it let the exchange go and serves on.
+# The exchange an fd's handle belongs to. Restarted once the generation that
+# gave the handle has ended; Io when it let the exchange go and serves on.
 fn file_end(f: @ServedFile) -> Result<@&ProxyEnd<LinkWait>, Errno>
-    match store_link_current(f.service)
+    match store_link_current(f.generation)
         Some(end) => Ok(end)
         None => Err(if is_stale(f) then Errno.Restarted else Errno.Io)
 
-# Whether the process that gave `f`'s handle has exited.
+# Whether the generation that gave `f`'s handle has ended.
 fn is_stale(f: @ServedFile) -> bool
-    served_table().mount_of(f.service).is_none()
+    served_table().mount_of(f.generation).is_none()
 
 fn stat_from(r: Result<StatRecord, Errno>) -> Result<Stat, Errno>
     let rec: StatRecord = r?
@@ -142,7 +142,7 @@ pub fn served_open(sp: @ServedPath, flags: i32, mode: u32) -> Result<ServedFile,
     else
         let how: OpenAs = open_as(flags, mode)
         end.open(sp.path, @how)?
-    Ok(ServedFile { service: end.waiter().server(), handle: handle })
+    Ok(ServedFile { generation: end.waiter().generation(), handle: handle })
 
 # A spawn gives the child in slot `child_slot` the file `f` its parent,
 # process `giver`, holds (STORE_SHARE): the child's exchange, made now if
@@ -150,10 +150,10 @@ pub fn served_open(sp: @ServedPath, flags: i32, mode: u32) -> Result<ServedFile,
 # the service. The BSP's. A handle of a server that has exited goes as it
 # is: the child is told Restarted at its first call on it.
 pub fn served_give(f: @ServedFile, child_slot: i32, giver: u32) -> Result<(), Errno>
-    let mount: StrView = match served_table().mount_of(f.service)
+    let mount: StrView = match served_table().mount_of(f.generation)
         Some(m) => m
         None => return Ok(())
-    match store_link_share(child_slot, f.service, mount, f.handle, giver)
+    match store_link_share(child_slot, f.generation, mount, f.handle, giver)
         Ok(_) => Ok(())
         Err(e) => if is_stale(f) then Ok(()) else Err(e)
 
@@ -265,7 +265,9 @@ pub fn served_sync(caller: u32) -> ServedSyncs
     sync_mounts(served_table(), caller, served_sync_one)
 
 fn served_sync_one(m: @ServedMount) -> Result<(), Errno>
-    let by = ServedBy { service: m.service, pid: m.pid, mount_len: m.prefix.len }
+    let by = ServedBy {
+        service: m.service, pid: m.pid, generation: m.generation, mount_len: m.prefix.len,
+    }
     let sp = ServedPath { served: by, path: m.prefix }
     let end: @&ProxyEnd<LinkWait> = path_end(@sp)?
     end.sync()

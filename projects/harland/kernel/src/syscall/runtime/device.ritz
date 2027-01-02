@@ -18,8 +18,7 @@
 import klog { KlogLine, klog, klog_soon }
 import serial { StrView }
 import cap.device { cap_device_narrow, cap_device_scope }
-import cap.types { CapHandle, CAP_RIGHT_ASSIGN, CAP_RIGHT_READ, cap_handle_pack, cap_handle_unpack }
-import driver_abi.boot { DriverBoot }
+import cap.types { CapHandle, CAP_RIGHT_ASSIGN, cap_handle_pack, cap_handle_unpack }
 import drivers.device_grant { DeviceGrant }
 import drivers.device_table { AssignMode, PickError }
 import drivers.iommu.ir { dma_requester_isolated }
@@ -30,17 +29,10 @@ import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import syscall.errno { Errno }
-import syscall.runtime.device_grants {
-    AssignError, BootPage, device_boot, device_boot_page, device_boot_write, device_handles,
-    device_line, device_move, device_moved_log,
-}
+import syscall.runtime.device_grants { AssignError, device_line }
+import syscall.runtime.disk_grants { disk_hand_over, disk_take }
 import syscall.runtime.driver { devices, drv_device_record, drv_device_unmask }
 import syscall.runtime.process { process_mark_exit }
-
-# The MSI-X entry a disk's request queue raises; entry 0 is a virtio
-# disk's configuration changes and an NVMe controller's admin queue. An AHCI
-# HBA has one MSI message for everything.
-const BLK_MSIX_REQUESTS: u16 = 1
 
 # At boot, before any service runs: record the devices a service may take,
 # the disk left for one and then the ring NIC, and run the rest of the boot,
@@ -254,44 +246,3 @@ fn evict(i: i32, owner: u64, taker: u64)
     klog(line.view())
     # One already on its way out is not an error: the next call sees it gone.
     let _ = process_mark_exit(owner)
-
-# ============================================================================
-# A disk's owner
-# ============================================================================
-
-# Give `pid` the disk in row `i`: a boot page it can only read, the IRQ and
-# the register windows.
-fn disk_take(i: i32, pid: u64) -> Result<(), AssignError>
-    # The owner from here on, grants or not: its exit is what frees the
-    # device, whatever it was given.
-    devices.own(i, pid)
-    match disk_grants(i, pid)
-        Ok(_) => Ok(())
-        Err(why) =>
-            var line: KlogLine = device_line(i)
-            line.text(" -> pid ")
-            line.dec(pid as i64)
-            line.text(": ")
-            line.text(why)
-            line.text("\n")
-            klog(line.view())
-            Err(AssignError.Grants)
-
-fn disk_grants(i: i32, pid: u64) -> Result<(), StrView>
-    let g: @DeviceGrant = @devices.rows[i].hw
-    let page: BootPage = device_boot_page(pid, CAP_RIGHT_READ)?
-    var boot: DriverBoot = device_boot(g, @page)
-    device_handles(pid, devices.rows[i].object_id, g, @&boot)?
-    boot.msix_rx = BLK_MSIX_REQUESTS
-    device_boot_write(i, @page, @boot)
-    Ok(())
-
-# Move the disk in row `i` whole to `pid`. False, with nothing moved, when
-# a DMA run would not.
-fn disk_hand_over(i: i32, owner: u64, pid: u64) -> Result<bool, AssignError>
-    match device_move(i, owner, pid)
-        Some(runs) =>
-            disk_take(i, pid)?
-            device_moved_log(i, owner, pid, runs)
-            Ok(true)
-        None => Ok(false)

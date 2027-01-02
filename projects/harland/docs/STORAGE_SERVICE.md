@@ -1096,6 +1096,35 @@ serving(A) --ServiceFreeze, by A--> frozen(A) --ServiceAdopt, by B--> adopting(B
    requests and serves, and tells svcd, which ends A.
 7. **Watch,** 30 s (SUPERVISOR.md 7.1, step 7).
 
+**As built, the kernel's half** (KERNEL_CONTRACT.md has the calls):
+
+- `K/ipc/name_state.ritz` is the diagram above. A name whose owner died in
+  the middle of a swap is `orphaned`, whether it was frozen or adopting: its
+  disks are reset, the rest waits for the next adopter. If none comes, a
+  plain `ServiceServe` starts the name afresh, which is a crash to the
+  clients (7).
+- `K/syscall/runtime/adopt.ritz` is `ServiceAdopt`. It moves the disks, the
+  exchanges, the `/sys` prefixes, the mount, the kept memory and the name.
+  Each part that can fail is staged before any moves. Memory objects, and the
+  pager's role in them, come with the page cache (ST9).
+- An exchange, a mount and an open file name the mount's generation, not its
+  server: the pid that first mounted it, which a swap keeps and an ordinary
+  exit of the server ends.
+- B asks `DeviceAssign` for each disk after the adoption: it is B's already,
+  and the call gives B its boot record.
+- A service that owns a NIC can't freeze its name. netd's swap stays
+  `DeviceAssign`'s (`K/net/ring1.ritz`), which also moves the seat and the
+  address page; both use one function for the device, its DMA runs and its
+  interrupt (`drv_devices_hand_over`) and one for the prefixes.
+- The kept memory is the record and the ledger. Secret memory for keys is
+  ST10's.
+- `tools/test_service_swap_boot.sh` puts a small service through every move
+  of the diagram, both deaths included, while two clients write.
+  Each adopter is first refused at every handle it has no room for, and a
+  service that owns the NIC is refused a freeze. A boot leaves one disk for a
+  service, so the move of several that fails partway is a kernel self-test
+  (`K/syscall/runtime/disk_move_selftest.ritz`, `disk-move` in tier-1).
+
 Adopting mode is an open of its own (`G/handover.ritz`, `G/adopt.ritz`;
 GOLIATH2_FORMAT.md section 13), because a mount or a key load is not it [c]:
 
@@ -1372,11 +1401,12 @@ svcd says so on the console and asks the kernel to restart the machine:
 the outcome the same fault has today, a panic, reached with the reason
 logged.
 
-**As built (ST6),** without the kept memory and the name's states, which are
-ST5's:
+**As built (ST6),** without the ledger, which the kernel can keep
+(`ServiceKeep`) and `goliathd` does not write yet:
 
-- An exchange's generation is the process it is with, whose pid is never
-  used again. The exchanges of a server that exited end with it; the name
+- An exchange's generation is the process that first mounted the name's
+  paths, whose pid is never used again; a swap keeps it (6.2). The exchanges
+  of a server that exited end with it; the name
   keeps its mount, vacant, and each client gets a new exchange at its first
   call on the next server. Nothing the old server could still write is ever
   read again.
@@ -1649,8 +1679,8 @@ controller's BAR0 below its MSI-X table, an HBA's ABAR
   leaves the channels that exist with the old server: right for a service
   whose requests are short, wrong for one whose clients hold files open. A
   frozen name moves **with** every exchange, device, memory object and
-  kept page. netd's existing path (`K/net/ring1.ritz:672-712`) becomes one
-  caller of it.
+  kept page. netd's existing path (`net_device_hand_over`) shares its device
+  move.
 - **Adopting without a reset** is each driver's to offer, as only
   virtio-net offers it today (NETD_LIVE_SWAP.md, "What runs today"). A's
   queues are empty at Freeze, so a driver that cannot adopt loses nothing

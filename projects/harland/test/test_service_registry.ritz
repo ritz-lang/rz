@@ -8,6 +8,7 @@
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH, EVENT_SERVED, EVENT_WANTED, WaitEvent }
 import proc.table {
@@ -29,11 +30,14 @@ import cap.types {
     SERVICE_ANY_NAME, cap_handle_is_valid, cap_handle_unpack,
 }
 import ipc.channel { Channel, channel_from_object, channel_install, channel_is_open }
+import ipc.name_state { NameState }
+import ipc.names_text { name_line }
 import ipc.service {
-    Connected, Resolver, Seat, ServiceError, ServiceName, Turn, HOLD_LIMIT_MAX_MS,
+    Connected, NameRow, Resolver, Seat, ServiceError, ServiceName, Turn, HOLD_LIMIT_MAX_MS,
     SERVICE_NAME_MAX, service_active_resolver, service_admits, service_connect, service_handover,
     service_hold, service_narrow, service_process_exited, service_release, service_resolver_for,
-    service_serve, service_serve_resolver, service_turn,
+    service_activate, service_adopted, service_adoption, service_freeze, service_serve,
+    service_serve_resolver, service_thaw, service_turn,
 }
 
 var g_cap_tables: [MAX_PROCS]CapTable
@@ -797,4 +801,204 @@ fn test_service_a_held_resolver_parks_an_attach() -> i32
         Absent => pass
         _ =>
             assert false, "nobody serves it"
+    0
+
+# A name through a swap (ServiceFreeze to ServiceActivate): `name`'s server,
+# its standby and a client of it.
+struct Swap
+    a: u32
+    b: u32
+    client: u32
+
+[[test_helper]]
+fn swap_of(name: StrView) -> Swap
+    let both: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_CONNECT
+    let s = Swap {
+        a: holder(name, both, 0), b: holder(name, both, 0),
+        client: holder(name, CAP_RIGHT_CONNECT, 0),
+    }
+    assert serve_code(s.a, name, false) == ACTIVE, "A serves"
+    assert serve_code(s.b, name, true) == WAITING, "B stands by"
+    s
+
+fn step_code(r: Result<u32, ServiceError>) -> i64
+    match r
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
+
+fn freeze_code(pid: u32, name: StrView) -> i64
+    step_code(service_freeze(pid, @name_of(name)))
+
+fn thaw_code(pid: u32, name: StrView) -> i64
+    step_code(service_thaw(pid, @name_of(name)))
+
+fn activate_code(pid: u32, name: StrView) -> i64
+    step_code(service_activate(pid, @name_of(name)))
+
+const FROM_NOBODY: i64 = 5
+
+# What ServiceAdopt does once everything else has moved: 0 from a live
+# server, FROM_NOBODY from a dead one.
+fn adopt_code(pid: u32, name: StrView) -> i64
+    match service_adoption(pid, @name_of(name))
+        Ok(found) =>
+            service_adopted(found.service, pid)
+            match found.from
+                Live(_) => 0
+                Nobody => FROM_NOBODY
+        Err(e) => e.errno() as i64
+
+# `pid` is gone, as its exit has it.
+fn dies(pid: u32)
+    cap_table_free_pid(pid)
+    service_process_exited(pid)
+
+[[test]]
+fn test_service_swap_moves_the_name_and_parks_connects_through_it() -> i32
+    let s: Swap = swap_of("swap.whole")
+    assert freeze_code(s.a, "swap.whole") == 0
+    assert connect_at(s.client, "swap.whole", 0, 1000) == PARKED, "a frozen server gets no client"
+    assert waitset_inbox_len(s.a as u64) == 0
+    assert adopt_code(s.b, "swap.whole") == 0, "from the live server"
+    assert turn_at(s.client, 1) == PARKED, "nor does one that may not write"
+    assert activate_code(s.b, "swap.whole") == 0
+    assert turn_at(s.client, 2) == 0, "through to the new server"
+    assert waitset_inbox_len(s.b as u64) == 1
+    assert waitset_inbox_len(s.a as u64) == 0
+    assert serve_code(s.a, "swap.whole", false) == EXIST, "A serves it no more"
+    0
+
+[[test]]
+fn test_service_swap_steps_are_each_one_processes_own() -> i32
+    let s: Swap = swap_of("swap.own")
+    let n: StrView = "swap.own"
+    assert adopt_code(s.b, n) == AGAIN, "a serving name is not there to adopt"
+    assert freeze_code(s.b, n) == PERM, "the standby freezes nothing"
+    assert freeze_code(s.client, n) == PERM
+    assert freeze_code(s.a, n) == 0
+    assert freeze_code(s.a, n) == AGAIN, "once"
+    assert thaw_code(s.b, n) == PERM
+    assert adopt_code(s.a, n) == PERM, "its server is not its standby"
+    assert adopt_code(s.client, n) == PERM
+    assert activate_code(s.a, n) == PERM, "nobody adopted it"
+    assert adopt_code(s.b, n) == 0
+    assert thaw_code(s.a, n) == PERM, "too late"
+    assert activate_code(s.a, n) == PERM
+    assert freeze_code(s.b, n) == AGAIN, "not before it activates"
+    assert activate_code(s.b, n) == 0
+    0
+
+[[test]]
+fn test_service_swap_a_thaw_lets_the_parked_through_to_the_old_server() -> i32
+    let s: Swap = swap_of("swap.thaw")
+    assert freeze_code(s.a, "swap.thaw") == 0
+    assert connect_at(s.client, "swap.thaw", 0, 1000) == PARKED
+    assert thaw_code(s.a, "swap.thaw") == 0
+    assert turn_at(s.client, 1) == 0
+    assert waitset_inbox_len(s.a as u64) == 1
+    assert adopt_code(s.b, "swap.thaw") == AGAIN, "the thaw came first"
+    0
+
+# A caller's patience is its own: nobody holds the name.
+[[test]]
+fn test_service_swap_parks_a_connect_for_its_patience() -> i32
+    let s: Swap = swap_of("swap.patience")
+    assert freeze_code(s.a, "swap.patience") == 0
+    assert connect_code(s.client, "swap.patience") == AGAIN, "none"
+    assert connect_at(s.client, "swap.patience", 0, 10) == PARKED
+    assert turn_at(s.client, 9) == PARKED
+    assert turn_at(s.client, 10) == NODEV
+    0
+
+[[test]]
+fn test_service_swap_every_death_leaves_the_name_to_the_next_adopter() -> i32
+    let n: StrView = "swap.deaths"
+    let s: Swap = swap_of(n)
+    let c: u32 = holder(n, CAP_RIGHT_SERVE, 0)
+    assert freeze_code(s.a, n) == 0
+    assert connect_at(s.client, n, 0, 1000) == PARKED
+    dies(s.a)
+    assert adopt_code(s.b, n) == FROM_NOBODY, "A died after its freeze"
+    assert serve_code(c, n, true) == WAITING, "the next stands by"
+    assert adopt_code(c, n) == AGAIN, "B lives"
+    dies(s.b)
+    assert adopt_code(c, n) == FROM_NOBODY, "B died before it activated"
+    assert activate_code(c, n) == 0
+    assert turn_at(s.client, 1) == 0, "the client never knew"
+    assert waitset_inbox_len(c as u64) == 1
+    0
+
+# A standby of an orphaned name waits to adopt it: a seat given for the
+# asking would lose what the kernel kept.
+[[test]]
+fn test_service_swap_an_orphan_seats_a_standby_or_starts_afresh() -> i32
+    let n: StrView = "swap.orphan"
+    let s: Swap = swap_of(n)
+    let next: u32 = holder(n, CAP_RIGHT_SERVE, 0)
+    assert freeze_code(s.a, n) == 0
+    dies(s.b)
+    dies(s.a)
+    assert serve_code(next, n, true) == WAITING, "a standby, though nobody serves"
+    assert connect_at(s.client, n, 0, 1000) == PARKED
+    assert serve_code(next, n, false) == ACTIVE, "it gives up adopting"
+    assert turn_at(s.client, 1) == 0, "and serves as after a crash"
+    assert activate_code(next, n) == PERM, "there is nothing to activate"
+    0
+
+[[test]]
+fn test_service_swap_a_crash_is_no_orphan() -> i32
+    let s: Swap = swap_of("swap.crash")
+    dies(s.a)
+    assert adopt_code(s.b, "swap.crash") == AGAIN
+    assert serve_code(s.b, "swap.crash", true) == ACTIVE, "the next server starts afresh"
+    0
+
+# svcd holds the name and dies between Freeze and Activate.
+[[test]]
+fn test_service_swap_outlives_the_names_holder() -> i32
+    let n: StrView = "swap.holder"
+    let s: Swap = swap_of(n)
+    let svcd: u32 = holder(n, CAP_RIGHT_HANDOVER, 0)
+    assert hold_code(svcd, n, 5000) == 0
+    assert freeze_code(s.a, n) == 0
+    assert handover_code(svcd, n) == AGAIN, "a swap has the name"
+    assert connect_at(s.client, n, 0, 1000) == PARKED
+    dies(svcd)
+    assert turn_at(s.client, 1) == PARKED, "the frozen server gets nobody"
+    assert adopt_code(s.b, n) == 0
+    assert activate_code(s.b, n) == 0
+    assert turn_at(s.client, 2) == 0
+    assert waitset_inbox_len(s.b as u64) == 1
+    0
+
+[[test]]
+fn test_service_swap_ends_into_a_hold() -> i32
+    let n: StrView = "swap.held"
+    let s: Swap = swap_of(n)
+    let svcd: u32 = holder(n, CAP_RIGHT_HANDOVER, 0)
+    assert hold_code(svcd, n, 5000) == 0
+    assert freeze_code(s.a, n) == 0
+    assert connect_at(s.client, n, 0, 1000) == PARKED
+    assert adopt_code(s.b, n) == 0
+    assert activate_code(s.b, n) == 0
+    assert turn_at(s.client, 1) == PARKED, "its holder is not done"
+    assert release_code(svcd, n, true) == 0
+    assert turn_at(s.client, 2) == 0
+    0
+
+# A line of /sys/names.
+[[test_helper]]
+fn expect_line(state: NameState, active: u32, standby: u32, want: StrView)
+    let name: ServiceName = ServiceName.new("storage").unwrap()
+    var out: String = string_new()
+    let row = NameRow { service: 1, name: name, state: state, active: active, standby: standby }
+    name_line(@row, @&out)
+    assert out.as_view().eq(want), "the line"
+
+[[test]]
+fn test_a_names_line_says_who_has_it() -> i32
+    expect_line(NameState.Serving, 7, 0, "storage\tserving\t7\t0\n")
+    expect_line(NameState.Frozen(7), 7, 9, "storage\tfrozen\t7\t9\n")
+    expect_line(NameState.Adopting(9), 9, 0, "storage\tadopting\t9\t0\n")
+    expect_line(NameState.Orphaned, 0, 9, "storage\torphaned\t0\t9\n")
     0

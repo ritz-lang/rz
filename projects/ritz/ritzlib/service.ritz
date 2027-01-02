@@ -25,6 +25,7 @@
 # the name.
 
 import ritzlib.cap { CapHandle, CAP_TYPE_SERVICE, SERVICE_NAMED, SPAWN_SEEDS_MAX, seeded_handle }
+import ritzlib.harland.abi { AdoptedExchange, KeptKind }
 import ritzlib.option { Option }
 import ritzlib.errno { Errno, errno_check }
 import ritzlib.instant { Instant }
@@ -145,6 +146,64 @@ pub fn service_limit(limit: Duration) -> Result<(), Errno>
     if limit.as_millis() <= 0
         return Err(Errno.Inval)
     service_sys_limit(limit.as_millis())
+
+# The steps of replacing a service under load (harland
+# docs/STORAGE_SERVICE.md 6.2): the server freezes the name, the standby
+# adopts it with all the kernel holds for it, and activates it. Calls made
+# meanwhile wait, and nobody is told. Each is Err(Inval) for a name no
+# service may have and Err(NoSys) on Linux.
+
+# The caller, `name`'s live server, has stopped: it touches none of its
+# disks, its clients' exchanges or its kept memory until service_thaw.
+# Err(Perm) when it is not the server; Err(Again) when `name` is frozen or
+# not yet active; Err(Inval) when it owns a device that is no disk.
+pub fn service_freeze(name: StrView) -> Result<(), Errno>
+    check_name(name)?
+    service_sys_freeze(name)
+
+# The caller takes its freeze back and serves on; its record goes.
+# Err(Perm) when `name` is not frozen by it: a standby adopted it first.
+pub fn service_thaw(name: StrView) -> Result<(), Errno>
+    check_name(name)?
+    service_sys_thaw(name)
+
+# What service_adopt moved to the caller, besides the name.
+pub struct Adopted
+    exchanges: i64          # how many are in the caller's array
+    devices: AdoptedDevices
+
+# The disks of an adopted name.
+pub enum AdoptedDevices
+    Moved                   # as its server froze them: device_assign says where each is
+    Reset                   # its last owner died: device_assign gives each anew
+
+# The caller, `name`'s standby, takes all its frozen server had: the disks,
+# the clients' exchanges, listed in `into`, the mount, the /sys prefixes, the
+# kept memory and the name. It may write nothing to a disk before
+# service_activate. Err(Again) while `name` is not frozen; Err(Perm) when it
+# is not the standby or may not own one of the disks; Err(NoSpc) when `into`
+# or its capability table has no room; Err(NoMem) when a disk can't be
+# mapped. On every Err nothing moved.
+pub fn service_adopt(name: StrView, into: [AdoptedExchange]) -> Result<Adopted, Errno>
+    check_name(name)?
+    service_sys_adopt(name, into)
+
+# The caller serves `name`, which it adopted: the callers that waited go on,
+# and the record it adopted by goes. Err(Perm) when it did not adopt it.
+pub fn service_activate(name: StrView) -> Result<(), Errno>
+    check_name(name)?
+    service_sys_activate(name)
+
+# The memory the kernel keeps for `name`, to map (ritzlib.shm), at least
+# `bytes` long and zeroed when new. The caller is the name's server, or has
+# adopted it, and is the only process with it. Err(Perm) for any other;
+# Err(Inval) for no bytes or over 4 MiB; Err(NoSpc) when it was made smaller;
+# Err(NoMem) without room.
+pub fn service_keep(name: StrView, kind: KeptKind, bytes: i64) -> Result<CapHandle, Errno>
+    check_name(name)?
+    if bytes <= 0
+        return Err(Errno.Inval)
+    service_sys_keep(name, kind, bytes)
 
 # service_connect_parked, tried again for `patience` while nothing serves
 # `name` or its server is busy: what a client does when the server it talks
@@ -289,6 +348,58 @@ fn service_sys_limit(ms: i64) -> Result<(), Errno>
 
 [[target_os = "linux"]]
 fn service_sys_limit(ms: i64) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_freeze(name: StrView) -> Result<(), Errno>
+    errno_check(syscall2(SYS_SERVICE_FREEZE, name.ptr as i64, name.len))
+
+[[target_os = "linux"]]
+fn service_sys_freeze(name: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_thaw(name: StrView) -> Result<(), Errno>
+    errno_check(syscall2(SYS_SERVICE_THAW, name.ptr as i64, name.len))
+
+[[target_os = "linux"]]
+fn service_sys_thaw(name: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+# Set in ServiceAdopt's answer when the last owner had died.
+[[target_os = "harland"]]
+const ADOPTED_FROM_NOBODY: i64 = 0x1_0000_0000
+
+[[target_os = "harland"]]
+fn service_sys_adopt(name: StrView, into: [AdoptedExchange]) -> Result<Adopted, Errno>
+    let out: i64 = into.ptr as i64
+    let got: i64 = syscall4(SYS_SERVICE_ADOPT, name.ptr as i64, name.len, out, into.len)
+    errno_check(got)?
+    let reset: bool = (got & ADOPTED_FROM_NOBODY) != 0
+    Ok(Adopted {
+        exchanges: got & 0xFFFF_FFFF,
+        devices: if reset then AdoptedDevices.Reset else AdoptedDevices.Moved,
+    })
+
+[[target_os = "linux"]]
+fn service_sys_adopt(name: StrView, into: [AdoptedExchange]) -> Result<Adopted, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_activate(name: StrView) -> Result<(), Errno>
+    errno_check(syscall2(SYS_SERVICE_ACTIVATE, name.ptr as i64, name.len))
+
+[[target_os = "linux"]]
+fn service_sys_activate(name: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_keep(name: StrView, kind: KeptKind, bytes: i64) -> Result<CapHandle, Errno>
+    let which: i64 = kind as i64
+    CapHandle.from_syscall(syscall4(SYS_SERVICE_KEEP, name.ptr as i64, name.len, which, bytes))
+
+[[target_os = "linux"]]
+fn service_sys_keep(name: StrView, kind: KeptKind, bytes: i64) -> Result<CapHandle, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]

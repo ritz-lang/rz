@@ -2,11 +2,14 @@
 # service, and what the service's exit does to the callers parked on it:
 # the part of fs/store_link.ritz that reads no capability or shm state.
 #
-# A row per process slot names the service it exchanges with and the shm
-# object they share. The process's own CPU reads its row; only the BSP
-# makes one. A service's exit marks each row it served and wakes the
-# callers parked on them (BLOCK_SERVICE, tagged with the object): each
-# is told Restarted, and the next call on a path makes a new row. Until
+# A row per process slot names the generation of the mount it exchanges on
+# (fs/served.ritz), the process that serves that now and the shm object they
+# share. The process's own CPU reads its row; only the BSP makes one. A swap
+# gives a row another server and its caller waits on; while nobody has the
+# exchange the server is 0. A service's exit marks each row of the
+# generation that ended with it and wakes the callers parked on them
+# (BLOCK_SERVICE, tagged with the object): each is told Restarted, and the
+# next call on a path makes a new row. Until
 # the service has a server again that call waits for one (link_wait_mount:
 # BLOCK_MOUNT, tagged with the service's registry id).
 #
@@ -39,7 +42,7 @@ import proc.table {
 import proc.waitset {
     INBOX_CAP, shm_latch_held, shm_latch_post_peers, waitset_arm, waitset_disarm, waitset_inbox_len,
 }
-import fs.served { served_table }
+import fs.served { ServedBy, served_table }
 import driver_abi.wait { EVENT_DATA }
 import storage_abi.ring { StoreClient }
 import storage_abi.client { Waiter, CallError }
@@ -96,7 +99,8 @@ const ROW_EXITED: u32 = 2
 pub struct LinkRow
     live: bool
     ended: u32          # ROW_*: set on the BSP, or by the caller that finds it let go
-    service: u32
+    generation: u32
+    server: u32         # 0 while nobody has the service's end
     pid: u32
     object: u64
 
@@ -161,41 +165,42 @@ pub fn link_until() -> u64
 fn is_past(until: u64) -> bool
     until != NO_LIMIT and deadline_passed(until)
 
-# What the process `caller` in slot `slot` does to reach service
-# `service`. OwnMount when it is the service, which would wait on itself
+# What the process `caller` in slot `slot` does to reach the service `at`.
+# OwnMount when it is its server, which would wait on itself
 # (checked first: a service's own row is never made). A row another
 # process left in the slot is never the caller's: its authority page is that
 # process's. Forward when a row must be made and this is not the BSP.
 pub fn link_route(
-    slot: i32, caller: u32, service: u32, on_bsp: bool,
+    slot: i32, caller: u32, at: @ServedBy, on_bsp: bool,
 ) -> Result<LinkRoute, StoreLinkError>
-    if caller == service
+    if caller == at.pid
         return Err(StoreLinkError.OwnMount)
     if not slot_ok(slot)
         return Err(StoreLinkError.NoService)
     let row: @LinkRow = @g_rows[slot]
-    if row.live and row.pid == caller and row.service == service and not link_row_gone(slot)
+    if row.live and row.pid == caller and row.generation == at.generation and not link_row_gone(slot)
         return Ok(LinkRoute.Current)
     if not on_bsp
         return Err(StoreLinkError.Forward)
     Ok(LinkRoute.Make)
 
-# BSP: slot `slot` now exchanges with `service` over `object`. The caller
-# then says whether the service still serves (link_row_confirm): its exit
-# may have swept the rows on another CPU before this one was there.
-pub fn link_row_add(slot: i32, service: u32, pid: u32, object: u64)
+# BSP: slot `slot`, process `pid`'s, now exchanges with `at` over `object`.
+# The caller then says whether the service still serves (link_row_confirm):
+# its exit may have swept the rows on another CPU before this one was there.
+pub fn link_row_add(slot: i32, at: @ServedBy, pid: u32, object: u64)
     if not slot_ok(slot) or g_rows[slot].live
         return
     g_rows[slot] = LinkRow {
-        live: true, ended: ROW_SERVED, service: service, pid: pid, object: object,
+        live: true, ended: ROW_SERVED, generation: at.generation, server: at.pid, pid: pid,
+        object: object,
     }
     g_row_count += 1
     # The row before the look at the service: an exit drops its mounts
     # before it sweeps, so one of the two sees the other.
     fence()
 
-# Slot `slot`'s row was made with a service that `serving` says still
-# serves, as read after link_row_add: when it does not, it has exited.
+# Slot `slot`'s row was made on a generation that `serving` says goes on, as
+# read after link_row_add: when it does not, its server has exited.
 pub fn link_row_confirm(slot: i32, serving: bool)
     if not serving
         link_row_mark(slot, ROW_EXITED)
@@ -214,16 +219,28 @@ pub fn link_row_end(slot: i32) -> Option<LinkRow>
     g_row_count -= 1
     Some(g_rows[slot])
 
-# Process `pid`, a service, exited: every row it served is over, and a
-# caller parked on one wakes to Restarted.
-pub fn link_rows_service_exited(pid: u32)
+# Generation `generation` ended with its server: every row of it is over,
+# and a caller parked on one wakes to Restarted.
+pub fn link_rows_service_exited(generation: u32)
     # Its mount is vacant by now: a row made on another CPU after this sweep
     # finds it so (link_row_confirm).
     fence()
     for slot in 0..MAX_PROCS
-        if g_rows[slot].live and g_rows[slot].service == pid
+        if g_rows[slot].live and g_rows[slot].generation == generation
             atomic_store(@g_rows[slot].ended, ROW_EXITED)
             proc_wake_tagged(BLOCK_SERVICE, g_rows[slot].object)
+
+# The process that has the service's end of slot `slot`'s exchange, 0 while
+# nobody has.
+pub fn link_row_server(slot: i32) -> u32
+    atomic_load(@g_rows[slot].server)
+
+# BSP: process `pid`, which holds the exchange of slot `slot`, is its server;
+# 0 while nobody is. Its last server lets go after this, so a parked caller
+# finds the one or the other (LinkWait.is_let_go).
+pub fn link_row_serve(slot: i32, pid: u32)
+    atomic_store(@g_rows[slot].server, pid)
+    fence()
 
 # Service `service`, a registry id, has a server that serves its mount:
 # each caller waiting for one looks at the mount again.
@@ -289,27 +306,40 @@ pub struct LinkWait
     slot: i32
     object: u64
     pid: u64
-    service: u64
+    generation: u32
     until: u64          # when the request under way times out, or NO_LIMIT
 
 impl LinkWait
-    # How process `pid` in slot `slot` waits for `service`, a pid, on the
-    # exchange `object`.
-    pub fn new(slot: i32, object: u64, pid: u32, service: u32) -> LinkWait
+    # How process `pid` in slot `slot` waits on the exchange `object`, of
+    # generation `generation`.
+    pub fn new(slot: i32, object: u64, pid: u32, generation: u32) -> LinkWait
         LinkWait {
-            slot: slot, object: object, pid: pid as u64, service: service as u64, until: NO_LIMIT,
+            slot: slot, object: object, pid: pid as u64, generation: generation, until: NO_LIMIT,
         }
 
-    # The process the exchange is with.
-    pub fn server(self: @LinkWait) -> u32
-        self.service as u32
+    # The generation of the mount the exchange is on: what a handle from it
+    # is good for.
+    pub fn generation(self: @LinkWait) -> u32
+        self.generation
+
+    # Whether the exchange's server holds it no more, though it runs on. A
+    # swap gives the next server its latch before the row names it and the
+    # last one's goes after, so a server without a latch is asked for again.
+    fn is_let_go(self: @LinkWait) -> bool
+        var server: u32 = link_row_server(self.slot)
+        while server != 0 and not shm_latch_held(self.object, server as u64)
+            let now: u32 = link_row_server(self.slot)
+            if now == server
+                return true
+            server = now
+        false
 
     # Why the call is over without an answer, or None while it is not: the
     # service exited, the service holds the exchange no more (it gets a
     # latch with the handle link_make grants it, so that is never before it
     # attached), the caller is to exit, or its limit passed.
     fn cut_off(self: @LinkWait) -> Option<CallError>
-        if not link_row_gone(self.slot) and not shm_latch_held(self.object, self.service)
+        if not link_row_gone(self.slot) and self.is_let_go()
             link_row_mark(self.slot, ROW_LET_GO)
         let ended: u32 = atomic_load(@g_rows[self.slot].ended)
         if ended == ROW_EXITED

@@ -1,0 +1,175 @@
+# The states of a service's name through a swap (ipc/name_state.ritz):
+# every move, who may make it, and what each death leaves.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ipc.name_state { AdoptFrom, NameState, StateError }
+
+const A: u32 = 40                   # the server that is replaced
+const B: u32 = 41                   # its successor
+const C: u32 = 42                   # the one after, when B dies
+
+fn is_serving(s: @NameState) -> bool
+    match *s
+        Serving => true
+        _ => false
+
+fn is_frozen_by(s: @NameState, pid: u32) -> bool
+    match *s
+        Frozen(owner) => owner == pid
+        _ => false
+
+fn is_adopted_by(s: @NameState, pid: u32) -> bool
+    match *s
+        Adopting(owner) => owner == pid
+        _ => false
+
+fn is_orphaned(s: @NameState) -> bool
+    match *s
+        Orphaned => true
+        _ => false
+
+[[test_helper]]
+fn frozen() -> NameState
+    var s: NameState = NameState.Serving
+    assert s.freeze(A).is_ok(), "a serving name freezes"
+    s
+
+[[test_helper]]
+fn adopting() -> NameState
+    var s: NameState = frozen()
+    s.adopt(B)
+    s
+
+fn adopts_from(s: @NameState, pid: u32) -> bool
+    match s.adoptable()
+        Ok(from) =>
+            match from
+                Live(owner) => owner == pid
+                Nobody => false
+        Err(_) => false
+
+fn adopts_from_nobody(s: @NameState) -> bool
+    match s.adoptable()
+        Ok(from) =>
+            match from
+                Live(_) => false
+                Nobody => true
+        Err(_) => false
+
+fn refusal(r: Result<(), StateError>) -> Option<StateError>
+    match r
+        Ok(_) => None
+        Err(e) => Some(e)
+
+fn is_not_frozen(s: @NameState) -> bool
+    match s.adoptable()
+        Ok(_) => false
+        Err(e) => e == StateError.NotFrozen
+
+[[test]]
+fn test_name_state_a_swap_goes_round() -> i32
+    var s: NameState = NameState.Serving
+    assert s.freeze(A).is_ok()
+    assert is_frozen_by(@s, A)
+    assert adopts_from(@s, A), "B takes it from A"
+    s.adopt(B)
+    assert is_adopted_by(@s, B)
+    assert s.activate(B).is_ok()
+    assert is_serving(@s)
+    0
+
+[[test]]
+fn test_name_state_only_a_serving_name_freezes() -> i32
+    var f: NameState = frozen()
+    assert refusal(f.freeze(A)).unwrap() == StateError.NotServing, "frozen already"
+    var a: NameState = adopting()
+    assert refusal(a.freeze(B)).unwrap() == StateError.NotServing, "not before it activates"
+    assert is_adopted_by(@a, B), "a refusal changes nothing"
+    0
+
+[[test]]
+fn test_name_state_only_its_freezer_thaws_it() -> i32
+    var s: NameState = NameState.Serving
+    assert refusal(s.thaw(A)).unwrap() == StateError.NotOwner, "nothing to thaw"
+    s = frozen()
+    assert refusal(s.thaw(B)).unwrap() == StateError.NotOwner
+    assert is_frozen_by(@s, A)
+    assert s.thaw(A).is_ok()
+    assert is_serving(@s)
+    0
+
+# The kernel lets through the thaw or the adoption, never both.
+[[test]]
+fn test_name_state_a_thaw_and_an_adoption_exclude_each_other() -> i32
+    var thawed: NameState = frozen()
+    assert thawed.thaw(A).is_ok()
+    assert is_not_frozen(@thawed), "the thaw came first"
+    var taken: NameState = adopting()
+    assert refusal(taken.thaw(A)).unwrap() == StateError.NotOwner, "the adoption came first"
+    assert is_adopted_by(@taken, B)
+    0
+
+[[test]]
+fn test_name_state_only_its_adopter_activates_it() -> i32
+    var s: NameState = frozen()
+    assert refusal(s.activate(A)).unwrap() == StateError.NotOwner, "a frozen name has no adopter"
+    s.adopt(B)
+    assert refusal(s.activate(A)).unwrap() == StateError.NotOwner
+    assert is_not_frozen(@s), "nobody takes it from a live adopter"
+    assert s.activate(B).is_ok()
+    assert refusal(s.activate(B)).unwrap() == StateError.NotOwner, "once"
+    0
+
+[[test]]
+fn test_name_state_a_server_that_dies_frozen_leaves_the_name_to_an_adopter() -> i32
+    var s: NameState = frozen()
+    assert not s.died(B), "the standby's death is not the name's"
+    assert is_frozen_by(@s, A)
+    assert s.died(A), "what the name has is kept"
+    assert is_orphaned(@s)
+    assert adopts_from_nobody(@s)
+    0
+
+[[test]]
+fn test_name_state_an_adopter_that_dies_leaves_the_name_to_the_next() -> i32
+    var s: NameState = adopting()
+    assert not s.died(A), "the old server's exit is what a swap ends with"
+    assert is_adopted_by(@s, B)
+    assert s.died(B)
+    assert adopts_from_nobody(@s)
+    s.adopt(C)
+    assert s.died(C), "and the next after that"
+    s.adopt(C + 1)
+    assert s.activate(C + 1).is_ok()
+    assert is_serving(@s)
+    0
+
+[[test]]
+fn test_name_state_a_serving_servers_death_keeps_nothing() -> i32
+    var s: NameState = NameState.Serving
+    assert not s.died(A)
+    assert is_serving(@s), "a crash: the next server starts afresh"
+    0
+
+[[test]]
+fn test_name_state_only_an_orphan_starts_afresh() -> i32
+    var s: NameState = adopting()
+    assert refusal(s.start_afresh()).unwrap() == StateError.NotServing, "its adopter lives"
+    assert s.died(B)
+    assert s.start_afresh().is_ok()
+    assert is_serving(@s)
+    0
+
+[[test]]
+fn test_name_state_says_what_sys_shows() -> i32
+    var s: NameState = NameState.Serving
+    assert s.label().eq("serving") and s.is_serving()
+    s = frozen()
+    assert s.label().eq("frozen") and not s.is_serving()
+    s.adopt(B)
+    assert s.label().eq("adopting") and s.owner() == B
+    assert s.died(B)
+    assert s.label().eq("orphaned") and s.owner() == 0
+    0
