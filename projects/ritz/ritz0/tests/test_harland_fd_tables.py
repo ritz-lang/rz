@@ -1897,11 +1897,11 @@ def test_a_served_open_adds_its_row_where_no_table_walk_meets_it():
     # a table with no free fd grows before the lock is taken.
     syscall = KERNEL_SRC / "fs" / "syscall.ritz"
     body = _fn(syscall, "fs_open_served")
-    assert "fs_served_row(p, file, flags, position)" in body
+    assert "fs_served_row(p, file, flags)" in body
     assert "fs_new_file(p)" not in body
     locked = _fn(syscall, "fs_served_row")
     assert (locked.index("if not p.fds.has_room()") < locked.index("spin_lock(@p.rows)")
-            < locked.rindex("add_served_row(p, file, flags, position)")
+            < locked.rindex("add_served_row(p, file, flags)")
             < locked.index("spin_unlock(@p.rows, g)"))
     row = _fn(syscall, "add_served_row")
     assert "served_close" not in locked + row
