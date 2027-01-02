@@ -116,7 +116,8 @@ file cuts short. A Xing/Info or VBRI frame first is not audio. When it
 carries a LAME (or Lavf/Lavc) extension, the encoder's delay plus the
 decoder's 529 samples come off the front and the padding less 529 off the
 end, as FFmpeg does: the output is the length of what was encoded. The end
-is kept when the tag counts more frames than the file holds.
+is kept when the tag counts more frames than the file holds. A frame index
+or a buffer there is no memory for is `OutOfMemory`.
 
 Frames are decoded on demand. A frame's main data (the bit reservoir) is
 gathered from earlier frames through the index, so `seek` warms the filter
