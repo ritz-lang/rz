@@ -15,6 +15,7 @@
 # then guests that would keep the CPU: a spin with interrupts off, and an #AC
 # and a #DB that their own delivery raises again. A host CPU has to loop on
 # them, and BOOT_TIMEOUT is the watchdog of one that harland loses to one.
+# TCG can abort on the #DB guest, so there, and only there, harland skips it.
 #
 # LX_BACKEND picks the backend (accel.sh): vmx (the default) and svm-kvm need
 # KVM and that host CPU, nested when this host is itself a VM, and print SKIP
@@ -183,6 +184,11 @@ if [ "$ACCEL" = kvm ]; then
     if grep -aqF "did not raise the exception" "$LOG"; then
         fail "a loop guest's exception was not raised: $(grep -aF 'did not raise' "$LOG")"
     fi
+    if grep -aqF "[vm-contain] #DB loop: skipped" "$LOG"; then
+        fail "the #DB loop guest was skipped on a host CPU"
+    fi
+elif ! grep -aqF "[vm-contain] #DB loop: skipped" "$LOG"; then
+    fail "the #DB loop guest, which can abort QEMU's TCG, was not skipped"
 fi
 # -cpu host gives the guest the host's RDTSCP, so a CPUID that hides it is a
 # regression too, not a pass.

@@ -636,9 +636,15 @@ _VM_TESTS_SVM = ("vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr", "vm-ap-tim
 _VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM
 
 
+# vm-contain's line for the guest it does not run on QEMU's TCG, whose #DB
+# delivery can abort QEMU (kernel/src/vm/loop_guest.ritz).
+DB_LOOP_SKIPPED = "[vm-contain] #DB loop: skipped"
+
+
 def vm_self_tests(log: list[str], backend: str | None = None) -> list[str]:
     """The kernel's vm self-tests on `log`: each one `backend` runs passed,
-    the guest's own two lines reached the console, and none of the kernel's
+    the guest's own two lines reached the console, vm-contain skipped its
+    #DB loop on TCG (backend svm) and only there, and none of the kernel's
     self-tests failed. `backend` is suite_machine.sh's LX_BACKEND, the
     machine's own when not given."""
     wanted = _VM_TESTS if _backend(backend) == "svm" else _VM_TESTS_BOTH
@@ -647,6 +653,10 @@ def vm_self_tests(log: list[str], backend: str | None = None) -> list[str]:
                 if re.search(rf"\[boot-test\] PASS {t}$", text, re.M) is None]
     problems += [f"no {w!r}" for w in ("vm-guest", "vm-woke", "[vm] owner survived")
                  if w not in text]
+    if (backend or os.environ.get("LX_BACKEND", "svm")) != "svm":
+        return problems + absent(log, ["[boot-test] FAIL", DB_LOOP_SKIPPED])
+    if DB_LOOP_SKIPPED not in text:
+        problems.append(f"no {DB_LOOP_SKIPPED!r}")
     return problems + absent(log, ["[boot-test] FAIL"])
 
 
