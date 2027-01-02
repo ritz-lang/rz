@@ -29,13 +29,13 @@ Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 
 | Service | Started by | Capabilities, and how they arrive | On a crash |
 |---|---|---|---|
-| init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
+| init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), NETWORK, INPUT | the machine powers off |
 | netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel resets the NIC and answers NoDev to NetAddr; svcd, where it runs, restarts netd (§4.3), and a boot with no svcd has no network until reboot |
-| resolvd | svcd, once netd is ready (`indium/services/resolvd.toml`) | NAMESPACE `/` (read) and RESOLVER with GRANT, from its manifest; it becomes the resolver with `ResolverServe` | svcd restarts it (§5.3). A netd that goes does not take it along: it attaches to the next one |
+| resolvd | svcd, once netd is ready (`indium/services/resolvd.toml`) | NAMESPACE `/` (read), `net` and RESOLVER with GRANT, from its manifest; it becomes the resolver with `ResolverServe` | svcd restarts it (§5.3). A netd that goes does not take it along: it attaches to the next one |
 | prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
 | prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
 | prism_session (v1) | init (`run_session`) | DISPLAY and INPUT, seeded at spawn | init stays alive and shows the last frame |
-| rzsh | init, in `mode=shell` | the ambient three | init returns its status, which powers off |
+| rzsh | init, in `mode=shell` | the ambient ones | init returns its status, which powers off |
 | apps | prism-session, from `/etc/prism/apps.conf` (`broker/registry.ritz`) | a bundle per registry role; revoked when the app exits | nothing restarts them |
 
 init finds its own DISPLAY and INPUT handles by constant: their packed
@@ -60,7 +60,8 @@ older:
   again.
 - **wifid** does the same with `WifiServe` and `WifiAttach`.
 - **netd** is "the registered service" in a kernel slot; tools reach it
-  with `NetAttach`, and a restarted netd takes the same slot.
+  with `NetAttach`, which takes the NETWORK capability (§26.5), and a
+  restarted netd takes the same slot.
 - **sysfs** services call `sysfs_register(prefix)` and get a SERVICE
   capability as their token. Any process can register any free prefix.
 - **prismd and prism-session** are joined by a channel that init creates
@@ -326,6 +327,10 @@ kind = "resolver"
 rights = ["read", "derive"]
 
 [[cap]]
+kind = "net"
+rights = ["attach", "derive"]
+
+[[cap]]
 kind = "connect"             # a name it may connect to, here to lend it (§6.1)
 service = "authd.account"
 
@@ -336,8 +341,8 @@ rights = ["sessions", "mint"]
 ```
 
 This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
-namespace, a channel or a resolver lets the service narrow a copy for what it
-starts.
+namespace, a channel, a resolver or `net` lets the service narrow a copy for
+what it starts.
 
 A `connect` cap may name rights too: words the service it names defines,
 which its server reads in the grant word (§6.2). §21.3 lists
@@ -346,8 +351,8 @@ which its server reads in the grant word (§6.2). §21.3 lists
 The rules:
 
 - **The list is exact.** svcd spawns the service with the exact-caps flag
-  (U4): no ambient CHANNEL, NAMESPACE or RESOLVER. A service that needs
-  `/bin` or a resolver says so.
+  (U4): no ambient CHANNEL, NAMESPACE, RESOLVER or NETWORK. A service that
+  needs `/bin`, a resolver or the network says so.
 - **Its own binary** is the one capability not listed: svcd spawns from
   the snapshot the service runs from (§7), and that NAMESPACE stays svcd's.
 - **A parse error is a refusal to start**, not a guess: an unknown key, an
@@ -380,13 +385,13 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
-| netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3) | `health_ms = 10000`: it is ready once it drives the NIC, which the kernel's netd may have to give up first. `NetAttach` reaches it, not a name: `net` is still to come (§18.1) |
-| resolvd | NAMESPACE `/` (read), for `/etc/resolve.toml` and the hosts file it names; RESOLVER (`serve`); serves `resolver` | `after = ["netd"]`, `health_ms = 5000`. Ready once it holds its name, netd or not: a machine with no NIC still has its hosts file |
-| wifid | WIFI (read, write, assign) | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `net` (attach, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3) | `health_ms = 10000`: it is ready once it drives the NIC, which the kernel's netd may have to give up first. `NetAttach` reaches it, which takes the `net` capability (§26.5), not a name: the name `net` is still to come (§18.1) |
+| resolvd | NAMESPACE `/` (read), for `/etc/resolve.toml` and the hosts file it names; `net`; RESOLVER (`serve`); serves `resolver` | `after = ["netd"]`, `health_ms = 5000`. Ready once it holds its name, netd or not: a machine with no NIC still has its hosts file |
+| wifid | WIFI (read, write, assign); `net` | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | NAMESPACE `/` (read, write, create, delete, list); DATASET (write, boot): it stages a clone of the system and confirms it; connects to `svcd.admin` (`swap`, `view`); serves `updated` and `updated.approve` | §11. `start = "demand"`: the first request starts it, and it then stays. It has no `idle_ms`, as it answers nothing while an install runs |
-| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); `net` (attach, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The manifests of netd, resolvd, wifid and updated are
@@ -1119,13 +1124,13 @@ The stages:
 What runs today (`mode=services`, `tools/test_netd_svcd_boot.sh`; beside the
 shell under `mode=shell`, `tools/test_svcd_boot.sh`): init starts
 `svcd` (`harland/svc/src/svcd.ritz`) in a `system` job, seeded with that job,
-CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, INSPECT on the network
+CHANNEL, NAMESPACE, RESOLVER, NETWORK, DEVICE, QUEUE, VF, INSPECT on the network
 service, SERVICE for any name, DATASET and PAGER, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `after`,
 `wants`, `requires`, `restart`, `serves`, `managed`, `swap`, `drain_ms`,
 `start`, `idle_ms` and `root_critical` keys and the
-`namespace`, `channel`, `resolver`, `device`, `queue`, `vf`, `network`,
+`namespace`, `channel`, `resolver`, `device`, `queue`, `vf`, `network`, `net`,
 `dataset`, `pager`, `job` and `connect` kinds; a `job` cap is the `system`
 job, narrowed), starts each service with exact
 capabilities in a job of its own, each narrowed to the manifest's rights,
@@ -1745,7 +1750,7 @@ lists the one it connects with first.
 A session's `user` right reaches its own services and nothing of the
 system's, not even `view`. authd seeds it with INHERIT, so what the session
 starts has it and an exact-caps app does not. With it a display
-session takes 31 of a spawn's 32 seeds (USERS.md). authd finds it among its
+session takes all 32 of a spawn's seeds (USERS.md). authd finds it among its
 own seeds by the grant word, `user` alone: the rights are the same as those
 of its own `svcd.admin`, which no session may have.
 
@@ -2347,10 +2352,18 @@ last limit hit (`last_limit`)
 
 ### 26.5 The `net` kind
 
-`NetAttach` checks no capability today: every process may reach every
-host. H1 makes it require a NETWORK capability with `attach`, which init
-seeds into svcd and the console session, and authd into every session, so
-nothing that works today stops. A manifest grants it with `kind = "net"`.
+`NetAttach` requires the NETWORK capability with CONNECT, and refuses a
+process without it `Perm` before it says anything of the network service. A
+manifest grants it with `kind = "net"`, whose rights are `attach`, and
+`derive` for a service that hands copies on. It is a kind apart from
+`network`, which captures packets.
+
+Init holds it. What init starts inherits it, the console included, as it does
+the resolver; svcd starts with exact capabilities and is seeded it. authd and
+sshd give each session a copy, and a Prism session each of its apps. So every
+session reaches the network, and a system service only when its manifest says
+so. A user manifest can't ask for it in v1.
+
 A room holds it and reaches any host in v1 (H-D4, #7230); narrowing it to
 names is a later card.
 

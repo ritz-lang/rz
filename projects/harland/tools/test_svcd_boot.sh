@@ -6,14 +6,14 @@
 #
 # The supervised service is /test/svc_probe, whose manifest grants the
 # filesystem and nothing else. It prints its job and its capabilities,
-# tries to make a channel, reach the resolver, start a program and submit a
-# GPU command, and prints each refusal; its first run then crashes. The
+# tries to make a channel, reach the resolver, attach to the network, start
+# a program and submit a GPU command, and prints each refusal; its first run then crashes. The
 # checks:
 #
 #   - each run of the probe holds exactly the manifest's one capability
 #     (NAMESPACE, read/write/create/list plus the seed's GRANT), and both
 #     runs hold the same, each in a different job;
-#   - each run is refused all four things its manifest does not grant: a
+#   - each run is refused all five things its manifest does not grant: a
 #     service holds no GPU, which only a user session inherits;
 #   - each run is a marked service, as the manifest's `cpu = "service"` asks,
 #     and homed off the boot CPU;
@@ -251,7 +251,7 @@ fi
 marked=$(grep -acE "^\[svc_probe\] class service home [1-9]" "$LOG")
 [ "$marked" -ge 2 ] || fail "$marked of the two runs were a marked service off the boot CPU"
 
-for what in channel resolver spawn gpu; do
+for what in channel resolver net spawn gpu; do
     n=$(grep -ac "^\[svc_probe\] refused $what: EPERM" "$LOG")
     [ "$n" -ge 2 ] || fail "$what was refused EPERM in $n of the two runs"
 done
@@ -445,6 +445,7 @@ for room in porch den; do
     said_in "$ROOMS" "[room_probe] $room read /var/mirrors/ritz/head"
     said_in "$ROOMS" "[room_probe] $room may not read /var/mirrors/shed/head: EPERM"
     said_in "$ROOMS" "[room_probe] $room may not read /etc/services/room@.toml: EPERM"
+    said_in "$ROOMS" "[room_probe] $room may use the network: ENODEV"
     said_in "$ROOMS" "[svcd] passed: room@$room is made: inactive, disabled"
     grep -aqE "^room@$room +ready +enabled" "$ROOMS" || fail "svc list did not show room@$room ready and enabled"
 done
@@ -487,7 +488,7 @@ if [ "$ok" -eq 0 ]; then
 fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
 echo "PASS: the crashed probe came back after 250 ms in a new job with the same capabilities"
-echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was refused; an IRQ manifest was refused"
+echo "PASS: what the manifest does not grant (channel, resolver, net, spawn, gpu) was refused; an IRQ manifest was refused"
 echo "PASS: a chain by requires started base first, stopped base last and outlived the base's crash"
 echo "PASS: a cycle, a missing service and what requires one were named and not started"
 echo "PASS: svc listed, started, stopped, enabled and disabled a service, and each refusal named the missing right"

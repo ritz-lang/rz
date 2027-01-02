@@ -44,7 +44,8 @@ shell_session.py does (its Console types a line at once). The session:
      another user's home, a file of /sys outside the view, /var/lib, where
      the account store is saved, and a new file in / are refused. /lib and
      /src, which a build reads, take no new file, and the /sys files in the
-     view no write.
+     view no write. The network is the session's too: the gateway answers
+     its ping.
   8. With --node, `uname -n` prints that name and the RAM override,
      /run/etc/hostname, is not there: what an earlier boot left in /var/etc
      is read through the session's view, and what it left in /run/etc is
@@ -167,6 +168,8 @@ REFUSED = {
 # The CPUs test_login_boot.sh gives the machine: how many compiles rz runs at
 # once.
 CPUS = "4"
+# The host that answers a ping on QEMU's user network.
+GATEWAY = "10.0.2.2"
 # The package the login builds. squeeze is a library of /src/rz that its
 # manifest does not declare; the checksum is RFC 1950's Adler-32 of the text.
 PACKAGE = "checksum"
@@ -632,6 +635,9 @@ class Session:
         for line, refusal in REFUSED.items():
             self.run_line(line, lambda p, refusal=refusal: p == [refusal], "refused")
         self.run_line("cat /sys/cpu/count", lambda p: p == [CPUS], "the machine's CPUs")
+        self.run_line(f"ping -c 1 {GATEWAY}",
+                      lambda p: any(f" bytes from {GATEWAY}:" in line for line in p),
+                      "a session may use the network")
         if self.new_home:
             self.run_line(f"echo {KEEPSAKE_TEXT} > {self.keepsake}", lambda p: p == [],
                           "writes a file in the home")
