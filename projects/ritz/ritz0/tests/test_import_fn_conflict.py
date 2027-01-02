@@ -36,8 +36,8 @@ filtered out, so nothing conflicts.
 
 Accepted, and still running correctly: a diamond import (one module reached
 twice is registered once), the same name as `extern fn` in two modules, and
-identical `enum E: u8` in two modules that import ritzlib.option (each
-generates `E__from`; the enums are already checked identical).
+`enum E: u8` spelled alike in two modules, each left off its import's list
+(each generates `E__from`).
 """
 
 import os
@@ -362,16 +362,16 @@ def test_one_variant_per_target_runs(compiler, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_identical_enum_from_in_two_modules_runs(compiler, tmp_path):
-    """Both modules generate `Color__from`; identical enums, so no conflict.
+    """Both modules generate `Color__from`, and the three objects link.
 
-    Each object defines `Color__from`, so it must be a mergeable `weak_odr`
-    definition, not a strong one: ritz0's used to be strong, and the two
-    objects failed to link with a duplicate symbol (#2160).
+    The two enums are two types, so t, which needs neither, lists only the
+    functions.
     """
     _write(tmp_path, {
         "ma": ENUM + "pub fn fa() -> i32\n    Color.Red as i32\n",
         "mb": ENUM + "pub fn fb() -> i32\n    Color.Blue as i32\n",
-        "t": MAIN_AB})
+        "t": MAIN_AB.replace("import ma", "import ma { fa }")
+                     .replace("import mb", "import mb { fb }")})
     assert _run(compiler, tmp_path, ["t", "ma", "mb"]) == 12
 
 

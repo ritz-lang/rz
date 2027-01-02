@@ -1,9 +1,9 @@
-"""The names a declaration's text says: what its meaning depends on.
+"""The names a declaration's text says.
 
-Two `pub` types of one text are one definition only where each name in the
-text means one declaration (LANGUAGE_SPEC §15.3): import_resolver compares
-them, and the parser keys a type whose text names something private to its
-file.  ritz1's same_decl.ritz reads the same names from the tokens.
+A `pub` type whose text says a name private to its file, a struct, an alias or
+a const that sizes an array, can be laid out unlike another file's of the same
+text, so the parser keys its methods' symbols by its file too.  ritz1's
+decl_names.ritz reads the same names from the tokens.
 """
 
 from __future__ import annotations
@@ -40,8 +40,7 @@ def _names(node) -> Iterator[str]:
 
 def own_types(items: Iterable[rast.Item]) -> list[rast.Item]:
     """The `pub` types of one file's `items` whose text says, itself or
-    through another of the file's declarations, a name private to the file:
-    another file's of the same text is another type."""
+    through another of the file's declarations, a name private to the file."""
     declared: dict[str, list[rast.Item]] = {}
     for item in items:
         if isinstance(item, (*TYPE_DECLS, rast.ConstDef)):

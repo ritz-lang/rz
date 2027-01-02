@@ -1,0 +1,147 @@
+# decl_names: the names a declaration's text says.
+#
+# A `pub` type whose text says a name private to its file, a struct, an alias
+# or a const that sizes an array, can be laid out unlike another file's of the
+# same text, so its methods' symbols are keyed by its file too (own_types).
+# ritz0's decl_names.py reads the same names from its AST.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import ast
+import name_index { NameIndex, name_index_new }
+import tokens_gen
+
+# A type, trait or const, as its file writes it.
+pub struct Decl
+    name: StrView
+    text: [Token]       # from its keyword to its end; its name is the second
+    is_pub: bool
+
+impl Decl
+    fn is_const(self: @Decl) -> bool
+        self.text[0].kind == TOK_CONST
+
+    fn is_type(self: @Decl) -> bool
+        self.text[0].kind != TOK_CONST and self.text[0].kind != TOK_TRAIT
+
+# The declaration whose text is `text`.
+pub fn decl_new(text: [Token], is_pub: bool) -> Decl
+    Decl { name: text[1].text, text: text, is_pub: is_pub }
+
+# =============================================================================
+# The names a text says
+# =============================================================================
+
+# The type parameters `text` declares after its name.
+fn params_of(text: [Token]) -> Vec<StrView>
+    var params: Vec<StrView> = vec_new<StrView>()
+    if text.len < 3 or text[2].kind != TOK_LT
+        return params
+    var depth: i64 = 0
+    for i in 2..text.len
+        let kind: i32 = text[i].kind
+        if kind == TOK_LT
+            depth += 1
+        else if kind == TOK_GT
+            depth -= 1
+        else if kind == TOK_SHR
+            depth -= 2
+        else if kind == TOK_IDENT and depth == 1
+            let before: i32 = text[i - 1].kind
+            if before == TOK_LT or before == TOK_COMMA
+                params.push(text[i].text)
+        if depth <= 0
+            break
+    params
+
+fn holds(names: @Vec<StrView>, name: StrView) -> bool
+    for i in 0..names.len()
+        if names.get(i).eq(name)
+            return true
+    false
+
+fn starts_line(text: [Token], i: i64) -> bool
+    let before: i32 = text[i - 1].kind
+    before == TOK_NEWLINE or before == TOK_INDENT or before == TOK_DEDENT
+
+# Each type or const the text of `d` names, in source order: every word but
+# its own name, its type parameters, and its fields' and variants' names.
+fn names_said(d: @Decl) -> Vec<StrView>
+    var said: Vec<StrView> = vec_new<StrView>()
+    let in_enum: bool = d.text[0].kind == TOK_ENUM
+    let params: Vec<StrView> = params_of(d.text)
+    var parens: i64 = 0
+    for i in 2..d.text.len
+        let tok: Token = d.text[i]
+        if tok.kind == TOK_LPAREN
+            parens += 1
+        else if tok.kind == TOK_RPAREN
+            parens -= 1
+        if tok.kind != TOK_IDENT
+            continue
+        let is_field: bool = i + 1 < d.text.len and d.text[i + 1].kind == TOK_COLON
+        let is_variant: bool = in_enum and parens == 0 and starts_line(d.text, i)
+        if not is_field and not is_variant and not holds(@params, tok.text)
+            said.push(tok.text)
+    said
+
+# =============================================================================
+# A file's own types
+# =============================================================================
+
+# The places in `decls`, one file's, of the `pub` types whose text says,
+# itself or through another of the file's declarations, a name private to the
+# file.
+pub fn own_types(decls: @Vec<Decl>) -> Vec<i64>
+    var own: Vec<i64> = vec_new<i64>()
+    var any_private: bool = false
+    var names: NameIndex<i64> = name_index_new<i64>()
+    for i in 0..decls.len()
+        let d: Decl = decls.get(i)
+        names.add(d.name, i)
+        if not d.is_pub
+            any_private = true
+    if not any_private
+        return own
+    for i in 0..decls.len()
+        let d: Decl = decls.get(i)
+        if d.is_pub and d.is_type() and reaches_private(decls, @names, i)
+            own.push(i)
+    own
+
+fn reaches_private(decls: @Vec<Decl>, names: @NameIndex<i64>, from: i64) -> bool
+    var reached: Vec<StrView> = vec_new<StrView>()
+    reached.push(decls.get(from).name)
+    var todo: Vec<i64> = vec_new<i64>()
+    todo.push(from)
+    var next: i64 = 0
+    while next < todo.len()
+        let d: Decl = decls.get(todo.get(next))
+        next += 1
+        let said: Vec<StrView> = names_said(@d)
+        for k in 0..said.len()
+            let name: StrView = said.get(k)
+            if holds(@reached, name)
+                continue
+            reached.push(name)
+            if queue_named(decls, names, name, @&todo)
+                return true
+    false
+
+# Add each type and const named `name` to `todo`; true if one is private.
+fn queue_named(decls: @Vec<Decl>, names: @NameIndex<i64>, name: StrView, todo: @&Vec<i64>) -> bool
+    var place: Option<i64> = names.first(name)
+    loop
+        let at: i64 = match place
+            Some(p) => p
+            None => return false
+        let i: i64 = names.at(at)
+        let named: Decl = decls.get(i)
+        if named.is_type() or named.is_const()
+            if not named.is_pub
+                return true
+            todo.push(i)
+        place = names.following(at)

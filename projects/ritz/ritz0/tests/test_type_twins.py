@@ -1,12 +1,12 @@
-"""Types follow the fn rule (AGAST #4609; LANGUAGE_SPEC §15.3).
+"""A type or trait belongs to the file that declares it (LANGUAGE_SPEC §15.3).
 
-Two structs, enums or type aliases of one name conflict only in the namespace
-of a file that sees both: one that declares one and imports the other, or
-imports both, directly or by `pub import`. A type reached only through
-another module's plain (private) import is not in the importer's namespace,
-so it conflicts with nothing there; nor does a non-`pub` type, private to its
-file (AGAST #4963). Bare-variant ambiguity is judged over the
-enums the file sees.
+Two structs, enums, type aliases or traits of one name are two, however alike
+their text, and conflict only in the namespace of a file that has both: one
+that declares one and imports the other, or imports both, directly or by `pub
+import`. A type reached only through another module's plain (private) import
+is not in the importer's namespace, nor is one an import's list leaves out,
+nor a non-`pub` one. Bare-variant ambiguity is judged over the enums the file
+sees.
 
     # ta.ritz                  # ea.ritz                 # t.ritz
     pub enum Tag               import ta { Tag }         import ea { fa }
@@ -879,7 +879,7 @@ def two_imported_pub_twins_are_refused(compiler, tmp_path):
     """Made `pub`, pa's and pb's Hits are both in main's namespace."""
     pa = PA.replace("struct Hit", "pub struct Hit")
     pb = PB.replace("struct Hit", "pub struct Hit")
-    main = ("import pa { make }\nimport pb { make_b }\n\n"
+    main = ("import pa\nimport pb { make_b, Hit }\n\n"
             "fn main() -> i32\n    make() as i32 + make_b()\n")
     _refused(compiler, tmp_path, {"pa": pa, "pb": pb, "main": main}, "main",
              "Conflicting struct definition for 'Hit'")
@@ -1047,10 +1047,9 @@ SAME_TEXT = {
 
 @_row
 def one_text_over_two_private_names_is_two_types(compiler, tmp_path):
-    """Two `pub` types of the same text are one definition only where each
-    name in it means one declaration.  Here a word of the text is each
-    file's own: two types, each with its layout where no file sees both, and
-    a conflict in one that does."""
+    """Two `pub` types of the same text, a word of which is each file's own:
+    each keeps its layout where no file sees both, and they conflict in one
+    that does."""
     for case, (kind, files) in SAME_TEXT.items():
         hidden = tmp_path / case
         hidden.mkdir()
@@ -1065,20 +1064,105 @@ def one_text_over_two_private_names_is_two_types(compiler, tmp_path):
                  f"Conflicting {kind} definition for 'S'")
 
 
+# One name, `X`, which `a` and `b` each declare `pub` in the same words.  Each
+# side's generic `f<n>` uses its own in the object of the file that calls it.
+def _x_side(n, kind, value):
+    return {
+        "struct": (f"pub struct X\n    v: i64\n\n"
+                   f"pub fn f{n}<T>(x: T) -> i64\n    let it = X {{ v: {value} }}\n    it.v\n"),
+        "enum": (f"pub enum X\n    Off\n    On(i64)\n\n"
+                 f"pub fn f{n}<T>(x: T) -> i64\n    match X.On({value})\n"
+                 f"        X.On(v) => v\n        X.Off => 0\n"),
+        "type alias": (f"pub type X = i64\n\n"
+                       f"pub fn f{n}<T>(x: T) -> i64\n    let it: X = {value}\n    it\n"),
+        "trait": (f"pub trait X\n    fn go(self: @Self) -> i64\n\n"
+                  f"pub struct P{n}\n    v: i64\n\n"
+                  f"impl X for P{n}\n    fn go(self: @P{n}) -> i64\n        self.v\n\n"
+                  f"fn run{n}<T: X>(it: @T) -> i64\n    it.go()\n\n"
+                  f"pub fn f{n}<T>(x: T) -> i64\n    let it = P{n} {{ v: {value} }}\n    run{n}(@it)\n"),
+    }[kind]
+
+
+# What `main` writes to reach fa and fb, and whether it then has both `X`s.
+X_IMPORTS = {
+    "hidden": ("import a2\nimport b2\n", False),
+    "unlisted": ("import a { fa }\nimport b { fb }\n", False),
+    "one_listed": ("import a { fa, X }\nimport b { fb }\n", False),
+    "one_plain": ("import b { fb }\nimport a\n", False),
+    "both_listed": ("import a { fa, X }\nimport b { fb, X }\n", True),
+    "both_plain": ("import a\nimport b\n", True),
+    "listed_through_pub_import": ("import a { fa, X }\nimport bp { fb, X }\n", True),
+    "unlisted_by_the_pub_import": ("import a { fa, X }\nimport bq\n", False),
+    "one_by_two_paths": ("import a\nimport ap\nimport b { fb }\n", False),
+}
+
+
 @_row
-def one_text_over_the_same_names_is_one_type(compiler, tmp_path):
-    """Two `pub` types of the same text whose every name means one
-    declaration, itself included, are one: a file that sees both builds, and
-    a value of one is a value of the other."""
-    c = ("pub const N: i64 = 2\n\npub struct Inner\n    a: i64\n\npub type W = i32\n")
-    decl = ("import c\n\npub struct S<T>\n    next: *S<T>\n    inner: Inner\n"
-            "    xs: [N * 2]W\n    held: T\n\n"
-            "pub struct P\n    s: S<i64>\n    v: i64\n\n")
-    a = decl + ("pub fn mka() -> P\n    P { s: S<i64> { next: null, inner: Inner { a: 1 },"
-                " xs: [1, 2, 3, 4], held: 6 }, v: 40 }\n")
-    b = decl + "pub fn readb(p: P) -> i64\n    p.v + p.s.held\n"
-    main = "import a\nimport b\n\nfn main() -> i32\n    readb(mka()) as i32\n"
-    assert _run(compiler, tmp_path, {"c": c, "a": a, "b": b, "main": main}) == 46
+def one_text_in_two_files_is_two_and_a_list_limits_what_conflicts(compiler, tmp_path):
+    """Word for word alike, the two are still two: a file that has both is
+    refused, naming both files; one whose imports leave either out builds, and
+    each file's code runs its own."""
+    for kind in ("struct", "enum", "type alias", "trait"):
+        files = {"a": _x_side("a", kind, 40), "b": _x_side("b", kind, 2),
+                 "a2": "pub import a { fa }\n", "b2": "pub import b { fb }\n",
+                 "ap": "pub import a\n", "bp": "pub import b\n", "bq": "pub import b { fb }\n"}
+        for how, (imports, both) in X_IMPORTS.items():
+            row = tmp_path / f"{kind}_{how}".replace(" ", "_")
+            row.mkdir()
+            used = {n: t for n, t in files.items()
+                    if n in ("a", "b") or re.search(rf"^import {n}\b", imports, re.M)}
+            main = f"{imports}\nfn main() -> i32\n    (fa<i32>(0) + fb<i32>(0)) as i32\n"
+            if both:
+                _refused(compiler, row, {**used, "main": main}, "main",
+                         f"Conflicting {kind} definition for 'X': defined in both ")
+                proc, _ = _compile(compiler, row, "main")
+                said = proc.stderr + proc.stdout
+                assert "a.ritz" in said and "b.ritz" in said, said
+            else:
+                ran = _run(compiler, row, {**used, "main": main})
+                assert ran == 42, f"{kind}, {how}: exit {ran}"
+        # main's own `X`, in other words, beside one its import's list
+        # leaves out; listed, or brought in whole, the two conflict.
+        own = ("\n" + ("trait X\n    fn other(self: @Self)\n" if kind == "trait"
+                       else "struct X\n    w: i32\n    v: i32\n")
+               + "\nfn main() -> i32\n    fa<i32>(0) as i32\n")
+        for how, imports in (("left_out", "import a { fa }"), ("listed", "import a { fa, X }"),
+                             ("whole", "import a")):
+            row = tmp_path / f"{kind}_own_{how}".replace(" ", "_")
+            row.mkdir()
+            both = {"a": files["a"], "main": imports + "\n" + own}
+            if how == "left_out":
+                assert _run(compiler, row, both) == 40, f"{kind}, own"
+            else:
+                _refused(compiler, row, both, "main", "definition for 'X': defined in both ")
+
+
+@_row
+def an_enum_left_off_a_list_leaves_a_bare_variant_unambiguous(compiler, tmp_path):
+    """ta's Tag declares a `Comment` as main's Ev does; main lists only Box."""
+    main = ("import ta { Box }\n\nenum Ev\n    Other\n    Comment\n\n"
+            "fn pick() -> Ev\n    Comment\n\n"
+            "fn main() -> i32\n    let b = Box { v: 1 }\n"
+            "    match pick()\n        Ev.Comment => b.get()\n        Ev.Other => 0\n")
+    assert _run(compiler, tmp_path, {"ta": TA, "main": main}) == 101
+
+
+@_row
+def a_compilers_trait_spelled_in_two_files_is_still_the_compilers(compiler, tmp_path):
+    """`Drop` is the compiler's wherever it is spelled: neither file's is
+    renamed, so both values are dropped, and a file may import both."""
+    def side(n, by):
+        return (f"pub trait Drop\n    fn drop(self: @&Self)\n\n"
+                f"pub struct R{n}\n    hits: *i32\n\n"
+                f"impl Drop for R{n}\n    fn drop(self: @&R{n})\n"
+                f"        *self.hits = *self.hits + {by}\n\n"
+                f"pub fn use{n}<T>(x: T, hits: *i32)\n    let r = R{n} {{ hits: hits }}\n    pass\n")
+    for imports in ("import a {{ usea }}\nimport b {{ useb }}\n", "import a\nimport b\n"):
+        row = tmp_path / ("listed" if "{" in imports else "plain")
+        row.mkdir()
+        main = (imports.format() + "\nfn main() -> i32\n    var hits: i32 = 0\n"
+                "    usea<i32>(0, @&hits)\n    useb<i32>(0, @&hits)\n    hits\n")
+        assert _run(compiler, row, {"a": side("a", 3), "b": side("b", 20), "main": main}) == 23
 
 
 @_row
@@ -1096,6 +1180,36 @@ def one_texts_two_types_keep_their_own_methods(compiler, tmp_path):
         spelled = [re.findall(r"@\"?(S_get__[0-9a-f]+)", (tmp_path / f"a_{c}.ll").read_text())
                    for c in (compiler, "ritz0") if _compile(c, tmp_path, "a")]
         assert spelled[0] == spelled[1], spelled
+
+
+@_row
+def two_alike_types_methods_of_one_name_are_refused(compiler, tmp_path):
+    """A method's symbol carries its type's text, so a program can't link two
+    alike types' `get`s: refused at one of them, not by the linker.
+    Methods of two names are no clash."""
+    def side(n, method):
+        return (f"pub struct S\n    v: i64\n\nimpl S\n    pub fn {method}(self: @S) -> i64\n"
+                f"        self.v\n\npub fn f{n}<T>(x: T) -> i64\n"
+                f"    let s = S {{ v: 20 }}\n    s.{method}()\n")
+    lists = "import a { fa }\nimport b { fb }\n\n"
+    both = lists + "fn main() -> i32\n    (fa<i32>(0) + fb<i32>(0)) as i32\n"
+    clash = tmp_path / "clash"
+    clash.mkdir()
+    files = {"a": side("a", "get"), "b": side("b", "get"), "main": both}
+    _refused(compiler, clash, files, "main", "'s have one symbol")
+    proc, _ = _compile(compiler, clash, "main")
+    said = proc.stderr + proc.stdout
+    assert re.search(r"a\.ritz:5:5: (error: )?`S\.get` and b\.ritz:5's|"
+                     r"b\.ritz:5:5: (error: )?`S\.get` and a\.ritz:5's", said), said
+    apart = tmp_path / "apart"
+    apart.mkdir()
+    assert _run(compiler, apart, {"a": side("a", "get"), "b": side("b", "take"), "main": both}) == 40
+    # Both left off a list, the name is neither: the error says where one is.
+    unlisted = tmp_path / "unlisted"
+    unlisted.mkdir()
+    main = lists + "fn main() -> i32\n    let s = S { v: 1 }\n    0\n"
+    _refused(compiler, unlisted, {"a": side("a", "get"), "b": side("b", "take"), "main": main},
+             "main", "`S` is undefined: `a` declares it; add it to the file's `import a {")
 
 
 @_row

@@ -65,11 +65,12 @@ def decl_key(tokens: List[Token], start: int, end: int) -> int:
 def type_key(tokens: List[Token], start: int, end: int, is_pub: bool) -> int:
     """The key a type declared by tokens[start:end] gives its methods'
     symbols: decl_key, and for a non-`pub` type its file's symbol_file_key
-    after a NUL.  A private type is its own file's (§15.3), so another
-    file's of the same text is another type, with methods of their own
-    symbols.  So is a `pub` type whose text names something private to the
-    file: parse_module keys those (decl_names.own_types), once it has every
-    declaration.  ritz1's sv_decl_key computes the same."""
+    after a NUL, so that another file's type of the same text has methods of
+    other symbols.  A `pub` type whose text names something private to the
+    file has the file's key too: parse_module keys those
+    (decl_names.own_types), once it has every declaration.  Any other `pub`
+    type's key is its text's alone, which a `= extern` header in another file
+    reproduces.  ritz1's sv_decl_key computes the same."""
     h = decl_key(tokens, start, end)
     if is_pub or start >= len(tokens):
         return h

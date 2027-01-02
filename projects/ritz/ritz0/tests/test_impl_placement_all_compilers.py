@@ -265,9 +265,8 @@ def test_legal_impl_compiles_and_runs(request, tmp_path, compiler, row):
 
 
 # Two files each declare a `pub` type of one name, field for field, and one
-# of them holds its impl: an importer of both sees one definition (§15.3),
-# and the impl stands in the file that declared it, whichever is imported
-# first.
+# of them holds its impl: they are two types (§15.3), and the impl stands in
+# the file that declared its own, whichever is imported first.
 TWIN_WITH_IMPL = """\
 pub struct Rgba
     r: u8
@@ -310,12 +309,12 @@ import {second}
 
 pub fn main() -> i32
     let f = Fill.Solid
-    ink().alpha() + paper().alpha() + f.weight()
+    ink().alpha() + paper().a as i32 + f.weight()
 """
 
 TWIN_ORDERS = {
     "impl_file_first": ("styles { ink, Fill }", "image { paper }"),
-    "impl_file_second": ("image { paper, Fill }", "styles { ink }"),
+    "impl_file_second": ("image { paper }", "styles { ink, Fill }"),
 }
 
 
