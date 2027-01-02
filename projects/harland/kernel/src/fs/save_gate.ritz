@@ -1,0 +1,155 @@
+# The save gate: one caller at a time uses a pool's volume (fs/persist.ritz)
+#
+# A storage driver that parks its caller mid-request lets another process
+# run, and that one must not reach the tree a read is walking or a commit is
+# writing. A caller that finds the gate held parks until it is its turn.
+#
+# One caller is inside at a time, with one exception: an fsync lends the
+# gate to lookups, calls that change nothing, while its device flushes, and
+# nothing else enters until it takes the gate back. When it comes back for
+# it, it goes ahead of every lookup that has not entered.
+#
+# The kernel is not preemptible and only the BSP touches the pool
+# (SMP_USER.md §2), so the fields need no atomics: between a caller's check
+# and its park nothing else runs. park(word) sleeps until this caller is
+# woken (it looks again) and returns false when it can't sleep at all (boot,
+# an AP): it then gets EAGAIN rather than spin on a holder that can't run.
+# can_park() says, without sleeping, whether park would. wake(whom) makes one
+# parked caller runnable, the lowest word of those it is for first, and
+# returns whether there was one. No other is woken until that one has
+# looked: the holder lets others run at every switch point, and each caller
+# woken while the gate is held only parks again. Whoever holds the gate when
+# a power-off save comes waits for, never beside, the power-off save
+# (Persist.flush_pending).
+#
+# Hosted: test/test_persist.ritz drives it with a park that plays the other
+# callers.
+
+import ritzlib.result { Result }
+import goliath.switch_point { switch_point }
+import syscall.errno { Errno }
+
+pub struct SaveGate
+    held: bool
+    lent: Lent
+    waits: u64                  # times a caller found it held
+    woken: bool                 # a parked caller was woken and has not looked yet
+    park: fn(u64) -> bool
+    wake: fn(Wake) -> bool
+    can_park: fn() -> bool
+
+# Whether an fsync has lent the gate out.
+pub enum Lent
+    No
+    ToLookups                   # its flush runs; only lookups enter
+    TakingBack                  # its flush is done; it waits for the lookup inside
+
+# What a caller of the gate will do in it.
+pub enum Entry: u8
+    Change = 0                  # anything: a change, a commit, a sync, a reopen
+    Lookup = 1                  # look: nothing committed, recovered or opened again
+    Flushed = 2                 # end the fsync that lent the gate
+
+# Which parked caller a wake is for.
+pub enum Wake
+    Anyone
+    Only(Entry)
+
+# A wait word is the caller's ticket, then its Entry in the low bits, so the
+# lowest word is the one that has waited longest.
+pub const ENTRY_MASK: u64 = 3
+const ENTRY_KINDS: u64 = ENTRY_MASK + 1
+
+impl SaveGate
+    # An open gate whose callers wait with `park`, are woken by `wake`, and
+    # ask `can_park` whether they may sleep.
+    pub fn new(park: fn(u64) -> bool, wake: fn(Wake) -> bool, can_park: fn() -> bool) -> SaveGate
+        SaveGate {
+            held: false, lent: Lent.No, waits: 0, woken: false, park: park, wake: wake,
+            can_park: can_park
+        }
+
+    # True while a caller is inside or the gate is lent for an fsync's
+    # flush: work that can wait, a commit or a scrub, waits.
+    pub fn is_busy(self: @SaveGate) -> bool
+        self.held or self.is_lent()
+
+    # True while an fsync's flush has the gate lent out.
+    pub fn is_lent(self: @SaveGate) -> bool
+        match self.lent
+            No => false
+            ToLookups | TakingBack => true
+
+    fn admits(self: @SaveGate, entry: Entry) -> bool
+        if self.held
+            return false
+        match self.lent
+            No => true
+            ToLookups => entry == Entry.Lookup
+            TakingBack => entry == Entry.Flushed
+
+    # Whom the gate, open, would admit now.
+    fn next(self: @SaveGate) -> Wake
+        match self.lent
+            No => Wake.Anyone
+            ToLookups => Wake.Only(Entry.Lookup)
+            TakingBack => Wake.Only(Entry.Flushed)
+
+    # Wake one parked caller the gate would admit, unless one is on its way.
+    fn wake_next(self: @&SaveGate)
+        if not self.woken
+            let wake: fn(Wake) -> bool = self.wake
+            self.woken = wake(self.next())
+
+    # Wait until the gate admits `entry`, and hold it. A caller woken to a
+    # gate that is open but lent to others passes the wake on: it was theirs.
+    fn enter_as(self: @&SaveGate, entry: Entry) -> Result<(), Errno>
+        let word: u64 = self.waits * ENTRY_KINDS + entry as u64
+        while not self.admits(entry)
+            self.waits = self.waits + 1
+            let park: fn(u64) -> bool = self.park
+            if not park(word)
+                return Err(Errno.Again)
+            self.woken = false
+            if not self.held and not self.admits(entry)
+                self.wake_next()
+        self.held = true
+        Ok(())
+
+    # Hold the gate for any call. Again when it must wait and can't park.
+    # Every caller may wait here for a holder, so it is a switch point too:
+    # one call on a path takes the gate several times.
+    pub fn enter(self: @&SaveGate) -> Result<(), Errno>
+        switch_point()
+        self.enter_as(Entry.Change)
+
+    # Hold the gate for a lookup: beside an fsync's flush too.
+    pub fn enter_look(self: @&SaveGate) -> Result<(), Errno>
+        switch_point()
+        self.enter_as(Entry.Lookup)
+
+    # Give the gate back, and wake the next who waits for it.
+    pub fn leave(self: @&SaveGate)
+        self.held = false
+        self.wake_next()
+
+    # Whether this caller may sleep: may lend the gate out for its flush.
+    pub fn may_park(self: @SaveGate) -> bool
+        let can_park: fn() -> bool = self.can_park
+        can_park()
+
+    # The holder, which may_park, lends the gate to lookups while its flush
+    # runs.
+    pub fn lend_for_flush(self: @&SaveGate)
+        self.lent = Lent.ToLookups
+        self.leave()
+
+    # The holder of a lend_for_flush takes the gate back, ahead of every
+    # lookup that has not entered. It can't fail: only a caller that may_park
+    # lends the gate, and whether it may is a property of the caller (a
+    # process on the BSP, not boot or an AP), which its flush does not change.
+    pub fn take_back(self: @&SaveGate)
+        self.lent = Lent.TakingBack
+        match self.enter_as(Entry.Flushed)
+            Ok(_) => self.lent = Lent.No
+            Err(_) => unreachable("a caller that may park lent the gate out")

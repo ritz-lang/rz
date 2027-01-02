@@ -29,9 +29,10 @@ import fs.g2 { KernelVolume, g2_format, g2_open }
 import fs.homes { home_of_path }
 import fs.open_plan { WriteMode }
 import fs.persist {
-    FileCommit, HomeState, Persist, PoolChange, PublishAs, RemoveKind, SaveGate, Shadow,
-    SyncMark, TreePair, TreeStep, persist_new
+    FileCommit, HomeState, Persist, PoolChange, PublishAs, RemoveKind, Shadow, SyncMark, TreePair,
+    TreeStep, persist_new
 }
+import fs.save_gate { SaveGate, Wake }
 import klog { klog, klog_serial, ring_clear, ring_copy }
 import syscall.errno { Errno }
 
@@ -95,7 +96,26 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
         None => -5
 
 fn ram_flush(dev: *u8) -> i32
+    match g_beside
+        Some(pool) =>
+            g_beside = None
+            let p: @&Persist = @&*pool
+            g_waited = match p.stat(g_look)
+                Ok(_) => false
+                Err(e) => e == Errno.Again
+            g_var_served = p.stat("/var/f").is_ok()
+        None => pass
     0
+
+# The pool whose lookups, of g_look and of /var/f, run beside the next flush,
+# and how they went.
+var g_beside: Option<*Persist> = None
+var g_look: StrView = ""
+var g_waited: bool = false
+var g_var_served: bool = false
+
+fn may_park() -> bool
+    true
 
 fn ram_device(disk: *RamDisk) -> BlockDevice
     BlockDevice {
@@ -106,7 +126,10 @@ fn ram_device(disk: *RamDisk) -> BlockDevice
 fn no_park(_ticket: u64) -> bool
     false
 
-fn no_wake() -> bool
+fn no_sleep() -> bool
+    false
+
+fn no_wake(_whom: Wake) -> bool
     false
 
 fn clock() -> u64
@@ -154,7 +177,7 @@ fn booted(r: *Rig) -> Persist
     persist_on(r)
 
 fn persist_on(r: *Rig) -> Persist
-    let gate: SaveGate = SaveGate.new(no_park, no_wake)
+    let gate: SaveGate = SaveGate.new(no_park, no_wake, no_sleep)
     var p: Persist = persist_new(r.vol.as_ptr(), @r.dev, gate, clock, clock)
     p.salt = next_salt
     p
@@ -335,6 +358,36 @@ fn test_a_home_and_var_survive_a_reboot() -> i32
     unlocked(@&q, AARON, AARON_KEY, "unlocked")
     reads(@&q, "/home/aaron/f", "kept")
     unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    0
+
+# An fsync of a change to /var, `path` and /var/f looked at beside its flush.
+[[test_helper]]
+fn looked_beside_a_flush(p: @&Persist, path: StrView)
+    put(p, "/var/g", "owed a flush")
+    g_look = path
+    g_beside = Some(p as *Persist)
+    var mark: SyncMark = p.sync_mark()
+    ok(p.fsync(@&mark))
+    assert g_beside.is_none(), "the flush ran"
+
+# Beside an fsync's flush a lookup into a home whose dataset the pool does
+# not hold yet waits: holding it reads its tree. One in /var goes ahead.
+[[test]]
+fn test_a_lookup_that_would_hold_a_home_waits_for_the_flush() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    put(@&p, "/home/aaron/f", "kept")
+    put(@&p, "/var/f", "kept too")
+    ok(p.save())
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    q.gate.can_park = may_park
+    ok(q.save())
+    looked_beside_a_flush(@&q, "/home/aaron/f")
+    assert g_waited, "the hold waits for the flush"
+    assert g_var_served, "a lookup in /var does not"
+    refused(q.stat("/home/aaron/f"), Errno.Acces)
     0
 
 # A plain home as a pool from before datasets holds it.
@@ -1548,6 +1601,44 @@ fn test_a_tree_of_var_needs_no_key_and_survives_a_reboot() -> i32
     reads(@&q, "/var/base/f", "kept")
     reads(@&q, "/var/copy/f", "changed")
     refused(q.tree_step(TreeStep.Remove("/var/base")), Errno.Busy)
+    0
+
+# Beside an fsync's flush a lookup in a tree whose key is not loaded waits,
+# as loading it saves the pool; once it is loaded, lookups there go ahead.
+# So does any lookup before the pool has read which trees it has.
+[[test]]
+fn test_a_lookup_that_would_open_a_tree_waits_for_the_flush() -> i32
+    var r: Rig = rig_new()
+    var p: Persist = formatted(@r)
+    unlocked(@&p, AARON, AARON_KEY, "moved")
+    ok(p.mkdir(BASE, 493))
+    ok(p.tree_step(TreeStep.Make(BASE)))
+    put(@&p, "/home/aaron/base/f", "kept")
+    put(@&p, "/var/f", "kept too")
+    ok(p.save())
+    var again: Rig = rig_cut(@r)
+    var q: Persist = booted(@again)
+    q.gate.can_park = may_park
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    ok(q.save())
+    looked_beside_a_flush(@&q, "/home/aaron/base/f")
+    assert g_waited, "the tree's key is not loaded"
+    assert g_var_served, "a lookup in /var does not wait"
+    reads(@&q, "/home/aaron/base/f", "kept")
+    looked_beside_a_flush(@&q, "/home/aaron/base/f")
+    assert not g_waited, "its key is loaded"
+    locked(@&q, nobody, 1)
+    unlocked(@&q, AARON, AARON_KEY, "unlocked")
+    ok(q.save())
+    looked_beside_a_flush(@&q, "/home/aaron/base/f")
+    assert g_waited, "the tree is held, its key wiped with the home's"
+    reads(@&q, "/home/aaron/base/f", "kept")
+    put(@&q, "/var/g", "owed a flush")
+    q.vol.trees = None
+    g_beside = Some(@q)
+    var mark: SyncMark = q.sync_mark()
+    ok(q.fsync(@&mark))
+    assert g_waited, "which trees there are is not read"
     0
 
 [[test]]

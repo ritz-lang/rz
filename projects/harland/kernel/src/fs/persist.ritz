@@ -8,11 +8,8 @@
 # volume's: a node budget for its tree, a budget for the file records it
 # keeps and the log's buffer, not the files.
 #
-#   * the save gate: one caller at a time uses the volume. A storage driver
-#     that parks its caller mid-request lets another process run, and that
-#     one must not reach the tree a read is walking or a commit is writing.
-#     A caller that finds the gate held parks (SaveGate.park) until the
-#     holder releases it.
+#   * the save gate (fs/save_gate.ritz): one caller at a time uses the
+#     volume, but an fsync lends it to lookups while its device flushes.
 #   * changes are published at once (any later read sees them) and the
 #     save, the group's commit, is owed (`pending`) until one succeeds.
 #     Persist.save_later debounces it: a burst of changes costs one commit
@@ -71,6 +68,7 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
+import fs.save_gate { SaveGate }
 import goliath.namespace {
     Namespace, NsStat, namespace_stat, namespace_read, namespace_write_at, namespace_delete,
     namespace_link, namespace_copy_entry, namespace_move_dir, namespace_symlink
@@ -79,7 +77,7 @@ import goliath.error { ErrorCode }
 import goliath.names { NameError }
 import goliath.volume {
     Carried, VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
-    DamagedPath, LostNames, NameLimits, MODE_DIR
+    DamagedPath, LostNames, NameLimits, SyncBatch, SyncStart, MODE_DIR
 }
 import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.format { NODE_SIZE }
@@ -88,7 +86,6 @@ import goliath.directory { ROOT_INO }
 import goliath.dataset_key { DatasetKey }
 import goliath.secret_path { SecretPath }
 import goliath.scrub { ScrubError, ScrubTotals }
-import goliath.switch_point { switch_point }
 import goliath.lost { Lost, LostPart }
 import fs.lost_files { lost_line, lost_part_name }
 import fs.storage_crypt { CryptReport }
@@ -113,7 +110,7 @@ import fs.scrub_pace {
     push_damage_line
 }
 import goliath.block_store { BlockDevice }
-import goliath.txg { Committed, NODES_UNBOUNDED }
+import goliath.txg { Committed, DeviceFlush, NODES_UNBOUNDED }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.gvec { vec_zeroed }
 
@@ -196,7 +193,7 @@ pub fn volume_errno(why: VolumeError) -> Errno
 fn changed<T>(p: @&Persist, r: Result<T, VolumeError>) -> Result<T, Errno>
     match r
         Ok(v) =>
-            p.pending = true
+            p.note_change()
             Ok(v)
         Err(why) => Err(volume_errno(why))
 
@@ -204,53 +201,6 @@ fn checked<T>(r: Result<T, VolumeError>) -> Result<T, Errno>
     match r
         Ok(v) => Ok(v)
         Err(why) => Err(volume_errno(why))
-
-# ============================================================================
-# The save gate
-# ============================================================================
-#
-# The kernel is not preemptible and only the BSP touches the pool
-# (SMP_USER.md §2), so `held` needs no atomic: between a caller's check and
-# its park nothing else runs. park(ticket) sleeps until a release may have
-# happened (the caller re-checks) and returns false when this caller can't
-# sleep at all (boot, an AP): it then gets EAGAIN rather than spin on a
-# holder that can't run. wake() is the release's: it makes one parked caller
-# runnable, the lowest ticket first, and returns whether there was one. No
-# other is woken until that one has looked: the holder lets others run at
-# every switch point, and each caller woken while the gate is held only parks
-# again. Whoever holds the gate when a power-off save comes waits for,
-# never beside, the power-off save (Persist.flush_pending).
-
-pub struct SaveGate
-    held: bool
-    waits: u64                  # times a caller found it held
-    woken: bool                 # a parked caller was woken and has not looked yet
-    park: fn(u64) -> bool
-    wake: fn() -> bool
-
-impl SaveGate
-    pub fn new(park: fn(u64) -> bool, wake: fn() -> bool) -> SaveGate
-        SaveGate { held: false, waits: 0, woken: false, park: park, wake: wake }
-
-    # Every caller may wait here for a holder, so it is a switch point too:
-    # one call on a path takes the gate several times.
-    pub fn enter(self: @&SaveGate) -> Result<(), Errno>
-        switch_point()
-        let ticket: u64 = self.waits
-        while self.held
-            self.waits = self.waits + 1
-            let park: fn(u64) -> bool = self.park
-            if not park(ticket)
-                return Err(Errno.Again)
-            self.woken = false
-        self.held = true
-        Ok(())
-
-    pub fn leave(self: @&SaveGate)
-        self.held = false
-        if not self.woken
-            let wake: fn() -> bool = self.wake
-            self.woken = wake()
 
 # ============================================================================
 # The tree
@@ -382,6 +332,8 @@ pub struct Persist
     stats: SaveStats
     written_at_save: u64        # g2_bytes_written when the last save ended Ok
     sync_failures: u64          # syncs and commits that failed, for each handle's SyncMark
+    changes: u64                # changes made, counted: what an fsync called now must cover
+    durable_through: u64        # how many of them an Ok sync or commit made durable; never falls
     shadows: u64                # the last shadow file's number (SHADOW_DIR)
     node_budget: i64            # the volume's tree node budget, kept across a reopen
     # The bytes the volume's kept file records may cost, asked before each
@@ -470,6 +422,11 @@ pub struct FileCommit
 pub struct SyncMark
     seen: u64
 
+# How a sync's device flush treats the gate its caller holds.
+enum FlushAs
+    Holding                     # kept: the caller goes on under it
+    Lending                     # lent to lookups: the caller is done with it after
+
 # What a remove may take
 pub enum RemoveKind
     File        # unlink: a file; IsDir for a directory
@@ -547,6 +504,8 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         stats: SaveStats { saves: 0, last_ns: 0, last_bytes: 0 },
         written_at_save: g2_bytes_written(),
         sync_failures: 0,
+        changes: 0,
+        durable_through: 0,
         shadows: 0,
         node_budget: NODES_UNBOUNDED,
         record_budget: default_record_budget,
@@ -690,7 +649,7 @@ fn scrub_body(p: @&Persist)
     let began: u64 = clock()
     match p.vol.scrub(SCRUB_STEP_BLOCKS)
         Ok(step) =>
-            p.pending = true
+            p.note_change()
             for d in step.damaged
                 p.log_damage(d.dataset, d.record.ino, d.record.offset)
             p.list_lost(@step.lost)
@@ -800,7 +759,7 @@ impl Persist
             if checked<bool>(vol.v.shorten_keys(RESEAL_STEP_RECORDS))?
                 more = true
             if vol.v.groups().is_dirty()
-                self.pending = true
+                self.note_change()
         checked<()>(vol.v.select(SYSTEM_DATASET))?
         Ok(more)
 
@@ -909,7 +868,7 @@ impl Persist
         match why
             VolumeError.Damaged(offset) =>
                 if not self.is_read_only()
-                    self.pending = true
+                    self.note_change()
                 let known: bool = match self.damage_logged
                     Some(last) =>
                         last.dataset == h.dataset and last.ino == h.ino and last.offset == offset
@@ -942,7 +901,7 @@ impl Persist
     # counters, into `report` (/sys/storage/crypt). Nothing is selected or
     # opened.
     pub fn crypt_into(self: @&Persist, report: @&CryptReport) -> Result<(), Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         report.cache = vol.v.groups().records().counts()
@@ -969,6 +928,56 @@ impl Persist
         let budget: fn() -> i64 = self.record_budget
         self.vol.v.groups().set_record_budget(budget())
         Ok(self.vol)
+
+    # Enter the gate for a call that only looks at the pool through a
+    # handle, or at its size. Beside an fsync's flush it goes ahead, unless
+    # the volume is to be opened again first: a reopen waits for the flush.
+    # Lookups: hold, close (handle counts in memory; a file whose last name
+    # went is reaped by a later commit), read_at (a damaged range is noted
+    # in memory, owed a commit), stat_handle, entries_page, space and
+    # crypt_into.
+    fn enter_look(self: @&Persist) -> Result<(), Errno>
+        self.gate.enter_look()?
+        if self.gate.is_lent() and self.reopen_due
+            self.gate.leave()
+            self.gate.enter()?
+        Ok(())
+
+    # enter_look for a call that looks at `path`: open, stat, read_link,
+    # first_link, open_dir, entries and home_newest_ns. One whose path leads
+    # into a dataset the volume does not hold ready also waits for the flush:
+    # the first hold of a home reads its tree, that of a system dataset
+    # replays its log and commits (goliath Volume.open_dataset), and a locked
+    # tree's key is loaded after a save (on_deep).
+    fn enter_look_at(self: @&Persist, path: StrView) -> Result<(), Errno>
+        self.gate.enter_look()?
+        if self.gate.is_lent() and (self.reopen_due or self.holds_unready(path))
+            self.gate.leave()
+            self.gate.enter()?
+        Ok(())
+
+    # True when aiming at `path` would do more than select a dataset the
+    # volume holds: a tree's or a home's, in a pool of homes, or the first
+    # read of which trees there are. The root pool's paths only select
+    # datasets it holds.
+    fn holds_unready(self: @Persist, path: StrView) -> bool
+        if self.vol == 0 as *KernelVolume
+            return false
+        match self.sets
+            Homes => pass
+            System(_) => return false
+        let tree: Option<TreeAt> = match @self.vol.trees
+            Some(trees) => trees.holding(path)
+            None => return true
+        match tree
+            Some(at) =>
+                return match tree_name(at.root)
+                    Ok(name) => not self.vol.v.holds_open(name.as_view())
+                    Err(_) => false
+            None => pass
+        match home_of_path(path)
+            Some(home) => not self.vol.v.holds_ready(home_name_of(home).unwrap_or(""))
+            None => false
 
     fn tell(self: @Persist, change: PoolChange)
         let changing: fn(PoolChange) = self.changing
@@ -1508,6 +1517,7 @@ impl Persist
             return Err(Errno.Io)
         let vol: *KernelVolume = self.volume()?
         checked<()>(vol.v.select(SYSTEM_DATASET))?
+        let covers: u64 = self.changes
         let clock: fn() -> u64 = self.clock
         let began: u64 = clock()
         let saved: Result<Committed, VolumeError> = vol.v.commit()
@@ -1526,28 +1536,86 @@ impl Persist
         }
         self.written_at_save = written
         self.pending = false
+        self.made_durable(covers)
         Ok(())
 
-    # Make every change so far durable: one log write and flush. A failure
-    # counts against every handle's SyncMark. The caller holds the gate.
-    fn sync_held(self: @&Persist) -> Result<(), Errno>
-        var r: Result<(), Errno> = Err(Errno.Io)
-        if not self.fault_sync
-            r = match self.volume()
-                Ok(vol) => self.sync_all(vol)
-                Err(e) => Err(e)
-        if r.is_err()
-            self.sync_failures += 1
+    # A change is published: the commit is owed, and an fsync called from
+    # now on must cover it.
+    fn note_change(self: @&Persist)
+        self.pending = true
+        self.changes += 1
+
+    # The first `covers` changes are durable.
+    fn made_durable(self: @&Persist, covers: u64)
+        if covers > self.durable_through
+            self.durable_through = covers
+
+    # How a sync that covers the first `covers` changes went, `r`: on Ok
+    # they are durable; a failure counts against every handle's SyncMark.
+    fn synced(self: @&Persist, covers: u64, r: Result<(), Errno>) -> Result<(), Errno>
+        match r
+            Ok(_) => self.made_durable(covers)
+            Err(_) =>
+                self.sync_failures += 1
         r
 
-    # sync_held's write, whose failure sync_held counts. After a failed log
-    # write it is a commit, and one that fails has the volume opened again.
-    fn sync_all(self: @&Persist, vol: *KernelVolume) -> Result<(), Errno>
+    # Make every change so far durable: one log write and flush, all under
+    # the gate, which the caller holds and keeps.
+    fn sync_held(self: @&Persist) -> Result<(), Errno>
+        let covers: u64 = self.changes
+        let r: Result<(), Errno> = self.sync_steps(FlushAs.Holding)
+        self.synced(covers, r)
+
+    # sync_held for a caller that is done with the gate: the device flush
+    # runs with the gate lent to lookups, and the gate is left on return
+    # whatever happened.
+    fn sync_and_leave(self: @&Persist) -> Result<(), Errno>
+        let covers: u64 = self.changes
+        let r: Result<(), Errno> = self.sync_steps(FlushAs.Lending)
+        let out: Result<(), Errno> = self.synced(covers, r)
+        self.gate.leave()
+        out
+
+    # A sync's steps under the gate, its device flush done `how`; a caller
+    # that may not park flushes holding it whatever it asks. Nothing that
+    # changes the pool runs while the gate is lent, so a reopen can't swap
+    # `vol`, and the records the batch wrote are all that are owed when it
+    # ends. The log's write, before the flush, is made holding the gate.
+    #
+    # A lookup that misses the cache reads the device: it queues there
+    # behind the flush while it holds the gate, and every other lookup waits
+    # for it. Only lookups the volume serves from memory go ahead of the
+    # flush.
+    fn sync_steps(self: @&Persist, how: FlushAs) -> Result<(), Errno>
+        let batch: SyncBatch = match self.sync_begin()?
+            SyncStart.Durable => return Ok(())
+            SyncStart.Flush(b) => b
+        let lend: bool = match how
+            FlushAs.Holding => false
+            FlushAs.Lending => self.gate.may_park()
+        if lend
+            self.gate.lend_for_flush()
+        let done: DeviceFlush = self.vol.v.sync_flush()
+        if lend
+            self.gate.take_back()
+        self.sync_end(batch, done)
+
+    # A sync's first step under the gate (goliath Volume.sync_begin): a
+    # commit, when that is what it takes, has the volume opened again
+    # before its next use if it fails.
+    fn sync_begin(self: @&Persist) -> Result<SyncStart, Errno>
+        if self.fault_sync
+            return Err(Errno.Io)
+        let vol: *KernelVolume = self.volume()?
         checked<()>(vol.v.select(SYSTEM_DATASET))?
-        let synced: Result<(), VolumeError> = vol.v.sync()
+        let started: Result<SyncStart, VolumeError> = vol.v.sync_begin()
         if vol.v.is_poisoned()
             self.reopen_due = true
-        checked<()>(synced)
+        checked<SyncStart>(started)
+
+    # A sync's last step under the gate, once its flush is `done`.
+    fn sync_end(self: @&Persist, batch: SyncBatch, done: DeviceFlush) -> Result<(), Errno>
+        checked<()>(self.vol.v.sync_end(batch, done))
 
     # Commit the open group now (Sync, the boot count). What a failed commit
     # held and no sync covered is lost, not retried: the next fsync of every
@@ -1582,12 +1650,13 @@ impl Persist
 
     # Whether the pool's thread has something to do: an owed homes lock, an
     # owed commit whose window has passed, or a scrub or reseal step due.
-    # False while the gate is held: its holder is served first. Reads a few
-    # words and takes nothing, so the timer interrupt may ask; a word it
-    # catches half written costs one needless or late wake, since the thread
-    # checks again under the gate and the next tick asks again.
+    # False while the gate is held or lent to lookups for an fsync's flush:
+    # its holder is served first. Reads a few words and takes nothing, so the
+    # timer interrupt may ask; a word it catches half written costs one
+    # needless or late wake, since the thread checks again under the gate and
+    # the next tick asks again.
     pub fn work_due(self: @Persist, window_ns: u64) -> bool
-        if self.vol == 0 as *KernelVolume or self.gate.held
+        if self.vol == 0 as *KernelVolume or self.gate.is_busy()
             return false
         if self.homes_lock_owed or self.commit_due(window_ns)
             return true
@@ -1597,7 +1666,7 @@ impl Persist
     # work_due's part for a pool that is not scrubbed: an owed commit whose
     # window has passed.
     pub fn commit_due(self: @Persist, window_ns: u64) -> bool
-        self.pending and not self.gate.held and self.window_passed(window_ns)
+        self.pending and not self.gate.is_busy() and self.window_passed(window_ns)
 
     # Save if a change is owed one and its window has passed (save_due):
     # what a written file's close, a process's exit and each piece of a
@@ -1651,11 +1720,18 @@ impl Persist
     # fsync of a handle holding `mark`: make every change so far durable (a
     # log flush, shared by every change since the last one), then EIO if a
     # sync or a commit failed since the handle last heard, whether or not
-    # this sync did.
+    # this sync did. One that waited for the gate and finds every change
+    # made before it called durable already, by whatever sync or commit
+    # ran meanwhile, writes nothing: the count it compares with only rises.
     pub fn fsync(self: @&Persist, mark: @&SyncMark) -> Result<(), Errno>
+        let covers: u64 = self.changes
+        let waited: bool = self.gate.is_busy()
         self.gate.enter()?
-        let r: Result<(), Errno> = self.sync_held()
-        self.gate.leave()
+        var r: Result<(), Errno> = Ok(())
+        if waited and self.durable_through >= covers
+            self.gate.leave()
+        else
+            r = self.sync_and_leave()
         if mark.seen != self.sync_failures
             mark.seen = self.sync_failures
             if r.is_ok()
@@ -1672,6 +1748,10 @@ impl Persist
     pub fn write_file(self: @&Persist, c: @FileCommit) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
+        self.write_held(c)
+
+    # write_file under the gate, which the caller holds.
+    fn write_held(self: @&Persist, c: @FileCommit) -> Result<(), Errno>
         let vol: *KernelVolume = self.for_change()?
         let at: Place = self.aim_change(vol, c.path)?
         let mode: Option<u32> = match c.mode
@@ -1681,14 +1761,18 @@ impl Persist
         self.tell_file_at(vol, at.path)
         changed<()>(self, vol.v.write(at.path, c.data[0..c.data.len], mode, c.excl, c.mtime as i64))
 
-    # The durable whole-file write: write_file, then a sync, so on Ok the
+    # The durable whole-file write: write_file, then an fsync, so on Ok the
     # file survives a crash. On a failed sync the file is published but not
-    # known to be on the device; the error says so.
+    # known to be on the device; the error says so. The write holds a
+    # SyncMark from under its gate, so a commit that failed between the
+    # write and the sync, and lost the write with it, is EIO too.
     pub fn write_file_durable(self: @&Persist, c: @FileCommit) -> Result<(), Errno>
-        self.write_file(c)?
         self.gate.enter()?
-        defer self.gate.leave()
-        self.sync_held()
+        var mark: SyncMark = self.sync_mark()
+        let written: Result<(), Errno> = self.write_held(c)
+        self.gate.leave()
+        written?
+        self.fsync(@&mark)
 
     # An empty file at `path` with permission bits `mode`, unless one is
     # there: Ok and nothing changed then, or Exist with `excl`. IsDir for a
@@ -1718,7 +1802,7 @@ impl Persist
     # A handle on the regular file at `path`: IsDir for a directory, Inval
     # for a link (the caller resolves links first).
     pub fn open(self: @&Persist, path: StrView) -> Result<FileHandle, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
@@ -1726,7 +1810,7 @@ impl Persist
 
     # A second handle on the file `h` holds (a dup into another process).
     pub fn hold(self: @&Persist, h: @FileHandle) -> Result<FileHandle, Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         checked<FileHandle>(vol.v.hold(h))
@@ -1734,7 +1818,7 @@ impl Persist
     # Give `h` back. A file whose last name went is reaped by a later
     # commit once its last handle is closed.
     pub fn close(self: @&Persist, h: FileHandle) -> Result<(), Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         checked<()>(vol.v.close_file(h))
@@ -1742,7 +1826,7 @@ impl Persist
     # Copy the file's bytes from `off` into `out`: the count, short at the
     # end of the file.
     pub fn read_at(self: @&Persist, h: @FileHandle, off: u64, out: [u8]) -> Result<i64, Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         match vol.v.read_at(h, off, out)
@@ -1758,7 +1842,7 @@ impl Persist
         self.tell(PoolChange.File(h.ino))
         match vol.v.write_at(h, off, data, self.now())
             Ok(_) =>
-                self.pending = true
+                self.note_change()
                 Ok(())
             Err(why) => Err(self.refused(h, why))
 
@@ -1773,7 +1857,7 @@ impl Persist
 
     # What the file `h` holds is now.
     pub fn stat_handle(self: @&Persist, h: @FileHandle) -> Result<VolumeStat, Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         checked<VolumeStat>(vol.v.stat_handle(h))
@@ -1953,7 +2037,7 @@ impl Persist
 
     # What `path` names; no link is followed.
     pub fn stat(self: @&Persist, path: StrView) -> Result<VolumeStat, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim_look(vol, path)?
@@ -1961,7 +2045,7 @@ impl Persist
 
     # The target of the link at `path`: Inval for a file or directory.
     pub fn read_link(self: @&Persist, path: StrView) -> Result<SecretBytes, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
@@ -1970,7 +2054,7 @@ impl Persist
     # The first link on `path`: every name but the last, and the last when
     # `follow_last`. None when there is none or the walk leaves the tree.
     pub fn first_link(self: @&Persist, path: StrView, follow_last: bool) -> Result<Option<VolumeLink>, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim_look(vol, path)?
@@ -1983,7 +2067,7 @@ impl Persist
 
     # The directory at `path`, to list a page at a time.
     pub fn open_dir(self: @&Persist, path: StrView) -> Result<DirHandle, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
@@ -1991,7 +2075,7 @@ impl Persist
 
     # Up to `max` entries of `d` from the cookie `from`, and the next cookie.
     pub fn entries_page(self: @&Persist, d: @DirHandle, from: u64, max: i64) -> Result<EntriesPage, Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         var page: EntriesPage = checked<EntriesPage>(vol.v.entries_page(d, from, max))?
@@ -2000,7 +2084,7 @@ impl Persist
 
     # Every entry of the directory at `path`.
     pub fn entries(self: @&Persist, path: StrView) -> Result<Vec<VolumeEntry>, Errno>
-        self.gate.enter()?
+        self.enter_look_at(path)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
@@ -2019,7 +2103,7 @@ impl Persist
         match vol.v.make_dir(at.path, mode, self.now())
             Ok(_) =>
                 self.tell(PoolChange.Name(path))
-                self.pending = true
+                self.note_change()
                 Ok(())
             Err(why) =>
                 match why
@@ -2122,7 +2206,7 @@ impl Persist
     # The pool's size (the blocks its chunks hold), free bytes and writable
     # bytes, for statfs.
     pub fn space(self: @&Persist) -> Result<PoolSpaceBytes, Errno>
-        self.gate.enter()?
+        self.enter_look()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         Ok(PoolSpaceBytes {
@@ -2151,7 +2235,7 @@ impl Persist
     # The newest modification time the open home `home` held when its key
     # was loaded, in ns.
     pub fn home_newest_ns(self: @&Persist, home: StrView) -> Result<i64, Errno>
-        self.gate.enter()?
+        self.enter_look_at(home)?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         self.aim(vol, home)?

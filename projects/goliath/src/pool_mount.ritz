@@ -81,8 +81,8 @@ import goliath.held_writes { HeldRun, HeldWrites }
 import goliath.tree_block { VerifiedNode }
 import goliath.ref { Ref }
 import goliath.txg {
-    Groups, Committed, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, groups_open,
-    groups_open_sealed
+    Groups, Committed, DeviceFlush, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun,
+    groups_open, groups_open_sealed
 }
 import ritzlib.string { String, string_with_cap }
 import goliath.pool {
@@ -667,12 +667,46 @@ impl<D: LabelDevice> RecordStore for PoolDevices<D>
         self.devs[0].digest(alg, data, out)
 
 impl<D: LabelDevice> RootSink for PoolDevices<D>
-    # The queued repairs, then a flush of every present device.
+    # The queued repairs, then a flush of every present device; one that
+    # fails is dropped as device_failed says.
     fn flush(self: @&PoolDevices<D>) -> Result<(), StoreError>
+        self.flush_begin()?
+        let done: DeviceFlush = self.flush_devices()
+        self.flush_end(done)
+
+    # The queued repairs written, and what each present device holds back
+    # sent; a device that fails to send is dropped as device_failed says.
+    fn flush_begin(self: @&PoolDevices<D>) -> Result<(), StoreError>
         if self.held.is_some()
             return Err(StoreError.ReadOnly)
         self.write_repairs()?
-        self.drop_unflushable()?
+        for d in 0..self.devs.len()
+            if not self.present[d]
+                continue
+            match self.devs[d].send_held()
+                Ok(_) => pass
+                Err(e) => self.device_failed(d, store_error(e))?
+        Ok(())
+
+    # Each present device flushed, its failure noted for flush_end. Only a
+    # write drops a device, so reads may run beside it.
+    fn flush_devices(self: @&PoolDevices<D>) -> DeviceFlush
+        var done: DeviceFlush = DeviceFlush.all_flushed()
+        for d in 0..self.devs.len()
+            if not self.present[d]
+                continue
+            match self.devs[d].flush()
+                Ok(_) => pass
+                Err(e) => done.note(d, store_error(e))
+        done
+
+    # Each device whose flush failed, dropped as device_failed says, unless
+    # it is absent already.
+    fn flush_end(self: @&PoolDevices<D>, done: DeviceFlush) -> Result<(), StoreError>
+        for i in 0..done.failed.len()
+            let d: i64 = done.failed[i].device
+            if self.present[d]
+                self.device_failed(d, done.failed[i].why)?
         Ok(())
 
     # `feature` in every label of every present device, each in place. It is

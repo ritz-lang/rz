@@ -102,7 +102,8 @@ import goliath.record { RecordAt, RecordSize, KIND_EXTENT, link_key }
 import goliath.tree { NodeStore, Item, StoreError, TreeError, TreeLeaf }
 import goliath.tier { Tier }
 import goliath.txg {
-    Groups, Committed, DatasetCrypt, Space, RootSink, RecordStore, TreeKeys, TxgError, FREE_DELAY
+    Groups, Committed, DatasetCrypt, DeviceFlush, Space, RootSink, RecordStore, TreeKeys, TxgError,
+    FREE_DELAY
 }
 import goliath.reaper { Holds, Reaped, REAP_RECORDS, reap, next_intent }
 import goliath.reserve { Reserve, TreeChanges, groups_reserve, log_blocks }
@@ -310,6 +311,20 @@ struct NamedDir
 pub struct VolumeLink
     end: i64
     target: SecretBytes
+
+# How a sync's first step left it (Volume.sync_begin).
+pub enum SyncStart
+    Durable                     # every change so far is durable already
+    Flush(SyncBatch)            # logs written, to be flushed and ended
+
+# The logs a sync wrote and has yet to flush: each dataset by its id, and
+# how many of its buffered records the batch holds.
+pub struct SyncBatch
+    owed: Vec<OwedLog>
+
+struct OwedLog
+    dataset: u64
+    records: i64
 
 struct Parent
     dir: u64
@@ -1262,6 +1277,34 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                 return Some(i)
         None
 
+    # True when `open_dataset(name)` would only select a dataset this volume
+    # holds already: no tree of it to read, no log of it to replay, nothing
+    # committed. False for a name it does not hold, or a system dataset it
+    # has not read yet.
+    pub fn holds_ready(self: @Volume<D, A>, name: StrView) -> bool
+        match self.index_named(name)
+            Some(i) =>
+                match self.sets[i].key
+                    Locked => not self.sets[i].kind.is_system()
+                    Plain | Loaded | Unread => true
+            None => false
+
+    # holds_ready, and the dataset needs no key loaded: its files can be read.
+    pub fn holds_open(self: @Volume<D, A>, name: StrView) -> bool
+        match self.index_named(name)
+            Some(i) =>
+                match self.sets[i].key
+                    Plain | Loaded => true
+                    Locked | Unread => false
+            None => false
+
+    # Where the dataset `name` beside the system dataset is in `sets`.
+    fn index_named(self: @Volume<D, A>, name: StrView) -> Option<i64>
+        for i in 1..self.sets.len()
+            if self.sets[i].name.as_view().eq(name)
+                return Some(i)
+        None
+
     # Ok when the root tree can be read and changed: a system dataset whose
     # own key is away has a log to replay before anything else commits.
     fn root_ready(self: @Volume<D, A>) -> Result<(), VolumeError>
@@ -1869,42 +1912,103 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
     # other whose key is loaded: the log of each that changed written, then
     # one flush for all of them. A commit instead when the volume keeps no
     # log, or one of those logs can not be written yet. A write or a flush
-    # that fails is this sync's error, and the next sync is a commit.
+    # that fails is this sync's error, and the next sync is a commit. The
+    # selection stays. sync_begin, sync_flush and sync_end are its steps.
     pub fn sync(self: @&Volume<D, A>) -> Result<(), VolumeError>
+        match self.sync_begin()?
+            SyncStart.Durable => Ok(())
+            SyncStart.Flush(batch) =>
+                let done: DeviceFlush = self.sync_flush()
+                self.sync_end(batch, done)
+
+    # A sync's first step: every change so far durable at once, by a commit
+    # or because none is owed (Durable), or the log of each dataset that
+    # changed written and its writes sent (Flush), the flush left to
+    # sync_flush and sync_end. On Err each of those logs gave up, as after a
+    # failed sync. The selection stays.
+    pub fn sync_begin(self: @&Volume<D, A>) -> Result<SyncStart, VolumeError>
         self.unlocked()?
         if not self.logged or self.log_failed()
             self.commit()?
-            return Ok(())
-        var owing: Vec<i64> = vec_new<i64>()
+            return Ok(SyncStart.Durable)
+        var batch: SyncBatch = SyncBatch { owed: vec_new<OwedLog>() }
         var writable: bool = true
         for i in 0..self.sets.len()
-            if self.sets[i].log.pending_records() > 0
-                owing.push(i)
+            let records: i64 = self.sets[i].log.pending_records()
+            if records > 0
+                batch.owed.push(OwedLog { dataset: self.sets[i].id, records: records })
                 writable = writable and self.sets[i].log.is_writable()
-        if owing.len() == 0
-            return Ok(())
+        if batch.owed.len() == 0
+            return Ok(SyncStart.Durable)
         if not writable
             self.commit()?
-            return Ok(())
+            return Ok(SyncStart.Durable)
         let mine: i64 = self.at
-        let written: Result<(), VolumeError> = self.write_logs(@owing)
-        for n in 0..owing.len()
-            self.go(owing[n])
-            match written
-                Ok(_) => self.sets[self.at].log.flushed()
-                Err(_) => self.sets[self.at].log.give_up()
-            self.promise_log()
+        let written: Result<(), VolumeError> = self.write_logs(@batch)
+        match written
+            Ok(_) => pass
+            Err(_) => self.give_up_logs(@batch)
         self.go(mine)
-        written
+        written?
+        Ok(SyncStart.Flush(batch))
 
-    # Write the log of each of `sets` that `owing` names, then flush.
-    fn write_logs(self: @&Volume<D, A>, owing: @Vec<i64>) -> Result<(), VolumeError>
-        for n in 0..owing.len()
-            self.go(owing[n])
-            via_log<()>(log_write(@&self.sets[self.at].log, @&self.g))?
-        match self.g.device().flush()
+    # A sync's second step: the devices flushed. It changes nothing of the
+    # volume, so the caller may let reads run beside it, never a change.
+    pub fn sync_flush(self: @&Volume<D, A>) -> DeviceFlush
+        self.g.device().flush_devices()
+
+    # A sync's last step: what `batch` wrote is durable once `done` says
+    # every device flushed, and its records are forgotten; a record made
+    # since stays owed. Else each of its logs gives up, and the next sync is
+    # a commit. Each dataset is found again by its id. The selection stays.
+    pub fn sync_end(
+        self: @&Volume<D, A>,
+        batch: SyncBatch,
+        done: DeviceFlush,
+    ) -> Result<(), VolumeError>
+        let flushed: Result<(), VolumeError> = match self.g.device().flush_end(done)
             Ok(_) => Ok(())
             Err(_) => Err(VolumeError.Io)
+        let mine: i64 = self.at
+        match flushed
+            Ok(_) =>
+                for n in 0..batch.owed.len()
+                    self.log_flushed(@batch.owed[n])
+            Err(_) => self.give_up_logs(@batch)
+        self.go(mine)
+        flushed
+
+    # What `owed` names of its dataset's log is durable: forgotten, and the
+    # log's blocks promised for what is buffered after it.
+    fn log_flushed(self: @&Volume<D, A>, owed: @OwedLog)
+        match self.index_of(owed.dataset)
+            Some(i) =>
+                self.go(i)
+                self.sets[i].log.flushed_first(owed.records)
+                self.promise_log()
+            None => pass
+
+    # The log of each of `batch`'s datasets written, then their writes sent.
+    fn write_logs(self: @&Volume<D, A>, batch: @SyncBatch) -> Result<(), VolumeError>
+        for n in 0..batch.owed.len()
+            match self.index_of(batch.owed[n].dataset)
+                Some(i) =>
+                    self.go(i)
+                    via_log<()>(log_write(@&self.sets[i].log, @&self.g))?
+                None => pass
+        match self.g.device().flush_begin()
+            Ok(_) => Ok(())
+            Err(_) => Err(VolumeError.Io)
+
+    # A write or the flush of `batch` failed: each of its logs gives up.
+    fn give_up_logs(self: @&Volume<D, A>, batch: @SyncBatch)
+        for n in 0..batch.owed.len()
+            match self.index_of(batch.owed[n].dataset)
+                Some(i) =>
+                    self.go(i)
+                    self.sets[i].log.give_up()
+                    self.promise_log()
+                None => pass
 
     # True when a log write failed in a dataset whose key is loaded.
     fn log_failed(self: @Volume<D, A>) -> bool

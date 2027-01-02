@@ -484,7 +484,7 @@ counted: an exec holds its program's image, and an exiting process leaves its
 page table before freeing it.
 
 A pool's holder now lets others run while it holds the save gate
-(`fs/persist.ritz SaveGate`), so a release wakes one waiter, and no second
+(`fs/save_gate.ritz SaveGate`), so a release wakes one waiter, and no second
 until that one has looked. When a release and every device interrupt woke
 them all, each switch point ran the whole crowd for nothing: six `rz` jobs
 at once put CPU 0 through 17.6 million stretches in 98 s.
