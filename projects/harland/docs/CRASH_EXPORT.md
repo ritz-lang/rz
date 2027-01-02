@@ -102,9 +102,11 @@ found, the seat handoff included, and needs no network.
   event ring until each stage lands, under a 2 s TSC deadline per command.
   The file holds the ring's newest bytes, oldest first, and zeros after
   them. A refused or short write is sensed and written again, smaller if it
-  keeps failing, as a log save's is (below); a broken transport ends the
-  write, since reset recovery needs events the panic does not poll. Like the
-  network sink it logs nothing.
+  keeps failing, as a log save's is (below); a broken transport gets
+  Bulk-Only reset recovery, polled under its own 2 s deadline. A command or
+  a recovery the panic interrupted, such as the search for `kernel.log` once
+  the crash file is known, is ended the same way first. Like the network sink
+  it logs nothing.
 - **Only on the BSP.** The USB driver is BSP-owned (docs/USB.md
   "Concurrency"): a panic on an AP could have interrupted nothing, but the
   BSP may be inside `xhci_irq` at that moment, so the sink writes only when
@@ -131,7 +133,8 @@ word `kernel-log`) makes the kernel save its log to the stick by itself.
 - **How.** The BSP's tick copies the ring under `klog_lock` and starts the
   first WRITE (10); each CSW's event starts the next. Nothing waits for the
   stick and interrupts stay on between commands. A panic during a save lets
-  the command in flight finish, then writes the crash file.
+  the command in flight finish, or resets a stick that does not answer, then
+  writes the crash file.
 - **Reading it.** Give the machine 40 s at the prompt, or 5 s after a hotplug,
   power it off, and mount the stick elsewhere. The save says so only in the
   log (`\harland\kernel.log written (N bytes)`, with the transfer size when
@@ -178,7 +181,7 @@ run it.
 
 `\harland\crash-usb` (GRUB word `crash-usb`) raises the same #UD from
 `kernel_tail` right after `net_seat_handoff`, once a stick's crash file is
-found (or 10 s have passed). On a boot whose NIC went to netd, the
+found (or 20 s have passed). On a boot whose NIC went to netd, the
 network sink has nothing left to send it with.
 
 ## Tests
@@ -205,7 +208,13 @@ when the serial log shows the crash file found, the seat handed to netd
 and then the panic, and the file carries the panic banner, the exception
 report and the `[crash-usb]` trigger line, ends with `System halted.`,
 and its last 12 non-empty lines each appear in the serial log, byte for
-byte.
+byte. A failure names its half: the stick's bring-up or the panic's write.
+`STICK=stalls` throttles the stick's reads so that a READ (10) of the search for
+`crash.log` outlasts the driver's deadline, and `STICK=stalls-late` one of the
+search for `kernel.log`, which the panic then meets in flight: the driver, then
+the panic, must reset the stick and go on. QEMU's own usb-storage now and then
+(a few boots in 100, at 20 boots at a time) takes the read of a CSW and never
+completes it, which a boot of the sound stick recovers from the same way.
 
 `tools/test_laptop_klog_boot.sh` (`make test-laptop-klog`) boots a copy of the
 laptop stick on the Acer's machine with no keyboard and no serial port. It
