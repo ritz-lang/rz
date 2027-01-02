@@ -46,6 +46,7 @@ const DISPOSAL_MASK: u8 = 0x07
 const COLOUR_BYTES: i64 = 3
 const OPAQUE: u8 = 255
 const MS_PER_CENTISECOND: i64 = 10
+const NO_LIMIT: i64 = 0x7FFFFFFFFFFFFFFF
 
 
 # How often an animation plays.
@@ -212,6 +213,7 @@ pub struct Animation
     shown: Area                 # the last frame's area
     disposal: Disposal          # and its disposal, applied before the next
     saved: Vec<u8>              # the canvas under `shown`, for Previous
+    decoded: i64                # the frames' own pixels so far, on the canvas or off it
     done: bool
 
 
@@ -247,6 +249,7 @@ impl Animation
             shown: NOWHERE,
             disposal: Disposal.Keep,
             saved: vec_new<u8>(),
+            decoded: 0,
             done: false,
         }
         anim.read_to_image()?
@@ -263,9 +266,16 @@ impl Animation
     # OutOfMemory, including for the canvas. After an error the animation
     # is over.
     pub fn next(self: @&Animation) -> Result<Option<GifFrame>, ImageError>
+        self.next_within(NO_LIMIT)
+
+    # `next`, for a caller that bounds the work: BadDimensions, before the
+    # frame is decoded, when its own width x height would take the pixels of
+    # every frame so far past `max_pixels`. A frame may be far larger than
+    # the canvas, so the canvas does not bound what it costs.
+    pub fn next_within(self: @&Animation, max_pixels: i64) -> Result<Option<GifFrame>, ImageError>
         if self.done
             return Ok(None)
-        match self.read_frame()
+        match self.read_frame(max_pixels)
             Ok(frame) =>
                 if frame.is_none()
                     self.done = true
@@ -274,14 +284,14 @@ impl Animation
                 self.done = true
                 Err(e)
 
-    fn read_frame(self: @&Animation) -> Result<Option<GifFrame>, ImageError>
+    fn read_frame(self: @&Animation, max_pixels: i64) -> Result<Option<GifFrame>, ImageError>
         if not self.read_to_image()?
             return Ok(None)
         self.reader.skip_byte()
         self.dispose()
         let control: GraphicControl = self.control
         self.control = PLAIN_CONTROL
-        self.draw_image(@control)?
+        self.draw_image(@control, max_pixels)?
         let pixels: Vec<u8> = self.canvas.clone()
         if pixels.len() != self.canvas.len()
             return Err(ImageError.OutOfMemory)
@@ -331,7 +341,12 @@ impl Animation
                     span.copy_from(self.saved[(r * row_len)..((r + 1) * row_len)])
 
     # Reads an image descriptor, its colour table and data, and draws it.
-    fn draw_image(self: @&Animation, control: @GraphicControl) -> Result<(), ImageError>
+    # BadDimensions when it would take `decoded` past `max_pixels`.
+    fn draw_image(
+        self: @&Animation,
+        control: @GraphicControl,
+        max_pixels: i64,
+    ) -> Result<(), ImageError>
         let descriptor: [u8] = self.reader.take(IMAGE_DESCRIPTOR_LEN)?
         let left: i64 = endian_read_u16_le(descriptor, 0) as i64
         let top: i64 = endian_read_u16_le(descriptor, 2) as i64
@@ -339,6 +354,9 @@ impl Animation
         let height: i64 = endian_read_u16_le(descriptor, 6) as i64
         let flags: u8 = descriptor[8]
         check_dimensions(width, height)?
+        if width * height > max_pixels - self.decoded
+            return Err(ImageError.BadDimensions(width, height))
+        self.decoded += width * height
         var local: Vec<Rgba> = vec_new<Rgba>()
         if (flags & TABLE_FLAG) != 0
             local = read_colour_table(@&self.reader, flags)?
