@@ -20,12 +20,12 @@ Related: `KERNEL_CONTRACT.md` (capability gating), `prism/docs/ARCHITECTURE_V2.m
 - Types: CHANNEL, NAMESPACE, RESOLVER, SHM, DISPLAY, INPUT, POWER, CLOCK,
   BLOCK, SERVICE and device types (IRQ, MMIO). PROCESS, FILE, MEMORY and
   IOPORT are defined and never used. Rights SPAWN and KILL are never checked.
-- Init starts with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights)
-  and INPUT.
-- Every spawned child inherits CHANNEL (the ambient entry), NAMESPACE and
-  RESOLVER with the parent's rights. Since #5550 a parent can seed up to 8
+- Init starts with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights),
+  NETWORK and INPUT.
+- Every spawned child inherits CHANNEL (the ambient entry), NAMESPACE,
+  RESOLVER and NETWORK with the parent's rights. Since #5550 a parent can seed up to 8
   more handles at spawn; it can't spawn a child with fewer than the ambient
-  three.
+  ones.
 - `CapGrant` copies an entry, with narrowed rights, into **any** live pid's
   table. The caller needs no authority over the target.
 - `CapRevoke` drops only the caller's own copy. It does not cascade, so a
@@ -37,7 +37,7 @@ Related: `KERNEL_CONTRACT.md` (capability gating), `prism/docs/ARCHITECTURE_V2.m
 
 What a capability gates: the file syscalls (any NAMESPACE entry, one global
 tree), `fb_map` (DISPLAY), input (INPUT), poweroff (POWER), clock set
-(CLOCK), block keys (BLOCK), channel send/receive (per endpoint).
+(CLOCK), attaching to the network (NETWORK), block keys (BLOCK), channel send/receive (per endpoint).
 
 What is still ambient: **spawn** (any binary, by anyone), the whole
 filesystem (NAMESPACE is inherited from init with all rights), `tty_setfg`
@@ -297,8 +297,8 @@ those two files alone, not the machine's addresses, neighbours
 or sockets. The machine's `/tmp` is not among them: a login's `TMPDIR` is
 `~/.cache/tmp/<job>`, under its user's key. sshd loads no key, so the home
 may be locked, and its sessions get `/tmp` read-write as well. The seventeen
-mounts, the owner record's and the thirteen other capabilities a display
-session can hold are 31 of a spawn's 32 seeds.
+mounts, the owner record's and the fourteen other capabilities a display
+session can hold are all 32 of a spawn's seeds.
 
 The owner record is an eighteenth mount, `/run/authd/owners/<id>`,
 read-only: one line with the account's id, name, display name and home

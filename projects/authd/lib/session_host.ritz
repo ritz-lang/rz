@@ -67,6 +67,7 @@ import ritzlib.svc_control { Supervised }
 
 import lib.account { Account, HomeKind }
 import lib.authd { Host, JobId, Started }
+import lib.grants { Bundle, GRANTS }
 import lib.home_opener { Pulse, open_home }
 import lib.job_ids { listed_job_ids }
 import lib.keys { UserKeys }
@@ -150,6 +151,62 @@ impl SessionSeat
         match self
             Console => "--console"
             Display => "--prism"
+
+# What a session is seeded with.
+pub enum SessionSeed
+    Job                 # its own
+    Channel
+    Resolver
+    SeatLine            # its line to the seat, on a display alone
+    Network
+    View                # the mounts of its account's view
+    Owner               # the record of whose session it is
+    AccountName         # CONNECT on authd's name for sessions
+    Gpu
+    Audio
+    Wifi
+    Grants              # what its account's bundle grants
+    UserServices        # asking svcd for its account's own services
+    Elevation           # CONNECT on authd's elevation name, on the console alone
+
+# Every seed of a session, in the order it is spawned with them: the first
+# few are where lib/seat.ritz's SESSION_SEED_* say, and AccountName is the
+# first registry capability, which an app's is found by (ritzlib.service
+# service_seed).
+pub const SESSION_SEEDS: [14]SessionSeed = [
+    SessionSeed.Job, SessionSeed.Channel, SessionSeed.Resolver, SessionSeed.SeatLine,
+    SessionSeed.Network, SessionSeed.View, SessionSeed.Owner, SessionSeed.AccountName,
+    SessionSeed.Gpu, SessionSeed.Audio, SessionSeed.Wifi, SessionSeed.Grants,
+    SessionSeed.UserServices, SessionSeed.Elevation,
+]
+
+impl SessionSeed
+    # The most seeds of a spawn it takes, for a session at `seat` whose view
+    # has `mounts`.
+    pub fn most(self: SessionSeed, seat: SessionSeat, mounts: i64) -> i64
+        match self
+            View => mounts
+            Grants => GRANTS.len
+            SeatLine =>
+                match seat
+                    Display => 1
+                    Console => 0
+            Elevation =>
+                match seat
+                    Display => 0
+                    Console => 1
+            Job | Channel | Resolver | Network | Owner | AccountName => 1
+            Gpu | Audio | Wifi | UserServices => 1
+
+# The copies one session is seeded from that were made for it.
+struct SessionCopies
+    job: CapHandle
+    channel: CapHandle
+    resolver: CapHandle
+    network: CapHandle
+    line: Option<CapHandle>     # the session's end, on a display
+    view: Vec<CapHandle>
+    owner: CapHandle
 
 # What authd narrows a copy of into the sessions it starts: None for one
 # it was not given.
@@ -343,6 +400,7 @@ pub struct SessionHost
     whole: CapHandle            # NAMESPACE over the whole tree, with DERIVE
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
+    network: CapHandle          # attaching to the network service
     devices: SessionDevices     # what each session's copies are narrowed from
     seat: Option<DisplaySeat>          # None: the text console
     account_name: Option<CapHandle>     # CONNECT on authd's name for sessions
@@ -360,11 +418,12 @@ pub fn on_terminal(cmd: @&Command, terminal: @Fd)
 
 impl SessionHost
     # A host that starts sessions under `users` from `whole`, `channel`,
-    # `resolver` and `devices`, for `seat` (None for the text console). What an
-    # account's bundle grants comes from the caller's own seeds.
+    # `resolver`, `network` and `devices`, for `seat` (None for the text
+    # console). What an account's bundle grants comes from the caller's own
+    # seeds.
     # `user_services` is what each session's are given from (user_services_seeds).
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               devices: SessionDevices, seat: Option<DisplaySeat>,
+               network: CapHandle, devices: SessionDevices, seat: Option<DisplaySeat>,
                user_services: Option<UserServices>) -> SessionHost
         SessionHost {
             clock: system_host(),
@@ -372,6 +431,7 @@ impl SessionHost
             whole: whole,
             channel: channel,
             resolver: resolver,
+            network: network,
             devices: devices,
             seat: seat,
             account_name: None,
@@ -540,7 +600,7 @@ impl SessionHost
         # The mounted home is made as it is opened; another stands elsewhere.
         if not mounted.as_view().eq(home)
             mkdir_all(home)?
-        var view: Vec<CapHandle> = match session_view(name, Scratch.InHome, @self.whole)
+        let view: Vec<CapHandle> = match session_view(name, Scratch.InHome, @self.whole)
             Ok(v) => v
             Err(e) =>
                 match e
@@ -551,7 +611,6 @@ impl SessionHost
         open_own_home(job, account, mounted.as_view(), @view[HOME_MOUNT], keys, self)?
         let record: CapHandle = owner_mount(@self.whole, account.owner())?
         grants.seeds.push(record)
-        view.push(record)
         self.share_home(job, account, @view[HOME_MOUNT], keys)
         self.beat()         # svcd had up to PATIENCE_MS for each notice
         let own: Job = job.narrow(SESSION_RIGHTS)?
@@ -560,6 +619,8 @@ impl SessionHost
         grants.seeds.push(channel)
         let resolver: CapHandle = own_copy(@self.resolver)?
         grants.seeds.push(resolver)
+        let network: CapHandle = own_copy(@self.network)?
+        grants.seeds.push(network)
         let scratch: String = scratch_path(home, job.id()?)
         let login_env: Vec<String> = login_environment(name, home, scratch.as_view())
         var env: Vec<StrView> = vec_new<StrView>()
@@ -572,31 +633,19 @@ impl SessionHost
         cmd.in_job(job)
         cmd.exact_caps()
         cmd.environment(span_from_vec(@env))
-        cmd.seed_cap(@own.handle())?
-        cmd.seed_cap(@channel)?
-        cmd.seed_cap(@resolver)?
         let line: Option<ChannelPair> = self.new_session_line()?
-        match line
+        let theirs: Option<CapHandle> = match line
             Some(pair) =>
                 grants.lent.push(pair.endpoint_a)
                 grants.lent.push(pair.endpoint_b)
-                cmd.seed_cap(@pair.endpoint_a)?
-            None => pass
-        for i in 0..view.len()
-            cmd.seed_cap(@view[i])?
-        # The first registry capability among a session's seeds: an app's is
-        # found by that (ritzlib.service service_seed).
-        seed_narrowed(@&cmd, self.account_name, SESSION_NAME_RIGHTS, @&grants.seeds)?
-        let seat: SessionSeat = self.seat_kind()
-        seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), @&grants.seeds)?
-        seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), @&grants.seeds)?
-        seed_narrowed(@&cmd, self.devices.wifi, seat.wifi_rights(), @&grants.seeds)?
-        seed_session_caps(@&cmd, account.bundle, @&grants.seeds)?
-        match self.user_services
-            Some(s) =>
-                seed_narrowed(@&cmd, Some(s.passed_on), USER_SERVICES_RIGHTS, @&grants.seeds)?
-            None => pass
-        seed_narrowed(@&cmd, self.elevate, SESSION_NAME_RIGHTS, @&grants.seeds)?
+                Some(pair.endpoint_a)
+            None => None
+        let copies = SessionCopies {
+            job: own.handle(), channel: channel, resolver: resolver, network: network,
+            line: theirs, view: view, owner: record,
+        }
+        for seed in SESSION_SEEDS
+            self.seed(@&cmd, seed, @copies, account.bundle, @&grants.seeds)?
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>
@@ -608,6 +657,37 @@ impl SessionHost
                         return Err(e)
             None => pass
         Ok(child)
+
+    # Seed `what` of a session into `cmd`: one of `copies`, or a copy narrowed
+    # from authd's own, which goes in `made`. Nothing for what this host was
+    # not given.
+    fn seed(self: @SessionHost, cmd: @&Command, what: SessionSeed, copies: @SessionCopies,
+            bundle: Bundle, made: @&Vec<CapHandle>) -> Result<(), Errno>
+        let seat: SessionSeat = self.seat_kind()
+        match what
+            Job => cmd.seed_cap(@copies.job)
+            Channel => cmd.seed_cap(@copies.channel)
+            Resolver => cmd.seed_cap(@copies.resolver)
+            Network => cmd.seed_cap(@copies.network)
+            Owner => cmd.seed_cap(@copies.owner)
+            SeatLine =>
+                match copies.line
+                    Some(end) => cmd.seed_cap(@end)
+                    None => Ok(())
+            View =>
+                for i in 0..copies.view.len()
+                    cmd.seed_cap(@copies.view[i])?
+                Ok(())
+            AccountName => seed_narrowed(cmd, self.account_name, SESSION_NAME_RIGHTS, made)
+            Gpu => seed_narrowed(cmd, self.devices.gpu, seat.gpu_rights(), made)
+            Audio => seed_narrowed(cmd, self.devices.audio, seat.audio_rights(), made)
+            Wifi => seed_narrowed(cmd, self.devices.wifi, seat.wifi_rights(), made)
+            Grants => seed_session_caps(cmd, bundle, made)
+            UserServices =>
+                match self.user_services
+                    Some(s) => seed_narrowed(cmd, Some(s.passed_on), USER_SERVICES_RIGHTS, made)
+                    None => Ok(())
+            Elevation => seed_narrowed(cmd, self.elevate, SESSION_NAME_RIGHTS, made)
 
     # Where the sessions this host starts run.
     fn seat_kind(self: @SessionHost) -> SessionSeat

@@ -259,7 +259,7 @@ and a generation, so a stale handle is refused.
 
 | Group | Types |
 |---|---|
-| Resources | MEMORY, CHANNEL, NAMESPACE (the filesystem), FILE, SHM, SERVICE, JOB, RESOLVER, CLOCK |
+| Resources | MEMORY, CHANNEL, NAMESPACE (the filesystem), FILE, SHM, SERVICE, JOB, RESOLVER, NETWORK (attach to the network service), CLOCK |
 | Devices | IRQ, IOPORT, MMIO, BLOCK |
 | The machine | POWER (power off, reboot), DISPLAY (map the framebuffer), INPUT (read keyboard and pointer) |
 | Virtualisation | VM, VCPU |
@@ -272,12 +272,12 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
 
 - **Init** is bootstrapped with POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER,
   INPUT (READ and GRANT), the root JOB, HYPERVISOR, CLOCK, SERVICE on netd,
-  DATASET and PAGER. It seeds PAGER to svcd, for the storage service, and to
+  DATASET, PAGER and NETWORK. It seeds PAGER to svcd, for the storage service, and to
   `run=/bin/storeprobe`.
 - **A spawned child** gets:
   - the handles its parent seeds: at most 32, each held with GRANT, none a
     device type;
-  - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
+  - CHANNEL (create only), NAMESPACE, RESOLVER and NETWORK, inherited;
   - in a console session, the session's GPU, inherited: init and authd
     seed it into the session's first process with CAP_RIGHT_INHERIT, and
     authd is the only service svcd lends it to. A Prism session's root holds the
