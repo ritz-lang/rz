@@ -1,0 +1,88 @@
+# textread: reading a /proc file whose text is made as it is read, by
+# Linux's seq_file rules. A read at the file's start, or anywhere but where
+# the last one ended, makes the text anew. One that goes on from the last is
+# served the rest of the text that one left, so a reader whose buffer is
+# smaller than the text gets one text. A file that lists rows makes only the
+# rows a read asks for, and goes on at the next row when they are used up.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+const PAGE_BYTES: i64 = 4096
+const KEPT_HEAD_BYTES: i64 = 24
+# The longest rest of a text that is kept: no file of one text, and no row,
+# is longer.
+pub const KEPT_CAP: i64 = PAGE_BYTES - KEPT_HEAD_BYTES
+
+# Why a rest is not kept.
+pub enum KeepError
+    TooLong                 # over KEPT_CAP bytes
+
+# The rest of a text after a read that did not take it all: one page, which
+# every descriptor copied from the reader's shares. Its bytes never change.
+pub struct KeptText
+    holders: i64
+    start: i64              # the file position of its first byte
+    len: i64
+    bytes: [KEPT_CAP]u8
+
+impl KeptText
+    # Keep `rest`, which starts at file position `start`, for one holder.
+    pub fn fill(self: @&KeptText, start: i64, rest: [u8]) -> Result<(), KeepError>
+        if rest.len > KEPT_CAP
+            return Err(KeepError.TooLong)
+        self.holders = 1
+        self.start = start
+        self.len = rest.len
+        let page: [u8] = @&self.bytes
+        let _copied: i64 = page[0..rest.len].copy_from(rest)
+        Ok(())
+
+    # The bytes from file position `pos` on; none outside the text.
+    pub fn from(self: @KeptText, pos: i64) -> [u8]
+        let all: [u8] = @self.bytes
+        if pos < self.start or pos - self.start >= self.len
+            return all[0..0]
+        all[pos - self.start..self.len]
+
+    # One more descriptor reads on from it.
+    pub fn hold(self: @&KeptText)
+        self.holders += 1
+
+    # One descriptor fewer does. True when none is left and its page is free.
+    pub fn release(self: @&KeptText) -> bool
+        self.holders -= 1
+        self.holders <= 0
+
+# Where a descriptor's reads of a text have got to.
+pub struct TextMark
+    read_to: i64            # the position the last read ended at; 0 for none
+    kept: Option<u64>       # the page of its KeptText, the rest from there on
+    next_row: Option<u64>   # the row to go on at after it; None at the text's end
+
+impl TextMark
+    # The mark of a file not read yet.
+    pub fn unread() -> TextMark
+        TextMark { read_to: 0, kept: None, next_row: None }
+
+    # Whether a read at `pos` goes on from the last one.
+    pub fn goes_on_at(self: @TextMark, pos: i64) -> bool
+        pos > 0 and pos == self.read_to
+
+# The rows one read makes, in the order of their keys: those from `next` on,
+# until the text is `enough` bytes long.
+pub struct RowRun
+    next: u64               # the lowest key not made yet
+    enough: i64
+
+impl RowRun
+    # The rows from `next` on that a read of `want` bytes needs after the
+    # first `skip`, as far as `room` bytes go.
+    pub fn new(next: u64, skip: i64, want: i64, room: i64) -> RowRun
+        let whole: bool = skip < room and want < room - skip
+        RowRun { next: next, enough: if whole then skip + want else room }
+
+    # Whether a text of `made` bytes needs another row.
+    pub fn wants(self: @RowRun, made: i64) -> bool
+        made < self.enough

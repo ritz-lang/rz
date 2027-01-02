@@ -25,6 +25,7 @@ import lib.linux {
     drop_dirent, drop_parked_dirents, put_stat_owner, stat_access, StatAccess,
 }
 import lib.synth { Node }
+import lib.textread { TextMark }
 import lib.names { FileNames, home_ino }
 import lib.space { AnonRange, anon_bytes, AnonError, AnonRoom, AnonSpace, GuestBreak, RANGE_CAP }
 import lib.stack { write_linux_argv }
@@ -270,7 +271,7 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
                     match plan
                         Host(host) =>
                             assert host == 7, "close the host descriptor"
-                        Local =>
+                        Local | Text =>
                             assert false, "a host file names its descriptor"
                         Pipe(_, _) =>
                             assert false, "a host file names its descriptor"
@@ -293,7 +294,7 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
             match table.close(fd)
                 Ok(plan) =>
                     match plan
-                        Local => pass
+                        Local | Text => pass
                         Host(_) =>
                             assert false, "a synthesized file stays local"
                         Pipe(_, _) =>
@@ -309,7 +310,7 @@ fn test_fd_table_reuses_the_lowest_slot() -> i32
     match table.close(1)
         Ok(plan) =>
             match plan
-                Local => pass
+                Local | Text => pass
                 Host(_) =>
                     assert false, "stdio stays local"
                 Pipe(_, _) =>
@@ -356,7 +357,7 @@ fn test_fd_dup2_moves_a_pipe_and_keeps_the_same_slot() -> i32
                             match result
                                 Replaced(plan) =>
                                     match plan
-                                        Local => pass
+                                        Local | Text => pass
                                         Host(_) =>
                                             assert false, "stdout has no host close"
                                         Pipe(_, _) =>
@@ -441,31 +442,60 @@ fn table_with_stat(chunks: FdChunks) -> FdTable
     table
 
 [[test]]
-fn test_a_text_read_from_its_start_keeps_its_end() -> i32
+fn test_a_mark_holds_while_reads_go_on_from_it() -> i32
     var backing: FdBacking = FdBacking.new()
     var table: FdTable = table_with_stat(backing.chunks())
-    assert table.end_of_text(3, 40) == 40, "the whole text, from the start"
-    table.set_pos(3, 40)
-    assert table.end_of_text(3, 41) == 40, "a text that grew has no tail to read"
-    assert table.end_of_text(3, 39) == 39, "one that shrank is not read past its end"
-    table.set_pos(3, 0)
-    assert table.end_of_text(3, 41) == 41, "the start again reads the new text"
-    table.set_pos(3, 41)
-    assert table.end_of_text(3, 50) == 41, "which ends where it ended then"
-    assert table.end_of_text(99, 7) == 7, "no descriptor keeps no end"
+    assert table.mark_of(3).is_none(), "a file not read yet"
+    table.set_mark(3, TextMark { read_to: 16, kept: Some(0x5000), next_row: None })
+    assert table.mark_of(3).is_none(), "the start reads a new text"
+    table.set_pos(3, 16)
+    match table.mark_of(3)
+        Some(mark) =>
+            assert mark.kept.unwrap_or(0) == 0x5000, "the rest of the text"
+        None =>
+            assert false, "the read after goes on"
+    table.set_pos(3, 20)
+    assert table.mark_of(3).is_none(), "a read elsewhere reads a new text"
+    assert table.kept_of(3).unwrap_or(0) == 0x5000, "with the old one still to release"
+    assert table.mark_of(99).is_none(), "no descriptor has no mark"
+    assert table.kept_of(99).is_none(), "and keeps no text"
+    0
+
+# The page of the text that closing `fd` releases, or 0 for none.
+[[test_helper]]
+fn text_closed(table: @&FdTable, fd: i64) -> u64
+    match table.close(fd)
+        Ok(plan) =>
+            match plan
+                Text(page) => page
+                Local => 0
+                Host | Pipe | Pair | Socket | Object | Epoll =>
+                    assert false, "a synthesized file's plan"
+                    0
+        Err(_) =>
+            assert false, "an open descriptor"
+            0
+
+[[test]]
+fn test_each_copy_of_a_descriptor_releases_the_kept_text() -> i32
+    var backing: FdBacking = FdBacking.new()
+    var table: FdTable = table_with_stat(backing.chunks())
+    table.set_mark(3, TextMark { read_to: 16, kept: Some(0x5000), next_row: None })
+    table.set_pos(3, 16)
+    match table.dup(3)
+        Ok(copy) =>
+            assert table.kept_of(copy).unwrap_or(0) == 0x5000, "a dup reads on from it"
+            assert text_closed(@&table, copy) == 0x5000, "the dup's close names it"
+        Err(_) =>
+            assert false, "a free slot"
+    assert text_closed(@&table, 3) == 0x5000, "and so does the first one's"
     0
 
 [[test]]
-fn test_a_seek_that_moves_forgets_a_texts_end() -> i32
+fn test_a_file_with_no_kept_text_closes_alone() -> i32
     var backing: FdBacking = FdBacking.new()
     var table: FdTable = table_with_stat(backing.chunks())
-    let _first: i64 = table.end_of_text(3, 40)
-    table.set_pos(3, 40)
-    table.seek_text(3, 40)
-    assert table.end_of_text(3, 41) == 40, "a seek to where it is changes nothing"
-    table.seek_text(3, 5)
-    assert table.pos_of(3) == 5, "the seek moves"
-    assert table.end_of_text(3, 41) == 41, "and reads end where the text does now"
+    assert text_closed(@&table, 3) == 0, "nothing to release"
     0
 
 [[test]]
