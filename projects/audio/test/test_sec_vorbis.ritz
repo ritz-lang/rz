@@ -2,15 +2,34 @@
 # more than they hold.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.process { RlimitKind }
 import ritzlib.result { Result }
 
 import audio.vorbis { VorbisSynth }
-import audio.vorbis_codebook { VorbisError }
+import audio.vorbis_bits { VorbisBits }
+import audio.vorbis_codebook { VorbisError, parse_codebook }
 import audio.vorbis_setup { VorbisIdent, VorbisSetup, parse_vorbis_setup }
 
 const MAX_DIMENSIONS: i64 = 65535
 const LONG_BLOCK: i64 = 8192
 const SYNC: i64 = 0x564342
+const MAX_ENTRIES: i64 = 262144
+# A 255-entry book of the widest vectors: 2 MB of 1-bit values, 64 MB decoded.
+const HUGE_ENTRIES: i64 = 255
+const HUGE_VALUES: i64 = HUGE_ENTRIES * MAX_DIMENSIONS
+# Room for the packet of that book, not for its values.
+const MEMORY_LIMIT: i64 = 50331648
+# Less than a test maps before it starts, so nothing more can be mapped.
+const NO_MEMORY: i64 = 4096
+const STEREO: VorbisIdent = VorbisIdent {
+    channels: 2,
+    rate: 44100,
+    bitrate_max: 0,
+    bitrate_nominal: 0,
+    bitrate_min: 0,
+    blocksize_short: LONG_BLOCK,
+    blocksize_long: LONG_BLOCK
+}
 
 
 # Fields written lowest bit first, as Vorbis packs them.
@@ -33,15 +52,45 @@ impl BitWriter
     fn bytes(self: @BitWriter) -> [u8]
         self.out[0..self.out.len]
 
+    # The start of a setup header, up to its codebooks.
+    fn begin_setup(self: @&BitWriter, books: i64)
+        self.put(5, 8)
+        for b in "vorbis"
+            self.put(b as i64, 8)
+        self.put(books - 1, 8)
+
+    # A codebook of 2^`len` scalar entries, each of a `len`-bit codeword.
+    fn put_scalar_book(self: @&BitWriter, len: i64)
+        self.put(SYNC, 24)
+        self.put(1, 16)
+        self.put(1 << len, 24)
+        self.put(1, 1)          # ordered: one run of every entry
+        self.put(len - 1, 5)
+        self.put(1 << len, len + 1)
+        self.put(0, 4)          # no lookup
+
+    # A codebook of `entries` listed vectors of the widest kind, up to its
+    # values of one bit each. `entries` is one short of a power of two.
+    fn put_listed_book(self: @&BitWriter, entries: i64, len: i64)
+        self.put(SYNC, 24)
+        self.put(MAX_DIMENSIONS, 16)
+        self.put(entries, 24)
+        self.put(0, 2)          # neither ordered nor sparse
+        self.put(len - 2, 5)    # one codeword a bit shorter than the rest
+        for _ in 1..entries
+            self.put(len - 1, 5)
+        self.put(2, 4)          # values listed
+        self.put(0, 32)
+        self.put(0, 32)
+        self.put(0, 4)
+        self.put(0, 1)
+
 
 # A setup header: one codebook of two entries, each a 65535-value vector,
 # and a residue of one-sample partitions coded by it in all eight passes.
 fn wide_vector_setup() -> BitWriter
     var w = BitWriter.new()
-    w.put(5, 8)
-    for b in "vorbis"
-        w.put(b as i64, 8)
-    w.put(0, 8)                 # one codebook
+    w.begin_setup(1)
     w.put(SYNC, 24)
     w.put(MAX_DIMENSIONS, 16)
     w.put(2, 24)
@@ -87,17 +136,13 @@ fn wide_vector_setup() -> BitWriter
 # A decoder for stereo long blocks with the setup above.
 [[test_helper]]
 fn wide_vector_synth() -> VorbisSynth
-    let ident = VorbisIdent {
-        channels: 2, rate: 44100, bitrate_max: 0, bitrate_nominal: 0, bitrate_min: 0,
-        blocksize_short: LONG_BLOCK, blocksize_long: LONG_BLOCK
-    }
     let w: BitWriter = wide_vector_setup()
-    match parse_vorbis_setup(w.bytes(), @ident)
+    match parse_vorbis_setup(w.bytes(), @STEREO)
         Ok(setup) => VorbisSynth.new(setup)
         Err(e) =>
             eprint("{e.describe()}\n")
             assert false, "the setup header parses"
-            VorbisSynth.new(parse_vorbis_setup(w.bytes(), @ident).unwrap())
+            VorbisSynth.new(parse_vorbis_setup(w.bytes(), @STEREO).unwrap())
 
 
 # Decodes a packet of `len` bytes, both floors used and then zeros, a
@@ -125,4 +170,106 @@ fn test_vorbis_residue_survives_vectors_wider_than_their_partition() -> i32
 [[test]]
 fn test_vorbis_residue_decodes_a_short_packet_of_wide_vectors() -> i32
     decodes_zeros(64)
+    0
+
+
+# The packet of a codebook of `entries` listed vectors, every value zero and
+# `len` its longest codeword.
+fn listed_book_packet(entries: i64, len: i64) -> Vec<u8>
+    var w = BitWriter.new()
+    w.put_listed_book(entries, len)
+    var packet: Vec<u8> = vec_zeroed<u8>(w.out.len + entries * MAX_DIMENSIONS / 8 + 1)
+    for i in 0..w.out.len
+        packet[i] = w.out[i]
+    packet
+
+
+# Why the codebook in `packet` is refused, in a process that may map no more
+# than `memory` bytes.
+[[test_helper]]
+fn refusal_within(packet: @Vec<u8>, max_values: i64, memory: i64) -> VorbisError
+    match RlimitKind.AddressSpace.set_both(memory)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the limit is set"
+    var r = VorbisBits.new(packet[0..packet.len])
+    match parse_codebook(@&r, MAX_ENTRIES, max_values)
+        Ok(book) =>
+            assert book.multiplicands.len == book.lookup_values, "every value is held"
+            assert false, "the book is refused"
+            VorbisError.Truncated
+        Err(e) => e
+
+
+[[test]]
+fn test_vorbis_codebook_refuses_values_it_has_no_memory_for() -> i32
+    let packet: Vec<u8> = listed_book_packet(HUGE_ENTRIES, 8)
+    let why: VorbisError = refusal_within(@packet, HUGE_VALUES, MEMORY_LIMIT)
+    assert why == VorbisError.OutOfMemory, "the values do not fit"
+    0
+
+
+[[test]]
+fn test_vorbis_codebook_refuses_lengths_it_has_no_memory_for() -> i32
+    var w = BitWriter.new()
+    w.put_scalar_book(17)
+    let why: VorbisError = refusal_within(@w.out, 0, NO_MEMORY)
+    assert why == VorbisError.OutOfMemory, "the lengths do not fit"
+    0
+
+
+[[test]]
+fn test_vorbis_codebook_refuses_a_tree_it_has_no_memory_for() -> i32
+    var w = BitWriter.new()
+    w.put_scalar_book(10)
+    # The heap keeps a freed block of the lengths' size to hand out again.
+    drop_block(1 << 10)
+    let why: VorbisError = refusal_within(@w.out, 0, NO_MEMORY)
+    assert why == VorbisError.OutOfMemory, "the tree does not fit"
+    0
+
+
+fn drop_block(len: i64)
+    let _block: Vec<u8> = vec_zeroed<u8>(len)
+
+
+[[test]]
+fn test_vorbis_codebook_counts_its_values_against_the_limit() -> i32
+    let packet: Vec<u8> = listed_book_packet(1, 2)
+    var r = VorbisBits.new(packet[0..packet.len])
+    match parse_codebook(@&r, MAX_ENTRIES, MAX_DIMENSIONS - 1)
+        Ok(_) =>
+            assert false, "one value too many"
+        Err(e) =>
+            assert e == VorbisError.TooManyValues, "over the limit"
+    r = VorbisBits.new(packet[0..packet.len])
+    match parse_codebook(@&r, MAX_ENTRIES, MAX_DIMENSIONS)
+        Ok(book) =>
+            assert book.multiplicands.len == MAX_DIMENSIONS, "every value is held"
+        Err(_) =>
+            assert false, "exactly the limit"
+    0
+
+
+# Why a setup header of `books` listed books of 7 vectors each is refused:
+# it ends after them.
+[[test_helper]]
+fn setup_refusal(books: i64) -> VorbisError
+    var w = BitWriter.new()
+    w.begin_setup(books)
+    for _ in 0..books
+        w.put_listed_book(7, 3)
+        for _ in 0..(7 * MAX_DIMENSIONS)
+            w.put(0, 1)
+    match parse_vorbis_setup(w.bytes(), @STEREO)
+        Ok(_) =>
+            assert false, "the header ends after its codebooks"
+            VorbisError.BadFraming
+        Err(e) => e
+
+
+[[test]]
+fn test_vorbis_setup_limits_the_values_of_all_its_codebooks() -> i32
+    assert setup_refusal(2) == VorbisError.Truncated, "917490 values parse"
+    assert setup_refusal(3) == VorbisError.TooManyValues, "1376235 do not"
     0

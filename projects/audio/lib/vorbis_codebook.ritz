@@ -46,6 +46,8 @@ pub enum VorbisError
     BadCodebookSync             # a codebook without its sync pattern
     BadCodebookDimensions       # a codebook of zero dimensions
     TooManyEntries              # more entries than the limit, or the packet, allows
+    TooManyValues               # codebooks listing more vector values than the limit
+    OutOfMemory                 # a codebook there is no memory for
     BadCodebookLengths          # codeword lengths that run past the entries or 32 bits
     OverspecifiedCodebook       # more codewords than a prefix code has room for
     UnderspecifiedCodebook      # a prefix code with codewords left unassigned
@@ -85,6 +87,8 @@ impl VorbisError
             BadCodebookSync => "a codebook without its sync pattern"
             BadCodebookDimensions => "a codebook of zero dimensions"
             TooManyEntries => "a codebook with more entries than allowed"
+            TooManyValues => "codebooks with more vector values than allowed"
+            OutOfMemory => "not enough memory for a codebook"
             BadCodebookLengths => "codeword lengths past the entries or 32 bits"
             OverspecifiedCodebook => "a codebook with more codewords than fit"
             UnderspecifiedCodebook => "a codebook with codewords unassigned"
@@ -210,7 +214,11 @@ pub fn vorbis_skip(r: @&VorbisBits, n: i64) -> Result<(), VorbisError>
 # The codebook at `r`, which is left after it (spec §3.2.1). TooManyEntries
 # when it has more than `max_entries`: an ordered book's entries cost the
 # packet a few bytes whatever their number, so nothing else bounds the tree.
-pub fn parse_codebook(r: @&VorbisBits, max_entries: i64) -> Result<Codebook, VorbisError>
+# TooManyValues when its vectors list more than `max_values`; OutOfMemory
+# when there is no room for it. A book returned holds all it declares.
+pub fn parse_codebook(
+    r: @&VorbisBits, max_entries: i64, max_values: i64
+) -> Result<Codebook, VorbisError>
     if vorbis_field(r, SYNC_BITS)? != CODEBOOK_SYNC
         return Err(VorbisError.BadCodebookSync)
     let dimensions: i64 = vorbis_field(r, DIMENSIONS_BITS)?
@@ -228,6 +236,8 @@ pub fn parse_codebook(r: @&VorbisBits, max_entries: i64) -> Result<Codebook, Vor
         NoLookup => 0
         Lattice => lookup1_values(entries, dimensions)
         Listed => entries * dimensions
+    if values > max_values
+        return Err(VorbisError.TooManyValues)
     var book = Codebook {
         dimensions: dimensions,
         entries: entries,
@@ -249,6 +259,8 @@ pub fn parse_codebook(r: @&VorbisBits, max_entries: i64) -> Result<Codebook, Vor
     if values > r.bits_left() / value_bits
         return Err(VorbisError.Truncated)
     book.multiplicands = vec_with_cap<u32>(values)
+    if book.multiplicands.cap < values
+        return Err(VorbisError.OutOfMemory)
     for _ in 0..values
         book.multiplicands.push(vorbis_field(r, value_bits)? as u32)
     Ok(book)
@@ -263,7 +275,7 @@ fn codeword_lengths(r: @&VorbisBits, entries: i64) -> Result<Vec<u8>, VorbisErro
     let least_bits: i64 = if sparse then 1 else CODEWORD_LEN_BITS
     if entries > r.bits_left() / least_bits
         return Err(VorbisError.TooManyEntries)
-    var lengths: Vec<u8> = vec_zeroed<u8>(entries)
+    var lengths: Vec<u8> = unused_lengths(entries)?
     for i in 0..entries
         var used: bool = true
         if sparse
@@ -273,9 +285,17 @@ fn codeword_lengths(r: @&VorbisBits, entries: i64) -> Result<Vec<u8>, VorbisErro
     Ok(lengths)
 
 
+# A length of 0, an unused entry's, for each of `entries`.
+fn unused_lengths(entries: i64) -> Result<Vec<u8>, VorbisError>
+    let lengths: Vec<u8> = vec_zeroed<u8>(entries)
+    if lengths.len < entries
+        return Err(VorbisError.OutOfMemory)
+    Ok(lengths)
+
+
 # Ordered lengths: runs of entries, each run one bit longer than the last.
 fn ordered_lengths(r: @&VorbisBits, entries: i64) -> Result<Vec<u8>, VorbisError>
-    var lengths: Vec<u8> = vec_zeroed<u8>(entries)
+    var lengths: Vec<u8> = unused_lengths(entries)?
     var length: i64 = vorbis_field(r, CODEWORD_LEN_BITS)? + 1
     var at: i64 = 0
     while at < entries
@@ -308,9 +328,9 @@ fn huffman_tree(lengths: @Vec<u8>) -> Result<Vec<HuffNode>, VorbisError>
     if used == 0
         return Ok(tree)
     if used == 1
-        tree.push(HuffNode { zero: HuffChild.Leaf(only), one: HuffChild.Leaf(only) })
+        add_node(@&tree, HuffChild.Leaf(only))?
         return Ok(tree)
-    tree.push(HuffNode { zero: HuffChild.Vacant, one: HuffChild.Vacant })
+    add_node(@&tree, HuffChild.Vacant)?
     var marker: [33]u64 = [0; 33]
     for i in 0..lengths.len
         let len: i64 = lengths[i] as i64
@@ -344,6 +364,14 @@ fn huffman_tree(lengths: @Vec<u8>) -> Result<Vec<HuffNode>, VorbisError>
     Ok(tree)
 
 
+# Adds a node with `child` on both sides to the tree. Returns its index.
+fn add_node(tree: @&Vec<HuffNode>, child: HuffChild) -> Result<i64, VorbisError>
+    let at: i64 = tree.len
+    if not tree.push(HuffNode { zero: child, one: child })
+        return Err(VorbisError.OutOfMemory)
+    Ok(at)
+
+
 # Hangs `entry` from the tree at the `len`-bit `code`, top bit first.
 fn insert_codeword(
     tree: @&Vec<HuffNode>, code: u64, len: i64, entry: i64
@@ -363,8 +391,7 @@ fn insert_codeword(
                 if last
                     set_child(tree, node, one, HuffChild.Leaf(entry))
                 else
-                    let fresh: i64 = tree.len
-                    tree.push(HuffNode { zero: HuffChild.Vacant, one: HuffChild.Vacant })
+                    let fresh: i64 = add_node(tree, HuffChild.Vacant)?
                     set_child(tree, node, one, HuffChild.Inner(fresh))
                     node = fresh
     Ok(())

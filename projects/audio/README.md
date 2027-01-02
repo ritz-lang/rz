@@ -142,6 +142,11 @@ the block before. The first packet gives no samples, and the last granule
 cuts the end. Floor type 0, which no encoder in use writes, is refused
 when the setup is parsed.
 
+A setup header's codebooks may have 262144 entries and 1048576 vector
+values between them (`TooManyEntries`, `TooManyValues`); libvorbis writes
+some thousands and some hundreds. One there is no memory for is
+`OutOfMemory`.
+
 An audio packet that is a header, or names a mode the setup lacks, is
 refused by `VorbisSynth.decode` (`NotAudio`, `MissingMode`) and dropped by
 `VorbisDecoder`; one that ends early decodes what it holds, as the spec
