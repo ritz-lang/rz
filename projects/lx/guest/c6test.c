@@ -6741,6 +6741,268 @@ static void test_receive_limit(void) {
     sys1(SYS_close, srv);
 }
 
+/* An io_uring of eight entries, and the completions it has given. */
+struct ring {
+    i64 fd;
+    char *asked, *done;
+    u64 *sqe;
+    u32 params[30];
+    u32 queued, seen;
+};
+struct ring_end {
+    int got;
+    u64 data;
+    int res;
+    u32 flags;
+};
+#define RING_TIMEOUT 11
+#define RING_ACCEPT 13
+#define RING_RECV 27
+#define RING_MULTISHOT 1
+#define RING_MORE 2
+
+static int ring_open(struct ring *r) {
+    u32 *p = r->params;
+    for (int i = 0; i < 30; i++) {
+        p[i] = 0;
+    }
+    r->queued = r->seen = 0;
+    r->fd = sys2(SYS_io_uring_setup, 8, p);
+    r->asked = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, r->fd, 0);
+    r->done = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, r->fd, RING_OFF_CQ);
+    r->sqe = (u64 *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, r->fd, RING_OFF_SQES);
+    return r->fd >= 0 && (i64)r->asked > 0 && (i64)r->done > 0 && (i64)r->sqe > 0;
+}
+
+static void ring_shut(struct ring *r) {
+    sys2(SYS_munmap, r->asked, RA_PAGE);
+    sys2(SYS_munmap, r->done, RA_PAGE);
+    sys2(SYS_munmap, r->sqe, RA_PAGE);
+    sys1(SYS_close, r->fd);
+}
+
+/* Submit one entry. */
+static i64 ring_ask(struct ring *r, int op, int prio, i64 fd, const void *addr, u64 len, u32 flags, u64 data) {
+    u32 slot = r->queued & 7;
+    u64 *e = r->sqe + slot * 8;
+    for (int i = 0; i < 8; i++) {
+        e[i] = 0;
+    }
+    e[0] = (u64)op | ((u64)prio << 16) | ((u64)fd << 32);
+    e[2] = (u64)addr;
+    e[3] = len | ((u64)flags << 32);
+    e[4] = data;
+    *(ring_word(r->asked, r->params[16]) + slot) = slot;
+    *(volatile u32 *)ring_word(r->asked, r->params[11]) = ++r->queued;
+    return sys6(SYS_io_uring_enter, r->fd, 1, 0, 0, 0, 0);
+}
+
+/* The next completion, waited for at most `ms`. */
+static struct ring_end ring_next(struct ring *r, i64 ms) {
+    struct ring_end end = {0, 0, 0, 0};
+    const u32 *cq = r->params + 20;
+    volatile u32 *tail = ring_word(r->done, cq[1]);
+    if (*tail == r->seen) {
+        ring_wait(r->fd, 0, ms);
+    }
+    if (*tail == r->seen) {
+        return end;
+    }
+    char *e = r->done + cq[5] + (r->seen & *ring_word(r->done, cq[2])) * 16;
+    end.got = 1;
+    end.data = *(u64 *)e;
+    end.res = *(int *)(e + 8);
+    end.flags = *(u32 *)(e + 12);
+    *(volatile u32 *)ring_word(r->done, cq[0]) = ++r->seen;
+    return end;
+}
+
+#define SOON 10000
+
+static void ring_receives(void) {
+    struct ring r;
+    struct inet_name at;
+    i64 srv = inet_listener(&at);
+    i64 cli = -1;
+    dial(2, &at, &cli);
+    i64 acc = sys4(SYS_accept4, srv, 0, 0, 0);
+    char got = 0;
+    if (!ring_open(&r) || acc < 0) {
+        check("ring recv: a ring and a connection", 0, acc);
+        return;
+    }
+    ring_ask(&r, RING_RECV, 0, acc, &got, 1, MSG_DONTWAIT, 1);
+    struct ring_end e = ring_next(&r, SOON);
+    check("ring recv: MSG_DONTWAIT does not wait", e.got && e.res == -EAGAIN, e.res);
+    ring_ask(&r, RING_RECV, 0, acc, &got, 1, 0, 2);
+    e = ring_next(&r, 30);
+    check("ring recv: with nothing there it waits", !e.got, e.res);
+    sys3(SYS_write, cli, "a", 1);
+    e = ring_next(&r, SOON);
+    check("ring recv: and ends with the bytes", e.got && e.data == 2 && e.res == 1 && got == 'a', e.res);
+    ring_ask(&r, RING_READ, 0, acc, &got, 1, 0, 3);
+    e = ring_next(&r, 30);
+    check("ring read: on a socket it waits too", !e.got, e.res);
+    sys3(SYS_write, cli, "b", 1);
+    e = ring_next(&r, SOON);
+    check("ring read: and ends with the bytes", e.got && e.res == 1 && got == 'b', e.res);
+    sys3(SYS_fcntl, acc, F_SETFL_, O_NONBLOCK);
+    ring_ask(&r, RING_READ, 0, acc, &got, 1, 0, 4);
+    e = ring_next(&r, 30);
+    check("ring read: on a nonblocking one it still waits", !e.got, e.res);
+    sys3(SYS_write, cli, "c", 1);
+    e = ring_next(&r, SOON);
+    check("ring read: and ends there too", e.got && e.res == 1 && got == 'c', e.res);
+    sys3(SYS_fcntl, acc, F_SETFL_, 0);
+
+    ring_ask(&r, RING_RECV, 0, acc, &got, 1, 0, 5);
+    sys2(SYS_shutdown, acc, 2);
+    e = ring_next(&r, SOON);
+    check("ring recv: shutdown ends it with 0", e.got && e.data == 5 && e.res == 0, e.res);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+
+    dial(2, &at, &cli);
+    acc = sys4(SYS_accept4, srv, 0, 0, 0);
+    ring_ask(&r, RING_RECV, 0, acc, &got, 1, 0, 6);
+    sys1(SYS_close, acc);
+    e = ring_next(&r, 30);
+    check("ring recv: a close of the descriptor leaves it waiting", !e.got, e.res);
+    sys3(SYS_write, cli, "d", 1);
+    e = ring_next(&r, SOON);
+    check("ring recv: for the bytes", e.got && e.data == 6 && e.res == 1 && got == 'd', e.res);
+    limit_receives(cli, 5000);
+    i64 n = receive_one(cli, &got);
+    check("ring recv: then the connection ends", n == 0, n);
+    sys1(SYS_close, cli);
+
+    dial(2, &at, &cli);
+    acc = sys4(SYS_accept4, srv, 0, 0, 0);
+    ring_ask(&r, RING_RECV, 0, acc, &got, 1, 0, 7);
+    sys1(SYS_close, acc);
+    ring_shut(&r);
+    limit_receives(cli, 5000);
+    n = receive_one(cli, &got);
+    check("ring recv: a close of the ring drops it", n == 0, n);
+    sys1(SYS_close, cli);
+
+    dial(2, &at, &cli);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct ring own;
+        ring_open(&own);
+        sys1(SYS_close, cli);
+        acc = sys4(SYS_accept4, srv, 0, 0, 0);
+        ring_ask(&own, RING_RECV, 0, acc, &got, 1, 0, 8);
+        ring_ask(&own, RING_ACCEPT, RING_MULTISHOT, srv, 0, 0, 0, 9);
+        sys1(SYS_exit, 0);
+    }
+    limit_receives(cli, 5000);
+    n = receive_one(cli, &got);
+    check("ring recv: an exit drops it", n == 0, n);
+    int status;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    sys1(SYS_close, cli);
+    dial(2, &at, &cli);
+    acc = sys4(SYS_accept4, srv, 0, 0, 0);
+    check("ring accept: and it", acc >= 0, acc);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, srv);
+}
+
+static void ring_accepts(void) {
+    struct ring r;
+    struct inet_name at;
+    i64 srv = inet_listener(&at);
+    i64 cli = -1, other = -1;
+    if (!ring_open(&r)) {
+        check("ring accept: a ring", 0, r.fd);
+        return;
+    }
+    ring_ask(&r, RING_ACCEPT, 0, srv, 0, 0, 0, 1);
+    struct ring_end e = ring_next(&r, 30);
+    check("ring accept: with nobody there it waits", !e.got, e.res);
+    dial(2, &at, &cli);
+    e = ring_next(&r, SOON);
+    check("ring accept: for one connection", e.got && e.res >= 0 && !(e.flags & RING_MORE), e.res);
+    sys1(SYS_close, e.res);
+    sys1(SYS_close, cli);
+
+    ring_ask(&r, RING_ACCEPT, RING_MULTISHOT, srv, 0, 0, 0, 2);
+    e = ring_next(&r, 30);
+    check("ring accept: a multishot one waits", !e.got, e.res);
+    dial(2, &at, &cli);
+    dial(2, &at, &other);
+    for (int i = 0; i < 2; i++) {
+        e = ring_next(&r, SOON);
+        check("ring accept: for each connection, and goes on",
+              e.got && e.data == 2 && e.res >= 0 && (e.flags & RING_MORE), e.res);
+        char got = 0;
+        sys3(SYS_write, i ? other : cli, "m", 1);
+        i64 n = sys3(SYS_read, e.res, &got, 1);
+        check("ring accept: in the order they came", n == 1 && got == 'm', n);
+        sys1(SYS_close, e.res);
+    }
+    sys1(SYS_close, cli);
+    sys1(SYS_close, other);
+    ring_shut(&r);
+    sys1(SYS_close, srv);
+    /* Linux takes a closed ring down behind the close's back. */
+    i64 refused = 0;
+    for (int i = 0; i < 500 && refused != -ECONNREFUSED; i++) {
+        refused = dial(2, &at, 0);
+        sleep_ms(refused == -ECONNREFUSED ? 0 : 10);
+    }
+    check("ring accept: a close of the ring drops it", refused == -ECONNREFUSED, refused);
+
+    ring_open(&r);
+    srv = inet_listener(&at);
+    sys3(SYS_fcntl, srv, F_SETFL_, O_NONBLOCK);
+    ring_ask(&r, RING_ACCEPT, 0, srv, 0, 0, 0, 3);
+    e = ring_next(&r, 30);
+    check("ring accept: on a nonblocking listener it waits too", !e.got, e.res);
+    sys1(SYS_close, srv);
+    ring_shut(&r);
+}
+
+static void ring_timers(void) {
+    struct ring r;
+    if (!ring_open(&r)) {
+        check("ring timeout: a ring", 0, r.fd);
+        return;
+    }
+    struct timespec64 brief = {0, 40 * 1000000}, later = {0, 90 * 1000000}, bad = {0, -1}, start;
+    sys2(SYS_clock_gettime, 1, &start);
+    ring_ask(&r, RING_TIMEOUT, 0, -1, &later, 1, 0, 1);
+    ring_ask(&r, RING_TIMEOUT, 0, -1, &brief, 1, 0, 2);
+    brief.nsec = 0;
+    i64 n = sys6(SYS_io_uring_enter, r.fd, 0, 1, RING_GETEVENTS, 0, 0);
+    i64 took = ms_since(&start);
+    struct ring_end e = ring_next(&r, 0);
+    check("ring timeout: the nearer one ends first, with ETIME",
+          n == 0 && e.got && e.data == 2 && e.res == -ETIME, e.res);
+    check("ring timeout: and not before its time", took >= 40, took);
+    e = ring_next(&r, SOON);
+    took = ms_since(&start);
+    check("ring timeout: then the other", e.got && e.data == 1 && e.res == -ETIME, e.res);
+    check("ring timeout: in its time", took >= 90 && took < SOON, took);
+    ring_ask(&r, RING_TIMEOUT, 0, -1, &bad, 1, 0, 3);
+    e = ring_next(&r, SOON);
+    check("ring timeout: no such time is EINVAL", e.got && e.res == -EINVAL, e.res);
+    ring_ask(&r, RING_TIMEOUT, 0, -1, (void *)1, 1, 0, 4);
+    e = ring_next(&r, SOON);
+    check("ring timeout: nor one that is not there", e.got && e.res == -EFAULT, e.res);
+    ring_shut(&r);
+}
+
+/* Entries that wait, as Linux's ring has them: pending until they can end. */
+static void test_ring_entries_wait(void) {
+    ring_receives();
+    ring_accepts();
+    ring_timers();
+}
+
 static void test_v6_loopback(void) {
     loop6_datagrams();
     loop6_stream();
@@ -11743,6 +12005,7 @@ int main(void) {
     test_read_position();
     test_ring_wait_ends();
     test_receive_limit();
+    test_ring_entries_wait();
     test_kept_program_pages();
     test_wide_program();
     test_file_calls();
