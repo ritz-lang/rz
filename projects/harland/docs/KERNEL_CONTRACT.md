@@ -839,8 +839,8 @@ nothing.
 |---|---|---|---|
 | `0xD01` | `DatasetClone` | WRITE | Stages a clone of the running system dataset under the caller's name for it. Busy (one is staged), Exist, Inval (a name with a `/` or a byte that is not visible ASCII, or a pool without datasets), NameTooLong, NoSpc |
 | `0xD02` | `DatasetOpen` | WRITE | The packed handle of a NAMESPACE capability rooted at `/staged`, the clone, which no other capability reaches. It reaches nothing once the clone is confirmed or discarded. NoEnt (none staged), NoMem |
-| `0xD03` | `DatasetConfirm` | BOOT | The next boot runs from the clone, on trial, with the running dataset as its fallback. NoEnt, Busy (this boot is itself on trial), Io (a write to the clone was lost) |
-| `0xD04` | `DatasetRollback` | BOOT | The next boot runs from the fallback, for good. NoEnt (there is none) |
+| `0xD03` | `DatasetConfirm` | BOOT | The system directories are the clone's from now on, for every path looked up (what is open stays), and the next boot runs from it, on trial, with the running dataset as its fallback. `/booted` stays the running dataset. NoEnt, Busy (this boot is itself on trial), Io (a write to the clone was lost) |
+| `0xD04` | `DatasetRollback` | BOOT | The next boot runs from the fallback, for good. After a confirm in this boot the system directories are the running dataset's again. NoEnt (there is none) |
 | `0xD05` | `DatasetDiscard` | WRITE | Removes the clone. NoEnt, Busy (a file of it is open) |
 | `0xD06` | `DatasetReady` | BOOT | This boot came up: its trial, if it is one, is over |
 
@@ -1036,7 +1036,7 @@ learns nothing about who serves.
   prefix is a request on the caller's exchange with it
   (docs/STORAGE_SERVICE.md 5.1), until it exits. The prefix is absolute and
   normal (Inval), at most 128 bytes (NameTooLong), not "/", `/sys`,
-  `/boot`, the shipped image, `/dev`, `/run`, `/tmp` or `/staged` (Perm),
+  `/boot`, the shipped image, `/booted`, `/dev`, `/run`, `/tmp` or `/staged` (Perm),
   and neither holds nor lies below another's (Exist); four at most (NoSpc).
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
   attach, so a server that waits for something else loses no client.

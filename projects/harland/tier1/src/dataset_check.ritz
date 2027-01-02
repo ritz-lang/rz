@@ -3,12 +3,15 @@
 #
 # A service of svcd whose manifest grants DATASET. It counts the boots in
 # /var and plays its part of each: the update replaces /bin/true by
-# /bin/false's bytes, so /bin/true's exit status says which system runs.
+# /bin/false's bytes, so /bin/true's exit status says which system it is of.
+# Once the update is confirmed a program started by its path is the new one,
+# and the service booted_tool, whose program it is, still the old one.
 #
-#   1  clone, discard, clone, write, confirm: /bin/true is still the old one
+#   1  clone, discard, clone, write, confirm: /bin/true is the new one
 #   2  the new one runs (svcd reports the boot)
 #   3  the new one still runs; roll back, and leave a clone unconfirmed
-#   4  the old one runs and the clone is gone; update again
+#   4  the old one runs and the clone is gone; update, take it back at once,
+#      and update again
 #   5  the new one runs, with no svcd to report the boot
 #   6  the old one is back, though nobody rolled back
 #
@@ -25,6 +28,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { read_file, sync, write_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.service { service_seed }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -34,6 +38,9 @@ const OUTSIDER: StrView = "outsider"
 const TOOL: StrView = "/bin/true"
 const OTHER_TOOL: StrView = "/bin/false"
 const STAGED_TOOL: StrView = "/staged/bin/true"
+const BOOTED_TOOL: StrView = "/booted/bin/true"
+const SVC: StrView = "/bin/svc"
+const TOOL_SERVICE: StrView = "booted_tool"
 const BOOTS: StrView = "/var/dataset-boots"
 
 const OLD: i32 = 0                  # /bin/true's exit status
@@ -86,6 +93,28 @@ fn tool_is(want: i32) -> Result<(), CheckError>
     let status: i32 = must("run /bin/true", status_of(TOOL, None))?
     if status == want then Ok(()) else Err(CheckError.Wrong("the wrong /bin/true runs"))
 
+# Start the tool as svcd's service and see it exit 0, as only the old one does.
+fn service_is_old() -> Result<(), CheckError>
+    match must("start booted_tool", start_service_tool())?
+        0 => Ok(())
+        _ => Err(CheckError.Wrong("svcd did not run the booted system's /bin/true"))
+
+fn start_service_tool() -> Result<i32, Errno>
+    var cmd: Command = Command.new(SVC)
+    cmd.arg("start")
+    cmd.arg(TOOL_SERVICE)
+    let tree: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    let admin: CapHandle = match service_seed()
+        Some(held) => held
+        None => return Err(Errno.BadF)
+    cmd.seed_cap(@tree)?
+    cmd.seed_cap(@admin)?
+    cmd.exact_caps()
+    var child: Child = cmd.spawn()?
+    child.wait()
+
 fn outsider_is_refused() -> Result<(), CheckError>
     match must("start the outsider", status_of(SELF, Some(OUTSIDER)))?
         0 => Ok(())
@@ -124,8 +153,17 @@ fn nothing_staged() -> Result<(), CheckError>
 fn update(name: StrView) -> Result<(), CheckError>
     must("clone", dataset_clone(name))?
     write_update()?
+    tool_is(OLD)?
     must("confirm", dataset_confirm())?
     nothing_staged()?
+    tool_is(NEW)?
+    refused("a write to /bin after it", write_file(TOOL, "x"), Errno.RoFs)?
+    refused("a write to /booted", write_file(BOOTED_TOOL, "x"), Errno.RoFs)?
+    service_is_old()
+
+# Take back the update this boot made.
+fn take_back() -> Result<(), CheckError>
+    must("take it back", dataset_rollback())?
     tool_is(OLD)
 
 fn first_boot() -> Result<(), CheckError>
@@ -154,6 +192,8 @@ fn fourth_boot() -> Result<(), CheckError>
     # Free again: the clone nobody confirmed and the one rolled back from
     must("clone", dataset_clone("leftover"))?
     must("discard", dataset_discard())?
+    update("undone")?
+    take_back()?
     update("next")
 
 fn last_boot() -> Result<(), CheckError>

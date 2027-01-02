@@ -28,6 +28,7 @@ table (`K/fs/route.ritz`) from several sources:
 | `/etc` | RAM, seeded at boot from the root pool's `/etc` | refused, EROFS (see D5) |
 | `/boot` | RAM, from the initramfs | refused |
 | `/tmp`, `/run`, everything else | RAM | yes, gone at reboot |
+| `/booted` | the **root pool**: the system this boot chose, whatever was confirmed since (section 3). In no listing | refused, EROFS |
 | `/staged` | the **root pool**: a clone of the system, for the holder of its capability (section 3) | yes, until confirmed |
 | `/sys` | the kernel, generated on read | refused |
 
@@ -120,16 +121,41 @@ what it changes:
    capability over the whole tree included: opening it fails with Perm.
 3. **Confirm**: everything written so far is committed together with a boot
    item naming the clone, on trial, and the running dataset as its fallback.
-   From here the clone is as read-only as the rest. Or **discard** it.
+   From here the clone is as read-only as the rest, and it is what `/bin`,
+   `/lib`, `/share`, `/src` and `/test` name. Or **discard** it.
 
 Only one clone is staged at a time. One that nobody confirmed is removed at
 the next boot, as is one that was rolled back from.
 
-**The running system does not change.** `/bin` is the dataset the boot
-chose until the next boot, for running programs and for new ones, and it is
-EROFS to everyone, the holder of the capability included. The kernel writes
-to the root pool for these calls and for the boot item, and for nothing
-else. On a disk attached read-only the system runs and every call is RoFs.
+**No dataset that runs is written.** The one the boot chose stays as it is
+for that boot, and it is EROFS to everyone, the holder of the capability
+included. The kernel writes to the root pool for these calls and for the boot
+item, and for nothing else. On a disk attached read-only the system runs and
+every call is RoFs.
+
+### The live switch
+
+A confirm changes which dataset a path in the system directories leads to, for
+the whole machine at once: the next exec of `/bin/steven` is the new build.
+
+- **What is open stays.** A file handle names its dataset, so a running
+  program, an open file and an open directory stay on the one they came from.
+  Both datasets are kept for the rest of the boot: the old one is the
+  fallback.
+- **A rollback of it** in the same boot switches back at once. One after the
+  reboot changes the next boot alone: the kernel, `/etc` and the services that
+  run are the newer system's, and older programs are not put under them.
+- **`/etc` does not switch.** It is a copy made at the boot (D5), and changes
+  with the next one.
+- **Services do not switch.** `/booted` is the dataset the boot chose, by a path
+  that no confirm moves. svcd starts a service's program from there
+  (`svc/src/svc_program.ritz`), so that a service that crashes, a one-shot that
+  is due or a `svc rollback` never runs a new build under the manifest of the
+  old one. A service comes to a new build by a swap (SUPERVISOR.md 9.3), which
+  runs svcd's own copy, or at the next boot.
+- **Nobody writes `/booted`**, with a root pool or without one: a program put
+  there would be started as a service. A service file system can't be mounted
+  there either.
 
 ### The trial
 
@@ -181,15 +207,12 @@ confirmed or discarded, and never the next clone.
 - A dataset that a later one was cloned from can't be removed while the later
   one is kept: it holds the blocks they share. A chain of confirmed updates
   keeps its ancestors.
-- A symbolic link in the clone with an absolute target leads into the running
-  tree, not into the clone.
+- A symbolic link in the clone, or below `/booted`, with an absolute target
+  leads into the live tree, not into the clone or the booted system.
 - `/etc` is seeded from the booted dataset, so a change to it also takes
   effect at the next boot.
-- **A live switch of `/bin`** (DL4, #6765) is not here. It would need a held
-  reference from each running program to the dataset it started from, so
-  that one moves to the new dataset as it is started again; a route whose
-  dataset is chosen per process or per capability, where today `/bin` means
-  one dataset for the machine; and an answer for `/etc`, which is a copy.
+- A clone is made from the dataset the machine booted, so a second update in
+  one boot would leave the first out: `updated` refuses it until the reboot.
 
 ## 4. The developer image
 
@@ -230,6 +253,7 @@ against 367,017 when the same 545 MB tree was an initramfs: 476 MiB more.
   their own arguments and environment. A third, with no root disk, checks
   the rescue shell. A step of the gate.
 - Test: `tools/test_dataset_boot.sh` updates a packed dataset over six boots:
-  confirm, report, rollback, and a trial nobody reports.
+  confirm and the live switch, a service that stays on its old build, report,
+  rollback, and a trial nobody reports.
   `test/test_system_sets.ritz` runs the same choices on a RAM disk, with the
   disk failing at every write.

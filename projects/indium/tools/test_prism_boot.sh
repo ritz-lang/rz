@@ -203,9 +203,11 @@
 # the key there and has the updater install it, past the trusted prompt:
 # svcd swaps the running service to the new build at once. The second boots
 # the new system, where `rz uninstall hailer` is refused, since the image's
-# manifest would be left with no program, and installs the program hailcat.
-# The third runs hailcat, starts the two apps its package registers from the
-# launcher, and uninstalls it; the fourth has none of them.
+# manifest would be left with no program, and installs the program hailcat:
+# the next `hailcat` typed is the new build and not the image's. The third
+# runs hailcat again, starts the two apps its package registers from the
+# launcher, and uninstalls it, which takes it away at once; the fourth has
+# none of them.
 #
 # The trust stage makes two developers' keys with `rz key init` and a package
 # from each (prism_m1.py trust). The machine refuses both until one root is
@@ -1992,6 +1994,7 @@ stage_rzinstall() {
     pack_image "$vol.tar" \
             --services "$services" --dev-keys "$WORK/rzinstall-keys" \
             --file "$INITRAMFS_BIN/sleep.elf:/bin/hailer" \
+            --file "$INITRAMFS_BIN/false.elf:/bin/hailcat" \
             --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
             --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
             --layer "$WORK/rzinstall-src/src.tar" \
@@ -2022,7 +2025,7 @@ stage_rzinstall() {
         bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
     done
     rm -f "$disk" "$vol.goliath"
-    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed was in the launcher, started, until rz uninstall removed it"
+    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed ran at once and after the reboot, and from the launcher, until rz uninstall removed it"
 }
 
 stage_a11y() {

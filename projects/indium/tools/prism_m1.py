@@ -321,11 +321,13 @@ named by --leg:
              build in place of the image's (SWAP).
   kept       the system is the clone the install staged and it has the new
              build (BOOTED); `rz uninstall hailer` is refused (REFUSED), and
-             `rz install hailcat` is approved (INSTALL).
-  uninstall  hailcat runs (RUNS). The launcher lists the two apps its package
+             `rz install hailcat` is approved (INSTALL): the next `hailcat`
+             is the new build, no longer the image's (LIVE).
+  uninstall  hailcat still runs (RUNS). The launcher lists the two apps its package
              registers, by names nothing else on the system has: one shows
              its window (PANE), the other starts by its id (DIRECT).
-             `rz uninstall hailcat` is approved (UNINSTALL).
+             `rz uninstall hailcat` is approved (UNINSTALL), and there is no
+             hailcat to run from then on (REMOVED).
   gone       the system is the clone the uninstall staged, with no hailcat
              (GONE), and the launcher lists neither app (UNLISTED).
 
@@ -4192,7 +4194,7 @@ def _drive(args: argparse.Namespace, legs, passed: str) -> int:
 # `rz install` and `rz uninstall` over four boots of one machine
 # (test_prism_boot.sh's rzinstall stage). hailer is the service of
 # test/fixtures/hailer: the image's /bin/hailer only sleeps, and the build
-# the guest makes says so. hailcat is a program the image has not, and its
+# the guest makes says so. The image's /bin/hailcat only fails; the build's
 # package registers two apps that run it. The launcher offers every program
 # of /bin too, so the apps are searched for by their names.
 HAIL_WORKSPACE = "/home/harland/hail"
@@ -4201,6 +4203,7 @@ HAILER_NEW = "[hailer] the build rz install made is running"
 HAILER_STAYS = "service hailer stays and would have no /bin/hailer to run"
 CAME_UP = "reported that the system came up"
 HAILCAT = "/bin/hailcat"
+HAILCAT_OLD_STATUS = 1  # the image's is /bin/false
 HAILCAT_SAYS = "hailcat is installed"
 HAILCAT_PANE_NAME = "ahoy there"
 HAILCAT_DIRECT_NAME = "distant salvo"
@@ -4310,7 +4313,7 @@ def _hail_install(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 def _hail_kept(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """BOOTED, REFUSED and INSTALL hailcat."""
+    """BOOTED, REFUSED, INSTALL hailcat and LIVE."""
     if not _booted(state, qmp, "hailer"):
         return False
     print("BOOTED the next boot runs the clone, with the new hailer, and reports success")
@@ -4321,21 +4324,36 @@ def _hail_kept(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         print("FAIL: an uninstall that can't be done raised the prompt")
         return False
     print("REFUSED no uninstall of the program a service of the image runs, and no prompt for it")
-    return (_run(state, qmp, f"cd {HAIL_WORKSPACE}") is not None
-            and _approved(state, qmp, "INSTALL", "rz install hailcat") is not None)
+    if (status := _status_of(state, qmp, "hailcat")) != HAILCAT_OLD_STATUS:
+        print(f"FAIL: INSTALL the image's `hailcat` exited {status}")
+        return False
+    if (_run(state, qmp, f"cd {HAIL_WORKSPACE}") is None
+            or _approved(state, qmp, "INSTALL", "rz install hailcat") is None):
+        return False
+    if (status := _status_of(state, qmp, "hailcat")) != 0:
+        print(f"FAIL: LIVE `hailcat` exited {status} after its install")
+        return False
+    print("LIVE the next hailcat is the build rz install made, with no reboot")
+    return True
 
 
 def _hail_uninstall(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """RUNS, PANE, DIRECT and UNINSTALL hailcat."""
+    """RUNS, PANE, DIRECT, UNINSTALL hailcat and REMOVED."""
     if not _booted(state, qmp, "hailcat"):
         return False
     if (status := _status_of(state, qmp, "hailcat")) != 0:
         print(f"FAIL: RUNS `hailcat` exited {status}")
         return False
-    print("RUNS the installed hailcat")
-    return (_run_from_launcher(state, qmp, "PANE", HAILCAT_PANE_NAME, HAILCAT, HAILCAT_SAYS)
+    print("RUNS the installed hailcat, after the reboot too")
+    if not (_run_from_launcher(state, qmp, "PANE", HAILCAT_PANE_NAME, HAILCAT, HAILCAT_SAYS)
             and _hailcat_direct(state, qmp)
-            and _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None)
+            and _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None):
+        return False
+    if (status := _status_of(state, qmp, "hailcat")) != STATUS_NOT_FOUND:
+        print(f"FAIL: REMOVED `hailcat` exited {status} after its uninstall")
+        return False
+    print("REMOVED there is no hailcat from the uninstall on, with no reboot")
+    return True
 
 
 def _hailcat_direct(state: Watch, qmp: fbcon_screen.Qmp) -> bool:

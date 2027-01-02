@@ -716,8 +716,9 @@ boot running something else:
 2. svcd swaps each service the package changed, one at a time, in `after`
    order, each from S1.
 3. If every swap passes its watch window, `updated` marks S1 the boot
-   dataset. The update is now **confirmed**, and S0 is kept as the
-   fallback boot entry (GOLIATH2_PROPOSAL §8.5).
+   dataset, and `/bin` and the other system directories are S1's for every
+   program started from then on. The update is now **confirmed**, and S0 is
+   kept as the fallback boot entry (GOLIATH2_PROPOSAL §8.5).
 4. If any swap fails, svcd rolls back the ones already swapped to S0, in
    reverse order, and S1 is discarded.
 5. A package that changes init or the kernel swaps nothing live: step 3
@@ -739,7 +740,10 @@ manifest svcd refuses is no service and does not count, and nor does a service o
 one: it is not in the dataset on trial.
 
 So a package is the unit of update: all of its services move, or none. Some
-services are not swapped and start from their new build with the next boot:
+services are not swapped and start from their new build with the next boot.
+Until then svcd starts them, after a crash too, from the system the machine
+booted (`/booted`, [ROOT_POOL.md](ROOT_POOL.md) section 3, "The live switch"),
+though `/bin` is S1's from step 3 on:
 
 - one whose new manifest grants it more than it holds, as svcd swaps no running
   service to that
