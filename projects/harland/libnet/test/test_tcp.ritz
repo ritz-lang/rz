@@ -13,16 +13,16 @@
 
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V6,
-    APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_CONNECT, APP_WRITE, APP_LISTEN,
+    APP_REQ_DEPTH, APP_REQ_SLOT, APP_REGION_SIZE, APP_BIND, APP_CONNECT, APP_WRITE, APP_LISTEN,
     APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE, APP_KEEPALIVE_BYTES, AppKeepalive, APP_CLOSE,
     EV_STREAM, EV_BOUND, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, EV_ERROR,
     APP_HOLD, APP_HOLD_DELIVER, APP_HOLD_KEEP, EV_VOID,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_set_send_limit }
-import libnet.client { NetExchange, TcpAcceptOutcome, TcpConnectOutcome, TcpListenOutcome, UNREAD_STALL_MS }
+import libnet.client { CONNECTS_MAX, BindResult, NetExchange, TcpAcceptOutcome, TcpConnectOutcome, TcpListenOutcome, UNREAD_STALL_MS }
 import libnet.error { NetError, ERRNO_REFUSED, ERRNO_RESET, ERRNO_TIMEDOUT, ERRNO_UNREACHABLE }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
-import libnet.tcp { TcpStream, TcpListener, Keepalive, KeepaliveTuning }
+import libnet.tcp { TcpConnect, TcpStream, TcpListener, Keepalive, KeepaliveTuning }
 import ritzlib.option
 import ritzlib.result { Result }
 
@@ -1403,3 +1403,196 @@ fn test_a_write_past_the_streams_limit_stays_with_the_caller() -> i32
     assert g_exchange.tcp_writable(IDLE), "netd took some"
     assert slow.write_all(@body).unwrap() == 100, "the room that made"
     0
+
+# ---------------------------------------------------------------------------
+# A caller that gives up on a request netd has not answered.
+# ---------------------------------------------------------------------------
+
+const SLOW: u16 = 53                     # the port whose SYN nobody answers
+
+# A connect to SLOW under way, its request taken by the service.
+[[test_helper]]
+fn slow_connect(req: @&AppConsumer) -> TcpConnect
+    match TcpConnect.start(@&g_exchange, sa(10, 0, 2, 2, SLOW))
+        Ok(started) =>
+            match started
+                Some(connect) =>
+                    assert take_req(req).kind == APP_CONNECT, "the connect went out"
+                    return connect
+                None =>
+                    assert false, "the ring has room"
+        Err(_) =>
+            assert false, "the connect starts"
+    unreachable("the asserts above ended the test")
+
+fn give_up(connect: TcpConnect)
+    pass
+
+fn still_waits(connect: @TcpConnect) -> bool
+    match connect.poll()
+        Ok(stream) => stream.is_none()
+        Err(_) => false
+
+[[test]]
+fn test_a_bind_goes_ahead_while_a_connect_has_no_answer() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let connect: TcpConnect = slow_connect(@&req)
+    let _ = g_exchange.net_bind(0)
+    let bind: AppDesc = take_req(@&req)
+    assert bind.kind == APP_BIND, "the bind went out"
+    assert svc_publish(@&svc, EV_BOUND, bind.id, 31, 50000, 0, no_addr(), @empty), "netd binds"
+    match g_exchange.net_bind(0)
+        BindResult.Bound(handle) =>
+            assert handle == 31, "the bind has its own answer"
+        _ =>
+            assert false, "the bind is answered"
+    assert still_waits(@connect), "the connect has none yet"
+    0
+
+[[test]]
+fn test_a_late_answer_to_an_abandoned_connect_is_closed_not_handed_on() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    give_up(slow_connect(@&req))
+    match TcpStream.connect(@&g_exchange, sa(10, 0, 2, 3, 80))
+        Ok(stream) =>
+            assert stream.is_none(), "the next connect is under way"
+        Err(_) =>
+            assert false, "the next connect starts"
+    let next: AppDesc = take_req(@&req)
+    assert next.kind == APP_CONNECT and next.port == 80, "with a request of its own"
+    assert svc_publish(@&svc, EV_CONNECTED, next.id - 1, 41, 0, 0, no_addr(), @empty), "late"
+    match TcpStream.connect(@&g_exchange, sa(10, 0, 2, 3, 80))
+        Ok(stream) =>
+            assert stream.is_none(), "the late stream goes to nobody"
+        Err(_) =>
+            assert false, "the next connect still waits"
+    let close: AppDesc = take_req(@&req)
+    assert close.kind == APP_CLOSE and close.handle == 41, "it is closed"
+    0
+
+[[test]]
+fn test_a_connect_answered_before_it_is_abandoned_is_closed() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let connect: TcpConnect = slow_connect(@&req)
+    assert svc_publish(@&svc, EV_CONNECTED, 1, 42, 0, 0, no_addr(), @empty), "netd connects"
+    let _ = g_exchange.net_bind(0)        # takes the answer off the ring
+    assert take_req(@&req).kind == APP_BIND, "the bind went out"
+    give_up(connect)
+    let close: AppDesc = take_req(@&req)
+    assert close.kind == APP_CLOSE and close.handle == 42, "the stream is closed"
+    0
+
+[[test]]
+fn test_two_connects_each_get_their_own_answer() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let first: TcpConnect = slow_connect(@&req)
+    let second: TcpConnect = slow_connect(@&req)
+    assert svc_publish(@&svc, EV_CONNECTED, 2, 52, 0, 0, no_addr(), @empty), "the second"
+    assert still_waits(@first), "the first has no answer"
+    match second.poll()
+        Ok(stream) =>
+            assert stream.is_some(), "the second is connected"
+        Err(_) =>
+            assert false, "the second does not fail"
+    0
+
+# netd holds an unanswered SYN for a minute, so giving up must not make room
+# for another: that would fill its connection table.
+[[test]]
+fn test_abandoned_connects_count_until_netd_answers() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    for _ in 0..CONNECTS_MAX
+        give_up(slow_connect(@&req))
+    match TcpConnect.start(@&g_exchange, sa(10, 0, 2, 2, SLOW))
+        Ok(_) =>
+            assert false, "one too many"
+        Err(e) =>
+            match e
+                NetError.Full => pass
+                _ =>
+                    assert false, "Full"
+    let status: i16 = ERRNO_TIMEDOUT as i16
+    assert svc_publish(@&svc, EV_ERROR, 1, 0, 0, status, no_addr(), @empty), "netd gives up"
+    let connect: TcpConnect = slow_connect(@&req)
+    assert still_waits(@connect), "then there is room"
+    0
+
+[[test]]
+fn test_an_abandoned_binds_late_endpoint_is_closed_not_handed_on() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let _ = g_exchange.net_bind(0)
+    let first: AppDesc = take_req(@&req)
+    g_exchange.abandon_bind()
+    let _ = g_exchange.net_bind(0)
+    let second: AppDesc = take_req(@&req)
+    assert second.kind == APP_BIND, "the next bind asks for itself"
+    assert svc_publish(@&svc, EV_BOUND, first.id, 61, 50000, 0, no_addr(), @empty), "late"
+    match g_exchange.net_bind(0)
+        BindResult.Pending => pass
+        _ =>
+            assert false, "the late endpoint is not its answer"
+    let close: AppDesc = take_req(@&req)
+    assert close.kind == APP_CLOSE and close.handle == 61, "it is closed"
+    0
+
+[[test]]
+fn test_a_bind_answered_before_it_is_abandoned_is_closed() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let _ = g_exchange.net_bind(0)
+    let bind: AppDesc = take_req(@&req)
+    assert svc_publish(@&svc, EV_BOUND, bind.id, 62, 50000, 0, no_addr(), @empty), "netd binds"
+    let connect: TcpConnect = slow_connect(@&req)        # takes the answer off the ring
+    assert still_waits(@connect), "the connect has no answer"
+    g_exchange.abandon_bind()
+    let close: AppDesc = take_req(@&req)
+    assert close.kind == APP_CLOSE and close.handle == 62, "the endpoint is closed"
+    0
+
+[[test]]
+fn test_connects_to_two_peers_each_get_their_own_answer() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let first = sa(10, 0, 2, 2, 80)
+    let second = sa(10, 0, 2, 3, 80)
+    assert connect_waits(first) and connect_waits(second), "both are under way"
+    let to_first: AppDesc = take_req(@&req)
+    let to_second: AppDesc = take_req(@&req)
+    assert to_second.kind == APP_CONNECT, "the second has a request of its own"
+    assert svc_publish(@&svc, EV_CONNECTED, to_second.id, 72, 0, 0, no_addr(), @empty), "second"
+    assert connect_waits(first), "the first has no answer"
+    assert not connect_waits(second), "the second is connected"
+    assert svc_publish(@&svc, EV_CONNECTED, to_first.id, 71, 0, 0, no_addr(), @empty), "first"
+    assert not connect_waits(first), "and then the first"
+    0
+
+# True while a connect to `peer` has no answer; fails the test on an error.
+[[test_helper]]
+fn connect_waits(peer: SocketAddr) -> bool
+    match TcpStream.connect(@&g_exchange, peer)
+        Ok(stream) => stream.is_none()
+        Err(_) =>
+            assert false, "the connect does not fail"
+            false

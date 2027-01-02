@@ -189,6 +189,9 @@ def play_resolvd(guest: Guest, host: Host) -> None:
         count = log.text().count(resolvd_session.A_QUESTION)
         guest.verdict(count == want, f"the {what} server was asked example.test A {want} time(s), "
                                      f"the cache answered the rest", f"{count} times")
+    stalled = host.stalled_dns.mark()
+    resolvd_session.stalled_checks(guest, host.stalled_port)
+    _asked(guest, stalled, (resolvd_session.STALLED_ASKED,))
     _netd_stayed(guest)
 
 
@@ -350,7 +353,7 @@ SUITES: dict[str, Suite] = {
     )),
     "net": Suite(nic="virtio", words="mode=shell services-log=console sshd=on", tests=(
         Test("dig", play_dig, (fixtures.dns,)),
-        Test("resolvd", play_resolvd, (fixtures.dns,)),
+        Test("resolvd", play_resolvd, (fixtures.dns, fixtures.stalled_dns)),
         Test("services", play_services, (fixtures.dns, fixtures.scheduled)),
         Test("resolve", play_resolve, (fixtures.dns, fixtures.hello)),
         Test("tempest", play_tempest, (fixtures.dns, fixtures.pages)),
@@ -368,7 +371,7 @@ SUITES: dict[str, Suite] = {
     "net-e1000e": Suite(nic="e1000e", com2=True, tests=(
         Test("link-up", play_link_up),
         Test("dig", play_dig, (fixtures.dns,)),
-        Test("resolvd", play_resolvd, (fixtures.dns,)),
+        Test("resolvd", play_resolvd, (fixtures.dns, fixtures.stalled_dns)),
         Test("silent-debugger", play_silent_debugger),
     )),
     # dns-acceptance changes the lease's server, so it is last.

@@ -46,6 +46,7 @@ ADMIN = "operator"
 
 DNS_READY = r"^fixture: listening on 127\.0\.0\.1:(\d+),"
 DNS_ON_V6 = "fixture: also on [::1]:{port} over UDP"
+STALLED_READY = r"^stalled: listening on 127\.0\.0\.1:(\d+),"
 PORT_LINE = r"^(\d+)$"
 
 SLIRP_RESOLVE = """\
@@ -174,6 +175,13 @@ def dns(h: Host) -> None:
     conf.write_text(SLIRP_RESOLVE.format(host=HOST_ADDRESS, default=h.default_port,
                                          corp=h.corp_port))
     h.add_file(conf, "/etc/resolve.toml")
+
+
+def stalled_dns(h: Host) -> None:
+    """A DNS server that truncates over UDP and never answers a SYN."""
+    m, h.stalled_dns = h.server("dns-stalled", [sys.executable, "-I", "-u", TOOLS / "stalled_dns.py"],
+                                STALLED_READY)
+    h.stalled_port = int(m[1])
 
 
 def lan(h: Host) -> None:

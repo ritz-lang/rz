@@ -29,6 +29,12 @@ then changes resolvd's live state with /bin/resolvctl:
                                     a READ-only capability: permission
                                     denied, exit 1
 
+`stalled_checks` then adds a rule for stalled.test to a server that truncates
+over UDP and never answers a SYN (stalled_dns.py):
+
+  resolvd_probe a.stalled.test A  fails
+  resolvd_probe example.test MX   is answered, with the connect unanswered
+
 How often each fixture was asked is the caller's check, from their logs
 (ASKED, A_QUESTION): the cache answers the rest.
 """
@@ -44,6 +50,7 @@ PROBE = "/test/resolvd_probe"
 MANY_CLIENTS = 10
 CLIENTS_PER_LINE = 5
 CTL = "/bin/resolvctl"
+STALLED_ASKED = "stalled: query answered TC"
 CONFINE = "/bin/confine"
 # What the default fixture logs for the questions asked of it.
 ASKED = (
@@ -153,3 +160,19 @@ def resolvd_checks(guest: Guest, dns_port: int, split_port: int,
     run(f"{CONFINE} --resolver 0 -- {CTL} status ; echo $?",
         "resolvctl without the admin right: permission denied, exit 1",
         lambda ls: (_has(ls, "resolvctl: permission denied") and _last(ls, "1")))
+
+
+def stalled_checks(guest: Guest, port: int) -> None:
+    """A server that hangs fails its own lookup and no later one."""
+    run = guest.run
+    run(f"{CTL} rule add stalled.test 10.0.2.2:{port} ; {CTL} flush ; echo $?",
+        "resolvctl rule add: stalled.test goes to the server that hangs",
+        lambda ls: _last(ls, "0"))
+    run(f"{PROBE} a.stalled.test A ; echo $?",
+        "a name there fails", lambda ls: (_has(ls, "status: every server failed")
+                                          and _last(ls, "1")))
+    run(f"{PROBE} example.test MX ; echo $?",
+        "example.test is answered after it, its connect unanswered",
+        lambda ls: (_has(ls, "mail.example.test") and _last(ls, "0")))
+    run(f"{CTL} rule del stalled.test ; echo $?",
+        "resolvctl rule del: removes the rule, exit 0", lambda ls: _last(ls, "0"))
