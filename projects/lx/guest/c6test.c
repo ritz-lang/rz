@@ -1167,6 +1167,34 @@ static void test_proc_limits(void) {
     }
 }
 
+/* A /proc file ends where its first read ended, though its text has grown
+   since: a reader that reads until 0 gets one text and no stray tail. */
+static void test_proc_text_ends_once(void) {
+    char was[16];
+    char got[64];
+    sys2(SYS_prctl, 16, was);
+    sys2(SYS_prctl, 15, "short");
+    i64 fd = sys2(SYS_open, "/proc/self/comm", 0);
+    i64 n = sys3(SYS_read, fd, got, sizeof(got));
+    check("/proc/self/comm is the name", n == 6 && has(got, n, "short\n"), n);
+    sys2(SYS_prctl, 15, "much-longer");
+    n = sys3(SYS_read, fd, got, sizeof(got));
+    check("its end stays its end once the name has grown", n == 0, n);
+    n = sys4(SYS_pread64, fd, got, sizeof(got), 0);
+    check("a pread of its start gives the new name", n == 12 && has(got, n, "much-longer\n"), n);
+    sys3(SYS_lseek, fd, 0, 0);
+    n = sys3(SYS_read, fd, got, sizeof(got));
+    check("and so does a read after a seek there", n == 12 && has(got, n, "much-longer\n"), n);
+    n = sys3(SYS_read, fd, got, sizeof(got));
+    check("which ends where the new name does", n == 0, n);
+    sys2(SYS_prctl, 15, "longest-of-all");
+    sys3(SYS_lseek, fd, 5, 0);
+    n = sys3(SYS_read, fd, got, sizeof(got));
+    check("a seek past the start reads the text as it is now", n == 10 && has(got, n, "st-of-all\n"), n);
+    sys1(SYS_close, fd);
+    sys2(SYS_prctl, 15, was);
+}
+
 static void test_limits(void) {
     u64 lim[2] = {0, 0};
     i64 r = sys2(SYS_getrlimit, 7, lim);
@@ -1174,6 +1202,7 @@ static void test_limits(void) {
     r = sys4(SYS_prlimit64, 0, 3, 0, lim);
     check("prlimit64 stack", r == 0 && lim[0] > 0, r);
     test_proc_limits();
+    test_proc_text_ends_once();
     u64 cpus = 0;
     r = sys3(SYS_sched_getaffinity, 0, 8, &cpus);
     check("sched_getaffinity", r == 8 && cpus == 1, r);
