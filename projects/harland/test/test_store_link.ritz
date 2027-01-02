@@ -1,0 +1,246 @@
+# A client's authority page after another process gives it a NAMESPACE right
+# or takes one (fs/store_link.ritz, cap/table.ritz): goliathd judges the
+# client's next request by that page alone, so the page must follow the
+# client's table, whoever made the call. On real capability tables
+# and exchange rows; the page is read by goliathd's own Authority.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import proc.table { MAX_PROCS }
+import cap.types {
+    CapHandle, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    CAP_TYPE_DISPLAY, CAP_TYPE_NAMESPACE, cap_handle_is_valid,
+}
+import cap.namespace { NS_ROOT_WHOLE, cap_ns_narrow }
+import cap.table {
+    CapTable, cap_close, cap_grant, cap_revoke, cap_table_alloc, cap_table_free,
+    cap_table_entry, cap_table_insert, cap_table_install, cap_tables_irqsave,
+    cap_watch_authority,
+}
+import fs.link_rows { link_rows_reset }
+import fs.served { served_table }
+import fs.store_link { store_link_add, store_link_authority_changed, store_link_irqsave }
+import storage_abi.exchange { AuthPage, STORE_RIGHT_READ, STORE_RIGHT_WRITE }
+import goliathd.authority { Authority }
+
+# The hooks of the modules reached through the capability table: one CPU,
+# never idle, with no device, network or page round.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    pass
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    pass
+
+pub fn object_round_serve(pid: u64, pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+    0
+
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    pass
+
+pub fn lapic_eoi()
+    pass
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# No call waits here, so none parks and none copies.
+pub fn sched_block()
+    pass
+
+pub fn uptr_still_mapped(addr: u64, len: u64, writes: bool) -> bool
+    false
+
+const MOUNT: StrView = "/store"
+const FILE: StrView = "/store/out"
+const SUBTREE: StrView = "/store/kept"
+const SERVICE: u32 = 40
+const OBJECT: u64 = 7                  # the exchanges' object: none is let go here
+const PARENT: u32 = 120
+const CHILD: u32 = 121
+const GRANDCHILD: u32 = 122
+const ALL: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
+
+var g_client_tables: [MAX_PROCS]CapTable
+var g_client_pages: [3]AuthPage
+
+# A process with a table, an exchange with the service, and its page.
+struct Client
+    table: *CapTable
+    page: *AuthPage
+
+[[test_helper]]
+fn client(slot: i32, pid: u32) -> Client
+    let table: *CapTable = cap_table_alloc(pid)
+    assert table != null, "a table"
+    let page: @&AuthPage = @&g_client_pages[slot]
+    store_link_add(slot, SERVICE, pid, OBJECT, page)
+    Client { table: table, page: page }
+
+# A parent, its child and the child's child, each with an exchange with one
+# service, and no capability yet.
+struct Family
+    parent: Client
+    child: Client
+    grandchild: Client
+
+impl Drop for Family
+    fn drop(self: @&Family)
+        cap_table_free(self.parent.table)
+        cap_table_free(self.child.table)
+        cap_table_free(self.grandchild.table)
+
+[[test_helper]]
+fn family() -> Family
+    cap_tables_irqsave(false)
+    store_link_irqsave(false)
+    cap_table_install(@g_client_tables[0])
+    link_rows_reset()
+    cap_watch_authority(store_link_authority_changed)
+    if served_table().mount_of(SERVICE).is_none()
+        assert served_table().add(SERVICE, MOUNT).is_ok(), "the service's mount"
+    Family { parent: client(0, PARENT), child: client(1, CHILD), grandchild: client(2, GRANDCHILD) }
+
+# A NAMESPACE capability over the whole tree in `table`.
+[[test_helper]]
+fn whole_tree(table: *CapTable, rights: u32) -> CapHandle
+    let h: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, rights, NS_ROOT_WHOLE)
+    assert cap_handle_is_valid(h), "inserted"
+    h
+
+# A copy of `h` for `to`.
+[[test_helper]]
+fn granted(from: *CapTable, h: CapHandle, to: *CapTable, rights: u32) -> CapHandle
+    let copy: CapHandle = cap_grant(from, h, to, rights)
+    assert cap_handle_is_valid(copy), "granted"
+    copy
+
+# What goliathd allows `client` at `path` by the page alone.
+fn may_at(client: @Client, path: StrView, rights: u32) -> bool
+    var auth = Authority.none()
+    auth.refresh(client.page)
+    auth.allows(path, rights)
+
+fn may(client: @Client, rights: u32) -> bool
+    may_at(client, FILE, rights)
+
+[[test]]
+fn test_store_link_a_grant_is_on_the_page_of_a_client_with_an_exchange() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    assert not may(@f.child, STORE_RIGHT_READ), "the child holds nothing"
+    granted(f.parent.table, mine, f.child.table, CAP_RIGHT_READ)
+    assert may(@f.child, STORE_RIGHT_READ), "it reads once granted"
+    assert not may(@f.child, STORE_RIGHT_WRITE), "with the rights it was given"
+    0
+
+[[test]]
+fn test_store_link_a_revoke_is_on_every_copy_holders_page() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    let childs: CapHandle = granted(f.parent.table, mine, f.child.table, ALL)
+    granted(f.child.table, childs, f.grandchild.table, CAP_RIGHT_WRITE)
+    assert may(@f.child, STORE_RIGHT_WRITE), "the child writes"
+    assert may(@f.grandchild, STORE_RIGHT_WRITE), "and its child"
+    assert cap_revoke(f.parent.table, mine), "the parent revokes"
+    assert not may(@f.child, STORE_RIGHT_WRITE), "the child's page lost it"
+    assert not may(@f.grandchild, STORE_RIGHT_WRITE), "and its child's"
+    0
+
+[[test]]
+fn test_store_link_a_revoke_leaves_what_the_client_still_holds() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    granted(f.parent.table, mine, f.child.table, ALL)
+    whole_tree(f.child.table, CAP_RIGHT_READ)
+    assert may(@f.child, STORE_RIGHT_WRITE), "the child writes"
+    assert cap_revoke(f.parent.table, mine), "the parent revokes"
+    assert may(@f.child, STORE_RIGHT_READ), "its own capability still reads"
+    assert not may(@f.child, STORE_RIGHT_WRITE), "and what was lent is gone"
+    0
+
+# What a client narrowed for itself is a capability of its own, which the
+# revoke of what it was narrowed from does not take: the page keeps that
+# subtree and loses the rest.
+[[test]]
+fn test_store_link_a_revoke_leaves_what_the_client_narrowed() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    let childs: CapHandle = granted(f.parent.table, mine, f.child.table, ALL)
+    assert cap_ns_narrow(CHILD, childs, SUBTREE, CAP_RIGHT_READ).is_ok(), "narrowed"
+    assert may(@f.child, STORE_RIGHT_WRITE), "the child writes the whole mount"
+    assert cap_revoke(f.parent.table, mine), "the parent revokes"
+    assert not may(@f.child, STORE_RIGHT_READ), "the page lost what was lent"
+    assert may_at(@f.child, SUBTREE, STORE_RIGHT_READ), "and keeps the subtree"
+    assert not may_at(@f.child, SUBTREE, STORE_RIGHT_WRITE), "to read only"
+    0
+
+[[test]]
+fn test_store_link_revoking_the_narrowed_copy_keeps_the_source() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    match cap_ns_narrow(PARENT, mine, FILE, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+        Ok(narrowed) =>
+            granted(f.parent.table, narrowed, f.child.table, CAP_RIGHT_WRITE)
+            assert may(@f.child, STORE_RIGHT_WRITE), "the child writes the file"
+            assert cap_revoke(f.parent.table, narrowed), "the parent revokes that"
+        Err(_) => assert false, "narrowed"
+    assert not may(@f.child, STORE_RIGHT_WRITE), "the child's page lost it"
+    assert may(@f.parent, STORE_RIGHT_WRITE), "the parent's own stays"
+    0
+
+[[test]]
+fn test_store_link_the_granters_exit_is_on_the_copy_holders_page() -> i32
+    let f: Family = family()
+    let childs: CapHandle = whole_tree(f.child.table, ALL)
+    granted(f.child.table, childs, f.grandchild.table, CAP_RIGHT_WRITE)
+    assert may(@f.grandchild, STORE_RIGHT_WRITE), "the grandchild writes"
+    assert cap_table_free(f.child.table) == 0, "the child exits"
+    assert not may(@f.grandchild, STORE_RIGHT_WRITE), "what it granted goes"
+    0
+
+[[test]]
+fn test_store_link_a_close_is_on_the_callers_page() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    assert may(@f.parent, STORE_RIGHT_WRITE), "the parent writes"
+    assert cap_close(f.parent.table, mine), "and closes its handle"
+    assert not may(@f.parent, STORE_RIGHT_WRITE), "the page lost it"
+    0
+
+# A page is written only for the process that lost something on it: every
+# other client would copy its page again for nothing.
+[[test]]
+fn test_store_link_a_bystanders_page_is_not_written() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    whole_tree(f.child.table, ALL)
+    let before: u64 = f.child.page.seq
+    assert cap_revoke(f.parent.table, mine), "the parent revokes its own"
+    assert f.child.page.seq == before, "the child's page is as it was"
+    let display: CapHandle = cap_table_insert(f.child.table, CAP_TYPE_DISPLAY, ALL, 0)
+    assert cap_close(f.child.table, display), "the child drops a display"
+    assert f.child.page.seq == before, "which is on no page"
+    0
+
+[[test]]
+fn test_cap_table_entry_reads_a_live_entry_and_no_other() -> i32
+    let f: Family = family()
+    let h: CapHandle = whole_tree(f.parent.table, CAP_RIGHT_READ)
+    match cap_table_entry(f.parent.table, h.index as i64)
+        Some(e) =>
+            assert e.cap_type == CAP_TYPE_NAMESPACE, "its type"
+            assert e.rights == CAP_RIGHT_READ, "its rights"
+            assert e.object_id == NS_ROOT_WHOLE, "its object"
+        None => assert false, "the entry is there"
+    assert cap_close(f.parent.table, h), "closed"
+    assert cap_table_entry(f.parent.table, h.index as i64).is_none(), "a free entry"
+    0
