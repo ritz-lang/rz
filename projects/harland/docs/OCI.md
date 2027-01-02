@@ -228,8 +228,10 @@ container (IH-D3, C12):
   all of 07777, setuid/setgid/sticky included. The table lives in the
   container rootfs as `/.lx-owners`, which the guest cannot see: a path
   whose last name is the table's is not there for it, in any directory, a
-  link cannot target it and an image may not ship it. It is snapshotted
-  and cloned with each layer (C9).
+  link cannot target it and an image may not ship it: a layer with a member
+  that names it, or a link to it, in any spelling is refused whole
+  (`lx/lib/reserved.ritz`). It is snapshotted and cloned with each layer
+  (C9).
 - The unpacker reports each tar entry's uid and gid (ustar fields and pax
   records), which seed the table, so an image's own ownership survives:
   `/etc/shadow` is `root:shadow 0640`.

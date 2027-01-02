@@ -1,0 +1,129 @@
+# The names lx keeps in an island's root for itself: neither an image layer
+# nor a root archive may bring one, make a directory of one or link to one.
+import ritzlib.fs { lstat, mkdir_all, path_join, remove_dir_all }
+import ritzlib.gvec { vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_write, sandbox_path }
+import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_tar }
+import squeeze.tar_fixture { TarBuilder }
+
+import lib.islandfs { IslandFs }
+import lib.owners { OwnerTable }
+import lib.rootfs { RootfsError, Unpacked, seed_owners, unpack_rootfs }
+
+const FILE: u8 = '0'
+const HARD_LINK: u8 = '1'
+const SYMLINK: u8 = '2'
+const DIR: u8 = '5'
+
+var g_seeded: OwnerTable
+
+# An archive of a plain file, then the one member asked for.
+fn archive(name: StrView, flag: u8, link: StrView) -> TarBuilder
+    var tar = TarBuilder.new()
+    tar.add("etc/plain", FILE, "", "plain")
+    tar.add(name, flag, link, "")
+    tar.end()
+    tar
+
+fn is_writer_refusal(got: Result<UnpackResult, UnpackError>) -> bool
+    match got
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Writer(_) => true
+                _ => false
+
+fn is_reserved(got: Result<Unpacked, RootfsError>) -> bool
+    match got
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Reserved(_) => true
+                _ => false
+
+# Whether a layer with this member is refused, and leaves nothing at `made`.
+[[test_helper]]
+fn layer_refused(name: StrView, flag: u8, link: StrView, made: StrView) -> bool
+    let root: String = sandbox_path("lx_sec_owner", "layer")
+    assert mkdir_all(root.as_view()).is_ok(), "the rootfs is made"
+    var fs: IslandFs = IslandFs.new(root.as_view(), vec_new<String>())
+    let tar: TarBuilder = archive(name, flag, link)
+    let refused: bool = is_writer_refusal(unpack_tar(tar.view(), @&fs, caps_default()))
+    let absent: bool = lstat(path_join(root.as_view(), made).as_view()).is_err()
+    assert remove_dir_all(root.as_view()).is_ok(), "the tree is removed"
+    refused and absent
+
+# Whether the root archive with this member is refused as it is unpacked
+# and as it seeds the owner table.
+[[test_helper]]
+fn root_refused(name: StrView, flag: u8, link: StrView) -> bool
+    let root: String = sandbox_path("lx_sec_owner", "root")
+    let tar: TarBuilder = archive(name, flag, link)
+    let unpacked: bool = is_reserved(unpack_rootfs(tar.view(), root.as_view()))
+    assert remove_dir_all(root.as_view()).is_ok(), "the tree is removed"
+    unpacked and seed_owners(tar.view(), @&g_seeded).is_err()
+
+[[test]]
+fn test_an_image_layer_may_not_bring_the_owner_table() -> i32
+    assert layer_refused(".lx-owners", FILE, "", ".lx-owners"), "the table"
+    assert layer_refused("./.lx-owners.new", FILE, "", ".lx-owners.new"), "its name when written"
+    0
+
+[[test]]
+fn test_an_image_layer_may_not_make_a_directory_of_the_owner_table() -> i32
+    assert layer_refused(".lx-owners/", DIR, "", ".lx-owners"), "named outright"
+    assert layer_refused(".lx-owners/x", FILE, "", ".lx-owners"), "made for a file below it"
+    0
+
+[[test]]
+fn test_an_image_layer_may_not_put_a_symlink_at_the_owner_table_or_to_it() -> i32
+    assert layer_refused(".lx-owners", SYMLINK, "etc/plain", ".lx-owners"), "at it"
+    assert layer_refused("peek", SYMLINK, ".lx-owners", "peek"), "to it"
+    assert layer_refused("peek", SYMLINK, "/.lx-owners/.", "peek"), "to it, through a dot"
+    0
+
+[[test]]
+fn test_an_image_layer_may_not_hard_link_at_the_owner_table_or_to_it() -> i32
+    assert layer_refused(".lx-owners", HARD_LINK, "etc/plain", ".lx-owners"), "at it"
+    let root: String = sandbox_path("lx_sec_owner", "hard")
+    assert mkdir_all(root.as_view()).is_ok(), "the rootfs is made"
+    let table: String = path_join(root.as_view(), ".lx-owners")
+    expect_write(table.as_view(), "LXOWNER1")
+    var fs: IslandFs = IslandFs.new(root.as_view(), vec_new<String>())
+    let tar: TarBuilder = archive("peek", HARD_LINK, ".lx-owners")
+    let refused: bool = is_writer_refusal(unpack_tar(tar.view(), @&fs, caps_default()))
+    assert remove_dir_all(root.as_view()).is_ok(), "the tree is removed"
+    assert refused, "to a table that is there"
+    0
+
+[[test]]
+fn test_an_image_layer_may_not_bring_a_parked_link() -> i32
+    let parked: StrView = "tmp/.lx-wb-00000000000000ab"
+    assert layer_refused(parked, FILE, "", parked), "a name lxk hides from the guest"
+    0
+
+[[test]]
+fn test_an_image_layer_may_bring_names_like_the_owner_tables() -> i32
+    let root: String = sandbox_path("lx_sec_owner", "like")
+    assert mkdir_all(root.as_view()).is_ok(), "the rootfs is made"
+    var fs: IslandFs = IslandFs.new(root.as_view(), vec_new<String>())
+    let tar: TarBuilder = archive(".lx-owners2", SYMLINK, "/etc/lx-owners")
+    let unpacked: bool = unpack_tar(tar.view(), @&fs, caps_default()).is_ok()
+    assert remove_dir_all(root.as_view()).is_ok(), "the tree is removed"
+    assert unpacked, "another name is the image's own"
+    0
+
+[[test]]
+fn test_a_root_archive_may_not_name_the_owner_table_through_a_dot() -> i32
+    assert root_refused(".lx-owners/.", FILE, ""), "a file"
+    assert root_refused("peek", HARD_LINK, ".lx-owners/."), "a hard link's target"
+    assert root_refused("peek", SYMLINK, "/.lx-owners/"), "a symlink's target"
+    0
+
+[[test]]
+fn test_a_root_archive_may_not_make_a_directory_of_the_owner_table() -> i32
+    assert root_refused(".lx-owners/x", FILE, ""), "made for a file below it"
+    0
