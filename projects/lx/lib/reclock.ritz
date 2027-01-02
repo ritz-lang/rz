@@ -74,6 +74,19 @@ pub fn lock_range(base: u64, start: i64, len: i64) -> Option<(u64, u64)>
         return None
     Some(((first + len) as u64, first as u64))
 
+impl RecordLock
+    fn is_of(self: @RecordLock, file: u64, owner: i64) -> bool
+        self.file == file and self.owner == owner
+
+    # Whether its owner's new `kind` lock on [lo, hi) takes it in.
+    fn merges(self: @RecordLock, lo: u64, hi: u64, kind: Option<LockKind>) -> bool
+        match kind
+            Some(k) => self.kind == k and self.start <= hi and lo <= self.end
+            None => false
+
+# The locks, each owner's on a file together and by their first byte, after
+# those of the owners that came to the file before it: Linux's order, which
+# says which of several conflicts F_GETLK names.
 pub struct RecordLocks
     rows: [RECLOCK_CAP]RecordLock
     count: i64
@@ -97,6 +110,10 @@ impl RecordLocks
                 if kind == LockKind.Write or row.kind == LockKind.Write
                     return Some(row)
         None
+
+    # The first lock that keeps `asked` from being taken, or None.
+    pub fn in_way_of(self: @RecordLocks, asked: @RecordLock) -> Option<RecordLock>
+        self.conflict(asked.file, asked.owner, asked.start, asked.end, asked.kind)
 
     # F_SETLK with F_RDLCK or F_WRLCK.
     pub fn lock(
@@ -136,35 +153,47 @@ impl RecordLocks
     fn replace(
         self: @&RecordLocks, file: u64, owner: i64, start: u64, end: u64, kind: Option<LockKind>,
     ) -> Result<(), RecError>
-        var next: RecordLocks = RecordLocks.empty()
         var lo: u64 = start
         var hi: u64 = end
         for i in 0..self.count
             let row: RecordLock = self.rows[i]
-            let same_kind: bool = match kind
-                Some(k) => row.kind == k
-                None => false
-            if row.file != file or row.owner != owner
-                next.push(row)?
-            else if same_kind and row.start <= hi and lo <= row.end
+            if row.is_of(file, owner) and row.merges(lo, hi, kind)
                 lo = if row.start < lo then row.start else lo
                 hi = if row.end > hi then row.end else hi
-            else if not overlaps(@row, start, end)
+        var added: Option<RecordLock> = match kind
+            Some(k) => Some(RecordLock { file: file, owner: owner, start: lo, end: hi, kind: k })
+            None => None
+        var next: RecordLocks = RecordLocks.empty()
+        var among_own: bool = false
+        for i in 0..self.count
+            let row: RecordLock = self.rows[i]
+            if not row.is_of(file, owner)
+                if among_own
+                    next.push_once(@&added)?
                 next.push(row)?
-            else
-                if row.start < start
-                    var below: RecordLock = row
-                    below.end = start
-                    next.push(below)?
-                if row.end > end
-                    var above: RecordLock = row
-                    above.start = end
-                    next.push(above)?
-        match kind
-            Some(k) => next.push(RecordLock { file: file, owner: owner, start: lo, end: hi, kind: k })?
-            None => pass
+                continue
+            among_own = true
+            if row.merges(lo, hi, kind)
+                continue
+            if row.start < start
+                var below: RecordLock = row
+                below.end = if row.end < start then row.end else start
+                next.push(below)?
+            if row.end > end
+                var above: RecordLock = row
+                above.start = if row.start > end then row.start else end
+                next.push_once(@&added)?
+                next.push(above)?
+        next.push_once(@&added)?
         *self = next
         Ok(())
+
+    fn push_once(self: @&RecordLocks, row: @&Option<RecordLock>) -> Result<(), RecError>
+        match *row
+            Some(held) =>
+                *row = None
+                self.push(held)
+            None => Ok(())
 
     fn push(self: @&RecordLocks, row: RecordLock) -> Result<(), RecError>
         if self.count >= RECLOCK_CAP
