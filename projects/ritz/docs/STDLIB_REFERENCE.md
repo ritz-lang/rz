@@ -207,6 +207,8 @@ itself.
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
     - [byte_reader](#byte_reader) - Read fields off the front of a byte run, each checked
     - [snapshot](#snapshot) - Tagged state snapshot: header, records and fields
+    - [snapshot_record](#snapshot_record) - Records of a snapshot, by a table of their fields
+    - [snapshot_schema](#snapshot_schema) - Whether one build can read another's snapshot
     - [base64](#base64) - RFC 4648 base64, standard and URL-safe
     - [hex](#hex) - Hexadecimal encode and decode
     - [testlib](#testlib) - Test helpers: files, fixtures, captured runs
@@ -9064,6 +9066,55 @@ fn main() -> i32
         Ok(_) => if slots[0].num == 7 then 0 else 1
         Err(_) => 1
 ```
+
+---
+
+### snapshot_record
+
+**Module**: `ritzlib.snapshot_record`
+
+A record type of a `ritzlib.snapshot` as one table, a `RecordSpec`: its
+`tag`, its `name`, its `fields` by name (the field with tag `t` is
+`fields[t - 1]`), which of them it `needs` (a bit each), and whether the
+record is `required`. Readers decode by it, and `ritzlib.snapshot_schema`
+describes it to another build. A new field goes at the end of the table, with
+a default where it is read.
+
+`Fields` holds the `MAX_FIELDS` (64) slots of one record. It is large: declare
+it once and `load` each record into it.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `leading` | `fn(n: i64) -> u64` | A `needs` of the first `n` tags, `n` below `MAX_FIELDS` |
+| `need` | `fn(tag: i64) -> u64` | A `needs` of one tag, 1 to `MAX_FIELDS` |
+| `needs_tag` | `fn(needs: u64, tag: i64) -> bool` | Whether `needs` has `tag` |
+| `put_u64` | `fn(w: @&SnapWriter, tag: i64, value: u64) -> Result<(), SnapError>` | Write a number |
+| `put_flag` | `fn(w: @&SnapWriter, tag: i64, on: bool) -> Result<(), SnapError>` | Write a bool as 0 or 1 |
+| `put_opt` | `fn(w: @&SnapWriter, tag: u16, value: Option<u64>) -> Result<(), SnapError>` | Write a number, or nothing for `None` |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Fields.load` | `fn(self: @&Fields, body: [u8], record: @RecordSpec) -> Result<(), SnapError>` | Read `body`. `Missing` names a needed field it lacks; `CapExceeded` past `MAX_FIELDS` fields |
+| `Fields.opt` | `fn(self: @Fields, tag: i64) -> Option<u64>` | A number, `None` when absent |
+| `Fields.num` | `fn(self: @Fields, tag: i64, default: u64) -> u64` | A number, or `default` |
+| `Fields.bytes` | `fn(self: @Fields, tag: i64, body: [u8]) -> Option<[u8]>` | Bytes out of `body`, `None` when absent or empty |
+
+---
+
+### snapshot_schema
+
+**Module**: `ritzlib.snapshot_schema`
+
+Whether a build can read the snapshot another build writes, asked before
+there is one. Each side describes its records with `schema_put` into a
+snapshot of `TAG_SCHEMA` records. A required record or field only one side has
+is refused by name; an optional one is skipped or defaulted.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `schema_put` | `fn(w: @&SnapWriter, spec: RecordSpec) -> Result<(), SnapError>` | Describe one record type. `CapExceeded` when its field names don't fit |
+| `schema_check` | `fn(live: [u8], own: [u8]) -> Result<SchemaMatch, SchemaRefusal>` | How a build described as `own` reads a state described as `live`: the fields `skipped` and `defaulted`. `Malformed`, `Unknown(item)` or `Missing(item)` |
+| `SchemaRefusal.describe` | `fn(self: @SchemaRefusal) -> String` | One line naming the record or field |
 
 ---
 

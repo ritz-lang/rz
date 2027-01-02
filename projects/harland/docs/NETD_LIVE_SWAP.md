@@ -263,9 +263,9 @@ never the path it was handed.
 **No migration chain (W6).** Compatibility comes from the tagged records: a new
 field is optional with a default, and becomes required only when a reader
 without it would be wrong. Each record type is a `RecordSpec`
-(`netstack/src/snap.ritz`): its tag, name, fields, which fields it needs, and
+(`ritzlib/snapshot_record.ritz`): its tag, name, fields, which fields it needs, and
 whether a reader may skip the record whole. The readers decode by it, and
-`netstack/src/schema.ritz` describes it, so the two cannot disagree. To add a
+`ritzlib/snapshot_schema.ritz` describes it, so the two cannot disagree. To add a
 field, add its name at the end of the record's table.
 
 Before Freeze, svcd asks the live netd for its schema (`Schema` on the control
