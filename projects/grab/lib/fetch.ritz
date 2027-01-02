@@ -9,8 +9,9 @@
 # platform's dial function (TLS over it for https), exchanges one message,
 # and either follows a Location on a fresh connection or returns the decoded
 # body. An https -> http redirect is refused unless --allow-downgrade names
-# it. An IP-literal
-# host is used as it is; a reg-name goes through the platform's host lookup
+# it. A redirect to another origin is followed without the -H credentials,
+# and refused when it would carry the request body there. An IP-literal host
+# is used as it is; a reg-name goes through the platform's host lookup
 # (dns.lookup), and the dial function is handed every address it found, IPv6
 # and IPv4, to choose among.
 
@@ -46,7 +47,7 @@ import lib.output { meter_enabled, render_progress }
 import lib.protocol {
     ContentRange, RangeError, RangeSpec, decode_content,
     describe_encoding_error, if_range_value, parse_content_range,
-    redirect_method, redirect_status, render_head,
+    redirect_method, redirect_status, render_head, same_origin,
 }
 import lib.request { Wire, build_request }
 import lib.resume { Plan, plan }
@@ -76,6 +77,7 @@ pub enum FetchError
     CertStore(String)              # --cacert or the system roots did not load
     Tls(TlsError)                  # the handshake or verification failed
     DowngradeRefused               # an https -> http redirect without the opt-in
+    BodyLeavesOrigin(String)       # a redirect would re-send the body to this other origin
 
 impl FetchError
     # One line for stderr.
@@ -156,6 +158,10 @@ impl FetchError
                 string_from(
                     "refusing to redirect from https to http (pass --allow-downgrade to permit it)"
                 )
+            BodyLeavesOrigin(target) =>
+                var out: String = string_new()
+                format_into(@&out, "refusing to send the request body on to '{target.as_view()}'")
+                out
 
     # The exit code this failure maps to. A read or connect cut short by
     # --max-time is TimedOut: a stream whose wait for its peer runs out
@@ -182,6 +188,7 @@ impl FetchError
             Tls(why) =>
                 if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
             DowngradeRefused => ExitCode.Protocol
+            BodyLeavesOrigin(_) => ExitCode.Protocol
 
 # Where to connect: every address and port the host has (never empty), the
 # host as the URL names it (the TLS server name), and whether the scheme is
@@ -206,15 +213,16 @@ pub enum Exchange
         content_disposition: Option<String>  # the header's value, if any
         retry_after: Option<String>          # the header's value, if any
 
-# The result of a whole fetch: the last response, the URL it came from, and
-# the continuation a -C download planned before the first request. The
-# headers grab acts on after a reply are lifted out here so the retry and
-# output code need not re-parse the head text.
+# The result of a whole fetch: the last response, the URL asked for, the URL
+# the response came from, and the continuation a -C download planned before
+# the first request. The headers grab acts on after a reply are lifted out
+# here so the retry and output code need not re-parse the head text.
 pub struct Fetched
     status: u16
     head: String
     body: Vec<u8>
-    final_url: Url
+    start_url: Url                 # the URL the fetch was given
+    final_url: Url                 # where the redirects ended
     content_type: Option<String>
     content_disposition: Option<String>
     retry_after: Option<String>
@@ -425,9 +433,10 @@ pub fn fetch<S: Stream>(
                     if_range = Some(if_range_text.as_view())
                 None => pass
         None => pass
-    var url: Url = start
+    var url: Url = start.clone()
     var method: Method = opts.request_method()
     var send_body: bool = has_body
+    var at_home: bool = true       # never true again after another origin chose a URL
     var redirects: i64 = 0
     loop
         let target: ResolvedAddr = resolve_host(@url, lookup)?
@@ -443,6 +452,7 @@ pub fn fetch<S: Stream>(
             has_body: send_body,
             range: range,
             if_range: if_range,
+            same_origin: at_home,
         }
         let result: Exchange = hop_exchange(stream, @target, @url, wire, opts)?
         match result
@@ -455,11 +465,15 @@ pub fn fetch<S: Stream>(
                     Err(_) => return Err(FetchError.BadRedirect(location))
                 if is_https(@url) and not is_https(@next) and not opts.allow_downgrade
                     return Err(FetchError.DowngradeRefused)
-                url = next
                 let after: Method = redirect_method(status, method)
                 if after.code() != method.code()
                     send_body = false
                 method = after
+                if not same_origin(@url, @next)
+                    if send_body
+                        return Err(FetchError.BodyLeavesOrigin(next.to_string()))
+                    at_home = false
+                url = next
             Exchange.Reply { status, head, body, content_type, content_disposition, retry_after } =>
                 if opts.fail_on_status and status >= 400
                     return Err(FetchError.HttpStatus(status))
@@ -468,6 +482,7 @@ pub fn fetch<S: Stream>(
                     status: status,
                     head: head,
                     body: body,
+                    start_url: start,
                     final_url: url,
                     content_type: content_type,
                     content_disposition: content_disposition,

@@ -2,9 +2,9 @@
 #
 # A plan names the output file and the offset the next request starts at; the
 # offset is the local file's current size, so a re-run fetches only what is
-# missing. Writing the reply appends those bytes at that offset, and a server
-# that answered a range request with the whole body replaces the file from
-# zero instead of appending a second copy.
+# missing. Writing a 206 appends those bytes at that offset, and a 200, the
+# whole body, replaces the file from zero instead of appending a second copy.
+# Any other reply is not the file, so it leaves the file as it was.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, SEEK_SET, fd_open, O_WRONLY, O_CREAT }
@@ -15,6 +15,9 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.url { Url }
 
+import http.types { STATUS_OK, STATUS_PARTIAL_CONTENT }
+
+import lib.exit { ExitCode }
 import lib.options { ContinueAt, Options, BodyKind }
 import lib.output { Destination, destination }
 
@@ -27,19 +30,50 @@ pub struct Plan
     mtime: Option<i64>
 
 impl Plan
-    # Put `body` where this plan says. The missing bytes are written at
-    # `offset` (the file is cut back to that point, so a stale tail after an
-    # explicit -C N cannot survive); when the server ignored the range
-    # (`ignored`), or nothing was downloaded yet, the whole body replaces the
-    # file atomically.
-    pub fn write(self: @Plan, body: [u8], ignored: bool) -> Result<(), Errno>
-        if ignored or self.offset == 0
-            return write_atomic(self.path.as_view(), body)
+    # Put the `body` of a reply with `status` where this plan says. The
+    # missing bytes of a 206 are written at `offset` (the file is cut back to
+    # that point, so a stale tail after an explicit -C N cannot survive); a
+    # 200, or a 206 when nothing was downloaded yet, replaces the file
+    # atomically. NotTheFile for any other status, with nothing written.
+    pub fn write(self: @Plan, status: u16, body: [u8]) -> Result<(), ContinueError>
+        let whole: bool = status as i32 == STATUS_OK
+        if not whole and status as i32 != STATUS_PARTIAL_CONTENT
+            return Err(ContinueError.NotTheFile(status))
+        let done: Result<(), Errno> = if whole or self.offset == 0
+            write_atomic(self.path.as_view(), body)
+        else
+            self.append(body)
+        match done
+            Ok(_) => Ok(())
+            Err(why) => Err(ContinueError.Io(why))
+
+    fn append(self: @Plan, body: [u8]) -> Result<(), Errno>
         var out: Fd = fd_open(self.path.as_view(), O_WRONLY | O_CREAT, 420)?
         out.truncate(self.offset)?
         out.seek(self.offset, SEEK_SET)?
         out.write_all(body)?
         out.close()
+
+# Why a reply did not continue the file.
+pub enum ContinueError
+    NotTheFile(u16)           # the reply's status: its body is not the file's bytes
+    Io(Errno)                 # the local file could not be written
+
+impl ContinueError
+    # One line for stderr.
+    pub fn describe(self: @ContinueError) -> String
+        var out: String = string_new()
+        match self
+            NotTheFile(status) =>
+                format_into(@&out, "HTTP status {status}: nothing to continue the file with")
+            Io(why) => format_into(@&out, "the body could not be written: {why.message()}")
+        out
+
+    # The exit code this failure maps to.
+    pub fn exit_code(self: @ContinueError) -> ExitCode
+        match self
+            NotTheFile(_) => ExitCode.HttpStatus
+            Io(_) => ExitCode.Write
 
 # Why a continuation could not be planned.
 pub enum PlanError
@@ -91,9 +125,10 @@ fn existing(path: String, explicit: Option<i64>) -> Result<Plan, PlanError>
 # The file -o names, or the name -O derives from `url`. A continuation runs
 # before any response, so there is no Content-Disposition to name the file.
 fn output_path(opts: @Options, url: @Url) -> Result<String, PlanError>
-    match destination(opts, url, None)
+    match destination(opts, url, url, None)
         Ok(place) =>
             match place
                 Destination.File(path) => Ok(path)
+                Destination.NewFile(path) => Ok(path)
                 Destination.Stdout => Err(PlanError.NoFileName)
         Err(_) => Err(PlanError.NoFileName)

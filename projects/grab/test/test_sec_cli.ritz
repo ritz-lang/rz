@@ -1,0 +1,420 @@
+# test/test_sec_cli.ritz - what a hostile or careless server cannot make grab
+# do: carry a credential or a body to another origin, replace a file the user
+# never named, or spoil a partial download.
+#
+# The peers are scripted streams behind the dial function, so no socket is
+# opened. Each file test runs in a scratch directory of its own, because -O
+# writes to the working directory.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { chdir, discard_tree, mkdir, path_exists, path_join, symlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_read, expect_write, sandbox_path }
+
+import dns.lookup { LookupError }
+import http.stream { Stream, StreamError }
+
+import lib.cli { run }
+import lib.dial { Endpoint }
+import lib.exit { ExitCode }
+import lib.fetch { fetch }
+import lib.options { Options, parse_options }
+
+# The host every test's URL names. Any other address is the second host.
+const FIRST_HOST: StrView = "192.0.2.7"
+
+# A request for this path is mirrored whatever else the peer would answer.
+const MIRROR_TARGET: StrView = " /mirror HTTP/1.1"
+
+# What the user's file holds before grab runs.
+const KEPT: StrView = "the user's own bytes\n"
+
+# What a peer's 200 puts in the body.
+const SENT: StrView = "from the peer"
+
+# Where the redirects lead.
+const SECOND_HOST: StrView = "http://198.51.100.9/"
+const SECOND_HOST_MAKEFILE: StrView = "http://198.51.100.9/Makefile"
+const FIRST_HOST_MIRROR: StrView = "http://192.0.2.7/mirror"
+const OWN_MIRROR: StrView = "/mirror"
+
+const ERROR_PAGE: StrView = "HTTP/1.1 503 Busy\r\nContent-Length: 11\r\n\r\ntry later.\n"
+
+# ============================================================================
+# The peers
+# ============================================================================
+
+fn redirect(status: i64, location: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "HTTP/1.1 {status} Moved\r\nLocation: {location}\r\n")
+    out.push_str("Content-Length: 0\r\n\r\n")
+    out
+
+# A 200 with SENT as its body, and `name` as its Content-Disposition file
+# name unless that is empty.
+fn file_reply(name: StrView) -> String
+    let length: i64 = SENT.len
+    var out: String = string_new()
+    format_into(@&out, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n")
+    if not name.is_empty()
+        format_into(@&out, "Content-Disposition: attachment; filename=\"{name}\"\r\n")
+    format_into(@&out, "\r\n{SENT}")
+    out
+
+# One scripted connection: `reply`, or the request it received as the body of
+# a 200 when `reply` is empty or the request is for the mirror path.
+struct PeerStream
+    reply: String
+    received: Vec<u8>
+    answer: String              # empty until the first read
+    pos: i64
+
+impl PeerStream
+    fn build_answer(self: @&PeerStream)
+        let request: StrView = self.received.as_view()
+        if self.reply.is_empty() or request.contains(MIRROR_TARGET)
+            let length: i64 = request.len
+            format_into(@&self.answer, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n")
+            self.answer.push_str(request)
+        else
+            self.answer.push_str(self.reply.as_view())
+
+impl Stream for PeerStream
+    async fn read(self: @&PeerStream, buf: [u8]) -> Result<i64, StreamError>
+        if self.answer.is_empty()
+            self.build_answer()
+        let bytes: [u8] = self.answer.as_view().as_bytes()
+        let left: i64 = bytes.len - self.pos
+        let room: i64 = if buf.len < left then buf.len else left
+        for i in 0..room
+            buf[i] = bytes[self.pos + i]
+        self.pos += room
+        Ok(room)
+
+    async fn write_all(self: @&PeerStream, data: [u8]) -> Result<(), StreamError>
+        self.received.push_span(data)
+        Ok(())
+
+fn peer(reply: String) -> PeerStream
+    PeerStream { reply: reply, received: vec_new<u8>(), answer: string_new(), pos: 0 }
+
+# A connection that answers `first` on the first host and `second` on any
+# other.
+fn peer_at(at: @Endpoint, first: String, second: String) -> Result<PeerStream, StreamError>
+    let home: SocketAddr = SocketAddr.new(IpAddr.parse(FIRST_HOST).unwrap(), 80)
+    if at.addrs[0].equals(@home) then Ok(peer(first)) else Ok(peer(second))
+
+fn dial_redirect_to_mirror(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(302, SECOND_HOST), string_new())
+
+fn dial_307_to_mirror(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(307, SECOND_HOST), string_new())
+
+fn dial_there_and_back(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(302, SECOND_HOST), redirect(302, FIRST_HOST_MIRROR))
+
+fn dial_there_and_on(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(302, SECOND_HOST), redirect(302, OWN_MIRROR))
+
+fn dial_own_mirror(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(302, OWN_MIRROR), string_new())
+
+fn dial_own_mirror_307(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(307, OWN_MIRROR), string_new())
+
+fn dial_plain(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(file_reply("")))
+
+fn dial_named_header(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(file_reply("Makefile")))
+
+fn dial_typed_name_header(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(file_reply("data.bin")))
+
+fn dial_named_redirect(at: @Endpoint) -> Result<PeerStream, StreamError>
+    peer_at(at, redirect(302, SECOND_HOST_MAKEFILE), file_reply(""))
+
+fn dial_error_page(at: @Endpoint) -> Result<PeerStream, StreamError>
+    Ok(peer(string_from(ERROR_PAGE)))
+
+# Every URL here names an IP literal, so no name is ever looked up.
+fn lookup_none(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    Err(LookupError.NotFound)
+
+# ============================================================================
+# Running grab
+# ============================================================================
+
+# The body of the final reply to `args` (options and URL, no program name):
+# from a mirror, the last request grab sent.
+[[test_helper]]
+fn body_of(
+    args: [StrView], dial: fn(@Endpoint) -> Result<PeerStream, StreamError>
+) -> String
+    let opts: Options = match parse_options(args)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "the arguments parse"
+            return string_new()
+    match fetch<PeerStream>(opts.url, @opts, dial, lookup_none)
+        Ok(fetched) => String.from(fetched.body.as_view())
+        Err(why) =>
+            eprint("{why.describe().as_view()}\n")
+            assert false, "the fetch succeeds"
+            string_new()
+
+# grab's exit code for `args`, the program name first.
+fn exit_of(args: [StrView], dial: fn(@Endpoint) -> Result<PeerStream, StreamError>) -> i32
+    let code: ExitCode = run<PeerStream>(args, dial, lookup_none)
+    code.code()
+
+# A new scratch directory holding `name` with KEPT in it, made the working
+# directory.
+[[test_helper]]
+fn enter_with(prefix: StrView, name: StrView) -> String
+    let dir: String = sandbox_path(prefix, ".d")
+    discard_tree(dir.as_view())
+    assert mkdir(dir.as_view(), 448).is_ok(), "the scratch directory is made"
+    assert chdir(dir.as_view()).is_ok(), "the scratch directory is entered"
+    expect_write(name, KEPT)
+    dir
+
+# What `name` holds after the run. The scratch directory is removed.
+[[test_helper]]
+fn left_in(dir: @String, name: StrView) -> String
+    let path: String = path_join(dir.as_view(), name)
+    let text: String = expect_read(path.as_view())
+    discard_tree(dir.as_view())
+    text
+
+# ============================================================================
+# Credentials across a redirect
+# ============================================================================
+
+# -H 'Authorization: ...' and a 302 to another host.
+[[test]]
+fn test_fetch_refuses_to_send_authorization_to_another_host() -> i32
+    let args: []StrView = ["-s", "-H", "Authorization: Bearer s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert seen.contains("GET / HTTP/1.1"), "the second host mirrors the request"
+    assert not seen.contains("s3cret"), "the second host never sees the credential"
+    0
+
+# -H 'Cookie: ...' and a 302 to another host.
+[[test]]
+fn test_fetch_refuses_to_send_a_cookie_to_another_host() -> i32
+    let args: []StrView = ["-s", "-H", "Cookie: sid=s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert seen.contains("GET / HTTP/1.1"), "the second host mirrors the request"
+    assert not seen.contains("s3cret"), "the second host never sees the cookie"
+    0
+
+# -H 'proxy-authorization: ...', in another case, and a 302 to another host.
+[[test]]
+fn test_fetch_refuses_to_send_proxy_authorization_to_another_host() -> i32
+    let args: []StrView = ["-s", "-H", "proxy-authorization: Basic s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert seen.contains("GET / HTTP/1.1"), "the second host mirrors the request"
+    assert not seen.contains("s3cret"), "the second host never sees the credential"
+    0
+
+# -H 'Host: ...' and a 302 to another host.
+[[test]]
+fn test_fetch_refuses_to_send_a_custom_host_to_another_host() -> i32
+    let args: []StrView = ["-s", "-H", "Host: inside.test", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert not seen.contains("inside.test"), "the typed Host stays with the first host"
+    assert seen.contains("Host: 198.51.100.9\r\n"), "the second host is asked by its own name"
+    0
+
+# The second host redirects back to a path it chose on the first.
+[[test]]
+fn test_fetch_refuses_to_send_a_credential_to_a_path_another_host_chose() -> i32
+    let args: []StrView = ["-s", "-H", "Authorization: Bearer s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_there_and_back)
+    assert seen.contains("GET /mirror HTTP/1.1"), "the redirect back is followed"
+    assert not seen.contains("s3cret"), "the credential does not come back"
+    0
+
+# The second host redirects to itself, a hop within one origin.
+[[test]]
+fn test_fetch_refuses_to_send_a_credential_on_another_hosts_own_redirect() -> i32
+    let args: []StrView = ["-s", "-H", "Authorization: Bearer s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_there_and_on)
+    assert seen.contains("GET /mirror HTTP/1.1"), "the second redirect is followed"
+    assert seen.contains("Host: 198.51.100.9\r\n"), "on the second host"
+    assert not seen.contains("s3cret"), "the second host never sees the credential"
+    0
+
+[[test]]
+fn test_fetch_keeps_every_field_on_a_redirect_within_one_origin() -> i32
+    let args: []StrView = [
+        "-s", "-H", "Authorization: Bearer s3cret", "-H", "Cookie: sid=1",
+        "-H", "Host: inside.test", "http://192.0.2.7/",
+    ]
+    let seen: String = body_of(@args, dial_own_mirror)
+    assert seen.contains("GET /mirror HTTP/1.1"), "the redirect is followed"
+    assert seen.contains("Authorization: Bearer s3cret\r\n"), "the credential"
+    assert seen.contains("Cookie: sid=1\r\n"), "the cookie"
+    assert seen.contains("Host: inside.test\r\n"), "the typed Host"
+    0
+
+[[test]]
+fn test_fetch_keeps_an_ordinary_field_on_a_redirect_to_another_host() -> i32
+    let args: []StrView = ["-s", "-H", "Accept-Language: fr", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert seen.contains("Accept-Language: fr\r\n"), "only the private fields stay behind"
+    0
+
+# ============================================================================
+# Bodies across a redirect
+# ============================================================================
+
+# --data and a 302 to another host.
+[[test]]
+fn test_fetch_refuses_to_send_a_posted_body_to_another_host() -> i32
+    let args: []StrView = ["-s", "--data", "pin=s3cret", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_redirect_to_mirror)
+    assert seen.contains(" / HTTP/1.1"), "the second host mirrors the request"
+    assert not seen.contains("s3cret"), "the second host never sees the posted body"
+    0
+
+# --data and a 307, which keeps the method and the body, to another host.
+[[test]]
+fn test_cli_refuses_a_307_that_moves_a_body_to_another_host() -> i32
+    let args: []StrView = [
+        "grab", "-s", "-o", "/dev/null", "--data", "pin=s3cret", "http://192.0.2.7/",
+    ]
+    assert exit_of(@args, dial_307_to_mirror) == 8, "the redirect is a protocol failure"
+    0
+
+# -X PUT keeps its method on a 302, so its body would move too.
+[[test]]
+fn test_cli_refuses_a_302_that_moves_a_put_body_to_another_host() -> i32
+    let args: []StrView = [
+        "grab", "-s", "-o", "/dev/null", "-X", "PUT", "--data", "pin=s3cret", "http://192.0.2.7/",
+    ]
+    assert exit_of(@args, dial_redirect_to_mirror) == 8, "the redirect is a protocol failure"
+    0
+
+[[test]]
+fn test_fetch_sends_the_body_again_on_a_307_within_one_origin() -> i32
+    let args: []StrView = ["-s", "--data", "pin=1234", "http://192.0.2.7/"]
+    let seen: String = body_of(@args, dial_own_mirror_307)
+    assert seen.contains("POST /mirror HTTP/1.1"), "307 keeps the method"
+    assert seen.contains("\r\n\r\npin=1234"), "and the body"
+    0
+
+# ============================================================================
+# The file -O and -J write
+# ============================================================================
+
+# -O and a reply whose Content-Disposition names a file the user already has.
+[[test]]
+fn test_cli_refuses_to_replace_a_file_the_header_names() -> i32
+    let dir: String = enter_with("grab_sec_header", "Makefile")
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_named_header)
+    assert left_in(@dir, "Makefile").eq(KEPT), "the user's Makefile is kept"
+    assert code == 23, "the body was not written"
+    0
+
+# -O and a redirect whose last path segment names a file the user already has.
+[[test]]
+fn test_cli_refuses_to_replace_a_file_a_redirect_names() -> i32
+    let dir: String = enter_with("grab_sec_redirect", "Makefile")
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_named_redirect)
+    assert left_in(@dir, "Makefile").eq(KEPT), "the user's Makefile is kept"
+    assert code == 23, "the body was not written"
+    0
+
+# -J and a header that names a file the user already has.
+[[test]]
+fn test_cli_refuses_to_replace_a_file_J_names() -> i32
+    let dir: String = enter_with("grab_sec_j", "Makefile")
+    let args: []StrView = ["grab", "-s", "-J", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_named_header)
+    assert left_in(@dir, "Makefile").eq(KEPT), "the user's Makefile is kept"
+    assert code == 23, "the body was not written"
+    0
+
+# -O and a header that names a symlink to a file that does not exist yet.
+[[test]]
+fn test_cli_refuses_to_write_through_a_link_the_header_names() -> i32
+    let dir: String = enter_with("grab_sec_link", "other")
+    assert symlink("target", "Makefile").is_ok(), "the link is made"
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_named_header)
+    let followed: bool = path_exists("target")
+    discard_tree(dir.as_view())
+    assert not followed, "nothing is created through the link"
+    assert code == 23, "the body was not written"
+    0
+
+[[test]]
+fn test_cli_creates_the_new_file_the_header_names() -> i32
+    let dir: String = enter_with("grab_sec_new", "other")
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_named_header)
+    assert left_in(@dir, "Makefile").eq(SENT), "a free name takes the body"
+    assert code == 0, "the run succeeds"
+    0
+
+[[test]]
+fn test_cli_replaces_the_file_the_typed_url_names() -> i32
+    let dir: String = enter_with("grab_sec_typed", "data.bin")
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_plain)
+    assert left_in(@dir, "data.bin").eq(SENT), "the user typed that name"
+    assert code == 0, "the run succeeds"
+    0
+
+[[test]]
+fn test_cli_replaces_the_typed_name_when_the_header_repeats_it() -> i32
+    let dir: String = enter_with("grab_sec_repeat", "data.bin")
+    let args: []StrView = ["grab", "-s", "-O", "http://192.0.2.7/data.bin"]
+    let code: i32 = exit_of(@args, dial_typed_name_header)
+    assert left_in(@dir, "data.bin").eq(SENT), "the user typed that name too"
+    assert code == 0, "the run succeeds"
+    0
+
+# ============================================================================
+# The file -C continues
+# ============================================================================
+
+# -C - and a 503 whose body is an error page, without --fail.
+[[test]]
+fn test_cli_refuses_to_append_an_error_page_to_a_resumed_file() -> i32
+    let dir: String = enter_with("grab_sec_resume", "part.bin")
+    let args: []StrView = ["grab", "-s", "-C", "-", "-o", "part.bin", "http://192.0.2.7/part.bin"]
+    let code: i32 = exit_of(@args, dial_error_page)
+    assert left_in(@dir, "part.bin").eq(KEPT), "the partial file is as it was"
+    assert code == 22, "the status is the failure"
+    0
+
+# -C 4 and a 503: the bytes past the offset are good until new ones arrive.
+[[test]]
+fn test_cli_refuses_to_cut_a_resumed_file_back_for_an_error_page() -> i32
+    let dir: String = enter_with("grab_sec_offset", "part.bin")
+    let args: []StrView = ["grab", "-s", "-C", "4", "-o", "part.bin", "http://192.0.2.7/part.bin"]
+    let code: i32 = exit_of(@args, dial_error_page)
+    assert left_in(@dir, "part.bin").eq(KEPT), "the partial file is as it was"
+    assert code == 22, "the status is the failure"
+    0
+
+# -C - before any byte was downloaded, and a 503.
+[[test]]
+fn test_cli_refuses_to_start_a_download_with_an_error_page() -> i32
+    let dir: String = enter_with("grab_sec_fresh", "other")
+    let args: []StrView = ["grab", "-s", "-C", "-", "-o", "part.bin", "http://192.0.2.7/part.bin"]
+    let code: i32 = exit_of(@args, dial_error_page)
+    let created: bool = path_exists("part.bin")
+    discard_tree(dir.as_view())
+    assert not created, "no file is made from the error page"
+    assert code == 22, "the status is the failure"
+    0
