@@ -1,56 +1,46 @@
 # mode=login: the text console's login (projects/harland/docs/USERS.md,
-# part 2). authd runs under a svcd of its own (src/init_logins.ritz),
-# serving logins on its name, `authd` (authd lib/callers.ritz), and starting
-# each session in a job under `users`; /bin/login holds CONNECT on that name
+# part 2). authd, a service of svcd's, serves logins on its name, `authd`
+# (authd lib/callers.ritz), and starts each session in a job under `users`;
+# /bin/login holds CONNECT on that name
 # alone, on the console, and nothing for the seat's. authd also asks here for
 # the password an elevation takes, holding the console while it does (authd
 # lib/console_elevation.ritz). login returns once its session has ended and
 # init starts it again, on svcd's backoff and budget when it fails. All of
 # them share init's console as their stdio.
 
-import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT }
+import ritzlib.cap { CAP_RIGHT_CONNECT }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.instant { Instant }
-import ritzlib.job { Job }
-import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import init_caps { INIT_ROOT_JOB_HANDLE }
 import init_lent { LentCap }
-import init_logins { LoginPlace, LoginsSvcd }
-import init_modes { stay_alive }
-import login_jobs { LoginJobs }
+import init_svcd { SvcdKeeper }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import lib.callers { AUTHD_SERVICE }
 
 const LOGIN_PATH: StrView = "/bin/login"
 
-# Start authd's svcd and serve logins on the console; never returns.
-pub fn login_mode(shared: @Option<LoginJobs>) -> i32
-    let jobs: LoginJobs = match *shared
-        Some(j) => j
-        None => return stay_alive()
+# Serve logins on the console, keeping `svcd` running; never returns.
+pub fn login_mode(svcd: @&SvcdKeeper) -> i32
     # Each login is started holding a copy of this, so init keeps it.
     let connect: LentCap = match LentCap.service(AUTHD_SERVICE, CAP_RIGHT_CONNECT)
         Ok(c) => c
         Err(e) =>
             print("[init] no capability for {AUTHD_SERVICE} (errno {e.code()})\n")
-            return stay_alive()
-    let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
-    var logins: LoginsSvcd = LoginsSvcd.start(root, jobs, LoginPlace.Console)
-    run_logins(@connect, @&logins)
-    stay_alive()
+            return svcd.tend_forever()
+    run_logins(@connect, svcd)
+    svcd.tend_forever()
 
-# Run /bin/login on the console, again each time it returns, keeping authd's
-# svcd running beside it. A login that ends its session exits 0 and is
+# Run /bin/login on the console, again each time it returns, keeping svcd
+# running beside it. A login that ends its session exits 0 and is
 # started again at once; one that fails, as each does while no authd
 # answers, is restarted on svcd's backoff, until the budget is spent.
-fn run_logins(login: @LentCap, logins: @&LoginsSvcd)
+fn run_logins(login: @LentCap, svcd: @&SvcdKeeper)
     let clock: Instant = Instant.now()
     var restarts: Restarts = restarts_new()
     loop
-        let code: i32 = match run_login(login, logins)
+        let code: i32 = match run_login(login, svcd)
             Ok(c) => c
             Err(e) =>
                 print("[init] login did not run (errno {e.code()})\n")
@@ -59,17 +49,17 @@ fn run_logins(login: @LentCap, logins: @&LoginsSvcd)
             continue
         print("[init] login exited {code}\n")
         match restarts.on_crash(clock.elapsed().as_millis())
-            RestartAfter(ms) => logins.tend_for(ms)
+            RestartAfter(ms) => svcd.tend_for(ms)
             Failed =>
                 print("[init] login failed five times in ten minutes; giving up\n")
                 return
 
 # Start /bin/login holding only CONNECT on authd's login name, and tend
-# authd's svcd until it exits: its exit code.
-fn run_login(login: @LentCap, logins: @&LoginsSvcd) -> Result<i32, Errno>
+# svcd until it exits: its exit code.
+fn run_login(login: @LentCap, svcd: @&SvcdKeeper) -> Result<i32, Errno>
     let args: [1]StrView = [LOGIN_PATH]
     var cmd: Command = command(LOGIN_PATH, @args)
     cmd.exact_caps()
     login.seed_into(@&cmd)?
     var child: Child = cmd.spawn()?
-    logins.tend_until_exit(@&child)
+    svcd.tend_until_exit(@&child)

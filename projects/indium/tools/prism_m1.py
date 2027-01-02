@@ -355,6 +355,9 @@ trusted prompt: STRANGER, TRUST and, across a reboot, BOOT, OTHER and LOCAL.
 `elevate` boots to the first prompt (READY to JOB) and then, with
 /bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
 
+  SWAP    `sleep 7001` has authd swapped under the session, as in `watch`:
+          all that follows is asked of an authd that never logged it in.
+  LOCK    the session locks and unlocks, as in `watch`.
   PLAIN   a command typed at the shell holds no POWER, and the kernel
           refuses its poweroff EPERM.
   PROMPT  `sudo --power -- elevate-probe holds`: prism-prompt is on
@@ -3839,6 +3842,11 @@ def _raise_prompt(state: Watch, qmp: fbcon_screen.Qmp, since: int) -> int | None
     return conn
 
 
+def _elevate_swapped(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """SWAP and LOCK."""
+    return _swap_authd(state, qmp, "swap") and _lock(state, qmp)
+
+
 def _elevate_plain(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if _run(state, qmp, HOLDS_COMMAND, HOLDS_NONE, CHILD_NONE) is None:
         return False
@@ -4061,8 +4069,8 @@ def elevate(args: argparse.Namespace) -> int:
     qemu = state.qemu
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        for leg in (_to_prompt, _elevate_plain, _elevate_once, _elevate_lease, _elevate_refused,
-                    _elevate_cover, _elevate_log, _elevate_phrase, _elevate_poweroff):
+        for leg in (_to_prompt, _elevate_swapped, _elevate_plain, _elevate_once, _elevate_lease,
+                    _elevate_refused, _elevate_cover, _elevate_log, _elevate_phrase, _elevate_poweroff):
             if not leg(state, qmp):
                 return EXIT_FAIL
         print("PASS: sudo in the terminal ran a command with a capability the user granted at the "

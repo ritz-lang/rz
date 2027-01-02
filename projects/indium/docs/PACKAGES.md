@@ -632,9 +632,8 @@ uninstall of a service that a service which stays names in `requires` or
 and the manifest that counts is the one svcd reads: this machine's own, where
 it has one. `sshd` has no rule of its own, so a package that replaced it gives
 the image's back, and one that added all of it can go: `authd` still logs users
-in on the machine. Losing its program is refused for `authd` as well, whose
-manifest is in `/etc/logins`; and a package that added that manifest, where the
-image had none, is never uninstalled, since nobody could log in after it.
+in on the machine. A package that added `authd`'s manifest, where the image had
+none, is never uninstalled, since nobody could log in after it.
 
 ### 5.5 The name `rz install`
 

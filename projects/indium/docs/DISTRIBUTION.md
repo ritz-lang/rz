@@ -821,7 +821,8 @@ What `projects/indium/src` holds, and why (the move is done:
 | `indium_setup.ritz`, `setup_*.ritz`, `init_setup.ritz` | first-boot setup and init's call to it (`docs/FIRST_BOOT.md`) |
 | `init.ritz` | PID 1: reads its mode and runs the Tier-1 suite when there is none |
 | `boot_mode.ritz` | the mode, read from the command line's words after `--` (section 7.4); `test/test_boot_mode.ritz` is its host test |
-| `init_modes.ritz`, `init_split.ritz`, `init_login.ritz` | what each mode starts: rzsh, the Prism sessions, prismd, svcd, the console login |
+| `init_modes.ritz`, `init_split.ritz`, `init_login.ritz` | what each mode starts: rzsh, the Prism sessions, prismd, the console login |
+| `init_svcd.ritz` | svcd beside every mode: starts it, and again when it ends |
 | `input_check.ritz` | the suite's read of the queued input events, which needs init's bootstrap INPUT capability: no other program holds it |
 
 A follow-on that shortens "adding an app" further: a Harland `[[bin]]` is

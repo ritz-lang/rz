@@ -209,13 +209,18 @@ NOT_IN_VIEW = "Operation not permitted"
 # must and must not say of it. A swap or a rollback's authd takes up the one
 # session that runs; an aborted one never starts to.
 TOOK_UP = r"authd: took up the kept run state: 1 sessions, 0 dropped, 0 watched"
-SWAPPED = r"\[svcd\] swapped authd pid \d+ for pid \d+ by overlap"
+SWAPPED = r"passed: (swap|rollback) of authd .*pid \d+ has the names, pid \d+ "
 SWAP_STEPS = {
     "swap": (7001, [SWAPPED, r"authd: drained", TOOK_UP], []),
     "unhealthy": (7002, [r"the unhealthy build stands by", r"aborted: the new build"],
                   [SWAPPED, r"authd: drained", TOOK_UP, r"FAIL"]),
     "rollback": (7003, [SWAPPED, r"authd: drained", TOOK_UP], []),
 }
+# What the console says as init starts a killed svcd again, in order, and the
+# next authd finds the session.
+CRASHED = re.compile(rb"\[init\] svcd exited .*\[init\] restarting svcd in \d+ ms"
+                     rb".*\[init\] svcd started .*" + TOOK_UP.encode(), re.DOTALL)
+SVCD_CRASH_S = 7004
 # The last job that held a home's key has ended.
 WIPED = re.compile(rb"\[keys\] job \d+ ended: 1 home key\(s\) wiped of 1 held")
 # What authd shows while an elevation waits for its password, and what the
@@ -316,8 +321,8 @@ def _printed(out: bytes | None) -> list[str] | None:
     lines = [ln.strip() for ln in text.split("\n")[1:]]
     if lines and is_prompt_line(lines[-1]):
         lines = lines[:-1]
-    # The logins' svcd shares the console: it says when a swap's watch passed.
-    # So does the kernel, which notes a slow disk in the middle of a command.
+    # The kernel shares the console, and notes a slow disk in the middle of a
+    # command; so does svcd in a boot that has its log there.
     return [ln for ln in lines
             if ln and not ln.startswith("[svcd] ") and not DISK_SLOW.fullmatch(ln)]
 
@@ -604,7 +609,7 @@ class Session:
         self.run_line(f"echo forged > {STORE}/accounts.new",
                       lambda p: p == [f"rzsh: cannot create {STORE}/accounts.new"],
                       "refused, a session makes no file there")
-        self.run_line("cat /etc/logins/authd.toml", lambda p: 'name = "authd"' in p,
+        self.run_line("cat /etc/services/authd.toml", lambda p: 'name = "authd"' in p,
                       "the rest of /etc is readable")
 
         env = f"/home/{self.user} {self.user} {self.user} /bin/rzsh"
@@ -789,7 +794,7 @@ class Session:
         to one that never says it is ready; and rolled back (src/
         authd_swap_check.ritz, which each `sleep` typed here sets off). The
         session goes on through each, and a login, a logout and the home key
-        work under every authd."""
+        work under every authd. Last, svcd itself is killed."""
         job = self.log_in(self.user, OPENED)
         if job is None or not self.swap_step("swap", job):
             return
@@ -804,14 +809,44 @@ class Session:
             return
         job = self.log_in(self.user, OPENED)
         if job is not None:
-            self.log_out(job)
+            self.svcd_crashes(job)
+
+    def svcd_crashes(self, job: str) -> None:
+        """svcd killed with the session of job `job` at its prompt: every
+        service ends with it and init starts the next, whose authd has the
+        session still. Its logout locks the home, and the next login works."""
+        shell = self.shell_pid()
+        since = len(self.con.seen)
+        self.con.type_line(f"sleep {SVCD_CRASH_S} &")
+        out = self.expect(CRASHED)
+        said = self.con.seen[since:]
+        if not self.check(out is not None, "init starts a killed svcd again, and its authd takes "
+                          "the session up", said):
+            return
+        self.con.drain(0.5)
+        self.check(shell is not None and shell == self.shell_pid(),
+                   f"the session of job {job} outlives svcd, the same shell", said)
+        self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
+                      "its home is still open")
+        self.con.type_line("exit")
+        ended = f"authd: session job {job} ended".encode()
+        out, came = self.con.expect_all([WIPED, b"kfs: 1 home(s) locked", ended], self.timeout)
+        if self.check(out is not None, f"its logout wipes the key and locks the home: {came}",
+                      self.con.buf) and self.expect(LOGIN_PROMPT) is not None:
+            again = self.log_in(self.user, OPENED)
+            if again is not None:
+                self.log_out(again)
+
+    def shell_pid(self) -> bytes | None:
+        self.con.type_line("pid")
+        found = PID.search(self.expect(PROMPT) or b"")
+        return found.group(1) if found else None
 
     def swap_step(self, step: str, job: str) -> bool:
         """One step of authd_swap_check, with the session of job `job` at its
         prompt: what the console says of it, and that the session goes on."""
         seconds, wanted, unwanted = SWAP_STEPS[step]
-        self.con.type_line("pid")
-        shell = PID.search(self.expect(PROMPT) or b"")
+        shell = self.shell_pid()
         since = len(self.con.seen)
         self.con.type_line(f"sleep {seconds} &")
         ended = f"[authd_swap_check] {step}: ".encode()
@@ -826,10 +861,7 @@ class Session:
         for pattern in unwanted:
             ok &= self.check(re.search(pattern.encode(), said) is None,
                              f"{step}: it never says `{pattern}`", said)
-        self.con.type_line("pid")
-        after = PID.search(self.expect(PROMPT) or b"")
-        ok &= self.check(shell is not None and after is not None
-                         and shell.group(1) == after.group(1),
+        ok &= self.check(shell is not None and shell == self.shell_pid(),
                          f"{step}: the session of job {job} goes on, the same shell", said)
         self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
                       f"{step}: its home is still open")

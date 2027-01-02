@@ -397,7 +397,7 @@ def _init_fn(signature: str) -> str:
 
 def _prism_mode() -> str:
     """init_modes.ritz's prism_mode: what `make prism` boots."""
-    return _init_fn("pub fn prism_mode()")
+    return _init_fn("pub fn prism_mode(")
 
 
 def _prism_v2_mode() -> str:
@@ -412,20 +412,20 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
     the tiled terminal and every ALT chord. mode=prism runs the v1 desktop,
     and the split session is mode=prism-v2 until it reaches parity."""
     source = _prism_mode()
-    assert "run_session(@&steps)" in source, source
+    assert "run_session(@&steps, svcd)" in source, source
     assert "run_split_session(" not in source, source
-    assert "stay_alive" in source, source
+    assert "svcd.tend_forever()" in source, source
     makefile = MAKEFILE.read_text()
     assert "CMDLINE_prism ?= quiet -- mode=prism\n" in makefile, "make prism boots mode=prism"
     boot_mode = (INDIUM / "src" / "boot_mode.ritz").read_text()
     assert 'name.eq("prism") or name.eq("prism-session")' in boot_mode, boot_mode
     assert 'name.eq("prism-v2")' in boot_mode, boot_mode
     init = (INDIUM / "src" / "init.ritz").read_text()
-    assert "Prism => DiskMode.Prism.boot(tells_svcd)" in init, init
-    assert "PrismV2 => DiskMode.PrismV2(jobs, wants_a11y(cmdline)).boot(tells_svcd)" in init, init
+    assert "Prism => DiskMode.Prism.boot(svcd)" in init, init
+    assert "PrismV2 => DiskMode.PrismV2(logins, wants_a11y(cmdline)).boot(svcd)" in init, init
     unlock = (INDIUM / "src" / "init_unlock.ritz").read_text()
-    assert "Prism => prism_mode()" in unlock, unlock
-    assert "PrismV2(jobs, a11y) => prism_v2_mode(@jobs, a11y)" in unlock, unlock
+    assert "Prism => prism_mode(@&self.svcd)" in unlock, unlock
+    assert "PrismV2(logins, a11y) => prism_v2_mode(@logins, a11y, @&self.svcd)" in unlock, unlock
 
 
 @pytest.mark.unit
@@ -439,7 +439,7 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     assert '"/bin/prismd", "--broker"' in module, module
     assert '"/bin/prism-session"' in module, module
     assert '"/bin/prismterm"' not in module, "prism-session, not init, starts the terminal"
-    assert "run_session(@&steps)" in source, "the v1 session is the fallback"
+    assert "run_session(@&steps, svcd)" in source, "the v1 session is the fallback"
     assert '"/bin/prism_session"' in module, module
     # The display server is the one process with the input device and the
     # frame: init seeds its bootstrap DISPLAY and INPUT handles into the
@@ -462,14 +462,14 @@ def test_init_prism_v2_starts_the_split_session_and_never_rzsh():
     assert 'c"' not in module, module
     assert "/bin/rzsh" not in source, source
     # It must not exit: init's exit powers the machine off.
-    assert "stay_alive" in source, source
+    assert "svcd.tend_forever()" in source, source
 
 
 def _split_session() -> str:
-    """init_split.ritz's run_split_session, from its signature to the next
-    top-level item."""
+    """init_split.ritz's run_split_on, which starts the split session and
+    stays with it, from its signature to the next top-level item."""
     text = _init_text()
-    start = text.index("fn run_split_session(")
+    start = text.index("fn run_split_on(")
     end = text.find("\n# ", start)
     return text[start:end if end != -1 else len(text)]
 
@@ -487,12 +487,12 @@ def test_init_prism_falls_back_when_the_split_session_fails():
     assert window != -1, "prism-session's start-up window is watched"
     early = source[window:source.find("the split session is up", window)]
     assert "server.child.stop()" in early and "return" in early, early
-    assert "supervise(@&server.child, @&broker.child, @&logins)" in source, source
+    assert "supervise(@&server.child, @&broker.child, svcd)" in source, source
     supervise = module[module.index("fn supervise("):]
     supervise = supervise[:supervise.index("\n# ")]
     assert "server.stop()" in supervise and "broker.stop()" in supervise, supervise
     mode = _prism_v2_mode()
-    assert mode.index("run_split_session(") < mode.index("run_session(@&steps)"), mode
+    assert mode.index("run_split_session(") < mode.index("run_session(@&steps, svcd)"), mode
 
 
 @pytest.mark.unit
@@ -797,7 +797,7 @@ def test_init_prism_mode_starts_the_session_and_runs_no_tool():
     for gone in ("print_version", "probe(", '"--version"', '"--help"'):
         assert gone not in module, gone
     for source in (_prism_mode(), _prism_v2_mode()):
-        assert "run_session(@&steps)" in source and "stay_alive" in source, source
+        assert "run_session(@&steps, svcd)" in source and "svcd.tend_forever()" in source, source
 
 
 @pytest.mark.unit

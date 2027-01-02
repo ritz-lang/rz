@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot the developer image in mode=shell, mode=prism and mode=prism-v2, one
 # machine each, and show svcd supervising the image's own services in every
-# one: init starts svcd beside the mode (src/init_modes.ritz,
+# one: init starts svcd beside the mode (src/init_svcd.ritz,
 # start_services_beside), svcd starts netd from the image's manifest
 # (projects/indium/services/netd.toml), and a supervised netd killed is
 # restarted. The image is packed as the Makefile packs the developer image
@@ -12,7 +12,7 @@
 # The checks, for each mode:
 #
 #   - the image carries the shipped manifests and the development chain;
-#   - init started the services' svcd, which supervises both services;
+#   - init started svcd, which supervises both services;
 #   - svcd started netd twice, with two pids, and logged the restart;
 #   - netd_check's pings were answered before and after the kill;
 #   - resolvd, whose netd each takeover and kill retires, serves again on
@@ -173,8 +173,13 @@ check_mode() {
 
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log" && mfail "kernel exception or panic"
     bash "$HARLAND_DIR/tools/kernel_complaints.sh" "$log" || mfail "a kernel complaint"
-    has "[init] the services' svcd started" || mfail "init did not start the services' svcd"
-    has "[svcd] supervising 8 service(s)" || mfail "svcd does not supervise the image's netd, resolvd, sshd, updated, updatefetch, update-check, wifid and netd_check"
+    has "[init] svcd started" || mfail "init did not start svcd"
+    has "[svcd] supervising 9 service(s)" || mfail "svcd does not supervise the image's authd, netd, resolvd, sshd, updated, updatefetch, update-check, wifid and netd_check"
+    if [ "$mode" = prism-v2 ]; then
+        has "[svcd] authd is ready" || mfail "svcd does not run authd where people log in"
+    else
+        has "[svcd] authd is not started: nobody logs in" || mfail "svcd starts authd where nobody logs in"
+    fi
     has "[svcd] sshd is disabled" || mfail "svcd does not leave sshd to be asked for"
     has "[netd_check] done" || mfail "netd_check gave no verdict"
     grep -a "\[netd_check\] FAIL" "$log" | while read -r line; do echo "FAIL: mode=$mode: $line"; done

@@ -1,7 +1,7 @@
-# authd_swap_check: swaps authd while people are logged in, for the login and
+# authd_swap_check: swaps authd, and crashes svcd, while people are logged in, for the login and
 # display boots (tools/test_login_boot.sh, indium tools/test_prism_boot.sh).
 #
-# The logins' svcd runs it beside authd in those images alone
+# svcd runs it beside authd in those images alone
 # (tools/authd_swap_files.sh). It does one step each time a process with the
 # step's command line appears, which a session starts by typing it: a login
 # session has no right to swap a service itself. Each step prints what svc
@@ -12,12 +12,15 @@
 # must end it and hand it neither.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { read_file }
+import ritzlib.fs { list_dir, read_file }
 import ritzlib.gvec { Vec }
 import ritzlib.ipc { Client, Watch }
+import ritzlib.option { Option }
+import ritzlib.process { kill }
 import ritzlib.result { Result }
 import ritzlib.service { service_standby }
 import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control { standing_by }
 import ritzlib.time { duration_ms, sleep_ms }
@@ -25,9 +28,11 @@ import ritzlib.time { duration_ms, sleep_ms }
 import lib.callers { AUTHD_ACCOUNT_SERVICE, AUTHD_SEAT_SERVICE, AUTHD_SERVICE }
 import lib.elevate { ELEVATE_SERVICE }
 import run_svc { SvcSaid, run_svc_said }
-import svc_abi.svc_admin { LOGINS_DIR }
 
+const PROC_DIR: StrView = "/sys/proc/"
 const PROC_TABLE: StrView = "/sys/proc/table"
+const SVCD: StrView = "svcd"
+const SIGKILL: i32 = 9
 const NEXT_BUILD: StrView = "/test/authd_next"
 const UNHEALTHY_BUILD: StrView = "/test/authd_swap_check"
 const SVC_PASSED: i32 = 0
@@ -39,8 +44,9 @@ enum Step
     Swap                        # to the next build
     Unhealthy                   # to one that never says Ready: aborted
     Rollback                    # to the build before the swap
+    Crash                       # of svcd, which init starts again
 
-const STEPS: []Step = [Step.Swap, Step.Unhealthy, Step.Rollback]
+const STEPS: []Step = [Step.Swap, Step.Unhealthy, Step.Rollback, Step.Crash]
 
 impl Step
     fn name(self: Step) -> StrView
@@ -48,6 +54,7 @@ impl Step
             Swap => "swap"
             Unhealthy => "unhealthy"
             Rollback => "rollback"
+            Crash => "crash"
 
     # The command line whose process asks for the step.
     fn asked_by(self: Step) -> StrView
@@ -55,24 +62,23 @@ impl Step
             Swap => "sleep 7001"
             Unhealthy => "sleep 7002"
             Rollback => "sleep 7003"
+            Crash => "sleep 7004"
 
-    # What svc exits with when the step goes as it should.
-    fn svc_exit(self: Step) -> i32
-        match self
-            Swap => SVC_PASSED
-            Unhealthy => SVC_FAILED
-            Rollback => SVC_PASSED
-
-    # Ask authd's svcd for the step, and say how it went.
+    # Do the step, and say how it went.
     fn run(self: Step)
-        let said: Result<SvcSaid, StrView> = match self
-            Swap => swap_to(NEXT_BUILD)
-            Unhealthy => swap_to(UNHEALTHY_BUILD)
-            Rollback => roll_back()
+        match self
+            Swap => self.report(swap_to(NEXT_BUILD), SVC_PASSED)
+            Unhealthy => self.report(swap_to(UNHEALTHY_BUILD), SVC_FAILED)
+            Rollback => self.report(roll_back(), SVC_PASSED)
+            Crash => crash_svcd()
+
+    # Say how svc's answer `said` went, `exit` its status when it goes as it
+    # should.
+    fn report(self: Step, said: Result<SvcSaid, StrView>, exit: i32)
         match said
             Ok(s) =>
                 print("{s.text.as_view()}")
-                if s.code == self.svc_exit()
+                if s.code == exit
                     print("[authd_swap_check] {self.name()}: done\n")
                 else
                     print("[authd_swap_check] {self.name()}: FAIL: svc exited {s.code}\n")
@@ -81,13 +87,38 @@ impl Step
 # svc's swap of authd to `binary`.
 fn swap_to(binary: StrView) -> Result<SvcSaid, StrView>
     let argv: [StrView] = [
-        "svc", "swap", "authd", "--binary", binary, "--dir", LOGINS_DIR, "--skip-rehearsal",
+        "svc", "swap", "authd", "--binary", binary, "--skip-rehearsal",
     ]
     run_svc_said(argv)
 
 fn roll_back() -> Result<SvcSaid, StrView>
-    let argv: [StrView] = ["svc", "rollback", "authd", "--dir", LOGINS_DIR]
+    let argv: [StrView] = ["svc", "rollback", "authd"]
     run_svc_said(argv)
+
+# Kill svcd. init then ends the job this process is in too, so nothing is left
+# here to say that it went well.
+fn crash_svcd()
+    match svcd_pid()
+        Some(pid) =>
+            match kill(pid, SIGKILL)
+                Ok(_) => pass
+                Err(e) => print("[authd_swap_check] crash: FAIL: {e.name()}\n")
+        None => print("[authd_swap_check] crash: FAIL: no svcd in {PROC_DIR}\n")
+
+# The pid of svcd, by the processes' names.
+fn svcd_pid() -> Option<i32>
+    let entries: Vec<String> = match list_dir(PROC_DIR)
+        Ok(names) => names
+        Err(_) => return None
+    for i in 0..entries.len()
+        var path: String = string_from(PROC_DIR)
+        format_into(@&path, "{entries[i].as_view()}/name")
+        match read_file(path.as_view())
+            Ok(name) =>
+                if name.as_view().trim().eq(SVCD)
+                    return Some(entries[i].as_view().parse_i64()? as i32)
+            Err(_) => pass
+    None
 
 pub fn main(args: Span<StrView>) -> i32
     if standing_by(args)
