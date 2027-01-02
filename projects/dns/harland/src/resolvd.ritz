@@ -7,27 +7,29 @@
 #      resolver core over libnet's transports, the monotonic clock and
 #      GetRandom;
 #   2. takes the resolver service (ResolverServe), says Ready on svcd's
-#      control page (ritzlib.svc_control), and serves its clients' exchanges
-#      (service_exchange.ritz) one request at a time;
+#      control page (ritzlib.svc_control), and hands its clients' requests
+#      (service_exchange.ritz) to dns.desk, which answers many at once and
+#      follows the DHCP lease;
 #   3. mounts /sys/net/dns and answers its reads (dns_sys.ritz) from the
 #      resolver's status, between client requests;
-#   4. attaches to netd, whose UDP and TCP the transports use, and lists
-#      netd's exchange in the same wait. When that is retired (netd
-#      restarted or was replaced) it attaches to the next one; its clients,
-#      cache and live settings stay (dns.netd_gap says what a request made
-#      in between gets);
-#   5. before each request and while idle, follows the DHCP lease: when the
-#      lease names other DNS servers, they become the default servers and the
-#      cache is dropped, with no restart;
-#   6. answers svcd's Pings, which the same wait lists, with how many
-#      clients it has. A query waiting for its server answers them too.
+#   4. attaches to netd, whose UDP and TCP the transports use. When netd's
+#      exchange is retired (netd restarted or was replaced) it attaches to
+#      the next one; its clients, cache and live settings stay (dns.netd_gap
+#      says what a request made in between gets);
+#   5. sleeps in one wait for its clients, netd and svcd, so that it answers
+#      svcd's Pings, with how many clients it has, however many lookups are
+#      in flight.
 #
 # A client's profile comes from the grant word the kernel stamped on its
 # ATTACH, never from the client. A client resolvd cannot serve (no free
 # wait slot, or a profile number the policy does not have) is answered or
 # released, never left waiting. Design: harland docs/DNS.md.
 
+import ritzlib.async.runtime { deadline_in, park_outside, set_outside_wait }
 import ritzlib.io { stdout_line_buffered }
+import ritzlib.deque { VecDeque }
+import ritzlib.errno { Errno }
+import ritzlib.fd { PollFd }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
@@ -39,6 +41,7 @@ import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control { CONTROL_EVENT_DATA, Supervised, supervised }
 import ritzlib.sys { sys_exit }
+import ritzlib.time { duration_ms }
 import ritzlib.timer { now_millis }
 
 import driver_abi.exchange { ExchangeSlot }
@@ -46,24 +49,23 @@ import driver_abi.link { NetAddr }
 import driver_abi.resolver { resolver_grant_admin, resolver_grant_profile }
 import driver_abi.wait {
     EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, EVENT_SYS,
-    WaitEvent, WaitSource, WAIT_SOURCE_CAP,
+    WaitEvent, WaitSource, WAIT_OUT_CAP, WAIT_SOURCE_CAP,
 }
-import dns.admin_serve { ConfigFile, serve_admin_message }
+import dns.admin_serve { ConfigFile }
 import dns.config { DNS_PORT }
+import dns.desk { Asking, Desk, Door, Right, Ticket, Work, desk_new }
 import dns.hosts { Hosts, parse_hosts }
-import dns.netd_gap { Lease, Network, follow_lease }
+import dns.netd_gap { Network }
 import dns.policy { Policy }
 import dns.resolve_toml { CONFIG_PATH, ResolveFile, load_resolve_file, resolve_file_default }
-import dns.resolver { Resolver, resolver_with_config }
-import dns.serve {
-    denied_response, ensure_default_profile, profile_for, serve_request,
-}
-import dns.status { DnsStatus, dns_status }
+import dns.resolver { resolver_with_config }
+import dns.serve { Lease, denied_response, ensure_default_profile }
+import dns.status { DnsStatus }
 import dns.transport { Clock, Random }
-import libnet.attach { net_addr_snapshot, net_attach, take_pending_inbox }
+import libnet.attach { net_addr_snapshot, net_attach }
 import libnet.dns_transport {
-    HarlandTcpTransport, HarlandTransport, Meanwhile, exchange_is_retired, init_exchange,
-    retire_exchange,
+    HarlandTcpTransport, HarlandTransport, exchange_is_retired, exchanges_in_flight, init_exchange,
+    retire_exchange, retire_exchange_by,
 }
 import libnet.records { lease_dns_servers }
 import libnet.session { Session }
@@ -72,8 +74,12 @@ import libnet.service_exchange { notify_data, release, shm_map, slot_copy, wait_
 import dns_sys { DNS_SYS_PREFIX, dns_sys_serve }
 import sys_mount { sys_mount }
 
-# How often the service looks at the lease when no client is asking.
-const LEASE_POLL_MS: u64 = 1000
+# No sleep lasts longer, whatever the tasks ask for.
+const LONGEST_SLEEP_MS: u64 = 1000
+
+# A lease record's generation moves this far at each write (driver_abi.link's
+# seqlock: odd while it is written).
+const GENERATIONS_PER_WRITE: u64 = 2
 
 # The service's exit statuses.
 const EXIT_NO_SERVICE: i32 = 1
@@ -120,16 +126,6 @@ impl Random for HarlandRandom
     fn next_u16(self: @&HarlandRandom) -> u16
         (self.bytes4() & 0xFFFF) as u16
 
-# svcd's Pings, answered while a query waits for its server. They count the
-# one client the query is for; the loop's own answers count them all.
-struct Pings
-    svcd: Option<Supervised>
-
-impl Meanwhile for Pings
-    fn look(self: @&Pings)
-        match self.svcd
-            Some(page) => page.answer(1)
-            None => pass
 
 # =============================================================================
 # Startup
@@ -144,52 +140,97 @@ fn load_config() -> ResolveFile
             print("[resolvd] {CONFIG_PATH}: {why.as_view()}; using the DHCP default\n")
             resolve_file_default()
 
-# What the running netd publishes of its lease; None before it publishes any.
-fn published_lease() -> Option<Lease>
-    let record: NetAddr = net_addr_snapshot()?
-    Some(Lease { held: record.configured != 0, servers: lease_dns_servers(@record, DNS_PORT) })
-
 # One attached client's exchange.
 struct Client
+    number: u64                 # its Ticket's: no two clients ever share one
     handle: u64                 # resolvd's handle to the exchange
     base: u64                   # where it is mapped
     grant: u32                  # the kernel's grant word: profile and admin right
-    served: u64                 # the seq of the last request answered
+    taken: u64                  # the seq of the last request taken
+    waiting: bool               # that request has no reply yet
 
-# The service: the resolver core, its clients (at most MAX_CLIENTS, so one
-# wait lists them all and netd's exchange) and the network it is on.
-struct Resolvd
-    core: Resolver<HarlandTransport<Pings>, HarlandTcpTransport<Pings>, HarlandClock, HarlandRandom>
-    netd: Option<Session>       # the netd the core's transports use
-    network: Network
+# What the program's one wait lists and brings back. The sleep is a plain fn
+# the async runtime calls, so they are globals: ServiceDoor fills the sources
+# before it parks, and takes the events before it parks again.
+var g_sources: [WAIT_SOURCE_CAP]WaitSource
+var g_listed: i64
+var g_events: [WAIT_OUT_CAP]WaitEvent
+var g_arrived: i64
+var g_wait_error: Option<Errno>
+
+# The sleep of every task: until a client, netd or svcd posts, or
+# `timeout_ms` pass. resolvd's tasks wait for no fds.
+fn sleep_on_exchanges(fds: Span<PollFd>, timeout_ms: i32)
+    if g_arrived > 0
+        return
+    let asked: u64 = timeout_ms as u64
+    let ms: u64 = if timeout_ms >= 0 and asked < LONGEST_SLEEP_MS then asked else LONGEST_SLEEP_MS
+    let sources: [WaitSource] = @g_sources
+    let events: [WaitEvent] = @g_events
+    match wait_events(sources[0..g_listed], events, ms)
+        Ok(n) =>
+            g_arrived = n
+            for i in 0..n
+                retire_exchange_by(g_events[i])
+        Err(e) =>
+            g_wait_error = Some(e)
+
+# The desk's Door: resolvd's clients (at most MAX_CLIENTS, so one wait lists
+# them all), /sys reads, the lease, and netd's and svcd's word.
+struct ServiceDoor
+    netd: Option<Session>       # the netd the lookups use
     clients: Vec<Client>
+    numbered: u64               # the clients ever attached
+    turn: i64                   # the client to look at first
+    sys_reads: VecDeque<u64>    # the request pages not answered yet
+    looked_at: u64              # when it last gave Look
     svcd: Option<Supervised>    # the control page svcd started it with
 
-# The service the file describes, with no netd yet.
-fn resolvd_new(file: ResolveFile, svcd: Option<Supervised>) -> Resolvd
-    retire_exchange()
-    let core = resolver_with_config(
-        HarlandTransport.new(Pings { svcd: svcd }), HarlandTcpTransport.new(Pings { svcd: svcd }),
-        HarlandClock { started: 0 }, HarlandRandom { calls: 0 }, file.config())
-    var service = Resolvd {
-        core: core,
-        netd: None,
-        network: Network.before_netd(file.uses_dhcp(), now_millis() as u64),
-        clients: vec_new<Client>(),
-        svcd: svcd,
-    }
-    match file.hosts_path()
-        Some(path) => service.install_hosts(path)
-        None => pass
-    var policy: Policy = file.into_policy()
-    ensure_default_profile(@&policy)
-    service.core.set_policy(policy)
-    service
+impl ServiceDoor
+    # Take the exchange an ATTACH record names. One that cannot be mapped,
+    # or one over the limit, is released, which the client sees as Closed.
+    fn attach(self: @&ServiceDoor, event: WaitEvent)
+        if self.clients.len >= MAX_CLIENTS
+            release(event.handle)
+            return
+        match shm_map(event.handle)
+            Ok(base) =>
+                self.numbered += 1
+                self.clients.push(Client {
+                    number: self.numbered, handle: event.handle, base: base, grant: event.grant,
+                    taken: 0, waiting: false,
+                })
+            Err(_) =>
+                release(event.handle)
 
-impl Resolvd
+    # Forget the client on `handle`, whose peer exited. A lookup it waits
+    # for goes on, and its reply goes nowhere.
+    fn detach(self: @&ServiceDoor, handle: u64)
+        for i in 0..self.clients.len
+            if self.clients[i].handle == handle
+                release(handle)
+                self.clients.remove(i)
+                return
+
+    # Take one record: a new client, a /sys read or a closed client. A DATA
+    # record needs nothing, since its slot is read.
+    fn take_event(self: @&ServiceDoor, event: WaitEvent)
+        if (event.bits & EVENT_ATTACH) != 0
+            self.attach(event)
+        else if (event.bits & EVENT_SYS) != 0
+            if not self.sys_reads.push_back(event.handle)
+                release(event.handle)
+        else if (event.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+            self.detach(event.handle)
+
+    fn take_events(self: @&ServiceDoor)
+        for i in 0..g_arrived
+            self.take_event(g_events[i])
+        g_arrived = 0
+
     # Attach to netd, if there is none and it is up.
-    fn seek_netd(self: @&Resolvd)
-        if self.netd.is_some()
+    fn seek_netd(self: @&ServiceDoor)
+        if self.netd.is_some() or exchanges_in_flight()
             return
         match net_attach()
             Ok(attached) =>
@@ -198,190 +239,183 @@ impl Resolvd
                 print("[resolvd] serving over netd's exchange\n")
             Err(_) => pass
 
-    # Let go of netd's exchange, which is retired: the next attach is refused
-    # while this process holds one.
-    fn lose_netd(self: @&Resolvd)
-        retire_exchange()
-        match self.netd
-            Some(session) => session.release()
-            None => pass
+    # Let go of netd's exchange once it is retired: the next attach is
+    # refused while this process holds one. True when it was.
+    fn loses_netd(self: @&ServiceDoor) -> bool
+        let gone: Session = match self.netd
+            Some(session) => session
+            None => return false
+        if not exchange_is_retired()
+            return false
+        gone.release()
         self.netd = None
-        self.network.lose_netd(now_millis() as u64)
         print("[resolvd] netd's exchange was retired: attaching again\n")
+        true
 
-    # True when `event` retires netd's exchange.
-    fn retires_netd(self: @Resolvd, event: WaitEvent) -> bool
-        match self.netd
-            Some(session) => session.retired_by(event)
-            None => false
-
-    # Read the hosts file at `path`; a file that does not load is reported
-    # and left out, and each line the parser skipped is reported.
-    fn install_hosts(self: @&Resolvd, path: StrView)
-        match read_file(path)
-            Ok(text) =>
-                let hosts: Hosts = parse_hosts(text.as_view())
-                for line in hosts.skipped_lines()
-                    print("[resolvd] {path}: line {line} has no address or no name, skipped\n")
-                self.core.set_hosts(hosts)
-            Err(e) =>
-                print("[resolvd] {path}: {e.message()}\n")
-
-    # Look at the lease of the netd it is attached to, and report the servers
-    # it names when they are new.
-    fn look_at_lease(self: @&Resolvd)
-        let lease: Option<Lease> = if self.netd.is_some() then published_lease() else None
-        match follow_lease(@&self.network, @&self.core, lease, now_millis() as u64)
-            Some(servers) =>
-                var line: String = string_from("[resolvd] lease servers:")
-                for i in 0..servers.len
-                    line.push_str(" ")
-                    servers[i].write_into(@&line)
-                print("{line.as_view()}\n")
-            None => pass
-
-    # Take the exchange an ATTACH record names. One that cannot be mapped,
-    # or one over the limit, is released, which the client sees as Closed.
-    fn attach(self: @&Resolvd, event: WaitEvent)
-        if self.clients.len >= MAX_CLIENTS
-            release(event.handle)
-            return
-        match shm_map(event.handle)
-            Ok(base) =>
-                self.clients.push(Client {
-                    handle: event.handle, base: base, grant: event.grant, served: 0,
-                })
-            Err(_) =>
-                release(event.handle)
-
-    # Forget the client on `handle`, whose peer exited.
-    fn detach(self: @&Resolvd, handle: u64)
+    # List every client, netd's exchange and svcd's control page for the
+    # next sleep.
+    fn list_sources(self: @ServiceDoor)
         for i in 0..self.clients.len
-            if self.clients[i].handle == handle
-                release(handle)
-                self.clients.remove(i)
-                return
-
-    # Take one record: netd's exchange retired, a new client, a /sys read,
-    # a closed client.
-    fn take_event(self: @&Resolvd, event: WaitEvent)
-        if self.retires_netd(event)
-            self.lose_netd()
-        else if (event.bits & EVENT_ATTACH) != 0
-            self.attach(event)
-        else if (event.bits & EVENT_SYS) != 0
-            self.serve_sys(event.handle)
-        else if (event.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
-            self.detach(event.handle)
-
-    # Take the records of one wait.
-    fn take_events(self: @&Resolvd, events: [WaitEvent])
-        for i in 0..events.len
-            self.take_event(events[i])
-
-    # One forwarded /sys/net/dns read (EVENT_SYS): map the request page and
-    # answer it from the resolver's status. The kernel revokes the handle,
-    # and the mapping with it, once it has copied the reply.
-    fn serve_sys(self: @Resolvd, handle: u64)
-        match shm_map(handle)
-            Ok(page) =>
-                let status: DnsStatus = dns_status(self.core.policy(), self.core.cache())
-                dns_sys_serve(page, @status)
-            Err(_) => pass
-
-    # The wait sources for every client, netd's exchange and svcd's control
-    # page, into `sources`; their count.
-    fn sources(self: @Resolvd, sources: @&[WAIT_SOURCE_CAP]WaitSource) -> i64
-        for i in 0..self.clients.len
-            sources[i] = WaitSource.of(self.clients[i].handle, EVENT_DATA)
-        var count: i64 = self.clients.len
+            g_sources[i] = WaitSource.of(self.clients[i].handle, EVENT_DATA)
+        g_listed = self.clients.len
         match self.netd
             Some(session) =>
-                sources[count] = session.gone_source()
-                count += 1
+                g_sources[g_listed] = session.data_source()
+                g_listed += 1
             None => pass
         match self.svcd
             Some(page) =>
-                sources[count] = WaitSource.of(page.handle, CONTROL_EVENT_DATA)
-                count += 1
+                g_sources[g_listed] = WaitSource.of(page.handle, CONTROL_EVENT_DATA)
+                g_listed += 1
             None => pass
-        count
 
-    # The reply to a request `body` from a client holding `grant`.
-    fn reply_for(self: @&Resolvd, grant: u32, body: Vec<u8>) -> Vec<u8>
-        if resolver_grant_admin(grant)
-            var source: ConfigFile = ConfigFile { path: CONFIG_PATH }
-            match serve_admin_message(@&self.core, @&source, true, span_from_vec<u8>(@body))
-                Ok(bytes) => return bytes
-                # Only a reply resolvd cannot encode lands here; the client
-                # still gets an answer, which it reports as a bad message.
-                Err(_) => return denied_response()
-        let profile: String = match profile_for(self.core.policy(), resolver_grant_profile(grant))
-            Some(name) => string_from(name)
-            None => return denied_response()
-        serve_request(@&self.core, profile.as_view(), span_from_vec<u8>(@body))
+    # The next client's unread request, each client in turn.
+    fn next_request(self: @&ServiceDoor) -> Option<Work>
+        for _ in 0..self.clients.len
+            if self.turn >= self.clients.len
+                self.turn = 0
+            let index: i64 = self.turn
+            self.turn += 1
+            let request: Option<Work> = self.request_of(index)
+            if request.is_some()
+                return request
+        None
 
-    # Answer client `index`'s request if it published one since the last
-    # answer, unless requests wait for netd.
-    fn serve_client(self: @&Resolvd, index: i64)
+    # Client `index`'s request, if it published one since the last taken
+    # and has its reply to that.
+    fn request_of(self: @&ServiceDoor, index: i64) -> Option<Work>
         let client: Client = self.clients[index]
-        let request: ExchangeSlot = ExchangeSlot.request(client.base)
-        let seq: u64 = request.seq()
-        if seq == client.served
-            return
-        self.look_at_lease()        # no answer comes from a network since left
-        if self.network.holds_requests(now_millis() as u64)
-            return
-        let reply: Vec<u8> = match slot_copy(@request)
-            Ok(body) => self.reply_for(client.grant, body)
-            Err(_) => denied_response()
-        let slot: ExchangeSlot = ExchangeSlot.reply(client.base)
-        if not slot.publish(seq, span_from_vec<u8>(@reply))
-            let refused: Vec<u8> = denied_response()
-            slot.publish(seq, span_from_vec<u8>(@refused))
-        self.clients[index].served = seq
-        notify_data(client.handle)
+        let slot: ExchangeSlot = ExchangeSlot.request(client.base)
+        let seq: u64 = slot.seq()
+        if client.waiting or seq == client.taken
+            return None
+        self.clients[index].taken = seq
+        self.clients[index].waiting = true
+        let ticket: Ticket = Ticket { client: client.number, seq: seq }
+        match slot_copy(@slot)
+            Ok(body) =>
+                let right: Right = if resolver_grant_admin(client.grant)
+                    Right.Administer
+                else
+                    Right.Resolve(resolver_grant_profile(client.grant))
+                Some(Work.Ask(Asking { ticket: ticket, right: right, body: body }))
+            Err(_) =>
+                let denied: Vec<u8> = denied_response()
+                self.reply(ticket, span_from_vec<u8>(@denied))
+                None
 
-    fn serve_clients(self: @&Resolvd)
-        for i in 0..self.clients.len
-            self.serve_client(i)
-            self.look_for_netd_gone()
-
-    # Let go of a netd that went during a query: the kernel says so once, and
-    # the query's wait heard it.
-    fn look_for_netd_gone(self: @&Resolvd)
-        if self.netd.is_some() and exchange_is_retired()
-            self.lose_netd()
-
-    # How long to wait for a client before looking at netd and its lease.
-    fn poll_ms(self: @Resolvd) -> u64
-        self.network.retry_ms(now_millis() as u64).unwrap_or(LEASE_POLL_MS)
-
-    # The loop: attach to netd when there is none, answer the clients, follow
-    # the lease, then wait for a client or the next look at either and take
-    # the records. Returns when a wait fails.
-    fn run(self: @&Resolvd) -> i32
-        var sources: [WAIT_SOURCE_CAP]WaitSource
-        var events: [8]WaitEvent            # WAIT_OUT_CAP
-        loop
+    # A poll source: the next piece of work.
+    fn work(self: @&ServiceDoor, look_ms: u64) -> Option<Work>
+        self.take_events()
+        match g_wait_error
+            Some(e) =>
+                print("[resolvd] ShmWait failed: {e.message()}\n")
+                return Some(Work.Close)
+            None => pass
+        if self.loses_netd()
+            return Some(Work.NetdGone)
+        match self.svcd
+            Some(page) => page.answer(self.clients.len as u64)
+            None => pass
+        match self.sys_reads.pop_front()
+            Some(page) => return Some(Work.Status(page))
+            None => pass
+        let request: Option<Work> = self.next_request()
+        if request.is_some()
+            return request
+        let now: u64 = now_millis() as u64
+        if now - self.looked_at >= look_ms
+            self.looked_at = now
             self.seek_netd()
-            self.look_at_lease()
-            self.serve_clients()
-            match self.svcd
-                Some(page) => page.answer(self.clients.len as u64)
+            return Some(Work.Look)
+        self.list_sources()
+        park_outside(Some(deadline_in(duration_ms(look_ms as i64))))
+        None
+
+impl Door for ServiceDoor
+    async fn next(self: @&ServiceDoor, look_ms: u64) -> Work
+        await self.work(look_ms)
+
+    fn waits(self: @ServiceDoor, client: Ticket) -> bool
+        for i in 0..self.clients.len
+            if self.clients[i].number == client.client
+                return true
+        false
+
+    fn reply(self: @&ServiceDoor, to: Ticket, body: [u8])
+        for i in 0..self.clients.len
+            if self.clients[i].number == to.client
+                let client: Client = self.clients[i]
+                let slot: ExchangeSlot = ExchangeSlot.reply(client.base)
+                if not slot.publish(to.seq, body)
+                    let refused: Vec<u8> = denied_response()
+                    slot.publish(to.seq, span_from_vec<u8>(@refused))
+                self.clients[i].waiting = false
+                notify_data(client.handle)
+                return
+
+    # One forwarded /sys/net/dns read (EVENT_SYS): map the request page and
+    # answer it. The kernel revokes the handle, and the mapping with it, once
+    # it has copied the reply.
+    fn show_status(self: @&ServiceDoor, read: u64, status: @DnsStatus)
+        match shm_map(read)
+            Ok(page) => dns_sys_serve(page, status)
+            Err(_) => pass
+
+    fn joined(self: @&ServiceDoor, servers: @Vec<SocketAddr>)
+        var line: String = string_from("[resolvd] lease servers:")
+        for i in 0..servers.len
+            line.push_str(" ")
+            servers[i].write_into(@&line)
+        print("{line.as_view()}\n")
+
+    fn lease(self: @&ServiceDoor) -> Option<Lease>
+        if self.netd.is_none()
+            return None
+        let record: NetAddr = net_addr_snapshot()?
+        Some(Lease {
+            held: record.configured != 0,
+            servers: lease_dns_servers(@record, DNS_PORT),
+            published: record.generation / GENERATIONS_PER_WRITE,
+        })
+
+type Service = Desk<HarlandTransport, HarlandTcpTransport, HarlandClock, HarlandRandom, ServiceDoor, ConfigFile>
+
+# The service the file describes, with no netd yet.
+fn service_new(file: ResolveFile, svcd: Option<Supervised>) -> Service
+    retire_exchange()
+    var core = resolver_with_config(
+        HarlandTransport.new(), HarlandTcpTransport.new(),
+        HarlandClock { started: 0 }, HarlandRandom { calls: 0 }, file.config())
+    match file.hosts_path()
+        Some(path) =>
+            match load_hosts(path)
+                Some(hosts) => core.set_hosts(hosts)
                 None => pass
-            let listed: i64 = self.sources(@&sources)
-            let all_sources: [WaitSource] = @sources
-            let all_events: [WaitEvent] = @events
-            match wait_events(all_sources[0..listed], all_events, self.poll_ms())
-                Ok(n) => self.take_events(all_events[0..n])
-                Err(e) =>
-                    print("[resolvd] ShmWait failed: {e.message()}\n")
-                    return EXIT_NO_SERVICE
-            loop
-                match take_pending_inbox()
-                    Some(event) => self.take_event(event)
-                    None => break
+        None => pass
+    let sys_reads: VecDeque<u64> = VecDeque.new()
+    let door: ServiceDoor = ServiceDoor {
+        netd: None, clients: vec_new<Client>(), numbered: 0, turn: 0, sys_reads: sys_reads,
+        looked_at: 0, svcd: svcd,
+    }
+    let network: Network = Network.before_netd(file.uses_dhcp(), now_millis() as u64)
+    var policy: Policy = file.into_policy()
+    ensure_default_profile(@&policy)
+    core.set_policy(policy)
+    desk_new(core, network, door, ConfigFile { path: CONFIG_PATH })
+
+# The hosts file at `path`. One that does not load is reported and left
+# out, and each line the parser skipped is reported.
+fn load_hosts(path: StrView) -> Option<Hosts>
+    match read_file(path)
+        Ok(text) =>
+            let hosts: Hosts = parse_hosts(text.as_view())
+            for line in hosts.skipped_lines()
+                print("[resolvd] {path}: line {line} has no address or no name, skipped\n")
+            Some(hosts)
+        Err(e) =>
+            print("[resolvd] {path}: {e.message()}\n")
+            None
 
 # Build the service, take the resolver service, say Ready to the svcd `args`
 # name a control page of, and serve until a wait fails. Ready does not wait
@@ -389,7 +423,9 @@ impl Resolvd
 # answers.
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log is read while it runs
-    var service: Resolvd = resolvd_new(load_config(), supervised(args))
+    set_outside_wait(sleep_on_exchanges)
+    let svcd: Option<Supervised> = supervised(args)
+    var service: Service = service_new(load_config(), svcd)
     match resolver_serve()
         Ok(_) => pass
         Err(e) =>
@@ -398,7 +434,8 @@ pub fn main(args: Span<StrView>) -> i32
     match sys_mount(DNS_SYS_PREFIX)
         Ok(_) => print("[resolvd] {DNS_SYS_PREFIX} mounted\n")
         Err(e) => print("[resolvd] {DNS_SYS_PREFIX} not mounted: {e.message()}\n")
-    match service.svcd
+    match svcd
         Some(page) => page.say_ready()
         None => pass
-    service.run()
+    service.serve()
+    EXIT_NO_SERVICE

@@ -49,9 +49,12 @@ DNS_ON_V6 = "fixture: also on [::1]:{port} over UDP"
 STALLED_READY = r"^stalled: listening on 127\.0\.0\.1:(\d+),"
 PORT_LINE = r"^(\d+)$"
 
+# The long timeout keeps lookups at stalled_dns's server hanging while another
+# name is asked for, and for longer than svcd waits for a Ping (resolvd.toml).
 SLIRP_RESOLVE = """\
 [default]
 servers = ["{host}:{default}"]
+timeout = 6500
 
 [[profile]]
 id = 1

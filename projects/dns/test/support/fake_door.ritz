@@ -1,0 +1,341 @@
+# test/support/fake_door.ritz - a scripted day at resolvd's desk, on a fake clock
+#
+# A test lists what happens when: a client asks, the lease changes, an admin
+# acts. A server never answers a name that starts with "silent", answers one
+# that starts with "instant" at once, one that starts with "slow" after
+# SLOW_REPLY_MS, and any other after REPLY_MS. The address it gives ends in
+# its own last octet, so an answer says which server gave it. Time moves only
+# while every task waits, STEP_MS at a sleep.
+
+import ritzlib.async.runtime { park_outside, set_outside_wait }
+import ritzlib.deque { VecDeque }
+import ritzlib.fd { PollFd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import dns.admin { AdminRequest }
+import dns.desk { Asking, Door, Right, Ticket, Work }
+import dns.protocol { Request, Response, decode_response, encode_request }
+import dns.serve { Lease }
+import dns.status { DnsStatus }
+import dns.text { message_name_text }
+import dns.transport { Clock, DnsTransport, DnsTransportError, Reply }
+import dns.types { Message, RecordType }
+import dns.wire { parse_dns_message }
+
+import test.support.fake_dns { Step, build_response, ip4 }
+import test.support.resolver_fixtures { one_server }
+
+const STEP_MS: u64 = 100
+const ANSWER_TTL_S: u32 = 300
+
+# How long an answered name takes, so a lease can change under a lookup.
+const REPLY_MS: u64 = 300
+
+# Longer than a lookup may take while others wait (dns.desk's CROWDED_MS),
+# within one attempt's timeout.
+const SLOW_REPLY_MS: u64 = 1500
+
+var g_now: u64
+var g_netd_up: bool             # an exchange fails at once without one
+
+fn pass_time(fds: Span<PollFd>, timeout_ms: i32)
+    if timeout_ms != 0
+        g_now += STEP_MS
+
+# True once the fake clock reaches `at`, false as soon as there is no netd.
+fn netd_lasts_until(at: u64) -> Option<bool>
+    if not g_netd_up
+        return Some(false)
+    if g_now >= at
+        return Some(true)
+    park_outside(None)
+    None
+
+pub struct SharedClock
+
+impl Clock for SharedClock
+    fn now_ms(self: @&SharedClock) -> u64
+        g_now
+
+# A network that answers each name from its servers, or never.
+pub struct SlowNetwork
+    asked: Vec<String>              # every name asked, in order
+
+pub fn slow_network() -> SlowNetwork
+    SlowNetwork { asked: vec_new<String>() }
+
+impl SlowNetwork
+    # How many queries the servers got.
+    pub fn asked_in_all(self: @SlowNetwork) -> i64
+        self.asked.len
+
+    # How often a server was asked for `name`.
+    pub fn times_asked(self: @SlowNetwork, name: StrView) -> i64
+        var times: i64 = 0
+        for i in 0..self.asked.len
+            if self.asked[i].eq(name)
+                times += 1
+        times
+
+fn asked_name(query: [u8]) -> String
+    match parse_dns_message(query)
+        Ok(msg) => message_name_text(@msg, msg.questions[0].name)
+        Err(_) => string_from("")
+
+fn last_octet(server: SocketAddr) -> u8
+    match server.ip()
+        V4(ip) => ip.octets()[3]
+        V6(_) => 0
+
+impl DnsTransport for SlowNetwork
+    async fn exchange(
+        self: @&SlowNetwork, query: [u8], server: SocketAddr, deadline: u64
+    ) -> Result<Reply, DnsTransportError>
+        let name: String = asked_name(query)
+        let silent: bool = name.as_view().starts_with("silent")
+        let instant: bool = name.as_view().starts_with("instant")
+        let slow: bool = name.as_view().starts_with("slow")
+        self.asked.push(name)
+        let takes: u64 = if instant then 0 else if slow then SLOW_REPLY_MS else REPLY_MS
+        let arrival: u64 = g_now + takes
+        let late: bool = silent or arrival > deadline
+        let lasted: bool = await netd_lasts_until(if late then deadline else arrival)
+        if not lasted
+            return Err(DnsTransportError.Closed)
+        if late
+            return Err(DnsTransportError.Timeout)
+        let answer: Step = Step.A(ip4(192, 0, 2, last_octet(server)), ANSWER_TTL_S)
+        Ok(Reply { source: server, packet: build_response(query, answer) })
+
+# What happens at a moment of the script.
+pub enum Act
+    Ask(StrView)                    # a new client asks for the name's A record
+    AskNumbered(StrView, i64)       # for <text><number>.test, a name of its own
+    AskType(StrView, RecordType)    # for another record type
+    AskAs(u32, StrView)             # under this profile number, not 0
+    AskAndLeave(StrView)            # one that exits as soon as it has asked
+    Leave(u64)                      # this earlier client exits, still waiting
+    Renew(StrView)                  # netd writes the lease again, naming this server
+    Flap(StrView)                   # the link drops and returns: two writes at once
+    Administer(AdminRequest)        # an admin changes the live state
+    LoseNetd                        # netd ends
+    StartNetd                       # the next netd is up, with no lease yet
+
+struct Event
+    at: u64
+    act: Act
+
+# A reply, and how long its client waited for it.
+struct Answered
+    client: u64
+    waited: u64
+    body: Vec<u8>
+
+pub struct FakeDoor
+    script: VecDeque<Event>         # what has not happened yet
+    times: Vec<u64>                 # when each act of the whole script happens
+    lease_server: StrView
+    published: u64
+    leased: bool                    # netd has its lease
+    owed: i64                       # requests with no reply yet
+    gone: Vec<u64>                  # the clients that have exited
+    answers: Vec<Answered>
+    last_look: u64
+    joins: Vec<Joined>
+
+# The desk said it uses another network's servers.
+struct Joined
+    at: u64
+    replies: i64                    # the replies given before
+
+# A door whose lease names `server`; resets the fake clock.
+pub fn fake_door(server: StrView) -> FakeDoor
+    g_now = 0
+    g_netd_up = true
+    set_outside_wait(pass_time)
+    let script: VecDeque<Event> = VecDeque.new()
+    FakeDoor {
+        script: script, times: vec_new<u64>(), lease_server: server, published: 1,
+        leased: true,
+        owed: 0, gone: vec_new<u64>(), answers: vec_new<Answered>(), last_look: 0,
+        joins: vec_new<Joined>(),
+    }
+
+fn request_for(name: StrView, qtype: RecordType) -> Vec<u8>
+    let request = Request.Resolve { name: string_from(name), qtype: qtype }
+    match encode_request(@request)
+        Ok(bytes) => bytes
+        Err(_) => vec_new<u8>()
+
+fn admin_body(request: @AdminRequest) -> Vec<u8>
+    match request.encode()
+        Ok(bytes) => bytes
+        Err(_) => vec_new<u8>()
+
+fn asks(ticket: Ticket, profile: u32, name: StrView, qtype: RecordType) -> Work
+    Work.Ask(Asking {
+        ticket: ticket, right: Right.Resolve(profile), body: request_for(name, qtype),
+    })
+
+impl FakeDoor
+    # Have `act` happen at `at` ms. Call in time order; an Ask's client is
+    # its place in the script, from 0.
+    pub fn at(self: @&FakeDoor, at: u64, act: Act)
+        self.script.push_back(Event { at: at, act: act })
+        self.times.push(at)
+
+    # How many clients had their reply before `client`.
+    pub fn replies_before(self: @FakeDoor, client: u64) -> i64
+        for i in 0..self.answers.len
+            if self.answers[i].client == client
+                return i
+        self.answers.len
+
+    # When the desk took up the last network it joined.
+    pub fn last_joined_at(self: @FakeDoor) -> Option<u64>
+        if self.joins.len == 0
+            return None
+        Some(self.joins[self.joins.len - 1].at)
+
+    # How many clients had their reply before the desk last joined a network.
+    pub fn replies_before_last_join(self: @FakeDoor) -> i64
+        if self.joins.len == 0
+            return 0
+        self.joins[self.joins.len - 1].replies
+
+    # How long client `client` waited for its reply, or None without one.
+    pub fn waited(self: @FakeDoor, client: u64) -> Option<u64>
+        for i in 0..self.answers.len
+            if self.answers[i].client == client
+                return Some(self.answers[i].waited)
+        None
+
+    # The last octet of the address client `client` was given: the server
+    # that answered. None without a reply, or with a failure.
+    pub fn answered_by(self: @FakeDoor, client: u64) -> Option<u8>
+        for i in 0..self.answers.len
+            if self.answers[i].client == client
+                return address_in(span_from_vec<u8>(@self.answers[i].body))
+        None
+
+    # The next act of the script, once its time has come.
+    fn next_act(self: @&FakeDoor) -> Option<Act>
+        let at: u64 = self.script.front()?.at
+        if at > g_now
+            return None
+        let event: Event = self.script.pop_front()?
+        Some(event.act)
+
+    # The next piece of work due, or None with the task parked.
+    fn due(self: @&FakeDoor, look_ms: u64) -> Option<Work>
+        loop
+            let client: u64 = (self.times.len - self.script.len()) as u64
+            let ticket: Ticket = Ticket { client: client, seq: 1 }
+            let act: Act = match self.next_act()
+                Some(a) => a
+                None => break
+            match act
+                Ask(name) =>
+                    self.owed += 1
+                    return Some(asks(ticket, 0, name, RecordType.A))
+                AskNumbered(text, number) =>
+                    self.owed += 1
+                    var name: String = string_from(text)
+                    format_into(@&name, "{number}.test")
+                    return Some(asks(ticket, 0, name.as_view(), RecordType.A))
+                AskType(name, qtype) =>
+                    self.owed += 1
+                    return Some(asks(ticket, 0, name, qtype))
+                AskAs(profile, name) =>
+                    self.owed += 1
+                    return Some(asks(ticket, profile, name, RecordType.A))
+                AskAndLeave(name) =>
+                    self.gone.push(client)
+                    return Some(asks(ticket, 0, name, RecordType.A))
+                Leave(earlier) =>
+                    if self.waited(earlier).is_none()
+                        self.owed -= 1
+                    self.gone.push(earlier)
+                LoseNetd =>
+                    g_netd_up = false
+                    self.leased = false
+                    return Some(Work.NetdGone)
+                StartNetd =>
+                    g_netd_up = true
+                    self.published = 1
+                Renew(server) =>
+                    self.lease_server = server
+                    self.leased = true
+                    self.published += 1
+                Flap(server) =>
+                    self.lease_server = server
+                    self.published += 2
+                Administer(request) =>
+                    self.owed += 1
+                    return Some(Work.Ask(Asking {
+                        ticket: ticket, right: Right.Administer, body: admin_body(@request),
+                    }))
+        if self.script.is_empty() and self.owed == 0
+            return Some(Work.Close)
+        if g_now - self.last_look >= look_ms
+            self.last_look = g_now
+            return Some(Work.Look)
+        park_outside(None)
+        None
+
+fn address_in(body: [u8]) -> Option<u8>
+    match decode_response(body)
+        Ok(response) =>
+            match response
+                Answer(packet) =>
+                    match parse_dns_message(span_from_vec<u8>(@packet))
+                        Ok(msg) =>
+                            match msg.answers[0].rdata
+                                A(ip) => Some(ip.d)
+                                _ => None
+                        Err(_) => None
+                _ => None
+        Err(_) => None
+
+impl Door for FakeDoor
+    async fn next(self: @&FakeDoor, look_ms: u64) -> Work
+        await self.due(look_ms)
+
+    fn waits(self: @FakeDoor, client: Ticket) -> bool
+        for i in 0..self.gone.len
+            if self.gone[i] == client.client
+                return false
+        true
+
+    fn reply(self: @&FakeDoor, to: Ticket, body: [u8])
+        if not self.waits(to)
+            return
+        var copy: Vec<u8> = vec_new<u8>()
+        copy.push_span(body)
+        self.owed -= 1
+        self.answers.push(Answered {
+            client: to.client, waited: g_now - self.times[to.client as i64], body: copy,
+        })
+
+    fn show_status(self: @&FakeDoor, read: u64, status: @DnsStatus)
+        pass
+
+    fn joined(self: @&FakeDoor, servers: @Vec<SocketAddr>)
+        self.joins.push(Joined { at: g_now, replies: self.answers.len })
+
+    fn lease(self: @&FakeDoor) -> Option<Lease>
+        if not g_netd_up
+            return None
+        if not self.leased
+            return Some(Lease {
+                held: false, servers: vec_new<SocketAddr>(), published: self.published,
+            })
+        Some(Lease {
+            held: true, servers: one_server(self.lease_server), published: self.published,
+        })

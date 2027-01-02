@@ -1,9 +1,10 @@
 # test/test_serve.ritz - resolvd's request handling, profiles and the lease
 #
-# serve_request is the whole of what resolvd does with one client message,
-# so these drive it with encoded requests over a fake upstream: an answer,
-# the cache on a second ask, a profile's refusal, a message that does not
-# decode, and the lease's servers changing under a running resolver.
+# take_request, and the lookup it may ask for, are the whole of what resolvd
+# does with one client message, so these drive them with encoded requests
+# over a fake upstream: an answer, the cache on a second ask, a profile's
+# refusal, a message that does not decode, and the lease's servers changing
+# under a running resolver.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
@@ -14,10 +15,10 @@ import ritzlib.strview { StrView }
 import dns.policy { DEFAULT_PROFILE, Policy, client_profile, policy_new }
 import dns.protocol { Request, Response, decode_response, encode_request }
 import dns.resolve_toml { ResolveFile, parse_resolve_file }
-import dns.resolver { Resolver }
+import dns.resolver { LOOKUP_MS, Resolver }
 import dns.serve {
-    LeaseWatch, denied_response, ensure_default_profile,
-    lease_watch_new, profile_for, serve_request,
+    Lease, LeaseWatch, denied_response, ensure_default_profile,
+    Intake, lease_watch_new, lookup_reply, profile_for, take_request,
 }
 import dns.types { RecordType }
 import dns.wire { parse_dns_message }
@@ -39,7 +40,15 @@ fn ask_a(name: StrView) -> Vec<u8>
 fn ask(resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>, profile: StrView,
        name: StrView) -> Vec<u8>
     let request: Vec<u8> = ask_a(name)
-    serve_request(resolver, profile, span_from_vec<u8>(@request))
+    reply_to(resolver, profile, span_from_vec<u8>(@request))
+
+# The same for a request already encoded.
+fn reply_to(resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>,
+            profile: StrView, request: [u8]) -> Vec<u8>
+    match take_request(resolver, profile, request)
+        Answered(reply) => reply
+        Lookup(name, qtype) =>
+            lookup_reply(await resolver.ask_servers(name.as_view(), qtype, profile, LOOKUP_MS))
 
 # The Response `bytes` holds; BadRequest when it does not decode.
 fn response_of(bytes: Vec<u8>) -> Response
@@ -53,6 +62,10 @@ fn default_over(servers: Vec<SocketAddr>) -> Policy
     ensure_default_profile(@&policy)
     policy.set_lease_servers(servers)
     policy
+
+# The lease of one server, on the `published`th write of its record.
+fn lease(server: StrView, published: u64) -> Lease
+    Lease { held: true, servers: one_server(server), published: published }
 
 # The first answer's IPv4 address of the Answer `response`, as its last
 # octet, or 0 when it is not one.
@@ -74,7 +87,7 @@ fn answered_last_octet(response: Response) -> u8
     0
 
 [[test]]
-fn test_serve_request_answers_then_serves_the_cache() -> i32
+fn test_request_answers_then_serves_the_cache() -> i32
     var transport = fake_transport()
     transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
     var resolver = make_resolver(transport)
@@ -87,7 +100,7 @@ fn test_serve_request_answers_then_serves_the_cache() -> i32
     0
 
 [[test]]
-fn test_serve_request_refuses_a_name_outside_the_profile() -> i32
+fn test_request_refuses_a_name_outside_the_profile() -> i32
     var transport = fake_transport()
     transport.push_step(Step.A(ip4(10, 0, 0, 1), 300))
     var resolver = make_resolver(transport)
@@ -108,7 +121,7 @@ fn test_serve_request_refuses_a_name_outside_the_profile() -> i32
     0
 
 [[test]]
-fn test_serve_request_reports_a_lookup_failure() -> i32
+fn test_request_reports_a_lookup_failure() -> i32
     var transport = fake_transport()
     transport.push_step(Step.NxDomain(60))
     var resolver = make_resolver(transport)
@@ -124,13 +137,13 @@ fn test_serve_request_reports_a_lookup_failure() -> i32
     0
 
 [[test]]
-fn test_serve_request_answers_garbage_with_bad_request() -> i32
+fn test_request_answers_garbage_with_bad_request() -> i32
     var resolver = make_resolver(fake_transport())
     resolver.set_policy(default_over(one_server("10.0.2.2:53")))
     var garbage: Vec<u8> = vec_new<u8>()
     garbage.push(0xFF)
     garbage.push(0x01)
-    match response_of(serve_request(@&resolver, DEFAULT_PROFILE, span_from_vec<u8>(@garbage)))
+    match response_of(reply_to(@&resolver, DEFAULT_PROFILE, span_from_vec<u8>(@garbage)))
         BadRequest => pass
         _ =>
             assert false, "BadRequest"
@@ -185,14 +198,14 @@ fn test_lease_change_swaps_the_upstream_without_a_restart() -> i32
     ensure_default_profile(@&policy)
     resolver.set_policy(policy)
     var watch: LeaseWatch = lease_watch_new()
-    match watch.changed(one_server("10.0.2.3:53"))
+    match watch.changed(lease("10.0.2.3:53", 1))
         Some(servers) => resolver.set_lease_servers(servers)
         None =>
             assert false, "the first lease is a change"
     let first: Response = response_of(ask(@&resolver, DEFAULT_PROFILE, "one.test"))
     assert answered_last_octet(first) == 1, "answered"
-    assert watch.changed(one_server("10.0.2.3:53")).is_none(), "the same lease again is no change"
-    match watch.changed(one_server("10.0.2.2:5353"))
+    assert watch.changed(lease("10.0.2.3:53", 2)).is_none(), "the same lease again is no change"
+    match watch.changed(lease("10.0.2.2:5353", 3))
         Some(servers) => resolver.set_lease_servers(servers)
         None =>
             assert false, "a new server set is a change"
@@ -202,6 +215,15 @@ fn test_lease_change_swaps_the_upstream_without_a_restart() -> i32
     let new_server: SocketAddr = addr("10.0.2.2:5353")
     assert resolver.transport().server_at(0).equals(@old_server), "the first lease's server"
     assert resolver.transport().server_at(1).equals(@new_server), "the new lease's server"
+    0
+
+# A netd that starts again counts its writes from the start.
+[[test]]
+fn test_lease_of_a_restarted_netd_is_a_change() -> i32
+    var watch: LeaseWatch = lease_watch_new()
+    assert watch.changed(lease("10.0.2.3:53", 9)).is_some(), "the first lease"
+    assert watch.changed(lease("10.0.2.3:53", 1)).is_some(), "fewer writes: another netd"
+    assert watch.changed(lease("10.0.2.3:53", 2)).is_none(), "its renewal is no change"
     0
 
 [[test]]

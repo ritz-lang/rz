@@ -1,0 +1,326 @@
+# lib/desk.ritz - how resolvd takes its clients' requests and answers them
+#
+# The Desk takes one piece of work at a time from a Door (resolvd's kernel
+# exchanges, or a test's script). What the resolver can answer itself it
+# answers at once. A name a server must be asked for goes to one of
+# MAX_LOOKUPS tasks, so a slow server holds up nobody else, and waits in line
+# while all of them are busy. The line is first come, first served, and a
+# lookup begun while others wait for a free task gets CROWDED_MS, not LOOKUP_MS:
+# so the last of resolvd's 70 clients begins within 11 s, inside the 15 s it
+# waits for a reply (70 clients over 12 tasks is 7 s, then 4 rounds of 1 s).
+#
+# Before each request the desk looks at the lease, and while netd is away it
+# holds every request (dns.netd_gap). A request whose client has gone is
+# dropped, so a program that asks and exits leaves no lookup to wait behind.
+#
+# Clients that want one name share one lookup. Each query in flight for a
+# name is one more that a forged answer may match (RFC 5452, section 5), so a
+# client must not be able to have many.
+
+import ritzlib.async.boxed { BoxFuture, box_future }
+import ritzlib.async.runtime { Runtime, TaskWaiter, yielded }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+
+import dns.admin_serve { ConfigSource, serve_admin_message }
+import dns.drain { drain_move }
+import dns.name { canonical_name }
+import dns.netd_gap { Network, follow_lease }
+import dns.resolver { LOOKUP_MS, ResolveError, Resolver }
+import dns.serve {
+    Intake, Lease, denied_response, lookup_reply, profile_for, take_request,
+}
+import dns.status { DnsStatus, dns_status }
+import dns.transport { Clock, DnsTransport, Random }
+import dns.types { Message, RecordType }
+
+# The names asked of servers at once. Each holds one of the 16 endpoints an
+# attachment to netd has.
+pub const MAX_LOOKUPS: i64 = 12
+
+# The longest a lookup may take when others waited for a free task as it
+# began.
+const CROWDED_MS: u64 = 1000
+
+# How often the desk looks at the lease when nobody asks.
+const LOOK_MS: u64 = 1000
+
+# The request a reply answers: a client, and its request's number.
+pub struct Ticket
+    client: u64
+    seq: u64
+
+# What a Door hands the desk next.
+pub enum Work
+    Ask(Asking)                     # a client's request
+    Status(u64)                     # a status read, by the Door's number for it
+    Look                            # nobody asked anything for a while
+    NetdGone                        # netd ended; the lease was its
+    Close                           # the service cannot go on
+
+# One client's request.
+pub struct Asking
+    ticket: Ticket
+    right: Right
+    body: Vec<u8>
+
+# What the client may do.
+pub enum Right
+    Resolve(u32)                    # ask for names, under this profile number
+    Administer                      # change the resolver too
+
+# Where the desk's work comes from and its replies go.
+pub trait Door
+    # The next piece of work. Waits for it, and gives Look at least every
+    # `look_ms` while there is none.
+    async fn next(self: @&Self, look_ms: u64) -> Work
+    # True until the client has gone.
+    fn waits(self: @Self, client: Ticket) -> bool
+    # Send `body` to the client `to` names; nothing when it has gone.
+    fn reply(self: @&Self, to: Ticket, body: [u8])
+    # Answer the status read a Work.Status named.
+    fn show_status(self: @&Self, read: u64, status: @DnsStatus)
+    # The desk now uses `servers`, those of a network just joined.
+    fn joined(self: @&Self, servers: @Vec<SocketAddr>)
+    # What netd says of its lease, or None while there is no netd.
+    fn lease(self: @&Self) -> Option<Lease>
+
+# What a server is asked.
+struct Wanted
+    profile: String
+    name: String                    # canonical
+    qtype: RecordType
+
+impl Wanted
+    fn same(self: @Wanted, other: @Wanted) -> bool
+        self.qtype.value() == other.qtype.value() and self.name.eq(other.name.as_view()) and
+            self.profile.eq(other.profile.as_view())
+
+    fn clone(self: @Wanted) -> Wanted
+        Wanted { profile: self.profile.clone(), name: self.name.clone(), qtype: self.qtype }
+
+# A question, and every client to tell its answer.
+struct Lookup
+    question: Wanted
+    tickets: Vec<Ticket>
+
+# The place in `lookups` of the one for `question`.
+fn place_of(lookups: @Vec<Lookup>, question: @Wanted) -> Option<i64>
+    for i in 0..lookups.len
+        if lookups[i].question.same(question)
+            return Some(i)
+    None
+
+pub struct Desk<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource>
+    resolver: Resolver<T, S, C, R>
+    door: D
+    config: G
+    network: Network
+    asking: Vec<Asking>             # requests not looked at yet, oldest first
+    line: Vec<Lookup>               # lookups no task has begun, oldest first
+    begun: Vec<Lookup>              # the lookup of each busy task
+    idle: Vec<TaskWaiter>           # where each lookup task waits for the next
+
+pub fn desk_new<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource>(
+    resolver: Resolver<T, S, C, R>, network: Network, door: D, config: G
+) -> Desk<T, S, C, R, D, G>
+    var idle: Vec<TaskWaiter> = vec_new<TaskWaiter>()
+    for _ in 0..MAX_LOOKUPS
+        idle.push(TaskWaiter.new())
+    Desk {
+        resolver: resolver, door: door, config: config, network: network,
+        asking: vec_new<Asking>(), line: vec_new<Lookup>(), begun: vec_new<Lookup>(), idle: idle,
+    }
+
+impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource> Drop for Desk<T, S, C, R, D, G>
+    fn drop(self: @&Desk<T, S, C, R, D, G>)
+        drain_move<Asking>(@&self.asking)
+        drain_move<Lookup>(@&self.line)
+        drain_move<Lookup>(@&self.begun)
+
+impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource> Desk<T, S, C, R, D, G>
+    pub fn door(self: @Desk<T, S, C, R, D, G>) -> @D
+        @self.door
+
+    pub fn resolver(self: @Desk<T, S, C, R, D, G>) -> @Resolver<T, S, C, R>
+        @self.resolver
+
+    # Serve until the Door closes. Lookups still in flight then are dropped.
+    pub fn serve(self: @&Desk<T, S, C, R, D, G>)
+        var rt: Runtime = Runtime.new()
+        var tasks: Vec<BoxFuture<()>> = vec_new<BoxFuture<()>>()
+        for i in 0..MAX_LOOKUPS
+            tasks.push(box_future(look_up<T, S, C, R, D, G>(self, i)))
+            rt.spawn(tasks[i].future())
+        var front = take_work<T, S, C, R, D, G>(self)
+        rt.block_on(@&front)
+
+    fn now_ms(self: @&Desk<T, S, C, R, D, G>) -> u64
+        self.resolver.clock().now_ms()
+
+    # Take in what netd says of its lease, and let the lookups that waited
+    # for it begin.
+    fn look_at_lease(self: @&Desk<T, S, C, R, D, G>)
+        let lease: Option<Lease> = self.door.lease()
+        let now: u64 = self.now_ms()
+        match follow_lease(@&self.network, @&self.resolver, lease, now)
+            Some(servers) => self.door.joined(@servers)
+            None => pass
+        if self.line.len > 0 and not self.network.holds_requests(now)
+            for i in 0..self.idle.len
+                self.idle[i].wake()
+
+    # The oldest request, unless requests wait for netd.
+    fn next_request(self: @&Desk<T, S, C, R, D, G>) -> Option<Asking>
+        self.drop_departed()
+        if self.asking.len == 0 or self.network.holds_requests(self.now_ms())
+            return None
+        Some(self.asking.remove(0))
+
+    # Forget what only departed clients wait for, a lookup a task has begun
+    # excepted. So no more is kept than there are clients.
+    fn drop_departed(self: @&Desk<T, S, C, R, D, G>)
+        var i: i64 = 0
+        while i < self.asking.len
+            if self.door.waits(self.asking[i].ticket)
+                i += 1
+            else
+                self.asking.remove_at(i)
+        i = 0
+        while i < self.line.len
+            keep_waiting<D>(@&self.line[i].tickets, @self.door)
+            if self.line[i].tickets.len > 0
+                i += 1
+            else
+                self.line.remove_at(i)
+        for k in 0..self.begun.len
+            keep_waiting<D>(@&self.begun[k].tickets, @self.door)
+
+    # Keep `request` until its turn.
+    fn take_in(self: @&Desk<T, S, C, R, D, G>, request: Asking)
+        let ticket: Ticket = request.ticket
+        if not self.asking.push(request)
+            self.fail(ticket)
+
+    fn fail(self: @&Desk<T, S, C, R, D, G>, ticket: Ticket)
+        let failed: Vec<u8> = lookup_reply(Err(ResolveError.ServFail))
+        self.door.reply(ticket, span_from_vec<u8>(@failed))
+
+    fn answer(self: @&Desk<T, S, C, R, D, G>, request: Asking)
+        match request.right
+            Resolve(number) => self.query(request.ticket, number, request.body)
+            Administer => self.administer(request.ticket, request.body)
+
+    fn query(self: @&Desk<T, S, C, R, D, G>, ticket: Ticket, number: u32, body: Vec<u8>)
+        let profile: String = match profile_for(self.resolver.policy(), number)
+            Some(name) => string_from(name)
+            None =>
+                let denied: Vec<u8> = denied_response()
+                self.door.reply(ticket, span_from_vec<u8>(@denied))
+                return
+        match take_request(@&self.resolver, profile.as_view(), span_from_vec<u8>(@body))
+            Answered(reply) => self.door.reply(ticket, span_from_vec<u8>(@reply))
+            Lookup(name, qtype) =>
+                self.enqueue(ticket, Wanted {
+                    profile: profile, name: canonical_name(name.as_view()), qtype: qtype,
+                })
+
+    # Have `question` asked for `ticket`, by a lookup for it if there is one.
+    fn enqueue(self: @&Desk<T, S, C, R, D, G>, ticket: Ticket, question: Wanted)
+        let kept: bool = match place_of(@self.begun, @question)
+            Some(i) => self.begun[i].tickets.push(ticket)
+            None =>
+                match place_of(@self.line, @question)
+                    Some(i) => self.line[i].tickets.push(ticket)
+                    None => self.add_to_line(ticket, question)
+        if not kept
+            self.fail(ticket)
+
+    fn add_to_line(self: @&Desk<T, S, C, R, D, G>, ticket: Ticket, question: Wanted) -> bool
+        var tickets: Vec<Ticket> = vec_new<Ticket>()
+        tickets.push(ticket) and self.line.push(Lookup { question: question, tickets: tickets })
+
+    # True when more lookups wait in line than there are free tasks.
+    fn is_crowded(self: @Desk<T, S, C, R, D, G>) -> bool
+        self.line.len > MAX_LOOKUPS - self.begun.len
+
+    # A poll source: the next question in line, for the task `slot`, which
+    # calls finish with its outcome. None begins while requests wait for netd.
+    fn begin(self: @&Desk<T, S, C, R, D, G>, slot: i64) -> Option<Wanted>
+        if not self.network.holds_requests(self.now_ms())
+            self.drop_departed()
+            if self.line.len > 0
+                let oldest: Lookup = self.line.remove(0)
+                let question: Wanted = oldest.question.clone()
+                self.begun.push(oldest)
+                return Some(question)
+        self.idle[slot].park()
+        None
+
+    # Tell everybody who asked `question` its outcome.
+    fn finish(
+        self: @&Desk<T, S, C, R, D, G>, question: @Wanted, outcome: Result<Message, ResolveError>
+    )
+        let done: Lookup = match place_of(@self.begun, question)
+            Some(i) => self.begun.remove(i)
+            None => return
+        let reply: Vec<u8> = lookup_reply(outcome)
+        for ticket in done.tickets
+            self.door.reply(ticket, span_from_vec<u8>(@reply))
+
+    fn administer(self: @&Desk<T, S, C, R, D, G>, ticket: Ticket, body: Vec<u8>)
+        let reply: Vec<u8> = match serve_admin_message(
+            @&self.resolver, @&self.config, true, span_from_vec<u8>(@body))
+            Ok(bytes) => bytes
+            # Only a reply that cannot be encoded lands here; the client
+            # still gets an answer, which it reports as a bad message.
+            Err(_) => denied_response()
+        self.door.reply(ticket, span_from_vec<u8>(@reply))
+
+async fn take_work<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource>(
+    desk: @&Desk<T, S, C, R, D, G>
+)
+    loop
+        desk.look_at_lease()
+        match desk.next_request()
+            Some(request) =>
+                desk.answer(request)
+                # Clients that ask without a pause leave the lookups a turn.
+                await yielded()
+                continue
+            None => pass
+        let look_ms: u64 = desk.network.retry_ms(desk.now_ms()).unwrap_or(LOOK_MS)
+        let work: Work = await desk.door.next(look_ms)
+        match work
+            Ask(request) => desk.take_in(request)
+            Status(read) =>
+                let status: DnsStatus = dns_status(desk.resolver.policy(), desk.resolver.cache())
+                desk.door.show_status(read, @status)
+            Look => pass
+            NetdGone => desk.network.lose_netd(desk.now_ms())
+            Close => return
+
+# Drop from `tickets` those of clients that have gone.
+fn keep_waiting<D: Door>(tickets: @&Vec<Ticket>, door: @D)
+    var i: i64 = 0
+    while i < tickets.len
+        if door.waits(tickets[i])
+            i += 1
+        else
+            tickets.remove_at(i)
+
+# One lookup task: ask for the next name in line, tell its clients, go on.
+async fn look_up<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, D: Door, G: ConfigSource>(
+    desk: @&Desk<T, S, C, R, D, G>, slot: i64
+)
+    loop
+        let question: Wanted = await desk.begin(slot)
+        let budget_ms: u64 = if desk.is_crowded() then CROWDED_MS else LOOKUP_MS
+        let outcome: Result<Message, ResolveError> = await desk.resolver.ask_servers(
+            question.name.as_view(), question.qtype, question.profile.as_view(), budget_ms
+        )
+        desk.finish(@question, outcome)

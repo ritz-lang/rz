@@ -32,8 +32,11 @@ then changes resolvd's live state with /bin/resolvctl:
 `stalled_checks` then adds a rule for stalled.test to a server that truncates
 over UDP and never answers a SYN (stalled_dns.py):
 
-  resolvd_probe a.stalled.test A  fails
-  resolvd_probe example.test MX   is answered, with the connect unanswered
+  four probes of names under stalled.test in the background, and one of
+  example.test MX beside them     the MX answer comes before any of theirs
+  svc logs svcd                   resolvd answered svcd's Pings meanwhile
+  resolvd_probe example.test MX   answered again after a flush, with their
+                                  connects still unanswered
 
 How often each fixture was asked is the caller's check, from their logs
 (ASKED, A_QUESTION): the cache answers the rest.
@@ -51,6 +54,7 @@ MANY_CLIENTS = 10
 CLIENTS_PER_LINE = 5
 CTL = "/bin/resolvctl"
 STALLED_ASKED = "stalled: query answered TC"
+STALLED_CLIENTS = 4
 CONFINE = "/bin/confine"
 # What the default fixture logs for the questions asked of it.
 ASKED = (
@@ -162,17 +166,30 @@ def resolvd_checks(guest: Guest, dns_port: int, split_port: int,
         lambda ls: (_has(ls, "resolvctl: permission denied") and _last(ls, "1")))
 
 
+def _mx_before_failures(lines: list[str]) -> bool:
+    """The MX answer, then STALLED_CLIENTS probes that got none."""
+    answers = [i for i, line in enumerate(lines) if "mail.example.test" in line]
+    failures = [i for i, line in enumerate(lines)
+                if line.startswith(("status: ", "resolvd: "))]
+    return (len(answers) == 1 and len(failures) == STALLED_CLIENTS
+            and answers[0] < failures[0])
+
+
 def stalled_checks(guest: Guest, port: int) -> None:
-    """A server that hangs fails its own lookup and no later one."""
+    """A server that hangs holds up its own askers and nobody else."""
     run = guest.run
     run(f"{CTL} rule add stalled.test 10.0.2.2:{port} ; {CTL} flush ; echo $?",
         "resolvctl rule add: stalled.test goes to the server that hangs",
         lambda ls: _last(ls, "0"))
-    run(f"{PROBE} a.stalled.test A ; echo $?",
-        "a name there fails", lambda ls: (_has(ls, "status: every server failed")
-                                          and _last(ls, "1")))
-    run(f"{PROBE} example.test MX ; echo $?",
-        "example.test is answered after it, its connect unanswered",
+    slow = " ".join(f"{PROBE} {c}.stalled.test A &" for c in "abcd"[:STALLED_CLIENTS])
+    run(f"{slow} sleep 1 ; {PROBE} example.test MX ; wait",
+        f"example.test is answered while {STALLED_CLIENTS} lookups hang",
+        _mx_before_failures)
+    run("svc logs svcd",
+        "and svcd had an answer to its Pings: they hang longer than its health_ms",
+        lambda ls: _has(ls, "started resolvd") and not _has(ls, "resolvd hung"))
+    run(f"{CTL} flush ; {PROBE} example.test MX ; echo $?",
+        "example.test is answered after they gave up, their connects unanswered",
         lambda ls: (_has(ls, "mail.example.test") and _last(ls, "0")))
     run(f"{CTL} rule del stalled.test ; echo $?",
         "resolvctl rule del: removes the rule, exit 0", lambda ls: _last(ls, "0"))

@@ -192,10 +192,23 @@ Everything a server sends is untrusted input:
   set is zero (RFC 2181 section 8). When the default servers change (the
   lease names others, or a reload does), the whole cache is dropped; a
   renewal with the same servers keeps it.
+  A link that drops and returns is another network even when both name the
+  same server: netd then writes the lease record more than once between two
+  looks, and a renewal writes it once.
 - **Time.** One lookup ends within 7 seconds, over every server, try and
   CNAME hop, whatever `timeout` and `tries` say, and a TCP connect nobody
-  answers holds up no other request. resolvd serves one client at
-  a time, and a client waits 15 seconds for its reply.
+  answers holds up no other request. A client waits 15 seconds for its reply.
+- **Many clients.** resolvd asks servers for up to 12 names at once, so a slow
+  server holds up only its own askers. What the hosts file or the cache holds
+  is answered at once. Other names wait in line, first come, first served,
+  and a lookup begun while others wait for a place gets 1 second, so even
+  the last of 70 clients has its turn within 11 seconds. Clients of one
+  profile that want the same name and type share one lookup, so none can have
+  many queries in flight for a forged answer to match. Each client exchange
+  has one request in flight, and a process may hold several exchanges.
+- **Changes under a lookup.** When the lease, a rule, the file or the cache is
+  changed while a lookup is in flight, it starts again within its 7 seconds,
+  and what it was told before is neither answered nor cached.
 
 ## Configuration: `/etc/resolve.toml`
 
