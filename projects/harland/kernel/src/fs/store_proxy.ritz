@@ -32,7 +32,7 @@ import storage_abi.exchange {
 import storage_abi.request { StoreKind, ReqArgs, NO_ARGS }
 import storage_abi.ring { StoreClient }
 import storage_abi.exchange { StoreDone }
-import storage_abi.client { Waiter, Call, Answered, CallError, store_answer, store_call }
+import storage_abi.client { Waiter, Call, Answered, CallError, store_answer, store_call, store_rejoin }
 
 # The most bytes one Read or Write request moves: the arena less room for
 # nothing else, since neither carries a path.
@@ -76,13 +76,38 @@ pub struct ProxyEnd<W>
     tag: u32
     owed: Option<Owed>
     over: Option<Errno>
+    ring_mapped: bool       # the process writes the ring too
 
 impl<W: Waiter> ProxyEnd<W>
     pub fn new(client: StoreClient, waiter: W) -> ProxyEnd<W>
-        ProxyEnd { client: client, waiter: waiter, tag: 0, owed: None, over: None }
+        ProxyEnd { client: client, waiter: waiter, tag: 0, owed: None, over: None, ring_mapped: false }
 
     pub fn waiter(self: @&ProxyEnd<W>) -> @&W
         @&self.waiter
+
+    # Whether the next call's wait is on the service's own CPU.
+    pub fn sits_beside(self: @&ProxyEnd<W>, is_beside: bool)
+        self.client.sits_beside(is_beside)
+
+    # The process has the ring mapped and writes its own requests from here
+    # on: each call takes the ring up as the process left it.
+    pub fn map_ring(self: @&ProxyEnd<W>)
+        self.ring_mapped = true
+
+    # The process's own wait on its ring: the service woken if `wakes`, then,
+    # if `sleeps`, asleep until an answer is there that it has not reaped.
+    # It may wake with none there. The process may have moved since it last
+    # looked, so the service is told here whether it runs on its CPU.
+    pub fn wait_ring(self: @&ProxyEnd<W>, wakes: bool, sleeps: bool, is_beside: bool) -> Result<(), CallError>
+        self.waiter.starts()
+        self.client.sits_beside(is_beside)
+        self.client.park(sleeps)
+        if wakes
+            self.waiter.notify()?
+        if not sleeps
+            return Ok(())
+        self.client.follow()
+        self.waiter.wait(@self.client)
 
     # The stat of `path`.
     pub fn stat(self: @&ProxyEnd<W>, path: StrView) -> Result<StatRecord, Errno>
@@ -305,8 +330,19 @@ impl<W: Waiter> ProxyEnd<W>
         data: i64, put: Span<u8>,
     ) -> Result<Answered, Errno>
         self.waiter.starts()
-        self.take_owed()?
+        if self.ring_mapped then self.take_up()? else self.take_owed()?
         self.send(kind, args, path, path2, data, put)
+
+    # The ring as the process left it, with nothing outstanding. An answer
+    # nobody waits for is dropped, a handle with it: the process's own.
+    fn take_up(self: @&ProxyEnd<W>) -> Result<(), Errno>
+        match self.over
+            Some(why) => return Err(why)
+            None => pass
+        self.owed = None
+        match store_rejoin<W>(@&self.client, @&self.waiter)
+            Ok(_) => Ok(())
+            Err(why) => Err(self.failed(why))
 
     # The answer a timed-out call left, taken, and the handle it opened
     # closed: the exchange is free for the next call.

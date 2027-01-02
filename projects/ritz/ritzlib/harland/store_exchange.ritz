@@ -1,0 +1,262 @@
+# ritzlib/harland/store_exchange.ritz - the storage exchange's layout (docs/STORAGE_SERVICE.md section 5.2)
+#
+# One exchange between a client process and the storage service: a
+# submission ring (client -> service), a completion ring (service -> client)
+# and a data arena, in one region of STORE_REGION_SIZE bytes laid out by the
+# STORE_*_OFF table below; after it an authority page the kernel writes and
+# a grant page the service writes: one object of STORE_EXCHANGE_SIZE bytes.
+# The service maps all of it. The client is the kernel's proxy, which maps
+# nothing, and the process itself once it asks (StoreRing): it gets the region
+# to write and the two pages to read.
+#
+# The two control blocks are driver_abi's SpscCtrl bytes (write_idx at 0,
+# read_idx at 0x40, the u32 wake word at 0x80, 0xC0 bytes in a 0x100 block),
+# and the publication rule is the frame ring's: fill the slot, release-store
+# the index, then fence and look at the peer's park word. The numbers are
+# the contract, so this module imports nothing, and harland/storage_abi's
+# test/test_layout.ritz pins them.
+#
+# Ownership of a request: its slot and the arena bytes it names belong to
+# the service from the client's publish until its completion is posted.
+# The service advances the submission ring's read_idx only past requests it
+# has answered, so a slot is not reused early; the client keeps the arena
+# bytes untouched on its own word. A client that breaks that corrupts its
+# own request and nothing else: the service reads every field once, into
+# its own memory, and checks it there.
+
+# Ring depth: a power of two, the slot of request `seq` is seq & mask.
+pub const STORE_DEPTH: u64 = 128
+pub const STORE_DEPTH_MASK: u64 = STORE_DEPTH - 1
+
+# The data arena: paths, directory pages, stat records and the bytes of a
+# read or write. 1 MiB, the size of the pieces the kernel cuts a pool
+# write into, so one request carries what one of them did.
+pub const STORE_ARENA_SIZE: u64 = 0x100000
+
+# The region. Both control blocks and both park words share page 0.
+pub const STORE_SUB_CTRL_OFF: u64 = 0x0000       # SpscCtrl; the client stores write_idx
+pub const STORE_DONE_CTRL_OFF: u64 = 0x0100      # SpscCtrl; the service stores write_idx
+pub const STORE_SERVICE_PARK_OFF: u64 = 0x0200   # u32 STORE_AWAKE / STORE_PARKED; the service stores
+pub const STORE_CLIENT_PARK_OFF: u64 = 0x0204    # u32 STORE_AWAKE / STORE_PARKED, | STORE_BESIDE; the client stores
+pub const STORE_SUB_DESC_OFF: u64 = 0x1000       # StoreReq[STORE_DEPTH], 8 KiB
+pub const STORE_DONE_DESC_OFF: u64 = 0x3000      # StoreDone[STORE_DEPTH], 4 KiB
+pub const STORE_ARENA_OFF: u64 = 0x4000          # STORE_ARENA_SIZE bytes
+pub const STORE_REGION_SIZE: u64 = 0x104000      # 260 pages
+pub const STORE_AUTH_OFF: u64 = 0x104000         # AuthPage; the kernel writes
+pub const STORE_GRANT_OFF: u64 = 0x105000        # [STORE_HANDLES_MAX]GrantEntry; the service writes
+pub const STORE_EXCHANGE_SIZE: u64 = 0x106000    # 262 pages: the region and both pages
+
+# The open files the kernel lends to a process that has its ring mapped:
+# [STORE_LENT_MAX]LentFile, one for each fd below that, in page 0.
+pub const STORE_LENT_OFF: u64 = 0x0400
+pub const STORE_LENT_MAX: u64 = 128
+
+# The prefix the service is mounted at, for a client that has its ring
+# mapped to know which paths to ask it for: a MountName, in page 0. The
+# kernel writes it when it maps the ring, and never reads it.
+pub const STORE_MOUNT_OFF: u64 = 0x0C00
+pub const STORE_MOUNT_MAX: u64 = 128
+
+pub struct MountName
+    len: u64
+    bytes: [STORE_MOUNT_MAX]u8
+
+# The wake words: SpscCtrl.wake (0x80) inside each control block.
+pub const STORE_SUB_WAKE_OFF: u64 = 0x0080
+pub const STORE_DONE_WAKE_OFF: u64 = 0x0180
+
+# A park word. Before a wait that can sleep a side stores PARKED, fences
+# and looks at its inbound ring again: what was published by then is
+# served, not slept on. It stores AWAKE once the wait returns. The other
+# side publishes (release-store write_idx), fences, and notifies only when
+# it loads PARKED. A zeroed region reads AWAKE.
+#
+# A client on the service's own CPU adds BESIDE, parked or not: it can run
+# only while the service sleeps, so the service must not poll for its next
+# request. Its wake of the service may switch to the service at once, so it
+# is answered before it could say it is parked.
+pub const STORE_AWAKE: u32 = 0
+pub const STORE_PARKED: u32 = 1
+pub const STORE_BESIDE: u32 = 2
+
+# ============================================================================
+# Requests and completions
+# ============================================================================
+
+# StoreReq.kind is a StoreKind (request.ritz): the table there says which
+# fields each kind uses and what its completion carries. Every path is
+# absolute and resolved (no `.` or `..` component, no `//`, no trailing `/`
+# but the root's), as the kernel holds it.
+#
+# A kind of STORE_WITHDRAWN is a request its client stopped waiting for
+# before the service took it. It is no kind, so the service refuses it, and
+# the client reads that answer only to have its slot and arena back.
+#
+# STORE_SHARE is the kernel's at a spawn: on the exchange it has just made
+# for the child, it names the parent's pid and the parent's handle on a
+# file the child inherits, and the service installs the same open under
+# the same id in the child's table, which is empty but for earlier shares,
+# so no id is taken twice. Each holder's fd then names one id on its own
+# exchange. A pid is the kernel's word: on an exchange whose process writes
+# its own ring (STORE_GRANT_OWN_RING) the service refuses STORE_SHARE.
+
+pub const STORE_WITHDRAWN: u16 = 0
+
+# STORE_OPEN's flags. With none the file must exist and is read-only.
+pub const STORE_OPEN_WRITE: u16 = 1
+pub const STORE_OPEN_CREATE: u16 = 2    # make it if missing, with arg's mode
+pub const STORE_OPEN_EXCL: u16 = 4      # with CREATE: refuse a file already there
+pub const STORE_OPEN_TRUNC: u16 = 8     # with WRITE: empty it
+pub const STORE_OPEN_FLAGS: u16 = 15    # every flag above
+
+# STORE_WRITE's flags. APPEND writes at the file's end as the service
+# finds it, so two appenders never write at one offset; the request's
+# offset is then 0.
+pub const STORE_WRITE_APPEND: u16 = 1
+pub const STORE_WRITE_FLAGS: u16 = 1    # every flag above
+
+# STORE_ENTRIES' aux when the directory has no more entries.
+pub const STORE_END_OF_DIR: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# Bytes of one path; a longer one is refused (ENAMETOOLONG).
+pub const STORE_PATH_MAX: u64 = 1024
+
+# One request slot. Every field is the client's and so untrusted: the
+# service copies the slot once, checks the copy (a known kind, only that
+# kind's fields, every range inside the arena) and copies each path out of
+# the arena once. A range is (off, len) in the arena; one a kind does not
+# use is (0, 0). Little-endian, 64 bytes.
+pub struct StoreReq
+    kind: u16                     # a StoreKind (request.ritz)
+    flags: u16                    # STORE_OPEN_* for an Open, STORE_WRITE_* for a Write, else 0
+    tag: u32                      # the client's; the completion echoes it
+    handle: u32                   # a handle the service gave, else 0
+    _pad: u32                     # must be 0
+    offset: u64                   # file offset, new size or directory cookie
+    arg: u64                      # mode or time, as the kind says
+    path_off: u32
+    path_len: u32
+    path2_off: u32
+    path2_len: u32
+    data_off: u32
+    data_len: u32
+    _rsv: u64                     # must be 0
+
+# One completion slot: the service's answer to the request whose tag it
+# carries. status is 0 or a negative errno. Little-endian, 32 bytes.
+pub struct StoreDone
+    tag: u32
+    status: i32
+    value: u64                    # bytes, a handle or a count, as the kind says
+    aux: u64                      # the next cookie, or a file's size
+    _pad: u64                     # 0
+
+# ============================================================================
+# What the service writes into the data range
+# ============================================================================
+
+# A file's attributes: what StoreKind.Stat and StatHandle write. 40 bytes.
+pub struct StatRecord
+    ino: u64
+    size: u64
+    mtime_ns: i64
+    mode: u32
+    links: u32
+    kind: u8                      # a StoreFileKind (request.ritz)
+    _pad: [7]u8
+
+# One entry of a STORE_ENTRIES page: this head, then name_len bytes of the
+# name, then zeros to the next multiple of 8. The page holds as many whole
+# entries as fit in data.
+pub struct EntryHead
+    stat: StatRecord
+    name_len: u32
+    _pad: u32
+
+# The pool's space, for statfs. 24 bytes.
+pub struct SpaceRecord
+    total: u64
+    free: u64
+    writable: u64
+
+# ============================================================================
+# The authority page (kernel-written, read-only to both sides)
+# ============================================================================
+
+# The caller's NAMESPACE capabilities, as the kernel's table holds them, and
+# its grant word. The kernel rewrites the page when NsNarrow or CapRevoke
+# changes them: it makes `seq` odd, writes, then makes it even again. A
+# reader copies the page and uses the copy only if `seq` was even and the
+# same before and after; else it reads again. A zeroed page grants nothing.
+pub const STORE_AUTH_CAPS: u64 = 16          # a login's capabilities
+pub const STORE_AUTH_ROOT_MAX: u64 = 128     # the kernel's NsRoot holds 128
+
+# NAMESPACE rights, the kernel's cap/types.ritz bits.
+pub const STORE_RIGHT_READ: u32 = 1
+pub const STORE_RIGHT_WRITE: u32 = 2
+pub const STORE_RIGHT_CREATE: u32 = 512
+pub const STORE_RIGHT_DELETE: u32 = 1024
+pub const STORE_RIGHT_LIST: u32 = 2048
+
+# One capability: the rights it grants under the subtree `root` names (a
+# resolved absolute path; "/" is the whole tree). 136 bytes.
+pub struct AuthCap
+    rights: u32
+    root_len: u32
+    root: [STORE_AUTH_ROOT_MAX]u8
+
+# AuthPage.grant: the client's process has the ring mapped and writes its
+# own requests. The kernel sets it before it maps the ring and never clears
+# it, so a page read after a request was taken says who may have written it.
+pub const STORE_GRANT_OWN_RING: u32 = 1
+
+# AuthPage.grant: the service has exited, so nothing sent from here on is
+# answered. Only an exchange whose ring is mapped is told.
+pub const STORE_GRANT_OVER: u32 = 2
+
+pub struct AuthPage
+    seq: u64
+    grant: u32                    # STORE_GRANT_OWN_RING, beside the caller's SERVICE grant word
+    count: u32                    # caps in use, at most STORE_AUTH_CAPS
+    caps: [STORE_AUTH_CAPS]AuthCap
+    held: u32                     # every right of every NAMESPACE capability, wherever it is rooted
+    _pad: u32
+
+# ============================================================================
+# The grant page (service-written, read-only to the client)
+# ============================================================================
+
+# Handles one exchange may hold open, and so the grant page's entries.
+pub const STORE_HANDLES_MAX: u64 = 256
+
+# What an open handle allows, for the kernel to read at a proxied read or
+# an mmap. Entry i describes the handle whose slot is i; `handle` 0 is a
+# free entry. The service stores the other fields before `handle`.
+# `object` is the handle's memory object, 0 while none exists.
+pub struct GrantEntry
+    handle: u32
+    rights: u32                   # STORE_RIGHT_READ and STORE_RIGHT_WRITE
+    object: u64
+
+pub const STORE_PAGE_BYTES: u64 = 4096
+
+# ============================================================================
+# Lent files (both the kernel and the client write them)
+# ============================================================================
+
+# LentFile.flags: what the fd was opened to do.
+pub const STORE_LENT_READ: u32 = 1
+pub const STORE_LENT_WRITE: u32 = 2
+pub const STORE_LENT_APPEND: u32 = 4
+pub const STORE_LENT_DIR: u32 = 8
+
+# One fd's file in the service, lent to the process that has it open: the
+# handle behind it, and the position, which is kept here while it is lent
+# so that a request on the ring and a system call move the same one. A
+# directory's is its next page's cookie. `handle` 0 is an fd that is not
+# lent: another process or another fd shares its file, or it is no served
+# file. The kernel trusts only the position, and that as far as an lseek.
+pub struct LentFile
+    handle: u32
+    flags: u32                    # STORE_LENT_*
+    position: u64
