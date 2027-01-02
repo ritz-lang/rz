@@ -82,8 +82,43 @@ def test_razm_help_prints_usage_to_stdout_and_exits_0(razm, flag):
     # The stack smoke runs every [[bin]] with --help and needs exit 0.
     p = subprocess.run([*razm, flag], capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p
-    assert "Usage: razm --64 -o OUT FILE.s" in p.stdout
+    assert "Usage: razm --64 [--coff] -o OUT FILE.s" in p.stdout
     assert p.stderr == ""
+
+
+CARRIED = """\
+    .section .rodata
+    .global blob
+    .global blob_end
+blob:
+    .incbin "blob.bin"
+blob_end:
+"""
+COFF_MACHINE_AMD64 = b"\x64\x86"
+
+
+def _assemble_carried(razm, tmp_path, *flags: str) -> bytes:
+    (tmp_path / "blob.bin").write_bytes(b"carried by the object")
+    (tmp_path / "blob.s").write_text(CARRIED)
+    out = tmp_path / "blob.o"
+    p = subprocess.run([*razm, "--64", *flags, "-o", str(out), "blob.s"],
+                       cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p
+    return out.read_bytes()
+
+
+def test_razm_writes_elf_unless_asked_for_coff(razm, tmp_path):
+    assert _assemble_carried(razm, tmp_path).startswith(b"\x7fELF")
+
+
+def test_razm_coff_writes_a_coff_object_with_its_symbols(razm, tmp_path):
+    obj = _assemble_carried(razm, tmp_path, "--coff")
+    assert obj.startswith(COFF_MACHINE_AMD64), obj[:4]
+    assert b"carried by the object" in obj
+    # A name over eight bytes is in the string table, a short one in its
+    # symbol record.
+    assert b"blob_end\x00" in obj or b"blob_end" in obj
+    assert b"blob\x00\x00\x00\x00" in obj
 
 
 @pytest.mark.parametrize("source, line, message, status", [

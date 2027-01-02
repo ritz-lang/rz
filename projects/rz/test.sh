@@ -840,6 +840,181 @@ echo 'pub fn main() -> i32' >"$P/src/shade.ritz"; echo '    nothing()' >>"$P/src
 gen build game; gcheck unbuildable $? 1 4 7 'shaders: its \[\[bin\]\] shade did not build here'
 }
 
+# --- part windows: a Windows [[bin]] links as a PE, and runs where the host runs one
+part_windows() {
+W=$TMP/winws
+P=$W/projects/hello
+export RITZ_CACHE_DIR=$W/cas
+mkdir -p "$P/src"
+printf '%s\n' '[workspace]' 'name = "winfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$W/rz.toml"
+cat >"$P/ritz.toml" <<'TOML'
+[package]
+name = "hello"
+version = "0.1.0"
+sources = ["src"]
+
+[[bin]]
+name = "hello"
+entry = "main::main"
+target_os = "windows"
+freestanding = true
+link_runtime = true
+TOML
+cp "$PWD/testdata/windows/selfcheck.ritz" "$P/src/main.ritz"
+win() { ( cd "$W" && timeout 600 "$BIN" "$@" ) >"$W/out" 2>&1; }
+EXE=$P/build/debug/hello.exe
+win build hello; rc=$?
+if [ $rc -eq 0 ] && [ "$(head -c 2 "$EXE" 2>/dev/null)" = MZ ]; then
+    echo "ok: windows-links-a-pe"
+else
+    echo "FAIL: windows-links-a-pe: rc=$rc: $(cat "$W/out")"; fails=$((fails+1))
+fi
+# Every name the image imports comes from a DLL the link was told about.
+if strings "$EXE" 2>/dev/null | grep -qi '^kernel32\.dll$'; then
+    echo "ok: windows-imports-kernel32"
+else
+    echo "FAIL: windows-imports-kernel32: $(strings "$EXE" 2>/dev/null | grep -i '\.dll$')"
+    fails=$((fails+1))
+fi
+# WSL runs a PE from the Linux shell; no other host here does.
+if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && ( cd "$P" && "$EXE" one "two words" ) >"$W/ran" 2>&1; then
+    if grep -q '^FAIL' "$W/ran" || ! grep -q '^  \[two words\]$' "$W/ran" \
+        || ! grep -q '^0 failed' "$W/ran"; then
+        echo "FAIL: windows-selfcheck: $(cat "$W/ran")"; fails=$((fails+1))
+    else
+        echo "ok: windows-selfcheck ($(grep -c '^ok' "$W/ran") checks on Windows)"
+    fi
+elif [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
+    echo "FAIL: windows-selfcheck: $(cat "$W/ran")"; fails=$((fails+1))
+else
+    echo "skip: windows-selfcheck (this host runs no PE; WSL does)"
+fi
+# The PE optional header's Subsystem: 3 is a console program, 2 a GUI one.
+pe_subsystem() {
+    local pe; pe=$(od -An -tu4 -j60 -N4 "$1" 2>/dev/null | tr -d ' ')
+    od -An -tu2 -j$((${pe:-0} + 92)) -N2 "$1" 2>/dev/null | tr -d ' '
+}
+# wcheck NAME RC WANT-RC WANT-SUBSYSTEM('' when nothing is linked) [PATTERN]
+wcheck() {
+    local got="rc=$2 subsystem=$(pe_subsystem "$EXE")" want="rc=$3 subsystem=$4"
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: windows-$1: $got, want $want: $(cat "$W/out")"; fails=$((fails+1))
+    elif [ -n "${5:-}" ] && ! grep -q -- "$5" "$W/out"; then
+        echo "FAIL: windows-$1: output lacks /$5/: $(cat "$W/out")"; fails=$((fails+1))
+    else
+        echo "ok: windows-$1"
+    fi
+}
+wcheck console-by-default 0 0 3
+# A bin that names the GUI subsystem is linked again, as one.
+printf '%s\n' '' '[bin.hello.linker]' 'subsystem = "gui"' >>"$P/ritz.toml"
+win build hello; wcheck gui-subsystem $? 0 2
+# Started with no standard streams, as from the desktop, a GUI program's
+# prints go nowhere and it still ends with main's status. `start` passes it
+# none; it runs from a folder of Windows' own, which cmd.exe can stand in.
+if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && command -v cmd.exe >/dev/null; then
+    stage=$(wslpath -u "$(cd /mnt/c && cmd.exe /c 'echo %TEMP%' 2>/dev/null | tr -d '\r')")
+    stage=${stage:?}/rz-test-windows-$$
+    mkdir -p "$stage" && cp "$EXE" "$stage/hello.exe"
+    got=$(cd "$stage" && timeout 120 cmd.exe /c 'start /wait hello.exe & call echo status=%^errorlevel%' \
+        2>/dev/null | tr -d '\r' | tail -1)
+    rm -rf "${stage:?}"
+    [ "$got" = status=0 ] && echo "ok: windows-gui-without-streams" \
+        || { echo "FAIL: windows-gui-without-streams: $got, want status=0"; fails=$((fails+1)); }
+else
+    echo "skip: windows-gui-without-streams (this host runs no PE; WSL does)"
+fi
+# A bin that names a screensaver is written as that `.scr` too: the same
+# image, put back when it is gone, and never outside the build's folder.
+SCR=$P/build/debug/rain.scr
+scheck() {              # NAME RC WANT-RC WANT(same|none)
+    local got=none; [ -e "$SCR" ] && got=differs; cmp -s "$EXE" "$SCR" && got=same
+    if [ "$2" != "$3" ] || [ "$got" != "$4" ]; then
+        echo "FAIL: windows-$1: rc=$2 scr=$got, want rc=$3 scr=$4: $(cat "$W/out")"
+        fails=$((fails+1))
+    else
+        echo "ok: windows-$1"
+    fi
+}
+printf '%s\n' 'screensaver = "rain"' >>"$P/ritz.toml"
+win build hello; scheck screensaver-written $? 0 same
+rm "$SCR"
+win build hello; scheck screensaver-restored $? 0 same
+sed -i 's|^screensaver = "rain"$|screensaver = "../rain"|' "$P/ritz.toml"
+rm -f "$SCR" "$EXE"
+win build hello; scheck screensaver-name-refused $? 1 none
+[ ! -e "$P/build/rain.scr" ] && grep -q "'../rain'" "$W/out" && echo "ok: windows-screensaver-stays-inside" \
+    || { echo "FAIL: windows-screensaver-stays-inside: $(cat "$W/out")"; fails=$((fails+1)); }
+sed -i '/^screensaver = /d' "$P/ritz.toml"
+# A Windows bin's `.s` files are assembled as COFF and linked in, so the
+# image can carry a file.
+C=$W/projects/carried
+mkdir -p "$C/src"
+cat >"$C/ritz.toml" <<'TOML'
+[package]
+name = "carried"
+version = "0.1.0"
+sources = ["src"]
+
+[[bin]]
+name = "carried"
+entry = "main::main"
+target_os = "windows"
+freestanding = true
+link_runtime = true
+
+[bin.carried.asm]
+files = ["carried.s"]
+TOML
+cp "$PWD/testdata/windows/carried.ritz" "$C/src/main.ritz"
+cp "$PWD/testdata/windows/carried.s" "$C/carried.s"
+printf 'held in the image\n' >"$C/carried.txt"
+CEXE=$C/build/debug/carried.exe
+win build carried; rc=$?
+if [ $rc -ne 0 ] || [ "$(head -c 2 "$CEXE" 2>/dev/null)" != MZ ]; then
+    echo "FAIL: windows-links-assembly: rc=$rc: $(cat "$W/out")"; fails=$((fails+1))
+elif ! grep -aq 'held in the image' "$CEXE"; then
+    echo "FAIL: windows-links-assembly: the image does not hold carried.txt"; fails=$((fails+1))
+else
+    echo "ok: windows-links-assembly"
+fi
+if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then
+    got=$( cd "$C" && "$CEXE" 2>&1 | tr -d '\r' )
+    if [ "$got" = "held in the image" ]; then
+        echo "ok: windows-reads-what-it-carries"
+    else
+        echo "FAIL: windows-reads-what-it-carries: '$got'"; fails=$((fails+1))
+    fi
+else
+    echo "skip: windows-reads-what-it-carries (this host runs no PE; WSL does)"
+fi
+# The file it carries is part of what the image is built from.
+printf 'held anew\n' >"$C/carried.txt"
+win build carried; rc=$?
+if [ $rc -eq 0 ] && grep -aq 'held anew' "$CEXE" && ! grep -aq 'held in the image' "$CEXE"; then
+    echo "ok: windows-carried-file-change-relinks"
+else
+    echo "FAIL: windows-carried-file-change-relinks: rc=$rc: $(cat "$W/out")"; fails=$((fails+1))
+fi
+# `as` writes ELF objects, which no PE is linked from: asked for, it is
+# refused by name as a fault of the setup (3), and nothing is linked.
+rm -f "$CEXE"
+( cd "$W" && RITZ_ASM_PRODUCER=as timeout 600 "$BIN" build carried ) >"$W/out" 2>&1; rc=$?
+if [ $rc -eq 3 ] && [ ! -e "$CEXE" ] && grep -q 'writes no COFF object' "$W/out"; then
+    echo "ok: windows-as-assembler-refused"
+else
+    echo "FAIL: windows-as-assembler-refused: rc=$rc: $(cat "$W/out")"; fails=$((fails+1))
+fi
+# A name that is no subsystem is refused with the names that are.
+sed -i 's/^subsystem = "gui"$/subsystem = "windowed"/' "$P/ritz.toml"
+rm -f "$EXE"
+win build hello; wcheck unknown-subsystem-refused $? 1 '' "'windowed'.*console.*gui"
+# A DLL the link has no .def for is named, and nothing is linked.
+sed -i 's/^subsystem = "windowed"$/libs = ["nosuchdll"]/' "$P/ritz.toml"
+win build hello; wcheck unknown-dll-refused $? 1 '' 'nosuchdll'
+}
+
 # --- part sweep-slots: a sweep's -j is shared: a package compiles on every slot no other needs
 part_sweep_slots() {
 # `big` has 12 modules, each `small` one, and `after` waits for `dies`. A
@@ -1989,7 +2164,7 @@ fi
 
 # --- the runner -------------------------------------------------------------
 # Longest first, so the parts that bound the wall time start at once.
-ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse sweep-slots generate run dispatch clean cli)
+ALL_PARTS=(parity real stale-compiler jobs new plan guest-image closure-ref test-runner sweep-reuse sweep-slots generate windows run dispatch clean cli)
 
 usage() {
     echo "usage: bash test.sh [PART...]   parts: ${ALL_PARTS[*]}" >&2

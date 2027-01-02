@@ -3424,6 +3424,72 @@ fn serve(args: Span<StrView>, turns: i64)
 | `standing_by(args) -> bool` / `STANDBY_FLAG` | the service was started as an overlap swap's standby, `--standby` |
 | `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping`, `Activate`, `Drain` |
 
+### windows.nt
+
+**Module**: `ritzlib.windows.nt`
+
+Files, clocks, pages and the process's end on Windows, over kernel32. It is
+the backend of `ritzlib.sys` for `target_os = "windows"`: a portable program
+imports `ritzlib.fs`, `io`, `time` and `random` and never names this module.
+
+What the Windows backend does today: files by path and by descriptor
+(open, read, write, seek, truncate, sync, stat, rename, remove), directories
+made and removed, the working directory, both clocks, sleep, random bytes,
+arguments, and the three standard streams. A GUI program
+(`[bin.NAME.linker] subsystem = "gui"`) started without them, as from the
+desktop, prints to nowhere and reads an ended stdin. What answers `NoSys` or does not
+compile for Windows yet: listing a directory, pipes, `dup`, processes
+(`ritzlib.process`), sockets, permissions and links, and the environment,
+which reads as empty. `ritzlib.path` resolves only paths that start with
+`/`, so it refuses a drive path such as `C:/Users/me`.
+
+Each function makes one kernel32 call and answers a `Result` whose `Err` is
+a `Win32Error`, the call's `GetLastError` code (the `WIN32_ERROR_*`
+constants name the ones `sys` tells apart). An open file is a `Win32Handle`,
+a number to copy: whoever opened it closes it, once. A path goes in as UTF-8
+and comes out as UTF-8 with `/` between its names, which Windows takes back
+as it is.
+
+A program that is for Windows alone may call it.
+
+Three functions call nothing and exist on every target:
+
+```ritz
+import ritzlib.windows.nt
+
+# A FILETIME, 100 ns ticks since 1601, as nanoseconds since the Unix epoch.
+fn file_time_ns(ticks: i64) -> i64
+    win32_filetime_unix_ns(ticks)
+
+# A performance counter reading as nanoseconds.
+fn counter_ns(ticks: i64, per_sec: i64) -> i64
+    win32_ticks_to_ns(ticks, per_sec)
+```
+
+| Function | What it does |
+|----------|--------------|
+| `win32_filetime_unix_ns(ticks)` | FILETIME ticks as nanoseconds since the Unix epoch |
+| `win32_file_clock_unix_ns(ticks)` | the same for a file's clock: a FILETIME of 0, a clock the file does not keep, is the epoch |
+| `win32_ticks_to_ns(ticks, per_sec)` | a counter's ticks as nanoseconds, without overflow |
+| `win32_forward_slashes(path)` | each `\` of a path's bytes (`[u8]`) becomes `/`, in place |
+| `win32_open(path, access, disposition)`, `win32_std_handle(id)` | a `Win32Handle` |
+| `win32_path_info(path)` | a `Win32FileInfo`: type, attributes, size, times, volume and index |
+| `win32_dir_create`, `win32_dir_remove`, `win32_file_delete`, `win32_rename` | names |
+| `win32_current_dir(into)`, `win32_set_current_dir(path)` | the working directory |
+| `win32_wall_clock_ns`, `win32_monotonic_ns`, `win32_sleep_ms` | clocks |
+| `win32_pages_map(len)`, `win32_pages_unmap(pages)` | zeroed pages from `VirtualAlloc`, as a `[u8]` |
+| `win32_random_fill(into)` | bytes from the system's generator |
+| `win32_exit` | ends the process |
+
+| Method | What it does |
+|--------|--------------|
+| `Win32Handle.read(into)`, `.write(bytes)` | bytes in and out, each a `[u8]`: how many moved |
+| `Win32Handle.seek(offset, from)`, `.set_len(len)`, `.sync()` | the position, the length, and what is on the disk |
+| `Win32Handle.info()` | the `Win32FileInfo` of what it is open on |
+| `Win32Handle.is_console()` | true for a console |
+| `Win32Handle.is_absent()` | true for a standard stream the process was started without |
+| `Win32Handle.close()` | closes it, for every copy |
+
 ### sys
 
 **Module**: `ritzlib.sys`
@@ -3599,6 +3665,29 @@ module-private.
 |--------|-----------|-------------|
 | `Termios.echoes` | `fn(self: @Termios) -> bool` | Linux: whether ECHO is set (the terminal echoes what is typed) |
 | `Termios.canonical` | `fn(self: @Termios) -> bool` | Linux: whether ICANON is set (input edited a line at a time) |
+
+#### Windows Backend
+
+For `target_os = "windows"`, `syscall0..6` are functions that call
+[`windows.nt`](#windowsnt) and answer as a Unix kernel would. These are that
+backend's translations: what a Unix call's numbers are to kernel32. They call
+nothing, so every target compiles and tests them.
+
+```ritz
+import ritzlib.sys
+import ritzlib.windows.nt
+
+# True when open(2)'s `flags` make every write land at the end of the file.
+fn appends(flags: i32) -> bool
+    (win32_open_access(flags) & WIN32_GENERIC_WRITE) != WIN32_GENERIC_WRITE and flags != 0
+```
+
+| Function | What it gives |
+|----------|---------------|
+| `win32_errno(code)` | the errno for a `GetLastError` code; `EIO` for one with no other |
+| `win32_open_access(flags)` | `CreateFileW`'s access for open(2)'s flags; `O_APPEND` is `FILE_APPEND_DATA` alone |
+| `win32_open_disposition(flags)` | what to do about a file that is or is not there, from `O_CREAT`, `O_EXCL`, `O_TRUNC` |
+| `win32_file_mode(file_type, attributes)` | `st_mode`: the type bits, and 0755 or 0555 for a read-only file |
 
 ---
 

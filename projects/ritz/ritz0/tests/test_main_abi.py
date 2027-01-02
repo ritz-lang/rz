@@ -166,7 +166,11 @@ def test_one_entry_shim_per_os():
     """One entry path: runtime/ holds one `_start` per OS, each calling
     main(argc, argv, envp)."""
     shims = sorted(p.name for p in (RITZ_ROOT / "runtime").glob("*.ll"))
-    assert shims == ["ritz_start.harland.x86_64.ll", "ritz_start.x86_64.ll"]
+    assert shims == ["ritz_start.harland.x86_64.ll", "ritz_start.windows.x86_64.ll",
+                     "ritz_start.x86_64.ll"]
+    # The Windows shim is written with opaque pointers, the other two with typed.
+    declared = re.compile(r"^declare i32 @main\(i32 %argc, (i8\*\*|ptr) %argv, (i8\*\*|ptr) %envp\)$",
+                          re.MULTILINE)
     for name in shims:
         text = (RITZ_ROOT / "runtime" / name).read_text()
-        assert "declare i32 @main(i32 %argc, i8** %argv, i8** %envp)" in text, name
+        assert declared.search(text), name

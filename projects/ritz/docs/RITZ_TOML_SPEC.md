@@ -134,7 +134,7 @@ One binary. Its source is `entry`, else `path`, else src/<name>.ritz.
 | `sources` | string or string list |  | `projects/ritz/manifest.py plan_binaries` | Source roots for this binary. Defaults to the package's. |
 | `freestanding` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | No libc, no runtime. |
 | `target` | string | `""` | `projects/ritz/manifest.py plan_binaries` | LLVM target triple. Empty means the host. |
-| `target_os` | string | `""` | `projects/ritz/manifest.py plan_binaries` | Target OS for platform-specific modules (e.g. `harland`, `uefi`). |
+| `target_os` | string | `""` | `projects/ritz/manifest.py plan_binaries` | Target OS for platform-specific modules (e.g. `harland`, `uefi`, `windows`). `windows` links a PE image, `<name>.exe`, and needs `freestanding` and `link_runtime`. |
 | `link_runtime` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Link the Ritz runtime's _start. |
 
 ### `[bin.NAME]`
@@ -148,7 +148,9 @@ Linking.
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `script` | string |  | `projects/ritz/manifest.py plan_binaries` | Linker script, relative to the package. |
-| `libs` | string list |  | `projects/ritz/manifest.py plan_binaries` | Shared libraries to link by `-l` name (for example `vulkan`). `rld --hosted` records no DT_NEEDED, so a non-empty list links this binary with the system compiler instead. |
+| `libs` | string list |  | `projects/ritz/manifest.py plan_binaries` | Shared libraries to link by `-l` name (for example `vulkan`). `rld --hosted` records no DT_NEEDED, so a non-empty list links this binary with the system compiler instead. For a `windows` binary, DLLs to import from beside the ones the runtime needs: each `<name>` is described by the package's `windows/<name>.def`. |
+| `subsystem` | string | `"console"` | `projects/rz/lib/manifest_extract.ritz nested_linker_subsystem` | For a `windows` binary, how Windows starts it: `console` gives it a console when it is started without one, `gui` gives it none. |
+| `screensaver` | string |  | `projects/rz/lib/manifest_extract.ritz nested_linker_screensaver` | For a `windows` binary, a name its image is written under as well: `<name>.scr` beside the `.exe`, the file Windows installs as a screensaver. |
 
 ### `[bin.NAME.asm]`
 

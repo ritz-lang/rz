@@ -41,7 +41,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.input.input_axis_range.
 # net's socket/epoll sys_* shims are private, so not counted: Socket and
 # Epoll are the API.
-PINS = {"out-param": (0, 10), "status-return": (0, 77)}
+# The Windows target's sys_open, sys_getcwd and sys_chdir are the same three
+# raw results its other two targets give.
+PINS = {"out-param": (0, 10), "status-return": (0, 79)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

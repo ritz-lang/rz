@@ -33,10 +33,10 @@ as --64 -o <file>.o <file>.s
 ```
 
 ```
-razm --64 -o OUT FILE.s
+razm --64 [--coff] -o OUT FILE.s
 ```
 
-`--64` is required. The object is always ELF64 (`e_machine` EM_X86_64, `e_type` ET_REL). `--32` is an error. `.code16` and `.code32` in the file change the instruction encoding, not the ELF class. `boot.s` is assembled this way today even though its header comment still says `as --32`.
+`--64` is required. The object is ELF64 (`e_machine` EM_X86_64, `e_type` ET_REL), or with `--coff` the x86-64 COFF that `lld-link` takes: `rz` passes it for the `.s` files of a UEFI or Windows bin, so a PE image can hold a file through `.incbin`. `--32` is an error. `.code16` and `.code32` in the file change the instruction encoding, not the ELF class. `boot.s` is assembled this way today even though its header comment still says `as --32`.
 
 The ELF layout, symbol binding, and relocation types are the [object contract](#object-contract). razm is the only writer of those bytes. A section keeps the name the file gave it, including `.multiboot`, `.boot`, `.boot.data`, `.boot.bss`, and `.ap_trampoline`.
 
@@ -129,7 +129,7 @@ For each file, the check is exact on everything a final link and a loader consum
 
 The `.o` files as a whole are not compared with `cmp`; symbol-table order and string-table layout differ and are not part of the contract.
 
-`uefi_entry.s` is in the corpus as ELF text. The `razm` driver writes ELF only; COFF is written through the library, by rllvm ([UEFI](#uefi)).
+`uefi_entry.s` is in the corpus as ELF text. COFF is not compared with an oracle: the driver's `--coff` and rllvm write it through the same `Object` ([UEFI](#uefi)), and `lld-link` accepting the objects is the check (`projects/rz/test.sh windows`).
 
 The driver shells out to `as` and `ld.lld`. It does not import `build_pipeline.py`. The run is `./rz test razm` and no other project. That is not `matrix-full` and not `./rz build --all`.
 
