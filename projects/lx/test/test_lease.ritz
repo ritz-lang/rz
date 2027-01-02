@@ -1,75 +1,116 @@
-# What fcntl F_SETLEASE answers: Linux's refusals where Linux refuses, and
-# no lease where Linux would grant one.
-
+# What fcntl F_SETLEASE answers, and how a lease in the way of another open
+# ends.
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 
-import lib.lease { LeaseAsk, LeaseFile, LeaseRefusal, lease_ask }
+import lib.lease { lease_ask, Lease, LeaseAsk, LeaseFile, LeaseRefusal, LeaseTable, LEASE_CAP }
 
-const EACCES: i64 = -13
-const EAGAIN: i64 = -11
-const EINVAL: i64 = -22
+const FILE: u64 = 7
+const MINE: i64 = 4
+const YOURS: i64 = 5
 
-# A regular file the task owns, open only for reading.
-fn own_reader() -> LeaseFile
-    LeaseFile { owned: true, regular: true, writable: false }
+var g_leases: LeaseTable
 
-# The lease `arg` asks for, as 0 read, 1 write, 2 release. Fails the
-# calling test when `arg` asks for none.
 [[test_helper]]
-fn ask_number(arg: u64) -> i64
-    match lease_ask(arg)
-        Some(ask) =>
-            match ask
-                Read => 0
-                Write => 1
-                Release => 2
-        None =>
-            assert false, "a lock type"
-            -1
+fn fresh() -> @&LeaseTable
+    g_leases = LeaseTable {}
+    @&g_leases
+
+# A regular file the task owns, with one open, which reads it.
+fn own_reader() -> LeaseFile
+    LeaseFile { owned: true, regular: true, written: false, shared: false }
+
+# The errno of `ask` by the open `host`, 0 when granted.
+fn answer(leases: @&LeaseTable, host: i64, ask: LeaseAsk, file: LeaseFile) -> i64
+    match leases.set(FILE, host, 3, ask, @file)
+        Ok(_) => 0
+        Err(e) => e.errno()
 
 [[test]]
 fn test_lease_ask_reads_linux_lock_types() -> i32
-    assert ask_number(0) == 0, "F_RDLCK is a read lease"
-    assert ask_number(1) == 1, "F_WRLCK is a write lease"
-    assert ask_number(2) == 2, "F_UNLCK releases"
+    assert lease_ask(0).unwrap() == LeaseAsk.Read and lease_ask(1).unwrap() == LeaseAsk.Write
+    assert lease_ask(2).unwrap() == LeaseAsk.Release
     assert lease_ask(3).is_none(), "3 is no lock type"
     assert lease_ask(0x100000000).is_none(), "the high half counts"
     0
 
 [[test]]
-fn test_lease_refused_to_a_task_that_does_not_own_the_file() -> i32
-    let theirs: LeaseFile = LeaseFile { owned: false, regular: false, writable: true }
-    assert theirs.refuse(Read).errno() == EACCES, "ownership is checked first"
-    assert theirs.refuse(Release).errno() == EACCES, "a release too"
+fn test_a_lease_is_refused_in_linuxs_order() -> i32
+    let leases: @&LeaseTable = fresh()
+    let theirs: LeaseFile = LeaseFile { owned: false, regular: false, written: true, shared: true }
+    assert answer(leases, MINE, LeaseAsk.Read, theirs) == -13, "the owner first"
+    let dir: LeaseFile = LeaseFile { owned: true, regular: false, written: true, shared: true }
+    assert answer(leases, MINE, LeaseAsk.Release, dir) == -22, "then the file's type"
+    let written: LeaseFile = LeaseFile { owned: true, regular: true, written: true, shared: false }
+    assert answer(leases, MINE, LeaseAsk.Read, written) == -11, "an open that writes"
+    let shared: LeaseFile = LeaseFile { owned: true, regular: true, written: false, shared: true }
+    assert answer(leases, MINE, LeaseAsk.Write, shared) == -11, "another open"
+    assert answer(leases, MINE, LeaseAsk.Release, own_reader()) == -11, "none to release"
+    assert leases.is_idle()
     0
 
 [[test]]
-fn test_lease_refused_on_anything_but_a_regular_file() -> i32
-    let dir: LeaseFile = LeaseFile { owned: true, regular: false, writable: true }
-    assert dir.refuse(Read).errno() == EINVAL, "before the open's mode"
-    assert dir.refuse(Release).errno() == EINVAL, "a release too"
+fn test_an_open_has_one_lease() -> i32
+    let leases: @&LeaseTable = fresh()
+    assert leases.kind_of(MINE) == LeaseAsk.Release
+    assert answer(leases, MINE, LeaseAsk.Read, own_reader()) == 0
+    assert answer(leases, YOURS, LeaseAsk.Read, own_reader()) == 0, "read leases share"
+    assert answer(leases, MINE, LeaseAsk.Write, own_reader()) == 0 and leases.count == 2
+    assert leases.kind_of(MINE) == LeaseAsk.Write and leases.kind_of(YOURS) == LeaseAsk.Read
+    assert answer(leases, MINE, LeaseAsk.Release, own_reader()) == 0
+    assert leases.release(YOURS) and not leases.release(YOURS) and leases.is_idle()
     0
 
 [[test]]
-fn test_read_lease_refused_on_a_file_open_for_writing() -> i32
-    let writer: LeaseFile = LeaseFile { owned: true, regular: true, writable: true }
-    assert writer.refuse(Read).errno() == EAGAIN
+fn test_each_holder_in_the_way_is_told_once() -> i32
+    let leases: @&LeaseTable = fresh()
+    assert answer(leases, MINE, LeaseAsk.Read, own_reader()) == 0
+    assert answer(leases, YOURS, LeaseAsk.Read, own_reader()) == 0
+    assert leases.break_next(FILE, false, 9).is_none() and leases.in_way(FILE, false).is_none()
+    assert leases.break_next(FILE + 1, true, 9).is_none(), "another file"
+    assert leases.break_next(FILE, true, 9).unwrap().host == MINE
+    assert leases.break_next(FILE, true, 9).unwrap().host == YOURS
+    assert leases.break_next(FILE, true, 9).is_none()
+    assert leases.in_way(FILE, true).unwrap() == 9 and leases.kind_of(MINE) == LeaseAsk.Release
+    assert answer(leases, MINE, LeaseAsk.Read, own_reader()) == -11, "while another is to go"
+    assert leases.release(YOURS)
+    assert answer(leases, MINE, LeaseAsk.Read, own_reader()) == 0, "kept, the call waits on"
+    assert leases.break_next(FILE, true, 9).unwrap().host == MINE, "and tells it again"
     0
 
 [[test]]
-fn test_lease_release_refused_when_none_is_held() -> i32
-    assert own_reader().refuse(Release).errno() == EAGAIN, "lx holds no lease"
+fn test_a_lease_not_given_up_ends_at_its_time() -> i32
+    let leases: @&LeaseTable = fresh()
+    assert answer(leases, MINE, LeaseAsk.Write, own_reader()) == 0
+    leases.expire(100)
+    assert leases.kind_of(MINE) == LeaseAsk.Write, "nobody waits for it"
+    assert leases.break_next(FILE, false, 50).unwrap().becomes == LeaseAsk.Read
+    leases.expire(49)
+    assert leases.in_way(FILE, false).is_some(), "not yet"
+    leases.expire(50)
+    assert leases.in_way(FILE, false).is_none() and leases.kind_of(MINE) == LeaseAsk.Read
+    assert leases.break_next(FILE, true, 60).is_some(), "a writer wants more"
+    leases.expire(60)
+    assert leases.is_idle() and leases.in_way(FILE, true).is_none()
     0
 
 [[test]]
-fn test_lease_linux_would_grant_is_not_supported() -> i32
-    let reader: LeaseFile = own_reader()
-    match reader.refuse(Read)
-        Unsupported => pass
-        _ => assert false, "a read lease on a reader would be granted"
-    let writer: LeaseFile = LeaseFile { owned: true, regular: true, writable: true }
-    match writer.refuse(Write)
-        Unsupported => pass
-        _ => assert false, "lx can't see other opens, so it grants no write lease"
-    assert LeaseRefusal.Unsupported.errno() == EINVAL, "as a file system with no leases"
+fn test_a_writer_wants_more_of_a_lease_a_reader_waits_for() -> i32
+    let leases: @&LeaseTable = fresh()
+    assert answer(leases, MINE, LeaseAsk.Write, own_reader()) == 0
+    assert leases.break_next(FILE, false, 50).is_some()
+    assert leases.break_next(FILE, true, 60).unwrap().becomes == LeaseAsk.Release
+    assert leases.break_next(FILE, false, 70).is_none(), "it is to go already"
+    assert leases.in_way(FILE, false).unwrap() == 60
+    0
+
+[[test]]
+fn test_leases_follow_their_file_and_run_out() -> i32
+    let leases: @&LeaseTable = fresh()
+    assert answer(leases, MINE, LeaseAsk.Read, own_reader()) == 0
+    leases.renamed(FILE, 8)
+    assert leases.in_way(FILE, true).is_none() and leases.in_way(8, true).is_some()
+    for host in 100..(99 + LEASE_CAP)
+        assert answer(leases, host, LeaseAsk.Read, own_reader()) == 0
+    assert answer(leases, 99, LeaseAsk.Read, own_reader()) == -37
     0
