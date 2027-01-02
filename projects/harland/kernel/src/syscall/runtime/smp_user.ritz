@@ -100,18 +100,20 @@
 #     at all.
 #   [smp-user] pool fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1
 #   of 5, fstat forwarded 1 of 5, close forwarded 0, first_link forwarded
-#   4 of 10
+#   4 of 10, open forwarded 2 of 7
 #     the stub's MODE_POOL_READ and MODE_POOL_WRITE. The kernel plants
 #     /home/smp-fs in the storage pool. A process on AP K Lstats it four
 #     times and a missing name beside it four times: each path's first
 #     forwards, and the BSP keeps its answer. It opens the file, Reads it
 #     four times and Fstats it four times, none forwarded, and asks FirstLink
-#     of two missing names four times each, the first of each forwarded. A
+#     of two missing names four times each, the first of each forwarded. It
+#     opens, reads and closes the file four times more, none forwarded. A
 #     process on the BSP then appends to the file, makes a link at one name
 #     and renames a link to the other. Its next Read forwards and returns
 #     the appended bytes, its next Fstat forwards and has the new size, and
-#     its next FirstLink of each name forwards and finds the link. Its Close
-#     parks. Once it has exited the copy its fd held is freed.
+#     its next FirstLink of each name forwards and finds the link. Of two
+#     more opens the first forwards: the old copy is stale. Once the file is
+#     removed its copy is freed.
 #   [smp-user] pool fs skipped: no storage pool
 #
 # isolated_core_selftest, its own boot test, runs after it
@@ -172,12 +174,12 @@ import ipc.channel { ChannelPair, channel_create, channel_object }
 import fs.kfs {
     kfs_get, kfs_write, kfs_unlink, kfs_has_storage, kfs_persist_write, kfs_held_bytes,
     kfs_home_unlock, kfs_homes_lock, kfs_homes_lock_later, kfs_pool_open, kfs_pool_close,
-    kfs_pool_hold, kfs_held_read, kfs_held_free, kfs_pool_kept, kfs_pool_keep, kfs_pool_names,
+    kfs_pool_take, kfs_pool_let_go, PoolFile, kfs_held_read, kfs_pool_kept, kfs_resolve,
     kfs_work, kfs_work_due
 }
 import fs.held_file { HeldFile }
+import fs.links { Follow }
 import fs.route { Tree }
-import goliath.volume { FileHandle }
 import goliath.namespace { Namespace, namespace_delete, namespace_resolve, namespace_store }
 import goliath.blob_id { BlobId }
 import goliath.blob_store { memory_store_refs }
@@ -1219,12 +1221,13 @@ struct PoolForwards
     fstat: u64
     close: u64
     first_link: u64
+    open: u64
 
 fn pool_forwards() -> Option<PoolForwards>
     Some(PoolForwards {
         lstat: fs_forwarded(Syscall.Lstat)?, read: fs_forwarded(Syscall.Read)?,
         fstat: fs_forwarded(Syscall.Fstat)?, close: fs_forwarded(Syscall.Close)?,
-        first_link: fs_forwarded(Syscall.FirstLink)?
+        first_link: fs_forwarded(Syscall.FirstLink)?, open: fs_forwarded(Syscall.Open)?
     })
 
 # The reader on AP `ap` and the writer on the BSP, run to their exits:
@@ -1291,14 +1294,17 @@ fn pool_local(ap: i32) -> bool
         return fail("an AP's Close of a pool file was forwarded")
     if after.first_link - before.first_link != 4
         return fail("an AP's FirstLinks did not forward once a name, before and after the links")
+    if after.open - before.open != 2
+        return fail("an AP's Opens of a pool file did not forward once, before and after the write")
     if kfs_held_bytes() != held_before
-        return fail("the pool-test process left a copy of its file")
+        return fail("a copy of the pool test's file outlived the file")
     if not removed
         return fail("the pool test's file and links were not removed")
     klog("[smp-user] pool fs OK: cpu ")
     klog_dec(ap as i64)
     klog(" lstat forwarded 2 of 8, read forwarded 1 of 5, ")
-    klog("fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10\n")
+    klog("fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10, ")
+    klog("open forwarded 2 of 7\n")
     true
 
 # A home of its own for the lock check, and a file in it.
@@ -1312,7 +1318,9 @@ fn lock_wipes(copy: @HeldFile) -> bool
     var out: [32]u8
     if kfs_held_read(copy, 0, @out).unwrap_or(-1) != POOL_TEXT.len
         return fail("a home's file was not held")
-    kfs_pool_keep(LOCK_MISSING, Err(Errno.NoEnt), kfs_pool_names())
+    var path: [32]u8
+    if kfs_resolve(LOCK_MISSING, Follow.Last, @path).is_err()
+        return fail("a home's missing name did not resolve")
     if kfs_pool_kept(LOCK_MISSING).is_none()
         return fail("a home's missing name was not kept")
     kfs_homes_lock()
@@ -1335,16 +1343,16 @@ fn home_lock() -> bool
         return fail("the lock test's home did not open")
     if kfs_persist_write(LOCK_FILE, POOL_TEXT.ptr, POOL_TEXT.len as u64) != 0
         return fail("the lock test's file was not planted")
-    let h: FileHandle = match kfs_pool_open(LOCK_FILE)
-        Ok(opened) => opened
+    let opened: PoolFile = match kfs_pool_take(LOCK_FILE)
+        Ok(taken) =>
+            match taken
+                Some(file) => file
+                None => return fail("the lock test's file is not there")
         Err(_) => return fail("the lock test's file did not open")
-    let wiped: bool = match kfs_pool_hold(Tree.Persist, @h)
-        Some(copy) =>
-            let gone: bool = lock_wipes(@copy)
-            kfs_held_free(copy)
-            gone
-        None => fail("the lock test's file was not held")
-    let _ = kfs_pool_close(Tree.Persist, h)
+    let wiped: bool = match opened
+        Shared(copy) => lock_wipes(@copy)
+        Own(_) => fail("the lock test's file was not held")
+    kfs_pool_let_go(opened)
     if wiped
         klog("[smp-user] home lock OK: an open file's copy wiped\n")
     wiped

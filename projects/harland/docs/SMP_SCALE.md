@@ -143,21 +143,47 @@ any other forward of the same call costs; the counters can't check that.
 Pipes are about 4%. CPU 0's longest stretch, 51.2 ms, was a forwarded
 `mkdirat`. Open (112 us, 44%) is the first target, then Write (323 us).
 
-Where a pool Open's 112 us goes, read from the code and not timed: an
-open for reading copies the whole file, up to 128 KiB, onto the heap
-(`kfs_pool_hold`, `fs/held_file.ritz`), so later Reads are served on any
-CPU. Open pays for the read that Read then doesn't, which is why a Read
-costs 21 us. Before that copy, the path is walked through the pool's
-B-tree three times (link resolution, `kfs_pool_stat`, `Persist.open`), each
-component a directory-inode get and a hashed dirent get with a `Vec` copy
-of each, and there is no name or inode cache. The save gate and
-`volume()` are entered five times. A `/home` path looks its dataset up
-three times. All of it needs CPU 0 today: a lookup may read tree nodes
-from the disk and shed others, so it is a write to the pool, which has no
-lock (`docs/SMP_USER.md`, the pool row); the copy comes from the BSP's
-heap; and the disk is the BSP's. The repeated walks and gate rounds could
-go on CPU 0 as it is; moving the copy and the walk off CPU 0 needs the
-pool to take lookups from other CPUs (section 4.5).
+A pool Open for reading walked its path through the pool's B-tree three
+times, entered the save gate five times and copied the whole file, up to
+128 KiB, for that fd alone. It now makes one walk under one hold of the
+gate, and the copy it takes is shared by every later open of the file until
+the file changes ([SMP_USER.md](SMP_USER.md) "Pool files"). An open that
+finds the path and the copy runs on the calling CPU. One `-smp 16`
+self-build (`tools/test_scaling_boot.sh`) each way, on the same host at a
+load average of about 40 on 96 CPUs:
+
+| | a copy per fd | shared copies |
+|---|---|---|
+| Opens forwarded, of 35,000 | 25,840 | 6,688 |
+| of those, pool files | 23,529 | 4,583 |
+| CPU 0's time in forwarded Opens | 2.58 s | 0.37 s |
+| per forwarded Open | 100 us | 56 us |
+| forwards per 1,000 calls | 32.0 | 23.7 |
+| CPU 0 share of all busy time | 8.7% | 4.9% |
+
+The same change under the six-job load above, one boot each way on that
+host, in the first window:
+
+| | a copy per fd | shared copies |
+|---|---|---|
+| the first job done after | 39.8 s | 28.1 s |
+| calls forwarded | 342,499 | 258,672 |
+| of those, pool Opens | 133,430 | 66,029 |
+| CPU 0's time in forwarded Opens | 16.6 s | 6.0 s |
+| CPU 0 busy | 84.9% | 80.2% |
+| CPU 0 share of all busy time | 15.9% | 11.7% |
+
+In each boot the `audio` job ended with its `test_sec_vorbis` failing, after
+the first window closed. So six jobs still keep CPU 0 busy. Four times the
+room for copies left 54,295 pool Opens to forward, and four times the kept
+paths 63,817: neither size is what holds the rest, which are creates,
+truncating opens, a file's first open and the first after a change.
+
+Write is now CPU 0's largest forwarded call (28% of its forward time, 274 us
+each). It enters the gate once already; the cost is its bytes'. On the host,
+three quarters of the instructions of a 128 KiB `Volume.write_at` are the
+record's BLAKE3 hash, and most of the rest copies and zeroes its buffers. So
+Write leaves CPU 0 only when another CPU hashes the records: section 4.5.
 
 ## 2. Why the BSP-owner model was chosen
 
@@ -283,7 +309,7 @@ Linux's slab use is typically tens to hundreds of MB, most of it dentry and
 inode caches.
 
 Most of the 486 MiB is file data kept in the heap: RAM-tree blobs (/tmp,
-/run, /etc, /boot), held copies of pool files (up to 4 MiB each), goliath
+/run, /etc, /boot), shared copies of pool files (16 MiB in all at most), goliath
 caches and the node arena. That data belongs in memory objects and the page
 cache (ST8 and ST9 of #7143), which take frames from the PMM and give them
 back under pressure. It does not belong in the kernel heap. A measurement

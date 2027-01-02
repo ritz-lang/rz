@@ -9,8 +9,8 @@ grows fails the build whichever compiler made it:
   double-faults. An IRQ that ends a process marks it PROC_REAP, and the
   return to user exits it on its own kernel stack (syscall_entry.s
   reap_if_marked).
-- Stat, Lstat, Readlink, FirstLink and an Open's look for a shipped file, which
-  run on the caller's AP during a read of the runtime tree, keep their path on the
+- Stat, Lstat, Readlink, FirstLink and an Open's look for a file it can open
+  there, which run on the caller's AP during a read of the runtime tree, keep their path on the
   stack: nothing allocates there (docs/SMP_USER.md section 2), and
   user_path_in puts the path on the heap.
 - Each of those walks is between kfs_read_enter and kfs_read_leave, or the BSP
@@ -63,8 +63,6 @@ ffffffff80007485:\tcall   ffffffff80007490 <user_path_exact>
 ffffffff8000748a:\tcall   ffffffff80007910 <kfs_read_leave>
 ffffffff80007490 <user_path_exact>:
 ffffffff80007490:\tret
-ffffffff80007700 <image_file_of__b108f1bd>:
-ffffffff80007700:\tcall   ffffffff80007800 <user_path_checked>
 ffffffff80007800 <user_path_checked>:
 ffffffff80007800:\tret
 ffffffff80007500 <sys_mkdir_handler>:
@@ -75,9 +73,10 @@ ffffffff80007900 <kfs_read_enter>:
 ffffffff80007900:\tret
 ffffffff80007910 <kfs_read_leave>:
 ffffffff80007910:\tret
-ffffffff80007a00 <open_image_here__b108f1bd>:
+ffffffff80007a00 <open_file_here__b108f1bd>:
 ffffffff80007a00:\tcall   ffffffff80007900 <kfs_read_enter>
-ffffffff80007a05:\tcall   ffffffff80007910 <kfs_read_leave>
+ffffffff80007a05:\tcall   ffffffff80007800 <user_path_checked>
+ffffffff80007a0a:\tcall   ffffffff80007910 <kfs_read_leave>
 ffffffff80007b00 <image_program__b108f1bd>:
 ffffffff80007b00:\tcall   ffffffff80007900 <kfs_read_enter>
 ffffffff80007b05:\tcall   ffffffff80007910 <kfs_read_leave>
@@ -190,7 +189,7 @@ PATHS = (
     ("an AP path on the heap", STAT_ON_HEAP, AP_PATH,
      [["sys_stat_handler", "stat_path__b80e7c22", "stat_body__b80e7c22", "user_path_in"]]),
     ("an AP open's path on the heap", OPEN_ON_HEAP, AP_PATH,
-     [["image_file_of__b108f1bd", "user_path_in"]]),
+     [["open_file_here__b108f1bd", "user_path_in"]]),
     ("an AP first_link's path on the heap", FIRST_LINK_ON_HEAP, AP_PATH,
      [["sys_first_link_handler", "user_path_in"]]),
     # mkdir is forwarded to the BSP, so its user_path_in is no finding.

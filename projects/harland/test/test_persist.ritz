@@ -33,6 +33,7 @@ import goliath.error { ErrorCode }
 import goliath.inode { InodeKind }
 import goliath.namespace { NsStat }
 import goliath.ns_text { reads }
+import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.txg { HELD_STATES }
 import goliath.volume {
     VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
@@ -50,11 +51,12 @@ import fs.open_plan {
 import fs.persist {
     Persist, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes, persist_new,
     persist_checked, volume_errno, record_budget_for, remove_entry, rename_entry, link_entry,
-    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs, PoolChange
+    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs, PoolChange, Looked, LookedFile, Take,
+    Taken, Taker, look
 }
 import fs.save_gate { Entry, Lent, SaveGate, Wake, ENTRY_MASK }
 import fs.file_gens { FileGens, FileStamp }
-import fs.path_stats { PathStats, PathAnswer }
+import fs.path_stats { PathStats, PathAnswer, PoolStat }
 import fs.pool_list { PoolDir, PoolFill, pool_dirent_fill }
 import fs.route {
     Tree, Mounts, route, route_is_dir, route_is_persist, route_is_persist_root, route_is_sys,
@@ -266,11 +268,46 @@ fn beside_the_flush(work: FlushWork)
                 image_reads(@g_rig.dev, "/d/g", "")
             g_cut_whole = synced or before
 
+# Room for any file a test copies: one record.
+const COPY_ROOM: i64 = 131072
+
+# A Taker of one kind of thing, a copy into `room`. `asked` counts the files
+# it was asked about.
+enum Wants
+    Nothing
+    Handle
+    Copy
+    CopyAndMore                 # into more room than the file fills
+
+struct TestTaker
+    wants: Wants
+    room: Vec<u8>
+    asked: i64
+
+fn taker(wants: Wants) -> TestTaker
+    TestTaker { wants: wants, room: vec_zeroed<u8>(COPY_ROOM), asked: 0 }
+
+impl Taker for TestTaker
+    fn take(self: @&TestTaker, file: @LookedFile) -> Take
+        self.asked += 1
+        let size: i64 = file.st.size as i64
+        match self.wants
+            Nothing => Take.Nothing
+            Handle => Take.Handle
+            Copy =>
+                Take.Copy(self.room[0..size])
+            CopyAndMore => Take.Copy(self.room[0..size + 1])
+
+# A look that takes nothing.
+fn looked(p: @&Persist, path: StrView, follow_last: bool) -> Result<Looked, Errno>
+    var none: TestTaker = taker(Wants.Nothing)
+    look(p, path, follow_last, @&none)
+
 # Every kind of lookup of /f, /d and /l, and what work is due meanwhile.
 fn look_beside(p: @&Persist)
     beside<VolumeStat>(p.stat("/f"))
     beside<SecretBytes>(p.read_link("/l"))
-    beside<Option<VolumeLink>>(p.first_link("/l", true))
+    beside<Looked>(looked(p, "/l", true))
     beside<Vec<VolumeEntry>>(p.entries("/d"))
     beside<PoolSpaceBytes>(p.space())
     match p.open_dir("/d")
@@ -2332,7 +2369,7 @@ fn test_rename_moves_a_directory() -> i32
     0
 
 # A symbolic link is made at once and owes a save, reads back through
-# read_link and first_link, and survives a reboot. A taken name and an
+# read_link, and survives a reboot. A taken name and an
 # empty target are refused and owe nothing.
 [[test]]
 fn test_symlink_is_owed_a_save() -> i32
@@ -2357,46 +2394,154 @@ fn test_symlink_is_owed_a_save() -> i32
     assert errno_is(p.stat("/m"), Errno.NoEnt)
     0
 
-# first_link finds the link on a path: past it always, at the last name
-# only when asked; None when the path has none.
+# What a look says is at `path`: a letter, and a link's end.
+struct Seen
+    what: u8
+    end: i64
+
+[[test_helper]]
+fn seen(p: @&Persist, path: StrView, follow_last: bool) -> Seen
+    match looked(p, path, follow_last)
+        Ok(found) =>
+            match found
+                Link(link) =>
+                    assert link.target.view().as_strview().eq("/elsewhere"), "its target"
+                    Seen { what: 'l', end: link.end }
+                Found(_, _) => Seen { what: 'f', end: 0 }
+                Unread => Seen { what: 'u', end: 0 }
+                Missing => Seen { what: 'm', end: 0 }
+                UnderFile => Seen { what: 'b', end: 0 }
+        Err(_) =>
+            assert false, "the walk"
+            Seen { what: 0, end: 0 }
+
 [[test]]
-fn test_first_link_finds_the_link_on_a_path() -> i32
+fn test_look_finds_the_link_on_a_path_or_what_is_there() -> i32
     var rig: Rig = rig_new()
     let r: *Rig = rig_wire(@rig)
     var p: Persist = anchored(r)
     assert p.mkdir("/d", 493).is_ok()
+    assert plain(@&p, "/d/f", "text").is_ok()
     assert p.symlink("/d/l", "/elsewhere", 5).is_ok()
-    match p.first_link("/d/l/x", false)
-        Ok(found) =>
-            match found
-                Some(link) =>
-                    assert link.end == 4, "through /d/l"
-                    assert link.target.view().as_strview().eq("/elsewhere")
-                None =>
-                    assert false, "the link mid-path"
-        Err(_) =>
-            assert false, "the walk"
-    match p.first_link("/d/l", false)
-        Ok(found) =>
-            assert found.is_none(), "the last name is not followed"
-        Err(_) =>
-            assert false, "the walk"
-    match p.first_link("/d/l", true)
-        Ok(found) =>
-            assert found.is_some(), "unless asked"
-        Err(_) =>
-            assert false, "the walk"
-    match p.first_link("/d", true)
-        Ok(found) =>
-            assert found.is_none(), "no link"
-        Err(_) =>
-            assert false, "the walk"
+    let through: Seen = seen(@&p, "/d/l/x", false)
+    assert through.what == 'l' and through.end == 4, "through /d/l"
+    assert seen(@&p, "/d/l", false).what == 'f', "the last name is not followed"
+    assert seen(@&p, "/d/l", true).what == 'l', "unless asked"
+    assert seen(@&p, "/d", true).what == 'f', "no link"
+    assert seen(@&p, "/d/none", true).what == 'm', "nothing there"
+    assert seen(@&p, "/d/f/x", true).what == 'b', "below a file"
     assert errno_is(p.read_link("/d"), Errno.Inval)
     0
 
-# A link is made at once and owes a save; it returns the file's inode. A
-# directory is Perm; a taken name and a missing source change nothing and
-# owe nothing.
+# How many calls entered the volume: each asks for the record budget once.
+var g_entries: i64 = 0
+
+fn counted_budget() -> i64
+    g_entries += 1
+    RECORD_CACHE_BYTES
+
+# What the look at the file `path` took: the handle, and whether it was
+# copied.
+struct TookFile
+    h: FileHandle
+    copied: bool
+
+[[test_helper]]
+fn took(p: @&Persist, path: StrView, t: @&TestTaker) -> TookFile
+    match look(p, path, true, t)
+        Ok(found) =>
+            match found
+                Found(_, got) =>
+                    match got
+                        Handle(h) => return TookFile { h: h, copied: false }
+                        Copied(h) => return TookFile { h: h, copied: true }
+                        Nothing => pass
+                Link(_) => pass
+                Unread | Missing | UnderFile => pass
+        Err(_) => pass
+    assert false, "the look takes the file"
+    TookFile { h: FileHandle { dataset: 0, ino: 0 }, copied: false }
+
+[[test]]
+fn test_look_takes_a_files_handle_and_bytes_under_one_hold_of_the_gate() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = anchored(rig_wire(@rig))
+    assert p.mkdir("/d", 493).is_ok()
+    assert plain(@&p, "/d/f", "text").is_ok()
+    p.record_budget = counted_budget
+    var copier: TestTaker = taker(Wants.Copy)
+    g_entries = 0
+    let one: TookFile = took(@&p, "/d/f", @&copier)
+    assert g_entries == 1, "the walk, the handle and the read are one call"
+    assert one.copied and copier.room[0] == 't' and copier.room[3] == 't', "the file's bytes"
+    assert p.remove("/d/f", RemoveKind.File).is_ok()
+    assert p.stat_handle(@one.h).is_ok(), "the handle outlives the name"
+    assert p.close(one.h).is_ok()
+    0
+
+[[test]]
+fn test_look_gives_the_handle_alone_when_the_file_is_shorter_than_its_copy() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = anchored(rig_wire(@rig))
+    assert plain(@&p, "/f", "text").is_ok()
+    var copier: TestTaker = taker(Wants.CopyAndMore)
+    let one: TookFile = took(@&p, "/f", @&copier)
+    assert not one.copied, "the room's last byte is not the file's"
+    assert p.close(one.h).is_ok()
+    0
+
+# Whether a look found something and took nothing of it.
+fn took_nothing(r: Result<Looked, Errno>) -> bool
+    match r
+        Ok(found) =>
+            match found
+                Found(_, got) =>
+                    match got
+                        Nothing => true
+                        Handle | Copied => false
+                Link(_) => false
+                Unread | Missing | UnderFile => false
+        Err(_) => false
+
+[[test]]
+fn test_look_asks_its_taker_about_regular_files_alone() -> i32
+    var rig: Rig = rig_new()
+    var p: Persist = anchored(rig_wire(@rig))
+    assert p.mkdir("/d", 493).is_ok()
+    assert p.symlink("/l", "/d", 5).is_ok()
+    var t: TestTaker = taker(Wants.Handle)
+    assert took_nothing(look(@&p, "/d", true, @&t)), "a directory"
+    assert took_nothing(look(@&p, "/l", false, @&t)), "a link"
+    assert look(@&p, "/none", true, @&t).is_ok()
+    assert t.asked == 0, "no directory, link or missing name is opened"
+    0
+
+[[test]]
+fn test_look_gives_the_handle_alone_when_the_file_does_not_read() -> i32
+    var rig: Rig = dup_rig()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    assert put_record(@&p, "/lost", 1).is_ok()
+    assert p.save().is_ok()
+    flip_copy(r, "/lost", true, 0)
+    flip_copy(r, "/lost", true, 1)
+    var cut: Rig = rig_cut(r)
+    let c: *Rig = @cut
+    c.dev = ram_device(@c.disk)
+    match g2_open(@c.dev, 1)
+        Ok(v) => c.vol = box_new<KernelVolume>(v)
+        Err(_) =>
+            assert false, "the pool opens"
+    var q: Persist = scrubbed(c)
+    var copier: TestTaker = taker(Wants.Copy)
+    let one: TookFile = took(@&q, "/lost", @&copier)
+    assert not one.copied, "no copy"
+    assert g_log.view().starts_with("kfs: damaged: /lost at byte 0,"), "logged"
+    var buf: [4]u8 = [0; 4]
+    assert errno_is(q.read_at(@one.h, 0, @buf), Errno.Io)
+    assert q.close(one.h).is_ok()
+    0
+
 [[test]]
 fn test_link_is_owed_a_save() -> i32
     var rig: Rig = rig_new()
@@ -3440,11 +3585,13 @@ const WATCHED: [12]StrView = [
 # What the pool says `path` is: None for an answer that is never kept.
 fn answer_of(p: @&Persist, path: StrView) -> Option<PathAnswer>
     match p.stat(path)
-        Ok(st) => Some(PathAnswer.Found(NsStat {
-            is_dir: st.kind == InodeKind.Directory, is_link: st.kind == InodeKind.Symlink,
-            size: st.size, modified: st.mtime_ns as u64, mode: st.mode, file: st.ino,
-            links: st.links
-        }))
+        Ok(st) =>
+            let named = NsStat {
+                is_dir: st.kind == InodeKind.Directory, is_link: st.kind == InodeKind.Symlink,
+                size: st.size, modified: st.mtime_ns as u64, mode: st.mode, file: st.ino,
+                links: st.links
+            }
+            Some(PathAnswer.Found(PoolStat { st: named, dataset: 0 }))
         Err(e) =>
             match e
                 Errno.NoEnt => Some(PathAnswer.Missing)
@@ -3453,9 +3600,11 @@ fn answer_of(p: @&Persist, path: StrView) -> Option<PathAnswer>
 
 fn same_answer(a: PathAnswer, b: PathAnswer) -> bool
     match a
-        Found(x) =>
+        Found(was) =>
             match b
-                Found(y) =>
+                Found(now) =>
+                    let x: NsStat = was.st
+                    let y: NsStat = now.st
                     x.file == y.file and x.size == y.size and x.mode == y.mode and
                         x.links == y.links and x.modified == y.modified and
                         x.is_dir == y.is_dir and x.is_link == y.is_link
@@ -3489,7 +3638,7 @@ fn keep_all(p: @&Persist)
         match answer_of(p, path)
             Some(a) =>
                 let file: u64 = match a
-                    Found(st) => st.file
+                    Found(found) => found.st.file
                     Missing => 0
                     UnderFile => 0
                 g_stats.keep(path, a, g_gens.stamp(file))

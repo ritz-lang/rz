@@ -38,8 +38,9 @@ import mm.pager { pager_gone }
 import mm.uptr { uptr_check_read }
 import fs.kfs {
     ExecImage, kfs_exec_image, kfs_flush_pending, kfs_image_exec, kfs_image_file,
-    kfs_read_enter, kfs_read_leave, kfs_save_later, kfs_shutdown,
+    kfs_read_enter, kfs_read_leave, kfs_save_later, kfs_shutdown, kfs_is_durable, kfs_pool_share,
 }
+import fs.held_file { HeldFile }
 import sync.epoch { EpochGuard }
 import fs.vfs { O_CREAT }
 import goliath.namespace { StoredFile }
@@ -53,7 +54,7 @@ import fs.syscall {
     SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX,
     spawn_stdio_inherit,
     spawn_caps_empty,
-    fs_open_image, fs_open_only_reads, fs_open_served_here, fs_settle_parked,
+    fs_open_image, fs_open_only_reads, fs_open_served_here, fs_open_shared, fs_settle_parked,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
     fs_process_give_stdio, fs_ends_here, fs_gives_stdio_here,
     fs_procs_irqsave, fs_current_table,
@@ -137,7 +138,7 @@ import cap.types {
 }
 import syscall.runtime.driver { device_owner_exited, drv_dma_process_end, driver_quiesce }
 import cap.device { cap_device_covers }
-import cap.namespace { cap_ns_allows, cap_ns_view }
+import cap.namespace { NsView, cap_ns_allows, cap_ns_view }
 import tty.console { tty_console_exit }
 import vm.svm { vm_process_end }
 import drivers.display.mod { display_process_end }
@@ -1224,14 +1225,15 @@ pub fn sys_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         None => open_forward(rdi, rsi, flags, r10 as u32)
 
 # An open made on this AP: of a path a service serves, or, for flags that
-# only read, of a file of the shipped image. None when the BSP must make it.
+# only read, of a file of the shipped image or a pool file with a shared copy.
+# None when the BSP must make it.
 fn open_here(pid: u32, ptr: u64, len: u64, flags: i32, mode: u32) -> Option<i64>
     match open_served_off_bsp(ptr, len, flags, mode)
         Some(r) => return Some(r)
         None => pass
     if not fs_open_only_reads(flags)
         return None
-    open_image_here(pid, ptr, len, flags)
+    open_file_here(pid, ptr, len, flags)
 
 # An open on the BSP: the path, resolved against this process's cwd.
 # sys_open follows its last link in the same buffer and uses it before
@@ -1242,28 +1244,40 @@ fn open_path(ptr: u64, len: u64, flags: i32, mode: u32) -> i64
         Err(e) => return e as i64
     return sys_open(path_arg.view(), path_arg.room(), flags, mode)
 
-# An open on an AP, for flags that only read: the new fd when the path is a
-# file of the shipped image, None when the BSP must make the open, which
-# then also reports any error of the path. The fd's row is added once the
-# read of the tree is over, which the file outlives (fs/kfs.ritz
-# kfs_image_file).
-fn open_image_here(pid: u32, ptr: u64, len: u64, flags: i32) -> Option<i64>
-    let read: EpochGuard = kfs_read_enter()
-    let found: Option<StoredFile> = image_file_of(pid, ptr, len)
-    kfs_read_leave(read)
-    let file: StoredFile = found?
-    Some(fs_open_image(@file, flags)? as i64)
+# A file this AP can open.
+enum FileHere
+    Image(StoredFile)
+    Shared(HeldFile)            # a pool file's copy, this open's to let go
 
-# The shipped file the caller's path names and its namespace lets it read.
-fn image_file_of(pid: u32, ptr: u64, len: u64) -> Option<StoredFile>
+# An open on an AP, for flags that only read: the new fd when the path is a
+# file of the shipped image or a pool file with a current copy, None when the
+# BSP must make the open, which then also reports any error of the path. The
+# fd's row is added once the read of the tree is over, which both files
+# outlive (fs/kfs.ritz kfs_image_file, kfs_pool_share) and nothing allocates
+# before.
+fn open_file_here(pid: u32, ptr: u64, len: u64, flags: i32) -> Option<i64>
     var path_buf: [GOLIATH_PATH_MAX]u8
-    let path: StrView = match user_path_following(ptr, len, Follow.Last, @path_buf)
-        Ok(p) => p
-        Err(_) => return None
-    match cap_ns_view(pid, path, CAP_RIGHT_READ)
-        Reached => kfs_image_file(path)
-        Passage => None
-        Outside => None
+    let read: EpochGuard = kfs_read_enter()
+    let resolved: Result<StrView, Errno> = user_path_following(ptr, len, Follow.Last, @path_buf)
+    let found: Option<FileHere> = match resolved
+        Ok(path) => file_here(pid, path)
+        Err(_) => None
+    kfs_read_leave(read)
+    let fd: Option<i32> = match found?
+        Image(file) => fs_open_image(@file, flags)
+        Shared(copy) =>
+            match resolved
+                Ok(path) => fs_open_shared(path, copy, flags)
+                Err(_) => unreachable("a path that did not resolve names no file")
+    Some(fd? as i64)
+
+# The file at `path` that process `pid` may read and this AP can open.
+fn file_here(pid: u32, path: StrView) -> Option<FileHere>
+    if cap_ns_view(pid, path, CAP_RIGHT_READ) != NsView.Reached or served_path(path).is_some()
+        return None
+    if kfs_is_durable(path)
+        return Some(FileHere.Shared(kfs_pool_share(path)?))
+    Some(FileHere.Image(kfs_image_file(path)?))
 
 # Move this AP's open to the BSP and make it there, with the process's
 # parked closes settled first, as for a call entry forwards. Entry counted

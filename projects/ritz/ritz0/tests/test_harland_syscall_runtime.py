@@ -489,7 +489,7 @@ def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     assert "return sys_open(path_arg.view(), path_arg.room(), flags, mode)" in made, made
     here = _body(code, "open_here")
     steps = ["open_served_off_bsp(ptr, len, flags, mode)", "if not fs_open_only_reads(flags)",
-             "open_image_here(pid, ptr, len, flags)"]
+             "open_file_here(pid, ptr, len, flags)"]
     at = [here.index(step) for step in steps]
     assert at == sorted(at), here
     assert "saved_child_pid" not in body and "saved_has_parent" not in body, body

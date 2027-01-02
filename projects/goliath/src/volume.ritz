@@ -312,6 +312,21 @@ pub struct VolumeLink
     end: i64
     target: SecretBytes
 
+# What is at a path whose links are not followed (Volume.walk).
+pub enum Walked
+    Link(VolumeLink)            # a link on the way: nothing past it was looked at
+    Found(VolumeStat)
+    Unread                      # a name is there, and its inode does not read
+    Missing
+    UnderFile                   # a name before the last is no directory
+
+# Where the names of a path lead (Volume.follow).
+enum Reached
+    Link(VolumeLink)
+    Entry(u64)                  # the inode of the last name
+    Missing
+    UnderFile
+
 # How a sync's first step left it (Volume.sync_begin).
 pub enum SyncStart
     Durable                     # every change so far is durable already
@@ -2038,6 +2053,17 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         self.sets[self.at].open.take(found.ino)
         Ok(FileHandle { dataset: self.dataset(), ino: found.ino })
 
+    # A handle on the file `st` is of, which `walk` or `stat` has just found
+    # in the selected dataset: no other call was made on the volume since.
+    pub fn open_found(self: @&Volume<D, A>, st: @VolumeStat) -> Result<FileHandle, VolumeError>
+        self.unlocked()?
+        match st.kind
+            File => pass
+            Directory => return Err(VolumeError.IsADirectory)
+            Symlink => return Err(VolumeError.NotAFile)
+        self.sets[self.at].open.take(st.ino)
+        Ok(FileHandle { dataset: self.dataset(), ino: st.ino })
+
     # Copy the bytes of the file `h` holds from `off` into `out`; the count
     # copied, short at the end of the file. NotOpen once no handle on the
     # file is open.
@@ -3175,6 +3201,32 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
         path: StrView,
         follow_last: bool,
     ) -> Result<Option<VolumeLink>, VolumeError>
+        match self.follow(path, follow_last)?
+            Link(link) => Ok(Some(link))
+            Entry | Missing | UnderFile => Ok(None)
+
+    # What first_link and stat of `path` say, in one walk.
+    pub fn walk(
+        self: @&Volume<D, A>,
+        path: StrView,
+        follow_last: bool,
+    ) -> Result<Walked, VolumeError>
+        match self.follow(path, follow_last)?
+            Link(link) => Ok(Walked.Link(link))
+            Entry(ino) =>
+                match self.stat_ino(ino)
+                    Ok(st) => Ok(Walked.Found(st))
+                    Err(_) => Ok(Walked.Unread)
+            Missing => Ok(Walked.Missing)
+            UnderFile => Ok(Walked.UnderFile)
+
+    # Take the names of `path` one at a time, as far as the first link. Each
+    # name's nodes stay loaded until its lookup ends, as in `resolve`.
+    fn follow(
+        self: @&Volume<D, A>,
+        path: StrView,
+        follow_last: bool,
+    ) -> Result<Reached, VolumeError>
         self.unlocked()?
         if path.len() == 0 or path.get(0) != SLASH
             return Err(VolumeError.BadPath)
@@ -3184,12 +3236,15 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
             let step: Step = match next_step(path, at)
                 Some(s) => s
                 None => break
-            let child: Child = match lookup(@&self.g, @self.names, cur, step.name)
+            self.g.hold_nodes()
+            let looked: Result<Child, DirError> = lookup(@&self.g, @self.names, cur, step.name)
+            self.g.release_nodes()
+            let child: Child = match looked
                 Ok(c) => c
                 Err(why) =>
                     match why
-                        DirError.NotFound => return Ok(None)
-                        DirError.NotADirectory(_) => return Ok(None)
+                        DirError.NotFound => return Ok(Reached.Missing)
+                        DirError.NotADirectory(_) => return Ok(Reached.UnderFile)
                         _ => return Err(dir_error(why))
             let last: bool = next_step(path, step.after).is_none()
             match child.kind
@@ -3197,11 +3252,11 @@ impl<D: NodeStore + RootSink + RecordStore + CopySource, A: Space> Volume<D, A>
                     if follow_last or not last
                         let read: Result<SecretBytes, FileError> = symlink_read(@&self.g, child.ino)
                         let target: SecretBytes = via_file<SecretBytes>(read)?
-                        return Ok(Some(VolumeLink { end: step.after, target: target }))
+                        return Ok(Reached.Link(VolumeLink { end: step.after, target: target }))
                 File | Directory => pass
             cur = child.ino
             at = step.after
-        Ok(None)
+        Ok(Reached.Entry(cur))
 
     # The whole contents of the file at `path`.
     pub fn read(self: @&Volume<D, A>, path: StrView) -> Result<Vec<u8>, VolumeError>
