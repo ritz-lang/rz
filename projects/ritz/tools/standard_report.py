@@ -150,6 +150,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -243,31 +244,23 @@ class Site:
     exempt: str | None  # the reason, when exempt
 
 
+# A string or char literal, to its closing quote or the line's end, or a
+# `#` comment.
+_LITERAL_OR_COMMENT = re.compile(r"""(["'])(?:\\.|(?!\1)[^\\])*(\1|\\?\Z)|#.*""", re.S)
+
+
+def _blanked(m: re.Match[str]) -> str:
+    quote = m.group(1)
+    if quote is None:
+        return ""
+    return quote * 2 if m.group(2) == quote else quote
+
+
 def strip_comment(line: str) -> str:
     """`line` without a trailing `#` comment and with string/char literals blanked."""
-    out = []
-    quote = None
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if quote:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-                out.append(ch)
-            i += 1
-            continue
-        if ch in "\"'":
-            quote = ch
-            out.append(ch)
-        elif ch == "#":
-            break
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
+    if "#" not in line and '"' not in line and "'" not in line:
+        return line
+    return _LITERAL_OR_COMMENT.sub(_blanked, line)
 
 
 def split_top(text: str, sep: str = ",") -> list[str]:
@@ -484,6 +477,10 @@ def _leading_block(lines: list[str], idx: int) -> list[str]:
     return out
 
 
+# scan_source, out_param_fns and exempt_apis each parse the file they are
+# handed, one after another: the last few parses answer them.  No caller
+# changes what it returns.
+@functools.lru_cache(maxsize=4)
 def parse_fns(text: str) -> tuple[list[Fn], set[str], list[tuple[set[str], str | None, str | None]]]:
     """(fns, declared type names, file exemptions as (keys, reason, name glob))."""
     lines = text.split("\n")
@@ -685,6 +682,8 @@ IMPORT_RE = re.compile(r"^import\s+ritzlib\.([\w.]+)\s*(?:\{([^}]*)\}?)?")
 CALL_RE = re.compile(r"(?<![\w.])(\w+)\s*\(")
 # A method call: `.name(`.  exempt_apis keys an exempt method as ".name".
 METHOD_RE = re.compile(r"\.(\w+)\s*\(")
+# Either one, whatever comes before the name.
+NAME_CALL_RE = re.compile(r"\b(\w+)\s*\(")
 DEF_RE = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?(?:extern\s+)?fn\s+")
 
 
@@ -780,16 +779,22 @@ def count_callers(lib: Path, roots: list[Path],
     also counts sys_mmap, which is raw but not exempt."""
     if apis is None:
         apis = exempt_apis(lib)
+    names = {name.removeprefix(".") for name in apis}
     skip = lib.resolve()
     sites: list[CallSite] = []
     for root in roots:
         for f in _ritz_files(root, skip):
-            lines = f.read_text(errors="replace").split("\n")
+            text = f.read_text(errors="replace")
+            if "import ritzlib." not in text or names.isdisjoint(NAME_CALL_RE.findall(text)):
+                continue
+            lines = text.split("\n")
             imports = _imports(lines)
             if not imports:
                 continue
             for i, raw in enumerate(lines):
-                if DEF_RE.match(raw):
+                # strip_comment keeps a literal's quotes, so it never joins a
+                # name to a `(`: a call in the code is one in the raw line.
+                if names.isdisjoint(NAME_CALL_RE.findall(raw)) or DEF_RE.match(raw):
                     continue
                 code = strip_comment(raw)
                 for m in CALL_RE.finditer(code):
@@ -828,6 +833,8 @@ def callers_by_api(sites: list[CallSite]) -> dict[str, int]:
 
 def count_c_literals(line: str) -> int:
     """The `c"..."` literals that open on `line` (strings never span lines)."""
+    if 'c"' not in line:
+        return 0
     n, i, end = 0, 0, len(line)
     while i < end:
         ch = line[i]

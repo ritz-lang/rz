@@ -10,6 +10,7 @@ by the parser, and pinned here.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import subprocess
@@ -140,6 +141,7 @@ def test_every_checked_in_entry_parses():
         assert e.path.name == f"{e.agast}.toml"
 
 
+@functools.cache
 def lx_gate_checks() -> set[str]:
     """The units harland's lx_gate gives the cases of its expected tables."""
     sys.path.insert(0, str(WORKSPACE / "projects" / "harland" / "tools"))

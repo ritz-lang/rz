@@ -220,6 +220,26 @@ def test_tree_key_names_the_working_tree(git_tree):
     assert len({head, new_a, _tree_key(git_tree)}) == 3, "a new source is in the key"
 
 
+def test_check_reads_the_key_of_the_checkout_it_is_given(git_tree, tmp_path):
+    """`check --tree-of ROOT` is `check --tree "$(os_build.py tree ROOT)"` in
+    one process, and a ROOT git can't read is a refusal, not no key."""
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def check() -> subprocess.CompletedProcess:
+        return _run_py(["check", str(out), "--tree-of", str(git_tree)], cwd=tmp_path)
+
+    record = {"version": 1, "compiler": "ritz1", "source_tree": _tree_key(git_tree), "files": {}}
+    (out / "MANIFEST").write_text(json.dumps(record))
+    assert check().returncode == 0, check().stderr
+    (git_tree / "kernel.ritz").write_text("fn main() -> i32\n    1\n")
+    r = check()
+    assert r.returncode == 1 and "but this checkout is" in r.stderr, r.stderr
+    (git_tree / ".git" / "index").write_bytes(b"not an index")
+    r = check()
+    assert r.returncode == 1 and "no source-tree key for" in r.stderr, r.stderr
+
+
 # --------------------------------------------------------------------------
 # build_os.sh: A -> B -> A relinks nothing on the third build
 # --------------------------------------------------------------------------

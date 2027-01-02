@@ -91,8 +91,20 @@ FAKE_CLANG_OBJ = textwrap.dedent(
     """
 )
 
+# MKDEPS, once built_tree's build has run the real one for every module: the
+# .d it wrote, again.  No test here edits an import line, so the real one
+# would print the same text, and its interpreter start and import walk were
+# most of a rebuild.
+REPLAY_MKDEPS = textwrap.dedent(
+    """\
+    #!/bin/sh
+    name=${2##*/}
+    exec cat "${0%/*}/mkdeps/${name%.*}.d"
+    """
+)
+
 FAKES = {"fake_ritz0.sh": FAKE_RITZ0, "fake_cas_obj.sh": FAKE_CAS_OBJ,
-         "fake_clang_obj.sh": FAKE_CLANG_OBJ}
+         "fake_clang_obj.sh": FAKE_CLANG_OBJ, "replay_mkdeps.sh": REPLAY_MKDEPS}
 
 pytestmark = [
     pytest.mark.skipif(
@@ -132,7 +144,11 @@ def built_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A scratch projects/ritz with ritz1 fully built by the fake compiler."""
     tree = _fresh_tree(tmp_path_factory.mktemp("ritz"))
     _make(tree)
-    assert (tree / "ritz1" / "build" / "ritz1_bootstrap").exists()
+    build = tree / "ritz1" / "build"
+    assert (build / "ritz1_bootstrap").exists()
+    (tree / "mkdeps").mkdir()
+    for d in build.glob("*.d"):
+        shutil.copy(d, tree / "mkdeps")
     return tree
 
 
@@ -145,8 +161,11 @@ def tree(built_tree: Path, tmp_path: Path) -> Path:
 
 
 def _fake_vars(tree: Path) -> list[str]:
-    """The make variables that put the fakes in place of the compilers."""
+    """The make variables that put the fakes in place of the compilers, and
+    the recorded .d files in place of mkdeps.py in a copy of built_tree."""
+    replay = [f"MKDEPS={tree / 'replay_mkdeps.sh'}"] if (tree / "mkdeps").exists() else []
     return [
+        *replay,
         f"RITZ0={tree / 'fake_ritz0.sh'}",
         f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
         f"CLANG_OBJ={tree / 'fake_clang_obj.sh'}",
@@ -327,28 +346,31 @@ def test_a_base_seeded_build_keeps_its_seed(tree: Path) -> None:
     resolve = seed.parent / "resolve.sh"
     resolve.write_text('#!/bin/sh\nprintf "%s\\n" "$RZ_SEED_COMPILER"\n')
     resolve.chmod(0o755)
-    for args in (("ritz1_bootstrap", "SEED=0123abcd"), ("pin-seed", "SEED=0123abcd")):
-        proc = _seeded_make(tree, *args)
+    # Which compiler a module is given doesn't depend on how many there are.
+    few = ("SOURCES=tokens_gen ast no_effect main", "RITZLIB_MODULES=sys gvec")
+    for goal in ("ritz1_bootstrap", "pin-seed"):
+        proc = _seeded_make(tree, goal, "SEED=0123abcd", *few)
         assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "main.ritz" in _seeded(tree)
     shutil.rmtree(seed.parent)  # the pin is all a job has
     job = tree.parent / "job"
     shutil.copytree(tree, job, symlinks=True)
     (job / "compiled.log").unlink(missing_ok=True)
-    proc = _seeded_make(job, "ritz1_bootstrap")
+    proc = _seeded_make(job, "ritz1_bootstrap", *few)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Seeded compiling" not in proc.stdout and "Compiling" not in proc.stdout, proc.stdout
     (job / "ritz1" / "src" / "no_effect.ritz").touch()
-    proc = _seeded_make(job, "ritz1_bootstrap")
+    proc = _seeded_make(job, "ritz1_bootstrap", *few)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "no_effect.ritz" in _seeded(job)
     assert not (job / "compiled.log").exists(), "ritz0 compiled into a seeded build"
     # An explicit SEED is a real change of seed: it drops the pin and rebuilds.
-    proc = _make_proc(job, "SEED=ritz0")
+    proc = _make_proc(job, "SEED=ritz0", *few)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "main.ritz" in (job / "compiled.log").read_text().split()
     assert not (job / "ritz1" / "build" / "seed").exists()
-    _make(job)
+    proc = _make_proc(job, *few)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _seeded(job) == [], "a dropped pin came back"
 
 
@@ -499,8 +521,9 @@ def _fresh_tree(tmp_path: Path) -> Path:
 
 
 @pytest.mark.integration
-def test_concurrent_builds_in_one_tree_both_succeed(tmp_path: Path) -> None:
+def test_concurrent_builds_in_one_tree_both_succeed(built_tree: Path, tmp_path: Path) -> None:
     tree = _fresh_tree(tmp_path)
+    shutil.copytree(built_tree / "mkdeps", tree / "mkdeps")
     # Each build logs to a file: a pipe left unread while the other build is
     # waited on fills up and stalls the build writing to it.
     logs = [tmp_path / f"build{i}.log" for i in range(2)]

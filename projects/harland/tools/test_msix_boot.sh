@@ -287,8 +287,10 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 # The vtd-shell boot: the same programs on a disk of its own, and an ESP
 # whose one boot option is init's shell mode.
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (shell boot) failed"; exit 1; }
+case " $BOOTS " in *-shell\ *)
+    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        --output "$WORK/initramfs-shell.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (shell boot) failed"; exit 1; }
+esac
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 cp -r "$WORK/esp" "$WORK/esp-shell"
@@ -323,8 +325,10 @@ want_fnv=$(python3 - "$WORK/nvme.img" <<'EOF'
 import struct, sys
 def sector(n):
     return (b"LBA" + struct.pack("<I", n) + b"!") * 64
+# sector(n) for every n, as pattern_disk.sh writes it.
+slot, first, step = struct.Struct("<Q").pack, int.from_bytes(sector(0)[:8], "little"), 1 << 24
 with open(sys.argv[1], "wb") as f:
-    f.write(b"".join(sector(n) for n in range(32768)))
+    f.writelines(slot(v) * 64 for v in range(first, first + 32768 * step, step))
 h = 0x811C9DC5
 for b in b"".join(sector(n) for n in range(32568, 32768)):
     h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF

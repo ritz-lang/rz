@@ -6,7 +6,10 @@
 # and so does every 8-byte slot from its neighbours' slots. 64 MiB leaves a
 # pool room for one 16 MiB chunk between its labels.
 
-PATTERN_SECTORS=131072
+#
+# A caller may set PATTERN_SECTORS: the stub-QEMU tests, whose pool is a few
+# 4 KiB blocks, do not need the full disk.
+PATTERN_SECTORS="${PATTERN_SECTORS:-131072}"
 # The first 64 KiB of a device, which a pool never writes (goliath's LABEL_GAP).
 PATTERN_GAP_SECTORS=128
 # The host tool that reads a pool, built with the OS by build_os.sh.
@@ -25,9 +28,11 @@ import struct, sys
 sectors, path, firsts = int(sys.argv[1]), sys.argv[2], [int(a) for a in sys.argv[3:]]
 def sector(n):
     return (b"LBA" + struct.pack("<I", n) + b"!") * 64
+# sector(n) for every n, written from its eight bytes as one number, in which
+# N is the 32 bits above "LBA".
+slot, first, step = struct.Struct("<Q").pack, int.from_bytes(sector(0)[:8], "little"), 1 << 24
 with open(path, "wb") as f:
-    for n in range(sectors):
-        f.write(sector(n))
+    f.writelines(slot(v) * 64 for v in range(first, first + sectors * step, step))
 def fnv(first):
     h = 0x811C9DC5
     for b in b"".join(sector(n) for n in range(first, first + 200)):

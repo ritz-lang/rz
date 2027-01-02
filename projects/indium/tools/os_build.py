@@ -29,7 +29,7 @@ write OUT --compiler C --profile P --tree KEY [--compiler-bin BIN]
     binary; empty when not given), V (the Indium version the kernel is
     stamped with, indium_version.py) and the sha256 of every FILE (relative
     paths as given).
-check OUT --tree KEY [--compiler C] [--image-version V]
+check OUT --tree KEY | --tree-of ROOT [--compiler C] [--image-version V]
     Exit 0 iff OUT/MANIFEST exists, names KEY (when KEY is not empty; a
     MANIFEST that names no tree is then refused), names C (when C is given),
     names V (when V is given: a tag on a commit already built is a new
@@ -156,6 +156,11 @@ def cmd_write(args) -> int:
 
 
 def cmd_check(args) -> int:
+    if args.tree_of:
+        try:
+            args.tree = tree_key(Path(args.tree_of))
+        except (OSError, RuntimeError) as e:
+            return _fail(f"no source-tree key for {args.tree_of}: {e}")
     out = Path(args.out)
     record = load(out)
     if record is None:
@@ -226,7 +231,9 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("check", help="verify OUT/MANIFEST matches the tree")
     p.add_argument("out")
-    p.add_argument("--tree", default="")
+    tree = p.add_mutually_exclusive_group()
+    tree.add_argument("--tree", default="", help="the source-tree key to hold OUT to")
+    tree.add_argument("--tree-of", default="", metavar="ROOT", help="... or the checkout to key")
     p.add_argument("--compiler", default="")
     p.add_argument("--image-version", default="")
     p.set_defaults(func=cmd_check)
