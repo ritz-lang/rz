@@ -320,18 +320,18 @@ named by --leg:
              prompt (INSTALL); once the password is given, svcd runs the new
              build in place of the image's (SWAP).
   kept       the system is the clone the install staged and it has the new
-             build (BOOTED); `rz uninstall hailer` is refused (REFUSED), and
-             `rz install hailcat` is approved (INSTALL): the next `hailcat`
-             is the new build, no longer the image's (LIVE).
+             build (BOOTED); `rz uninstall rzsh`, the image's own, is refused
+             (REFUSED), and `rz install hailcat` is approved (INSTALL): the
+             next `hailcat` is the new build, no longer the image's (LIVE).
   uninstall  hailcat still runs (RUNS). The launcher lists the two apps its package
              registers, by names nothing else on the system has: one shows
              its window (PANE), the other starts by its id (DIRECT).
-             `rz uninstall hailcat` is approved (UNINSTALL), and there is no
-             hailcat to run from then on (REMOVED).
-  gone       the system is the clone the uninstall staged, with no hailcat
-             (GONE), and the launcher lists neither app (UNLISTED).
+             `rz uninstall hailcat` is approved (UNINSTALL), and the next
+             `hailcat` is the image's again (REMOVED).
+  gone       the system is the clone the uninstall staged, with the image's
+             hailcat (GONE), and the launcher lists neither app (UNLISTED).
 
-`develop` is one of three boots of the same root and storage disks, named by
+`develop` is one of four boots of the same root and storage disks, named by
 --leg, with a clone of the monorepo in the home:
 
   edit       `rz package --describe` names the clone's commit, unedited
@@ -340,10 +340,13 @@ named by --leg:
              path's rzsh says the old one (VERIFY). `rz install rzsh` is
              approved (INSTALL), and the path's rzsh is the new one at once
              (LIVE). deckard commits and pushes the edit (PUSH).
-  installed  the login's shell is the new one (BOOTED). `update rollback` is
+  installed  the login's shell is the new one (BOOTED). `rz uninstall rzsh` is
+             approved (UNINSTALL), and the path's rzsh is the image's at once
+             (BACK).
+  removed    the login's shell is the image's (REMOVED). `update rollback` is
              approved (ROLLBACK), and changes nothing until the next boot
              (KEPT).
-  restored   the login's shell is the image's again (RESTORED), and the clone
+  restored   the login's shell is the new one again (RESTORED), and the clone
              still holds the edit (HOME).
 
 `trust` boots to the first prompt, then trusts a developer's root through the
@@ -4234,7 +4237,7 @@ def _drive(args: argparse.Namespace, legs, passed: str) -> int:
 HAIL_WORKSPACE = "/home/harland/hail"
 HAILER_STARTED = "[svcd] started hailer pid "
 HAILER_NEW = "[hailer] the build rz install made is running"
-HAILER_STAYS = "service hailer stays and would have no /bin/hailer to run"
+RZSH_STAYS = "no package rzsh is recorded as installed"
 CAME_UP = "reported that the system came up"
 HAILCAT = "/bin/hailcat"
 HAILCAT_OLD_STATUS = 1  # the image's is /bin/false
@@ -4243,7 +4246,6 @@ HAILCAT_PANE_NAME = "ahoy there"
 HAILCAT_DIRECT_NAME = "distant salvo"
 HAILCAT_DIRECT_ID = "hailcat-direct"
 STATUS_SHOWN = re.compile(r"^status (\d+)$")
-STATUS_NOT_FOUND = 127  # rzsh's, for a command that is not there
 
 
 def runs_clone(serial: str, dataset: str) -> bool:
@@ -4352,12 +4354,12 @@ def _hail_kept(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
         return False
     print("BOOTED the next boot runs the clone, with the new hailer, and reports success")
     since = len(_serial(state.serial_path))
-    if not _update_says(state, qmp, "rz uninstall hailer", HAILER_STAYS):
+    if not _update_says(state, qmp, "rz uninstall rzsh", RZSH_STAYS):
         return False
     if elevation_prompt(_serial_since(state, since)) is not None:
         print("FAIL: an uninstall that can't be done raised the prompt")
         return False
-    print("REFUSED no uninstall of the program a service of the image runs, and no prompt for it")
+    print("REFUSED no uninstall of a program of the image that no package replaced, and no prompt for it")
     if (status := _status_of(state, qmp, "hailcat")) != HAILCAT_OLD_STATUS:
         print(f"FAIL: INSTALL the image's `hailcat` exited {status}")
         return False
@@ -4383,10 +4385,10 @@ def _hail_uninstall(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
             and _hailcat_direct(state, qmp)
             and _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None):
         return False
-    if (status := _status_of(state, qmp, "hailcat")) != STATUS_NOT_FOUND:
-        print(f"FAIL: REMOVED `hailcat` exited {status} after its uninstall")
+    if (status := _status_of(state, qmp, "hailcat")) != HAILCAT_OLD_STATUS:
+        print(f"FAIL: REMOVED `hailcat` exited {status} after its uninstall, not as the image's does")
         return False
-    print("REMOVED there is no hailcat from the uninstall on, with no reboot")
+    print("REMOVED the next hailcat is the image's from the uninstall on, with no reboot")
     return True
 
 
@@ -4408,10 +4410,10 @@ def _hail_gone(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """GONE and UNLISTED."""
     if not _booted(state, qmp, "hailcat-removed"):
         return False
-    if (status := _status_of(state, qmp, "hailcat")) != STATUS_NOT_FOUND:
-        print(f"FAIL: GONE `hailcat` exited {status}")
+    if (status := _status_of(state, qmp, "hailcat")) != HAILCAT_OLD_STATUS:
+        print(f"FAIL: GONE `hailcat` exited {status}, not as the image's does")
         return False
-    print("GONE the boot after the uninstall has no hailcat, and still the new hailer")
+    print("GONE the boot after the uninstall has the image's hailcat, and still the new hailer")
     # With no app of the name, Enter runs the words themselves.
     for name in (HAILCAT_PANE_NAME, HAILCAT_DIRECT_NAME):
         if _enter_in_launcher(state, qmp, name, f"run {name}") is None:
@@ -4447,7 +4449,8 @@ def rz_install(args: argparse.Namespace) -> int:
 
 
 # A person's round on Indium (test_prism_boot.sh's develop stage): rzsh
-# edited, built, installed, pushed and rolled back in a clone in the home.
+# edited, built, installed, pushed, uninstalled and rolled back in a clone in
+# the home.
 DEVELOP_CLONE = "/home/harland/rz"
 RZSH_SOURCE = "projects/rzsh/src/main.ritz"
 RZSH_BUILT = "projects/rzsh/build/release"
@@ -4558,16 +4561,32 @@ def _login_shell(state: Watch, qmp: fbcon_screen.Qmp, tag: str, banner: str) -> 
 
 def _develop_installed(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Namespace, versions: RzshVersions,
                        _opening: str) -> bool:
-    """BOOTED, ROLLBACK and KEPT."""
+    """BOOTED, UNINSTALL and BACK."""
     if not runs_clone(_serial(state.serial_path), "rzsh"):
         print("FAIL: BOOTED the system is not the clone rzsh's install made")
         return False
     if not (_login_shell(state, qmp, "BOOTED", versions.edited) and _wait_line(state, qmp, CAME_UP, 0)):
         return False
     print("BOOTED the next boot's shell is the rzsh built in the clone")
+    if (_approved(state, qmp, "UNINSTALL", "rz uninstall rzsh") is None
+            or not _develop_says(state, qmp, "BACK", "rzsh --help", versions.shipped)):
+        return False
+    print("BACK the path's rzsh is the image's from the uninstall on, with no reboot")
+    return True
+
+
+def _develop_removed(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Namespace, versions: RzshVersions,
+                     _opening: str) -> bool:
+    """REMOVED, ROLLBACK and KEPT."""
+    if not runs_clone(_serial(state.serial_path), "rzsh-removed"):
+        print("FAIL: REMOVED the system is not the clone rzsh's uninstall made")
+        return False
+    if not (_login_shell(state, qmp, "REMOVED", versions.shipped) and _wait_line(state, qmp, CAME_UP, 0)):
+        return False
+    print("REMOVED the boot after the uninstall has the image's shell")
     if _approved(state, qmp, "ROLLBACK", ROLLBACK) is None:
         return False
-    if not _develop_says(state, qmp, "KEPT", "rzsh --help", versions.edited):
+    if not _develop_says(state, qmp, "KEPT", "rzsh --help", versions.shipped):
         return False
     print("KEPT the rollback leaves this boot its shell")
     return True
@@ -4576,13 +4595,13 @@ def _develop_installed(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Name
 def _develop_restored(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Namespace, versions: RzshVersions,
                       _opening: str) -> bool:
     """RESTORED and HOME."""
-    if runs_clone(_serial(state.serial_path), "rzsh"):
-        print("FAIL: RESTORED the system is still the clone rzsh's install made")
+    if not runs_clone(_serial(state.serial_path), "rzsh"):
+        print("FAIL: RESTORED the system is not the clone rzsh's install made")
         return False
-    if not (_login_shell(state, qmp, "RESTORED", versions.shipped)
-            and _develop_says(state, qmp, "RESTORED", "rzsh --help", versions.shipped)):
+    if not (_login_shell(state, qmp, "RESTORED", versions.edited)
+            and _develop_says(state, qmp, "RESTORED", "rzsh --help", versions.edited)):
         return False
-    print("RESTORED the boot after the rollback has the image's rzsh")
+    print("RESTORED the boot after the rollback has the rzsh built in the clone again")
     if not _develop_says(state, qmp, "HOME", f"deckard -C {DEVELOP_CLONE} show --no-pager HEAD", versions.edited):
         return False
     print("HOME the clone still holds the edit")
@@ -4590,7 +4609,10 @@ def _develop_restored(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Names
 
 
 # The leg each boot runs once it has a prompt, in order.
-DEVELOP_BOOTS = {"edit": _develop_edit, "installed": _develop_installed, "restored": _develop_restored}
+DEVELOP_BOOTS = {
+    "edit": _develop_edit, "installed": _develop_installed, "removed": _develop_removed,
+    "restored": _develop_restored,
+}
 
 
 def develop(args: argparse.Namespace) -> int:

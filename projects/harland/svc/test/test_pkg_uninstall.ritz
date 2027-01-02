@@ -1,7 +1,8 @@
 # Host tests for uninstalling a package (src/pkg_uninstall.ritz) on a machine
 # whose system is a dataset on a RAM disk (test/support/kernel_system.ritz):
-# the clone loses the package's files and nothing else, the running system
-# keeps every byte, and an older release can't come back unasked.
+# the clone loses what the package added and has back what it replaced, the
+# running system keeps every byte, and an older release can't come back
+# unasked.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -21,6 +22,8 @@ const TOOL: StrView = "/bin/steven"
 const DATA: StrView = "/share/steven.txt"
 # Past every write of an uninstall.
 const MANY_WRITES: i64 = 400
+const IMAGE_TOOL: StrView = "the image's steven"
+const IMAGE_MODE: u32 = 420             # 0644, which steven's own is not
 
 # A machine that trusts the DEV root and has /bin/ls, no package's.
 [[test_helper]]
@@ -44,6 +47,10 @@ fn next_boot(m: @&KernelSystem) -> KernelSystem
 # install in a clone of `m`; "" when it does.
 [[test_helper]]
 fn install_steven(m: @&KernelSystem, sequence: i64) -> String
+    install_steven_as(m, sequence, Downgrade.Refused)
+
+[[test_helper]]
+fn install_steven_as(m: @&KernelSystem, sequence: i64, downgrade: Downgrade) -> String
     var p: TestPackage = package_new("steven", sequence)
     p.add(TOOL, "a browser", FileMode.Exec)
     p.add(DATA, "its data", FileMode.Data)
@@ -51,7 +58,7 @@ fn install_steven(m: @&KernelSystem, sequence: i64) -> String
     var dirs: Vec<PackageDir> = vec_new<PackageDir>()
     dirs.push(p.opened())
     match install_packages<KernelSystem>(
-        m, span_from_vec<PackageDir>(@dirs), Downgrade.Refused, NOW,
+        m, span_from_vec<PackageDir>(@dirs), downgrade, NOW,
     )
         Ok(_) => string_new()
         Err(why) => why.reason()
@@ -61,6 +68,25 @@ fn steven_machine() -> KernelSystem
     var m: KernelSystem = bare_machine()
     assert install_steven(@&m, 7).is_empty(), "steven installs"
     next_boot(@&m)
+
+# A machine whose image has a /bin/steven of its own, with steven 7 installed
+# over it.
+[[test_helper]]
+fn replaced_machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files: [2]SystemFile = [
+        SystemFile { path: TOOL, text: IMAGE_TOOL },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+    ]
+    var m: KernelSystem = kernel_system(@files)
+    assert install_steven_as(@&m, 7, Downgrade.Approved).is_empty(), "steven installs"
+    next_boot(@&m)
+
+# `m` after steven was uninstalled and the clone booted.
+[[test_helper]]
+fn without_steven(m: @&KernelSystem) -> KernelSystem
+    assert uninstall_package<KernelSystem>(m, "steven").is_ok(), "steven uninstalls"
+    next_boot(m)
 
 # Uninstalling `name` from `m` is refused as `want` says, and no clone of
 # this call's is left.
@@ -81,7 +107,7 @@ fn test_uninstall_takes_the_files_out_of_the_clone_and_leaves_what_runs() -> i32
     match uninstall_package<KernelSystem>(@&m, "steven")
         Ok(gone) =>
             assert gone.sequence == 7 and gone.version.eq("1.0")
-            assert gone.files.len() == 2
+            assert gone.removed.len() == 2 and gone.restored.is_empty()
         Err(_) => assert false, "steven uninstalls"
     assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
     var next: KernelSystem = next_boot(@&m)
@@ -90,6 +116,42 @@ fn test_uninstall_takes_the_files_out_of_the_clone_and_leaves_what_runs() -> i32
     assert not next.holds(DATA).unwrap_or(true), "and its data"
     assert next.text_at("/bin/ls").eq("ls"), "the rest stays"
     refuses(@&next, "steven", "no package steven is recorded as installed")
+    0
+
+[[test]]
+fn test_uninstall_puts_back_the_file_the_package_replaced() -> i32
+    var m: KernelSystem = replaced_machine()
+    assert m.text_at(TOOL).eq("a browser")
+    match uninstall_package<KernelSystem>(@&m, "steven")
+        Ok(gone) =>
+            assert gone.restored.len() == 1 and gone.restored[0].eq(TOOL)
+            assert gone.removed.len() == 1 and gone.removed[0].eq(DATA)
+        Err(_) => assert false, "steven uninstalls"
+    assert m.text_at(TOOL).eq("a browser"), "the running system is as it was"
+    var next: KernelSystem = next_boot(@&m)
+    assert next.text_at(TOOL).eq(IMAGE_TOOL), "the image's own program"
+    assert next.mode_at(TOOL) == IMAGE_MODE, "as the image had it"
+    assert not next.holds(DATA).unwrap_or(true), "what it added is gone"
+    0
+
+[[test]]
+fn test_uninstall_after_a_second_release_puts_back_the_images_file() -> i32
+    var m: KernelSystem = replaced_machine()
+    assert install_steven(@&m, 8).is_empty(), "its own file is its to replace"
+    var second: KernelSystem = next_boot(@&m)
+    var next: KernelSystem = without_steven(@&second)
+    assert next.text_at(TOOL).eq(IMAGE_TOOL), "not steven 7's"
+    0
+
+[[test]]
+fn test_uninstall_puts_the_image_file_back_each_time() -> i32
+    var m: KernelSystem = replaced_machine()
+    var bare: KernelSystem = without_steven(@&m)
+    assert install_steven_as(@&bare, 8, Downgrade.Approved).is_empty(), "it installs again"
+    var again: KernelSystem = next_boot(@&bare)
+    assert again.text_at(TOOL).eq("a browser")
+    var next: KernelSystem = without_steven(@&again)
+    assert next.text_at(TOOL).eq(IMAGE_TOOL)
     0
 
 [[test]]
@@ -123,12 +185,13 @@ fn test_uninstall_refuses_a_damaged_record() -> i32
     0
 
 # A machine whose record gives steven the paths `files`, a TOML list's items,
-# and which has /bin/steven and the directory /bin/tools.
+# and then the lines `more`, and which has /bin/steven and the directory
+# /bin/tools.
 [[test_helper]]
-fn recorded_machine(files: StrView) -> KernelSystem
+fn recorded_machine(files: StrView, more: StrView) -> KernelSystem
     var record: String = string_new()
     record.push_str("[[package]]\nname = \"steven\"\nversion = \"1.0\"\nsequence = 7\n")
-    format_into(@&record, "root = \"{DEV_ROOT_KEY}\"\nfiles = [{files}]\n")
+    format_into(@&record, "root = \"{DEV_ROOT_KEY}\"\nfiles = [{files}]\n{more}")
     let on_disk: [3]SystemFile = [
         SystemFile { path: TOOL, text: "a browser" },
         SystemFile { path: "/bin/tools/saw", text: "saw" },
@@ -138,7 +201,7 @@ fn recorded_machine(files: StrView) -> KernelSystem
 
 [[test]]
 fn test_uninstall_passes_over_a_file_already_gone() -> i32
-    var m: KernelSystem = recorded_machine("\"/bin/gone\", \"/bin/steven\"")
+    var m: KernelSystem = recorded_machine("\"/bin/gone\", \"/bin/steven\"", "replaced = []\n")
     assert uninstall_package<KernelSystem>(@&m, "steven").is_ok()
     var next: KernelSystem = next_boot(@&m)
     assert not next.holds(TOOL).unwrap_or(true), "the file after it is removed"
@@ -146,10 +209,26 @@ fn test_uninstall_passes_over_a_file_already_gone() -> i32
 
 [[test]]
 fn test_uninstall_discards_its_clone_when_a_file_does_not_go() -> i32
-    var m: KernelSystem = recorded_machine("\"/bin/steven\", \"/bin/tools\"")
+    var m: KernelSystem = recorded_machine("\"/bin/steven\", \"/bin/tools\"", "replaced = []\n")
     refuses(@&m, "steven", "/bin/tools was not removed (EISDIR)")
     assert not m.has_staged(), "no clone is left"
     assert m.text_at(TOOL).eq("a browser"), "the running system keeps its file"
+    0
+
+# The image's file may be one of them, and nothing would bring it back.
+[[test]]
+fn test_uninstall_refuses_a_package_whose_record_does_not_say_what_it_replaced() -> i32
+    var m: KernelSystem = recorded_machine("\"/bin/steven\"", "")
+    let want: StrView = "the record does not say which of the system's own files steven replaced"
+    refuses(@&m, "steven", want)
+    assert not m.has_staged(), "no clone is left"
+    0
+
+[[test]]
+fn test_uninstall_discards_its_clone_when_a_replaced_file_is_not_kept() -> i32
+    var m: KernelSystem = recorded_machine("\"/bin/steven\"", "replaced = [\"/bin/steven\"]\n")
+    refuses(@&m, "steven", "/bin/steven was not put back (ENOENT)")
+    assert not m.has_staged(), "no clone is left"
     0
 
 [[test]]
@@ -180,6 +259,25 @@ fn test_uninstall_is_whole_or_absent_at_every_failed_write() -> i32
             assert not program and not data, "the new one"
             removed += 1
             if removed == 3
+                return 0
+    assert false, "enough writes uninstall it"
+    0
+
+[[test]]
+fn test_uninstall_of_a_replaced_program_leaves_one_at_every_failed_write() -> i32
+    var restored: i64 = 0
+    for writes in 0..MANY_WRITES
+        var m: KernelSystem = replaced_machine()
+        m.fail_after(writes)
+        if uninstall_package<KernelSystem>(@&m, "steven").is_ok()
+            let _ = m.confirm()
+        var next: KernelSystem = m.rebooted()
+        if next.running.eq("steven-7")
+            assert next.text_at(TOOL).eq("a browser"), "the old system"
+        else
+            assert next.text_at(TOOL).eq(IMAGE_TOOL), "the new one"
+            restored += 1
+            if restored == 3
                 return 0
     assert false, "enough writes uninstall it"
     0
