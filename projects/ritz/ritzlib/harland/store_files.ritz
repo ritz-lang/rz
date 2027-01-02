@@ -1,0 +1,363 @@
+# ritzlib/harland/store_files.ritz - file calls as requests a process writes itself
+#
+# What ritzlib.fs and ritzlib.fd ask of a storage service whose ring the
+# process has mapped (docs/STORAGE_SERVICE.md section 5.1). Each call is the
+# system call of the same name made without one, and answers None when only
+# the system call can: a path the service does not serve or that is not
+# normal, a link to follow, a file that is not lent, an exchange that is
+# over. The caller then makes the system call, which gives the full answer
+# and the right errno, so None is never wrong, only slower.
+#
+# An error the service gives is passed on where making the call again could
+# hide it or repeat it: a write, an fsync, and a path that is not there,
+# which the service says only when no link was on the way.
+#
+# standard-exempt-file(*): raw-fd-param: an fd's number is its place in the lent table
+#
+# Over any Sleeper, so the host tests run it against a service of their own.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.harland.store_caller { Ask, Sleeper, StoreCaller, StoreError }
+import ritzlib.harland.store_exchange {
+    AuthPage, EntryHead, LentFile, MountName, StatRecord, STORE_ARENA_SIZE, STORE_AUTH_OFF,
+    STORE_END_OF_DIR, STORE_GRANT_OVER, STORE_LENT_APPEND, STORE_LENT_DIR, STORE_LENT_MAX,
+    STORE_LENT_OFF, STORE_LENT_READ, STORE_LENT_WRITE, STORE_MOUNT_MAX, STORE_MOUNT_OFF,
+    STORE_OPEN_CREATE, STORE_OPEN_TRUNC, STORE_OPEN_WRITE, STORE_PATH_MAX, STORE_WRITE_APPEND,
+}
+import ritzlib.harland.store_request { Answered, Call, ReqArgs, StoreFileKind, StoreKind, NO_ARGS }
+import ritzlib.harland.store_ring { StoreClient, store_region }
+
+const ARENA: i64 = STORE_ARENA_SIZE as i64
+# The most of a file one request that names it by path brings.
+const FILE_FRONT: i64 = ARENA - STORE_PATH_MAX as i64
+
+# Pages with no entry a service may give before the end of a directory.
+const EMPTY_PAGES_MAX: i64 = 8
+
+# getdents64's record: the entry's number, the next one's place, the
+# record's length and the entry's kind, then its name and a NUL, to 8 bytes.
+const DIRENT_RECLEN_OFF: i64 = 16
+const DIRENT_KIND_OFF: i64 = 18
+const DIRENT_NAME_OFF: i64 = 19
+const DIRENT_ALIGN: i64 = 8
+const NAME_MAX: u32 = 255
+
+# The d_type of each kind of entry.
+const DIRENT_UNKNOWN: u8 = 0
+const DIRENT_DIR: u8 = 4
+const DIRENT_FILE: u8 = 8
+const DIRENT_LINK: u8 = 10
+
+pub struct StoreFiles<S>
+    caller: StoreCaller<S>
+    base: u64                   # where the exchange is mapped
+
+impl<S: Sleeper> StoreFiles<S>
+    # The files of the exchange mapped at `base`, which stays mapped; it
+    # polls for `window_us` before it sleeps.
+    pub fn new(base: u64, sleeper: S, window_us: i64) -> StoreFiles<S>
+        let client: StoreClient = StoreClient.new(store_region(base))
+        StoreFiles { caller: StoreCaller.new(client, sleeper, window_us), base: base }
+
+    pub fn sleeper(self: @&StoreFiles<S>) -> @&S
+        self.caller.sleeper()
+
+    # Whether no call here will be answered any more: the service exited, or
+    # the exchange broke.
+    pub fn is_over(self: @StoreFiles<S>) -> bool
+        let page: @AuthPage = @*((self.base + STORE_AUTH_OFF) as *AuthPage)
+        self.caller.is_over() or (atomic_load(@page.grant) & STORE_GRANT_OVER) != 0
+
+    # ------------------------------------------------------------------
+    # By path
+    # ------------------------------------------------------------------
+
+    # stat(2), or lstat(2) when it does not follow a last link.
+    pub fn stat(self: @&StoreFiles<S>, path: StrView, follows: bool) -> Option<Result<StatRecord, Errno>>
+        if not self.serves(path)
+            return None
+        var rec: StatRecord
+        let asked: Call = by_path(StoreKind.Stat, path, sizeof(StatRecord) as i64)
+        let a: Answered = self.ask(@asked, span_of_bytes<StatRecord>(@&rec))?
+        if a.status == -Errno.NoEnt.code()
+            return Some(Err(Errno.NoEnt))
+        if a.status != 0 or (follows and rec.kind == StoreFileKind.Symlink as u8)
+            return None
+        Some(Ok(rec))
+
+    # The whole file at `path`: one request when it fits in one.
+    pub fn read_file(self: @&StoreFiles<S>, path: StrView) -> Option<Result<String, Errno>>
+        if not self.serves(path)
+            return None
+        let asked: Call = by_path(StoreKind.ReadFile, path, FILE_FRONT)
+        let a: Answered = self.ask(@asked, span_empty<u8>())?
+        if a.status == -Errno.NoEnt.code()
+            return Some(Err(Errno.NoEnt))
+        if a.status != 0
+            return None
+        if a.value != a.aux
+            return self.read_long(path)
+        var out: String = string_new()
+        if not out.push_span(self.caller.filled(StoreKind.ReadFile, @a))
+            return Some(Err(Errno.NoMem))
+        Some(Ok(out))
+
+    # read_file of a file longer than one answer, by a handle.
+    fn read_long(self: @&StoreFiles<S>, path: StrView) -> Option<Result<String, Errno>>
+        let handle: u32 = self.open(path, 0, 0)?
+        var out: String = string_new()
+        var failed: Option<Errno> = None
+        loop
+            let a: Answered = self.ask(@read_call(handle, out.len() as u64, ARENA), span_empty<u8>())?
+            if a.status != 0
+                failed = Some(errno_from_raw(a.status))
+                break
+            if not out.push_span(self.caller.filled(StoreKind.Read, @a))
+                failed = Some(Errno.NoMem)
+                break
+            if a.value < ARENA as u64
+                break
+        self.ask(@by_handle(StoreKind.Close, handle), span_empty<u8>())?
+        match failed
+            Some(why) => Some(Err(why))
+            None => Some(Ok(out))
+
+    # `path` made or emptied, then holding `content`: a new file gets `mode`.
+    # A call the service left half done is None, for doing all of it again
+    # comes to the same.
+    pub fn write_file(
+        self: @&StoreFiles<S>, path: StrView, content: [u8], mode: u32,
+    ) -> Option<Result<i64, Errno>>
+        if not self.serves(path)
+            return None
+        let handle: u32 =
+            self.open(path, STORE_OPEN_WRITE | STORE_OPEN_CREATE | STORE_OPEN_TRUNC, mode as u64)?
+        var done: i64 = 0
+        var failed: Option<Errno> = None
+        while done < content.len and failed.is_none()
+            let n: i64 = piece(content.len - done)
+            let a: Answered =
+                self.ask(@write_call(handle, done as u64, 0, content[done..done + n]), span_empty<u8>())?
+            if a.status != 0
+                failed = Some(errno_from_raw(a.status))
+            done += n
+        let closed: Answered = self.ask(@by_handle(StoreKind.Close, handle), span_empty<u8>())?
+        match failed
+            Some(why) => return Some(Err(why))
+            None => pass
+        if closed.status != 0
+            return Some(Err(errno_from_raw(closed.status)))
+        Some(Ok(content.len))
+
+    # A handle on the file at `path`, or None when the service gives none.
+    fn open(self: @&StoreFiles<S>, path: StrView, flags: u16, mode: u64) -> Option<u32>
+        var asked: Call = by_path(StoreKind.Open, path, 0)
+        asked.args.flags = flags
+        asked.args.arg = mode
+        let a: Answered = self.ask(@asked, span_empty<u8>())?
+        if a.status == 0 and a.value != 0 and a.value <= 0xFFFF_FFFF then Some(a.value as u32) else None
+
+    # Whether `path` is the service's to answer for: at or below its mount,
+    # absolute and normal, as the kernel makes a path before it asks.
+    fn serves(self: @StoreFiles<S>, path: StrView) -> bool
+        if path.len > STORE_PATH_MAX as i64 or self.is_over()
+            return false
+        let mount: @MountName = @*((self.base + STORE_MOUNT_OFF) as *MountName)
+        if mount.len == 0 or mount.len > STORE_MOUNT_MAX
+            return false
+        let prefix = StrView { ptr: @mount.bytes[0], len: mount.len as i64 }
+        let is_below: bool = path.starts_with(prefix) and
+            (path.len == prefix.len or path.get(prefix.len) == '/')
+        is_below and is_normal(path)
+
+    # ------------------------------------------------------------------
+    # By fd
+    # ------------------------------------------------------------------
+
+    # read(2) of fd `fd` at its position, which moves: what fills `out`, or
+    # what came before the file's end or an error.
+    pub fn read(self: @&StoreFiles<S>, fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+        let file: @&LentFile = self.lent(fd, STORE_LENT_READ)?
+        if out.len == 0
+            return None
+        var done: i64 = 0
+        while done < out.len
+            let want: i64 = piece(out.len - done)
+            let at: u64 = atomic_load(@file.position)
+            let a: Answered = match self.ask(@read_call(file.handle, at, want), out[done..done + want])
+                Some(answer) => answer
+                # The position is past the bytes before this piece.
+                None => return if done > 0 then Some(Ok(done)) else None
+            if a.status != 0
+                return Some(if done > 0 then Ok(done) else Err(errno_from_raw(a.status)))
+            atomic_store(@file.position, at +% a.value)
+            done += a.value as i64
+            if a.value < want as u64
+                break
+        Some(Ok(done))
+
+    # write(2) of fd `fd` at its position, or at the file's end for an fd
+    # that appends: all of `data`, or what went before an error.
+    pub fn write(self: @&StoreFiles<S>, fd: i32, data: [u8]) -> Option<Result<i64, Errno>>
+        let file: @&LentFile = self.lent(fd, STORE_LENT_WRITE)?
+        let appends: bool = (file.flags & STORE_LENT_APPEND) != 0
+        var done: i64 = 0
+        while done < data.len
+            let n: i64 = piece(data.len - done)
+            let at: u64 = if appends then 0 else atomic_load(@file.position)
+            let flags: u16 = if appends then STORE_WRITE_APPEND else 0
+            let a: Answered = match self.ask(@write_call(file.handle, at, flags, data[done..done + n]), span_empty<u8>())
+                Some(answer) => answer
+                # The bytes before this piece are in the file.
+                None => return if done > 0 then Some(Ok(done)) else None
+            if a.status != 0
+                return Some(if done > 0 then Ok(done) else Err(errno_from_raw(a.status)))
+            atomic_store(@file.position, if appends then a.aux else at +% n as u64)
+            done += n
+        if done == 0 then None else Some(Ok(done))
+
+    # fsync(2) of fd `fd`.
+    pub fn fsync(self: @&StoreFiles<S>, fd: i32) -> Option<Result<(), Errno>>
+        let file: @&LentFile = self.lent(fd, STORE_LENT_READ | STORE_LENT_WRITE)?
+        let a: Answered = self.ask(@by_handle(StoreKind.Fsync, file.handle), span_empty<u8>())?
+        Some(if a.status == 0 then Ok(()) else Err(errno_from_raw(a.status)))
+
+    # getdents64(2) of directory fd `fd`: the bytes of records in `out`, 0 at
+    # the end.
+    pub fn entries(self: @&StoreFiles<S>, fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+        let file: @&LentFile = self.lent(fd, STORE_LENT_DIR)?
+        for _ in 0..EMPTY_PAGES_MAX
+            let at: u64 = atomic_load(@file.position)
+            if at == STORE_END_OF_DIR
+                break
+            var asked: Call = by_handle(StoreKind.Entries, file.handle)
+            asked.args.offset = at
+            asked.data = piece(out.len)
+            let a: Answered = self.ask(@asked, span_empty<u8>())?
+            if a.status != 0
+                return Some(Err(errno_from_raw(a.status)))
+            let bytes: i64 = match dirents(self.caller.filled(StoreKind.Entries, @a), a.value, a.aux, out)
+                Ok(n) => n
+                Err(e) => return Some(Err(e))
+            atomic_store(@file.position, a.aux)
+            if bytes > 0
+                return Some(Ok(bytes))
+        Some(Ok(0))
+
+    # The file fd `fd` is lent as, if it may do one of `uses` (STORE_LENT_*).
+    fn lent(self: @StoreFiles<S>, fd: i32, uses: u32) -> Option<@&LentFile>
+        if fd < 0 or fd as u64 >= STORE_LENT_MAX or self.is_over()
+            return None
+        let at: u64 = self.base + STORE_LENT_OFF + fd as u64 * sizeof(LentFile) as u64
+        let file: @&LentFile = @&*(at as *LentFile)
+        if atomic_load(@file.handle) == 0 or (file.flags & uses) == 0 then None else Some(file)
+
+    # One request's answer, or None when there is none to be had here: the
+    # exchange then stays over, or the next call finds it free again.
+    fn ask(self: @&StoreFiles<S>, asked: @Call, into: [u8]) -> Option<Answered>
+        match self.caller.ask(@Ask { call: *asked, into: into })
+            Ok(a) => Some(a)
+            Err(_) => None
+
+fn piece(n: i64) -> i64
+    if n < ARENA then n else ARENA
+
+fn by_path(kind: StoreKind, path: StrView, data: i64) -> Call
+    Call { kind: kind, args: NO_ARGS, path: path, path2: "", data: data, put: span_empty<u8>() }
+
+fn by_handle(kind: StoreKind, handle: u32) -> Call
+    var asked: Call = by_path(kind, "", 0)
+    asked.args.handle = handle
+    asked
+
+fn read_call(handle: u32, at: u64, want: i64) -> Call
+    var asked: Call = by_handle(StoreKind.Read, handle)
+    asked.args.offset = at
+    asked.data = want
+    asked
+
+fn write_call(handle: u32, at: u64, flags: u16, data: [u8]) -> Call
+    var asked: Call = by_handle(StoreKind.Write, handle)
+    asked.args.offset = at
+    asked.args.flags = flags
+    asked.data = data.len
+    asked.put = data
+    asked
+
+# Whether absolute `path` has no empty, `.` or `..` name and no `/` at its
+# end, nor a NUL.
+fn is_normal(path: StrView) -> bool
+    if path.len == 0 or path.get(0) != '/'
+        return false
+    var start: i64 = 1
+    for i in 1..path.len + 1
+        if i < path.len and path.get(i) == 0
+            return false
+        if i < path.len and path.get(i) != '/'
+            continue
+        let name: StrView = path.skip(start).take(i - start)
+        if name.len == 0 or name.eq(".") or name.eq("..")
+            return false
+        start = i + 1
+    true
+
+# The `count` entries of `page` as getdents64 records in `out`, each giving
+# `next` as the place to go on from: their bytes. Io for a page that does not
+# hold them whole, Inval when `out` can't hold the first.
+fn dirents(page: [u8], count: u64, next: u64, out: [u8]) -> Result<i64, Errno>
+    let head_len: i64 = sizeof(EntryHead) as i64
+    var at: i64 = 0
+    var bytes: i64 = 0
+    var left: u64 = count
+    while left > 0
+        var head: EntryHead
+        if head_len > page.len - at
+            return Err(Errno.Io)
+        span_of_bytes<EntryHead>(@&head).copy_from(page[at..at + head_len])
+        at += head_len
+        let name_len: i64 = head.name_len as i64
+        if head.name_len == 0 or head.name_len > NAME_MAX or name_len > page.len - at
+            return Err(Errno.Io)
+        let n: i64 = put_dirent(out[bytes..out.len], head.stat.ino, next, kind_of(head.stat.kind), page[at..at + name_len])
+        if n == 0
+            return Err(if bytes == 0 then Errno.Inval else Errno.Io)
+        bytes += n
+        at += rounded(name_len)
+        left -= 1
+    Ok(bytes)
+
+# The words a getdents64 record begins with, up to DIRENT_RECLEN_OFF.
+struct DirentHead
+    ino: u64
+    next: u64
+
+# One record at the front of `out`: its length, or 0 when it does not fit.
+fn put_dirent(out: [u8], ino: u64, next: u64, kind: u8, name: [u8]) -> i64
+    let len: i64 = rounded(DIRENT_NAME_OFF + name.len + 1)
+    if len > out.len
+        return 0
+    out[0..len].zero()
+    var head = DirentHead { ino: ino, next: next }
+    out[0..DIRENT_RECLEN_OFF].copy_from(span_of_bytes<DirentHead>(@&head))
+    out[DIRENT_RECLEN_OFF] = (len & 0xFF) as u8
+    out[DIRENT_RECLEN_OFF + 1] = (len >> 8) as u8
+    out[DIRENT_KIND_OFF] = kind
+    out[DIRENT_NAME_OFF..DIRENT_NAME_OFF + name.len].copy_from(name)
+    len
+
+fn rounded(n: i64) -> i64
+    (n + DIRENT_ALIGN - 1) / DIRENT_ALIGN * DIRENT_ALIGN
+
+fn kind_of(kind: u8) -> u8
+    match StoreFileKind.from(kind)
+        Some(k) =>
+            match k
+                File => DIRENT_FILE
+                Dir => DIRENT_DIR
+                Symlink => DIRENT_LINK
+        None => DIRENT_UNKNOWN

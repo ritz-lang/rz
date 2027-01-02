@@ -48,11 +48,12 @@ def test_free_fn_method_is_clear_across_ritzlib():
     """
     summary = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
     assert summary["free-fn-method"]["violations"] == 0
-    # 5 are deliberate, documented exemptions: span.ritz's span_slice
+    # 7 are deliberate, documented exemptions: span.ritz's span_slice
     # (ritz1 looks the symbol up), sys.ritz's 2 target-gated wrappers,
-    # time.ritz's sleep(d: Duration) and toml.ritz's
+    # time.ritz's sleep(d: Duration), harland/store_request.ritz's shape_of
+    # and store_req (the request codec) and toml.ritz's
     # toml_write (the document-level pair of TomlValue.write_into).  span.ritz's
     # other 10 (span_eq and the byte family) are methods of its
     # Bytes trait.
-    assert summary["free-fn-method"]["exempt"] == 5
+    assert summary["free-fn-method"]["exempt"] == 7
     assert summary["exempt-malformed"] == {"violations": 0, "exempt": 0}

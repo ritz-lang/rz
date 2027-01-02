@@ -691,6 +691,16 @@ pub enum ErrorCode: i32
     PathTooLong = 12
 """
 
+# fs/store_link.ritz with no storage ring mapped: no fd is lent (boot test:
+# harland/tools/test_goliathd_boot.sh).
+STORE_LINK_STUB = """\
+import ritzlib.option { Option }
+import storage_abi.exchange { LentFile }
+
+pub fn store_ring_lent(service: u32, fd: i32) -> Option<@&LentFile>
+    None
+"""
+
 # fs/served_fs.ritz and fs/served_form.ritz with nothing served: served_path
 # never finds a service, so fs/syscall.ritz takes the kernel's own path and
 # no other call here is reached. The served mounts have their own host tests
@@ -1009,8 +1019,10 @@ STUBS = {
     "io.ritz": IO_STUB,
     "fs/served_fs.ritz": SERVED_FS_STUB,
     "fs/served_form.ritz": SERVED_FORM_STUB,
+    "fs/store_link.ritz": STORE_LINK_STUB,
+    "storage_abi/exchange.ritz": "pub import ritzlib.harland.store_exchange\n",
 }
-REAL = ["mm/heap_use.ritz", "mm/user.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
+REAL = ["mm/heap_use.ritz", "mm/user.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/lent.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
         "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz",
         "sync/count.ritz", "arch/x86_64/cpu_map.ritz", "proc/holders.ritz"]
 
@@ -1061,7 +1073,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "m
               "fs/file_op.ritz", "fs/op_table.ritz", "fs/pool_glue.ritz",
               "syscall/errno.ritz",
               # fs/syscall.ritz's served mounts, none served here.
-              "fs/served_fs.ritz", "fs/served_form.ritz",
+              "fs/served_fs.ritz", "fs/served_form.ritz", "fs/store_link.ritz", "fs/lent.ritz",
               # A shared stdio file's holders (fs/syscall.ritz SharedFile).
               "sync/count.ritz",
               # Every fd on a runtime-tree file shares one LiveFile.

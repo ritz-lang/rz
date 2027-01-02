@@ -45,16 +45,18 @@
 # Note: Stat struct and STAT_SIZE are defined in ritzlib/sys.ritz
 
 import ritzlib.cstr
-import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.fd { Fd, fd_adopt, fd_borrow }
 import ritzlib.sys
 import ritzlib.str
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.result
 import ritzlib.option
+import ritzlib.span { span_from_ptr }
 import ritzlib.gvec    # Vec<u8>: DirIter's getdents buffer; list_dir's Vec<String>
 import ritzlib.path { path_absolute }
 import ritzlib.os.env  # temp_dir reads $TMPDIR
+import ritzlib.harland.own_ring
 # Errno is part of this API (every Err), so importers of fs get it too.
 pub import ritzlib.errno
 # Stat is what stat and lstat return, so importers of fs get it too.
@@ -119,6 +121,9 @@ fn fs_stat_impl(path: StrView, follow: i32) -> Result<Stat, Errno>
             Err(e) => Err(e)
     if path.len >= FS_PATH_MAX
         return Err(errno_from_raw(FS_ENAMETOOLONG))
+    match own_stat(path, follow != 0)
+        Some(found) => return found
+        None => pass
     var st: Stat
     let nr: i64 = if follow != 0 then SYS_STAT else SYS_LSTAT
     let ret: i32 = syscall3(nr, path.ptr as i64, path.len, @st as i64) as i32
@@ -354,16 +359,57 @@ fn fs_open(path: StrView, flags: i32, mode: i32) -> i32
 fn fs_write_all(fd: i32, data: *u8, len: i64) -> i32
     var written: i64 = 0
     while written < len
-        let n: i64 = sys_write(fd, data + written, len - written)
-        if n < 0
-            return -(n as i32)
+        let n: i64 = match fd_borrow(fd).write(span_from_ptr<u8>(data + written, len - written))
+            Ok(wrote) => wrote
+            Err(e) => return e.code()
         if n == 0
             return FS_EIO
         written += n
     0
 
+# A file call made on the process's own ring to the service that serves its
+# files (ritzlib.harland.own_ring), or None to make the system calls.
+[[target_os = "harland"]]
+fn fs_ring_read_file(path: StrView) -> Option<Result<String, Errno>>
+    own_read_file(path)
+
+[[target_os = "harland"]]
+fn fs_ring_write_file(path: StrView, content: [u8], mode: i32) -> Option<Result<i64, Errno>>
+    own_write_file(path, content, mode)
+
+[[target_os = "harland"]]
+fn fs_ring_entries(fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+    own_entries(fd, out)
+
+[[target_os = "linux"]]
+fn fs_ring_read_file(path: StrView) -> Option<Result<String, Errno>>
+    None
+
+[[target_os = "linux"]]
+fn fs_ring_write_file(path: StrView, content: [u8], mode: i32) -> Option<Result<i64, Errno>>
+    None
+
+[[target_os = "linux"]]
+fn fs_ring_entries(fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+    None
+
+[[target_os = "windows"]]
+fn fs_ring_read_file(path: StrView) -> Option<Result<String, Errno>>
+    None
+
+[[target_os = "windows"]]
+fn fs_ring_write_file(path: StrView, content: [u8], mode: i32) -> Option<Result<i64, Errno>>
+    None
+
+[[target_os = "windows"]]
+fn fs_ring_entries(fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+    None
+
 # The whole contents of the file at `path`.
 pub fn read_file(path: StrView) -> Result<String, Errno>
+    match fs_ring_read_file(path)
+        Some(read) => return read
+        None => pass
     let fd: i32 = fs_open(path, O_RDONLY, 0)
     if fd < 0
         return Err(errno_from_raw(fd))
@@ -478,6 +524,9 @@ pub fn write_file_bytes(path: StrView, content: [u8]) -> Result<i64, Errno>
 # when a file is made, so this is how an executable gets its x bits there.
 # An existing file keeps its own. Err as write_file_bytes.
 pub fn write_file_bytes_mode(path: StrView, content: [u8], mode: i32) -> Result<i64, Errno>
+    match fs_ring_write_file(path, content, mode)
+        Some(wrote) => return wrote
+        None => pass
     let fd: i32 = fs_open(path, FS_CREATE_FLAGS, mode)
     if fd < 0
         return Err(errno_from_raw(fd))
@@ -525,10 +574,11 @@ pub fn copy_file(src: StrView, dest: StrView, mode: i32) -> Result<i64, Errno>
     var total: i64 = 0
     var err: i32 = 0
     loop
-        let nread: i64 = sys_read(src_fd, @buf[0], 8192)
-        if nread < 0
-            err = -(nread as i32)
-            break
+        let nread: i64 = match fd_borrow(src_fd).read(@buf)
+            Ok(n) => n
+            Err(e) =>
+                err = e.code()
+                break
         if nread == 0
             break
         err = fs_write_all(dest_fd, @buf[0], nread)
@@ -1223,7 +1273,10 @@ fn dir_advance(dir: @&DirIter) -> bool
     # Need more data?
     if dir.buf_pos >= dir.buf_len
         # Read next batch of entries
-        dir.buf_len = sys_getdents64(dir.fd, dir.buf.as_ptr(), DIR_BUF_SIZE)
+        let room: [u8] = span_from_ptr<u8>(dir.buf.as_ptr(), DIR_BUF_SIZE)
+        dir.buf_len = match fs_ring_entries(dir.fd, room)
+            Some(listed) => listed.unwrap_or(-1)
+            None => sys_getdents64(dir.fd, dir.buf.as_ptr(), DIR_BUF_SIZE)
         dir.buf_pos = 0
 
         if dir.buf_len <= 0
