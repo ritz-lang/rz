@@ -52,9 +52,11 @@
 #   CAS here; already set means a wake from this CPU is in flight, so no
 #   post), then the post; on the owner, wake.clear (`lock and` the bit off)
 #   after take.free and before the pick reads the `on` words.
-# - CPU idle: idle.announce (IF=0, `xchg pc_idle, 1`), idle.recheck (a
-#   RUNNING process on this CPU or a non-empty mailbox: pc_idle = 0 and run
-#   it), idle.sleep (`sti; hlt`; on wake pc_idle = 0 and loop).
+# - CPU idle: idle.poll (pc_idle = 2, a plain store, then look for work for
+#   a while: nobody kicks a CPU that says 2), idle.announce (IF=0, `xchg
+#   pc_idle, 1`), idle.recheck (a RUNNING process on this CPU or a non-empty
+#   mailbox: pc_idle = 0 and run it), idle.sleep (`sti; hlt`; on wake pc_idle
+#   = 0 and loop).
 # - The cross-CPU wait rule (SMP_SCALE.md 4.4): wait.post (a request to
 #   another CPU, a locked op), then the wait loop: wait.answer (take the
 #   answers that came), wait.serve (take each request addressed to this CPU
@@ -118,6 +120,7 @@ const B0: i64 = 1
 const B1: i64 = 2
 const NMEM: i64 = 10
 
+const POLLING: i64 = 2      # PC_IDLE while the idle loop polls
 const RUNNING: i64 = 1
 const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
@@ -254,6 +257,8 @@ enum Mut
     SleepAnnounceStore      # (a) plain store for sleep.announce
     BumpStore               # (b) plain load + store for notify.bump
     IdleAnnounceStore       # (b) plain store for idle.announce
+    PollThenHalt            # no idle.recheck after the announce: the poll's last look stands for it
+    HaltWhilePolling        # no idle.announce: the CPU halts with pc_idle still 2
     SeqBeforeBody           # (c) post.publish before post.body
     FreeBeforeCopy          # (d) take.free before take.copy
     NoKick                  # (e) no notify.kick / post.kick
@@ -405,28 +410,50 @@ fn o_record(step: StrView, r0: i64, r1: i64) -> i64
 fn o_expect(step: StrView, r: i64, e: Val) -> i64
     emit(K.Expect, step, r, at(0), imm(0), e, 0)
 
+# The jumps a look for work takes when it finds some; -1 for no look.
+struct Found
+    proc: i64
+    msg: i64
+
+impl Found
+    # Both jumps go to the op emitted next.
+    fn land(self: @Found)
+        if self.proc >= 0
+            patch(self.proc, here())
+        if self.msg >= 0
+            patch(self.msg, here())
+
+# One look for work: a RUNNING process, or a message. Scratch: r1.
+fn o_look(step: StrView) -> Found
+    o_load(step, 1, at(PSTATE))
+    let proc: i64 = o_beq(step, 1, imm(RUNNING), 0)
+    o_load(step, 1, at(SLOT0 + SEQ))      # head is 0: non-empty is seq == 1
+    let msg: i64 = o_beq(step, 1, imm(1), 0)
+    Found { proc: proc, msg: msg }
+
 # The CPU idle loop (sync/idle.ritz) for the CPU being written, ending when
-# it finds work. Scratch: r1.
+# it finds work. Its poll is one look: a longer one only looks more often. Scratch: r1.
 fn idle_prog(m: Mut)
-    let top: i64 = o_flag(K.Cli, "idle.announce")
+    let top: i64 = o_flag(K.Cli, "idle.poll")
+    o_store("idle.poll", at(PC_IDLE), imm(POLLING))
+    let polled: Found = o_look("idle.poll")
     if m == Mut.IdleAnnounceStore
         o_store("idle.announce", at(PC_IDLE), imm(1))
-    else
+    else if m != Mut.HaltWhilePolling
         o_xchg("idle.announce", 1, at(PC_IDLE), imm(1))
     if m == Mut.StiBeforeRecheck
         o_flag(K.Sti, "idle.sleep")
-    o_load("idle.recheck", 1, at(PSTATE))
-    let has_proc: i64 = o_beq("idle.recheck", 1, imm(RUNNING), 0)
-    o_load("idle.recheck", 1, at(SLOT0 + SEQ))      # head is 0: non-empty is seq == 1
-    let has_msg: i64 = o_beq("idle.recheck", 1, imm(1), 0)
+    var found: Found = Found { proc: -1, msg: -1 }
+    if m != Mut.PollThenHalt
+        found = o_look("idle.recheck")
     if m == Mut.StiBeforeRecheck
         o_flag(K.Hlt, "idle.sleep")
     else
         o_flag(K.StiHlt, "idle.sleep")
     o_store("idle.sleep", at(PC_IDLE), imm(0))
     o_jmp("idle.sleep", top)
-    patch(has_proc, here())
-    patch(has_msg, here())
+    polled.land()
+    found.land()
     o_store("idle.recheck", at(PC_IDLE), imm(0))
 
 # An idle loop that looks for work in its run queue, whose one slot is the
@@ -2215,6 +2242,15 @@ fn test_mut_idle_announce_store_is_caught() -> i32
         return 1
     if not red(case_sleep_wake(Mut.IdleAnnounceStore, 1), Verdict.Stuck)
         return 2
+    0
+
+# A CPU that polls is not kicked, so its poll's last look does not do for the
+# one after the announce, and it may not halt without announcing.
+[[test]]
+fn test_mut_poll_without_the_handshake_is_caught() -> i32
+    assert red(case_idle_waker(Mut.PollThenHalt), Verdict.Stuck), "no look after the announce"
+    assert red(case_idle_waker(Mut.HaltWhilePolling), Verdict.Stuck), "halted as if polling"
+    assert red(case_sleep_wake(Mut.PollThenHalt, 1), Verdict.Stuck), "a notifier's wake"
     0
 
 # Plain store for pick.announce, or no kick: the CPU runs its batch process
