@@ -314,6 +314,11 @@ var run_queues: [MAX_CPUS]RunQueue
 # last pick (atomic words): the CPU writes its own, an idle one reads all.
 var batch_waiting: [MAX_CPUS]u32
 
+# CPUs that are idle, may run batch work and have none (proc_seek_work), and
+# whether each is one.
+var seekers: u32 = 0
+var is_seeker: [MAX_CPUS]bool
+
 # The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
 # stride share. A job is charged the TSC cycles its processes ran, less those
 # the hypervisor took the CPU away for, times SHARE_SCALE over its weight, at
@@ -455,6 +460,10 @@ fn wake_word(i: i32, w: u64) -> bool
         ask_repick(cpu)
     else
         cpu_kick_if_idle(cpu)
+        # It waits its turn there, and an idle CPU could run it: that one's
+        # safe point gives it away (proc/sched.ritz sched_share_batch).
+        if atomic_load(@seekers) != 0 and is_movable(i, cpu)
+            ask_repick(cpu)
     note_wake_path(cpu, wake_path(lent, kicked))
     true
 
@@ -573,7 +582,9 @@ pub fn proc_table_reset()
         atomic_store(@share_arrived[c], 0)
         run_queues[c].clear()
         atomic_store(@batch_waiting[c], 0)
+        is_seeker[c] = false
         c = c + 1
+    atomic_store(@seekers, 0)
     for k in 0..SHARE_SLOTS
         share_charged[k] = 0
         share_owner[k] = 0
@@ -1679,14 +1690,16 @@ fn named_or(cpu: i32, turn: i32) -> i32
 # meanwhile, so the move is its new home and its new `on`.
 
 # Slot `i`, runnable on `cpu`, this CPU, could run on another: batch work at
-# home, waiting to go on in user code. One that waits inside a system call
-# stays, since that code may hold what is this CPU's.
+# home, waiting to go on in user code, or in a system call that said it holds
+# nothing of this CPU (proc_set_at_user). One that waits inside any other
+# stays, since that code may.
 fn is_movable(i: i32, cpu: i32) -> bool
     let ctx: @ExecContext = proc_ctx(i)
     ctx.class == SchedClass.Batch and ctx.at_user and proc_home(i) == cpu
 
 # The running process is about to be switched out on its way to user code, or
-# (false) was not after all. The switch that runs it again ends it too.
+# to sleep where it holds nothing of this CPU: it may go on on another. Or
+# (false) it was not after all. The switch that runs it again ends it too.
 pub fn proc_set_at_user(at_user: bool)
     let me: i32 = cur()
     if me >= 0
@@ -1738,6 +1751,19 @@ pub fn proc_batch_waits() -> [u32]
 pub fn proc_ask_for_work(busy: i32)
     if not proc_repick_asked(busy)
         ask_repick(busy)
+
+# This CPU is idle and would run batch work, or (false) has something to run.
+# While it seeks, batch work that wakes behind a busy CPU's is given away at
+# once, and not at that CPU's next tick.
+pub fn proc_seek_work(seeks: bool)
+    let cpu: i32 = cpu_index()
+    if not (0 <= cpu < MAX_CPUS) or is_seeker[cpu] == seeks
+        return
+    is_seeker[cpu] = seeks
+    if seeks
+        atomic_fetch_add(@seekers, 1)
+    else
+        atomic_fetch_sub(@seekers, 1)
 
 # When the running process is a service that sleeps, the process that lent it
 # this CPU is the next to run.
