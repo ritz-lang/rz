@@ -44,7 +44,10 @@ so a long request answers them as it goes: before each Argon2id hash, as a
 refusal's delay starts, and all the while a home opens. That last is the
 kernel's work on the disk, a first login's move of the whole home included,
 and takes as long as the disk does: `/bin/home_opener` waits for it, in the
-session's job, and authd waits for `/bin/home_opener`.
+session's job, and authd waits for `/bin/home_opener`. The same program first
+looks at every path the session's view is made of (`--look`), since a lookup
+waits behind another program's write to a slow disk; the kernel keeps what it
+found, and answers authd from that.
 
 ## The personal phrase
 

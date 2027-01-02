@@ -9,7 +9,7 @@
 # (password jimmy), and stray (password stray), whose stored home is
 # /srv/stray, outside the view its session gets.
 #
-# Six boots; the first five share a storage disk, blank at the first
+# Eight boots; the first five and the last share a storage disk, blank at the first
 # (docs/PERSISTENT_TREE.md). In boot 1 harland logs in from the image's
 # defaults. tools/login_session.py drives the console:
 #
@@ -78,6 +78,9 @@
 #     until one password hash takes 6 s, past the 3 s svcd waits: a wrong
 #     password is refused and harland logs in, and svcd never takes authd for
 #     hung;
+#   - boot 8, `mode=login` on the disk of the first five boots, stalls it as
+#     boot 6 does. Services write to a disk they have used before, so a login
+#     finds one of them waiting on it, and no lookup of the storage gets by;
 #   - the disk holds neither the kept file's name nor its text in the clear,
 #     and `goliath2 check` finds nothing wrong with it without the keys.
 #
@@ -303,6 +306,10 @@ STARVED="$WORK/starved.img"
 truncate -s 512M "$STARVED"
 QEMU=("${QEMU[@]/"file=$STALLED,"/"file=$STARVED,"}")
 login "$LOGS/login7.log" 1 --starve
+
+echo "=== Boot 8: mode=login, the disk of the first five boots stalled under each login"
+QEMU=("${QEMU[@]/"file=$STARVED,"/"file=$STORAGE,"}")
+login "$LOGS/login8.log" 6 --home kept --stall storage
 
 echo "=== The storage disk, without the keys"
 "$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }

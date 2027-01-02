@@ -93,11 +93,11 @@ alone. Each NAME's home is listed in /home, and its ~/keepsake or ~/diary
 reads as locked and the home does not list.
 
 With --stall, USER logs in twice, each time while the storage disk, QEMU's
-DRIVE, answers nothing: the first login makes the home's dataset and the
-second opens it, so each waits on the disk. The disk is let go STALL_HOLD_S
-after the kernel says a request has waited DISK_WAITS's 2 s, which is past the
-3 s of unanswered Pings svcd calls a hang. Both logins get their shell, and
-svcd never says authd hung.
+DRIVE, answers nothing: the first login makes the home's dataset (with
+--home kept, opens it) and the second opens it, so each waits on the disk.
+The disk is let go STALL_HOLD_S after the kernel says a request has waited
+DISK_WAITS's 2 s, which is past the 3 s of unanswered Pings svcd calls a hang.
+Both logins get their shell, and svcd never says authd hung.
 
 With --starve, a wrong password is timed at full speed, and then the machine
 gets so little of the host's CPU that the same refusal's one Argon2id hash
@@ -889,7 +889,7 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
-        for state in (MADE, OPENED):
+        for state in (MADE if self.new_home else OPENED, OPENED):
             job = self.log_in_stalled(qmp, drive, state)
             if job is None or not self.log_out(job):
                 return 1

@@ -15,20 +15,33 @@
 # before anything else does. When authd dies under it, the next authd ends
 # the job once the opener has left it (lib/session_host.ritz), and the key
 # goes with the job.
+#
+# Making the session's view waits for the disk too, before there is a home to
+# open: the kernel follows the links of each mount's path, and while a write
+# waits on the disk no lookup gets past it. So authd first has the same program
+# look at those paths (look_ahead), and waits for it, beating. The kernel keeps
+# what a path named, and answers authd's own lookups from that.
 
+import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_LIST, CAP_RIGHT_READ }
 import ritzlib.cap { CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CapHandle, ChannelPair }
 import ritzlib.cap { channel_create, seed_of_type }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno, errno_from_raw }
-import ritzlib.fs { mkdir_all, path_dirname }
+import ritzlib.fs { leads_to_dir, mkdir_all, path_dirname }
+import ritzlib.gvec { Vec }
 import ritzlib.ipc { Message, recv, send }
 import ritzlib.job { CAP_TYPE_JOB, HOME_KEY_BYTES, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms }
 
+import lib.view { login_paths }
+
 pub const HOME_OPENER: StrView = "/bin/home_opener"
+# Before an account's name: look at its login's paths, and open nothing.
+pub const LOOK_FLAG: StrView = "--look"
 # The key's message, the only one on the opener's channel.
 const MSG_HOME_KEY: u32 = 0x4148
 # How often a wait beats: well inside the second svcd gives each Ping.
@@ -49,6 +62,39 @@ pub fn wait_beating<P: Pulse>(child: @&Child, pulse: @&P) -> Result<i32, Errno>
         match child.wait_timeout(duration_ms(BEAT_MS))?
             Some(code) => return Ok(code)
             None => pass
+
+# Look at every path a login of account `name` has the kernel follow, in a
+# process in `job`, beating `pulse` until it has. That process may read and
+# list what `whole` reaches, and nothing else. Its Errs are a spawn's;
+# Err(Inval) for no account name, Err(Io) when it was killed. What the paths
+# name is for the login itself to find.
+pub fn look_ahead<P: Pulse>(job: @Job, name: StrView, whole: @CapHandle,
+                            pulse: @&P) -> Result<(), Errno>
+    # Narrowing the rights alone follows no path. GRANT is what lets a spawn
+    # seed it: authd holds no SEED to narrow to
+    let reads: CapHandle = whole.narrow(CAP_RIGHT_READ | CAP_RIGHT_LIST | CAP_RIGHT_GRANT)?
+    let started: Result<Child, Errno> = start_looking(job, name, @reads)
+    # The child keeps its copy
+    let _ = reads.close()
+    var child: Child = started?
+    opener_outcome(wait_beating(@&child, pulse)?)
+
+fn start_looking(job: @Job, name: StrView, reads: @CapHandle) -> Result<Child, Errno>
+    let args: [StrView] = ["home_opener", LOOK_FLAG, name]
+    var cmd: Command = command(HOME_OPENER, args)
+    cmd.in_job(job)
+    cmd.exact_caps()
+    cmd.seed_cap(reads)?
+    cmd.spawn()
+
+# The looking process's side.
+pub fn look_at_login_paths(name: StrView) -> Result<(), Errno>
+    let paths: Vec<String> = match login_paths(name)
+        Ok(p) => p
+        Err(_) => return Err(Errno.Inval)
+    for i in 0..paths.len()
+        let _ = leads_to_dir(paths[i].as_view())
+    Ok(())
 
 # The code the opener exits with for `outcome`. An errno no exit code can
 # carry is Io's.
