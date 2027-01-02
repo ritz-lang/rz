@@ -31,6 +31,7 @@ import blockdrv.blk_labels { Gathering }
 import storage_abi.exchange { AuthPage, StoreReq, StoreDone, STORE_GRANT_OWN_RING }
 import storage_abi.ring { StoreRegion, StoreServer, Take, RingBroken }
 import goliathd.authority { Authority, authority_read }
+import goliathd.exchange_record { HeldExchange }
 import goliathd.grants { Grants }
 import goliathd.handles { Handles, Held }
 import goliathd.pool { Pool, Reply, Caller }
@@ -78,6 +79,7 @@ pub struct Exchange
     grants: Grants
     auth: *AuthPage               # kernel-written, read-only to the service
     broken: bool                  # its indexes went impossible: it is served no more
+    owed: Vec<u64>                # requests the last server took and never ran, oldest first
 
 # What a round did.
 pub struct Round
@@ -126,8 +128,42 @@ impl<D: LabelDevice + Gathering> Server<D>
     )
         self.exchanges.push(Exchange {
             id: id, client: client, end: StoreServer.new(region), handles: Handles.new(),
-            grants: grants, auth: auth, broken: false,
+            grants: grants, auth: auth, broken: false, owed: vec_new<u64>(),
         })
+
+    # Serve the exchange `held`, which the last server of the name left, its
+    # region and pages mapped here: the client keeps its handles, and the
+    # next round runs what it is owed. False when no service end stood where
+    # `held` says, and the exchange is not served.
+    #
+    # standard-exempt: raw-ptr-param: the kernel-written authority page
+    pub fn resume(
+        self: @&Server<D>, id: u64, held: HeldExchange, region: StoreRegion, auth: *AuthPage,
+        grants: Grants,
+    ) -> bool
+        let count: i64 = held.owed.len()
+        let found: Option<StoreServer> =
+            StoreServer.resume_owing(region, held.marks, held.owed[0..count])
+        let end: StoreServer = match found
+            Some(resumed) => resumed
+            None => return false
+        self.exchanges.push(Exchange {
+            id: id, client: held.client, end: end, handles: held.handles, grants: grants,
+            auth: auth, broken: false, owed: held.owed,
+        })
+        true
+
+    # The requests exchange `i` has given and had no answer to, oldest first.
+    pub fn owed(self: @Server<D>, i: i64) -> Vec<u64>
+        var out: Vec<u64> = self.exchanges[i].owed.clone()
+        for k in 0..self.waiting.len()
+            if self.waiting[k].id != self.exchanges[i].id
+                continue
+            var at: i64 = out.len()
+            while at > 0 and out[at - 1] > self.waiting[k].seq
+                at -= 1
+            out.insert(at, self.waiting[k].seq)
+        out
 
     # The client of exchange `id` is gone: close what it left open and
     # forget it. False when no exchange has that id.
@@ -230,7 +266,7 @@ impl<D: LabelDevice + Gathering> Server<D>
     fn serve(self: @&Server<D>, i: i64) -> i64
         let auth: Authority = authority_of(self.exchanges[i].auth)
         var taken: i64 = 0
-        var answered: i64 = 0
+        var answered: i64 = self.serve_owed(i, @auth)
         while taken < BATCH_MAX
             let took: Result<Take, RingBroken> = self.exchanges[i].end.take()
             match took
@@ -248,6 +284,23 @@ impl<D: LabelDevice + Gathering> Server<D>
                 Err(_) =>
                     self.exchanges[i].broken = true
                     return answered
+        answered
+
+    # Run what exchange `i` is owed from the last server, each once, before
+    # any newer request: how many were answered.
+    fn serve_owed(self: @&Server<D>, i: i64, auth: @Authority) -> i64
+        let owed: Vec<u64> = self.exchanges[i].owed.take()
+        var answered: i64 = 0
+        for k in 0..owed.len()
+            let req: StoreReq = match self.exchanges[i].end.request(owed[k])
+                Some(found) => found
+                None => unreachable("an owed request is one the end holds")
+            match self.first_attempt(i, owed[k], req, auth)
+                Some(done) =>
+                    if not self.answer(i, owed[k], done)
+                        return answered
+                    answered += 1
+                None => pass
         answered
 
     # Request `req`, slot `seq`, of exchange `i`, decoded once and run in a
