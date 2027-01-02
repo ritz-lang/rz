@@ -7,10 +7,10 @@ import ritzlib.gvec { Vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.cap {
-    CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_LIST, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
-    CAP_RIGHT_CONNECT, CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_GRANT, CAP_RIGHT_ASSIGN,
-    CAP_RIGHT_INSPECT, CAP_RIGHT_BOOT, CAP_RIGHT_DERIVE, CAP_RIGHT_EXECUTE, CAP_RIGHT_INHERIT,
-    SPAWN_SEEDS_MAX,
+    CAP_RIGHT_CREATE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_LIST, CAP_RIGHT_SEND,
+    CAP_RIGHT_RECV, CAP_RIGHT_CONNECT, CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_GRANT,
+    CAP_RIGHT_ASSIGN, CAP_RIGHT_INSPECT, CAP_RIGHT_BOOT, CAP_RIGHT_DERIVE, CAP_RIGHT_EXECUTE,
+    CAP_RIGHT_INHERIT, SPAWN_SEEDS_MAX,
 }
 import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_DEFAULT_CPU_WEIGHT }
@@ -21,7 +21,8 @@ import svc_abi.svc_admin { ADMIN_MINT, ADMIN_RIGHTS, ADMIN_SESSIONS, ADMIN_SWAP 
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapKind, CpuShare, Managed, Manifest, ManifestError, NameGrant,
     OVERLAP_DRAIN_MS_MAX,
-    RestartPolicy, ServiceKind, StartMode, SwapMode, login_service, parse_manifest, services_dir,
+    RestartPolicy, ServiceKind, StartMode, SwapMode, login_service, mount_of, parse_manifest,
+    services_dir,
 }
 import svc_schedule { MissedRun, Schedule, When }
 
@@ -700,15 +701,43 @@ fn test_manifest_refuses_a_cap_with_no_rights() -> i32
     0
 
 [[test]]
-fn test_manifest_refuses_a_namespace_narrower_than_the_root() -> i32
-    let text3: String = one_cap("kind = \"namespace\"\npath = \"/etc/a\"\nrights = [\"read\"]\n")
-    match refusal(text3.as_view())
-        NarrowNamespace(p) =>
-            assert p.as_view().eq("/etc/a"), "names the path"
-        _ =>
-            assert false, "the kernel cannot narrow a namespace yet"
-    let text4: String = one_cap("kind = \"namespace\"\nrights = [\"read\"]\n")
-    match refusal(text4.as_view())
+fn test_manifest_holds_a_service_to_a_directory() -> i32
+    let text: String = one_cap(
+        "kind = \"namespace\"\npath = \"/var/lib/a\"\nrights = [\"read\", \"create\"]\n",
+    )
+    let m: Manifest = parsed(text.as_view())
+    assert m.caps.len() == 0, "it is not the whole tree"
+    assert m.dirs.len() == 1, "one directory"
+    assert m.dirs[0].path.eq("/var/lib/a"), "its path"
+    assert m.dirs[0].rights == (CAP_RIGHT_READ | CAP_RIGHT_CREATE), "its rights"
+    let copy: Manifest = m.clone()
+    assert copy.dirs.len() == 1 and copy.dirs[0].path.eq("/var/lib/a"), "a copy keeps it"
+    assert m.bare().dirs.len() == 0, "a bare one does not"
+    0
+
+[[test]]
+fn test_a_directory_is_cut_from_the_mount_it_is_in() -> i32
+    assert mount_of("/var/lib/updated/cache").eq("/var")
+    assert mount_of("/etc/ssl").eq("/etc")
+    assert mount_of("/srv").eq("/srv")
+    assert mount_of("/var/etc/ssl").eq("/var/etc"), "not /var, whose view stops there"
+    assert mount_of("/run/etc").eq("/run/etc")
+    assert mount_of("/var/etcetera/a").eq("/var")
+    0
+
+[[test]]
+fn test_manifest_refuses_a_namespace_path_that_is_not_plain() -> i32
+    for path in ["etc", "/etc/", "/etc/../home", "/etc//a", "/etc/./a", ""]
+        var keys: String = string_new()
+        format_into(@&keys, "kind = \"namespace\"\npath = \"{path}\"\nrights = [\"read\"]\n")
+        let text: String = one_cap(keys.as_view())
+        match refusal(text.as_view())
+            BadCapPath(p) =>
+                assert p.eq(path), "names the path"
+            _ =>
+                assert false, "a path that is not plain"
+    let bare: String = one_cap("kind = \"namespace\"\nrights = [\"read\"]\n")
+    match refusal(bare.as_view())
         Missing(k) =>
             assert k.eq("path"), "a namespace names its path"
         _ =>
@@ -1141,6 +1170,33 @@ fn test_a_right_a_cap_or_a_name_more_is_growth() -> i32
             assert what.as_view().eq("serving b"), "named"
         None =>
             assert false, "a name more is more"
+    0
+
+fn on_dir(path: StrView, rights: StrView) -> String
+    var keys: String = string_new()
+    format_into(@&keys, "kind = \"namespace\"\npath = \"{path}\"\nrights = [{rights}]\n")
+    one_cap(keys.as_view())
+
+[[test]]
+fn test_a_directory_more_or_a_wider_one_is_growth() -> i32
+    let held: String = on_dir("/var/lib/a", "\"read\"")
+    let writes: String = on_dir("/var/lib/a", "\"read\", \"write\"")
+    assert growth_of(held.as_view(), writes.as_view()).unwrap().eq("namespace /var/lib/a (write)")
+    let wider: String = on_dir("/var/lib", "\"read\"")
+    assert growth_of(held.as_view(), wider.as_view()).unwrap().eq("namespace /var/lib (read)")
+    let beside: String = on_dir("/var/lib/ab", "\"read\"")
+    assert growth_of(held.as_view(), beside.as_view()).is_some(), "a name that only starts so"
+    let whole: String = on_dir("/", "\"read\"")
+    assert growth_of(held.as_view(), whole.as_view()).unwrap().eq("namespace (read)")
+    0
+
+[[test]]
+fn test_a_directory_inside_what_is_held_is_no_growth() -> i32
+    let held: String = on_dir("/var/lib/a", "\"read\", \"write\"")
+    let below: String = on_dir("/var/lib/a/b", "\"read\"")
+    assert growth_of(held.as_view(), below.as_view()).is_none(), "below a held directory"
+    let whole: String = on_dir("/", "\"read\"")
+    assert growth_of(whole.as_view(), below.as_view()).is_none(), "below the whole tree"
     0
 
 [[test]]

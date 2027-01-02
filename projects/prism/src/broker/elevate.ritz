@@ -13,9 +13,9 @@
 # its prompt goes up the updater describes the task, and the prompt shows
 # what it said. The updater may be busy, so the authority starts the
 # description, then looks for it on each `tick` until DESCRIBE_LIMIT_MS has
-# passed; the request is the head of the queue meanwhile. Once the password
-# is right the updater is told the task is approved, and only then is the
-# capability to ask it granted. The approval is an `A` the lease owns, so it
+# passed with no word of it; the request is the head of the queue meanwhile.
+# Once the password is right the updater is told the task is approved, and only
+# then is the capability to ask it granted. The approval is an `A` the lease owns, so it
 # is withdrawn with the grant.
 #
 # Rates: one prompt at a time, with at most MAX_WAITING requests behind it
@@ -58,8 +58,10 @@ import svc.update_ask { UPDATER_SERVICE }
 # Requests that may wait behind the one being prompted for.
 pub const MAX_WAITING: i64 = 4
 
-# How long a service has to describe a task before its request is refused.
+# How long a service may say nothing of a task before its request is refused,
+# and how long it has to describe it, however often it says it is at it.
 pub const DESCRIBE_LIMIT_MS: i64 = 10000
+pub const WORKING_LIMIT_MS: i64 = 1800000
 
 # The rights each kind may be granted (§7.1); nothing outside these, and
 # never GRANT.
@@ -201,6 +203,11 @@ struct Backoff
     app: String
     until_ms: i64
 
+# When a description is late.
+struct Due
+    word_ms: i64                # with no word of it since the last one
+    end_ms: i64                 # whatever was said
+
 # The authority: its I/O, the account's personal phrase, the prompt and
 # queue, the leases, and the rate state.
 pub struct Authority<A, I: ElevateIo<A>>
@@ -210,7 +217,7 @@ pub struct Authority<A, I: ElevateIo<A>>
     # the queue empty.
     queue: Vec<Pending>
     prompt: Option<i32>         # the head's prompt's pid
-    describe_until_ms: Option<i64>  # the head's description's deadline
+    description_due: Option<Due>    # the head's description's
     checking: bool              # the prompt's password is with the checker
     leases: Vec<Lease<A>>
     backoffs: Vec<Backoff>
@@ -226,7 +233,7 @@ impl<A, I: ElevateIo<A>> Authority<A, I>
             phrase: string_from(phrase.unwrap_or("")),
             queue: vec_new<Pending>(),
             prompt: None,
-            describe_until_ms: None,
+            description_due: None,
             checking: false,
             leases: vec_new<Lease<A>>(),
             backoffs: vec_new<Backoff>(),
@@ -244,7 +251,7 @@ impl<A, I: ElevateIo<A>> Authority<A, I>
 
     # True while a service is describing the head's task.
     pub fn describing(self: @Authority<A, I>) -> bool
-        self.describe_until_ms.is_some()
+        self.description_due.is_some()
 
     # True while the head of the queue is being served.
     fn is_busy(self: @Authority<A, I>) -> bool
@@ -396,8 +403,8 @@ impl<A, I: ElevateIo<A>> Authority<A, I>
                 self.revoke_at(now_ms, i, AuditEvent.Expire)
             else
                 i += 1
-        match self.describe_until_ms
-            Some(until) => self.hear_description(now_ms, until)
+        match self.description_due
+            Some(due) => self.hear_description(now_ms, due)
             None => pass
 
     # The session ends: revoke every grant and refuse every request.
@@ -491,20 +498,27 @@ impl<A, I: ElevateIo<A>> Authority<A, I>
                 self.put_prompt(now_ms)
             else
                 self.io.describe(self.queue[0].task.as_view())
-                self.describe_until_ms = Some(now_ms + DESCRIBE_LIMIT_MS)
+                self.description_due = Some(Due {
+                    word_ms: now_ms + DESCRIBE_LIMIT_MS, end_ms: now_ms + WORKING_LIMIT_MS,
+                })
 
-    # What the service has said of the head's task, which it has until
-    # `until_ms` to describe. Facts the prompt could not show whole are
-    # refused, never cut.
-    fn hear_description(self: @&Authority<A, I>, now_ms: i64, until_ms: i64)
+    # What the service has said of the head's task, which is `due`. Facts the
+    # prompt could not show whole are refused, never cut.
+    fn hear_description(self: @&Authority<A, I>, now_ms: i64, due: Due)
         match self.io.description()
             Waiting =>
-                if now_ms < until_ms
-                    return
-                self.finish(now_ms, ElevateRefusal.Unavailable)
+                if now_ms >= due.word_ms or now_ms >= due.end_ms
+                    self.finish(now_ms, ElevateRefusal.Unavailable)
+            Working =>
+                if now_ms >= due.end_ms
+                    self.finish(now_ms, ElevateRefusal.Unavailable)
+                else
+                    self.description_due = Some(Due {
+                        word_ms: now_ms + DESCRIBE_LIMIT_MS, end_ms: due.end_ms,
+                    })
             Facts(facts) =>
                 if check_facts(facts.as_view()).is_ok()
-                    self.describe_until_ms = None
+                    self.description_due = None
                     self.queue[0].facts = facts
                     self.put_prompt(now_ms)
                 else
@@ -654,7 +668,7 @@ impl<A, I: ElevateIo<A>> Authority<A, I>
             self.io.end_prompt()
         self.prompt = None
         self.checking = false
-        self.describe_until_ms = None
+        self.description_due = None
         if not self.queue[0].task.is_empty()
             self.io.drop_description()
         self.queue.remove(0)

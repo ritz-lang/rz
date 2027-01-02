@@ -13,7 +13,10 @@ carry the image's version, not their own.
                           git, such as the builder image's)
 
 BUILD_ID is the commit's sha12: the override's +<sha12> build metadata
-when it has one, else git's HEAD. Nothing here reads a clock: one commit gives the same bytes.
+when it has one, else git's HEAD. BUILD_TIME in os-release is the time of the
+commit git has checked out, in unix seconds, left out with no git: `updated`
+checks no package's dates against a time before it. Nothing here reads a
+clock: one commit gives the same bytes.
 
   indium_version.py version [--root DIR]        the version
   indium_version.py os-release [--root DIR]     /etc/os-release
@@ -70,6 +73,7 @@ class Version:
     version: str        # the full SemVer: VERSION=, the kernel line, uname -r
     version_id: str     # its X.Y.Z core: os-release's VERSION_ID
     build_id: str       # the commit's sha12
+    built: str | None = None    # when the commit was made, in unix seconds
 
 
 def default_root() -> Path:
@@ -101,14 +105,14 @@ def _head(root: Path) -> str | None:
     return head[:SHA_LEN] if head else None
 
 
-def _from_override(text: str, head: str | None) -> Version:
+def _from_override(text: str, head: str | None, built: str | None) -> Version:
     m = _parse(text)
     meta = (m[5] or "").split(".")[0]
     build_id = meta if SHA12.fullmatch(meta) else head
     if not build_id:
         raise VersionError(f"{VERSION_ENV}={text}: no git to name the commit, and "
                            f"no +<sha12> build metadata")
-    return Version(text, _core(m), build_id)
+    return Version(text, _core(m), build_id, built)
 
 
 def _last_tag(root: Path) -> tuple[str, bool] | None:
@@ -129,9 +133,10 @@ def compute(root: Path, env: dict | None = None) -> Version:
     """The image's version for the tree at `root`."""
     env = os.environ if env is None else env
     head = _head(root)
+    built = _git(root, "log", "-1", "--format=%ct", "HEAD")
     override = env.get(VERSION_ENV)
     if override is not None:
-        return _from_override(override, head)
+        return _from_override(override, head, built)
     if head is None:
         raise VersionError(f"{root} is not a git checkout; set {VERSION_ENV}")
     dirty = ".dirty" if _dirty(root) else ""
@@ -139,13 +144,13 @@ def compute(root: Path, env: dict | None = None) -> Version:
     if last is not None and last[1]:
         m = _parse(last[0])
         version = f"{last[0]}+{head}{dirty}" if dirty else last[0]
-        return Version(version, _core(m), head)
+        return Version(version, _core(m), head, built)
     if last is None:
         nxt = FIRST_RELEASE
     else:
         m = _parse(last[0])
         nxt = _core(m) if m[4] else f"{m[1]}.{m[2]}.{int(m[3]) + 1}"
-    return Version(f"{nxt}-dev+{head}{dirty}", nxt, head)
+    return Version(f"{nxt}-dev+{head}{dirty}", nxt, head, built)
 
 
 # --- what the image carries ---------------------------------------------------
@@ -161,7 +166,8 @@ def os_release(v: Version) -> str:
         ("PRETTY_NAME", f'"Indium {v.version}"'),
         ("BUILD_ID", v.build_id),
         ("HOME_URL", f'"{HOME_URL}"'),
-    ))
+        ("BUILD_TIME", v.built),
+    ) if val is not None)
 
 
 def motd(v: Version) -> str:

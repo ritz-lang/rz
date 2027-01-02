@@ -1,0 +1,73 @@
+# download: one file of the package repository, fetched with grab's library
+# into the download directory. Nothing is checked but that it is no larger than
+# was asked for: `updated` checks what it says.
+#
+# test/test_download.ritz runs it on the host, over canned bytes.
+
+import ritzlib.confined { ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs { path_join, rename }
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import dns.lookup { LookupError }
+import grab.dial { Endpoint }
+import grab.fetch { Fetched, fetch }
+import grab.options { Options }
+import http.stream { Stream, StreamError }
+import svc_abi.update_fetch { Download }
+
+const SCHEME: StrView = "https://"
+# A channel's files are where its URL says. A server that could send the
+# machine elsewhere could have it ask its own network for things.
+const MAX_REDIRECTS: i64 = 0
+# How long one wait for the server may be.
+const WAIT_MS: i64 = 20000
+# What a download is called until it is whole. No request can name it.
+const PARTIAL_SUFFIX: StrView = "-part"
+const FILE_MODE: i32 = 384              # 0600
+
+# Fetch what `wanted` asks for and put it in the directory `dir`, in place of
+# what has its name there: whole, or one line saying why not.
+pub fn download<S: Stream>(
+    wanted: @Download, dir: StrView,
+    dial: fn(@Endpoint) -> Result<S, StreamError>,
+    lookup: fn(StrView) -> Result<Vec<IpAddr>, LookupError>,
+) -> Result<(), String>
+    if not wanted.url.starts_with(SCHEME)
+        return Err(string_from("only an https URL is fetched"))
+    var opts: Options = Options.for_url(wanted.url)
+    opts.silent = true
+    opts.fail_on_status = true
+    opts.max_redirects = MAX_REDIRECTS
+    opts.max_time_ms = Some(WAIT_MS)
+    opts.max_body = wanted.max
+    let fetched: Fetched = match fetch<S>(wanted.url, @opts, dial, lookup)
+        Ok(reply) => reply
+        Err(why) => return Err(why.describe())
+    match keep(dir, wanted.name, span_from_vec<u8>(@fetched.body))
+        Ok(_) => Ok(())
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "it could not be kept ({e.name()})")
+            Err(why)
+
+# Make `bytes` the file `name` of `dir`, in place of the one before.
+pub fn keep(dir: StrView, name: StrView, bytes: [u8]) -> Result<(), Errno>
+    var partial: String = string_from(name)
+    partial.push_str(PARTIAL_SUFFIX)
+    let root: ConfinedRoot = confined_root_open(dir)?
+    let _ = root.remove(partial.as_view())
+    var file: Fd = match root.create_new(partial.as_view(), FILE_MODE)
+        Ok(made) => made
+        Err(_) => return Err(Errno.Io)
+    let written: Result<(), Errno> = file.write_all(bytes)
+    # Harland puts a file's bytes in place at its close
+    file.close()?
+    written?
+    rename(path_join(dir, partial.as_view()).as_view(), path_join(dir, name).as_view())

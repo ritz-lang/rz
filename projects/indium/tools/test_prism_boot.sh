@@ -361,7 +361,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update trust rzinstall develop a11y apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update trust channel rzinstall develop a11y apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -442,7 +442,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
          "$INITRAMFS_BIN/elevate-probe.elf" "$INITRAMFS_BIN/sudo.elf" "$INITRAMFS_BIN/prism-prompt.elf" \
-         "$INITRAMFS_BIN/updated.elf" "$INITRAMFS_BIN/update.elf" "$INITRAMFS_TEST/name_echo_a.elf" "$INITRAMFS_TEST/name_echo_b.elf" \
+         "$INITRAMFS_BIN/updated.elf" "$INITRAMFS_BIN/update.elf" "$INITRAMFS_BIN/updatefetch.elf" "$INITRAMFS_TEST/fetch_confined_check.elf" "$INITRAMFS_TEST/name_echo_a.elf" "$INITRAMFS_TEST/name_echo_b.elf" \
          "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/prism-open.elf" "$INITRAMFS_BIN/calc.elf" \
          "$INITRAMFS_BIN/richtext.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
@@ -458,7 +458,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone develop-edit develop-installed develop-restored a11y apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update channel-install channel-apply rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone develop-edit develop-installed develop-restored a11y apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -2046,6 +2046,83 @@ stage_rzinstall() {
     done
     rm -f "$disk" "$vol.goliath"
     echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed ran at once and after the reboot, and from the launcher, until rz uninstall removed it"
+}
+
+# The storage disk of the channel stage: a home, and the download directory,
+# which svcd has to find when it starts fetch_confined_check.
+CHANNEL_POOL_ID=6368616e6e656c2d2d2d2d2d2d2d2d2d
+channel_disk() {
+    local disk="$1" root="$1.root"
+    [ -x "$ROOT_GOLIATH2" ] || { echo "FAIL: $ROOT_GOLIATH2 is not built (build_os.sh builds it)" >&2; return 1; }
+    mkdir -p "$root/home/$LOGIN_NAME" "$root/var/lib/updated/cache" \
+        && "$ROOT_GOLIATH2" pack "$disk" --size 512M --pool-id "$CHANNEL_POOL_ID" "$root" >/dev/null \
+        || { echo "FAIL: could not pack the channel storage disk" >&2; return 1; }
+    rm -rf "$root"
+}
+
+# channel_services DIR: the image's services in DIR, the channel checked at
+# once, with the echo service and the fetcher's manifest over a program that
+# tries to get out of it.
+channel_services() {
+    local services="$1"
+    mkdir -p "$services"
+    cp "$INDIUM_DIR"/services/*.toml "$INDIUM_DIR/test/fixtures/update/echo.toml" "$services/" \
+        && sed -i 's/^after_boot = .*/after_boot = "10s"/' "$services/update-check.toml" \
+        && sed -e 's/^name = .*/name = "fetch-confined-check"/' \
+               -e 's|^exec = .*|exec = "/test/fetch_confined_check"|' \
+               -e 's/^start = .*/restart = "never"/' -e '/^serves = /d' -e '/^restart = "on-failure"/d' \
+               "$services/updatefetch.toml" > "$services/fetch-confined-check.toml"
+}
+
+# A machine that follows a channel this host signs and serves over HTTPS:
+# the first boot installs a package by its name, and the next runs it, lists
+# what is newer, refuses an old index and applies the update.
+stage_channel() {
+    local vol="$WORK/channel" disk="$WORK/channel-home.raw" served="$WORK/channel-served"
+    local services="$WORK/channel-services" leg dir timeout="$((TIMEOUT * 2))"
+    mkdir -p "$served"
+    channel_services "$services" || { echo "FAIL: the channel stage's services" >&2; return 1; }
+    channel_serve "$served" "$((timeout * 3))" || return 1
+    printf 'url = "https://10.0.2.2:%s"\nchannel = "main"\n' "$CHANNEL_PORT" > "$WORK/channel-repo.toml"
+    pack_image "$vol.tar" --services "$services" --ca-bundle "$served/ca.pem" \
+            --file "$WORK/channel-repo.toml:/etc/packages/repo.toml" \
+            --file "$served/keys/repository-root.pub:/etc/keys/root/repository-root.pub" \
+        && root_volume "$vol" "-- mode=prism-v2 services-log=console" "$vol.tar" base \
+        && root_volume_image "$vol" \
+        || { echo "FAIL: building the channel stage's volume failed" >&2; return 1; }
+    rm -f "$vol.tar"
+    channel_disk "$disk" || return 1
+    on_writable_volume "$vol" "$disk"
+    for leg in install apply; do
+        dir="$WORK/channel-$leg"
+        mkdir -p "$dir"
+        if ! python3 "$SCRIPT_DIR/prism_m1.py" channel --leg "$leg" --served "$served" \
+                --url "https://10.0.2.2:$CHANNEL_PORT" --test-dir "$INITRAMFS_TEST" \
+                --qmp "$SOCK_DIR/channel-$leg-qmp.sock" \
+                --serial "$dir/serial.log" --shots "$dir" --timeout "$timeout" -- \
+                qemu-system-x86_64 -audio none "${ON_VOLUME[@]}" -display none; then
+            echo "----- channel \`$leg\` boot serial log -----" >&2
+            grep -aE "updat|fetch|name_echo|\[(svcd|root|init)\]|elevation" "$dir/serial.log" | tail -60 | sed 's/^/  channel: /' >&2
+            echo "----- what the guest asked the channel for -----" >&2
+            sed 's/^/  channel: /' "$served/server.log" >&2
+            return 1
+        fi
+        bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
+    done
+    rm -f "$disk" "$vol.goliath"
+    echo "PASS: a package installed by its name from a signed channel over HTTPS ran after the reboot too; an old and an expired index were refused, and a newer release was listed and applied"
+}
+
+# channel_serve DIR SECONDS: serve the channel in DIR; sets CHANNEL_PORT.
+channel_serve() {
+    local fd port=""
+    exec {fd}< <(exec python3 "$SCRIPT_DIR/channel_fixture.py" serve "$1" --lifetime "$2" 2>"$1/server.log")
+    MIRROR_PIDS+=("$!")
+    read -r -t 30 port <&"$fd"
+    case "$port" in
+        ''|*[!0-9]*) echo "FAIL: the channel's server did not start" >&2; cat "$1/server.log" >&2; return 1 ;;
+    esac
+    CHANNEL_PORT="$port"
 }
 
 # The commit the develop stage's clone is of: HEAD, or in a shallow checkout,

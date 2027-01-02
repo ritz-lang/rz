@@ -374,6 +374,7 @@ grep -aq "its run was not recorded\|the record of its last run" "$LOG" && fail "
 first_tick=$(in_order 'setup\|every' | head -n 1)
 [ "$first_tick" = "setup" ] || fail "tick_every ran before tick_setup, which it requires"
 has "[svcd] tick_setup finished in " || fail "svcd did not say that tick_setup finished"
+has "[svcd] tick_slow hung" && fail "svcd ended a one-shot for answering no pings"
 has "[svcd] tick_slow is still starting: skipped the run now due" || fail "no run of tick_slow was skipped"
 has "[svcd] tick_stuck ran past its 500 ms: ended" || fail "tick_stuck was not ended at its limit"
 [ "$(grep -ac "^\[svcd\] started tick_stuck " "$LOG")" -eq 1 ] || fail "tick_stuck did not run exactly once"

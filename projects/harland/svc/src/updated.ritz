@@ -1,6 +1,6 @@
 # updated: the service that updates the system (docs/SUPERVISOR.md section
 # 11). It alone may stage a new system, have the next boot run from it, and
-# ask svcd for the swaps that go with it. It does nothing of its own accord,
+# ask svcd for the swaps that go with it. It installs nothing of its own accord,
 # and nothing the user has not agreed to on the trusted prompt.
 #
 # Its clients and their messages are src/update_ask.ritz's. An approver,
@@ -9,6 +9,11 @@
 # request is done only if an approver has that same line approved, and that
 # uses the approval up. updated carries out one request at a time, and what
 # it does is src/update_apply.ritz's.
+#
+# A third client has the package repository's channel checked: the index is
+# fetched and taken, and what it means for this machine written where
+# `update list` reads it. Every download is made by another process
+# (svc_abi/src/update_fetch.ritz), so that nothing here reads TLS or HTTP.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.config { ConfigLayer, LayeredConfig, config_names, config_read_layered }
@@ -23,23 +28,31 @@ import ritzlib.instant { Instant }
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.ipc { Client, MSG_MAX_PAYLOAD, Message, Watch, recv, recv_within, send }
 import ritzlib.option { Option }
+import ritzlib.plain_text { plain_text }
 import ritzlib.result { Result }
 import ritzlib.service { service_connect_within, service_serve }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, now, sleep_ms }
+import channel_store { ChannelStore, channel_store }
 import harland_system { HarlandSystem, harland_system_new }
+import pkg_installed { Installed }
+import repo_state { RepoState, repo_state_new }
 import svc_abi.svc_admin {
     ADMIN_SERVICE, DEFAULT_SERVICES_DIR, MANIFEST_SUFFIX, MSG_BODY, MSG_REQUEST, manifest_path,
 }
 import svc_manifest { Managed, Manifest, parse_manifest }
 import svc_abi.svc_rehearse { Outcome, Request, outcome_of }
-import update_apply { Described, apply, describe, recover }
+import svc_abi.update_fetch { Download, FETCH_SERVICE, MSG_FETCH, MSG_FETCHED }
+import svc_trust { load_installed }
+import update_apply { Described, Plan, Repository, apply, describe, recover, take_newest }
 import update_approval { Approval, approval_new }
 import update_ask {
-    APPROVAL_SERVICE, Ask, MSG_APPROVE, MSG_ASK, MSG_FACTS, MSG_VERDICT, UPDATER_SERVICE,
-    UPDATE_APPLY, parse_ask,
+    APPROVAL_SERVICE, Ask, CHECK_SERVICE, MSG_APPROVE, MSG_ASK, MSG_FACTS, MSG_VERDICT,
+    MSG_WORKING, UPDATER_SERVICE, UPDATE_APPLY, parse_ask,
 }
+import update_channel { Channel, Fetcher, NO_CHANNEL, time_on }
+import update_listing { LISTING_DIR, LISTING_PATH, listing }
 import update_swap { Machine }
 
 # Where the storage device is mounted: the kernel makes it only when there is one.
@@ -60,6 +73,16 @@ const APPROVERS_MAX: i64 = 4
 const ASKERS_MAX: i64 = 4
 # How long an asker has to say what it asks.
 const PATIENCE_MS: i64 = 5000
+# How often whoever waits for a download hears that it still runs: well
+# within the time the prompt gives a request to be described.
+const TICK_MS: i64 = 2000
+const FETCH_CONNECT_MS: i64 = 10000
+# What a download gets past the limit its fetcher keeps, before the fetcher
+# counts as stuck.
+const FETCH_SLACK_MS: i64 = 60000
+# The longest line of the fetcher's that is passed on.
+const FETCH_LINE_BYTES: i64 = 300
+const LISTING_DIR_MODE: i32 = 493       # 0755
 const WAIT_MS: i64 = 1000
 const LOOK_MS: i64 = 1000
 const ADMIN_CONNECT_MS: i64 = 10000
@@ -191,6 +214,67 @@ fn answer_on(svcd: @CapHandle) -> Result<Answer, Errno>
             return Ok(Answer { body: body, verdict: string_from(text.trim()) })
         body.push_str(text)
 
+# The downloads, made by the process that serves FETCH_SERVICE.
+struct NetFetcher
+    waiting: Option<CapHandle>  # who waits for what is downloaded
+
+impl NetFetcher
+    # Whether whoever waits still does, after it heard that this goes on.
+    fn is_wanted(self: @NetFetcher) -> bool
+        match @self.waiting
+            Some(channel) =>
+                let note: Message = Message.new(MSG_WORKING)
+                match send(@channel, @note)
+                    Ok(_) => true
+                    # Again: it has notes it did not read yet
+                    Err(e) => e.code() == Errno.Again.code()
+            None => true
+
+    # The fetcher's answer to what was asked on `channel`.
+    fn answer_within(self: @NetFetcher, channel: @CapHandle, limit_ms: i64) -> Result<(), String>
+        let started: Instant = Instant.now()
+        var msg: Message = Message.new(0)
+        loop
+            match recv_within(channel, @&msg, duration_ms(TICK_MS))
+                Ok(_) => break
+                Err(e) =>
+                    match e
+                        TimedOut => pass
+                        _ => return Err(unfetched(e))
+            if started.elapsed().as_millis() > limit_ms
+                return Err(unfetched(Errno.TimedOut))
+            if not self.is_wanted()
+                return Err(string_from("nobody waits for the download any more"))
+        if msg.msg_type() == MSG_FETCHED
+            return Ok(())
+        # The network's words may be in it
+        Err(plain_text(msg.text().unwrap_or("").take(FETCH_LINE_BYTES)))
+
+impl Fetcher for NetFetcher
+    fn fetch(self: @&NetFetcher, url: StrView, name: StrView, max: i64) -> Result<(), String>
+        let wanted = Download { name: name, max: max, url: url }
+        var msg: Message = Message.new(MSG_FETCH)
+        if not msg.set_text(wanted.text().as_view())
+            return Err(unfetched(Errno.NameTooLong))
+        let channel: CapHandle = match service_connect_within(
+            FETCH_SERVICE, duration_ms(FETCH_CONNECT_MS),
+        )
+            Ok(c) => c
+            Err(e) => return Err(unfetched(e))
+        # Closing it ends a download that is given up
+        defer close_quietly(@channel)
+        match send(@channel, @msg)
+            Ok(_) => self.answer_within(@channel, wanted.limit_ms() + FETCH_SLACK_MS)
+            Err(e) => Err(unfetched(e))
+
+fn close_quietly(channel: @CapHandle)
+    let _ = channel.close()
+
+fn unfetched(e: Errno) -> String
+    var why: String = string_new()
+    format_into(@&why, "the fetcher did not answer ({e.name()})")
+    why
+
 # prism-session's channel, and the request it had worked out.
 struct Approver
     channel: CapHandle
@@ -203,8 +287,10 @@ struct Asker
 
 struct Updater
     machine: HarlandMachine
-    approvals: u32              # the ids of the two names
+    repository: Repository<NetFetcher>
+    approvals: u32              # the ids of the three names
     asks: u32
+    checks: u32
     approvers: Vec<Approver>
     askers: Vec<Asker>
     started: Instant
@@ -217,15 +303,23 @@ pub fn main() -> i32
     let asks: u32 = match served(UPDATER_SERVICE)
         Some(id) => id
         None => return 1
+    let checks: u32 = match served(CHECK_SERVICE)
+        Some(id) => id
+        None => return 1
     # What a run that was cut short unpacked. After the names are taken, as
     # clients wait for those and it may be a lot.
     discard_tree(STAGING_DIR)
     var updater = Updater {
         machine: HarlandMachine {},
-        approvals: approvals, asks: asks,
+        repository: Repository {
+            fetcher: NetFetcher { waiting: None }, store: channel_store(STORAGE_DIR, STATE_DIR),
+            newest: None, fault: string_new(),
+        },
+        approvals: approvals, asks: asks, checks: checks,
         approvers: vec_new<Approver>(), askers: vec_new<Asker>(), started: Instant.now(),
     }
-    var sys: HarlandSystem = harland_system_new()
+    # Whatever is known of the channel: this only discards
+    var sys: HarlandSystem = harland_system_new(repo_state_new())
     recover<HarlandSystem, HarlandMachine>(@&sys, @&updater.machine)
     print("[updated] ready\n")
     loop
@@ -277,6 +371,10 @@ impl Updater
                 return
             self.approvers.push(Approver { channel: client.channel, approval: approval_new() })
             return
+        if client.service == self.checks
+            self.check(@client.channel)
+            let _ = client.channel.close()
+            return
         if (client.grant & UPDATE_APPLY) == 0
             refuse(@client.channel, "the caller has no right to update the system")
             let _ = client.channel.close()
@@ -309,11 +407,17 @@ impl Updater
             approver.approval.agree()
             return
         approver.approval.forget()
-        match work_out(@&self.machine, msg)
+        self.repository.fetcher.waiting = Some(approver.channel)
+        let worked_out: Result<Described, String> = work_out(
+            @&self.machine, @&self.repository, msg,
+        )
+        self.repository.fetcher.waiting = None
+        match worked_out
             Ok(described) =>
                 reply(@approver.channel, MSG_FACTS, described.facts.as_view())
                 approver.approval.ask_about(msg.text().unwrap_or(""), described)
             Err(why) => refuse(@approver.channel, why.as_view())
+        self.publish()
 
     # Answer each asker that has asked, or that never did.
     fn hear_askers(self: @&Updater)
@@ -354,14 +458,52 @@ impl Updater
                 answer(channel, Outcome.Failed, why.as_view())
                 return
         print("[updated] doing `{line}`\n")
-        var sys: HarlandSystem = harland_system_new()
-        let done: Result<String, String> = apply<HarlandSystem, HarlandMachine>(
-            @&sys, @&self.machine, @agreed.plan, staging, unix_now(),
+        let done: Result<String, String> = carry_out(
+            @&self.machine, @self.repository.store, @agreed.plan, staging,
         )
         discard_tree(staging)
         match done
             Ok(said) => answer(channel, Outcome.Passed, said.as_view())
             Err(why) => answer(channel, Outcome.Failed, why.as_view())
+        self.publish()
+
+    # Have the channel's newest index, and say how that went on `channel`. A
+    # machine that follows none is no failure to try again for.
+    fn check(self: @&Updater, channel: @CapHandle)
+        let taken: Result<(), String> = self.take_index()
+        self.publish()
+        match taken
+            Ok(_) => answer(channel, Outcome.Passed, "the channel was checked")
+            Err(why) =>
+                let follows: bool = not why.eq(NO_CHANNEL)
+                answer(channel, if follows then Outcome.Failed else Outcome.Refused, why.as_view())
+
+    fn take_index(self: @&Updater) -> Result<(), String>
+        let state: RepoState = match self.repository.store.state()
+            Ok(known) => known
+            Err(why) =>
+                self.repository.fault = why.clone()
+                return Err(why)
+        var sys: HarlandSystem = harland_system_new(state)
+        take_newest<HarlandSystem, NetFetcher>(@&sys, @&self.repository, unix_now())
+
+    # Write what `update list` prints. An update that waits for the next boot
+    # is not in it yet, so it says so.
+    fn publish(self: @&Updater)
+        let installed: Installed = match load_installed()
+            Ok(record) => record
+            Err(e) =>
+                print("[updated] {e.describe().as_view()}\n")
+                return
+        let known: Option<@Channel> = match @self.repository.newest
+            Some(channel) => Some(@channel)
+            None => None
+        var text: String = listing(@installed, known, self.repository.fault.as_view())
+        if self.machine.is_settled()
+            text.push_str("a change waits for the next boot\n")
+        match write_listing(text.as_view())
+            Ok(_) => pass
+            Err(e) => print("[updated] {LISTING_PATH} was not written ({e.name()})\n")
 
     # What was approved for the request `line`, once.
     fn take_approved(self: @&Updater, msg_type: u32, line: StrView) -> Option<Described>
@@ -376,15 +518,33 @@ impl Updater
 fn unix_now() -> u64
     now().tv_sec as u64
 
+fn write_listing(text: StrView) -> Result<(), Errno>
+    mkdir_all_mode(LISTING_DIR, LISTING_DIR_MODE)?
+    write_file(LISTING_PATH, text)?
+    Ok(())
+
+# Do what `plan` says, unpacking under `staging`.
+fn carry_out(
+    machine: @&HarlandMachine, store: @ChannelStore, plan: @Plan, staging: StrView,
+) -> Result<String, String>
+    let state: RepoState = store.state()?
+    var sys: HarlandSystem = harland_system_new(store.state()?)
+    let now_s: u64 = time_on<HarlandSystem>(@&sys, @state, unix_now(), None)
+    apply<HarlandSystem, HarlandMachine>(@&sys, machine, plan, staging, now_s)
+
 # What the request in `msg` would do.
-fn work_out(machine: @&HarlandMachine, msg: @Message) -> Result<Described, String>
+fn work_out(
+    machine: @&HarlandMachine, repository: @&Repository<NetFetcher>, msg: @Message,
+) -> Result<Described, String>
     if msg.msg_type() != MSG_ASK
         return Err(string_from("not a request"))
     let ask: Ask = match parse_ask(msg.text().unwrap_or(""))
         Ok(parsed) => parsed
         Err(e) => return Err(e.describe())
-    var sys: HarlandSystem = harland_system_new()
-    describe<HarlandSystem, HarlandMachine>(@&sys, machine, @ask, unix_now())
+    var sys: HarlandSystem = harland_system_new(repository.store.state()?)
+    describe<HarlandSystem, HarlandMachine, NetFetcher>(
+        @&sys, machine, repository, @ask, unix_now(),
+    )
 
 fn refuse(channel: @CapHandle, why: StrView)
     answer(channel, Outcome.Refused, why)

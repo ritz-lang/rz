@@ -1,0 +1,121 @@
+# repo_config: which channel of which package repository a machine takes its
+# updates from (projects/indium/docs/PACKAGES.md section 4.1), kept in the
+# system itself at REPO_CONFIG_PATH:
+#
+#     url = "https://packages.example/indium"
+#     channel = "main"
+#
+# It is read from there alone: no override of a machine's or a boot's has a
+# say, and `update follow` changes it in a clone of the system once the user
+# has agreed on the trusted prompt.
+#
+# Pure: test/test_repo_config.ritz runs it on the host.
+
+import ritzlib.ascii { ascii_is_lower, ascii_is_digit }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlError, toml_parse }
+import ritzlib.url { Url }
+
+pub const REPO_CONFIG_PATH: StrView = "/etc/packages/repo.toml"
+pub const MAX_REPO_CONFIG_BYTES: i64 = 4096
+# The signed index, below the channel's URL.
+pub const REPO_INDEX_NAME: StrView = "repo.signed"
+
+const MAX_URL_LEN: i64 = 200
+const MAX_CHANNEL_LEN: i64 = 32
+
+pub struct RepoConfig
+    url: String                 # https, with no `/` at its end
+    channel: String
+
+# Why a repository can't be followed.
+pub enum RepoConfigError
+    Syntax(TomlError)
+    Missing(StrView)            # the key that is absent or not text
+    BadUrl(String)
+    BadChannel(String)
+
+impl RepoConfigError
+    # One line saying why.
+    pub fn describe(self: @RepoConfigError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) => format_into(@&out, "not TOML: {e.message()} at line {e.line}")
+            Missing(key) => format_into(@&out, "it has no `{key}`")
+            BadUrl(url) => format_into(@&out, "`{url.as_view()}` is not a plain https URL")
+            BadChannel(name) => format_into(@&out, "`{name.as_view()}` is not a channel's name")
+        out
+
+# The repository at `url`, followed on `channel`.
+pub fn repo_config(url: StrView, channel: StrView) -> Result<RepoConfig, RepoConfigError>
+    if not is_base_url(url)
+        return Err(RepoConfigError.BadUrl(string_from(url)))
+    if not is_channel_name(channel)
+        return Err(RepoConfigError.BadChannel(string_from(channel)))
+    Ok(RepoConfig { url: string_from(url), channel: string_from(channel) })
+
+# The configuration in `text`, REPO_CONFIG_PATH's.
+pub fn parse_repo_config(text: StrView) -> Result<RepoConfig, RepoConfigError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(RepoConfigError.Syntax(e))
+    repo_config(field(@doc, "url")?, field(@doc, "channel")?)
+
+fn field(doc: @TomlDocument, key: StrView) -> Result<StrView, RepoConfigError>
+    match doc.get(key)
+        Some(value) =>
+            match value.get_string()
+                Some(text) => Ok(text)
+                None => Err(RepoConfigError.Missing(key))
+        None => Err(RepoConfigError.Missing(key))
+
+impl RepoConfig
+    pub fn clone(self: @RepoConfig) -> RepoConfig
+        RepoConfig { url: self.url.clone(), channel: self.channel.clone() }
+
+    # The text parse_repo_config reads back. Neither value can hold a quote.
+    pub fn text(self: @RepoConfig) -> String
+        var out: String = string_new()
+        format_into(@&out, "url = \"{self.url.as_view()}\"\n")
+        format_into(@&out, "channel = \"{self.channel.as_view()}\"\n")
+        out
+
+    # Where the file at `path` of the channel is. Some servers read a `+` in
+    # a URL as a space.
+    pub fn url_of(self: @RepoConfig, path: StrView) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.url.as_view()}/{self.channel.as_view()}/")
+        for b in path
+            if b == '+'
+                out.push_str("%2B")
+            else
+                out.push(b)
+        out
+
+# Whether `url` is an https URL a path can be added to, spelled so that
+# nothing in it reads as something else in a line or in TOML.
+fn is_base_url(url: StrView) -> bool
+    if url.len > MAX_URL_LEN or not url.starts_with("https://") or url.ends_with("/")
+        return false
+    for b in url
+        if b <= ' ' or b >= 0x7f or b == '"' or b == '\\'
+            return false
+    match Url.parse(url)
+        Ok(parsed) =>
+            let has_host: bool = parsed.host_name().is_some() or parsed.host_is_ip()
+            let is_bare: bool = parsed.query().is_none() and parsed.fragment().is_none()
+            has_host and is_bare and parsed.userinfo().is_none()
+        Err(_) => false
+
+# Whether `name` is a channel's: lowercase letters, digits, `.` and `-`, from
+# a letter.
+pub fn is_channel_name(name: StrView) -> bool
+    if name.is_empty() or name.len > MAX_CHANNEL_LEN or not ascii_is_lower(name.get(0))
+        return false
+    for b in name
+        if not ascii_is_lower(b) and not ascii_is_digit(b) and b != '.' and b != '-'
+            return false
+    true

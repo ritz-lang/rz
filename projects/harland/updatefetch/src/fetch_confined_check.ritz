@@ -1,0 +1,69 @@
+# fetch_confined_check: what the fetcher could do if the network took it over,
+# tried from a program that svcd starts with the fetcher's own capabilities
+# (test_prism_boot.sh's channel stage copies them from the shipped manifest).
+# It can use the download directory, and nothing else of the system.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_file, list_dir, mkdir, path_exists, read_file, rename, write_file }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+const INSIDE: StrView = "/var/lib/updated/cache/probe"
+const CERTIFICATES: StrView = "/etc/ssl/certs/ca-certificates.crt"
+const STATE_DIR: StrView = "/var/lib/updated"
+# One of each place a download could do harm in.
+const OUTSIDE: [6]StrView = [
+    "/var/lib/updated/probe", "/var/lib/updated/cache/../probe", "/var/probe", "/etc/ssl/probe",
+    "/etc/packages/repo.toml", "/tmp/probe",
+]
+const UNREADABLE: [4]StrView = [
+    "/var/lib/updated/channel.toml", "/etc/packages/repo.toml", "/etc/os-release",
+    "/bin/updatefetch",
+]
+const SERVICES: [4]StrView = ["updated", "updated.approve", "updated.check", "svcd.admin"]
+const DIR_MODE: i32 = 448               # 0700
+const CONNECT_LIMIT_MS: i64 = 2000
+
+# What was found of it so far.
+struct Probe
+    failures: i64
+
+impl Probe
+    fn check(self: @&Probe, holds: bool, what: StrView, which: StrView)
+        if not holds
+            self.failures += 1
+            print("[fetch_confined_check] FAIL: {what} {which}\n")
+
+pub fn main() -> i32
+    stdout_line_buffered()
+    var probe = Probe { failures: 0 }
+    probe.check(write_file(INSIDE, "here").is_ok(), "a download can't be kept at", INSIDE)
+    probe.check(read_file(INSIDE).is_ok(), "a download can't be read at", INSIDE)
+    for path in OUTSIDE
+        probe.check(write_file(path, "out").is_err(), "it wrote", path)
+        probe.check(rename(INSIDE, path).is_err(), "it moved a file to", path)
+        probe.check(mkdir(path, DIR_MODE).is_err(), "it made", path)
+    for path in UNREADABLE
+        probe.check(read_file(path).is_err(), "it read", path)
+    probe.check(read_file(CERTIFICATES).is_ok(), "the certificates can't be read at", CERTIFICATES)
+    # A directory on the way to one it holds shows the way and no more
+    match list_dir(STATE_DIR)
+        Ok(names) =>
+            for name in names
+                probe.check(name.eq("cache"), "it was shown", name.as_view())
+        Err(_) => pass
+    for name in SERVICES
+        match service_connect_within(name, duration_ms(CONNECT_LIMIT_MS))
+            Ok(channel) =>
+                probe.check(false, "it reached", name)
+                let _ = channel.close()
+            Err(_) => pass
+    discard_file(INSIDE)
+    if probe.failures > 0
+        return 1
+    print("[fetch_confined_check] PASS\n")
+    0

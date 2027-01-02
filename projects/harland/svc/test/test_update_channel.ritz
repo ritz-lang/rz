@@ -1,0 +1,437 @@
+# Host tests for what `updated` does with a channel of the package repository
+# (src/update_channel.ritz, src/update_apply.ritz): which index it takes, and
+# which packages it then fetches and installs. The repository is
+# test/support/repository.ritz's, the machine test/support/kernel_system.ritz's.
+
+import ritzlib.fs { discard_tree, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView, strview_from_bytes }
+import ritzlib.testlib { sandbox_path }
+import pkg_index { FileMode }
+import pkg_installed { Installed, installed_new }
+import pkg_install { Trust, trust_of }
+import repo_config { REPO_CONFIG_PATH }
+import svc_trust { Signer }
+import update_apply { Described, Repository, apply, describe }
+import update_ask { Ask, parse_ask }
+import update_channel { Channel, may_sign, refresh }
+import update_listing { listing }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.mock_svcd { MockMachine, mock }
+import test.support.packages { NOW, TestArchive, TestPackage, key_fixture, package_new }
+import test.support.repository {
+    FakeServer, TestChannel, WEEK, archive_bytes, channel_of, repository,
+}
+
+const DAY: u64 = 86400
+# Of a developer's root that every World trusts for packages.
+const LOCAL_SEED: u8 = 80
+const FOLLOWS_MAIN: StrView = "url = \"https://pkgs.test/indium\"\nchannel = \"main\"\n"
+
+# A machine that follows a main channel, and that channel's two ends.
+struct World
+    sys: KernelSystem
+    svcd: MockMachine
+    repo: Repository<FakeServer>
+    main: TestChannel
+
+# A World whose image was built at unix second `built`, with an empty channel.
+[[test_helper]]
+fn world_built_at(label: StrView, built: u64) -> World
+    let main: TestChannel = channel_of("main", 40)
+    let root: Vec<u8> = main.root()
+    let dev: String = key_fixture("root.pub")
+    var release: String = string_new()
+    format_into(@&release, "NAME=Indium\nBUILD_TIME={built}\n")
+    let local: Vec<u8> = channel_of("main", LOCAL_SEED).root()
+    let files: [6]SystemFile = [
+        SystemFile { path: "/bin/one", text: "old one" },
+        SystemFile { path: "/etc/os-release", text: release.as_view() },
+        SystemFile { path: REPO_CONFIG_PATH, text: FOLLOWS_MAIN },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: dev.as_view() },
+        SystemFile {
+            path: "/etc/keys/root/repository-root.pub",
+            text: strview_from_bytes(span_from_vec<u8>(@root)),
+        },
+        SystemFile {
+            path: "/etc/keys/local/mine.pub",
+            text: strview_from_bytes(span_from_vec<u8>(@local)),
+        },
+    ]
+    World {
+        sys: kernel_system(@files), svcd: mock("other"), repo: repository(label), main: main,
+    }
+
+fn world(label: StrView) -> World
+    world_built_at(label, NOW - WEEK)
+
+# The release `sequence` of package `name`, a program of its own.
+fn program(name: StrView, sequence: i64) -> TestPackage
+    var path: String = string_new()
+    format_into(@&path, "/bin/{name}")
+    var text: String = string_new()
+    format_into(@&text, "{name} of release {sequence}")
+    var p: TestPackage = package_new(name, sequence)
+    p.add(path.as_view(), text.as_view(), FileMode.Exec)
+    p
+
+impl World
+    # Have the channel list and hold `packages`, as its next generation.
+    fn offer(self: @&World, packages: [TestPackage])
+        self.main.listed = string_new()
+        for i in 0..packages.len
+            self.main.add(@&self.repo.fetcher, @packages[i])
+        self.main.generation += 1
+        self.main.publish(@&self.repo.fetcher)
+
+    fn describe(self: @&World, request: StrView, clock: u64) -> Result<Described, String>
+        let ask: Ask = match parse_ask(request)
+            Ok(a) => a
+            Err(e) => return Err(e.describe())
+        describe<KernelSystem, MockMachine, FakeServer>(
+            @&self.sys, @&self.svcd, @&self.repo, @ask, clock,
+        )
+
+    # Why `request` is refused.
+    [[test_helper]]
+    fn refusal(self: @&World, request: StrView) -> String
+        match self.describe(request, NOW)
+            Ok(_) =>
+                assert false, "the request is refused"
+                string_new()
+            Err(why) => why
+
+    # Carry out `request`, then restart: what the prompt said of it.
+    [[test_helper]]
+    fn run(self: @&World, request: StrView) -> String
+        let asked: Described = match self.describe(request, NOW)
+            Ok(found) => found
+            Err(why) =>
+                eprint("{why.as_view()}\n")
+                unreachable("the request can be done")
+        let staging: String = sandbox_path("staging", "channel")
+        let done: Result<String, String> = apply<KernelSystem, MockMachine>(
+            @&self.sys, @&self.svcd, @asked.plan, staging.as_view(), NOW,
+        )
+        discard_tree(staging.as_view())
+        match done
+            Ok(_) => pass
+            Err(why) =>
+                eprint("{why.as_view()}\n")
+                unreachable("the request is carried out")
+        assert self.sys.confirm().is_ok(), "the clone boots next"
+        self.sys = self.sys.rebooted()
+        assert self.sys.settle().is_ok(), "its trial is over"
+        self.svcd = mock("other")
+        asked.facts.clone()
+
+    # Have the channel's index, when the clock says `clock`: "" or why not.
+    fn check_at(self: @&World, clock: u64) -> String
+        self.sys.taken = match self.repo.store.state()
+            Ok(state) => state
+            Err(why) => return why
+        match refresh<KernelSystem, FakeServer>(
+            @&self.sys, @&self.repo.fetcher, @self.repo.store, clock,
+        )
+            Ok(_) => string_new()
+            Err(why) => why
+
+    # The line of `update list` for package `name`.
+    [[test_helper]]
+    fn line_of(self: @&World, name: StrView) -> String
+        let channel: Channel = match refresh<KernelSystem, FakeServer>(
+            @&self.sys, @&self.repo.fetcher, @self.repo.store, NOW,
+        )
+            Ok(found) => found
+            Err(_) => unreachable("the index is taken")
+        let trust: Trust = match trust_of<KernelSystem>(@&self.sys)
+            Ok(t) => t
+            Err(_) => unreachable("the record reads")
+        let text: String = listing(@trust.installed, Some(@channel), "")
+        var lines: SplitIter = text.as_view().split('\n')
+        loop
+            match lines.next()
+                Some(line) =>
+                    if line.starts_with(name)
+                        return string_from(line)
+                None => return string_new()
+
+[[test]]
+fn test_an_install_by_name_fetches_that_package_only() -> i32
+    var w: World = world("by-name")
+    let all: [2]TestPackage = [program("one", 5), program("two", 5)]
+    w.offer(@all)
+    let facts: String = w.run("install one")
+    assert facts.as_view().contains("install one 1.0, release 5\nsigned by: ")
+    assert w.sys.text_at("/bin/one").eq("one of release 5")
+    assert w.sys.text_at("/bin/two").is_empty()
+    assert w.repo.fetcher.fetches("pkgs/one") == 1
+    assert w.repo.fetcher.fetches("pkgs/two") == 0, "nothing that was not named"
+    0
+
+[[test]]
+fn test_a_download_is_used_again() -> i32
+    var w: World = world("again")
+    let all: [1]TestPackage = [program("one", 5)]
+    w.offer(@all)
+    assert w.describe("install one", NOW).is_ok()
+    assert w.describe("install one", NOW).is_ok()
+    assert w.repo.fetcher.fetches("pkgs/one") == 1
+    assert w.repo.fetcher.fetches("repo.signed") == 2, "the index is asked for each time"
+    0
+
+[[test]]
+fn test_an_apply_takes_what_is_newer_and_leaves_a_local_build() -> i32
+    var w: World = world("apply")
+    let old: [3]TestPackage = [program("one", 5), program("two", 5), program("three", 5)]
+    w.offer(@old)
+    let _ = w.run("install one two")
+    # The user's own build of `three`, of another signer
+    let mine: TestPackage = program("three", 1)
+    mine.sign()
+    let archive: TestArchive = mine.archived()
+    var request: String = string_from("install ")
+    request.push_str(archive.path.as_view())
+    let _ = w.run(request.as_view())
+    let new: [4]TestPackage = [
+        program("one", 6), program("two", 5), program("three", 6), program("four", 6),
+    ]
+    w.offer(@new)
+    let facts: String = w.run("apply")
+    assert facts.as_view().contains("one-1.0"), "the prompt names it"
+    assert not facts.as_view().contains("three")
+    assert w.sys.text_at("/bin/one").eq("one of release 6")
+    assert w.sys.text_at("/bin/three").eq("three of release 1"), "a local build stays"
+    assert w.sys.text_at("/bin/four").is_empty(), "what is not installed is not added"
+    assert w.repo.fetcher.fetches("pkgs/two-5") == 1, "what is current is not fetched"
+    assert w.refusal("apply").as_view().contains("no newer package")
+    0
+
+[[test]]
+fn test_an_index_is_refused_once_it_has_expired() -> i32
+    var w: World = world("expired")
+    let none: Vec<TestPackage> = vec_new<TestPackage>()
+    w.offer(span_from_vec<TestPackage>(@none))
+    assert w.check_at(NOW + WEEK).as_view().contains("it expired at ")
+    assert w.check_at(NOW + WEEK - 1).is_empty(), "to the second"
+    0
+
+[[test]]
+fn test_an_index_older_than_one_that_was_seen_is_refused() -> i32
+    var w: World = world("older")
+    w.main.generation = 9
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty()
+    w.main.generation = 8
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).as_view().contains("generation 8 is older than 9")
+    assert w.refusal("apply").as_view().contains("generation 8 is older than 9")
+    w.main.generation = 9
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty(), "the same one again is no older"
+    0
+
+[[test]]
+fn test_a_new_cert_outranks_the_highest_generation() -> i32
+    var w: World = world("new-cert")
+    w.main.generation = 9223372036854775807
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty()
+    w.main.certify(2)
+    w.main.generation = 1
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty(), "the thief's last generation does not lock it"
+    w.main.certify(1)
+    w.main.generation = 9223372036854775807
+    w.main.publish(@&w.repo.fetcher)
+    assert not w.check_at(NOW).is_empty(), "the replaced cert is refused"
+    0
+
+[[test]]
+fn test_a_package_under_a_replaced_cert_is_refused() -> i32
+    var w: World = world("floor")
+    let all: [1]TestPackage = [program("one", 5)]
+    w.offer(@all)
+    w.main.certify(2)
+    w.main.publish(@&w.repo.fetcher)
+    assert w.refusal("install one").as_view().contains("release cert"), "before it is asked for"
+    w.offer(@all)
+    assert w.describe("install one", NOW).is_ok(), "signed again, it installs"
+    0
+
+[[test]]
+fn test_a_clock_set_back_makes_no_index_fresh() -> i32
+    var w: World = world_built_at("set-back", NOW)
+    w.main.created = NOW - WEEK
+    w.main.expires = NOW
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW - DAY).as_view().contains("it expired"), "before the image was built"
+    w.main.created = NOW + DAY
+    w.main.expires = NOW + WEEK
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty()
+    w.main.generation += 1
+    w.main.created = NOW
+    w.main.expires = NOW + DAY
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).as_view().contains("it expired"), "before the newest index was made"
+    0
+
+[[test]]
+fn test_a_clock_still_at_zero_takes_a_fresh_index() -> i32
+    var w: World = world("no-clock")
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(0).is_empty()
+    0
+
+[[test]]
+fn test_an_index_of_another_channel_is_refused() -> i32
+    var w: World = world("wrong-channel")
+    w.main.name = string_from("indium-1.0")
+    let signed: Vec<u8> = w.main.signed()
+    w.repo.fetcher.put(
+        "https://pkgs.test/indium/main/repo.signed", span_from_vec<u8>(@signed),
+    )
+    assert w.check_at(NOW).as_view().contains("it is the index of indium-1.0")
+    0
+
+[[test]]
+fn test_an_index_no_root_vouches_for_is_refused() -> i32
+    var w: World = world("stranger")
+    let stranger: TestChannel = channel_of("main", 60)
+    stranger.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).as_view().contains("root"), "nobody trusts its root"
+    0
+
+[[test]]
+fn test_a_developers_root_cannot_speak_for_the_main_channel() -> i32
+    var w: World = world("local-root")
+    let mine: TestChannel = channel_of("main", LOCAL_SEED)
+    mine.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).as_view().contains("can't sign for the channel main")
+    0
+
+[[test]]
+fn test_bytes_the_index_does_not_name_are_refused() -> i32
+    var w: World = world("swapped")
+    let all: [1]TestPackage = [program("one", 5)]
+    w.offer(@all)
+    let other: TestPackage = program("one", 4)
+    w.main.sign(@other)
+    let old: Vec<u8> = archive_bytes(@other)
+    w.repo.fetcher.put("https://pkgs.test/indium/main/pkgs/one-5", span_from_vec<u8>(@old))
+    assert w.refusal("install one").as_view().contains("other bytes than its index names")
+    0
+
+[[test]]
+fn test_an_archive_of_another_release_than_listed_is_refused() -> i32
+    var w: World = world("mislisted")
+    let old: TestPackage = program("one", 4)
+    w.main.sign(@old)
+    let bytes: Vec<u8> = archive_bytes(@old)
+    w.main.list(@program("one", 5), span_from_vec<u8>(@bytes))
+    w.main.publish(@&w.repo.fetcher)
+    w.repo.fetcher.put("https://pkgs.test/indium/main/pkgs/one-5", span_from_vec<u8>(@bytes))
+    assert w.refusal("install one").as_view().contains("its archive holds another release")
+    0
+
+[[test]]
+fn test_an_archive_of_another_signer_than_the_channels_is_refused() -> i32
+    var w: World = world("other-signer")
+    let p: TestPackage = program("one", 5)
+    p.sign()                        # under the DEV root, which is trusted too
+    let bytes: Vec<u8> = archive_bytes(@p)
+    w.main.list(@p, span_from_vec<u8>(@bytes))
+    w.main.publish(@&w.repo.fetcher)
+    w.repo.fetcher.put("https://pkgs.test/indium/main/pkgs/one-5", span_from_vec<u8>(@bytes))
+    assert w.refusal("install one").as_view().contains("has another signer than the channel")
+    0
+
+[[test]]
+fn test_a_name_the_channel_has_not_is_refused() -> i32
+    var w: World = world("absent")
+    w.main.publish(@&w.repo.fetcher)
+    assert w.refusal("install one").as_view().contains("the channel has no such package")
+    0
+
+[[test]]
+fn test_a_change_that_waits_for_the_boot_stops_a_download() -> i32
+    var w: World = world("settled")
+    let all: [1]TestPackage = [program("one", 5)]
+    w.offer(@all)
+    w.svcd.settled = true
+    assert w.refusal("install one").as_view().contains("restart the machine first")
+    assert w.repo.fetcher.asked.is_empty()
+    0
+
+[[test]]
+fn test_following_another_channel_is_approved_and_starts_with_the_next_boot() -> i32
+    var w: World = world("follow")
+    let facts: String = w.run("follow https://other.test/pkgs indium-1.0")
+    assert facts.as_view().contains("https://other.test/pkgs")
+    assert facts.as_view().contains("indium-1.0")
+    assert w.sys.text_at(REPO_CONFIG_PATH).as_view().contains("https://other.test/pkgs")
+    assert w.repo.fetcher.asked.is_empty(), "nothing is fetched from there before that"
+    0
+
+[[test]]
+fn test_a_state_that_does_not_read_refuses_every_index() -> i32
+    var w: World = world("bad-state")
+    w.main.publish(@&w.repo.fetcher)
+    assert w.check_at(NOW).is_empty()
+    let path: String = path_join(w.repo.fetcher.dir.as_view(), "channel.toml")
+    assert write_file(path.as_view(), "[[seen]]\nchannel = 3\n").is_ok()
+    assert w.check_at(NOW).as_view().contains("its `channel` is not one")
+    0
+
+[[test]]
+fn test_a_listing_says_where_each_package_stands() -> i32
+    var w: World = world("listing")
+    let old: [3]TestPackage = [program("one", 5), program("two", 5), program("gone", 5)]
+    w.offer(@old)
+    let _ = w.run("install one two gone")
+    let mine: TestPackage = program("mine", 1)
+    mine.sign()
+    let archive: TestArchive = mine.archived()
+    var request: String = string_from("install ")
+    request.push_str(archive.path.as_view())
+    let _ = w.run(request.as_view())
+    let new: [3]TestPackage = [program("one", 6), program("two", 5), program("mine", 9)]
+    w.offer(@new)
+    w.main.listed.push_str("[[withdrawn]]\nname = \"two\"\nversion = \"1.0\"\n")
+    w.main.listed.push_str("reason = \"it leaks\"\n")
+    w.main.publish(@&w.repo.fetcher)
+    assert w.line_of("one").eq("one 1.0  newer: 1.0")
+    assert w.line_of("two").eq("two 1.0  WITHDRAWN: it leaks  current")
+    assert w.line_of("gone").eq("gone 1.0  not in the channel")
+    assert w.line_of("mine").eq("mine 1.0  held, signed by another key; the channel has 1.0")
+    0
+
+[[test]]
+fn test_a_listing_without_an_index_says_why() -> i32
+    let none: Installed = installed_new()
+    let text: String = listing(@none, None, "the last check failed: \x1b[31mred")
+    assert text.as_view().starts_with("the last check failed: ")
+    assert not text.as_view().contains("\x1b"), "nothing of the network's reaches a terminal"
+    assert text.as_view().ends_with("\nno package is installed\n")
+    0
+[[test]]
+fn test_a_channel_is_signed_by_its_own_key() -> i32
+    let main: Signer = Signer.MainChannel
+    let release: Signer = Signer.Release
+    let local: Signer = Signer.Local(string_from("ab"))
+    let dev: Signer = Signer.Development
+    assert may_sign("main", @main)
+    assert not may_sign("main", @release), "a release key is not the main channel's"
+    assert not may_sign("main", @local)
+    assert may_sign("indium-1.0", @release)
+    assert not may_sign("indium-1.0", @main)
+    assert not may_sign("indium-1.0", @local)
+    assert may_sign("mine", @local)
+    assert not may_sign("mine", @main)
+    assert may_sign("main", @dev), "a development image trusts it for anything"
+    0

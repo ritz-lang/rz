@@ -1,0 +1,152 @@
+# channel_store: what `updated` keeps of the package repository in its own
+# state directory (projects/indium/docs/PACKAGES.md section 4.3): the
+# downloads, each named by its SHA-256, and which indexes it took
+# (src/repo_state.ritz).
+#
+# The downloads are in a directory of their own, CACHE_NAME, where the process
+# that fetches them may write and nowhere else does. So what is in there is
+# whatever that process made of the network's bytes, a link or a FIFO
+# included: a name in it is opened without following a link, and no file
+# counts until its bytes have the SHA-256 that was asked for.
+#
+# test/test_channel_store.ritz runs it on the host.
+
+import ritzlib.confined { ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.fs {
+    list_dir, mkdir_all_mode, mode_is_file, path_exists, path_join, read_file_capped, rename,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
+import pkg_install { PackageDir, confine_errno }
+import repo_index { Listed, RepoIndex }
+import repo_state { MAX_STATE_BYTES, RepoState, parse_repo_state, repo_state_new }
+
+# The downloads' directory, in the state directory.
+pub const CACHE_NAME: StrView = "cache"
+const STATE_NAME: StrView = "channel.toml"
+const DIR_MODE: i32 = 448               # 0700
+const READ_PIECE: i64 = 65536
+
+pub struct ChannelStore
+    storage: String             # a directory that is there when a disk is
+    dir: String                 # the state directory, on that disk
+
+pub fn channel_store(storage: StrView, dir: StrView) -> ChannelStore
+    ChannelStore { storage: string_from(storage), dir: string_from(dir) }
+
+impl ChannelStore
+    fn cache(self: @ChannelStore) -> String
+        path_join(self.dir.as_view(), CACHE_NAME)
+
+    # Make the directories there have to be. NoDev when there is no disk: what
+    # is remembered has to outlast the boot.
+    pub fn prepare(self: @ChannelStore) -> Result<(), Errno>
+        if not path_exists(self.storage.as_view())
+            return Err(Errno.NoDev)
+        mkdir_all_mode(self.cache().as_view(), DIR_MODE)
+
+    # Where the download `name` is.
+    pub fn path_of(self: @ChannelStore, name: StrView) -> String
+        path_join(self.cache().as_view(), name)
+
+    # The bytes of the download `name`, at most `max`.
+    pub fn read(self: @ChannelStore, name: StrView, max: i64) -> Result<String, Errno>
+        let dir: PackageDir = PackageDir.open(self.cache().as_view())?
+        match dir.read(name, max)
+            Ok(bytes) => Ok(bytes)
+            Err(e) => Err(confine_errno(e))
+
+    # Whether the archive of `package` is here, whole.
+    pub fn holds(self: @ChannelStore, package: @Listed) -> Result<bool, Errno>
+        let name: String = cache_name(package)
+        let digest: [32]u8 = match self.digest_of(name.as_view(), package.size)
+            Ok(found) => found
+            Err(e) =>
+                match e
+                    NoEnt | FBig | Inval | Loop => return Ok(false)
+                    _ => return Err(e)
+        let got: [u8] = @digest
+        let want: [u8] = @package.digest
+        Ok(got.eq(@want))
+
+    # The SHA-256 of the download `name`: Inval for what is no regular file of
+    # `size` bytes, Loop for a link.
+    fn digest_of(self: @ChannelStore, name: StrView, size: i64) -> Result<[32]u8, Errno>
+        let root: ConfinedRoot = confined_root_open(self.cache().as_view())?
+        # O_NONBLOCK: opening a FIFO nobody writes to returns at once
+        var file: Fd = match root.open_file(name, O_RDONLY | O_NONBLOCK)
+            Ok(opened) => opened
+            Err(e) => return Err(confine_errno(e))
+        defer file.close_quiet()
+        let st: Stat = file.stat()?
+        if not mode_is_file(st.type_mode()) or st.byte_size() != size
+            return Err(Errno.Inval)
+        var hash: Sha256 = Sha256.new()
+        var piece: Vec<u8> = vec_zeroed<u8>(READ_PIECE)
+        var left: i64 = size
+        loop
+            let n: i64 = file.read(piece[0..READ_PIECE])?
+            if n == 0
+                break
+            # It may have grown since the stat
+            left -= n
+            if left < 0
+                return Err(Errno.Inval)
+            hash.update(piece[0..n])
+        Ok(hash.finish())
+
+    # Remove every download but those of the packages `index` has.
+    pub fn prune(self: @ChannelStore, index: @RepoIndex) -> Result<(), Errno>
+        var named: Vec<String> = vec_new<String>()
+        for i in 0..index.packages.len()
+            named.push(cache_name(@index.packages[i]))
+        var wanted: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+        for i in 0..named.len()
+            wanted.insert(named[i].as_view(), true)
+        let root: ConfinedRoot = confined_root_open(self.cache().as_view())?
+        for name in list_dir(self.cache().as_view())?
+            if wanted.contains(name.as_view())
+                continue
+            if root.remove(name.as_view()).is_ok()
+                continue
+            match root.remove_dir_all(name.as_view())
+                Ok(_) => pass
+                Err(e) => return Err(confine_errno(e))
+        Ok(())
+
+    # Which indexes were taken; one line saying why that is not known.
+    pub fn state(self: @ChannelStore) -> Result<RepoState, String>
+        let path: String = path_join(self.dir.as_view(), STATE_NAME)
+        var why: String = string_new()
+        match read_file_capped(path.as_view(), MAX_STATE_BYTES)
+            Ok(text) =>
+                match parse_repo_state(text.as_view())
+                    Ok(state) => return Ok(state)
+                    Err(e) => format_into(@&why, "{path.as_view()}: {e.describe().as_view()}")
+            Err(e) =>
+                match e
+                    NoEnt => return Ok(repo_state_new())
+                    _ => format_into(@&why, "{path.as_view()} could not be read ({e.name()})")
+        Err(why)
+
+    # Keep `state` in place of the one before, whole or not at all.
+    pub fn keep(self: @ChannelStore, state: @RepoState) -> Result<(), Errno>
+        let path: String = path_join(self.dir.as_view(), STATE_NAME)
+        var partial: String = path.clone()
+        partial.push_str(".new")
+        write_file(partial.as_view(), state.text().as_view())?
+        rename(partial.as_view(), path.as_view())
+
+# The name of the download that is the archive of `package`.
+pub fn cache_name(package: @Listed) -> String
+    hex_encode(@package.digest)

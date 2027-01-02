@@ -1,0 +1,218 @@
+# Host tests for which repository indexes a machine takes
+# (src/repo_state.ritz): none older than one it took, whatever the server or
+# the clock says.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import pkg_chain { ReleaseCert }
+import pkg_installed { Installed, installed_new }
+import repo_index { Listed, RepoIndex, Withdrawn }
+import repo_state {
+    IndexRefusal, RepoState, built_at, moment, parse_repo_state, repo_state_new,
+}
+
+const DAY: u64 = 86400
+# When the tests' indexes are made, and their certs' windows.
+const NOW: u64 = 1800000000
+const FROM: u64 = 1790000000
+const UNTIL: u64 = 1900000000
+const ROOT: [32]u8 = [7; 32]
+const OTHER_ROOT: [32]u8 = [9; 32]
+
+fn cert(sequence: u64) -> ReleaseCert
+    ReleaseCert {
+        flags: 0, sequence: sequence, not_before: FROM, not_after: UNTIL, root_key: ROOT,
+        release_key: [0; 32],
+    }
+
+fn index_of(channel: StrView, generation: i64, created: u64) -> RepoIndex
+    RepoIndex {
+        channel: string_from(channel), generation: generation, created: created,
+        expires: created + 7 * DAY, packages: vec_new<Listed>(), withdrawn: vec_new<Withdrawn>(),
+    }
+
+# `state.take` of `index` under cert `sequence`.
+fn taken(
+    state: @&RepoState, channel: StrView, index: @RepoIndex, sequence: u64, now_s: u64,
+) -> Result<(), IndexRefusal>
+    let signer: ReleaseCert = cert(sequence)
+    state.take(channel, index, @signer, now_s)
+
+[[test_helper]]
+fn take(state: @&RepoState, generation: i64, sequence: u64, created: u64)
+    let index: RepoIndex = index_of("main", generation, created)
+    match taken(state, "main", @index, sequence, created)
+        Ok(_) => pass
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the index is taken"
+
+# Why the index is refused at `now_s`.
+[[test_helper]]
+fn refusal(state: @&RepoState, generation: i64, sequence: u64, created: u64, now_s: u64) -> String
+    let index: RepoIndex = index_of("main", generation, created)
+    let before: String = state.text()
+    match taken(state, "main", @index, sequence, now_s)
+        Ok(_) =>
+            assert false, "the index is refused"
+            string_new()
+        Err(e) =>
+            assert state.text().eq(before.as_view()), "the state is as it was"
+            e.describe()
+
+[[test]]
+fn test_a_generation_never_falls() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 7, 3, NOW)
+    take(@&state, 7, 3, NOW)
+    take(@&state, 8, 3, NOW)
+    assert refusal(@&state, 7, 3, NOW, NOW).contains("generation 7 is older than 8")
+    0
+
+[[test]]
+fn test_an_expired_index_is_refused() -> i32
+    var state: RepoState = repo_state_new()
+    let why: String = refusal(@&state, 7, 3, NOW, NOW + 7 * DAY)
+    assert why.contains("expired at 2027-01-22 08:00 UTC"), "it says when"
+    let index: RepoIndex = index_of("main", 7, NOW)
+    assert taken(@&state, "main", @index, 3, NOW + 7 * DAY - 1).is_ok(), "until that second"
+    0
+
+[[test]]
+fn test_another_channels_index_is_refused() -> i32
+    var state: RepoState = repo_state_new()
+    let index: RepoIndex = index_of("indium-1.0", 7, NOW)
+    match taken(@&state, "main", @index, 3, NOW)
+        Ok(_) =>
+            assert false, "it is another channel's"
+        Err(e) =>
+            assert e.describe().eq("it is the index of indium-1.0")
+    0
+
+[[test]]
+fn test_a_new_cert_passes_the_highest_generation_there_is() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 0x7fffffffffffffff, 3, NOW)
+    take(@&state, 9, 4, NOW)
+    let why: String = refusal(@&state, 0x7fffffffffffffff, 3, NOW, NOW)
+    assert why.contains("release cert 3 is older than 4")
+    0
+
+[[test]]
+fn test_each_channel_has_an_order_of_its_own() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 900, 3, NOW)
+    let other: RepoIndex = index_of("indium-1.0", 1, NOW)
+    assert taken(@&state, "indium-1.0", @other, 3, NOW).is_ok()
+    var elsewhere: ReleaseCert = cert(1)
+    elsewhere.root_key = OTHER_ROOT
+    let same_name: RepoIndex = index_of("main", 1, NOW)
+    assert state.take("main", @same_name, @elsewhere, NOW).is_ok(), "another root's `main`"
+    assert refusal(@&state, 899, 3, NOW, NOW).contains("older"), "the first is as it was"
+    0
+
+[[test]]
+fn test_a_clock_set_back_does_not_bring_an_old_index_back() -> i32
+    var state: RepoState = repo_state_new()
+    let built: u64 = NOW - 90 * DAY
+    assert state.time_at(0, built, None) == built, "never before the image was made"
+    assert state.time_at(NOW, built, None) == NOW, "a clock that is later is believed"
+    take(@&state, 7, 3, NOW)
+    assert state.time_at(NOW - 30 * DAY, built, None) == NOW, "nor before the newest index"
+    let same: ReleaseCert = cert(3)
+    let now_s: u64 = state.time_at(NOW - 30 * DAY, built, Some(@same))
+    assert refusal(@&state, 8, 3, NOW - 8 * DAY, now_s).contains("expired"), "made before that one"
+    0
+
+[[test]]
+fn test_a_date_a_stolen_key_gave_ends_with_its_cert() -> i32
+    var state: RepoState = repo_state_new()
+    let far: u64 = UNTIL - 1
+    take(@&state, 50, 3, far)
+    let same: ReleaseCert = cert(3)
+    let next: ReleaseCert = cert(4)
+    assert state.time_at(NOW, 0, Some(@same)) == far, "under the same cert it holds"
+    assert state.time_at(NOW, 0, Some(@next)) == NOW, "under the next it does not"
+    take(@&state, 51, 4, NOW)
+    assert state.time_at(NOW, 0, None) == NOW, "and then it is gone"
+    0
+
+[[test]]
+fn test_an_index_made_outside_its_certs_window_is_refused() -> i32
+    var state: RepoState = repo_state_new()
+    assert refusal(@&state, 7, 3, UNTIL, NOW).contains("its cert was not valid")
+    assert refusal(@&state, 7, 3, FROM - 1, NOW).contains("its cert was not valid")
+    0
+
+[[test]]
+fn test_a_cert_sequence_too_large_to_keep_is_refused() -> i32
+    var state: RepoState = repo_state_new()
+    assert refusal(@&state, 7, 0x8000000000000000, NOW, NOW).contains("is too large")
+    0
+
+[[test]]
+fn test_a_newer_cert_raises_the_floor() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 7, 5, NOW)
+    var record: Installed = installed_new()
+    record.raise_floor(@OTHER_ROOT, 9)
+    state.raise_floors(@&record)
+    assert record.cert_floor(@ROOT) == 5
+    assert record.cert_floor(@OTHER_ROOT) == 9, "another root's is as it was"
+    record.raise_floor(@ROOT, 4)
+    assert record.cert_floor(@ROOT) == 5, "a floor never falls"
+    0
+
+[[test]]
+fn test_a_state_reads_back() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 7, 3, NOW)
+    let text: String = state.text()
+    match parse_repo_state(text.as_view())
+        Ok(same) =>
+            var again: RepoState = same
+            assert again.text().eq(text.as_view())
+            assert refusal(@&again, 6, 3, NOW, NOW).contains("older")
+        Err(_) =>
+            assert false, "it parses"
+    assert parse_repo_state("").is_ok(), "a machine that took no index"
+    0
+
+[[test_helper]]
+fn malformed(text: StrView) -> String
+    match parse_repo_state(text)
+        Ok(_) =>
+            assert false, "the state is refused"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_state_that_is_not_whole_is_refused() -> i32
+    var state: RepoState = repo_state_new()
+    take(@&state, 7, 3, NOW)
+    let text: String = state.text()
+    var twice: String = state.text()
+    twice.push_str(text.as_view())
+    assert malformed(twice.as_view()).eq("its `root` is not one"), "one entry for each root"
+    assert malformed("[[seen]]\n").eq("its `channel` is not one")
+    assert malformed("seen = 3\n").eq("its `seen` is not one"), "not a state with nothing in it"
+    assert malformed("seen = [").starts_with("not TOML")
+    let end: i64 = text.as_view().find("generation")
+    assert malformed(text.as_view().take(end)).eq("its `generation` is not one")
+    0
+
+[[test]]
+fn test_an_image_says_when_it_was_built() -> i32
+    assert built_at("NAME=\"Indium\"\nBUILD_TIME=1798000000\nX=1\n") == 1798000000
+    assert built_at("NAME=\"Indium\"\n") == 0, "it does not say"
+    assert built_at("BUILD_TIME=-5\n") == 0
+    assert built_at("BUILD_TIME=soon\n") == 0
+    0
+
+[[test]]
+fn test_a_moment_is_written_in_utc() -> i32
+    assert moment(1800000000).eq("2027-01-15 08:00 UTC")
+    0

@@ -4,7 +4,6 @@
 # whole or not at all, in its services too, and no second one before the
 # reboot.
 
-import ritzlib.config { ConfigLayer }
 import ritzlib.errno { Errno }
 import ritzlib.fs { discard_file, discard_tree, read_file }
 import ritzlib.gvec { Vec, vec_new }
@@ -12,145 +11,21 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
-import ritzlib.strview { SplitIter, StrView }
+import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 import cryptosec.ed25519 { Ed25519SecretKey }
 import local_root { local_root_in }
 import pkg_chain { make_root }
 import pkg_index { FileMode }
 import pkg_install { SystemTree }
-import svc_manifest { Manifest, parse_manifest }
-import svc_abi.svc_rehearse { Action, Request }
-import update_apply { Described, apply, describe, recover }
-import update_ask { Ask, parse_ask }
-import update_swap { Machine }
+import update_apply { Described, Repository, apply, describe, recover }
+import update_ask { Ask, Wanted, parse_ask }
 import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.mock_svcd { MockMachine, mock }
 import test.support.packages {
     NOW, TestArchive, TestPackage, archive_of, key_fixture, package_new,
 }
-
-const LOOKS_IN_A_WINDOW: i64 = 3
-
-# svcd as `updated` meets it: what it was asked, in order, and the builds.
-struct MockMachine
-    services: Vec<String>       # each `name`, or `name` and a line of its manifest
-    log: String
-    refused: StrView            # the service whose swap svcd refuses
-    crashing: StrView           # the one whose new build fails in its window
-    stillborn: StrView          # the one svcd puts back before it is asked again
-    unheard: StrView            # the one whose swap is made and its answer lost
-    down: StrView               # the one that is not up
-    overridden: StrView         # the one this machine has a manifest of its own for
-    deaf: i64                   # how many requests svcd does not answer from now on
-    notes: String
-    swapped: Vec<String>        # the services on their new build
-    looks: i64
-    settled: bool
-    confirm_error: Option<Errno>
-    no_earlier: bool
-
-# svcd running `services`, split by `;`.
-fn mock(services: StrView) -> MockMachine
-    var all: Vec<String> = vec_new<String>()
-    var each: SplitIter = services.split(';')
-    loop
-        match each.next()
-            Some(line) => all.push(string_from(line.trim()))
-            None => break
-    MockMachine {
-        services: all, log: string_new(), refused: "", crashing: "", stillborn: "", unheard: "",
-        down: "", overridden: "", deaf: 0, notes: string_new(),
-        swapped: vec_new<String>(), looks: 0, settled: false, confirm_error: None,
-        no_earlier: false,
-    }
-
-impl MockMachine
-    fn place(self: @MockMachine, service: StrView) -> Option<i64>
-        for i in 0..self.swapped.len()
-            if self.swapped[i].eq(service)
-                return Some(i)
-        None
-
-    fn drop_new(self: @&MockMachine, service: StrView)
-        match self.place(service)
-            Some(i) =>
-                let _ = self.swapped.remove(i)
-            None => pass
-
-impl Machine for MockMachine
-    fn manifests(self: @&MockMachine) -> Result<Vec<Manifest>, Errno>
-        var all: Vec<Manifest> = vec_new<Manifest>()
-        for i in 0..self.services.len()
-            let line: StrView = self.services[i].as_view()
-            let end: i64 = line.find_byte(' ')
-            let name: StrView = line.take(end)
-            var text: String = string_new()
-            format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n{line.skip(end)}\n")
-            all.push(parse_manifest(text.as_view(), ConfigLayer.Image).unwrap())
-        Ok(all)
-
-    fn is_overridden(self: @&MockMachine, service: StrView) -> bool
-        service.eq(self.overridden)
-
-    fn note(self: @&MockMachine, notes: StrView) -> Result<(), Errno>
-        self.notes = string_from(notes)
-        Ok(())
-
-    fn noted(self: @&MockMachine) -> String
-        self.notes.clone()
-
-    fn ask(self: @&MockMachine, request: Request) -> Result<String, String>
-        let service: StrView = request.service_name().unwrap_or("")
-        if self.deaf > 0
-            self.deaf -= 1
-            return Err(string_from("no answer"))
-        match request.action
-            Swap(_) =>
-                if service.eq(self.refused)
-                    return Err(string_from("refused: no"))
-                format_into(@&self.log, "swap {service}, ")
-                self.looks = 0
-                if service.eq(self.stillborn)
-                    return Ok(string_new())
-                self.swapped.push(string_from(service))
-                if service.eq(self.unheard)
-                    return Err(string_from("no answer"))
-                Ok(string_new())
-            Rollback =>
-                format_into(@&self.log, "back {service}, ")
-                self.drop_new(service)
-                Ok(string_new())
-            Status =>
-                self.looks += 1
-                if self.looks > LOOKS_IN_A_WINDOW and service.eq(self.crashing)
-                    self.drop_new(service)
-                let build: StrView = if self.place(service).is_some() then "new" else "old"
-                let watched: bool = self.looks <= LOOKS_IN_A_WINDOW
-                var line: String = string_new()
-                let state: StrView = if service.eq(self.down) then "inactive" else "ready"
-                format_into(@&line, "state = \"{state}\"\nprogram = \"{build}\"\nwatched = {watched}\n")
-                Ok(line)
-            _ => Err(string_from("not asked for"))
-
-    fn pause(self: @&MockMachine)
-        pass
-
-    fn is_settled(self: @&MockMachine) -> bool
-        self.settled
-
-    fn confirm(self: @&MockMachine) -> Result<(), Errno>
-        match self.confirm_error
-            Some(e) => return Err(e)
-            None => pass
-        self.log.push_str("confirm")
-        self.settled = true
-        Ok(())
-
-    fn roll_back(self: @&MockMachine) -> Result<(), Errno>
-        if self.no_earlier
-            return Err(Errno.NoEnt)
-        self.log.push_str("rollback")
-        Ok(())
+import test.support.repository { FakeServer, repository }
 
 # A machine that trusts the DEV root and has two programs no package put
 # there.
@@ -182,13 +57,20 @@ fn confirmed(sys: @&KernelSystem) -> KernelSystem
     next
 
 fn install_of(archive: @TestArchive) -> Ask
-    var paths: Vec<String> = vec_new<String>()
-    paths.push(archive.path.clone())
+    var paths: Vec<Wanted> = vec_new<Wanted>()
+    paths.push(Wanted.File(archive.path.clone()))
     Ask.Install(paths)
+
+# `describe` on a machine that follows no channel.
+fn asked_of(
+    sys: @&KernelSystem, svcd: @&MockMachine, ask: @Ask,
+) -> Result<Described, String>
+    var none: Repository<FakeServer> = repository("apply")
+    describe<KernelSystem, MockMachine, FakeServer>(sys, svcd, @&none, ask, NOW)
 
 [[test_helper]]
 fn described(sys: @&KernelSystem, svcd: @&MockMachine, ask: Ask) -> Described
-    match describe<KernelSystem, MockMachine>(sys, svcd, @ask, NOW)
+    match asked_of(sys, svcd, @ask)
         Ok(found) => found
         Err(why) =>
             eprint("{why.as_view()}\n")
@@ -341,9 +223,9 @@ fn test_a_service_in_two_packages_waits_for_the_boot() -> i32
     q.add("/etc/services/one.toml", "name = \"one\"\nexec = \"/bin/one\"\n", FileMode.Data)
     q.sign()
     let manifests: TestArchive = q.archived()
-    var paths: Vec<String> = vec_new<String>()
-    paths.push(programs.path.clone())
-    paths.push(manifests.path.clone())
+    var paths: Vec<Wanted> = vec_new<Wanted>()
+    paths.push(Wanted.File(programs.path.clone()))
+    paths.push(Wanted.File(manifests.path.clone()))
     let asked: Described = described(@&sys, @&svcd, Ask.Install(paths))
     let staging: String = sandbox_path("staging", "split")
     assert apply<KernelSystem, MockMachine>(
@@ -356,7 +238,7 @@ fn test_a_service_in_two_packages_waits_for_the_boot() -> i32
 # Why `ask` is refused before anybody is prompted.
 [[test_helper]]
 fn undescribed(sys: @&KernelSystem, svcd: @&MockMachine, ask: Ask) -> String
-    match describe<KernelSystem, MockMachine>(sys, svcd, @ask, NOW)
+    match asked_of(sys, svcd, @ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
             string_new()
@@ -395,9 +277,9 @@ fn test_two_packages_of_one_name_are_refused() -> i32
     let first: TestArchive = p.archived()
     let bytes: String = read_file(first.path.as_view()).unwrap()
     let second: TestArchive = archive_of("again", bytes.as_view().as_bytes())
-    var paths: Vec<String> = vec_new<String>()
-    paths.push(first.path.clone())
-    paths.push(second.path.clone())
+    var paths: Vec<Wanted> = vec_new<Wanted>()
+    paths.push(Wanted.File(first.path.clone()))
+    paths.push(Wanted.File(second.path.clone()))
     let why: String = undescribed(@&sys, @&svcd, Ask.Install(paths))
     assert why.as_view().ends_with(": another package of the request has its name")
     0
@@ -423,7 +305,7 @@ fn test_a_second_install_waits_for_the_reboot() -> i32
     let approved: Described = described(@&sys, @&svcd, install_of(@archive))
     svcd.settled = true
     let want: StrView = "an update waits for the next boot: restart the machine first"
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    match asked_of(@&sys, @&svcd, @ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
@@ -647,7 +529,7 @@ fn test_an_uninstall_that_leaves_a_service_no_program_is_refused() -> i32
     svcd.services.push(string_from("one"))
     let ask: Ask = uninstall_both()
     let want: StrView = "service one stays and would have no /bin/one to run"
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    match asked_of(@&sys, @&svcd, @ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
@@ -668,7 +550,7 @@ fn test_an_uninstall_does_not_strand_an_overridden_service() -> i32
     var svcd: MockMachine = mock("one")
     svcd.overridden = "one"
     let ask: Ask = Ask.Uninstall(string_from("whole"))
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    match asked_of(@&sys, @&svcd, @ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
@@ -685,7 +567,7 @@ fn uninstall_of_one_beside(line: StrView) -> Result<Described, String>
     format_into(@&services, "one; other {line}")
     var svcd: MockMachine = mock(services.as_view())
     let ask: Ask = Ask.Uninstall(string_from("whole"))
-    describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    asked_of(@&sys, @&svcd, @ask)
 
 # svcd never starts a service that requires, or is after, one with no
 # manifest, so this boot would fall back too.
@@ -781,7 +663,7 @@ fn test_an_uninstall_of_what_is_not_installed_raises_no_prompt() -> i32
     var sys: KernelSystem = machine()
     var svcd: MockMachine = mock("other")
     let ask: Ask = uninstall_both()
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    match asked_of(@&sys, @&svcd, @ask)
         Ok(_) =>
             assert false, "there is nothing to approve"
         Err(why) =>
@@ -796,7 +678,7 @@ fn test_an_uninstall_waits_for_the_reboot() -> i32
     svcd.settled = true
     let ask: Ask = uninstall_both()
     let want: StrView = "an update waits for the next boot: restart the machine first"
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+    match asked_of(@&sys, @&svcd, @ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
@@ -845,7 +727,7 @@ fn waits_for_the_boot(sys: @&KernelSystem, svcd: @&MockMachine, ask: @Ask)
     let approved: Described = described(sys, svcd, copy_of(ask))
     svcd.settled = true
     let want: StrView = "an update waits for the next boot: restart the machine first"
-    match describe<KernelSystem, MockMachine>(sys, svcd, ask, NOW)
+    match asked_of(sys, svcd, ask)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
@@ -883,7 +765,7 @@ fn test_untrust_takes_a_trusted_key_away_with_the_next_boot() -> i32
     let record: Vec<u8> = root_of(3)
     let print: String = local_root_in(span_from_vec<u8>(@record)).unwrap().fingerprint()
     let untrust: Ask = Ask.Untrust(print)
-    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @untrust, NOW)
+    match asked_of(@&sys, @&svcd, @untrust)
         Ok(_) =>
             assert false, "it was never trusted"
         Err(why) =>

@@ -339,6 +339,11 @@ This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
 namespace, a channel or a resolver lets the service narrow a copy for what it
 starts.
 
+A namespace's `path` may be one directory: the service then has that subtree
+and nothing beside it. It can list the directories on the way down, and sees in
+each only the next one. svcd cuts it from the mount it is in, so that a
+session that has the directory keeps it.
+
 A `connect` cap may name rights too: words the service it names defines,
 which its server reads in the grant word (§6.2). §21.3 lists
 `svcd.admin`'s. svcd's own names can't be in `serves`.
@@ -385,11 +390,13 @@ The rules:
 | resolvd | NAMESPACE `/` (read), for `/etc/resolve.toml` and the hosts file it names; RESOLVER (`serve`); serves `resolver` | `after = ["netd"]`, `health_ms = 5000`. Ready once it holds its name, netd or not: a machine with no NIC still has its hosts file |
 | wifid | WIFI (read, write, assign) | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
-| updated | NAMESPACE `/` (read, write, create, delete, list); DATASET (write, boot): it stages a clone of the system and confirms it; connects to `svcd.admin` (`swap`, `view`); serves `updated` and `updated.approve` | §11. `start = "demand"`: the first request starts it, and it then stays. It has no `idle_ms`, as it answers nothing while an install runs |
+| updated | NAMESPACE `/` (read, write, create, delete, list); DATASET (write, boot): it stages a clone of the system and confirms it; connects to `svcd.admin` (`swap`, `view`) and `updated.fetch`; serves `updated`, `updated.approve` and `updated.check` | §11. `start = "demand"`: the first request starts it, and it then stays. It has no `idle_ms`, as it answers nothing while an install runs |
+| updatefetch | NAMESPACE `/var/lib/updated/cache` (read, write, create, delete, list), and `/etc/ssl` and its two overrides (read); RESOLVER (read); serves `updated.fetch` | §11.4. `start = "demand"` |
+| update-check | NAMESPACE `/etc/packages` (read); connects to `updated.check` | a one-shot: a minute after the boot and every six hours (§19.2) |
 | sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
-The manifests of netd, resolvd, wifid and updated are
+The manifests of netd, resolvd, wifid, updated, updatefetch and update-check are
 `projects/indium/services/`. They are the image's `/etc/services`, which svcd
 runs beside every mode people work in.
 
@@ -996,8 +1003,12 @@ It applies nothing on its own.
 `update.ritz`; the messages are `update_ask.ritz`'s). It installs `.rzpkg` files
 the user names, uninstalls a package by name, rolls the system back, and trusts
 or stops trusting a developer's root (`local_root.ritz`;
-[PACKAGES.md](../../indium/docs/PACKAGES.md) section 3.2). Checking for and downloading
-packages is not built.
+[PACKAGES.md](../../indium/docs/PACKAGES.md) section 3.2). It checks the channel of
+the package repository this machine follows, downloads from it what a request
+names, and can be had to follow another (PACKAGES.md section 4.3): the rules are
+`update_channel.ritz` and `repo_state.ritz`, the downloads §11.4's. The check is a
+one-shot with a timer, `update-check`, that connects to `updated.check`; whoever
+may do that can have the index fetched and nothing more.
 
 ### 11.2 Applying goes through the trusted prompt
 
@@ -1049,11 +1060,38 @@ scope set to that service.
 An opt-in policy for unattended security updates that add no capability
 was considered and not adopted.
 
+### 11.4 The fetcher
+
+`updated` can write the next system, so it must not be what reads the network.
+`updatefetch` (`harland/updatefetch`) is: it serves `updated.fetch`, one client
+at a time, and its manifest gives it the download directory, the trusted
+certificates and the resolver. It starts on demand.
+
+The messages are `svc_abi/src/update_fetch.ritz`'s. `updated` sends the URL, the
+most bytes to take and the name to keep them under, one plain word. The
+fetcher answers that the file is there, or with one line saying why not, and
+closes. It refuses a URL that is not HTTPS, any redirect, and a
+body past the limit; it ends a download that takes over a minute and a second
+for each 32 KiB, and one whose client has left.
+
+Nothing it says or writes is believed. `updated` opens the file through no link,
+and uses it only once its signature (an index) or its SHA-256 (a package) holds.
+Its line of text is shown as plain text, cut to 300 bytes. What it is owed is a
+limit of its own: `updated` gives it up a minute after the fetcher should have.
+
+While it waits, `updated` tells prism-session every two seconds that it is at it
+(`MSG_WORKING`), and stops the download when the one who asked has gone.
+
+`fetch_confined_check`, which test_prism_boot.sh's `channel` stage starts with
+the shipped manifest's capabilities, tries to write, read and connect to what it
+should not reach.
+
 ## 12. Threat model
 
 | Threat | Defence | Residual |
 |---|---|---|
 | A malicious package | Ed25519 over the index, checked first; per-file hashes; writes only into a clone and only to `replaces` paths | A stolen release key, until the root replaces it (no revocation list yet); a stolen root key |
+| A server that takes over the fetcher | It holds one directory, the certificates and the resolver (§11.4); what it leaves there is checked by hash or signature | It can use the network, and say a download failed |
 | A downgrade to a build with a known hole | Rising `sequence`; a file only its own package replaces (§10); a downgrade, or replacing a file with no record, needs its own prompt | A user who approves it |
 | An update that quietly gains authority | A manifest's added capabilities are shown on the prompt; a never-grantable kind is a parse error | A user who approves without reading |
 | A service that takes another's name | SERVE per name, from its manifest; HANDOVER only svcd's | — |

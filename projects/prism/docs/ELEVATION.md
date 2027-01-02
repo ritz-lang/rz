@@ -221,8 +221,9 @@ controls included, does not parse, so none reaches the console or the log.
 1. Before the prompt goes up, prism-session sends the task to
    `updated.approve`, a name only it may connect to. `updated` answers with
    the facts, up to 12 lines of 60 bytes, or a verdict saying why it can't be
-   done. prism-session waits without blocking the seat, for 10 s at most
-   (`Unavailable`).
+   done. prism-session waits without blocking the seat, for 10 s without a word
+   at most (`Unavailable`). While a download runs `updated` says so every 2 s,
+   for up to half an hour.
 2. The prompt states the facts as fact: they are `updated`'s own reading of
    the packages, not the requester's. Facts the prompt could not show whole
    refuse the request; none is ever cut.

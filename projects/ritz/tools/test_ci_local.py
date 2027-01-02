@@ -1368,7 +1368,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/prismd" SKIP_BUILD=1 '
         "bash projects/harland/tools/boot_suite.sh prismd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="home vkcube panda trust" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="home vkcube panda trust channel" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="home-rebuild home-move dash idle" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -4205,7 +4205,7 @@ BOOT_STAGE_BOOTS = [
     "Boot into Prism (the PS/2 session, the M1.5 split session, a live resize, and the app checks in one login)",
     "Boot into Prism (VGA fallback, sudo and a system update through the trusted prompt, DOOM and prismd)",
     "Boot into Prism (prismd's clients jamz, jamz-window, imgview, richtext and vidz, a result per test)",
-    'Boot into Prism (/home across a reboot, vkcube, panda and a signing key trusted through the prompt)',
+    'Boot into Prism (/home across a reboot, vkcube, panda, a signing key trusted through the prompt and a package channel followed)',
     'Boot into Prism (the prism-image rebuild and dash)',
     'Boot into Prism (a scripted steven session builds the weather app)',
     'Boot into Prism (rzsh edited, built, installed, pushed and rolled back in a clone in the home)',

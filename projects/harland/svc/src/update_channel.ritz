@@ -1,0 +1,258 @@
+# update_channel: a channel of the package repository as `updated` uses it
+# (projects/indium/docs/PACKAGES.md section 4.3): its index, taken only when
+# nothing says it is not the newest there is, and the packages an install asks
+# for, each one the bytes that index names.
+#
+# The downloads are made by another process, behind Fetcher, which the network
+# talks to and which can write in one directory. Nothing it says is believed:
+# what is used is read from that directory and checked here.
+#
+# test/test_update_channel.ritz runs it on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.plain_text { plain_text }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import channel_store { ChannelStore, cache_name }
+import pkg_chain { ChainError, MAX_INDEX_LEN, ReleaseCert, Verified, repo_cert }
+import pkg_index { FileMode }
+import pkg_install { SystemTree, Trust, absent_or, trust_of }
+import pkg_installed { Installed }
+import repo_config {
+    MAX_REPO_CONFIG_BYTES, REPO_CONFIG_PATH, REPO_INDEX_NAME, RepoConfig, parse_repo_config,
+}
+import repo_index { Listed, RepoIndex, parse_repo_index }
+import repo_state { OS_RELEASE_PATH, RepoState, built_at }
+import svc_trust { Signer, verify_signed_repo }
+import update_ask { Wanted }
+import update_facts { Facts, facts_new }
+import update_swap { about }
+
+# The channel that follows development, and what the name of one that follows
+# a release starts with.
+const MAIN_CHANNEL: StrView = "main"
+const RELEASE_PREFIX: StrView = "indium-"
+
+# Room for an envelope's head, cert and signature around its index.
+const MAX_SIGNED_BYTES: i64 = MAX_INDEX_LEN + 4096
+const MAX_OS_RELEASE_BYTES: i64 = 65536
+
+pub const NO_CHANNEL: StrView = "this machine follows no channel: `update follow URL CHANNEL`"
+const NOTHING_NEWER: StrView = "nothing to do: the channel has no newer package"
+
+# What gets a file of the repository.
+pub trait Fetcher
+    # Put what is at `url`, at most `max` bytes, in the downloads' directory
+    # as `name`; or one line saying why not.
+    fn fetch(self: @&Self, url: StrView, name: StrView, max: i64) -> Result<(), String>
+
+# The channel a machine follows, as of its newest index.
+pub struct Channel
+    repo: RepoConfig
+    index: RepoIndex
+    root_key: [32]u8            # of the root the index was signed under
+
+# A package's archive, for an install.
+pub struct Source
+    path: String
+    listed: Option<FromChannel>     # None for a file the user named
+
+# What an archive of the channel has to be.
+pub struct FromChannel
+    name: String
+    version: String
+    sequence: i64
+    root_key: [32]u8
+
+# What the time is for a check of dates, when the clock says `clock`.
+pub fn time_on<S: SystemTree>(
+    sys: @&S, state: @RepoState, clock: u64, under: Option<@ReleaseCert>,
+) -> u64
+    let release: String = sys.read(OS_RELEASE_PATH, MAX_OS_RELEASE_BYTES).unwrap_or(string_new())
+    state.time_at(clock, built_at(release.as_view()), under)
+
+# The channel `sys` follows. None when it follows none.
+pub fn followed<S: SystemTree>(sys: @&S) -> Result<Option<RepoConfig>, String>
+    let text: String = match sys.read(REPO_CONFIG_PATH, MAX_REPO_CONFIG_BYTES)
+        Ok(found) => found
+        Err(e) =>
+            match absent_or(e)
+                Ok(_) => return Ok(None)
+                Err(why) => return Err(about(REPO_CONFIG_PATH, why.name()))
+    match parse_repo_config(text.as_view())
+        Ok(repo) => Ok(Some(repo))
+        Err(e) => Err(about(REPO_CONFIG_PATH, e.describe().as_view()))
+
+# The newest index of the channel `sys` follows, fetched now and taken into
+# `store`'s state; or one line saying why it was not.
+pub fn refresh<S: SystemTree, F: Fetcher>(
+    sys: @&S, fetcher: @&F, store: @ChannelStore, clock: u64,
+) -> Result<Channel, String>
+    let repo: RepoConfig = match followed<S>(sys)?
+        Some(found) => found
+        None => return Err(string_from(NO_CHANNEL))
+    let url: String = repo.url_of(REPO_INDEX_NAME)
+    match store.prepare()
+        Ok(_) => pass
+        Err(e) => return Err(failed("no place for downloads", e))
+    fetcher.fetch(url.as_view(), REPO_INDEX_NAME, MAX_SIGNED_BYTES)?
+    let signed: String = match store.read(REPO_INDEX_NAME, MAX_SIGNED_BYTES)
+        Ok(bytes) => bytes
+        Err(e) => return Err(failed("the channel's index could not be read", e))
+    match take_index<S>(sys, store, @repo, signed.as_view().as_bytes(), clock)
+        Ok(channel) => Ok(channel)
+        Err(why) => Err(about(url.as_view(), why.as_view()))
+
+fn failed(what: StrView, e: Errno) -> String
+    var why: String = string_new()
+    format_into(@&why, "{what} ({e.name()})")
+    why
+
+# The channel of `repo` by the index in `signed`, once its chain holds and the
+# state has taken it, which is then kept.
+fn take_index<S: SystemTree>(
+    sys: @&S, store: @ChannelStore, repo: @RepoConfig, signed: [u8], clock: u64,
+) -> Result<Channel, String>
+    var state: RepoState = store.state()?
+    let claimed: ReleaseCert = match repo_cert(signed)
+        Ok(cert) => cert
+        Err(e) => return Err(e.describe())
+    let now_s: u64 = time_on<S>(sys, @state, clock, Some(@claimed))
+    let trust: Trust = match trust_of<S>(sys)
+        Ok(t) => t
+        Err(e) => return Err(e.describe())
+    let verified: Verified = match verify_signed_repo(signed, @trust.roots, @trust.installed, now_s)
+        Ok(v) => v
+        Err(e) => return Err(e.describe())
+    let signer: Signer = match trust.roots.signer_of(@verified.cert.root_key)
+        Some(who) => who
+        None => return Err(ChainError.UntrustedRoot.describe())
+    let name: StrView = repo.channel.as_view()
+    if not may_sign(name, @signer)
+        var why: String = string_new()
+        format_into(@&why, "{signer.describe().as_view()} can't sign for the channel {name}")
+        return Err(why)
+    let index: RepoIndex = match parse_repo_index(verified.index)
+        Ok(parsed) => parsed
+        Err(e) => return Err(plain_text(e.describe().as_view()))
+    match state.take(name, @index, @verified.cert, now_s)
+        Ok(_) => pass
+        Err(e) => return Err(e.describe())
+    # Before anything of it is used: an index that is acted on is never one
+    # the next start would take an older one over
+    match store.keep(@state)
+        Ok(_) => pass
+        Err(e) => return Err(failed("what was taken could not be kept", e))
+    match store.prune(@index)
+        Ok(_) => pass
+        Err(e) => print("[updated] old downloads were not removed ({e.name()})\n")
+    Ok(Channel { repo: repo.clone(), index: index, root_key: verified.cert.root_key })
+
+# Whether the indexes of `channel` may be signed by `signer`. The name the
+# user agreed to follow says whose packages those are: a key of the main
+# channel can't speak for a release, and a local key for neither.
+pub fn may_sign(channel: StrView, signer: @Signer) -> bool
+    match *signer
+        MainChannel => channel.eq(MAIN_CHANNEL)
+        Release => channel.starts_with(RELEASE_PREFIX)
+        Local(_) => not channel.eq(MAIN_CHANNEL) and not channel.starts_with(RELEASE_PREFIX)
+        Development => true
+
+# The archive of each package of `wanted`, those of `channel` downloaded: one
+# that is there already is not fetched again.
+pub fn sources_of<F: Fetcher>(
+    channel: Option<@Channel>, fetcher: @&F, store: @ChannelStore, wanted: @Vec<Wanted>,
+) -> Result<Vec<Source>, String>
+    var sources: Vec<Source> = vec_new<Source>()
+    for i in 0..wanted.len()
+        match @wanted[i]
+            File(path) => sources.push(Source { path: path.clone(), listed: None })
+            Named(name) =>
+                let from: @Channel = match channel
+                    Some(found) => found
+                    None => return Err(string_from(NO_CHANNEL))
+                match from.index.package(name.as_view())
+                    Some(listed) => sources.push(source_of<F>(from, fetcher, store, listed)?)
+                    None => return Err(about(name.as_view(), "the channel has no such package"))
+    Ok(sources)
+
+# Whether `wanted` takes a channel to install.
+pub fn needs_channel(wanted: @Vec<Wanted>) -> bool
+    for i in 0..wanted.len()
+        match @wanted[i]
+            File(_) => pass
+            Named(_) => return true
+    false
+
+# The archives of every package of `channel` that is newer than the one
+# `installed` has under the channel's own root. A package of another signer
+# is left as it is.
+pub fn newer_sources<F: Fetcher>(
+    channel: @Channel, fetcher: @&F, store: @ChannelStore, installed: @Installed,
+) -> Result<Vec<Source>, String>
+    var sources: Vec<Source> = vec_new<Source>()
+    for i in 0..channel.index.packages.len()
+        let listed: @Listed = @channel.index.packages[i]
+        if installed.takes_update(listed.name.as_view(), listed.sequence, @channel.root_key)
+            sources.push(source_of<F>(channel, fetcher, store, listed)?)
+    if sources.is_empty()
+        return Err(string_from(NOTHING_NEWER))
+    Ok(sources)
+
+fn source_of<F: Fetcher>(
+    channel: @Channel, fetcher: @&F, store: @ChannelStore, listed: @Listed,
+) -> Result<Source, String>
+    let name: StrView = listed.name.as_view()
+    let file: String = cache_name(listed)
+    if not is_here(store, listed)?
+        let url: String = channel.repo.url_of(listed.path.as_view())
+        match fetcher.fetch(url.as_view(), file.as_view(), listed.size)
+            Ok(_) => pass
+            Err(why) => return Err(about(name, why.as_view()))
+        if not is_here(store, listed)?
+            return Err(about(name, "the repository gave other bytes than its index names"))
+    Ok(Source {
+        path: store.path_of(file.as_view()),
+        listed: Some(FromChannel {
+            name: listed.name.clone(), version: listed.version.clone(), sequence: listed.sequence,
+            root_key: channel.root_key,
+        }),
+    })
+
+fn is_here(store: @ChannelStore, listed: @Listed) -> Result<bool, String>
+    match store.holds(listed)
+        Ok(here) => Ok(here)
+        Err(e) => Err(failed("a download could not be read", e))
+
+# What following `repo` means, for the trusted prompt.
+pub fn follow_facts(repo: @RepoConfig) -> Facts
+    var facts: Facts = facts_new()
+    var what: String = string_new()
+    format_into(@&what, "from the next boot, take updates from {repo.url.as_view()}")
+    facts.add(what.as_view())
+    what = string_new()
+    format_into(@&what, "on its channel {repo.channel.as_view()}")
+    facts.add(what.as_view())
+    facts.add("nothing is installed from there without asking again")
+    var changed: Vec<String> = vec_new<String>()
+    changed.push(string_from(REPO_CONFIG_PATH))
+    facts.add_settings(@changed)
+    facts
+
+# Follow `repo` in a new clone of `sys`, left staged and not confirmed. On Err
+# there is no clone.
+pub fn follow_repo<S: SystemTree>(sys: @&S, repo: @RepoConfig) -> Result<(), String>
+    var clone: String = string_new()
+    format_into(@&clone, "follow-{repo.channel.as_view()}")
+    match sys.stage(clone.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(failed("the system could not be cloned", e))
+    match sys.write(REPO_CONFIG_PATH, repo.text().as_view().as_bytes(), FileMode.Data)
+        Ok(_) => Ok(())
+        Err(e) =>
+            # A clone that stays is never booted: nobody confirms it
+            let _ = sys.discard()
+            Err(about(REPO_CONFIG_PATH, e.name()))

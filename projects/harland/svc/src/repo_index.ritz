@@ -1,0 +1,203 @@
+# repo_index: the index of a channel of the package repository
+# (projects/indium/docs/PACKAGES.md section 4.2): which version of each
+# package the channel has, where it is and the SHA-256 it has, and which
+# versions were withdrawn. tools/indium_repo.py of Indium writes it.
+#
+# It is parsed only once its signature holds (pkg_chain.ritz). A key this
+# does not know is passed over: a publisher that writes one more must not
+# keep a machine from the very update that would know it.
+#
+# Pure: test/test_repo_index.ritz runs it on the host.
+
+import ritzlib.ascii { ascii_is_alnum }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.toml { TomlDocument, TomlError, TomlValue, toml_parse }
+import pkg_archive { MAX_ARCHIVE_BYTES }
+import pkg_index { digest_from, is_package_name, is_version }
+import repo_config { is_channel_name }
+
+const MAX_PATH_LEN: i64 = 256
+
+# One package of a channel, at its current version.
+pub struct Listed
+    name: String
+    version: String
+    sequence: i64
+    path: String                # of its archive, below the channel's own URL
+    size: i64                   # the archive's, 1 to MAX_ARCHIVE_BYTES
+    digest: [32]u8              # the archive's SHA-256
+
+# A version the channel took back.
+pub struct Withdrawn
+    name: String
+    version: String
+    reason: String              # for people, as the publisher wrote it
+
+pub struct RepoIndex
+    channel: String
+    generation: i64
+    created: u64                # unix seconds
+    expires: u64
+    packages: Vec<Listed>
+    withdrawn: Vec<Withdrawn>
+
+# Why signed bytes are no repository index.
+pub enum RepoIndexError
+    Syntax(TomlError)
+    Missing(StrView)            # the key that is absent or of the wrong type
+    BadValue(StrView, String)   # the key, and what it may not be
+    OutOfRange(StrView, i64)
+    Repeated(String)            # a package that is listed twice
+
+impl RepoIndexError
+    # One line saying why.
+    pub fn describe(self: @RepoIndexError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) => format_into(@&out, "not TOML: {e.message()} at line {e.line}")
+            Missing(key) => format_into(@&out, "no `{key}`, or one of the wrong type")
+            BadValue(key, text) => format_into(@&out, "`{text.as_view()}` is not a `{key}`")
+            OutOfRange(key, n) => format_into(@&out, "`{key} = {n}` is out of range")
+            Repeated(name) => format_into(@&out, "{name.as_view()} is listed twice")
+        out
+
+# The index in `bytes`, checked whole.
+pub fn parse_repo_index(bytes: [u8]) -> Result<RepoIndex, RepoIndexError>
+    let doc: TomlDocument = match toml_parse(strview_from_bytes(bytes))
+        Ok(d) => d
+        Err(e) => return Err(RepoIndexError.Syntax(e))
+    let channel: StrView = text_of(doc.get("channel"), "channel")?
+    if not is_channel_name(channel)
+        return Err(RepoIndexError.BadValue("channel", string_from(channel)))
+    let created: i64 = number_of(doc.get("created"), "created", 1)?
+    Ok(RepoIndex {
+        channel: string_from(channel),
+        generation: number_of(doc.get("generation"), "generation", 1)?,
+        created: created as u64,
+        expires: number_of(doc.get("expires"), "expires", created)? as u64,
+        packages: packages_of(doc.get("package"))?,
+        withdrawn: withdrawn_of(doc.get("withdrawn"))?,
+    })
+
+impl RepoIndex
+    # The package `name` at the channel's current version.
+    pub fn package(self: @RepoIndex, name: StrView) -> Option<@Listed>
+        for i in 0..self.packages.len()
+            if self.packages[i].name.eq(name)
+                return Some(@self.packages[i])
+        None
+
+    # Why `version` of `name` was withdrawn. None when it was not.
+    pub fn withdrawal(self: @RepoIndex, name: StrView, version: StrView) -> Option<StrView>
+        for i in 0..self.withdrawn.len()
+            let gone: @Withdrawn = @self.withdrawn[i]
+            if gone.name.eq(name) and gone.version.eq(version)
+                return Some(gone.reason.as_view())
+        None
+
+fn packages_of(value: Option<@TomlValue>) -> Result<Vec<Listed>, RepoIndexError>
+    var out: Vec<Listed> = vec_new<Listed>()
+    let tables: [TomlValue] = tables_of(value, "package")?
+    var met: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..tables.len
+        let package: Listed = package_of(@tables[i])?
+        # A view of the document, which outlives the map
+        let name: StrView = text_of(tables[i].get_field("name"), "name")?
+        if met.contains(name)
+            return Err(RepoIndexError.Repeated(package.name.clone()))
+        met.insert(name, true)
+        out.push(package)
+    Ok(out)
+
+fn package_of(table: @TomlValue) -> Result<Listed, RepoIndexError>
+    let path: StrView = text_of(table.get_field("path"), "path")?
+    if not is_archive_path(path)
+        return Err(RepoIndexError.BadValue("path", string_from(path)))
+    let size: i64 = number_of(table.get_field("size"), "size", 1)?
+    if size > MAX_ARCHIVE_BYTES
+        return Err(RepoIndexError.OutOfRange("size", size))
+    let hex: StrView = text_of(table.get_field("sha256"), "sha256")?
+    let digest: [32]u8 = match digest_from(hex)
+        Some(found) => found
+        None => return Err(RepoIndexError.BadValue("sha256", string_from(hex)))
+    Ok(Listed {
+        name: name_of(table)?, version: version_of(table)?,
+        sequence: number_of(table.get_field("sequence"), "sequence", 1)?,
+        path: string_from(path), size: size, digest: digest,
+    })
+
+fn withdrawn_of(value: Option<@TomlValue>) -> Result<Vec<Withdrawn>, RepoIndexError>
+    var out: Vec<Withdrawn> = vec_new<Withdrawn>()
+    let tables: [TomlValue] = tables_of(value, "withdrawn")?
+    for i in 0..tables.len
+        let reason: StrView = text_of(tables[i].get_field("reason"), "reason")?
+        out.push(Withdrawn {
+            name: name_of(@tables[i])?, version: version_of(@tables[i])?,
+            reason: string_from(reason),
+        })
+    Ok(out)
+
+fn name_of(table: @TomlValue) -> Result<String, RepoIndexError>
+    let name: StrView = text_of(table.get_field("name"), "name")?
+    if not is_package_name(name)
+        return Err(RepoIndexError.BadValue("name", string_from(name)))
+    Ok(string_from(name))
+
+fn version_of(table: @TomlValue) -> Result<String, RepoIndexError>
+    let version: StrView = text_of(table.get_field("version"), "version")?
+    if not is_version(version)
+        return Err(RepoIndexError.BadValue("version", string_from(version)))
+    Ok(string_from(version))
+
+# Whether `path` names a file below the channel, and is the same in a URL but
+# for its `+`: no component a server or a client would read as another.
+fn is_archive_path(path: StrView) -> bool
+    if path.is_empty() or path.len > MAX_PATH_LEN
+        return false
+    var rest: StrView = path
+    loop
+        let end: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(end)
+        if part.is_empty() or part.starts_with(".")
+            return false
+        for b in part
+            if not ascii_is_alnum(b) and not is_mark(b)
+                return false
+        if end >= rest.len
+            return true
+        rest = rest.skip(end + 1)
+
+fn is_mark(b: u8) -> bool
+    b == '.' or b == '_' or b == '-' or b == '+'
+
+fn text_of(value: Option<@TomlValue>, key: StrView) -> Result<StrView, RepoIndexError>
+    let v: @TomlValue = match value
+        Some(found) => found
+        None => return Err(RepoIndexError.Missing(key))
+    match v.get_string()
+        Some(text) => Ok(text)
+        None => Err(RepoIndexError.Missing(key))
+
+# The integer `value`, at least `least`.
+fn number_of(value: Option<@TomlValue>, key: StrView, least: i64) -> Result<i64, RepoIndexError>
+    let v: @TomlValue = match value
+        Some(found) => found
+        None => return Err(RepoIndexError.Missing(key))
+    match v.get_integer()
+        Some(n) => if n < least then Err(RepoIndexError.OutOfRange(key, n)) else Ok(n)
+        None => Err(RepoIndexError.Missing(key))
+
+# The tables of an array of them, none when it is absent.
+fn tables_of(value: Option<@TomlValue>, key: StrView) -> Result<[TomlValue], RepoIndexError>
+    let v: @TomlValue = match value
+        Some(found) => found
+        None => return Ok(span_empty<TomlValue>())
+    match *v
+        Array(_) => Ok(v.items())
+        _ => Err(RepoIndexError.Missing(key))
