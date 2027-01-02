@@ -1,13 +1,14 @@
 # svcstore: move the services' logs and crash records from RAM to disk
 # (src/svc_mover.ritz, docs/SUPERVISOR.md section 20.3). svcd starts it once
-# the storage is mounted, and never waits for it.
+# the storage is mounted, with a pipe as its standard input: when svcd closes
+# that, at a shutdown, svcstore stores all there is, syncs and ends.
 import ritzlib.errno { Errno }
+import ritzlib.fd { PollFd, fd_stdin, poll }
 import ritzlib.fs { sync }
 import ritzlib.gvec { Vec }
 import ritzlib.instant { Instant }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
-import ritzlib.time { sleep_ms }
 import svc_disk { DISK_ROOT }
 import svc_mover { Held, Mover, boot_number, release }
 import svc_segment { LOG_ROOT }
@@ -16,11 +17,12 @@ import svc_segment { LOG_ROOT }
 const BOOT_COUNT_FILE: StrView = "/var/log/svc-boots"
 const THIS_BOOT_FILE: StrView = "/run/svcd/boot"
 
-const MOVE_MS: i64 = 1000
+const MOVE_MS: i32 = 1000
 const SYNC_MS: i64 = 5000
 # How long svcstore leaves a disk that refused it, a full one say, alone.
-const REFUSED_MS: i64 = 60000
+const REFUSED_MS: i32 = 60000
 const EXIT_NO_DISK: i32 = 1
+const EXIT_NOT_STORED: i32 = 2
 
 pub fn main() -> i32
     let boot: String = match boot_number(BOOT_COUNT_FILE, THIS_BOOT_FILE)
@@ -32,12 +34,24 @@ pub fn main() -> i32
         ram_root: string_from(LOG_ROOT), disk_root: string_from(DISK_ROOT), boot: boot,
     }
     var synced: Instant = Instant.now()
-    loop
-        match store(@mover, @&synced)
-            Ok(_) => sleep_ms(MOVE_MS)
+    var goes_on: bool = true
+    while goes_on
+        let pause_ms: i32 = match store(@mover, @&synced)
+            Ok(_) => MOVE_MS
             Err(e) =>
                 print("[svcstore] the logs stay in RAM: {e.name()}\n")
-                sleep_ms(REFUSED_MS)
+                REFUSED_MS
+        goes_on = not is_told_to_end(pause_ms)
+    match store_rest(@mover)
+        Ok(_) => 0
+        Err(e) =>
+            print("[svcstore] the last logs are not stored: {e.name()}\n")
+            EXIT_NOT_STORED
+
+# Wait `pause_ms`, or until svcd closes the pipe: whether it has.
+fn is_told_to_end(pause_ms: i32) -> bool
+    var waits: [1]PollFd = [fd_stdin().poll_readable()]
+    poll(@waits, pause_ms).unwrap_or(1) != 0
 
 # Move what is new, and sync when that is due or a service has crashed.
 fn store(mover: @Mover, synced: @&Instant) -> Result<(), Errno>
@@ -51,3 +65,8 @@ fn store(mover: @Mover, synced: @&Instant) -> Result<(), Errno>
     sync()?
     release(held)
     Ok(())
+
+# Store what is left. The RAM it was in goes with the machine.
+fn store_rest(mover: @Mover) -> Result<(), Errno>
+    let _ = mover.move_new()?
+    sync()

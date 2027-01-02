@@ -56,7 +56,7 @@ AREAS = {
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_wait_any_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
         "sys_reboot_handler", "sys_panic_test_handler",
-        "sys_boot_progress_handler",
+        "sys_boot_progress_handler", "sys_power_ask_handler", "sys_power_asked_handler",
     ],
     "file": [
         "directory_names",
@@ -449,7 +449,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # machine's TPM); 189 with TtyHold (0x608, the console read by one
     # process); 190 with ServiceMount (0x409, a served name's path prefix);
     # 191 with ServiceLimit (0x30A, how long a caller waits for a service).
-    assert len(regs) == 191, regs
+    # 193 with PowerAsk and PowerAsked (0xB1C-0xB1D, init asked to end the
+    # machine in order).
+    assert len(regs) == 193, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

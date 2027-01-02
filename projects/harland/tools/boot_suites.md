@@ -43,9 +43,9 @@ their order. Results, reruns and logs are `boot_suite.py`'s.
 |---|---|---|
 | `console` | no network, `sshd=off` | the shell session, sshd left stopped, ritz1 and ritz-lsp, the toolchain, the compiler sources, `reboot` |
 | `net` | virtio-net on QEMU's user network, `sshd=on` | dig, resolvd, the image's services under svcd, resolve, tempest, grab, rperf, sshd, `sudo` and two logins over ssh, tcpdump, deckard over HTTP(S) and over ssh, `exit` |
-| `net-e1000e` | an e1000e, a COM2 with nobody on it | the link coming up, dig, resolvd, a traced program with no debugger |
-| `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end |
-| `lan-e1000e` | an e1000e on fakelan | DNS end to end |
+| `net-e1000e` | an e1000e, a COM2 with nobody on it, `sshd=on` | the link coming up, dig, resolvd, a traced program with no debugger, `poweroff` under an ssh login and a check for updates |
+| `lan` | virtio-net on fakelan | dig against the lease's server, DNS end to end, `poweroff` with services that stop in order and one that won't, whose logs the next boot has |
+| `lan-e1000e` | an e1000e on fakelan | DNS end to end, `reboot` with the same services |
 
 These scripts each run their own test of a suite and nothing else, for
 debugging; no gate step calls them: `test_ritz1_boot.sh`, `test_toolchain_boot.sh`, `test_selfhost_boot.sh`,

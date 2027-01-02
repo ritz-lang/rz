@@ -1,0 +1,154 @@
+"""`poweroff` and `reboot` typed at the console (session_suite.py;
+docs/SUPERVISOR.md 16.3): init has svcd stop the services before the machine
+ends. Four services of their own run beside the image's:
+
+  end_base, end_mid, end_top   each depends on the one before and takes a
+                               moment to drain, so they stop last started
+                               first, each once the one after it has ended
+  end_stuck                    never drains and may take a minute to: it is
+                               ended when its share of the time is over, and
+                               holds up neither the others nor the machine.
+                               It counts until then, so its log shows whether
+                               its last lines were stored
+
+busy_checks ends a machine that is in the middle of something: someone is
+logged in over ssh, and `update-check` waits for the channel's server, which
+takes a connection and never says a word, through `updated` and the fetcher.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+from session_guest import Guest
+from shell_session import kernel_lines_apart
+from ssh_logins_session import LISTENING, Login
+
+CHAIN = ("end_base", "end_mid", "end_top")
+STUCK = "end_stuck"
+# health_probe's count on the console, and in a log, where each line is stamped.
+SAID = re.compile(rb"\[health_probe\] count (\d+)")
+LOGGED = re.compile(r"Z \[health_probe\] count (\d+)")
+
+
+def _manifest(name: str, mode: str, deps: str = "", drain_ms: int = 5000) -> str:
+    return (f'# One of the services shutdown_session.py has the machine end with.\n'
+            f'name = "{name}"\nexec = "/test/health_probe"\nargs = ["{mode}"]\n'
+            f'control = true\ndrain_ms = {drain_ms}\n{deps}')
+
+
+MANIFESTS = {
+    "end_base": _manifest("end_base", "drain"),
+    "end_mid": _manifest("end_mid", "drain", 'requires = ["end_base"]\n'),
+    "end_top": _manifest("end_top", "drain", 'after = ["end_mid"]\n'),
+    STUCK: _manifest(STUCK, "count", drain_ms=60000),
+}
+
+# What the whole stop may take (init_shutdown.ritz SERVICES_MS), and what the
+# console and a loaded host may add.
+LIMIT_SECS = 10.0
+# The services at work in busy_checks. None has a drain to wait for.
+CHECK = "update-check"
+BUSY = (CHECK, "updated", "updatefetch", "sshd")
+SLACK_SECS = 5.0
+STOPPED = re.compile(rb"\[svcd\] stopped ([\w-]+) pid \d+")
+TOOK = re.compile(rb"\[svcd\] passed: every service has stopped, in (\d+) ms")
+KERNEL_TAKES_IT = {"poweroff": b"[syscall] ACPI poweroff requested",
+                   "reboot": b"[syscall] reboot requested"}
+
+
+def _wait_ready(guest: Guest) -> None:
+    for name in MANIFESTS:
+        guest.wait_for(f"[svcd] {name} is ready".encode(), f"{name} is not ready")
+
+
+def _services_end(guest: Guest, command: str) -> tuple[bytes, list[str]]:
+    """Type `command`: init has svcd stop the services within the limit, and
+    the kernel is asked to end the machine. What the console said meanwhile,
+    and the services in the order they stopped."""
+    guest.settle()
+    began = time.monotonic()
+    guest.con.type_line(command)
+    asked = guest.con.expect(KERNEL_TAKES_IT[command], LIMIT_SECS + SLACK_SECS)
+    took = time.monotonic() - began
+    seen = kernel_lines_apart(asked or guest.con.buf)
+    guest.verdict(asked is not None, f"`{command}`: the services delay it {LIMIT_SECS:.0f} s "
+                  "at most", f"no {KERNEL_TAKES_IT[command].decode()!r} after {took:.1f} s: "
+                  f"{seen[-600:].decode(errors='replace')}")
+    guest.verdict(f"[init] {command}: stopping the services".encode() in seen,
+                  f"`{command}`: init takes the request", seen[-600:].decode(errors="replace"))
+    whole = TOOK.search(seen)
+    guest.verdict(whole is not None and int(whole[1]) <= LIMIT_SECS * 1000,
+                  f"`{command}`: svcd answers within the limit",
+                  whole[0].decode() if whole else "no answer")
+    return seen, [m[1].decode() for m in STOPPED.finditer(seen)]
+
+
+def _machine_ends(guest: Guest, command: str) -> None:
+    guest.con.drain(guest.timeout)
+    status = guest.ended()
+    guest.verdict(status == 0, f"`{command}`: the machine ends", f"QEMU status {status}")
+
+
+def ends_in_order(guest: Guest, command: str) -> None:
+    """Type `command`: the services stop in reverse order and within the
+    limit, and then the machine ends."""
+    _wait_ready(guest)
+    seen, stopped = _services_end(guest, command)
+    chain = [name for name in stopped if name in CHAIN]
+    guest.verdict(chain == list(reversed(CHAIN)), f"`{command}`: services stop in reverse order, "
+                  "each once", f"stopped: {stopped}")
+    for name in CHAIN:
+        guest.verdict(f"[svcd] {name} drained".encode() in seen, f"`{command}`: {name} drained first")
+    late = f"[svcd] {STUCK} did not stop in time".encode()
+    guest.verdict(seen.count(late) == 1, f"`{command}`: the stuck one is ended at its limit")
+    guest.verdict(stopped[-1:] == [STUCK] and "netd" in stopped,
+                  f"`{command}`: it holds none of the others up, the image's own among them",
+                  f"stopped: {stopped}")
+    guest.verdict(b"the last logs are not stored" not in seen,
+                  f"`{command}`: svcstore stores the last logs at once")
+    _machine_ends(guest, command)
+
+
+def busy_checks(guest: Guest, port: int, account: str, key: Path) -> None:
+    """`poweroff` while `account` is logged in over ssh at the host's `port`
+    with `key`, and a check for updates is under way."""
+    guest.wait_for(LISTENING, "sshd did not listen")
+    login = Login(guest, port, account, key)
+    said = login.run("true")
+    guest.verdict("over-0" in said, "a login over ssh is open", said)
+    guest.typed(f"svc start {CHECK} &")     # it waits for the check to end
+    guest.wait_for(b"[svcd] started updatefetch ", f"{CHECK} had nothing fetched")
+
+    seen, stopped = _services_end(guest, "poweroff")
+    for name in BUSY:
+        guest.verdict(stopped.count(name) == 1, f"{name}, at work, is stopped once",
+                      f"stopped: {stopped}")
+    guest.verdict("sshd" in stopped and "netd" in stopped[stopped.index("sshd"):],
+                  "sshd stops before the network it came after", f"stopped: {stopped}")
+    guest.verdict(b"did not stop in time" not in seen and b"would not end" not in seen,
+                  "and none outlasts its time", seen[-600:].decode(errors="replace"))
+    _machine_ends(guest, "poweroff")
+    login.kill()
+
+
+def poweroff_checks(guest: Guest) -> None:
+    """ends_in_order, and the next boot has every line the services wrote
+    until they were ended."""
+    ends_in_order(guest, "poweroff")
+    said = max((int(n) for n in SAID.findall(kernel_lines_apart(guest.con.seen))), default=0)
+    guest.power_on()
+    guest.run(f"svc logs -n 200 {STUCK}", f"{STUCK}'s last line before the poweroff is on the disk",
+              lambda lines: 0 < said == _last_of_first_run(lines))
+
+
+def _last_of_first_run(lines: list[str]) -> int:
+    """The number the first run in `lines` got to: the next starts at 1."""
+    last = 0
+    for n in map(int, LOGGED.findall("\n".join(lines))):
+        if n <= last:
+            break
+        last = n
+    return last

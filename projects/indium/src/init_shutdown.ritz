@@ -1,0 +1,142 @@
+# init_shutdown: an orderly end of the machine (harland docs/SUPERVISOR.md
+# 16.3). `poweroff` and `reboot` ask for one (ritzlib.os.power); init hears
+# it wherever it waits for long, asks each svcd there is to stop its
+# services, syncs, and has the kernel end the machine.
+
+import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT }
+import ritzlib.command { Child }
+import ritzlib.errno { Errno }
+import ritzlib.fs { sync }
+import ritzlib.harland.power { PowerEnd }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, Watch, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.os.power { poweroff, reboot, shutdown_asked }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+import init_caps { SHUTDOWN_WORD_GRANT }
+import init_lent { LentCap }
+import svc_abi.svc_admin {
+    DEFAULT_SERVICES_DIR, LOGINS_DIR, MSG_REQUEST, admin_service,
+}
+import svc_abi.svc_rehearse { Action, Outcome, outcome_of, request_new }
+
+# How long all the services have to stop, and how much of it those of the
+# svcd authd runs under: that one goes first, as the sessions use the
+# system's services. sshd is one of those.
+const SERVICES_MS: i64 = 10000
+const LOGINS_MS: i64 = 4000
+# How much earlier than init stops waiting a svcd is to answer.
+const ANSWER_MS: i64 = 200
+# How soon init asks the kernel again to end a machine it would not end.
+const AGAIN_MS: i64 = 5000
+# The longest init waits for a child before it looks again. An ask wakes it.
+const LOOK_MS: i64 = 60000
+
+# A svcd asked to stop its services.
+struct Asked
+    dir: StrView                # its manifests'
+    channel: CapHandle
+
+# End the machine in order if someone has asked for that; it does not return
+# then.
+pub fn end_if_asked()
+    let asked: Option<PowerEnd> = match shutdown_asked()
+        Ok(a) => a
+        Err(e) =>
+            print("[init] can't hear a poweroff or a reboot (errno {e.code()})\n")
+            return
+    match asked
+        Some(end) => end_machine(end)
+        None => pass
+
+# Wait for `child` to exit, its exit code, and end the machine if asked to
+# meanwhile.
+pub fn wait_attending(child: @&Child) -> Result<i32, Errno>
+    loop
+        end_if_asked()
+        match child.try_wait()?
+            Some(code) => return Ok(code)
+            None => pass
+        var watch: Watch = Watch.new()
+        watch.add_children()
+        let _ = watch.wait(duration_ms(LOOK_MS))?
+
+fn end_machine(end: PowerEnd)
+    let word: StrView = match end
+        Poweroff => "poweroff"
+        Reboot => "reboot"
+    print("[init] {word}: stopping the services\n")
+    stop_services()
+    match sync()
+        Ok(_) => pass
+        Err(e) => print("[init] {word}: the last changes are not saved (errno {e.code()})\n")
+    loop
+        let refused: Errno = match end
+            Poweroff => poweroff()
+            Reboot => reboot()
+        print("[init] {word} refused (errno {refused.code()}); trying again\n")
+        sleep_ms(AGAIN_MS)
+
+# Have each svcd there is stop its services, for SERVICES_MS at most.
+pub fn stop_services()
+    let clock: Instant = Instant.now()
+    let logins: Option<Asked> = ask_to_stop(LOGINS_DIR, LOGINS_MS)
+    hear_stopped(logins, LOGINS_MS - clock.elapsed().as_millis())
+    let left_ms: i64 = SERVICES_MS - clock.elapsed().as_millis()
+    let system: Option<Asked> = ask_to_stop(DEFAULT_SERVICES_DIR, left_ms)
+    hear_stopped(system, SERVICES_MS - clock.elapsed().as_millis())
+
+# Ask the svcd of the manifests in `dir` to stop its services and answer
+# within `within_ms`. None when there is none, and when it can't be asked,
+# which is logged.
+fn ask_to_stop(dir: StrView, within_ms: i64) -> Option<Asked>
+    match send_shutdown(dir, within_ms - ANSWER_MS)
+        Ok(channel) => Some(Asked { dir: dir, channel: channel })
+        Err(e) =>
+            match e
+                NoDev => pass
+                _ =>
+                    print("[init] the svcd of {dir} was not asked to stop its services ")
+                    print("(errno {e.code()})\n")
+            None
+
+fn send_shutdown(dir: StrView, limit_ms: i64) -> Result<CapHandle, Errno>
+    let name: String = match admin_service(dir)
+        Some(n) => n
+        None => return Err(Errno.Inval)
+    # The connection carries this capability's grant.
+    let _word: LentCap = LentCap.service_with(
+        name.as_view(), CAP_RIGHT_CONNECT, SHUTDOWN_WORD_GRANT,
+    )?
+    let request: String = request_new(Action.Shutdown(limit_ms), None).text()
+    var msg: Message = Message.new(MSG_REQUEST)
+    if not msg.set_text(request.as_view())
+        return Err(Errno.Inval)
+    let channel: CapHandle = service_connect(name.as_view())?
+    match send(@channel, @msg)
+        Ok(_) => Ok(channel)
+        Err(e) =>
+            let _ = channel.close()
+            Err(e)
+
+# Wait up to `within_ms` for the answer of a svcd that was asked. One that
+# gives none, or could not stop them all, is logged, and the machine ends
+# all the same.
+fn hear_stopped(asked: Option<Asked>, within_ms: i64)
+    let svcd: Asked = match asked
+        Some(a) => a
+        None => return
+    var msg: Message = Message.new(0)
+    match recv_within(@svcd.channel, @&msg, duration_ms(within_ms))
+        Ok(_) =>
+            let line: StrView = msg.text().unwrap_or("").trim()
+            if outcome_of(line).unwrap_or(Outcome.Failed) != Outcome.Passed
+                print("[init] the svcd of {svcd.dir}: {line}\n")
+        Err(e) =>
+            print("[init] the svcd of {svcd.dir} did not stop its services in time ")
+            print("(errno {e.code()})\n")
+    let _ = svcd.channel.close()

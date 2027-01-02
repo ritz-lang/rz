@@ -1169,6 +1169,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 |---------|------------|-------|
 | SYS_ACPI_POWEROFF | CAP_POWER | EXECUTE |
 | SYS_REBOOT | CAP_POWER | EXECUTE |
+| SYS_POWER_ASK | CAP_POWER | EXECUTE |
 | SYS_FB_MAP | CAP_DISPLAY | WRITE |
 | SYS_IPC_SEND | CAP_CHANNEL | SEND |
 | SYS_IPC_RECV | CAP_CHANNEL | RECV |

@@ -459,7 +459,7 @@ Calls added since have only a grouped number: `ServiceServe` `0x305`,
 Shm (group 10): `ShmMap` 227 → `0xA01`, `ShmWait` 229 → `0xA02`,
 `ShmNotify` 230 → `0xA03`, `ShmCreate` 235 → `0xA04`.
 
-System (group 11), 25 calls:
+System (group 11), 29 calls:
 
 | Call | Was | Index | Value |
 |---|---:|---:|---:|
@@ -490,6 +490,8 @@ System (group 11), 25 calls:
 | TraceDetach | — | 25 | 0xB19 |
 | TpmTransact | — | 26 | 0xB1A |
 | PoolTpmStore | — | 27 | 0xB1B |
+| PowerAsk | — | 28 | 0xB1C |
+| PowerAsked | — | 29 | 0xB1D |
 
 Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.

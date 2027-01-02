@@ -204,6 +204,7 @@ import svc_order { Gate, Graph, graph_new, service_named }
 import svc_program { program_file }
 import svc_ready { Origin, Readiness, has_started }
 import svc_schedule { Schedule }
+import svc_shutdown { ShutdownTimes }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step, place_after }
 import svc_swap { Asker, SwapOutcome, WATCH_MS, WatchWindow, swap_record, watch_none }
@@ -267,7 +268,7 @@ import svcd_timers { TIMERS_DIR, clocks_at, forget_record }
 import svc_abi.svc_logs { OWN_LOG, own_log }
 import svcd_logs { Logs, RunOutput, logs_new, logs_none, run_into }
 import svclog_args { SVCLOG_PATH, lines_to }
-import svcd_wake { earliest, park_ms }
+import svcd_wake { IDLE_MS, earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, PONG_LIMIT_MS, StandbyFault, drain,
     finish_overlap, hand_names, kernel_registry, standby_health,
@@ -2585,6 +2586,9 @@ struct Desk
 # flight or the next request.
 fn serve_requests(desk: @&Desk, sup: @&Supervisor, users: @&Users, now_ms: i64)
     sup.carry_on(now_ms)
+    match desk.callers.next_shutdown()
+        Some(asked) => serve(desk, sup, users, asked, now_ms)
+        None => pass
     if desk.trials.len() > 0
         let ended: Option<Finish> = desk.trials[0].candidate.poll(now_ms)
         match ended
@@ -2643,6 +2647,7 @@ fn serve(desk: @&Desk, sup: @&Supervisor, users: @&Users, asked: AdminRequest, n
         None =>
             match req.action
                 StorageSettled => settle(sup, caller, now_ms)
+                Shutdown(limit_ms) => shut_down(sup, users, caller, limit_ms, now_ms)
                 _ =>
                     let lines: String = sup.list(now_ms)
                     answer_with_body(caller, lines.as_view(), "services listed")
@@ -2744,7 +2749,7 @@ fn serve_named(
                 service: name, number: number, rights: rights, gives: ELEVATED_RIGHTS,
             }
             mint_for(caller, sup.holdings.service, pid, @wanted)
-        Handover | List | Install | Approve | StorageSettled => pass
+        Handover | List | Install | Approve | StorageSettled | Shutdown => pass
         Instance(_) => pass
 
 # Who process `pid` is, for an instance's record: a service's, or an
@@ -4250,9 +4255,13 @@ impl UserSet
         for i in 0..self.sup.services.len()
             if is_going(self.sup.services[i].state)
                 return true
+        self.has_collectors() or self.sup.starts.len() > 0 or self.sup.stops.len() > 0
+
+    fn has_collectors(self: @UserSet) -> bool
+        for i in 0..self.sup.services.len()
             if self.sup.services[i].collectors.len() > 0
                 return true
-        self.sup.starts.len() > 0 or self.sup.stops.len() > 0
+        false
 
     # Forget the collectors that have written their run's last line.
     fn reap_collectors(self: @&UserSet)
@@ -4824,6 +4833,134 @@ fn refuse_absent(
                     answer(
                         @caller, Outcome.Refused, "the account's manifests can't be taken up together",
                     )
+
+# ============================================================================
+# The machine's end
+# ============================================================================
+
+# Which of the system's services a part of a shutdown stops.
+enum Part
+    Ordinary
+    RootCritical
+
+impl Part
+    fn has(self: Part, service: @Service) -> bool
+        match self
+            Ordinary => not service.is_root_critical()
+            RootCritical => service.is_root_critical()
+
+impl Service
+    # Stop the service without a drain, or without the rest of it.
+    fn stop_now(self: @&Service, now_ms: i64)
+        match self.state
+            Stopping(_) =>
+                print("[svcd] {self.name()} did not stop in time\n")
+                self.end_running(now_ms)
+            Listening | Waiting | Starting | Ready => self.step(Event.Stop, now_ms)
+            Inactive | Failed => pass
+
+impl Supervisor
+    # Take the stop of every service of `part` as far as it goes now, and at
+    # `until_ms` end those that have not: whether all have. Nothing starts a
+    # service meanwhile, as `round` is not run.
+    fn stop_part(self: @&Supervisor, part: Part, until_ms: i64, now_ms: i64) -> bool
+        for i in 0..self.services.len()
+            if self.services[i].state.is_stopping()
+                self.services[i].look_at_drain(now_ms)
+        if now_ms >= until_ms
+            for back in 0..self.graph.order.len()
+                let at: i64 = self.graph.order[self.graph.order.len() - 1 - back]
+                if part.has(@self.services[at])
+                    self.services[at].stop_now(now_ms)
+        else
+            # One that ends at once lets what it depends on stop too.
+            while self.stop_next(part, now_ms)
+                pass
+        self.settle_names()
+        for i in 0..self.services.len()
+            if part.has(@self.services[i]) and not self.services[i].state.is_over()
+                return false
+        true
+
+    # Stop the services of `part` nothing holds up: whether there were any.
+    fn stop_next(self: @&Supervisor, part: Part, now_ms: i64) -> bool
+        let states: Vec<State> = self.states()
+        let next: Vec<i64> = self.graph.next_to_stop(@states)
+        var stops: bool = false
+        for n in 0..next.len()
+            let service: @&Service = @&self.services[next[n]]
+            if part.has(service)
+                service.wind_down(Event.Stop, now_ms)
+                stops = true
+        stops
+
+    # How many services' jobs svcd could not end.
+    fn unended(self: @Supervisor) -> i64
+        var count: i64 = 0
+        for i in 0..self.services.len()
+            if self.services[i].state.is_unended()
+                count += 1
+        count
+
+impl Users
+    # Supervisor.stop_part for every account's services, whose last lines
+    # are written once it is true.
+    fn stop_all(self: @&Users, until_ms: i64, now_ms: i64) -> bool
+        var is_over: bool = true
+        for i in 0..self.sets.len()
+            if not self.sets[i].sup.stop_part(Part.Ordinary, until_ms, now_ms)
+                is_over = false
+            self.sets[i].reap_collectors()
+            if self.sets[i].has_collectors()
+                is_over = false
+        is_over
+
+# svcd's clock through a shutdown.
+struct ShutdownClock
+    from_ms: i64
+    since: Instant
+
+impl ShutdownClock
+    fn now_ms(self: @ShutdownClock) -> i64
+        self.from_ms + self.since.elapsed().as_millis()
+
+# init's word that the machine goes down: stop every service within
+# `limit_ms`, store the logs, answer and do nothing more. The root-critical
+# ones stop last, as the logs' disk may need them. It does not return, so
+# svcd starts nothing and answers nobody else.
+fn shut_down(
+    sup: @&Supervisor, users: @&Users, caller: CapHandle, limit_ms: i64, now_ms: i64,
+)
+    let clock = ShutdownClock { from_ms: now_ms, since: Instant.now() }
+    let times = ShutdownTimes.new(now_ms, limit_ms)
+    print("[svcd] the machine goes down: every service stops within {limit_ms} ms\n")
+    loop
+        # The look at the time that is up is the one that ends what is left.
+        let at_ms: i64 = clock.now_ms()
+        if users.stop_all(times.users_ms, at_ms) or at_ms >= times.users_ms
+            break
+        sleep_ms(PAGE_POLL_MS)
+    while not sup.stop_part(Part.Ordinary, times.services_ms, clock.now_ms())
+        sleep_ms(PAGE_POLL_MS)
+    while not sup.logs.is_collected() and clock.now_ms() < times.collected_ms
+        sleep_ms(PAGE_POLL_MS)
+    sup.logs.store_rest(clock.now_ms())
+    while not sup.logs.is_stored() and clock.now_ms() < times.stored_ms
+        sleep_ms(PAGE_POLL_MS)
+    if not sup.logs.is_stored()
+        print("[svcd] the last logs are not stored in time\n")
+    while not sup.stop_part(Part.RootCritical, times.critical_ms, clock.now_ms())
+        sleep_ms(PAGE_POLL_MS)
+    let took_ms: i64 = clock.now_ms() - now_ms
+    var detail: String = string_new()
+    let unended: i64 = sup.unended()
+    if unended == 0
+        format_into(@&detail, "every service has stopped, in {took_ms} ms")
+    else
+        format_into(@&detail, "{unended} service(s) would not end, in {took_ms} ms")
+    answer(@caller, if unended == 0 then Outcome.Passed else Outcome.Failed, detail.as_view())
+    loop
+        sleep_ms(IDLE_MS)
 
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log is read while it runs

@@ -68,6 +68,7 @@ import resolve_session  # noqa: E402
 import services_session  # noqa: E402
 import session_fixtures as fixtures  # noqa: E402
 import shell_session  # noqa: E402
+import shutdown_session  # noqa: E402
 import ssh_elevation_session  # noqa: E402
 import ssh_logins_session  # noqa: E402
 import sshd_session  # noqa: E402
@@ -142,6 +143,18 @@ def play_silent_debugger(guest: Guest, _host: Host) -> None:
 
 def play_reboot(guest: Guest, _host: Host) -> None:
     guest.failed += shell_session.reboot_session(guest.con, guest.proc, guest.timeout)
+
+
+def play_orderly_poweroff(guest: Guest, _host: Host) -> None:
+    shutdown_session.poweroff_checks(guest)
+
+
+def play_orderly_reboot(guest: Guest, _host: Host) -> None:
+    shutdown_session.ends_in_order(guest, "reboot")
+
+
+def play_busy_poweroff(guest: Guest, host: Host) -> None:
+    shutdown_session.busy_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key)
 
 
 def play_exit(guest: Guest, _host: Host) -> None:
@@ -381,19 +394,24 @@ SUITES: dict[str, Suite] = {
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),
     )),
-    "net-e1000e": Suite(nic="e1000e", com2=True, tests=(
+    "net-e1000e": Suite(nic="e1000e", com2=True, words="mode=shell services-log=console sshd=on", tests=(
         Test("link-up", play_link_up),
         Test("dig", play_dig, (fixtures.dns,)),
         Test("resolvd", play_resolvd, (fixtures.dns, fixtures.stalled_dns)),
         Test("silent-debugger", play_silent_debugger),
+        Test("busy-poweroff", play_busy_poweroff,
+             (fixtures.account, fixtures.storage, fixtures.silent_channel), console=True, last=True),
     )),
-    # dns-acceptance changes the lease's server, so it is last.
+    # dns-acceptance changes the lease's server, so no test of names follows.
     "lan": Suite(nic="virtio", tests=(
         Test("dig-lease", play_dig_lease, (fixtures.lan,)),
         Test("dns-acceptance", play_dns_acceptance, (fixtures.lan,)),
+        Test("orderly-poweroff", play_orderly_poweroff, (fixtures.ending, fixtures.storage),
+             console=True, last=True),
     )),
     "lan-e1000e": Suite(nic="e1000e", tests=(
         Test("dns-acceptance", play_dns_acceptance, (fixtures.lan,)),
+        Test("orderly-reboot", play_orderly_reboot, (fixtures.ending,), console=True, last=True),
     )),
 }
 

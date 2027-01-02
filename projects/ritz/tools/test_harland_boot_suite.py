@@ -1412,7 +1412,7 @@ def test_a_session_suite_runs_what_is_named_and_what_the_host_can(monkeypatch):
         return {s: [t.name for t in ts] for s, ts in session_suite.chosen(picks).items()}
 
     assert names("net/grab", "net/dig", "lan") == {
-        "net": ["dig", "grab"], "lan": ["dig-lease", "dns-acceptance"]}, "in the suite's order"
+        "net": ["dig", "grab"], "lan": ["dig-lease", "dns-acceptance", "orderly-poweroff"]}, "in the suite's order"
     for wrong in ("nope", "net/nope", "/dig"):
         with pytest.raises(ValueError):
             session_suite.chosen([wrong])

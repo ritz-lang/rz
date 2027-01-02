@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import services_session
+import shutdown_session
 from deckard_session import AUTH_SECRET_ENV, AUTH_USER, git
 from session_guest import free_port
 from ssh_elevation_session import INSTALLED, MANIFEST, SERVICE, SHARED
@@ -383,6 +385,24 @@ def scheduled(h: Host) -> None:
         manifest = h.work / f"{name}.toml"
         manifest.write_text(text)
         h.add_file(manifest, f"/etc/services/{name}.toml")
+
+
+def ending(h: Host) -> None:
+    """The services whose stop shutdown_session.py watches."""
+    for name, text in shutdown_session.MANIFESTS.items():
+        manifest = h.work / f"{name}.toml"
+        manifest.write_text(text)
+        h.add_file(manifest, f"/etc/services/{name}.toml")
+
+
+def silent_channel(h: Host) -> None:
+    """The machine follows a channel whose server takes connections and
+    never answers."""
+    h.silent = socket.create_server(("127.0.0.1", 0))
+    conf = h.work / "repo.toml"
+    conf.write_text(f'url = "https://{HOST_ADDRESS}:{h.silent.getsockname()[1]}"\n'
+                    'channel = "main"\n')
+    h.add_file(conf, "/etc/packages/repo.toml")
 
 
 def storage(h: Host) -> None:
