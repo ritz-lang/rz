@@ -3,16 +3,18 @@
 # datasets"), six boots of one root disk and one storage disk.
 #
 # The Indium image's tree is packed into the dataset `base` of the root pool,
-# with one service: /test/dataset_check (tier1/src/dataset_check.ritz), whose
-# manifest (svc/test/fixtures/services_dataset) grants DATASET. It counts the
-# boots in /var and plays its part of each.
+# with two services (svc/test/fixtures/services_dataset): dataset_check
+# (tier1/src/dataset_check.ritz), whose manifest grants DATASET, counts the
+# boots in /var and plays its part of each, and starts the other, booted_tool.
 #
 # 1. From `base`. It is refused every call that must be, stages a clone,
-#    puts another /bin/true in it and confirms it; the old one still runs.
+#    puts another /bin/true in it and confirms it: the new one runs at once,
+#    and svcd still starts the old one for the service whose program it is.
 # 2. From the clone, on trial. The new /bin/true runs; svcd reports the
 #    boot once its services stayed up.
 # 3. From the clone for good. It rolls back, and leaves a clone unconfirmed.
-# 4. From `base`, both clones removed. It updates again.
+# 4. From `base`, both clones removed. It updates, rolls that back at once,
+#    and updates again.
 # 5. From the clone on trial, as `run=`: no svcd, so nothing reports it.
 # 6. From `base` again by itself, the reason on the console.
 #
@@ -196,5 +198,5 @@ boot 6 "mode=services" "dataset: boot 6 PASS" \
     "[root] system dataset base, the fallback: next never reported a successful boot"
 
 [ "$rc" -eq 0 ] || exit 1
-echo "PASS: a confirmed update boots, a rollback goes back, and an unreported boot falls back by itself ($ACCEL)"
+echo "PASS: a confirmed update runs at once and boots, a rollback goes back, and an unreported boot falls back by itself ($ACCEL)"
 exit 0

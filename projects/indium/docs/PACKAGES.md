@@ -424,7 +424,8 @@ keeps a broken proxy from wasting a download; the signatures are the trust.
              recorded; any failure discards the clone
           4. services the packages change are swapped from the clone
              (SUPERVISOR.md 9.3 steps 2-4); confirm
-          5. the next boot runs the new dataset, on trial (ROOT_POOL.md 3)
+          5. /bin is the new dataset's at once, and the next boot runs it,
+             on trial (ROOT_POOL.md 3)
 ```
 
 There is one installer, `updated` (S4 #6014), and one install routine,
@@ -436,10 +437,21 @@ clone until the reboot. The request gives, with each file, the SHA-256 of the
 refused. A package that is installed already, with every file intact, is
 reported as unchanged; when all of them are, there is no clone and no reboot.
 
-**When it takes effect.** A service is swapped live from the clone. Any
-other file takes effect at the next boot: the running `/bin` is the
-dataset the machine booted until then (ROOT_POOL.md 3, "The running system
-does not change"; a live switch of `/bin` is DL4 #6765's to decide).
+**When it takes effect.** At once, and for good: `rz install` means "this
+version of the program in the path from now on" (#7363).
+
+- **A program** in `/bin`, and a file in `/lib`, `/share`, `/src` or `/test`:
+  the next exec or open gets the new one, with no reboot. A program that runs
+  and a file that is open stay as they are (ROOT_POOL.md 3, "The live switch").
+- **A service** is swapped live from the clone. One that is not swapped
+  (SUPERVISOR.md 9.3 lists which) stays on the build the machine booted, also
+  when it is started again, until the next boot.
+- **A file in `/etc`**, such as a manifest or an app's registry entry, changes
+  with the next boot: `/etc` is a copy made at the boot.
+
+There is one update a boot: after one, `updated` refuses the next until the
+machine is restarted, or it would be left out of a clone made from the booted
+dataset.
 
 ### 5.2 From the repository
 
@@ -472,7 +484,7 @@ rz install steven
 #   builds steven release, packs steven-0.1.0+g<sha>.dirty<k>.rzpkg,
 #   signs it with the local key, then runs
 #   sudo --service updated -- update install <that file>
-reboot                                      # /bin/steven is the new build
+steven                                      # the new build, after a reboot too
 ```
 
 `rz install` itself holds no right to change the system. It builds first and
@@ -492,7 +504,8 @@ already had. To replace one binary, install the package that ships it.
 
 | What | Command | What happens |
 |---|---|---|
-| The last install, before or after its reboot | `sudo update rollback` | ROOT_POOL.md's rollback: the next boot runs the dataset from before, for good, the installed record with it |
+| The last install, before its reboot | `sudo update rollback` | `/bin` is the booted dataset's again at once, and the next boot runs it, for good, the installed record with it. A service that was swapped goes back with that boot, or with `svc rollback` |
+| The last install, after its reboot | `sudo update rollback` | ROOT_POOL.md's rollback: the next boot runs the dataset from before, for good. Nothing changes until then |
 | An install whose boot fails | nothing | the trial: a boot that never reports svcd ready falls back by itself |
 | A service that fails its watch window | nothing | svcd rolls the swap back (SUPERVISOR.md 9.2) |
 | A local build, later | `sudo update install steven` | the channel's build again (section 5.2) |
@@ -503,7 +516,8 @@ package, a downgrade on the prompt.
 `rz uninstall <pkg>` runs `sudo --service updated -- update uninstall <pkg>`.
 `updated` removes the files the installed record gives the package from a
 clone, takes them out of the record, and confirms the clone, as for an install
-(`harland/svc/src/pkg_uninstall.ritz`). It needs no signature: like a
+(`harland/svc/src/pkg_uninstall.ritz`): its programs are gone at once, and a
+service of it runs until the next boot. It needs no signature: like a
 rollback, it is the user's word on the prompt. The package's sequence stays in
 the record, so an older release still needs a downgrade's approval.
 
@@ -696,6 +710,6 @@ The work, under milestone IB #7352:
 
 DL2 #6763 (`rz install` from a local build, through `updated`) is section
 5.3 and now waits on P1, P2, P3 and #7363; DL3 #6764 puts a Prism app's
-registry entry in its package (section 2.4); DL4 #6765 is section 5.1's "next boot" for
-`/bin`; DL5 #6766's gate (edit rzsh, install, reboot, roll back) is section
-5.3 and 5.4 end to end.
+registry entry in its package (section 2.4); DL4 #6765 is section 5.1's live
+switch of `/bin`; DL5 #6766's gate (edit rzsh, install, reboot, roll back) is
+section 5.3 and 5.4 end to end.

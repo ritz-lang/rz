@@ -49,7 +49,9 @@
 #
 # The root pool's Persist (persist_system) serves the system datasets
 # instead (fs/system_sets.ritz): the one the boot runs from, which no call
-# changes, and while an update is staged its clone, at /staged.
+# changes, and while an update is staged its clone, at /staged. Once the clone
+# is confirmed the system directories are its, and the boot's own are at
+# /booted.
 #
 # The runtime tree's own changes (fs/kfs.ritz) share this module's checks:
 # remove_entry, rename_entry, link_entry, symlink_entry and
@@ -92,7 +94,8 @@ import fs.storage_crypt { CryptReport }
 import fs.homes { home_graft, home_of_path }
 import fs.home_keys { home_name_of }
 import fs.route {
-    HOME_DIR, STAGED_DIR, route_is_dir, route_is_persist, route_is_persist_root
+    BOOTED_DIR, HOME_DIR, STAGED_DIR, SYSTEM_DIRS, route_is_booted, route_is_dir,
+    route_is_persist, route_is_persist_root,
 }
 import fs.g2 {
     G2Error, KernelVolume, g2_open, g2_open_system, DiskAccess, g2_bytes_written, log_lost_write,
@@ -287,7 +290,8 @@ pub enum PoolSets
 
 # The root pool's datasets while the system runs.
 pub struct SystemSets
-    running: u64                # what the boot runs from: never changed
+    running: u64                # what the boot runs from, at BOOTED_DIR: never changed
+    live: u64                   # what SYSTEM_DIRS name: `running`, or a clone confirmed since
     staged: Option<StagedSet>   # the clone at STAGED_DIR, the one dataset calls may change
 
 # Where a path leads: a dataset, selected, and the path within it.
@@ -563,7 +567,7 @@ pub fn persist_system(
     files: fn() -> u64,
 ) -> Persist
     var p: Persist = persist_new(vol, dev, gate, clock, files)
-    p.sets = PoolSets.System(SystemSets { running: running, staged: None })
+    p.sets = PoolSets.System(SystemSets { running: running, live: running, staged: None })
     p.open_again = open_system_again
     p
 
@@ -572,13 +576,18 @@ pub fn persist_system(
 fn open_system_again(dev: *BlockDevice, now: i64) -> Result<KernelVolume, G2Error>
     g2_open_system(dev, DiskAccess.ReadWrite, now)
 
+# `path`, at or below `root`, as the dataset that is there has it.
+fn path_within(path: StrView, root: StrView) -> StrView
+    let below: StrView = path.skip(root.len())
+    if below.is_empty() then "/" else below
+
 # Persist.aim in the root pool.
 fn aim_system(sets: @SystemSets, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
-    var at: Place = Place { dataset: sets.running, path: path }
+    var at: Place = Place { dataset: sets.live, path: path }
     if route_is_dir(path, STAGED_DIR)
-        let below: StrView = path.skip(STAGED_DIR.len())
-        let clone: StagedSet = sets.staged_set()?
-        at = Place { dataset: clone.id, path: if below.is_empty() then "/" else below }
+        at = Place { dataset: sets.staged_set()?.id, path: path_within(path, STAGED_DIR) }
+    else if route_is_booted(path)
+        at = Place { dataset: sets.running, path: path_within(path, BOOTED_DIR) }
     checked<()>(vol.v.select(at.dataset))?
     Ok(at)
 
@@ -984,7 +993,7 @@ impl Persist
     # Send the next call on `vol` to the dataset `path` is in, and say where
     # that is: a home's, when the pool has one for it, else the system one;
     # in the root pool the staged clone's for a path at STAGED_DIR (NoEnt
-    # without one), else the running one's.
+    # without one), the boot's for one at BOOTED_DIR, else the live one's.
     fn aim(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         match self.sets
             Homes => self.aim_home(vol, path)
@@ -1229,6 +1238,9 @@ impl Persist
     # what was written, and Busy while the running dataset is itself on trial.
     # Discard is Busy while a file of the clone is open.
     # RollBack: NoEnt without a fallback.
+    # From a Confirm on, SYSTEM_DIRS name the clone, and from a RollBack of it
+    # the running dataset again; an open file stays the one it was. A RollBack
+    # to an older dataset than the running one leaves them for the next boot.
     pub fn change_system(self: @&Persist, step: SystemStep) -> Result<SystemDone, Errno>
         self.gate.enter()?
         defer self.gate.leave()
@@ -1254,13 +1266,14 @@ impl Persist
             Clone(name) => self.clone_held(sets, name)
             Confirm => self.confirm_held(sets)
             RollBack =>
-                if stepped<bool>(self, roll_back(@&*vol))?
-                    return Ok(SystemDone.Changed)
-                Err(Errno.NoEnt)
+                if not stepped<bool>(self, roll_back(@&*vol))?
+                    return Err(Errno.NoEnt)
+                self.go_live(sets.running)
+                Ok(SystemDone.Changed)
             Discard =>
                 let clone: StagedSet = sets.staged_set()?
                 stepped<()>(self, unstage(@&*vol, sets.running, clone.id))?
-                self.sets = PoolSets.System(SystemSets { running: sets.running, staged: None })
+                self.keep_staged(None)
                 Ok(SystemDone.Changed)
             Settle =>
                 let was_trial: bool = stepped<bool>(self, settle(@&*vol, sets.running))?
@@ -1272,7 +1285,7 @@ impl Persist
         let vol: *KernelVolume = self.vol
         let id: u64 = stepped<u64>(self, stage(@&*vol, sets.running, name))?
         let clone: StagedSet = StagedSet { id: id, failures: self.sync_failures }
-        self.sets = PoolSets.System(SystemSets { running: sets.running, staged: Some(clone) })
+        self.keep_staged(Some(clone))
         Ok(SystemDone.Changed)
 
     fn confirm_held(self: @&Persist, sets: SystemSets) -> Result<SystemDone, Errno>
@@ -1283,8 +1296,25 @@ impl Persist
         if not stepped<bool>(self, confirm(@&*vol, sets.running, clone.id))?
             return Err(Errno.Busy)
         self.pending = false
-        self.sets = PoolSets.System(SystemSets { running: sets.running, staged: None })
+        self.keep_staged(None)
+        self.go_live(clone.id)
         Ok(SystemDone.Changed)
+
+    fn keep_staged(self: @&Persist, staged: Option<StagedSet>)
+        match @&self.sets
+            Homes => pass
+            System(sets) => sets.staged = staged
+
+    # Have SYSTEM_DIRS name dataset `id`.
+    fn go_live(self: @&Persist, id: u64)
+        match @&self.sets
+            Homes => return
+            System(sets) =>
+                if sets.live == id
+                    return
+                sets.live = id
+        for dir in SYSTEM_DIRS
+            self.tell(PoolChange.Name(dir))
 
     # Whether a clone is staged.
     pub fn has_staged(self: @Persist) -> bool

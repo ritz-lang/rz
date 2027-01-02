@@ -13,7 +13,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_strview }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 import goliath.block_store { BlockDevice }
 import goliath.dataset_item { BootItem }
 import goliath.txg { Committed }
@@ -36,6 +36,7 @@ const MANY_WRITES: i64 = 400
 const FILL_PIECE: i64 = 262144
 const TOOL: StrView = "/bin/tool"
 const STAGED_TOOL: StrView = "/staged/bin/tool"
+const BOOTED_TOOL: StrView = "/booted/bin/tool"
 
 struct RamDisk
     data: Vec<u8>
@@ -273,20 +274,95 @@ fn test_only_the_staged_clone_takes_a_change() -> i32
     reads(@&b.p, STAGED_TOOL, "new")
     0
 
+# What `h` holds, whose text is 3 bytes long.
+[[test_helper]]
+fn still_reads(p: @&Persist, h: @FileHandle, want: StrView)
+    var bytes: [3]u8 = [0; 3]
+    assert p.read_at(h, 0, @bytes).unwrap() == 3, "the handle reads"
+    assert strview_from_bytes(@bytes).eq(want), "the file it was opened on"
+
 [[test]]
-fn test_a_confirmed_clone_runs_at_the_next_boot_and_not_before() -> i32
+fn test_a_confirmed_clone_is_what_paths_name_at_once_and_at_the_next_boot() -> i32
     var m: Machine = packed(false)
     var b: Booted = boots(@m, "base", "current")
     let tool: FileHandle = b.p.open(TOOL).unwrap()
-    updated(@&b.p, "next", "new")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    ok(wrote(@&b.p, "/staged/bin/added", "add"))
     reads(@&b.p, TOOL, "old")
-    var bytes: [3]u8 = [0; 3]
-    assert b.p.read_at(@tool, 0, @bytes).unwrap() == 3 and bytes[0] == 'o', "a running program"
+    ok(b.p.change_system(SystemStep.Confirm))
+    reads(@&b.p, TOOL, "new")
+    reads(@&b.p, "/bin/added", "add")
+    still_reads(@&b.p, @tool, "old")
     refused(b.p.stat(STAGED_TOOL), Errno.NoEnt)
+    refused(wrote(@&b.p, TOOL, "x"), Errno.RoFs)
     var m2: Machine = cut(@m)
     var second: Booted = boots(@m2, "next", "trial")
     reads(@&second.p, TOOL, "new")
     refused(wrote(@&second.p, TOOL, "x"), Errno.RoFs)
+    0
+
+# svcd starts services from there: a build it was not asked to swap to is
+# never what a restart runs.
+[[test]]
+fn test_the_dataset_a_boot_chose_stays_readable_at_its_own_path() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    reads(@&b.p, BOOTED_TOOL, "old")
+    assert b.p.stat("/booted").is_ok(), "its root"
+    updated(@&b.p, "next", "new")
+    reads(@&b.p, BOOTED_TOOL, "old")
+    refused(wrote(@&b.p, BOOTED_TOOL, "x"), Errno.RoFs)
+    refused(b.p.remove(BOOTED_TOOL, RemoveKind.File), Errno.RoFs)
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "next", "trial")
+    reads(@&second.p, BOOTED_TOOL, "new")
+    0
+
+[[test]]
+fn test_a_rollback_of_an_update_of_this_boot_puts_the_paths_back() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    let tool: FileHandle = b.p.open(TOOL).unwrap()
+    ok(b.p.change_system(SystemStep.RollBack))
+    reads(@&b.p, TOOL, "old")
+    still_reads(@&b.p, @tool, "new")
+    updated(@&b.p, "later", "3rd")
+    reads(@&b.p, TOOL, "3rd")
+    var m2: Machine = cut(@m)
+    var second: Booted = boots(@m2, "later", "trial")
+    reads(@&second.p, TOOL, "3rd")
+    0
+
+# A confirm that is refused or not stored leaves the paths as they were.
+[[test]]
+fn test_a_confirm_that_fails_switches_nothing() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    ok(b.p.change_system(SystemStep.Clone("next")))
+    ok(wrote(@&b.p, STAGED_TOOL, "new"))
+    ok(b.p.save())
+    m.disk.allowed = 0
+    assert b.p.change_system(SystemStep.Confirm).is_err(), "the boot item is not written"
+    m.disk.allowed = UNLIMITED
+    reads(@&b.p, TOOL, "old")
+    0
+
+# After a failed commit the pool is opened again, with every dataset a path
+# names.
+[[test]]
+fn test_the_switch_outlives_a_reopen_of_the_pool() -> i32
+    var m: Machine = packed(false)
+    var b: Booted = boots(@m, "base", "current")
+    updated(@&b.p, "next", "new")
+    ok(b.p.change_system(SystemStep.Clone("later")))
+    ok(wrote(@&b.p, STAGED_TOOL, "3rd"))
+    m.disk.allowed = 0
+    assert b.p.save().is_err(), "the commit fails"
+    m.disk.allowed = UNLIMITED
+    reads(@&b.p, TOOL, "new")
+    reads(@&b.p, BOOTED_TOOL, "old")
     0
 
 [[test]]
@@ -425,13 +501,14 @@ fn is_kept(path: StrView) -> bool
 
 # Cloning and discarding change what every path at /staged names, and a write
 # there ends the copies fds hold of the file; what is kept of the running
-# system's names stays.
+# system's names stays until a confirm or its rollback has them name another's.
 [[test]]
 fn test_nothing_kept_of_the_staged_tree_outlives_a_change_to_it() -> i32
     var m: Machine = packed(false)
     var b: Booted = boots(@m, "base", "current")
     b.p.changing = forget_changed
     g_stats.keep("/bin/none", PathAnswer.Missing, g_gens.stamp(0))
+    g_stats.keep("/booted/bin/none", PathAnswer.Missing, g_gens.stamp(0))
     keep_missing()
     ok(b.p.change_system(SystemStep.Clone("next")))
     assert not is_kept(STAGED_TOOL), "the clone has the tool"
@@ -454,9 +531,14 @@ fn test_nothing_kept_of_the_staged_tree_outlives_a_change_to_it() -> i32
     keep_missing()
     ok(b.p.change_system(SystemStep.Clone("next")))
     keep_missing()
+    assert is_kept("/bin/none"), "the running system did not change yet"
     ok(b.p.change_system(SystemStep.Confirm))
     assert not is_kept(STAGED_TOOL), "nothing is staged once it is confirmed"
-    assert is_kept("/bin/none"), "the running system did not change"
+    assert not is_kept("/bin/none"), "the clone may have it"
+    assert is_kept("/booted/bin/none"), "what the boot chose did not change"
+    g_stats.keep("/bin/none", PathAnswer.Missing, g_gens.stamp(0))
+    ok(b.p.change_system(SystemStep.RollBack))
+    assert not is_kept("/bin/none"), "nor is the clone's kept after the rollback"
     0
 
 # The pools' thread commits what a clone's files owe.

@@ -446,10 +446,11 @@ The same tree packs to the same bytes.
 package with the developer's local key (`src/signing_keys.ritz`) unless
 `--sign` names another, then runs `sudo --service updated -- update install
 FILE`: the trusted prompt comes once the package is finished, and only the
-updater's client gets the right to change the system. `rz uninstall
-<package>` runs `update uninstall` the same way. rz exits with the client's
-status: 0 done, 1 failed or refused, 2 usage, 3 no answer. On Linux both
-refuse and exit 2; library packages are `rz lib install`.
+updater's client gets the right to change the system. The next exec of a
+program runs the new build, with no reboot. `rz uninstall <package>` runs
+`update uninstall` the same way. rz exits with the client's status: 0 done,
+1 failed or refused, 2 usage, 3 no answer. On Linux both refuse and exit 2;
+library packages are `rz lib install`.
 
 ## Remaining limitation: build and test still reach Python
 
