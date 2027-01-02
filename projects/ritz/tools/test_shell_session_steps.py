@@ -166,6 +166,23 @@ def test_only_a_service_line_is_set_aside_from_an_answer():
     ])
 
 
+@pytest.mark.unit
+def test_a_service_line_is_no_part_of_what_a_command_printed():
+    """resolvd logged its lease inside `ls -1 /sys/net` and failed it. A
+    service's line goes, before the echo or inside the answer; a kernel line
+    and a shell job's stay, for the check to judge."""
+    def check(out, want):
+        assert ss.command_output(out) == want
+
+    assert_rows(check, [
+        ("inside", (b"ls\r\n\x1b[00marp\x1b[0m\r\n" + LEASE + b"\x1b[01;34mdns/\x1b[0m\r\n/> ", ["arp", "dns/"])),
+        ("before-the-echo", (LEASE + b"ls\r\narp\r\n/> ", ["arp"])),
+        ("kernel-line", (b"ls\r\n[   13.240259] kfs: attached\r\n/> ", ["[   13.240259] kfs: attached"])),
+        ("job-line", (b"ls &\r\n[1] 42\r\n/> ", ["[1] 42"])),
+        ("nothing-came", (None, [])),
+    ])
+
+
 INDIUM_TOOLS = REPO / "projects/indium/tools"
 RPERF_TOOLS = REPO / "projects/rperf/tools"
 
