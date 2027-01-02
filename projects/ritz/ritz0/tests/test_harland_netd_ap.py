@@ -180,5 +180,6 @@ def test_the_bsp_serves_and_returns_a_forwarded_netd_before_sched_start():
     # pid 1's kernel waits for netd yield; a FORWARD taken only at a block or
     # the idle loop would leave netd's forwarded syscalls unserved.
     sched = _code(KERNEL_SRC / "proc" / "sched.ritz")
-    body = _fn_body(sched, "sched_yield")
+    assert "sched_pick_again()" in _fn_body(sched, "sched_yield")
+    body = _fn_body(sched, "sched_pick_again")
     _in_order(body, "disable_interrupts()", "mbox_has_work(cpu_index())", "mbox_drain()", "sched_pick(cpu_index())")

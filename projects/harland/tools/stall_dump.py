@@ -56,7 +56,7 @@ PROC_LAYOUT = {
     "home": 780,
     "on": 784,
     "block": 796,
-    "size": 856,
+    "size": 864,
 }
 PROC_NAME_MAX = 32
 
