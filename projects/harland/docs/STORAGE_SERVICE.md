@@ -606,7 +606,10 @@ call or `ServiceConnect("storage")` (#7021), as `NetAttach` makes netd's:
   on the path as resolved, which is where SYSTEM.md section 2 puts the check
   today. `NsNarrow` and `CapRevoke` rewrite the page under a sequence
   counter, so a revoked right is gone at the next request, not the next
-  connect;
+  connect. Before the kernel maps the ring into its process it sets
+  `STORE_GRANT_OWN_RING` in the grant word. `Share` names another process by
+  pid, which is then the client's word and not the kernel's, so the service
+  refuses it there, by a read of the page made after it took the request;
 - a **grant page**, written by the service and read-only to the client:
   for each open handle, the memory object behind it (5.4) and the rights of
   the open. The kernel reads it at an `Mmap` and at a proxied `read`. It

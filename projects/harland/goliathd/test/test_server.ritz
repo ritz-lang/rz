@@ -11,7 +11,7 @@ import ritzlib.strview { StrView, strview_from_bytes }
 import storage_abi.exchange {
     StoreReq, StoreDone, AuthPage, AuthCap, GrantEntry, STORE_REGION_SIZE, STORE_DEPTH,
     STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX, STORE_HANDLES_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
-    STORE_RIGHT_READ, STORE_RIGHT_WRITE,
+    STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_GRANT_OWN_RING,
 }
 import storage_abi.request {
     StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_ARGS, store_req,
@@ -19,9 +19,10 @@ import storage_abi.request {
 import storage_abi.ring { StoreClient, Submit, store_region }
 import goliathd.grants { Grants, GrantPage }
 import goliathd.handles { Handles }
+import goliathd.pool { Clocks }
 import goliathd.server { Server, Round, BATCH_MAX, IDLE_WAIT_MS, wait_ms }
 import test.support.ram_disk { RamDisk }
-import test.support.served { served_pool }
+import test.support.served { served_now, served_pool, served_wall }
 import test.support.session { auth_cap, ALL_RIGHTS }
 import test.support.peer { Peer, peer, trusted, attached, next_answer, create_rw, on }
 
@@ -90,6 +91,80 @@ fn test_server_shares_a_parents_open_with_its_childs_exchange() -> i32
     child.sent(StoreKind.Close, 8, on(h, 0), "")
     server.round()
     assert next_answer(@&child).status == 0 - Errno.BadF.code(), "closed once"
+    0
+
+# A process that writes its own ring could name any pid: nothing it asks
+# is a share, and the handle it named stays its owner's alone.
+[[test]]
+fn test_server_refuses_a_share_from_a_client_that_writes_its_ring() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var victim: Peer = trusted()
+    var thief: Peer = trusted()
+    attached(@&server, @&victim, PARENT)
+    attached(@&server, @&thief, CHILD)
+    victim.sent(StoreKind.Open, 1, create_rw(), "/store/secret")
+    server.round()
+    let h: u64 = next_answer(@&victim).value
+    thief.auth.grant = STORE_GRANT_OWN_RING
+    thief.sent(StoreKind.Share, 2, shared(h, PARENT), "")
+    server.round()
+    assert next_answer(@&thief).status == 0 - Errno.Perm.code(), "no share"
+    thief.sent(StoreKind.StatHandle, 3, on(h, 0), "")
+    server.round()
+    assert next_answer(@&thief).status != 0, "the handle is not the thief's"
+    0
+
+# The page cannot be read while the kernel rewrites it: no share then.
+[[test]]
+fn test_server_refuses_a_share_while_the_authority_is_rewritten() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var parent: Peer = trusted()
+    var child: Peer = trusted()
+    attached(@&server, @&parent, PARENT)
+    attached(@&server, @&child, CHILD)
+    parent.sent(StoreKind.Open, 1, create_rw(), "/store/out")
+    server.round()
+    let h: u64 = next_answer(@&parent).value
+    child.auth.seq = 1
+    child.sent(StoreKind.Share, 2, shared(h, PARENT), "")
+    server.round()
+    assert next_answer(@&child).status == 0 - Errno.Perm.code(), "not steady, no share"
+    0
+
+# The client whose ring the kernel maps while the service applies its last
+# request, and the handle of PARENT's it then asks for.
+var g_racer: Option<*Peer> = None
+var g_wanted: u64 = 0
+
+fn wall_as_the_ring_is_mapped() -> i64
+    match g_racer
+        Some(at) =>
+            let racer: @&Peer = @&*at
+            g_racer = None
+            racer.auth.grant = STORE_GRANT_OWN_RING
+            racer.sent(StoreKind.Share, 3, shared(g_wanted, PARENT), "")
+        None => pass
+    served_wall()
+
+# The ring is mapped while a batch of its exchange runs: a share published
+# then is taken by that same batch, and is judged by the page as it is now.
+[[test]]
+fn test_server_refuses_a_share_written_while_a_batch_runs() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    server.pool().clocks = Clocks { since_boot: served_now, wall: wall_as_the_ring_is_mapped }
+    var victim: Peer = trusted()
+    var thief: Peer = trusted()
+    attached(@&server, @&victim, PARENT)
+    attached(@&server, @&thief, CHILD)
+    victim.sent(StoreKind.Open, 1, create_rw(), "/store/secret")
+    server.round()
+    g_wanted = next_answer(@&victim).value
+    g_racer = Some(@&thief)
+    thief.sent(StoreKind.Mkdir, 2, NO_ARGS, "/store/dir")
+    let r: Round = server.round()
+    assert r.answered == 2, "one batch took both"
+    assert next_answer(@&thief).status == 0, "the mkdir"
+    assert next_answer(@&thief).status == 0 - Errno.Perm.code(), "the share"
     0
 
 # A share names a handle the giver holds, a giver that is a client, and an
