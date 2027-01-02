@@ -257,7 +257,7 @@ designed but not built: [SESSION_MANAGER.md](SESSION_MANAGER.md). Its section
 
 Passwords and passphrases live in buffers zeroed on drop. They are in no
 argument, environment or file, and on no log: a refusal names the rule, never
-the answer. The program holds DISPLAY, INPUT, BLOCK and NAMESPACE while it
+the answer. The program holds DISPLAY, INPUT, BLOCK, NAMESPACE and NETWORK while it
 runs, copies init revokes when it exits.
 
 ## Testing it
