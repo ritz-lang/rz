@@ -136,7 +136,9 @@ play the device's side of TX (read the lines up to the doorbell and
 complete them), RX (fill the next posted buffer) and the AENQ. Every
 bring-up error is reached, each admin step held silent, refused and
 answered with the wrong id, and both rings run past three phase laps. The
-same model without BAR2 and the LLQ feature runs the host TX ring.
+same model without BAR2 and the LLQ feature runs the host TX ring. In four
+more tests a second process completes an RX, TX, AENQ or admin entry while
+the driver polls it.
 
 `test/test_window_below_msix.ritz` holds the register window's bound,
 `test/test_ena_llq_bar.ritz` what BAR2 may be,

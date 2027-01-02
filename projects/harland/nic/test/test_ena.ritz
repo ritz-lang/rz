@@ -101,6 +101,18 @@ var g_rx_head: u32
 var g_rx_cq_tail: u32
 var g_aenq_tail: u32
 
+# The admin rings up() was given.
+var g_aq_at: u64
+var g_acq_at: u64
+# Whether the flood's device process answers the admin commands; if not, the
+# AQ doorbell does.
+var g_admin_raced: bool
+# DEV_STS reads since the last AQ doorbell.
+var g_sts_reads: u32
+# The DEV_STS reads after which a raced admin wait stops for the device: one
+# that is off its CPU must not time the command out.
+const PATIENT_READS: u32 = 100000
+
 fn reg(off: u32) -> u32
     g_reg[off / 4]
 
@@ -124,6 +136,10 @@ impl Regs for Model
             return ALL_ONES
         if off == REG_DEV_STS and g_fatal
             return reg(off) | DEV_STS_FATAL_ERROR
+        if off == REG_DEV_STS and g_admin_raced
+            g_sts_reads += 1
+            if g_sts_reads > PATIENT_READS
+                await_written(g_flood.polled)
         reg(off)
 
     fn wr(self: @&Model, off: u32, v: u32)
@@ -135,7 +151,11 @@ impl Regs for Model
         if off == REG_DEV_CTL
             dev_ctl(v)
         else if off == REG_AQ_DB
-            admin_doorbell(v)
+            if g_admin_raced
+                g_sts_reads = 0
+                atomic_store(@g_flood.polled, g_flood.polled + 1)
+            else
+                admin_doorbell(v)
 
 struct Llq
     unused: u32
@@ -168,11 +188,15 @@ fn admin_doorbell(tail: u32)
         g_aq_head = g_aq_head + 1
         guard = guard + 1
 
+# Where an admin completion's status and phase are in its first word.
+const ACQ_STATUS_SHIFT: u32 = 16
+const ACQ_PHASE_SHIFT: u32 = 24
+
 fn blank() -> AcqCommon
     AcqCommon { command_id: 0, status: 0, flags: 0, extended_status: 0, sq_head: 0 }
 
 fn admin_command(n: u32)
-    let at: u64 = @g_admin_sq as u64 + ((n % ADMIN_DEPTH) * ADMIN_ENTRY_BYTES) as u64
+    let at: u64 = g_aq_at + ((n % ADMIN_DEPTH) * ADMIN_ENTRY_BYTES) as u64
     let c: AqCommon = get<AqCommon>(at)
     if ((c.flags & AQ_FLAG_PHASE) as u32) != lap_phase(n, ADMIN_DEPTH)
         g_bad_phase = true
@@ -182,7 +206,7 @@ fn admin_command(n: u32)
         g_ops[k] = c.opcode
     if k == g_silent_at
         return
-    let resp: u64 = @g_admin_cq as u64 + ((g_acq_tail % ADMIN_DEPTH) * ADMIN_ENTRY_BYTES) as u64
+    let resp: u64 = g_acq_at + ((g_acq_tail % ADMIN_DEPTH) * ADMIN_ENTRY_BYTES) as u64
     admin_answer(c.opcode, at, resp)
     var status: u8 = ADMIN_SUCCESS
     if k == g_refuse_at
@@ -190,17 +214,13 @@ fn admin_command(n: u32)
     var id: u32 = c.command_id as u32
     if k == g_mismatch_at
         id = (id + 1) & AQ_COMMAND_ID_MASK
-    put<AcqCommon>(resp, AcqCommon {
-        command_id: id as u16,
-        status: status,
-        flags: lap_phase(g_acq_tail, ADMIN_DEPTH) as u8,
-        extended_status: 0,
-        sq_head: 0
-    })
+    let phase: u32 = lap_phase(g_acq_tail, ADMIN_DEPTH)
+    let common: u32 = id | ((status as u32) << ACQ_STATUS_SHIFT) | (phase << ACQ_PHASE_SHIFT)
+    volatile_store(resp as *u64, common as u64)
     g_acq_tail = g_acq_tail + 1
 
 # The command at `cmd`'s payload answered at `resp`; its common
-# descriptor is written after.
+# descriptor is written after, in one store as the device's DMA does.
 fn admin_answer(op: u8, cmd: u64, resp: u64)
     let id: u8 = get<GetFeatureCmd>(cmd).feat.feature_id
     if op == OP_GET_FEATURE
@@ -448,9 +468,11 @@ fn llq_window() -> Option<LlqWindow<Llq>>
 # up() over the model as model_reset left it (and as a test then changed
 # it), the rings zeroed as DrvDmaAlloc gives them.
 fn try_up_with(d: EnaDma) -> Result<NetInfo, EnaUpError>
+    g_aq_at = d.admin_sq.virt
+    g_acq_at = d.admin_cq.virt
+    put<[256]u64>(g_aq_at, [0; 256])
+    put<[256]u64>(g_acq_at, [0; 256])
     for i in 0..256
-        g_admin_sq[i] = 0
-        g_admin_cq[i] = 0
         g_tx_cq[i] = 0
     for i in 0..128
         g_aenq[i] = 0
@@ -831,8 +853,8 @@ fn test_rx_completion_is_whole_with_first_and_last() -> i32
     assert cdesc(RX_CDESC_FIRST | RX_CDESC_LAST).is_whole()
     assert not cdesc(RX_CDESC_FIRST).is_whole()
     assert not cdesc(RX_CDESC_LAST).is_whole()
-    assert cdesc(1 << RX_CDESC_PHASE_SHIFT).phase() == 1
-    assert cdesc(RX_CDESC_FIRST).phase() == 0
+    assert rx_cdesc_phase(1 << RX_CDESC_PHASE_SHIFT) == 1
+    assert rx_cdesc_phase(RX_CDESC_FIRST) == 0
     0
 
 [[test]]
@@ -1471,6 +1493,9 @@ struct Flood
     tx_cq: [256]TxCdesc              # ENA_RING
     events: [16]AenqEntry            # AENQ_DEPTH
     written: u32                     # entries the device has written
+    polled: u32                      # entries the driver has begun to poll for
+    admin_sq: [256]u64
+    admin_cq: [256]u64
 
 var g_flood: *Flood = null
 
@@ -1491,7 +1516,11 @@ fn flooded(device: fn() -> i32) -> RacingDevice
 # Wait until the device is a whole lap of `depth` entries ahead of call
 # `call`, the first being 0.
 fn await_lap(call: u32, depth: u32)
-    while volatile_load(@g_flood.written) < (call + 1) * depth
+    await_written((call + 1) * depth)
+
+# Wait until the device has written `n` entries.
+fn await_written(n: u32)
+    while volatile_load(@g_flood.written) < n
         pass
 
 # Entry `k` may be written once the driver, `head` entries in, has read the
@@ -1582,4 +1611,161 @@ fn test_rx_burst_reads_one_lap_of_events_from_a_device_that_never_stops() -> i32
         assert recv_one(n).is_none()
         assert n.aenq_events == ((call + 1) * AENQ_DEPTH) as u64, "one lap a call"
     assert last_write(REG_AENQ_HEAD_DB) == (FLOOD_CALLS + 1) * AENQ_DEPTH
+    0
+
+# ---------------------------------------------------------------------------
+# A device that completes an entry while the driver polls it
+# ---------------------------------------------------------------------------
+
+const RACED_ENTRIES: u32 = 50000
+const RACED_BRING_UPS: u32 = 3000
+# The device's wait before each completion runs through 0..this many spins,
+# so its store falls at every point of the driver's poll.
+const RACED_SPINS: u32 = 61
+const RACED_LEN: u64 = 60
+
+# Wait until the driver polls for entry `k`, then a little longer.
+fn await_poll(k: u32)
+    while atomic_load(@g_flood.polled) != k + 1
+        pass
+    for _ in 0..k % RACED_SPINS
+        let _ = volatile_load(@g_flood.polled)
+
+# A completion ring the device writes one entry of at a time. `done` and
+# `pending` are an entry's first 8 bytes with the phase bit clear: as the
+# device completes it, and as it stands until then.
+struct RacedRing
+    at: u64
+    entry_bytes: u64
+    depth: u32
+    phase_bit: u64
+    pending: u64
+    done: u64
+
+impl RacedRing
+    # Entry `k`'s first 8 bytes, in one store as the device's DMA does.
+    fn put_entry(self: @RacedRing, k: u32, word: u64, phase: u32)
+        let slot: u64 = self.at + (k % self.depth) as u64 * self.entry_bytes
+        volatile_store(slot as *u64, word | (self.phase_bit * phase as u64))
+
+    # Complete each entry as the driver polls it. The one after it is made
+    # pending first: the driver may look at it as soon as this one is done.
+    fn complete_polled(self: @RacedRing)
+        for k in 0..RACED_ENTRIES
+            await_poll(k)
+            self.put_entry(k + 1, self.pending, 1 - lap_phase(k + 1, self.depth))
+            self.put_entry(k, self.done, lap_phase(k, self.depth))
+
+# A whole frame in buffer 0 each time.
+fn complete_polled_rx() -> i32
+    let ring = RacedRing {
+        at: @g_flood.rx_cq as u64,
+        entry_bytes: sizeof(RxCdesc) as u64,
+        depth: ENA_RING,
+        phase_bit: 1 << RX_CDESC_PHASE_SHIFT as u64,
+        pending: STRANGE_ID as u64 << 48,
+        done: (RX_CDESC_FIRST | RX_CDESC_LAST) as u64 | (RACED_LEN << 32)
+    }
+    ring.complete_polled()
+    0
+
+# Buffer 0 sent each time.
+fn complete_polled_tx() -> i32
+    let ring = RacedRing {
+        at: @g_flood.tx_cq as u64,
+        entry_bytes: sizeof(TxCdesc) as u64,
+        depth: ENA_RING,
+        phase_bit: TX_CDESC_PHASE as u64 << 24,
+        pending: STRANGE_ID as u64,
+        done: 0
+    }
+    ring.complete_polled()
+    0
+
+# The link up each time.
+fn complete_polled_events() -> i32
+    for i in 0..AENQ_DEPTH
+        g_flood.events[i].data[0] = AENQ_LINK_UP
+    let ring = RacedRing {
+        at: @g_flood.events as u64,
+        entry_bytes: AENQ_ENTRY_BYTES as u64,
+        depth: AENQ_DEPTH,
+        phase_bit: AENQ_FLAG_PHASE as u64 << 32,
+        pending: AENQ_KEEP_ALIVE as u64,
+        done: AENQ_LINK_CHANGE as u64
+    }
+    ring.complete_polled()
+    0
+
+# Each bring-up's admin commands, from the start of both admin rings.
+fn complete_polled_admin() -> i32
+    g_aq_at = @g_flood.admin_sq as u64
+    g_acq_at = @g_flood.admin_cq as u64
+    for k in 0..RACED_BRING_UPS * ADMIN_STEPS
+        await_poll(k)
+        g_acq_tail = k % ADMIN_STEPS
+        admin_command(k % ADMIN_STEPS)
+        volatile_store(@g_flood.written, k + 1)
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_a_good_frame_completed_during_the_poll_is_not_dropped() -> i32
+    let device = flooded(complete_polled_rx)
+    let n = @&g_flood.nic
+    for k in 0..RACED_ENTRIES
+        atomic_store(@g_flood.polled, k + 1)
+        var f: RxFrame = must_rx(n)
+        while f.token == NONE
+            assert n.bad_completions == 0, "a good completion named no buffer"
+            assert n.rx_dropped == 0, "a good frame counted as bad"
+            f = must_rx(n)
+        assert f.token == 0 and f.bytes.len == RACED_LEN as i64, "the whole frame"
+        release_one(n, f)
+    assert n.bad_completions == 0 and n.rx_dropped == 0, "no frame dropped"
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_a_tx_completion_written_during_the_poll_frees_its_buffer() -> i32
+    let device = flooded(complete_polled_tx)
+    let n = @&g_flood.nic
+    for k in 0..RACED_ENTRIES
+        let t: TxFrame = must_tx(n)
+        assert t.token == 0, "the buffer the device completes"
+        send_one(n, t, RACED_LEN as i64)
+        atomic_store(@g_flood.polled, k + 1)
+        while n.tx_free() != ENA_RING_USABLE as i64
+            assert n.bad_completions == 0, "a good completion named no buffer"
+    assert n.bad_completions == 0
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_a_link_change_written_during_the_poll_is_not_taken_for_another_event() -> i32
+    let device = flooded(complete_polled_events)
+    let n = @&g_flood.nic
+    for k in 0..RACED_ENTRIES
+        n.link_up = false
+        atomic_store(@g_flood.polled, k + 1)
+        while n.aenq_events == k as u64
+            assert recv_one(n).is_none()
+        assert n.link().link_up == 1, "the link change was taken"
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_an_admin_completion_written_during_the_poll_is_the_command_s() -> i32
+    let device = flooded(complete_polled_admin)
+    g_admin_raced = true
+    var d: EnaDma = dma()
+    d.admin_sq.virt = @g_flood.admin_sq as u64
+    d.admin_cq.virt = @g_flood.admin_cq as u64
+    for _ in 0..RACED_BRING_UPS
+        model_reset()
+        match try_up_with(d)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "up() over a device that answers every command"
+    g_admin_raced = false
     0
