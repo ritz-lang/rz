@@ -1,0 +1,107 @@
+# Host tests for what `updated` keeps of the package repository
+# (src/channel_store.ritz): a download counts only once its bytes are the ones
+# asked for, whatever the process that fetched it left in the directory.
+
+import ritzlib.fs { discard_tree, mkdir, path_exists, path_join, symlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import channel_store { ChannelStore, cache_name, channel_store }
+import repo_index { Listed, RepoIndex, Withdrawn }
+
+const BYTES: StrView = "a package's archive"
+const DIR_MODE: i32 = 448               # 0700
+
+# A store of its own, removed when it goes.
+struct Kept
+    dir: String
+    store: ChannelStore
+
+impl Drop for Kept
+    fn drop(self: @&Kept)
+        discard_tree(self.dir.as_view())
+
+[[test_helper]]
+fn kept(label: StrView) -> Kept
+    let dir: String = sandbox_path("channel-store", label)
+    discard_tree(dir.as_view())
+    let store: ChannelStore = channel_store("/", dir.as_view())
+    assert store.prepare().is_ok(), "the directories are made"
+    Kept { dir: dir, store: store }
+
+# A package whose archive is BYTES.
+fn listed() -> Listed
+    Listed {
+        name: string_from("one"), version: string_from("1.0"), sequence: 1,
+        path: string_from("pkgs/one"), size: BYTES.len, digest: sha256_digest(BYTES.as_bytes()),
+    }
+
+# Put `text` where the archive of `package` goes.
+[[test_helper]]
+fn put(store: @ChannelStore, package: @Listed, text: StrView)
+    let path: String = store.path_of(cache_name(package).as_view())
+    assert write_file(path.as_view(), text).is_ok(), "the download is written"
+
+[[test]]
+fn test_only_the_bytes_that_were_asked_for_count() -> i32
+    let k: Kept = kept("bytes")
+    let one: Listed = listed()
+    assert not k.store.holds(@one).unwrap(), "nothing is there"
+    put(@k.store, @one, BYTES)
+    assert k.store.holds(@one).unwrap()
+    put(@k.store, @one, "b package's archive")
+    assert not k.store.holds(@one).unwrap(), "as long, and other bytes"
+    put(@k.store, @one, "a package's archive, and more")
+    assert not k.store.holds(@one).unwrap()
+    put(@k.store, @one, "a package's")
+    assert not k.store.holds(@one).unwrap()
+    0
+
+[[test]]
+fn test_a_link_or_a_directory_is_no_download() -> i32
+    let k: Kept = kept("link")
+    let one: Listed = listed()
+    let real: String = path_join(k.dir.as_view(), "elsewhere")
+    assert write_file(real.as_view(), BYTES).is_ok()
+    let at: String = k.store.path_of(cache_name(@one).as_view())
+    assert symlink(real.as_view(), at.as_view()).is_ok()
+    assert not k.store.holds(@one).unwrap(), "a link is not followed"
+    assert k.store.read(cache_name(@one).as_view(), 1000).is_err()
+    let d: Kept = kept("dir")
+    let dir: String = d.store.path_of(cache_name(@one).as_view())
+    assert mkdir(dir.as_view(), DIR_MODE).is_ok()
+    assert not d.store.holds(@one).unwrap()
+    0
+
+[[test]]
+fn test_a_prune_leaves_only_what_the_index_has() -> i32
+    let k: Kept = kept("prune")
+    let one: Listed = listed()
+    put(@k.store, @one, BYTES)
+    let stray: String = k.store.path_of("stray")
+    assert write_file(stray.as_view(), "x").is_ok()
+    let tree: String = k.store.path_of("tree")
+    assert mkdir(tree.as_view(), DIR_MODE).is_ok()
+    assert write_file(path_join(tree.as_view(), "x").as_view(), "x").is_ok()
+    var index = RepoIndex {
+        channel: string_from("main"), generation: 1, created: 1, expires: 2,
+        packages: vec_new<Listed>(), withdrawn: vec_new<Withdrawn>(),
+    }
+    index.packages.push(listed())
+    assert k.store.prune(@index).is_ok()
+    assert k.store.holds(@one).unwrap()
+    assert not path_exists(stray.as_view()) and not path_exists(tree.as_view())
+    0
+
+[[test]]
+fn test_a_machine_with_no_disk_keeps_nothing() -> i32
+    let store: ChannelStore = channel_store("/no-such-disk", "/no-such-disk/updated")
+    match store.prepare()
+        Ok(_) =>
+            assert false, "there is nowhere to remember an index"
+        Err(e) =>
+            assert e.name().eq("ENODEV")
+    0

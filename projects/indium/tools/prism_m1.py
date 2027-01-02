@@ -435,6 +435,7 @@ sys.path.insert(0, str(FBCON_TOOLS))
 sys.path.insert(0, str(ROOT / "projects" / "imgview" / "tools"))
 sys.path.insert(0, str(ROOT / "projects" / "richtext" / "tools"))
 
+import channel_fixture  # noqa: E402  (the channel the guest follows)
 import editor_screen  # noqa: E402  (buddhafinger's cells, cursor and selection)
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import make_gate_fixtures as gate  # noqa: E402  (the viewer gate's pictures)
@@ -4085,6 +4086,7 @@ UPDATE_WAITS = "an update waits for the next boot"
 UPDATE_TAMPERED = "signature"
 ECHO_OLD = "[name_echo] a serves"
 ECHO_NEW = "[name_echo] b serves"
+SWAPPED = re.compile(r"\[name_echo\] [ab] serves")
 UPDATE_CONFIRMED = "[updated] passed: installed echo 2.0"
 UPDATE_BOOTED = "[root] system dataset echo-2, on trial"
 UPDATE_KEPT = "reported that the system came up"
@@ -4107,13 +4109,13 @@ def _update_unasked(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def _refused_unprompted(state: Watch, qmp: fbcon_screen.Qmp, package: str, why: str) -> bool:
-    """`sudo` refuses to install `package`, saying `why`, and asks nobody."""
+def _refused_unprompted(state: Watch, qmp: fbcon_screen.Qmp, request: str, why: str) -> bool:
+    """`sudo` refuses to run `request`, saying `why`, and asks nobody."""
     since = len(_serial(state.serial_path))
-    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {package}", why):
+    if not _update_says(state, qmp, f"{UPDATE_SUDO} {request}", why):
         return False
     if _ELEVATION_PROMPT.search(_serial_since(state, since)):
-        print(f"FAIL: {package} raised the prompt")
+        print(f"FAIL: `{request}` raised the prompt")
         return False
     # The app that was refused must wait before it asks again
     time.sleep(ELEVATE_BACKOFF_S)
@@ -4121,15 +4123,16 @@ def _refused_unprompted(state: Watch, qmp: fbcon_screen.Qmp, package: str, why: 
 
 
 def _update_tampered(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    if not _refused_unprompted(state, qmp, f"{UPDATE_DIR}/bad.rzpkg", UPDATE_TAMPERED):
+    if not _refused_unprompted(state, qmp, f"update install {UPDATE_DIR}/bad.rzpkg", UPDATE_TAMPERED):
         return False
     print("TAMPERED a package whose signature does not hold is refused before any prompt")
     return True
 
 
-def _update_cancelled(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+def _update_cancels(state: Watch, qmp: fbcon_screen.Qmp, request: str) -> bool:
+    """`request` raises the prompt, and Esc there refuses it."""
     since = len(_serial(state.serial_path))
-    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update install {UPDATE_DIR}/echo-2.rzpkg") + " ret")
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} {request}") + " ret")
     if _raise_prompt(state, qmp, since) is None:
         return False
     state.shot(qmp)
@@ -4138,12 +4141,18 @@ def _update_cancelled(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     if state.wait_screen(qmp, "sudo to say the user refused",
                          lambda s: s.says(UPDATE_CANCELLED) and s.prompt_ready()) is None:
         return False
-    if ECHO_NEW in _serial_since(state, since):
+    if SWAPPED.search(_serial_since(state, since)):
         print("FAIL: a cancelled update swapped the service")
         return False
-    print("CANCEL Esc at the prompt installs nothing")
     # The app that was refused must wait before it asks again
     time.sleep(ELEVATE_BACKOFF_S)
+    return True
+
+
+def _update_cancelled(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _update_cancels(state, qmp, f"update install {UPDATE_DIR}/echo-2.rzpkg"):
+        return False
+    print("CANCEL Esc at the prompt installs nothing")
     return True
 
 
@@ -4174,7 +4183,7 @@ def _update_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 def _update_second(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    if not _refused_unprompted(state, qmp, f"{UPDATE_DIR}/echo-3.rzpkg", UPDATE_WAITS):
+    if not _refused_unprompted(state, qmp, f"update install {UPDATE_DIR}/echo-3.rzpkg", UPDATE_WAITS):
         return False
     print("SECOND an install before the reboot is refused, so the first is not lost")
     return True
@@ -4621,8 +4630,90 @@ TRUST_ROOT = f"{UPDATE_DIR}/mine.pub"
 TRUST_UNKNOWN = "untrusted-root"
 
 
+# The channel stage: a machine that follows the channel channel_fixture.py
+# signs and serves, in two boots.
+CHANNEL_CHECKED = "[update-check] passed: the channel was checked"
+CHANNEL_CONFINED = "[fetch_confined_check] PASS"
+CHANNEL_APPLIED = "[updated] passed: installed echo 3.0"
+CHANNEL_BOOTED = "[root] system dataset echo-2"
+CHANNEL_OLDER = "is older than"
+CHANNEL_EXPIRED = "it expired at"
+ECHO_PATH = "/test/name_echo_a"
+
+
+def _publish_echo(channel: channel_fixture.Fixture, args: argparse.Namespace, release: int, build: str) -> None:
+    data = (Path(args.test_dir) / f"{build}.elf").read_bytes()
+    channel.publish("echo", release, [(ECHO_PATH, "exec", data)])
+
+
+def _channel_installs(state: Watch, qmp: fbcon_screen.Qmp, args: argparse.Namespace) -> bool:
+    if not (_wait_line(state, qmp, ECHO_OLD, 0) and _wait_line(state, qmp, CHANNEL_CHECKED, 0)):
+        return False
+    if not _update_says(state, qmp, "update list", f"channel main of {args.url}"):
+        return False
+    print("LIST the channel was checked unasked, over HTTPS, and `update list` names it")
+    if not _approved_install(state, qmp, "echo"):
+        return False
+    print("INSTALL a package was fetched and installed by its name")
+    return True
+
+
+def _channel_applies(state: Watch, qmp: fbcon_screen.Qmp, args: argparse.Namespace) -> bool:
+    for line in (CHANNEL_BOOTED, ECHO_NEW, UPDATE_KEPT, CHANNEL_CONFINED, CHANNEL_CHECKED):
+        if not _wait_line(state, qmp, line, 0):
+            return False
+    if ECHO_OLD in _serial(state.serial_path):
+        print("FAIL: the next boot ran the old build of the service")
+        return False
+    print("BOOT the next boot runs the package's build")
+    print("CONFINED the fetcher's capabilities reach its download directory and nothing else")
+    if not _update_says(state, qmp, "update list", "echo 2.0  current"):
+        return False
+    channel = channel_fixture.Fixture(Path(args.served))
+    old = channel.index()
+    _publish_echo(channel, args, 3, "name_echo_a")
+    new = channel.index()
+    if not (_update_cancels(state, qmp, "update apply") and _update_says(
+            state, qmp, "update list", "echo 2.0  newer: 3.0")):
+        return False
+    print("NEWER `update list` shows the release the channel has since")
+    for index, why in ((old, CHANNEL_OLDER), (channel.expired(), CHANNEL_EXPIRED)):
+        channel.serve_index(index)
+        if not _refused_unprompted(state, qmp, "update apply", why):
+            return False
+    print("STALE an index older than the one seen, and one that has expired, are refused before any prompt")
+    channel.serve_index(new)
+    return _channel_apply(state, qmp)
+
+
+def _channel_apply(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update apply") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    state.shot(qmp)
+    (state.shots / "m1.ppm").replace(state.shots / "prompt.ppm")
+    state.send(qmp, prism_session.PASSWORD)
+    for line in (ECHO_OLD, CHANNEL_APPLIED):
+        if not _wait_line(state, qmp, line, since):
+            return False
+    print("APPLY every package with a newer release was updated")
+    return True
+
+
+CHANNEL_BOOTS = {"install": _channel_installs, "apply": _channel_applies}
+
+
+def channel(args: argparse.Namespace) -> int:
+    if args.leg == "install":
+        _publish_echo(channel_fixture.Fixture(Path(args.served)), args, 2, "name_echo_b")
+    return _drive(args, (_to_prompt, lambda state, qmp: CHANNEL_BOOTS[args.leg](state, qmp, args)),
+                  f"channel boot `{args.leg}`")
+
+
 def _trust_stranger(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    if not _wait_line(state, qmp, ECHO_OLD, 0) or not _refused_unprompted(state, qmp, TRUST_MINE, TRUST_UNKNOWN):
+    if not _wait_line(state, qmp, ECHO_OLD, 0) or not _refused_unprompted(
+            state, qmp, f"update install {TRUST_MINE}", TRUST_UNKNOWN):
         return False
     print("STRANGER a developer's package is refused, unprompted, while nobody trusts its root")
     return True
@@ -4665,7 +4756,7 @@ def _trust_boots(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 def _trust_other(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    if not _refused_unprompted(state, qmp, TRUST_OTHER, TRUST_UNKNOWN):
+    if not _refused_unprompted(state, qmp, f"update install {TRUST_OTHER}", TRUST_UNKNOWN):
         return False
     print("OTHER another developer's package is refused still")
     return True
@@ -7430,6 +7521,12 @@ def main(argv: list[str]) -> int:
     tr = sub.add_parser("trust", help="boot QEMU to a prompt and trust a developer's root through the trusted prompt")
     _live_args(tr)
     tr.add_argument("--fingerprint", required=True, help="the root's, as `rz key show` prints it")
+    ch = sub.add_parser("channel", help="boot QEMU to a prompt for one boot of the channel stage")
+    ch.add_argument("--leg", required=True, choices=sorted(CHANNEL_BOOTS))
+    ch.add_argument("--served", required=True, help="the directory channel_fixture.py serves")
+    ch.add_argument("--url", required=True, help="the repository's URL, as the guest reaches it")
+    ch.add_argument("--test-dir", required=True, help="the staged /test, with both builds of name_echo")
+    _live_args(ch)
     parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
@@ -7464,6 +7561,8 @@ def main(argv: list[str]) -> int:
         return rz_install(args)
     if args.cmd == "develop":
         return develop(args)
+    if args.cmd == "channel":
+        return channel(args)
     if args.cmd == "trust":
         return trust(args)
     if args.cmd == "apps":

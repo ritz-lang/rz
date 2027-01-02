@@ -381,7 +381,7 @@ sha256 = "…"
 - **`withdrawn`** is added to by `indium_repo.py withdraw`, which also makes
   the version before current. The list only grows. The publisher does not
   publish a withdrawn version again, nor a later one that installs the same
-  bytes. What a machine does about one it has is the client's to say.
+  bytes. A machine that has one shows it, with the reason, in `update list`.
 - **An older version** is listed under the certificate it was signed with,
   so after a renewal a machine may refuse one that is not the current.
 - **A release channel's index lasts 35 days** and is signed again by hand
@@ -398,20 +398,70 @@ repository index.
 
 ### 4.3 How a machine fetches
 
-`updated` does it, unattended (SUPERVISOR.md 11.1: it may check for,
-download and verify packages; it applies nothing on its own):
+`updated` has it done, unattended (SUPERVISOR.md 11.1: it may check for,
+download and verify packages; it applies nothing on its own), a minute after a
+boot, every six hours after that (`indium/services/update-check.toml`), and for
+each request that names the channel. Two processes share the work:
 
-1. Fetch `<base>/<channel>/repo.signed` with grab's library over netd
-   (HTTPS; certificates verified against the image's trust store).
-2. Verify the chain, as for a package index, before parsing.
-3. Refuse it if its `generation` is below the last one this machine saw
-   (kept in `/var/lib/updated`, its state dataset), or its `expires` has
-   passed, naming which: a mirror cannot freeze a machine on an old,
-   genuinely signed index, or roll it back to one.
-4. On an install, fetch each named `.rzpkg` into
-   `/var/lib/updated/cache/<sha256>`, check its sha256 against the index,
-   and hand it to the install (section 5.1), which checks its own
-   signature again.
+- **`updatefetch`** (SUPERVISOR.md 11.4) talks to the network, with grab's
+  library: HTTPS, certificates verified against the image's trust store. It
+  can write in `/var/lib/updated/cache` and nowhere else, and reads the
+  certificates there and nothing else. `updated` tells it a URL, a name and the
+  most bytes it may take.
+- **`updated`** parses no TLS and no HTTP. It reads what is in that directory
+  through no link, and believes none of it before a signature or a hash does.
+
+**Which channel.** `/etc/packages/repo.toml` names it:
+
+```toml
+url = "https://<bucket>.s3.us-west-2.amazonaws.com/indium"
+channel = "main"
+```
+
+An image without it follows none, and `update list` says so. The URL is HTTPS
+and plain. The file has no override in `/var/etc`: `sudo update follow URL
+CHANNEL` changes it, through the prompt, in a clone as an install does, so a
+rollback takes it back and it holds from the next boot.
+
+**Taking an index**, in this order:
+
+1. `<url>/<channel>/repo.signed` is fetched, 1 MiB of index at most.
+2. Its chain is verified, as for a package index, before it is parsed. A
+   certificate older than the newest this machine has seen is refused (below).
+3. The root has to be the channel's: the main channel's for `main`, the release
+   root for `indium-*`, a local one for any other name. A development root, in
+   an image that has one, may sign any.
+4. Its `channel` has to be the one that was asked for.
+5. It has to be no older than the last one taken of this channel under this
+   root. Certificate sequence comes first and `generation` second: a thief
+   with an old key can publish the highest generation there is, and the next
+   certificate outranks it.
+6. Its `expires` must not have passed.
+
+A refusal names which. An index that is taken is written down before anything
+of it is used, in `/var/lib/updated/channel.toml`: channel, root, certificate
+sequence, generation and `created`. A state that does not read refuses every
+index; it is not started over. The machine needs a storage disk for it: with no
+`/var` a channel can't be followed, since each boot would forget what the last
+one saw.
+
+**The certificate floor.** A newer certificate in an index raises the lowest
+one accepted under its root, for packages too, whether or not one was installed
+under it. The floor in the installed record (SUPERVISOR.md 9.4) goes back with
+a rollback; this one does not.
+
+**The clock** comes from the network, unsigned. No date is checked against a
+time before the image was built (`BUILD_TIME` in `/etc/os-release`, the commit's
+time) or before the newest index taken was `created`. So a clock that is
+set back makes no expired index good again. An index has to have been created
+while its certificate was valid, or it would move that floor for ever.
+
+**Packages.** `updated` has each one that is named fetched to
+`/var/lib/updated/cache/<sha256>`, at most the `size` the index gives, and
+checks its length and hash against the index. One that is there already is not
+fetched again. Then it goes to the install (section 5.1), which checks its own
+signature; its name, version, sequence and root have to be the index's too.
+Taking an index deletes the downloads it does not name.
 
 The server, the network and the CDN are untrusted. HTTPS adds privacy and
 keeps a broken proxy from wasting a download; the signatures are the trust.
@@ -469,14 +519,33 @@ dataset.
 ### 5.2 From the repository
 
 ```sh
-update list                       # installed, the channel's version, newer or held
-sudo update install steven grab   # those packages, from the channel
-sudo update apply                 # every installed package the channel has newer
+update list                                      # what is installed, and what the channel has
+alias up='sudo --service updated -- update'
+up install steven grab                           # those packages, from the channel
+up apply                                         # every installed package the channel has newer
+up follow https://packages.example/indium main   # another channel, from the next boot
 ```
 
 All but `list` go through the trusted prompt (SUPERVISOR.md 11.2), which
 names each package, its version, its signer and any capability a manifest
-adds.
+adds. An `apply` may have more packages than the prompt has lines: it names
+the signer and the packages in a few, then what they change that needs a look.
+A word with a `/` in it, or that ends in `.rzpkg`, is a file; any other is a
+package of the channel. The download comes before the prompt, which waits for
+it as long as `updated` says it goes on.
+
+`update list` prints what `updated` wrote after its last check, to
+`/run/etc/packages/updates`. After the channel, its index's generation and
+date, and why the last check failed if it did, each package has a line:
+
+| It says | The package |
+|---|---|
+| `current` | is the channel's release |
+| `newer: V` | has a newer release, which `apply` installs |
+| `held, signed by another key; the channel has V` | was installed under another root (below) |
+| `ahead of the channel, which has V` | is newer than the channel's |
+| `not in the channel` | is no longer, or never was |
+| `WITHDRAWN: reason` | is a version the channel took back, before one of the above |
 
 **Held.** A package whose installed copy was signed by a root that is not
 the channel's (a local build) is **held**: `update apply` skips it and
@@ -694,14 +763,15 @@ update that gains authority. What packages and the repository add:
 | Threat | Defence | Residual |
 |---|---|---|
 | A compromised repository host or CDN | every package and the repository index are signed; the host is untrusted | denial of service |
-| A mirror serving an old, genuinely signed repository index | `generation` must not fall; `expires` 7 days | up to 7 days of stale view for a machine that never saw a newer one |
+| A server that attacks the client's TLS or HTTP | `updatefetch` alone reads either; it holds one directory, the certificates and the resolver | what it writes there is refused by hash or signature; it can use the network |
+| A mirror serving an old, genuinely signed repository index | neither certificate nor `generation` may fall; `expires` 7 days; no clock set back before the image or the newest index | up to 7 days of stale view for a machine that never saw a newer one |
 | A repository index replayed as a package index, or the reverse | distinct magic, `RZPKREPO` | — |
-| A stolen online repository key | trusted only by images that follow `main`; 30-day `not_after`; the cert ratchet once a newer cert is installed; the root in KMS | packages signed with it until it expires or is superseded on that machine |
+| A stolen online repository key | trusted only by images that follow `main`; 30-day `not_after`; the cert floor once an index or package under a newer cert is taken; the root in KMS | packages signed with it until it expires or is superseded on that machine |
 | A stolen local key | trusted only on the machines its owner added it to; `update untrust` | those machines, until untrusted |
 | A malicious archive (links, `..`, extra members, index not first) | refused before unpacking; unpacked confined to updated's staging | — |
 | A `.rzpkg` that verifies but was built from other sources than it claims | the publisher works out the build record itself; section 8's comparison before signing | a builder that lies about the bytes of a package not yet reproducible |
 | A stolen upload login | it reaches one channel; everything there is signed; the publisher refuses an index older than its own | that channel's files deleted or put back, until republished |
-| A bad version already installed | the signed `withdrawn` list | a machine that does not look |
+| A bad version already installed | the signed `withdrawn` list | `update list` shows it; nobody is told unasked |
 
 ## 10. Cards
 

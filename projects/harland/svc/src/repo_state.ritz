@@ -1,0 +1,251 @@
+# repo_state: what `updated` remembers of the repository indexes it took
+# (projects/indium/docs/PACKAGES.md section 4.3), so that a server or a clock
+# that lies can't hand a machine an older one:
+#
+#     [[seen]]
+#     channel = "main"
+#     root = "<the root key it was signed under, 64 lowercase hex digits>"
+#     cert_sequence = 3
+#     generation = 4127
+#     created = 1798329600
+#
+# There is one entry for each channel and root. Indexes are ordered by the
+# sequence of their release cert and then by their generation, so the highest
+# generation there is, published with a stolen release key, is behind the
+# first index under the cert that replaces it.
+#
+# It is kept in `updated`'s own state and not in the system, which a rollback
+# puts back.
+#
+# Pure: test/test_repo_state.ritz runs it on the host.
+
+import ritzlib.datetime { UnixTime, UtcDateTime }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.toml { TomlDocument, TomlError, TomlValue, toml_parse }
+import pkg_chain { ReleaseCert, same_key }
+import pkg_index { digest_from }
+import pkg_installed { Installed }
+import repo_config { is_channel_name }
+import repo_index { RepoIndex }
+
+pub const MAX_STATE_BYTES: i64 = 65536
+const MAX_CERT_SEQUENCE: u64 = 0x7fffffffffffffff
+
+# Where an image says when it was built, and the key it says it with: a line
+# of /etc/os-release, the value in unix seconds.
+pub const OS_RELEASE_PATH: StrView = "/etc/os-release"
+const BUILD_TIME_KEY: StrView = "BUILD_TIME"
+
+# The newest index that was taken of one channel under one root.
+struct Seen
+    channel: String
+    root_key: [32]u8
+    cert_sequence: i64
+    generation: i64
+    created: i64                # unix seconds
+
+impl Seen
+    fn is_replaced_by(self: @Seen, cert: @ReleaseCert) -> bool
+        same_key(@self.root_key, @cert.root_key) and cert.sequence > self.cert_sequence as u64
+
+pub struct RepoState
+    seen: Vec<Seen>
+
+# The state of a machine that took no index.
+pub fn repo_state_new() -> RepoState
+    RepoState { seen: vec_new<Seen>() }
+
+# Why a state does not read.
+pub enum StateError
+    Syntax(TomlError)
+    Malformed(StrView)          # the key that is absent or wrong
+
+impl StateError
+    # One line saying why.
+    pub fn describe(self: @StateError) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) => format_into(@&out, "not TOML: {e.message()} at line {e.line}")
+            Malformed(key) => format_into(@&out, "its `{key}` is not one")
+        out
+
+# Why an index whose signature holds is not taken.
+pub enum IndexRefusal
+    OtherChannel(String)        # the channel it is for
+    Expired(u64)                # since when, in unix seconds
+    Older(i64, i64)             # its generation, and the one taken before
+    OlderCert(i64, i64)         # its cert's sequence, and that of the one before
+    BadCreated(u64)             # made when its cert was not valid
+    BadCert(u64)                # a cert sequence past what the state holds
+
+impl IndexRefusal
+    # One line saying why.
+    pub fn describe(self: @IndexRefusal) -> String
+        var out: String = string_new()
+        match *self
+            OtherChannel(name) => format_into(@&out, "it is the index of {name.as_view()}")
+            Expired(at) =>
+                format_into(@&out, "it expired at {moment(at).as_view()}: the channel is stale")
+            Older(got, had) =>
+                format_into(@&out, "its generation {got} is older than {had}, which was seen")
+            OlderCert(got, had) =>
+                format_into(@&out, "its release cert {got} is older than {had}, which was seen")
+            BadCreated(at) =>
+                format_into(@&out, "its cert was not valid at {moment(at).as_view()}")
+                out.push_str(", when it was made")
+            BadCert(n) => format_into(@&out, "cert sequence {n} is too large")
+        out
+
+# Unix second `at` as people read it, in UTC.
+pub fn moment(at: u64) -> String
+    match UtcDateTime.from_unix(UnixTime { seconds: at as i64, nanos: 0 })
+        Ok(t) =>
+            var out: String = string_new()
+            format_into(@&out, "{t.year}-{two(t.month).as_view()}-{two(t.day).as_view()}")
+            format_into(@&out, " {two(t.hour).as_view()}:{two(t.minute).as_view()} UTC")
+            out
+        Err(_) => string_from_i64(at as i64)
+
+fn two(n: i64) -> String
+    var out: String = string_new()
+    if n < 10
+        out.push('0')
+    out.push_i64(n)
+    out
+
+# The state in `text`. Anything it should not have refuses it whole: a state
+# read in part would take an index that was refused before.
+pub fn parse_repo_state(text: StrView) -> Result<RepoState, StateError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(StateError.Syntax(e))
+    var state: RepoState = repo_state_new()
+    let tables: [TomlValue] = match doc.get("seen")
+        Some(value) =>
+            match *value
+                Array(_) => value.items()
+                _ => return Err(StateError.Malformed("seen"))
+        None => return Ok(state)
+    for i in 0..tables.len
+        let entry: Seen = seen_in(@tables[i])?
+        if state.find(entry.channel.as_view(), @entry.root_key).is_some()
+            return Err(StateError.Malformed("root"))
+        state.seen.push(entry)
+    Ok(state)
+
+fn seen_in(table: @TomlValue) -> Result<Seen, StateError>
+    let channel: StrView = table.string_field("channel").unwrap_or("")
+    if not is_channel_name(channel)
+        return Err(StateError.Malformed("channel"))
+    let root: [32]u8 = match digest_from(table.string_field("root").unwrap_or(""))
+        Some(key) => key
+        None => return Err(StateError.Malformed("root"))
+    Ok(Seen {
+        channel: string_from(channel), root_key: root,
+        cert_sequence: count_in(table, "cert_sequence")?,
+        generation: count_in(table, "generation")?, created: count_in(table, "created")?,
+    })
+
+fn count_in(table: @TomlValue, key: StrView) -> Result<i64, StateError>
+    match table.get_field(key)
+        Some(value) =>
+            match value.get_integer()
+                Some(n) => if n < 0 then Err(StateError.Malformed(key)) else Ok(n)
+                None => Err(StateError.Malformed(key))
+        None => Err(StateError.Malformed(key))
+
+impl RepoState
+    # The text parse_repo_state reads back.
+    pub fn text(self: @RepoState) -> String
+        var out: String = string_new()
+        for i in 0..self.seen.len()
+            let entry: @Seen = @self.seen[i]
+            let root: String = hex_encode(@entry.root_key)
+            format_into(@&out, "[[seen]]\nchannel = \"{entry.channel.as_view()}\"\n")
+            format_into(@&out, "root = \"{root.as_view()}\"\n")
+            format_into(@&out, "cert_sequence = {entry.cert_sequence}\n")
+            format_into(@&out, "generation = {entry.generation}\ncreated = {entry.created}\n\n")
+        out
+
+    fn find(self: @RepoState, channel: StrView, root_key: @[32]u8) -> Option<i64>
+        for i in 0..self.seen.len()
+            if self.seen[i].channel.eq(channel) and same_key(@self.seen[i].root_key, root_key)
+                return Some(i)
+        None
+
+    # Have `installed` refuse every cert an index that was taken has replaced.
+    pub fn raise_floors(self: @RepoState, installed: @&Installed)
+        for i in 0..self.seen.len()
+            installed.raise_floor(@self.seen[i].root_key, self.seen[i].cert_sequence)
+
+    # The time to check dates against when the clock says `clock`: never
+    # before `built`, when the image was made, nor before the newest index that
+    # was taken. Whoever answers for the time on the network sets the clock. An
+    # index `under` a cert is not held to those its cert replaces: a stolen
+    # key may have dated them.
+    pub fn time_at(
+        self: @RepoState, clock: u64, built: u64, under: Option<@ReleaseCert>,
+    ) -> u64
+        var at: u64 = if clock > built then clock else built
+        for i in 0..self.seen.len()
+            let entry: @Seen = @self.seen[i]
+            let replaced: bool = match under
+                Some(cert) => entry.is_replaced_by(cert)
+                None => false
+            if not replaced and entry.created as u64 > at
+                at = entry.created as u64
+        at
+
+    # Take `index`, signed under `cert`, as the newest of `channel` at unix
+    # second `now_s`, or say why not. On Err the state is as it was.
+    pub fn take(
+        self: @&RepoState, channel: StrView, index: @RepoIndex, cert: @ReleaseCert, now_s: u64,
+    ) -> Result<(), IndexRefusal>
+        if not index.channel.eq(channel)
+            return Err(IndexRefusal.OtherChannel(index.channel.clone()))
+        if cert.sequence > MAX_CERT_SEQUENCE
+            return Err(IndexRefusal.BadCert(cert.sequence))
+        # The time an index was made raises the time dates are checked
+        # against, so it must not pass the end of the cert that vouches for it
+        if index.created < cert.not_before or index.created >= cert.not_after
+            return Err(IndexRefusal.BadCreated(index.created))
+        let sequence: i64 = cert.sequence as i64
+        let place: Option<i64> = self.find(channel, @cert.root_key)
+        match place
+            Some(i) =>
+                let had: @Seen = @self.seen[i]
+                if sequence < had.cert_sequence
+                    return Err(IndexRefusal.OlderCert(sequence, had.cert_sequence))
+                if sequence == had.cert_sequence and index.generation < had.generation
+                    return Err(IndexRefusal.Older(index.generation, had.generation))
+            None => pass
+        if now_s >= index.expires
+            return Err(IndexRefusal.Expired(index.expires))
+        let entry = Seen {
+            channel: string_from(channel), root_key: cert.root_key, cert_sequence: sequence,
+            generation: index.generation, created: index.created as i64,
+        }
+        match place
+            Some(i) => self.seen.set(i, entry)
+            None => self.seen.push(entry)
+        Ok(())
+
+# When the image whose OS_RELEASE_PATH holds `text` was built, in unix
+# seconds; 0 when it does not say.
+pub fn built_at(text: StrView) -> u64
+    var lines: SplitIter = text.split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(found) => found
+            None => return 0
+        match line.split_once('=')
+            Some(pair) =>
+                if pair.before.eq(BUILD_TIME_KEY)
+                    let n: i64 = pair.after.parse_i64().unwrap_or(0)
+                    return if n > 0 then n as u64 else 0
+            None => pass

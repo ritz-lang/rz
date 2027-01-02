@@ -247,7 +247,7 @@ def test_release_manifest_schema(repo, tmp_path):
     out = ib.pack_release(repo, tmp_path / "dist", inputs, {})
     m = json.loads((out / "manifest.json").read_text())
     assert out.name == "indium-1.0.0"
-    assert set(m) == {"schema", "version", "version_id", "build_id", "commit", "arch",
+    assert set(m) == {"schema", "version", "version_id", "build_id", "build_time", "commit", "arch",
                       "compiler", "toolchain_key", "ritz1_release", "cmdline", "files",
                       "image", "layers", "plan"}
     assert m["image"] == "release"

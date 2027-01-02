@@ -1,0 +1,137 @@
+# svcd as `updated` meets it while it carries out an update: it keeps what it
+# was asked, and fails in the ways a test picks.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import svc_manifest { Manifest, parse_manifest }
+import svc_abi.svc_rehearse { Action, Request }
+import update_swap { Machine }
+
+const LOOKS_IN_A_WINDOW: i64 = 3
+
+# svcd as `updated` meets it: what it was asked, in order, and the builds.
+pub struct MockMachine
+    services: Vec<String>       # each `name`, or `name` and a line of its manifest
+    log: String
+    refused: StrView            # the service whose swap svcd refuses
+    crashing: StrView           # the one whose new build fails in its window
+    stillborn: StrView          # the one svcd puts back before it is asked again
+    unheard: StrView            # the one whose swap is made and its answer lost
+    down: StrView               # the one that is not up
+    overridden: StrView         # the one this machine has a manifest of its own for
+    deaf: i64                   # how many requests svcd does not answer from now on
+    notes: String
+    swapped: Vec<String>        # the services on their new build
+    looks: i64
+    settled: bool
+    confirm_error: Option<Errno>
+    no_earlier: bool
+
+# svcd running `services`, split by `;`.
+pub fn mock(services: StrView) -> MockMachine
+    var all: Vec<String> = vec_new<String>()
+    var each: SplitIter = services.split(';')
+    loop
+        match each.next()
+            Some(line) => all.push(string_from(line.trim()))
+            None => break
+    MockMachine {
+        services: all, log: string_new(), refused: "", crashing: "", stillborn: "", unheard: "",
+        down: "", overridden: "", deaf: 0, notes: string_new(),
+        swapped: vec_new<String>(), looks: 0, settled: false, confirm_error: None,
+        no_earlier: false,
+    }
+
+impl MockMachine
+    fn place(self: @MockMachine, service: StrView) -> Option<i64>
+        for i in 0..self.swapped.len()
+            if self.swapped[i].eq(service)
+                return Some(i)
+        None
+
+    fn drop_new(self: @&MockMachine, service: StrView)
+        match self.place(service)
+            Some(i) =>
+                let _ = self.swapped.remove(i)
+            None => pass
+
+impl Machine for MockMachine
+    fn manifests(self: @&MockMachine) -> Result<Vec<Manifest>, Errno>
+        var all: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..self.services.len()
+            let line: StrView = self.services[i].as_view()
+            let end: i64 = line.find_byte(' ')
+            let name: StrView = line.take(end)
+            var text: String = string_new()
+            format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n{line.skip(end)}\n")
+            all.push(parse_manifest(text.as_view(), ConfigLayer.Image).unwrap())
+        Ok(all)
+
+    fn is_overridden(self: @&MockMachine, service: StrView) -> bool
+        service.eq(self.overridden)
+
+    fn note(self: @&MockMachine, notes: StrView) -> Result<(), Errno>
+        self.notes = string_from(notes)
+        Ok(())
+
+    fn noted(self: @&MockMachine) -> String
+        self.notes.clone()
+
+    fn ask(self: @&MockMachine, request: Request) -> Result<String, String>
+        let service: StrView = request.service_name().unwrap_or("")
+        if self.deaf > 0
+            self.deaf -= 1
+            return Err(string_from("no answer"))
+        match request.action
+            Swap(_) =>
+                if service.eq(self.refused)
+                    return Err(string_from("refused: no"))
+                format_into(@&self.log, "swap {service}, ")
+                self.looks = 0
+                if service.eq(self.stillborn)
+                    return Ok(string_new())
+                self.swapped.push(string_from(service))
+                if service.eq(self.unheard)
+                    return Err(string_from("no answer"))
+                Ok(string_new())
+            Rollback =>
+                format_into(@&self.log, "back {service}, ")
+                self.drop_new(service)
+                Ok(string_new())
+            Status =>
+                self.looks += 1
+                if self.looks > LOOKS_IN_A_WINDOW and service.eq(self.crashing)
+                    self.drop_new(service)
+                let build: StrView = if self.place(service).is_some() then "new" else "old"
+                let watched: bool = self.looks <= LOOKS_IN_A_WINDOW
+                var line: String = string_new()
+                let state: StrView = if service.eq(self.down) then "inactive" else "ready"
+                format_into(@&line, "state = \"{state}\"\nprogram = \"{build}\"\n")
+                format_into(@&line, "watched = {watched}\n")
+                Ok(line)
+            _ => Err(string_from("not asked for"))
+
+    fn pause(self: @&MockMachine)
+        pass
+
+    fn is_settled(self: @&MockMachine) -> bool
+        self.settled
+
+    fn confirm(self: @&MockMachine) -> Result<(), Errno>
+        match self.confirm_error
+            Some(e) => return Err(e)
+            None => pass
+        self.log.push_str("confirm")
+        self.settled = true
+        Ok(())
+
+    fn roll_back(self: @&MockMachine) -> Result<(), Errno>
+        if self.no_earlier
+            return Err(Errno.NoEnt)
+        self.log.push_str("rollback")
+        Ok(())

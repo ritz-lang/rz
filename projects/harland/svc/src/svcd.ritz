@@ -176,8 +176,8 @@ import svc_abi.svc_admin {
     ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, admin_service, allows, missing_right,
 }
 import svc_manifest {
-    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
-    ServiceKind, StartMode, SwapMode, parse_manifest, services_dir,
+    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, DirGrant, LoginService, Manifest,
+    NameGrant, ServiceKind, StartMode, SwapMode, mount_of, parse_manifest, services_dir,
 }
 import svc_modes { SvcdMode, mode_of }
 import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
@@ -989,8 +989,11 @@ impl Service
                 print("[svcd] {self.name()} is still {state}: skipped the run now due\n")
                 false
 
-    # A service with no control page is not pinged: only its start is watched.
+    # A service with no control page is not pinged: only its start is watched,
+    # and not a one-shot's, which check_run_limit holds to its time.
     fn look_at_seats(self: @&Service, seated: bool, now_ms: i64) -> Beat
+        if self.is_one_shot()
+            return Beat.Wait
         match self.state
             Starting => self.health.look(now_ms, seated, false)
             _ => Beat.Wait
@@ -1314,7 +1317,7 @@ fn start_service(
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
     let made = match user
         Some(launch) => launch.caps_into(holdings, @&narrowed)
-        None => names_into(holdings, manifest, @&narrowed)
+        None => granted_into(holdings, manifest, @&narrowed)
     let spawned = match made
         Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, output, @&narrowed, user)
         Err(e) => Err(e)
@@ -1331,6 +1334,33 @@ fn start_service(
                     page.close()
                 None => pass
             Err(e)
+
+# The capabilities a system service's manifest gives it that are cut for it
+# alone, added to `narrowed`.
+fn granted_into(
+    holdings: @Holdings, manifest: @Manifest, narrowed: @&Vec<CapHandle>
+) -> Result<(), StartError>
+    names_into(holdings, manifest, narrowed)?
+    dirs_into(holdings, manifest, narrowed)
+
+# One NAMESPACE capability for each directory the manifest holds its service
+# to, added to `narrowed`.
+fn dirs_into(
+    holdings: @Holdings, manifest: @Manifest, narrowed: @&Vec<CapHandle>
+) -> Result<(), StartError>
+    if manifest.dirs.is_empty()
+        return Ok(())
+    let kind: SeedKind = SeedKind.Service(CapKind.Namespace)
+    let whole: CapHandle = match holdings.namespace
+        Some(h) => h
+        None => return Err(StartError.NotHeld(kind))
+    for i in 0..manifest.dirs.len()
+        let wanted: @DirGrant = @manifest.dirs[i]
+        let path: StrView = wanted.path.as_view()
+        match cut_below(@whole, mount_of(path), path, wanted.rights)
+            Ok(h) => narrowed.push(h)
+            Err(e) => return Err(StartError.Narrow(kind, e))
+    Ok(())
 
 # One SERVICE capability for each of the manifest's names, added to
 # `narrowed`.

@@ -876,6 +876,7 @@ working on a checkout needs:
 | `/bin/indium-setup` | indium | first-boot setup, which init runs on a machine with no account (`setup=account`) |
 | `/bin/svcd`, `/bin/svc`, `/bin/svclog`, `/bin/svcstore` | harland/svc | the supervisor init starts, its control tool, its log writer and reader, and what moves the logs to disk |
 | `/bin/updated`, `/bin/update` | harland/svc | the service that updates the system, and its client |
+| `/bin/updatefetch` | harland/updatefetch | the process that downloads for it |
 | `/bin/netd` | harland/system | the network, an `/etc/services` service |
 | `/bin/wifid` | harland/wifi | an `/etc/services` service; exits 0 without a radio |
 | `/bin/resolvd` | dns/harland | name resolution, an `/etc/services` service |

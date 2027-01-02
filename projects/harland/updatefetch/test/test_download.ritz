@@ -1,0 +1,105 @@
+# Host tests for one download (src/download.ritz), with canned bytes in the
+# server's place. The dial function gives plain streams, so a URL here is
+# https only until a redirect or a refusal: what TLS does is http's to test.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, list_dir, mkdir_all, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import dns.lookup { LookupError }
+import grab.dial { Endpoint }
+import http.stream { Stream, StreamError }
+import svc_abi.update_fetch { Download }
+import bounded { Bounded, Watcher }
+import download { download, keep }
+
+# A stream with nothing in it, which counts what is asked of it.
+struct Silent
+    reads: i64
+    writes: i64
+
+impl Stream for Silent
+    async fn read(self: @&Silent, buf: [u8]) -> Result<i64, StreamError>
+        self.reads += 1
+        Ok(1)
+
+    async fn write_all(self: @&Silent, data: [u8]) -> Result<(), StreamError>
+        self.writes += 1
+        Ok(())
+
+# Gives up after it was asked `left` times.
+struct Countdown
+    left: i64
+
+impl Watcher for Countdown
+    fn is_over(self: @&Countdown) -> bool
+        self.left -= 1
+        self.left < 0
+
+[[test]]
+fn test_a_stream_ends_when_its_watcher_says() -> i32
+    var s: Bounded<Silent, Countdown> = Bounded {
+        inner: Silent { reads: 0, writes: 0 }, watcher: Countdown { left: 3 },
+    }
+    var buf: [4]u8 = [0; 4]
+    let sent: Result<(), StreamError> = await s.write_all("a".as_bytes())
+    let first: Result<i64, StreamError> = await s.read(@buf)
+    let second: Result<i64, StreamError> = await s.read(@buf)
+    assert sent.is_ok() and first.is_ok() and second.is_ok()
+    match await s.read(@buf)
+        Ok(_) =>
+            assert false, "a server that sends for ever is cut off"
+        Err(why) =>
+            assert why.describe().eq(Errno.TimedOut.message()), "as a timeout"
+    let late: Result<(), StreamError> = await s.write_all("a".as_bytes())
+    assert late.is_err(), "nothing more is sent either"
+    assert s.inner.reads == 2 and s.inner.writes == 1, "the server is left alone"
+    0
+
+fn nobody(at: @Endpoint) -> Result<Silent, StreamError>
+    Err(StreamError.Failed(Errno.ConnRefused))
+
+fn here(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    var found: Vec<IpAddr> = vec_new<IpAddr>()
+    match IpAddr.parse("127.0.0.1")
+        Ok(ip) => found.push(ip)
+        Err(_) => pass
+    Ok(found)
+
+# Why nothing is fetched from `url`.
+[[test_helper]]
+fn refusal(url: StrView) -> String
+    let wanted = Download { name: "a", max: 10, url: url }
+    match download<Silent>(@wanted, "/nowhere", nobody, here)
+        Ok(_) =>
+            assert false, "nothing is fetched"
+            string_new()
+        Err(why) => why
+
+[[test]]
+fn test_only_https_is_fetched() -> i32
+    for url in ["http://a.test/x", "file:///etc/passwd", "a.test/x", ""]
+        assert refusal(url).eq("only an https URL is fetched")
+    assert refusal("https://a.test/x").starts_with("connect failed"), "that one is tried"
+    0
+
+[[test]]
+fn test_a_download_replaces_the_one_before_whole() -> i32
+    let dir: String = sandbox_path("updatefetch", "keep")
+    assert mkdir_all(dir.as_view()).is_ok()
+    let path: String = path_join(dir.as_view(), "a")
+    assert write_file(path.as_view(), "the one before").is_ok()
+    let cut_short: String = path_join(dir.as_view(), "a-part")
+    assert write_file(cut_short.as_view(), "left by a run that ended").is_ok()
+    assert keep(dir.as_view(), "a", "new".as_bytes()).is_ok()
+    let held: String = read_file(path.as_view()).unwrap_or(string_new())
+    let names: i64 = list_dir(dir.as_view()).unwrap_or(vec_new<String>()).len()
+    discard_tree(dir.as_view())
+    assert held.eq("new")
+    assert names == 1, "nothing else is left"
+    0

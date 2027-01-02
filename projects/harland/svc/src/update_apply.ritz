@@ -31,21 +31,29 @@ import ritzlib.strview { StrView }
 import local_root {
     trust_facts, trust_root, trustable, untrust_facts, untrust_root, untrustable,
 }
+import channel_store { ChannelStore }
 import pkg_archive {
     ApprovedArchive, ArchiveError, DescribedIndex, SignedMember, read_index, read_signed_dir,
 }
+import pkg_chain { same_key }
 import pkg_examine { Examined, examine }
 import pkg_index { PackageIndex }
 import pkg_install { Downgrade, InstallReport, SystemTree, Trust, absent_or, trust_of }
 import pkg_installed { INSTALLED_PATH, Installed, MAX_INSTALLED_BYTES, Uninstalled }
 import pkg_uninstall { Removal, removal_of, uninstall_package }
 import pkg_update { install_archives }
+import repo_config { RepoConfig }
+import repo_state { RepoState }
 import svc_abi.svc_admin {
     DEFAULT_SERVICES_DIR, LOGINS_DIR, MANIFEST_SUFFIX, manifest_path, manifest_path_in,
 }
 import svc_manifest { LOGIN_SERVICES, LoginService, Manifest, parse_manifest }
 import svc_trust { MAX_BINARY_BYTES, TrustError, installed_in }
 import update_ask { Ask }
+import update_channel {
+    Channel, Fetcher, FromChannel, NO_CHANNEL, Source, follow_facts, follow_repo, needs_channel,
+    newer_sources, refresh, sources_of, time_on,
+}
 import update_facts { Facts, facts_new }
 import update_swap {
     Machine, Pinned, ServiceSwap, about, forget_swaps, swap_all, swaps_of, unswap, unswap_noted,
@@ -64,6 +72,7 @@ pub enum Plan
     Rollback
     Trust(Vec<u8>)              # the root record
     Untrust(String)             # the root's fingerprint
+    Follow(RepoConfig)
 
 pub struct InstallPlan
     packages: Vec<Pinned>
@@ -74,13 +83,46 @@ pub struct Described
     facts: String
     plan: Plan
 
-# What `ask` would do on this machine at unix second `now_s`, nothing
-# changed; or one line saying why it can't be done.
-pub fn describe<S: SystemTree, M: Machine>(
-    sys: @&S, machine: @&M, ask: @Ask, now_s: u64,
+# The package repository, to an update.
+pub struct Repository<F>
+    fetcher: F
+    store: ChannelStore
+    newest: Option<Channel>     # as of the last index that was taken
+    fault: String               # why the last try to take one failed, or ""
+
+# What `ask` would do on this machine when its clock says `clock`, nothing
+# changed but for downloads; or one line saying why it can't be done.
+pub fn describe<S: SystemTree, M: Machine, F: Fetcher>(
+    sys: @&S, machine: @&M, repository: @&Repository<F>, ask: @Ask, clock: u64,
 ) -> Result<Described, String>
     match *ask
-        Install(paths) => describe_install<S, M>(sys, machine, @paths, now_s)
+        Install(wanted) =>
+            refuse_settled<M>(machine)?
+            if needs_channel(@wanted)
+                take_newest<S, F>(sys, repository, clock)?
+            let from: Option<@Channel> = match @repository.newest
+                Some(found) => Some(@found)
+                None => None
+            let sources: Vec<Source> = sources_of<F>(
+                from, @&repository.fetcher, @repository.store, @wanted,
+            )?
+            let basis: Basis = basis_of<S, F>(sys, repository, clock)?
+            describe_install<S, M>(sys, machine, @sources, Telling.Each, @basis)
+        Apply =>
+            refuse_settled<M>(machine)?
+            take_newest<S, F>(sys, repository, clock)?
+            let installed: Installed = trusted<S>(sys)?.installed
+            let sources: Vec<Source> = match @repository.newest
+                Some(channel) => newer_sources<F>(
+                    @channel, @&repository.fetcher, @repository.store, @installed,
+                )?
+                None => return Err(string_from(NO_CHANNEL))
+            let basis: Basis = basis_of<S, F>(sys, repository, clock)?
+            describe_install<S, M>(sys, machine, @sources, Telling.Together, @basis)
+        Follow(repo) =>
+            refuse_settled<M>(machine)?
+            let facts: Facts = follow_facts(@repo)
+            Ok(Described { facts: shown(@facts)?, plan: Plan.Follow(repo.clone()) })
         Uninstall(name) => describe_uninstall<S, M>(sys, machine, name.as_view())
         Rollback =>
             var facts: Facts = facts_new()
@@ -103,6 +145,20 @@ pub fn describe<S: SystemTree, M: Machine>(
                     Ok(Described { facts: shown(@facts)?, plan: Plan.Untrust(fingerprint.clone()) })
                 Err(e) => Err(e.describe())
 
+# Have the newest index of the channel `sys` follows as `repository`'s. On Err
+# the one before stays, for a listing.
+pub fn take_newest<S: SystemTree, F: Fetcher>(
+    sys: @&S, repository: @&Repository<F>, clock: u64,
+) -> Result<(), String>
+    match refresh<S, F>(sys, @&repository.fetcher, @repository.store, clock)
+        Ok(newest) =>
+            repository.newest = Some(newest)
+            repository.fault = string_new()
+            Ok(())
+        Err(why) =>
+            repository.fault = why.clone()
+            Err(why)
+
 fn untrust_facts_on<S: SystemTree>(sys: @&S, fingerprint: StrView) -> Facts
     let read: Result<Installed, TrustError> = installed_in(
         sys.read(INSTALLED_PATH, MAX_INSTALLED_BYTES),
@@ -110,6 +166,11 @@ fn untrust_facts_on<S: SystemTree>(sys: @&S, fingerprint: StrView) -> Facts
     match @read
         Ok(record) => untrust_facts(fingerprint, Some(@record))
         Err(_) => untrust_facts(fingerprint, None)
+
+fn trusted<S: SystemTree>(sys: @&S) -> Result<Trust, String>
+    match trust_of<S>(sys)
+        Ok(t) => Ok(t)
+        Err(e) => Err(e.describe())
 
 # Do what `plan` says at unix second `now_s`, unpacking under `staging`: one
 # line saying what was done, or why nothing was.
@@ -131,16 +192,21 @@ pub fn apply<S: SystemTree, M: Machine>(
             refuse_settled<M>(machine)?
             match trust_root<S>(sys, span_from_vec<u8>(@record))
                 Ok(fingerprint) =>
-                    confirm_roots<S, M>(sys, machine)?
+                    confirm_staged<S, M>(sys, machine)?
                     Ok(about(fingerprint.as_view(), "trusted from the next boot"))
                 Err(e) => Err(e.describe())
         Untrust(fingerprint) =>
             refuse_settled<M>(machine)?
             match untrust_root<S>(sys, fingerprint.as_view())
                 Ok(_) =>
-                    confirm_roots<S, M>(sys, machine)?
+                    confirm_staged<S, M>(sys, machine)?
                     Ok(about(fingerprint.as_view(), "no longer trusted from the next boot"))
                 Err(e) => Err(e.describe())
+        Follow(repo) =>
+            refuse_settled<M>(machine)?
+            follow_repo<S>(sys, @repo)?
+            confirm_staged<S, M>(sys, machine)?
+            Ok(about(repo.channel.as_view(), "followed from the next boot"))
 
 # What a rollback did. One `of_this_boot` took back what this boot confirmed.
 fn rolled_back_line(of_this_boot: bool) -> String
@@ -155,9 +221,9 @@ fn refuse_settled<M: Machine>(machine: @&M) -> Result<(), String>
         return Err(string_from(NOT_UNTIL_REBOOT))
     Ok(())
 
-# Have the next boot run from the staged clone, which holds a change of the
-# local roots. On Err there is no clone.
-fn confirm_roots<S: SystemTree, M: Machine>(sys: @&S, machine: @&M) -> Result<(), String>
+# Have the next boot run from the staged clone, which holds a change of no
+# package. On Err there is no clone.
+fn confirm_staged<S: SystemTree, M: Machine>(sys: @&S, machine: @&M) -> Result<(), String>
     match machine.confirm()
         Ok(_) => Ok(())
         Err(e) =>
@@ -190,28 +256,51 @@ fn manifests_of<M: Machine>(machine: @&M) -> Result<Vec<Manifest>, String>
         Ok(all) => Ok(all)
         Err(e) => Err(failure("the running services could not be read", e))
 
+# How the prompt tells of the packages of one install.
+enum Telling
+    Each                        # a few, each with its release and its signer
+    Together                    # a whole update from one signer: their names
+
+# What the packages of an install are checked against.
+struct Basis
+    trust: Trust
+    now_s: u64
+
+fn basis_of<S: SystemTree, F: Fetcher>(
+    sys: @&S, repository: @Repository<F>, clock: u64,
+) -> Result<Basis, String>
+    var trust: Trust = trusted<S>(sys)?
+    let state: RepoState = repository.store.state()?
+    # An index taken for this request may have replaced a cert
+    state.raise_floors(@&trust.installed)
+    Ok(Basis { trust: trust, now_s: time_on<S>(sys, @state, clock, None) })
+
 fn describe_install<S: SystemTree, M: Machine>(
-    sys: @&S, machine: @&M, paths: @Vec<String>, now_s: u64,
+    sys: @&S, machine: @&M, sources: @Vec<Source>, telling: Telling, basis: @Basis,
 ) -> Result<Described, String>
-    refuse_settled<M>(machine)?
-    let trust: Trust = match trust_of<S>(sys)
-        Ok(t) => t
-        Err(e) => return Err(e.describe())
     let running: Vec<Manifest> = manifests_of<M>(machine)?
     var facts: Facts = facts_new()
     var plan = InstallPlan { packages: vec_new<Pinned>(), downgrade: Downgrade.Refused }
-    for i in 0..paths.len()
-        let path: StrView = paths[i].as_view()
-        let found: DescribedIndex = match read_index(path, @trust, now_s)
+    var names: Vec<String> = vec_new<String>()
+    var signer: String = string_new()
+    for i in 0..sources.len()
+        let path: StrView = sources[i].path.as_view()
+        let found: DescribedIndex = match read_index(path, @basis.trust, basis.now_s)
             Ok(read) => read
             Err(e) => return Err(unread(path, @e))
-        let package: Examined = match examine<S>(sys, @trust, found)
+        check_listed(@sources[i], @found)?
+        let package: Examined = match examine<S>(sys, @basis.trust, found)
             Ok(looked) => looked
             Err(e) => return Err(about(path, e.describe().as_view()))
         for k in 0..plan.packages.len()
             if plan.packages[k].name.eq(package.index.name.as_view())
                 return Err(about(path, "another package of the request has its name"))
-        facts.add_package(@package)
+        match telling
+            Each => facts.add_package(@package)
+            Together =>
+                names.push(release_word(@package.index))
+                signer = package.signer.describe()
+                facts.add_changes(@package)
         let grown: Vec<String> = add_growths<S>(sys, @&facts, @running, path, @package)?
         if package.needs_approval()
             plan.downgrade = Downgrade.Approved
@@ -219,7 +308,30 @@ fn describe_install<S: SystemTree, M: Machine>(
             name: package.index.name.clone(), path: string_from(path), digest: package.digest,
             grown: grown,
         })
+    match telling
+        Each => pass
+        Together => facts.lead_with_update(signer.as_view(), @names)
     Ok(Described { facts: shown(@facts)?, plan: Plan.Install(plan) })
+
+fn release_word(index: @PackageIndex) -> String
+    var word: String = string_new()
+    format_into(@&word, "{index.name.as_view()}-{index.version.as_view()}")
+    word
+
+# Err when the archive of `source`, which holds `found`, is not the package
+# the channel said: it may hold one it signed for another name, or long ago.
+fn check_listed(source: @Source, found: @DescribedIndex) -> Result<(), String>
+    let want: @FromChannel = match @source.listed
+        Some(listed) => @listed
+        None => return Ok(())
+    let index: @PackageIndex = @found.index
+    let is_version: bool = index.version.eq_string(@want.version)
+    let is_release: bool = is_version and index.sequence == want.sequence
+    if not is_release or not index.name.eq_string(@want.name)
+        return Err(about(want.name.as_view(), "its archive holds another release"))
+    if not same_key(@found.cert.root_key, @want.root_key)
+        return Err(about(want.name.as_view(), "its archive has another signer than the channel"))
+    Ok(())
 
 # Add what each service manifest in `package`, the archive at `path`, grants
 # beyond the one it replaces: the services svcd runs now that it does that

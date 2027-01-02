@@ -6,7 +6,11 @@
 # approved on the trusted prompt and what the client then asks can be
 # compared byte for byte:
 #
-#     install /home/a/netd /home/a/authd
+#     install /home/a/netd.rzpkg steven
+#                              a package's file, and one of the channel's
+#     apply                    every installed package the channel has newer
+#     follow https://packages.example/indium main
+#                              take updates from there, on that channel
 #     uninstall netd
 #     rollback
 #     trust 525a504b...        a root record, in hex
@@ -37,11 +41,16 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { SplitIter, StrView }
 import pkg_chain { FINGERPRINT_LEN, ROOT_LEN }
 import pkg_index { is_lower_hex, is_package_name }
+import repo_config { RepoConfig, RepoConfigError, repo_config }
 
 # The name a command granted an update asks on.
 pub const UPDATER_SERVICE: StrView = "updated"
 # The name prism-session has requests described and approved on.
 pub const APPROVAL_SERVICE: StrView = "updated.approve"
+
+# The name a check of the followed channel is asked for on: whoever connects
+# has one made, and gets its MSG_VERDICT.
+pub const CHECK_SERVICE: StrView = "updated.check"
 
 # The grant bit that lets a client of UPDATER_SERVICE ask.
 pub const UPDATE_APPLY: u32 = 1
@@ -50,13 +59,14 @@ pub const MSG_ASK: u32 = 1          # the payload is the request's line
 pub const MSG_VERDICT: u32 = 2      # how it ended: one line
 pub const MSG_FACTS: u32 = 3        # what it would do: 1 to FACT_LINES lines for the prompt
 pub const MSG_APPROVE: u32 = 4      # the user agreed to it; no payload
+pub const MSG_WORKING: u32 = 5      # MSG_FACTS is still to come: a download runs
 
 # The most lines of facts, and the longest line in bytes: what the prompt
 # shows whole. A request that takes more is refused.
 pub const FACT_LINES: i64 = 12
 pub const FACT_COLS: i64 = 60
 
-const REQUESTS: StrView = "install, uninstall, rollback, trust or untrust"
+const REQUESTS: StrView = "install, apply, uninstall, rollback, follow, trust or untrust"
 
 # The longest request, in bytes.
 pub const MAX_ASK: i64 = 1024
@@ -64,9 +74,26 @@ pub const MAX_ASK: i64 = 1024
 # The most packages in one request: the prompt has two lines for each.
 pub const MAX_PACKAGES: i64 = 6
 
+# A package an install names.
+pub enum Wanted
+    File(String)                # the archive at this path, absolute and plain
+    Named(String)               # the one the followed channel has of this name
+
+impl Wanted
+    # The word for it in a request.
+    pub fn word(self: @Wanted) -> StrView
+        match *self
+            File(path) => path.as_view()
+            Named(name) => name.as_view()
+
+# What the name of a package's file ends with.
+const ARCHIVE_SUFFIX: StrView = ".rzpkg"
+
 # One request.
 pub enum Ask
-    Install(Vec<String>)        # the packages at these paths, absolute and plain
+    Install(Vec<Wanted>)
+    Apply                       # what the followed channel has newer than is installed
+    Follow(RepoConfig)          # take updates from this channel
     Uninstall(String)           # the installed package of this name
     Rollback                    # to the system from before the last update
     Trust(Vec<u8>)              # packages signed under this root record, unchecked
@@ -77,7 +104,7 @@ pub enum AskError
     Nothing                     # no word at all
     Unknown(String)             # the first word, which names no request
     NoPackage                   # an install or an uninstall of nothing
-    BadName(String)             # an uninstall's, which is no package's name
+    BadName(String)             # a word that is no package's name
     TooMany                     # past MAX_PACKAGES
     Repeated(String)            # a package named twice
     Extra(String)               # a word the request takes none of
@@ -89,6 +116,8 @@ pub enum AskError
     Unreadable(String, Errno)   # the root record file that can't be read
     NotARoot(String)            # a file or word that is no root record's length
     NoFingerprint               # untrust without a root's fingerprint
+    NoChannel                   # follow without a URL and a channel
+    CannotFollow(RepoConfigError)
 
 impl AskError
     # One line saying why. It is printed before anyone has approved anything,
@@ -126,6 +155,10 @@ impl AskError
                 format_into(@&out, "`{said.as_view()}` is not a root record")
             NoFingerprint =>
                 format_into(@&out, "untrust takes a root's fingerprint, 64 lowercase hex digits")
+            NoChannel => format_into(@&out, "follow takes a repository's URL and a channel")
+            CannotFollow(why) =>
+                let said: String = plain_text(why.describe().as_view())
+                out.push_str(said.as_view())
         out
 
 impl Ask
@@ -133,10 +166,13 @@ impl Ask
     pub fn text(self: @Ask) -> String
         var out: String = string_new()
         match *self
-            Install(paths) =>
+            Install(packages) =>
                 out.push_str("install")
-                for i in 0..paths.len()
-                    format_into(@&out, " {paths[i].as_view()}")
+                for i in 0..packages.len()
+                    format_into(@&out, " {packages[i].word()}")
+            Apply => out.push_str("apply")
+            Follow(repo) =>
+                format_into(@&out, "follow {repo.url.as_view()} {repo.channel.as_view()}")
             Uninstall(name) => format_into(@&out, "uninstall {name.as_view()}")
             Rollback => out.push_str("rollback")
             Trust(record) =>
@@ -182,7 +218,12 @@ fn ask_from_words(args: [StrView], dir: StrView) -> Result<Ask, AskError>
     if args.len == 0
         return Err(AskError.Nothing)
     let ask: Ask = match args[0]
-        "install" => Ask.Install(paths_of(args.from(1), dir)?)
+        "install" => Ask.Install(packages_of(args.from(1), dir)?)
+        "apply" =>
+            if args.len > 1
+                return Err(AskError.Extra(string_from(args[1])))
+            Ask.Apply
+        "follow" => Ask.Follow(repo_of(args.from(1))?)
         "uninstall" => Ask.Uninstall(name_of(args.from(1))?)
         "rollback" =>
             if args.len > 1
@@ -213,23 +254,41 @@ fn name_of(names: [StrView]) -> Result<String, AskError>
         return Err(AskError.BadName(string_from(names[0])))
     Ok(string_from(names[0]))
 
-fn paths_of(names: [StrView], dir: StrView) -> Result<Vec<String>, AskError>
-    if names.len == 0
+# The repository `words` name: a URL and a channel.
+fn repo_of(words: [StrView]) -> Result<RepoConfig, AskError>
+    if words.len < 2
+        return Err(AskError.NoChannel)
+    if words.len > 2
+        return Err(AskError.Extra(string_from(words[2])))
+    match repo_config(words[0], words[1])
+        Ok(repo) => Ok(repo)
+        Err(why) => Err(AskError.CannotFollow(why))
+
+fn packages_of(words: [StrView], dir: StrView) -> Result<Vec<Wanted>, AskError>
+    if words.len == 0
         return Err(AskError.NoPackage)
-    if names.len > MAX_PACKAGES
+    if words.len > MAX_PACKAGES
         return Err(AskError.TooMany)
-    var paths: Vec<String> = vec_new<String>()
-    for name in names
-        if name.contains(" ") or not is_plain_text(name)
-            return Err(AskError.Unspellable(string_from(name)))
-        match path_resolve(dir, name)
-            Ok(path) =>
-                for i in 0..paths.len()
-                    if paths[i].eq(path.as_view())
-                        return Err(AskError.Repeated(path))
-                paths.push(path)
-            Err(e) => return Err(AskError.BadPath(string_from(name), e))
-    Ok(paths)
+    var packages: Vec<Wanted> = vec_new<Wanted>()
+    for word in words
+        let wanted: Wanted = wanted_by(word, dir)?
+        for i in 0..packages.len()
+            if packages[i].word().eq(wanted.word())
+                return Err(AskError.Repeated(string_from(wanted.word())))
+        packages.push(wanted)
+    Ok(packages)
+
+# The package `word` names: a file when it has a `/` in it or ends as one does.
+fn wanted_by(word: StrView, dir: StrView) -> Result<Wanted, AskError>
+    if not word.contains("/") and not word.ends_with(ARCHIVE_SUFFIX)
+        if not is_package_name(word)
+            return Err(AskError.BadName(string_from(word)))
+        return Ok(Wanted.Named(string_from(word)))
+    if word.contains(" ") or not is_plain_text(word)
+        return Err(AskError.Unspellable(string_from(word)))
+    match path_resolve(dir, word)
+        Ok(path) => Ok(Wanted.File(path))
+        Err(e) => Err(AskError.BadPath(string_from(word), e))
 
 # The request `text` holds: only a line `Ask.text` writes is one.
 pub fn parse_ask(text: StrView) -> Result<Ask, AskError>

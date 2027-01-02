@@ -1,0 +1,116 @@
+# updatefetch: download for `updated` (docs/SUPERVISOR.md section 11.4). It is
+# the one part of an update that reads TLS and HTTP from the network, and its
+# manifest gives it the download directory, the trusted certificates and the
+# resolver, and nothing else: whoever takes it over can hand `updated` wrong
+# bytes, which no signature holds for.
+#
+# It serves FETCH_SERVICE (svc_abi/src/update_fetch.ritz) one client at a time.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.ipc { Client, Message, Watch, recv, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_serve }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+import grab.dial { Endpoint }
+import grab.harland_dial { dial_harland }
+import http.netd { NetdStream }
+import http.stream { StreamError }
+import libnet.resolve_client { lookup_host }
+import svc_abi.update_fetch {
+    DOWNLOAD_DIR, Download, FETCH_SERVICE, MSG_FETCH, MSG_FETCHED, MSG_NOT_FETCHED, parse_download,
+}
+import bounded { Bounded, Watcher }
+import download { download }
+
+const WAIT_MS: i64 = 60000
+# How long a client has to say what it wants.
+const PATIENCE_MS: i64 = 5000
+
+# The client whose download runs, and how long it has.
+struct Transfer
+    client: CapHandle
+    limit_ms: i64
+    started: Instant
+
+# The one download there is: a dial function takes no more than an address.
+var transfer: Transfer
+
+impl Watcher for Transfer
+    # A client sends one request, so anything but quiet is that it left.
+    fn is_over(self: @&Transfer) -> bool
+        if self.started.elapsed().as_millis() > self.limit_ms
+            return true
+        var msg: Message = Message.new(0)
+        match recv(@self.client, @&msg)
+            Ok(_) => true
+            Err(e) =>
+                match e
+                    Again => false
+                    _ => true
+
+fn dial(at: @Endpoint) -> Result<Bounded<NetdStream, Transfer>, StreamError>
+    let stream: NetdStream = dial_harland(at)?
+    Ok(Bounded { inner: stream, watcher: transfer })
+
+pub fn main() -> i32
+    stdout_line_buffered()
+    match service_serve(FETCH_SERVICE)
+        Ok(_) => pass
+        Err(e) =>
+            print("[updatefetch] cannot serve {FETCH_SERVICE}: {e.name()}\n")
+            return 1
+    print("[updatefetch] ready\n")
+    loop
+        var watch: Watch = Watch.new()
+        match watch.wait_clients(duration_ms(WAIT_MS))
+            Ok(clients) =>
+                for i in 0..clients.len()
+                    let client: CapHandle = clients.get(i).channel
+                    serve(@client)
+                    let _ = client.close()
+            Err(e) =>
+                print("[updatefetch] cannot wait: {e.name()}\n")
+                return 1
+
+# Do what `client` asks, and answer it.
+fn serve(client: @CapHandle)
+    var msg: Message = Message.new(0)
+    if recv_within(client, @&msg, duration_ms(PATIENCE_MS)).is_err()
+        return
+    let line: StrView = msg.text().unwrap_or("")
+    if msg.msg_type() != MSG_FETCH
+        answer(client, Err(string_from("not a request")))
+        return
+    match parse_download(line)
+        Some(wanted) =>
+            transfer = Transfer {
+                client: *client, started: Instant.now(), limit_ms: wanted.limit_ms(),
+            }
+            let done: Result<(), String> = download<Bounded<NetdStream, Transfer>>(
+                @wanted, DOWNLOAD_DIR, dial, lookup_host,
+            )
+            print("[updatefetch] {wanted.name}: {outcome_word(@done)}\n")
+            answer(client, done)
+        None => answer(client, Err(string_from("not a request")))
+
+fn outcome_word(done: @Result<(), String>) -> StrView
+    match *done
+        Ok(_) => "fetched"
+        Err(_) => "not fetched"
+
+# A client that has left misses its answer.
+fn answer(client: @CapHandle, done: Result<(), String>)
+    var msg: Message = Message.new(MSG_FETCHED)
+    match done
+        Ok(_) => pass
+        Err(why) =>
+            msg = Message.new(MSG_NOT_FETCHED)
+            let _ = msg.set_text(why.as_view())
+    let _ = send(client, @msg)

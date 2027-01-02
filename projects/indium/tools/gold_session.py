@@ -60,7 +60,8 @@ class Run(irs.Run):
         print(f"PASS: `{command}`: {what}")
 
     def names_its_build(self, manifest: dict) -> None:
-        v = indium_version.Version(manifest["version"], manifest["version_id"], manifest["build_id"])
+        v = indium_version.Version(manifest["version"], manifest["version_id"], manifest["build_id"],
+                                   manifest["build_time"])
         self.prints("cat /etc/os-release", indium_version.os_release(v).splitlines())
         self.prints("cat /sys/boot/version", [indium_version.kernel_line(v)])
 

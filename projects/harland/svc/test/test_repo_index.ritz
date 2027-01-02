@@ -1,0 +1,108 @@
+# Host tests for a repository channel's index (src/repo_index.ritz).
+
+import ritzlib.fs { read_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import repo_index { Listed, RepoIndex, RepoIndexError, parse_repo_index }
+
+const HEAD: StrView = "channel = \"main\"\ngeneration = 7\ncreated = 10\nexpires = 20\n"
+const DIGEST: StrView = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[[test_helper]]
+fn parsed(text: StrView) -> RepoIndex
+    match parse_repo_index(text.as_bytes())
+        Ok(index) => index
+        Err(e) =>
+            eprint("index: {e.describe().as_view()}\n")
+            unreachable("the index parses")
+
+# Why `text` is refused.
+[[test_helper]]
+fn refusal(text: StrView) -> String
+    match parse_repo_index(text.as_bytes())
+        Ok(_) =>
+            assert false, "the index is refused"
+            string_new()
+        Err(e) => e.describe()
+
+# An index of one package, which has `keys` after its name.
+fn one_package(version: StrView, path: StrView, size: StrView, digest: StrView) -> String
+    var text: String = string_from(HEAD)
+    format_into(@&text, "[[package]]\nname = \"steven\"\nversion = \"{version}\"\nsequence = 2\n")
+    format_into(@&text, "path = \"{path}\"\nsize = {size}\nsha256 = \"{digest}\"\n")
+    text
+
+[[test]]
+fn test_the_publishers_index_is_read() -> i32
+    let text: String = match read_file("test/fixtures/keys/repo.toml")
+        Ok(t) => t
+        Err(_) => unreachable("the fixture is there")
+    let index: RepoIndex = parsed(text.as_view())
+    assert index.channel.eq("main")
+    assert index.generation == 7
+    assert index.created == 1800000000
+    assert index.expires == 1800604800
+    assert index.packages.len() == 1
+    match index.package("steven")
+        Some(listed) =>
+            assert listed.version.eq("0.1.0+g3ceb9cc744e1")
+            assert listed.sequence == 131072
+            assert listed.path.eq("pkgs/steven/steven-0.1.0+g3ceb9cc744e1.rzpkg")
+            assert listed.size == 4096
+            assert listed.digest[0] == 0xbb and listed.digest[31] == 0xbb
+        None =>
+            assert false, "steven is listed"
+    assert index.package("grab").is_none(), "grab is not"
+    assert index.withdrawal("steven", "0.1.0+g1ceb9cc744e1").unwrap_or("").starts_with("loses")
+    assert index.withdrawal("steven", "0.1.0+g3ceb9cc744e1").is_none(), "another version"
+    assert index.withdrawal("grab", "0.1.0+g1ceb9cc744e1").is_none(), "another package"
+    0
+
+[[test]]
+fn test_a_key_this_machine_does_not_know_is_passed_over() -> i32
+    var text: String = string_from(HEAD)
+    text.push_str("mirror = \"x\"\n")
+    assert parsed(text.as_view()).packages.len() == 0
+    0
+
+[[test]]
+fn test_an_index_with_a_bad_head_is_refused() -> i32
+    assert refusal("channel = ").starts_with("not TOML")
+    assert refusal("channel = \"main\"\ngeneration = 1\ncreated = 1\n").contains("no `expires`")
+    assert refusal("channel = \"Main\"\ncreated = 1\n").contains("`Main` is not a `channel`")
+    let never: StrView = "channel = \"main\"\ngeneration = 1\ncreated = 9\nexpires = 8\n"
+    assert refusal(never).contains("`expires = 8`"), "it ends before it starts"
+    let zero: StrView = "channel = \"main\"\ngeneration = 0\ncreated = 9\nexpires = 10\n"
+    assert refusal(zero).contains("`generation = 0`")
+    0
+
+[[test]]
+fn test_a_path_that_leads_elsewhere_is_refused() -> i32
+    let fine: String = one_package("1", "pkgs/a_b/a-1+g2.rzpkg", "1", DIGEST)
+    assert parsed(fine.as_view()).packages.len() == 1
+    for path in ["", "/pkgs/a", "pkgs//a", "pkgs/../a", "pkgs/.a", "pkgs/a/", "a b", "a?b", "a%2e"]
+        let text: String = one_package("1", path, "1", DIGEST)
+        assert refusal(text.as_view()).contains("is not a `path`")
+    0
+
+[[test]]
+fn test_a_package_with_a_bad_field_is_refused() -> i32
+    let size: String = one_package("1", "a", "268435457", DIGEST)
+    assert refusal(size.as_view()).contains("`size = 268435457`"), "past the largest archive"
+    let none: String = one_package("1", "a", "0", DIGEST)
+    assert refusal(none.as_view()).contains("`size = 0`")
+    let digest: String = one_package("1", "a", "1", DIGEST.skip(1))
+    assert refusal(digest.as_view()).contains("is not a `sha256`")
+    let version: String = one_package("1 2", "a", "1", DIGEST)
+    assert refusal(version.as_view()).contains("is not a `version`")
+    0
+
+[[test]]
+fn test_a_package_listed_twice_is_refused() -> i32
+    var text: String = one_package("1", "a", "1", DIGEST)
+    format_into(@&text, "[[package]]\nname = \"steven\"\nversion = \"2\"\nsequence = 3\n")
+    format_into(@&text, "path = \"b\"\nsize = 1\nsha256 = \"{DIGEST}\"\n")
+    assert refusal(text.as_view()).eq("steven is listed twice")
+    0

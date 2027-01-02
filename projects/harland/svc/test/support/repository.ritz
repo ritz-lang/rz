@@ -1,0 +1,182 @@
+# A package repository built and signed by the test itself, under a root of
+# its own, and the server that has it: what `updated` fetches from, in the
+# place of the network.
+
+import ritzlib.fs { discard_tree, path_join, read_file_bytes_capped, write_file_bytes }
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import channel_store { CACHE_NAME, channel_store }
+import pkg_chain { Validity, issue_release, make_root, sign_index, sign_repo }
+import update_apply { Repository }
+import update_channel { Fetcher }
+import test.support.packages { NOW, TestPackage }
+
+pub const REPO_URL: StrView = "https://pkgs.test/indium"
+pub const WEEK: u64 = 604800
+const MAX_BYTES: i64 = 1048576
+# The window of every cert made here.
+const FROM: u64 = 1790000000
+pub const CERT_ENDS: u64 = 1900000000
+
+# A server, and the directory `updated` keeps its state in, removed when the
+# server goes.
+pub struct FakeServer
+    dir: String
+    urls: Vec<String>
+    bodies: Vec<Vec<u8>>
+    asked: Vec<String>          # every URL that was fetched, in order
+
+impl Drop for FakeServer
+    fn drop(self: @&FakeServer)
+        discard_tree(self.dir.as_view())
+
+pub fn repository(label: StrView) -> Repository<FakeServer>
+    let dir: String = sandbox_path("updated", label)
+    discard_tree(dir.as_view())
+    Repository {
+        store: channel_store("/", dir.as_view()),
+        fetcher: FakeServer {
+            dir: dir, urls: vec_new<String>(), bodies: vec_new<Vec<u8>>(), asked: vec_new<String>(),
+        },
+        newest: None, fault: string_new(),
+    }
+
+impl FakeServer
+    # Have `bytes` at `url`, in place of what was there.
+    pub fn put(self: @&FakeServer, url: StrView, bytes: [u8])
+        for i in 0..self.urls.len()
+            if self.urls[i].eq(url)
+                self.bodies[i] = vec_from_span<u8>(bytes)
+                return
+        self.urls.push(string_from(url))
+        self.bodies.push(vec_from_span<u8>(bytes))
+
+    # How many fetches of a URL with `part` in it there were.
+    pub fn fetches(self: @FakeServer, part: StrView) -> i64
+        var n: i64 = 0
+        for i in 0..self.asked.len()
+            if self.asked[i].as_view().contains(part)
+                n += 1
+        n
+
+impl Fetcher for FakeServer
+    fn fetch(self: @&FakeServer, url: StrView, name: StrView, max: i64) -> Result<(), String>
+        self.asked.push(string_from(url))
+        for i in 0..self.urls.len()
+            if self.urls[i].eq(url)
+                if self.bodies[i].len() > max
+                    return Err(string_from("too large"))
+                let cache: String = path_join(self.dir.as_view(), CACHE_NAME)
+                let path: String = path_join(cache.as_view(), name)
+                match write_file_bytes(path.as_view(), span_from_vec<u8>(@self.bodies[i]))
+                    Ok(_) => return Ok(())
+                    Err(e) => return Err(string_from(e.name()))
+        Err(string_from("HTTP status 404"))
+
+# A channel's publisher: its root, and the release cert it signs under now.
+pub struct TestChannel
+    name: String
+    root_key: Ed25519SecretKey
+    release_key: Ed25519SecretKey
+    cert: Vec<u8>
+    generation: i64
+    created: u64
+    expires: u64
+    listed: String              # the [[package]] and [[withdrawn]] tables
+
+# A publisher of the channel `name` whose root is of `seed`, under cert 1.
+[[test_helper]]
+pub fn channel_of(name: StrView, seed: u8) -> TestChannel
+    var channel = TestChannel {
+        name: string_from(name), root_key: Ed25519SecretKey.from_seed([seed; 32]),
+        release_key: Ed25519SecretKey.from_seed([seed + 1; 32]), cert: vec_new<u8>(),
+        generation: 1, created: NOW, expires: NOW + WEEK, listed: string_new(),
+    }
+    channel.certify(1)
+    channel
+
+impl TestChannel
+    # The root record a machine trusts it by.
+    pub fn root(self: @TestChannel) -> Vec<u8>
+        make_root(@self.root_key, FROM)
+
+    # Sign under release cert `sequence` from here on.
+    [[test_helper]]
+    pub fn certify(self: @&TestChannel, sequence: u64)
+        let root: Vec<u8> = self.root()
+        let window = Validity { not_before: FROM, not_after: CERT_ENDS }
+        let release: [32]u8 = self.release_key.public().to_bytes()
+        match issue_release(
+            span_from_vec<u8>(@root), @self.root_key, @release, sequence, window,
+        )
+            Ok(cert) => self.cert = cert
+            Err(_) => unreachable("the cert is issued")
+
+    # Sign `package` as it is now.
+    [[test_helper]]
+    pub fn sign(self: @TestChannel, package: @TestPackage)
+        let text: String = match package.index.text()
+            Ok(t) => t
+            Err(_) => unreachable("the index writes")
+        let cert: [u8] = span_from_vec<u8>(@self.cert)
+        match sign_index(cert, @self.release_key, text.as_view().as_bytes(), NOW)
+            Ok(signed) => package.put_index(span_from_vec<u8>(@signed))
+            Err(_) => unreachable("the index signs")
+
+    # Sign `package`, list it, and have `server` hold its archive.
+    pub fn add(self: @&TestChannel, server: @&FakeServer, package: @TestPackage)
+        self.sign(package)
+        let bytes: Vec<u8> = archive_bytes(package)
+        self.list(package, span_from_vec<u8>(@bytes))
+        server.put(self.url_of(package).as_view(), span_from_vec<u8>(@bytes))
+
+    # List `package` as an archive of `bytes`.
+    pub fn list(self: @&TestChannel, package: @TestPackage, bytes: [u8])
+        let digest: [32]u8 = sha256_digest(bytes)
+        let hex: String = hex_encode(@digest)
+        let name: StrView = package.index.name.as_view()
+        let sequence: i64 = package.index.sequence
+        format_into(@&self.listed, "[[package]]\nname = \"{name}\"\n")
+        format_into(@&self.listed, "version = \"{package.index.version.as_view()}\"\n")
+        format_into(@&self.listed, "sequence = {sequence}\npath = \"pkgs/{name}-{sequence}\"\n")
+        format_into(@&self.listed, "size = {bytes.len}\nsha256 = \"{hex.as_view()}\"\n")
+
+    fn url_of(self: @TestChannel, package: @TestPackage) -> String
+        var url: String = string_new()
+        format_into(@&url, "{REPO_URL}/{self.name.as_view()}/pkgs/")
+        format_into(@&url, "{package.index.name.as_view()}-{package.index.sequence}")
+        url
+
+    # The signed index as it is now.
+    [[test_helper]]
+    pub fn signed(self: @TestChannel) -> Vec<u8>
+        var text: String = string_new()
+        format_into(@&text, "channel = \"{self.name.as_view()}\"\ngeneration = {self.generation}\n")
+        format_into(@&text, "created = {self.created}\nexpires = {self.expires}\n")
+        text.push_str(self.listed.as_view())
+        let cert: [u8] = span_from_vec<u8>(@self.cert)
+        match sign_repo(cert, @self.release_key, text.as_view().as_bytes(), NOW)
+            Ok(signed) => signed
+            Err(_) => unreachable("the index signs")
+
+    # Have `server` hold the signed index of this channel.
+    pub fn publish(self: @TestChannel, server: @&FakeServer)
+        let signed: Vec<u8> = self.signed()
+        var url: String = string_new()
+        format_into(@&url, "{REPO_URL}/{self.name.as_view()}/repo.signed")
+        server.put(url.as_view(), span_from_vec<u8>(@signed))
+
+# The archive of `package`, as it is signed now.
+[[test_helper]]
+pub fn archive_bytes(package: @TestPackage) -> Vec<u8>
+    match read_file_bytes_capped(package.archived().path.as_view(), MAX_BYTES)
+        Ok(bytes) => bytes
+        Err(_) => unreachable("the archive reads")

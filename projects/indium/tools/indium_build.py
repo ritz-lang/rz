@@ -1106,6 +1106,7 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
             "version": v.version,
             "version_id": v.version_id,
             "build_id": v.build_id,
+            "build_time": v.built,
             "commit": commit,
             "arch": ARCH,
             "image": inputs.image,

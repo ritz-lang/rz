@@ -154,7 +154,19 @@ def test_the_override_without_git(tmp_path: Path):
 # --- what the image carries ---------------------------------------------------
 
 
-V = iv.Version("1.0.0-dev+0123456789ab", "1.0.0", "0123456789ab")
+@pytest.mark.integration
+def test_os_release_says_when_the_commit_was_made(tmp_path: Path):
+    """`updated` checks no date against an earlier time. An override names
+    another version of the same commit, and no git means no line."""
+    repo = new_repo(tmp_path / "r")
+    line = f"BUILD_TIME={git(repo, 'log', '-1', '--format=%ct')}"
+    for env in ({}, {iv.VERSION_ENV: "2.3.4-dev+0123456789ab"}):
+        assert line in iv.os_release(iv.compute(repo, env=env)).splitlines()
+    bare = iv.compute(tmp_path, env={iv.VERSION_ENV: "1.0.0-dev+0123456789ab"})
+    assert "BUILD_TIME" not in iv.os_release(bare)
+
+
+V = iv.Version("1.0.0-dev+0123456789ab", "1.0.0", "0123456789ab", "1800000000")
 
 
 @pytest.mark.integration
@@ -167,7 +179,7 @@ def test_the_image_names_the_version(tmp_path: Path):
         "NAME": '"Indium"', "ID": "indium", "VERSION_ID": "1.0.0",
         "VERSION": '"1.0.0-dev+0123456789ab"',
         "PRETTY_NAME": '"Indium 1.0.0-dev+0123456789ab"',
-        "BUILD_ID": "0123456789ab", "HOME_URL": f'"{iv.HOME_URL}"',
+        "BUILD_ID": "0123456789ab", "HOME_URL": f'"{iv.HOME_URL}"', "BUILD_TIME": "1800000000",
     }
     assert iv.kernel_line(V) == "Harland 1.0.0-dev+0123456789ab (0123456789ab)"
     assert iv.motd(V) == "Welcome to Harland!\nIndium 1.0.0-dev+0123456789ab (0123456789ab)\n"
