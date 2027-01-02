@@ -1,0 +1,274 @@
+# ftruncate of a file that commits whole (kernel/src/fs/whole_resize.ritz),
+# on a real runtime tree, with another process changing the file while its
+# grown copy is being made: no write is lost, no name the other process
+# removed or replaced is touched, and no memory is left behind.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import goliath.blob_id { BlobId, blob_id_is_zero }
+import goliath.blob_store {
+    BlobRoom, MemoryBlobStore, memory_store_count, memory_store_free, memory_store_get_span,
+    memory_store_new_in
+}
+import goliath.error { ErrorCode }
+import goliath.namespace {
+    Namespace, namespace_delete, namespace_exists, namespace_mkdir,
+    namespace_new, namespace_resolve, namespace_store, namespace_unhold, namespace_write_draft
+}
+import test.support.counted_heap { blocks_out, counted_heap }
+import goliath.ns_text { reads }
+import fs.whole_resize { WholeFile, resize_whole }
+import syscall.errno { Errno }
+
+const NAME: StrView = "/d/file"
+
+# What another process does while the room is being made.
+enum Meanwhile
+    Nothing
+    Write(StrView)          # through a dup: what the fd sees is now this
+    Unlink
+    Replace(StrView)        # another file is renamed to, or committed at, the name
+    TakeName(StrView)       # as Replace, by a rename, which takes the fd's path
+    UnlinkAndWrite(StrView)
+    Close
+    NoMemory
+    RemoveDir               # the name and its directory
+
+# An fd whose file is at NAME, seeing `seen`.
+struct FakeFd
+    ns: *Namespace          # the test's, which outlives the fd
+    seen: Vec<u8>
+    meanwhile: Meanwhile
+    rooms: i64
+    open: bool
+    path: bool              # a rename over the name takes it
+    kept: BlobId            # the blob `keep` gave the fd alone, held
+
+fn bytes_of(text: StrView) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(text.len)
+    span_from_vec<u8>(@v).copy_from(text.as_bytes())
+    v
+
+impl WholeFile for FakeFd
+    fn size(self: @FakeFd) -> Result<u64, Errno>
+        Ok(self.seen.len() as u64)
+
+    fn named_blob(self: @FakeFd) -> Option<BlobId>
+        if self.path then Some(namespace_resolve(self.ns, NAME)) else None
+
+    fn room(self: @&FakeFd, want: u64, have: u64) -> Option<BlobRoom>
+        self.rooms += 1
+        let now: Meanwhile = self.meanwhile
+        self.meanwhile = Meanwhile.Nothing
+        match now
+            Nothing => pass
+            Write(text) => self.seen = bytes_of(text)
+            Unlink =>
+                let _ = namespace_delete(self.ns, NAME)
+            Replace(text) =>
+                let _ = namespace_write_draft(self.ns, NAME, text.as_bytes(), None, 0)
+            TakeName(text) =>
+                let _ = namespace_write_draft(self.ns, NAME, text.as_bytes(), None, 0)
+                self.path = false
+            UnlinkAndWrite(text) =>
+                let _ = namespace_delete(self.ns, NAME)
+                self.seen = bytes_of(text)
+            Close => self.open = false
+            NoMemory => return None
+            RemoveDir =>
+                let _ = namespace_delete(self.ns, NAME)
+                let _ = namespace_delete(self.ns, "/d")
+        let made: BlobRoom = BlobRoom.take(namespace_store(self.ns).alloc, want as i64)?
+        # What resize_whole must overwrite is not left looking right.
+        made.bytes.fill('?')
+        made.bytes.from(have as i64).zero()
+        Some(made)
+
+    fn find_again(self: @&FakeFd) -> Result<(), Errno>
+        if self.open then Ok(()) else Err(Errno.BadF)
+
+    fn copy_to(self: @FakeFd, out: Span<u8>)
+        out.copy_from(span_from_vec<u8>(@self.seen).to(out.len))
+
+    fn commit(self: @&FakeFd, room: BlobRoom) -> Result<(), Errno>
+        let now_seen: Vec<u8> = copied(room.bytes)
+        if self.ns.write_room(NAME, room, 0) != ErrorCode.Ok
+            return Err(Errno.NoEnt)
+        self.seen = now_seen
+        Ok(())
+
+    fn cut(self: @&FakeFd, want: u64) -> Result<(), Errno>
+        self.seen.truncate(want as i64)
+        let bytes: Span<u8> = span_from_vec<u8>(@self.seen)
+        if namespace_write_draft(self.ns, NAME, bytes, None, 0) != ErrorCode.Ok
+            return Err(Errno.NoEnt)
+        Ok(())
+
+    fn keep(self: @&FakeFd, room: BlobRoom) -> Result<(), Errno>
+        self.seen = copied(room.bytes)
+        self.kept = self.ns.keep_room(room)
+        if blob_id_is_zero(@self.kept) then Err(Errno.NoMem) else Ok(())
+
+fn copied(bytes: Span<u8>) -> Vec<u8>
+    var v: Vec<u8> = vec_zeroed<u8>(bytes.len)
+    span_from_vec<u8>(@v).copy_from(bytes)
+    v
+
+fn counting_store() -> MemoryBlobStore
+    memory_store_new_in(counted_heap())
+
+# An fd that wrote "abc" to the file at NAME, which still holds "old".
+[[test_helper]]
+fn opened(ns: *Namespace, meanwhile: Meanwhile) -> FakeFd
+    assert namespace_mkdir(ns, "/d") == ErrorCode.Ok
+    assert namespace_write_draft(ns, NAME, "old".as_bytes(), None, 0) == ErrorCode.Ok
+    FakeFd {
+        ns: ns, seen: bytes_of("abc"), meanwhile: meanwhile, rooms: 0, open: true,
+        path: true, kept: BlobId {}
+    }
+
+fn sees(fd: @FakeFd, want: StrView) -> bool
+    StrView { ptr: fd.seen.as_ptr(), len: fd.seen.len() }.eq(want)
+
+[[test]]
+fn test_a_grown_file_is_the_fds_bytes_and_zeros() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.Nothing)
+    assert resize_whole(@&fd, 5).is_ok()
+    assert reads(@ns, NAME, "abc\0\0") and sees(@fd, "abc\0\0")
+    assert resize_whole(@&fd, 2).is_ok()
+    assert reads(@ns, NAME, "ab"), "and cut again"
+    assert fd.rooms == 1, "a cut needs no room"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_write_while_the_file_grows_is_kept() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.Write("aXc"))
+    assert resize_whole(@&fd, 5).is_ok()
+    assert reads(@ns, NAME, "aXc\0\0"), "one over the bytes there"
+    fd.meanwhile = Meanwhile.Write("aXc\0\0more")
+    assert resize_whole(@&fd, 11).is_ok()
+    assert reads(@ns, NAME, "aXc\0\0more\0\0"), "one past the end"
+    memory_store_free(@store)
+    0
+
+# Another ftruncate of the same file during the pause: this one ends last,
+# and adds no byte the other cut away or had already added.
+[[test]]
+fn test_a_resize_while_the_file_grows_is_built_on() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.Write("a"))
+    assert resize_whole(@&fd, 4).is_ok()
+    assert reads(@ns, NAME, "a\0\0\0"), "a cut: its bytes do not come back"
+    fd.meanwhile = Meanwhile.Write("a\0\0\0\0\0\0\0\0")
+    assert resize_whole(@&fd, 6).is_ok()
+    assert reads(@ns, NAME, "a\0\0\0\0\0"), "past this one's size: a cut to it"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_name_removed_while_the_file_grows_stays_gone() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.Unlink)
+    assert resize_whole(@&fd, 5).is_ok()
+    assert not namespace_exists(@ns, NAME), "the name does not come back"
+    assert sees(@fd, "abc\0\0"), "the fd has the grown file"
+    let held: Span<u8> = memory_store_get_span(@store, @fd.kept)
+    assert held.len == 5 and held[0] == 'a', "held for the fd alone"
+    let blobs: i32 = memory_store_count(@store)
+    namespace_unhold(@ns, @fd.kept)
+    assert memory_store_count(@store) == blobs - 1, "and freed with it"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_file_put_at_the_name_while_this_one_grows_is_left_alone() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.Replace("other"))
+    assert resize_whole(@&fd, 5).is_ok()
+    assert reads(@ns, NAME, "other"), "the other file is whole"
+    assert sees(@fd, "abc\0\0"), "the fd has the grown file"
+    memory_store_free(@store)
+    0
+
+# A rename over the name takes the fd's path with it, also when the name
+# held nothing before: the fd is still open, so this is no BadF.
+[[test]]
+fn test_a_name_taken_by_a_rename_while_the_file_grows_is_left_alone() -> i32
+    for had_a_file in [true, false]
+        var store: MemoryBlobStore = counting_store()
+        var ns: Namespace = namespace_new(@store)
+        var fd: FakeFd = opened(@ns, Meanwhile.TakeName("other"))
+        if not had_a_file
+            assert namespace_delete(@ns, NAME) == ErrorCode.Ok
+        assert resize_whole(@&fd, 5).is_ok()
+        assert reads(@ns, NAME, "other"), "the other file is whole"
+        assert sees(@fd, "abc\0\0"), "the fd has the grown file"
+        memory_store_free(@store)
+    0
+
+# The name goes and the size changes in one pause, so the resize starts
+# again: the name it lost stays lost, whether it then grows or cuts.
+[[test]]
+fn test_a_resize_that_starts_again_does_not_bring_the_name_back() -> i32
+    for now_seen in ["abX", "abcdefgh"]
+        var store: MemoryBlobStore = counting_store()
+        var ns: Namespace = namespace_new(@store)
+        var fd: FakeFd = opened(@ns, Meanwhile.UnlinkAndWrite(now_seen))
+        fd.seen = bytes_of("a")
+        assert resize_whole(@&fd, 5).is_ok()
+        assert not namespace_exists(@ns, NAME), "the name does not come back"
+        let want: StrView = if now_seen.len == 3 then "abX\0\0" else "abcde"
+        assert sees(@fd, want), "the fd has the bytes written meanwhile"
+        memory_store_free(@store)
+    0
+
+# Why `resize` of a file failed, which left the file, and the memory the
+# store holds, as they were.
+[[test_helper]]
+fn refused(meanwhile: Meanwhile) -> Errno
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, meanwhile)
+    let before: i64 = blocks_out()
+    let why: Errno = match resize_whole(@&fd, 5)
+        Ok(_) =>
+            assert false, "the resize is refused"
+            Errno.Io
+        Err(e) => e
+    assert blocks_out() == before, "no memory left behind"
+    assert reads(@ns, NAME, "old") and sees(@fd, "abc"), "the file is as it was"
+    memory_store_free(@store)
+    why
+
+[[test]]
+fn test_a_refused_resize_frees_its_room_and_changes_nothing() -> i32
+    assert refused(Meanwhile.NoMemory) == Errno.NoMem, "no memory for the new file"
+    assert refused(Meanwhile.Close) == Errno.BadF, "the fd was closed meanwhile"
+    0
+
+# A commit the tree refuses: the file never had a name, as an O_EXCL create
+# deferred to the close has none, and its directory went meanwhile.
+[[test]]
+fn test_a_commit_the_tree_refuses_frees_the_room() -> i32
+    var store: MemoryBlobStore = counting_store()
+    var ns: Namespace = namespace_new(@store)
+    var fd: FakeFd = opened(@ns, Meanwhile.RemoveDir)
+    assert namespace_delete(@ns, NAME) == ErrorCode.Ok
+    match resize_whole(@&fd, 5)
+        Ok(_) => assert false, "there is nowhere to commit to"
+        Err(e) => assert e == Errno.NoEnt
+    assert not namespace_exists(@ns, "/d") and sees(@fd, "abc")
+    memory_store_free(@store)
+    assert blocks_out() == 0, "every block went back"
+    0

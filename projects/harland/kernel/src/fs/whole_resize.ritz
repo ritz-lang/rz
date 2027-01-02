@@ -1,0 +1,74 @@
+# whole_resize: ftruncate of a file whose every commit replaces it whole (an
+# O_TRUNC write fd's, fs/syscall.ritz "What close commits").
+#
+# A file is grown by making the new one first, in memory of its own. That
+# takes long, so other processes may run meanwhile: they may write to the
+# file, resize it, close the fd, or remove or replace the file's name. So
+# nothing read before the room is ready is trusted after it, and nothing else
+# runs from there to the end:
+#
+#   - the fd is looked up again, and its bytes are copied only then, so a
+#     write made meanwhile is in them; if they end elsewhere now, the
+#     resize starts again from there;
+#   - if the name no longer holds the file it held at the call's start, or a
+#     rename over it took it from the fd, whoever did that came last: the
+#     name stays as they left it, however often the resize starts again, and
+#     the new file is the fd's alone, as an unlinked file's bytes are.
+#
+# The room frees itself on every way out that did not use it.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import goliath.blob_id { BlobId, blob_id_eq }
+import goliath.blob_store { BlobRoom }
+import syscall.errno { Errno }
+
+# An open file that commits whole.
+pub trait WholeFile
+    # Its size as the fd sees it, writes not yet committed included.
+    fn size(self: @Self) -> Result<u64, Errno>
+    # The blob under the name its commit writes to: zero for none, and for a
+    # file the commit finds by its identity rather than its name. None when a
+    # rename over the name took it from the fd.
+    fn named_blob(self: @Self) -> Option<BlobId>
+    # Room for `want` bytes, zeros from `have` on; None without memory.
+    # Other processes may run before it returns.
+    fn room(self: @&Self, want: u64, have: u64) -> Option<BlobRoom>
+    # Look the fd up again: BadF when it is no such file any more.
+    fn find_again(self: @&Self) -> Result<(), Errno>
+    # Its first `out.len` bytes as the fd sees them, into `out`.
+    fn copy_to(self: @Self, out: Span<u8>)
+    # Commit `room` as the file, or its first `want` bytes.
+    fn commit(self: @&Self, room: BlobRoom) -> Result<(), Errno>
+    fn cut(self: @&Self, want: u64) -> Result<(), Errno>
+    # Make `room` the fd's file without committing it to any name.
+    fn keep(self: @&Self, room: BlobRoom) -> Result<(), Errno>
+
+# Make `f` `want` bytes long: cut, or extended with zeros. On Err the file is
+# as it was; NoMem when the new one does not fit.
+pub fn resize_whole<F: WholeFile>(f: @&F, want: u64) -> Result<(), Errno>
+    let named: Option<BlobId> = f.named_blob()
+    var has_name: bool = named.is_some()
+    loop
+        let have: u64 = f.size()?
+        if want <= have and has_name
+            return f.cut(want)
+        let copied: u64 = if want < have then want else have
+        let room: BlobRoom = match f.room(want, copied)
+            Some(r) => r
+            None => return Err(Errno.NoMem)
+        f.find_again()?
+        has_name = has_name and still_names(named, f.named_blob())
+        if f.size()? == have
+            f.copy_to(room.bytes.to(copied as i64))
+            return if has_name then f.commit(room) else f.keep(room)
+
+# Whether the name that held `before` holds it `now`; false for a lost name.
+fn still_names(before: Option<BlobId>, now: Option<BlobId>) -> bool
+    let old: BlobId = match before
+        Some(id) => id
+        None => return false
+    match now
+        Some(id) => blob_id_eq(@id, @old)
+        None => false

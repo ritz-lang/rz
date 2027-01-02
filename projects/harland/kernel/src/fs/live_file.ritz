@@ -20,12 +20,16 @@
 # chunk. Only the BSP moves the bytes (live_make_room, a shrink in
 # live_resize):
 #
-#   1. Under the lock it sets `moving`. From then on a write that would
-#      change the buffer is NoRoom, and its caller takes it to the BSP.
-#   2. It waits, with no lock held, for the writes already copying
-#      (`writing`) to finish their chunks.
-#   3. It allocates, copies and zeroes with no lock held. Nothing changes
-#      the old buffer now, and readers may go on reading it.
+#   1. To grow, it allocates the new buffer and zeroes it past the size,
+#      with no lock held and `moving` clear. Its LiveMemory may let another
+#      process run there (fs/live_open.ritz), so it then looks again at all
+#      it knew of the file. Nothing else runs on the BSP from here on.
+#   2. Under the lock it sets `moving`. From then on a write that would
+#      change the buffer is NoRoom, and its caller takes it to the BSP. It
+#      waits, with no lock held, for the writes already copying (`writing`)
+#      to finish their chunks.
+#   3. It copies with no lock held. Nothing changes the old buffer now, and
+#      readers may go on reading it.
 #   4. Under the lock it swaps `base` and clears `moving`.
 #   5. After the unlock it frees the old buffer.
 #
@@ -55,6 +59,7 @@ const LIVE_MAX_END: u64 = 0x7FFF_FFFF_FFFF_FFFF
 pub trait LiveMemory
     fn take(self: @&Self, bytes: u64) -> Option<*u8>
     fn give(self: @&Self, ptr: *u8, bytes: u64)
+    fn zero(self: @&Self, out: Span<u8>)    # `out` is the caller's alone
 
 # Why a change was not made. Nothing changed in any case.
 pub enum LiveError
@@ -90,6 +95,16 @@ pub enum Grew
     Had             # the buffer already had room
     FromBlob        # the bytes left the borrowed blob: the caller may let it go
     Moved           # a bigger owned buffer replaced the old one, now freed
+
+# What decides whether a LiveFile must grow.
+struct Room
+    size: u64
+    cap: u64                # the owned buffer's size; 0 while borrowing
+
+impl Room
+    # Whether the file owns a buffer that reaches `end`.
+    fn holds(self: @Room, end: u64) -> bool
+        self.cap != 0 and self.cap >= end
 
 pub struct LiveFile
     lock: SpinLock
@@ -220,17 +235,22 @@ impl LiveFile
             self.saved = version
         spin_unlock(@self.lock, g)
 
-    # Step 1: writes from now on are NoRoom. The size then.
-    fn start_moving(self: @&LiveFile) -> u64
+    # Its size and the buffer it owns now.
+    fn room(self: @&LiveFile) -> Room
+        let g: SpinGuard = spin_lock(@self.lock)
+        let r: Room = Room { size: self.size, cap: self.cap }
+        spin_unlock(@self.lock, g)
+        r
+
+    # Step 2: writes from now on are NoRoom.
+    fn start_moving(self: @&LiveFile)
         let g: SpinGuard = spin_lock(@self.lock)
         if self.moving
             unreachable("only the BSP moves a LiveFile's bytes, one call at a time")
         self.moving = true
-        let size: u64 = self.size
         spin_unlock(@self.lock, g)
-        size
 
-    # Step 2: the writes copying when `moving` was set have ended. A drain,
+    # Step 2, its wait: the writes copying when `moving` was set have ended. A drain,
     # the stated exception to the wait rule (docs/SMP_USER.md §2): a
     # counted write copies from pages its call already checked and takes
     # only `lock`, which the BSP does not hold here, so it ends unserved.
@@ -278,32 +298,36 @@ fn copy_out(to: *u8, from: *u8, len: u64)
 pub fn live_make_room<M: LiveMemory>(f: @&LiveFile, mem: @&M, end: u64) -> Result<Grew, LiveError>
     if end > LIVE_MAX_END
         return Err(LiveError.TooBig)
-    let g: SpinGuard = spin_lock(@f.lock)
-    let has_room: bool = f.cap != 0 and f.cap >= end
-    let cap: u64 = f.cap
-    spin_unlock(@f.lock, g)
-    if has_room
+    let before: Room = f.room()
+    if before.holds(end)
         return Ok(Grew.Had)
-    let size: u64 = f.start_moving()
-    f.wait_for_writes()
     # A borrowed blob may be longer than the write reaches.
-    let want: u64 = live_grown_cap(cap, int_max<u64>(end, size))
+    let want: u64 = live_grown_cap(before.cap, int_max<u64>(end, before.size))
     let fresh: *u8 = match mem.take(want)
         Some(p) => p
-        None =>
-            f.stop_moving()
-            return Err(LiveError.NoMem)
+        None => return Err(LiveError.NoMem)
+    let tail: u64 = want - before.size
+    mem.zero(span_from_ptr<u8>(fresh + before.size, tail as i64))
+    let now: Room = f.room()
+    if now.holds(end)
+        mem.give(fresh, want)
+        return Ok(Grew.Had)
+    f.start_moving()
+    f.wait_for_writes()
+    # No buffer it has had since holds `end`, so its size is within `want`.
+    let size: u64 = f.room().size
     copy_out(fresh, f.base, size)
-    zero_out(fresh + size, want - size)
+    if size < before.size
+        zero_out(fresh + size, before.size - size)
     let swap: SpinGuard = spin_lock(@f.lock)
     let old: *u8 = f.base
     f.base = fresh
     f.cap = want
     f.moving = false
     spin_unlock(@f.lock, swap)
-    if cap == 0
+    if now.cap == 0
         return Ok(Grew.FromBlob)
-    mem.give(old, cap)
+    mem.give(old, now.cap)
     Ok(Grew.Moved)
 
 # Write `data` at `place`, growing the buffer when it must: what was
@@ -340,7 +364,7 @@ pub struct LiveWrite
     grew: Grew
 
 # Make `f` `len` bytes long, at modified time `now`: cut, or extended with
-# zeros. What growing did (Had for a cut), or NoMem / TooBig with `f`
+# zeros. What growing did (Had when it needed none), or NoMem / TooBig with `f`
 # unchanged. The BSP's alone.
 pub fn live_resize<M: LiveMemory>(
     f: @&LiveFile, mem: @&M, len: u64, now: u64
@@ -361,7 +385,7 @@ pub fn live_resize<M: LiveMemory>(
         spin_unlock(@f.lock, g)
         return Ok(grew)
     spin_unlock(@f.lock, g)
-    let _ = f.start_moving()
+    f.start_moving()
     f.wait_for_writes()
     let cut: SpinGuard = spin_lock(@f.lock)
     # A write that was copying may have taken it past where it was.
@@ -373,7 +397,7 @@ pub fn live_resize<M: LiveMemory>(
     if high > len
         zero_out(f.base + len, high - len)
     f.stop_moving()
-    Ok(Grew.Had)
+    Ok(grew)
 
 # Free the buffer `f` owns, if any: the last fd on it has gone. The
 # borrowed blob, if it still borrows one, is the caller's to let go.

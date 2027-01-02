@@ -153,6 +153,9 @@ pub fn kfree(ptr: *u8) -> i32
 pub fn kalloc_for(size: u64, use: HeapUse) -> *u8
     kalloc(size)
 
+pub fn kalloc_for_switching(size: u64, use: HeapUse) -> *u8
+    kalloc(size)
+
 pub fn kfree_for(ptr: *u8, size: u64, use: HeapUse) -> bool
     kfree(ptr) == 0
 
@@ -208,6 +211,16 @@ pub fn blob_id_copy(src: *BlobId) -> BlobId
 
 BLOB_STORE_STUB = """\
 import goliath.blob_id { BlobId }
+import mm.heap { kfree }
+import ritzlib.span { Span }
+
+# A heap block, given back unless a store took it; the stub's copies.
+pub struct BlobRoom
+    bytes: Span<u8>
+
+impl Drop for BlobRoom
+    fn drop(self: @&BlobRoom)
+        let _ = kfree(self.bytes.ptr)
 
 pub struct MemoryBlobStore
     count: i32
@@ -240,7 +253,8 @@ NAMESPACE_STUB = """\
 import serial { StrView }
 import goliath.blob_id { BlobId }
 import goliath.blob_store {
-    MemoryBlobStore, blob_stub_store, blob_stub_set, memory_store_get, memory_store_get_size
+    BlobRoom, MemoryBlobStore, blob_stub_store, blob_stub_set, memory_store_get,
+    memory_store_get_size
 }
 import goliath.error { ErrorCode }
 import ritzlib.span { Span, span_from_ptr }
@@ -338,6 +352,29 @@ pub fn ns_stub_write(path: StrView, data: *u8, size: u64) -> i32
         g_writes = g_writes + 1
     0
 
+# The name `path` goes; its blob stays for whoever holds it.
+pub fn ns_stub_remove(path: StrView)
+    g_lens[find(path)] = -1
+
+# The file at `from` takes the name `to`, whose own file loses it.
+pub fn ns_stub_rename(from: StrView, to: StrView)
+    let moved: i32 = find(from)
+    ns_stub_remove(to)
+    g_lens[moved] = to.len
+    for i in 0..to.len
+        g_paths[moved][i as i32] = *(to.ptr + i)
+
+impl Namespace
+    # A file no path finds, held by the caller.
+    pub fn keep_room(self: @&Namespace, room: BlobRoom) -> BlobId
+        var id: BlobId = BlobId {}
+        id.hash = [0; 32]
+        let kept: i32 = add(room.bytes.ptr, 0, room.bytes.ptr, room.bytes.len as u64)
+        g_lens[kept] = -1
+        id.hash[0] = kept as u8
+        g_holds += 1
+        id
+
 pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode>
     if is_stub_dir(path)
         return Ok(NsStat { is_dir: true, is_link: false, size: 0, modified: 0, mode: 493, file: 0, links: 1 })
@@ -417,12 +454,15 @@ pub fn stub_holds(path: *u8, plen: i64, want: *u8, wlen: u64) -> bool
 
 KFS_STUB = """\
 import serial { StrView }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_ptr }
+import goliath.blob_store { BlobRoom }
+import mm.heap { kalloc }
 import ritzlib.result
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
 import goliath.namespace {
-    Namespace, NsStat, StoredFile, namespace_file, ns_stub_get, ns_stub_link, ns_stub_write
+    Namespace, NsStat, StoredFile, namespace_file, ns_stub_get, ns_stub_link,
+    ns_stub_rename, ns_stub_write
 }
 import sync.spin { spin_held_count }
 import fs.held_file { HeldFile }
@@ -610,6 +650,30 @@ pub fn kfs_is_read_only(path: StrView) -> bool
 
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     ns_stub_write(path, data.ptr, data.len as u64)
+    Ok(())
+
+# What runs in the next kfs_file_room, where the kernel's switch points let
+# another thread or process run.
+var g_in_pause: Option<fn()> = None
+
+pub fn stub_in_next_pause(run: fn())
+    g_in_pause = Some(run)
+
+pub fn kfs_file_room(len: u64, from: u64) -> Option<BlobRoom>
+    let p: *u8 = kalloc(len)
+    if p == null
+        return None
+    let bytes: Span<u8> = span_from_ptr<u8>(p, len as i64)
+    bytes.from(from as i64).zero()
+    let paused: Option<fn()> = g_in_pause
+    g_in_pause = None
+    match paused
+        Some(run) => run()
+        None => pass
+    Some(BlobRoom { bytes: bytes })
+
+pub fn kfs_commit_room(path: StrView, room: BlobRoom) -> Result<(), Errno>
+    ns_stub_write(path, room.bytes.ptr, room.bytes.len as u64)
     Ok(())
 
 # A shared LiveFile's commit: the stub keeps no times.
@@ -1038,6 +1102,7 @@ STUBS = {
 }
 REAL = ["mm/heap_use.ritz", "mm/user.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
         "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz",
+        "fs/whole_resize.ritz", "mm/zero_pieces.ritz", "proc/switch_point.ritz",
         "sync/count.ritz", "arch/x86_64/cpu_map.ritz", "proc/holders.ritz"]
 
 
@@ -1092,6 +1157,8 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "m
               "sync/count.ritz",
               # Every fd on a runtime-tree file shares one LiveFile.
               "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz", "io.ritz",
+              # ftruncate makes a grown file between switch points.
+              "fs/whole_resize.ritz", "mm/zero_pieces.ritz", "proc/switch_point.ritz",
               "arch/x86_64/cpu_map.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
@@ -1196,6 +1263,188 @@ ISOLATION_CLAIMS = {1: "init gets a table", 2: "init's first fd is 3", 3: "child
 def test_child_has_own_fd_table_released_on_exit(compiler, tmp_path):
     rc = _run(compiler, tmp_path, ISOLATION, FS_MODULES)
     assert rc == 0, f"{compiler}: {ISOLATION_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# ftruncate of an O_TRUNC fd makes the grown file where another thread or
+# process may run. What that one does to the file meanwhile stands: a write
+# or a resize through a dup, the name removed, the fd closed.
+RESIZE = FS_PRELUDE + """\
+import fs.vfs { O_TRUNC }
+import fs.stat { Stat }
+import fs.kfs { stub_in_next_pause }
+import goliath.namespace { ns_stub_remove }
+
+fn has_size(fd: i32, size: i64) -> bool
+    match sys_fstat(fd)
+        Some(st) => st.size as i64 == size
+        None => false
+
+fn write_through_the_dup()
+    let _ = sys_fs_write(4, c"XY", 2)
+
+fn cut_through_the_dup()
+    let _ = sys_ftruncate(4, 1)
+
+fn remove_the_name()
+    ns_stub_remove("/b")
+
+fn close_the_fd()
+    let _ = sys_close(3)
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if open_path("/b", O_WRONLY | O_TRUNC, 420) != 3 or sys_dup(3) != 4
+        return 2
+    if sys_fs_write(3, c"abc", 3) != 3
+        return 2
+    stub_in_next_pause(write_through_the_dup)
+    if sys_ftruncate(3, 8) != 0 or not has_size(3, 8)
+        return 3
+    if not stub_holds(c"/b", 2, c"abcXY\\0\\0\\0", 8)
+        return 4
+    stub_in_next_pause(cut_through_the_dup)
+    if sys_ftruncate(3, 10) != 0 or not has_size(4, 10)
+        return 5
+    if not stub_holds(c"/b", 2, c"a\\0\\0\\0\\0\\0\\0\\0\\0\\0", 10)
+        return 6
+    let writes: i32 = stub_writes()
+    stub_in_next_pause(remove_the_name)
+    if sys_ftruncate(3, 12) != 0 or not has_size(3, 12)
+        return 7
+    if sys_close(3) != 0 or sys_close(4) != 0
+        return 8
+    if stub_holds(c"/b", 2, c"", 0) or stub_writes() != writes
+        return 9
+    if open_path("/a", O_WRONLY | O_TRUNC, 420) != 3 or sys_fs_write(3, c"q", 1) != 1
+        return 10
+    stub_in_next_pause(close_the_fd)
+    if sys_ftruncate(3, 8) != Errno.BadF as i64
+        return 11
+    if fs_process_end() != 0 or stub_open_holds() != 0
+        return 12
+    if heap_live() != base
+        return 13
+    0
+"""
+
+RESIZE_CLAIMS = {1: "init gets a table", 2: "an O_TRUNC save of /b and a dup of it",
+                 3: "ftruncate grows a file written meanwhile",
+                 4: "the write is in the file, zeros after it",
+                 5: "ftruncate grows a file cut meanwhile",
+                 6: "the cut bytes do not come back",
+                 7: "ftruncate of a file whose name went meanwhile", 8: "both fds close",
+                 9: "the name did not come back", 10: "an O_TRUNC save of /a",
+                 11: "ftruncate of an fd closed meanwhile is BadF",
+                 12: "every blob hold was dropped", 13: "every room and buffer was freed"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_ftruncate_keeps_what_others_do_while_the_file_grows(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, RESIZE, FS_MODULES)
+    assert rc == 0, f"{compiler}: {RESIZE_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# The same, when what ran meanwhile renamed another file over the fd's name:
+# the fd is still open and has the file to itself, and the name is the other
+# file's, at once and after the fd closes.
+RESIZE_RENAMED = FS_PRELUDE + """\
+import fs.vfs { O_RDWR, O_TRUNC }
+import fs.stat { Stat }
+import fs.kfs { stub_in_next_pause }
+import goliath.namespace { ns_stub_remove, ns_stub_write }
+
+fn is_file_of(fd: i32, want: *u8, size: i64) -> bool
+    match sys_fstat(fd)
+        Some(st) =>
+            if st.size as i64 != size
+                return false
+        None => return false
+    sys_lseek(fd, 0, Whence.Set as i32).is_ok() and reads(fd, want, size as u64)
+
+fn rename_over_the_name()
+    let _ = sys_rename("/a", "/b")
+
+fn rename_over_the_name_and_write_more()
+    let _ = sys_rename("/d/x", "/b")
+    let _ = sys_fs_write(4, c"defghijk", 8)
+
+fn rename_to_the_empty_name()
+    let _ = sys_rename("/c", "/b")
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if open_path("/b", O_RDWR | O_TRUNC, 420) != 3 or sys_dup(3) != 4
+        return 2
+    if sys_fs_write(3, c"abc", 3) != 3
+        return 2
+    stub_in_next_pause(rename_over_the_name)
+    if sys_ftruncate(3, 8) != 0
+        return 3
+    if not is_file_of(3, c"abc\\0\\0\\0\\0\\0", 8)
+        return 4
+    if not stub_holds(c"/b", 2, c"alpha", 5)
+        return 5
+    if sys_fs_write(4, c"Z", 1) != 1 or sys_close(3) != 0 or sys_close(4) != 0
+        return 6
+    if not stub_holds(c"/b", 2, c"alpha", 5) or stub_writes() != 0
+        return 7
+    if open_path("/b", O_RDWR | O_TRUNC, 420) != 3 or sys_dup(3) != 4
+        return 8
+    if sys_fs_write(3, c"abc", 3) != 3
+        return 8
+    stub_in_next_pause(rename_over_the_name_and_write_more)
+    if sys_ftruncate(3, 5) != 0
+        return 9
+    if not is_file_of(3, c"abcde", 5)
+        return 10
+    if sys_close(3) != 0 or sys_close(4) != 0
+        return 11
+    if not stub_holds(c"/b", 2, c"ex", 2) or stub_writes() != 0
+        return 12
+    if open_path("/b", O_RDWR | O_TRUNC, 420) != 3 or sys_fs_write(3, c"abc", 3) != 3
+        return 13
+    ns_stub_remove("/b")
+    ns_stub_write("/c", c"carol", 5)
+    stub_in_next_pause(rename_to_the_empty_name)
+    if sys_ftruncate(3, 5) != 0 or not is_file_of(3, c"abc\\0\\0", 5)
+        return 14
+    if sys_close(3) != 0 or not stub_holds(c"/b", 2, c"carol", 5) or stub_writes() != 1
+        return 15
+    if fs_process_end() != 0 or stub_open_holds() != 0
+        return 16
+    if heap_live() != base
+        return 17
+    0
+"""
+
+RESIZE_RENAMED_CLAIMS = {
+    1: "init gets a table", 2: "an O_TRUNC save of /b and a dup of it",
+    3: "ftruncate of an fd whose name another file took meanwhile",
+    4: "the fd has the grown file", 5: "the other file is at the name",
+    6: "the fd is written to and both close", 7: "the name is still the other file's",
+    8: "a second save of /b", 9: "the name taken and more written than ftruncate keeps",
+    10: "the fd has the cut file", 11: "both fds close",
+    12: "the name is the third file's", 13: "a third save of /b",
+    14: "the name removed first, then taken: the fd has the grown file",
+    15: "nothing was written to any name", 16: "every blob hold was dropped",
+    17: "every room, path and buffer was freed"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_ftruncate_of_a_file_whose_name_another_takes_meanwhile(compiler, tmp_path):
+    refuses = ("pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>\n"
+               "    Err(Errno.NoEnt)")
+    assert KFS_STUB.count(refuses) == 1
+    renames = refuses.replace("Err(Errno.NoEnt)", "ns_stub_rename(from, to)\n    Ok(())")
+    kfs = KFS_STUB.replace(refuses, renames)
+    rc = _run(compiler, tmp_path, RESIZE_RENAMED, FS_MODULES, stubs={"fs/kfs.ritz": kfs})
+    assert rc == 0, f"{compiler}: {RESIZE_RENAMED_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 # open(O_DIRECTORY) and getdents64: a directory fd holds its

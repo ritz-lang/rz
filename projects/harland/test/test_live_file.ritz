@@ -62,6 +62,44 @@ impl LiveMemory for Budget
                 return
         self.strays += 1
 
+    fn zero(self: @&Budget, out: Span<u8>)
+        out.zero()
+
+# Host memory whose `zero` is where the kernel may run another process: that
+# process does `meddle` to `file`, once.
+enum Meddle
+    Cut(u64)
+    Grow(u64)
+    Write(StrView)          # at the end
+
+struct Meddler
+    mem: Budget
+    file: *LiveFile         # the test's, which outlives the Meddler
+    meddle: Option<Meddle>
+
+impl LiveMemory for Meddler
+    fn take(self: @&Meddler, bytes: u64) -> Option<*u8>
+        self.mem.take(bytes)
+
+    fn give(self: @&Meddler, ptr: *u8, bytes: u64)
+        self.mem.give(ptr, bytes)
+
+    fn zero(self: @&Meddler, out: Span<u8>)
+        out.zero()
+        let now: Option<Meddle> = self.meddle
+        self.meddle = None
+        let done: Result<Grew, LiveError> = match now
+            Some(what) =>
+                match what
+                    Cut(len) => live_resize(self.file, @&self.mem, len, 8)
+                    Grow(len) => live_resize(self.file, @&self.mem, len, 8)
+                    Write(text) =>
+                        let _ = put(self.file, @&self.mem, Place.End, text, 8)
+                        return
+            None => return
+        if done.is_err()
+            unreachable("the test gives it memory")
+
 fn budget(takes: i64) -> Budget
     Budget { takes_left: takes, taken: 0, strays: 0, blocks: vec_new<Vec<u8>>() }
 
@@ -229,6 +267,54 @@ fn test_live_file_resize_cuts_and_extends_with_zeros() -> i32
     assert got.get(2) == 0 and got.get(4) == 0, "the blob's bytes past the cut are gone"
     assert f.stamp().modified == 3, "a resize moves the stamp"
     live_release(@&f, @&mem)
+    0
+
+# A file cut while its bigger buffer was being zeroed: what the cut dropped
+# reads as zeros, not as the bytes that were there.
+[[test]]
+fn test_live_file_cut_while_it_grows_loses_only_what_was_cut() -> i32
+    var f: LiveFile = borrowing("hello", 1)
+    var mem = Meddler { mem: unlimited(), file: @&f, meddle: Some(Meddle.Cut(2)) }
+    match live_resize(@&f, @&mem, 7, 9)
+        Ok(g) => assert g == Grew.FromBlob, "it left the blob"
+        Err(_) => assert false, "an extension"
+    var room: Vec<u8> = vec_zeroed<u8>(16)
+    let got: StrView = contents(@&f, @&room)
+    assert got.len == 7, "extended"
+    assert got.take(2).eq("he"), "what the cut left"
+    assert got.skip(2).as_bytes().is_zero(), "zeros after it"
+    live_release(@&f, @&mem)
+    assert mem.mem.live() == 0 and mem.mem.strays == 0, "every block given back"
+    0
+
+[[test]]
+fn test_live_file_written_while_it_grows_keeps_the_write() -> i32
+    var f: LiveFile = borrowing("hello", 1)
+    var mem = Meddler { mem: unlimited(), file: @&f, meddle: Some(Meddle.Write(" you")) }
+    match live_resize(@&f, @&mem, 9000, 9)
+        Ok(_) => pass
+        Err(_) => assert false, "an extension"
+    var room: Vec<u8> = vec_zeroed<u8>(16)
+    let got: StrView = contents(@&f, @&room)
+    assert got.take(9).eq("hello you"), "the write is there"
+    assert got.skip(9).as_bytes().is_zero(), "zeros after it"
+    live_release(@&f, @&mem)
+    assert mem.mem.live() == 0 and mem.mem.strays == 0, "every block given back"
+    0
+
+# A file grown past the size asked for meanwhile has its room: the buffer
+# made for it goes back, and the resize is then a cut.
+[[test]]
+fn test_live_file_grown_while_it_grows_keeps_one_buffer() -> i32
+    var f: LiveFile = borrowing("hello", 1)
+    var mem = Meddler { mem: unlimited(), file: @&f, meddle: Some(Meddle.Grow(9000)) }
+    match live_resize(@&f, @&mem, 5000, 9)
+        Ok(g) => assert g == Grew.Had, "the buffer it has by now stays"
+        Err(_) => assert false, "a resize"
+    assert f.stamp().size == 5000, "the size asked for"
+    assert mem.mem.live() == 1 and mem.mem.strays == 0, "one buffer, the file's"
+    live_release(@&f, @&mem)
+    assert mem.mem.live() == 0, "and it goes back"
     0
 
 [[test]]

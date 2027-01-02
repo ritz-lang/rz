@@ -7,6 +7,8 @@
 # creates the file a second time. Under /var with storage the commit is
 # saved to the device before fsync returns.
 #
+# ftruncate of such an fd commits too, at the new size.
+#
 # Each step runs on a RAM path (/tmp) and, when the boot has a storage disk,
 # on /var, which goes through the persistent subtree as well. Each exit code
 # names the step that failed: 10 + step for /tmp, 30 + step for /var, 50 +
@@ -17,6 +19,7 @@
 import ritzlib.fs { read_file, unlink, hard_link }
 import ritzlib.fd {
     Fd, Pipe, fd_open, pipe, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_SYNC,
+    SEEK_END,
 }
 import ritzlib.errno { Errno }
 import ritzlib.span { span_from_strview }
@@ -24,6 +27,8 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 const MODE_0644: i32 = 420
+# Past what the kernel zeroes, and maps, between two switch points.
+const GROWN_BYTES: i64 = 1_000_001
 
 fn fail(step: i32, what: StrView) -> i32
     print("[fsync_test] FAIL step {step}: {what}\n")
@@ -135,6 +140,40 @@ fn exclusive_step(excl: StrView) -> i32
     unlink(excl)
     0
 
+# Whether `path` holds "abc", zeros up to GROWN_BYTES, then "end".
+fn reads_grown(path: StrView) -> bool
+    let bytes: String = match read_file(path)
+        Ok(s) => s
+        Err(_) => return false
+    let got: StrView = bytes.as_view()
+    if got.len != GROWN_BYTES + 3 or not got.take(3).eq("abc")
+        return false
+    got.take(GROWN_BYTES).skip(3).as_bytes().is_zero() and got.skip(GROWN_BYTES).eq("end")
+
+fn resized(f: @Fd, len: i64) -> bool
+    f.truncate(len).is_ok()
+
+# 8: ftruncate of an O_TRUNC fd keeps the bytes written and not yet
+# committed, adds zeros after them, and takes a write at the new end; a cut
+# then drops what is past it.
+fn resize_step(path: StrView) -> i32
+    var f: Fd = match fd_open(path, O_RDWR | O_CREAT | O_TRUNC, MODE_0644)
+        Ok(fd) => fd
+        Err(_) => return fail(8, "open for writing failed")
+    if not wrote(@&f, "abc") or not resized(@f, GROWN_BYTES)
+        return fail(8, "the file did not grow")
+    if f.seek(0, SEEK_END).unwrap_or(0) != GROWN_BYTES
+        return fail(8, "the fd does not see the new size")
+    if not wrote(@&f, "end") or not synced(@&f)
+        return fail(8, "a write at the new end failed")
+    if not reads_grown(path)
+        return fail(8, "the grown file is not its bytes, zeros and the write after")
+    if not resized(@f, 2) or not closed(@&f)
+        return fail(8, "the cut failed")
+    if not reads_back(path, "ab")
+        return fail(8, "the cut file is not its first two bytes")
+    0
+
 # The steps under `dir` ("/tmp/" or "/var/"); 0, or the failing step.
 fn run_steps(dir: StrView) -> i32
     let main_p: String = path_in(dir, "fsync_main")
@@ -150,6 +189,8 @@ fn run_steps(dir: StrView) -> i32
         step = link_step(path, link_p.as_view())
     if step == 0
         step = exclusive_step(excl_p.as_view())
+    if step == 0
+        step = resize_step(path)
     unlink(path)
     step
 

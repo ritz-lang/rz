@@ -66,6 +66,7 @@ import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
 import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store {
+    BlobRoom,
     MemoryBlobStore, memory_store_get, memory_store_get_size, memory_store_get_span,
     memory_store_put, memory_store_put_borrowed, memory_store_refs, memory_store_retain,
     memory_store_release,
@@ -200,6 +201,30 @@ pub fn namespace_store(ns: *Namespace) -> *MemoryBlobStore
     (*ns).store
 
 impl Namespace
+    # namespace_write_draft of bytes the caller filled in memory from this
+    # tree's store (MemoryBlobStore.put_room): nothing is copied. The file keeps
+    # its mode (0644 for a new one). The room is used up either way.
+    pub fn write_room(self: @&Namespace, path: StrView, room: BlobRoom, modified: u64) -> ErrorCode
+        var change: Change = Change {
+            op: OP_WRITE, kind: ENTRY_FILE, id: blob_id_zero(), size: room.bytes.len as u64,
+            modified: modified, mode: MODE_FILE_DEFAULT, keep_mode: true, file: 0, links: 0
+        }
+        let rc: ErrorCode = check_file_path(path)
+        if rc != ErrorCode.Ok
+            return rc
+        live_begin(self)
+        defer live_end(self)
+        change.id = self.store.put_room(room)
+        link_stored(self, path, @&change)
+
+    # Store the bytes of `room`, from this tree's store, under no path: a blob
+    # the caller holds and lets go of with namespace_unhold. The zero BlobId,
+    # with the room given back, when out of memory.
+    pub fn keep_room(self: @&Namespace, room: BlobRoom) -> BlobId
+        live_begin(self)
+        defer live_end(self)
+        self.store.put_room(room)
+
     # Diagnostics (tests): how many entries the walks over this tree have read.
     pub fn entries_walked(self: @Namespace) -> i64
         self.walked
@@ -1207,17 +1232,25 @@ pub fn namespace_write_borrowed(ns: *Namespace, path: StrView, data: @Span<u8>) 
 # Store `data` and link it at `path` as `change` says. `storage` says whether
 # the bytes are copied and hashed, or borrowed from their owner.
 fn write_change(ns: *Namespace, path: StrView, data: @Span<u8>, change: *Change, storage: WriteStorage) -> ErrorCode
-    let rc: ErrorCode = check_path(path)
+    let rc: ErrorCode = check_file_path(path)
     if rc != ErrorCode.Ok
         return rc
-    if path_is_root(path)
-        return ErrorCode.NotAFile
     live_begin(ns)
     defer live_end(ns)
     (*change).id = match storage
         Content => memory_store_put((*ns).store, data.ptr, data.len as u64)
         Draft => ns.store.put_draft(*data)
         Borrowed => memory_store_put_borrowed((*ns).store, data.ptr, data.len as u64)
+    link_stored(ns, path, change)
+
+# Ok for a path a file may be written at.
+fn check_file_path(path: StrView) -> ErrorCode
+    let rc: ErrorCode = check_path(path)
+    if rc == ErrorCode.Ok and path_is_root(path) then ErrorCode.NotAFile else rc
+
+# Link the blob `change` names, just stored (zero: it did not fit), at `path`
+# as `change` says, and let go of the store's reference to it.
+fn link_stored(ns: @&Namespace, path: StrView, change: @&Change) -> ErrorCode
     if blob_id_is_zero(@(*change).id)
         return ErrorCode.OutOfMemory
     let result: ErrorCode = match linked_file_at(ns, path)

@@ -79,6 +79,7 @@ import mm.heap_pages {
 }
 import mm.heap_return { ReturnSeq, Ask }
 import mm.heap_runs { PageRuns, PageRun, RunKind, RunOps }
+import proc.switch_point { kernel_switch_point }
 import mm.heap_use { HeapUse, HeapUses }
 import mm.slab { SLAB_BYTES }
 import mm.slab_heap {
@@ -282,23 +283,30 @@ fn map_counting_tables(virt: u64, phys: u64) -> bool
 # `size` bytes from the heap, 8-byte aligned (16 from a slab), or null when
 # the heap is not set up or can't hold them, a drain included.
 pub fn kalloc(size: u64) -> *u8
+    kalloc_with(size, no_pause)
+
+fn no_pause()
+    pass
+
+# kalloc, calling `pause` between the holds that map a large block.
+fn kalloc_with(size: u64, pause: fn()) -> *u8
     if not heap_initialized
         return null
     let band: HeapBand = match heap_band(size)
         Some(b) => b
         None => return null
-    let p: *u8 = kalloc_in(band, size)
+    let p: *u8 = kalloc_in(band, size, pause)
     if p != null
         return p
     if not pages_waiting() or not wait_for_return()
         return null
-    kalloc_in(band, size)
+    kalloc_in(band, size, pause)
 
-fn kalloc_in(band: HeapBand, size: u64) -> *u8
+fn kalloc_in(band: HeapBand, size: u64, pause: fn()) -> *u8
     match band
         HeapBand.Slab => slab_alloc(size)
         HeapBand.Arena => locked_arena_alloc(size)
-        HeapBand.Large => locked_large_alloc(size)
+        HeapBand.Large => locked_large_alloc(size, pause)
 
 fn slab_alloc(size: u64) -> *u8
     let g: SpinGuard = spin_irq_off(@g_lock)
@@ -336,8 +344,8 @@ fn arena_alloc(size: u64) -> *u8
         None => null
 
 # A large block, or null; one the PMM cut short waits for a drain.
-fn locked_large_alloc(size: u64) -> *u8
-    match g_large.alloc(size)
+fn locked_large_alloc(size: u64, pause: fn()) -> *u8
+    match g_large.alloc_pausing(size, pause)
         Ok(p) => p
         Err(e) =>
             match e
@@ -475,7 +483,14 @@ fn locked_large_free(addr: u64) -> Result<(), HeapFreeError>
 # `size` bytes for `use`, as kalloc gives them, counted against `use`
 # (mm/heap_use.ritz) on this CPU's row.
 pub fn kalloc_for(size: u64, use: HeapUse) -> *u8
-    let p: *u8 = kalloc(size)
+    counted_for(kalloc(size), size, use)
+
+# kalloc_for with switch points while a large block is mapped: for a caller
+# that may be switched away from there (proc/switch_point.ritz).
+pub fn kalloc_for_switching(size: u64, use: HeapUse) -> *u8
+    counted_for(kalloc_with(size, kernel_switch_point), size, use)
+
+fn counted_for(p: *u8, size: u64, use: HeapUse) -> *u8
     if p != null
         g_uses.add(cpu_index(), use, size)
     p

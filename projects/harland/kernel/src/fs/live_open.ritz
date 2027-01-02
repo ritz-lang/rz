@@ -13,7 +13,8 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_vec }
 import serial { StrView }
 import syscall.errno { Errno }
-import mm.heap { kalloc_for, kfree_for }
+import mm.heap { kalloc_for, kalloc_for_switching, kfree_for }
+import mm.zero_pieces { zero_in_pieces }
 import mm.heap_use { HeapUse }
 import goliath.blob_id { BlobId, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
@@ -46,6 +47,24 @@ impl LiveMemory for LiveHeap
 
     fn give(self: @&LiveHeap, ptr: *u8, bytes: u64)
         let _ = kfree_for(ptr, bytes, HeapUse.RamTree)
+
+    fn zero(self: @&LiveHeap, out: Span<u8>)
+        out.zero()
+
+# LiveHeap with switch points while it makes a long buffer
+# (proc/switch_point.ritz), for a caller that keeps its LiveEntry held.
+struct SwitchingHeap
+
+impl LiveMemory for SwitchingHeap
+    fn take(self: @&SwitchingHeap, bytes: u64) -> Option<*u8>
+        let p: *u8 = kalloc_for_switching(bytes, HeapUse.RamTree)
+        if p == null then None else Some(p)
+
+    fn give(self: @&SwitchingHeap, ptr: *u8, bytes: u64)
+        let _ = kfree_for(ptr, bytes, HeapUse.RamTree)
+
+    fn zero(self: @&SwitchingHeap, out: Span<u8>)
+        zero_in_pieces(out)
 
 # The Errno a LiveFile's refusal is. NoRoom never reaches here: the BSP
 # grows the buffer itself, and an AP takes the write to the BSP.
@@ -192,10 +211,14 @@ pub fn live_write_grown(open: *LiveEntry, place: Place, data: Span<u8>) -> Resul
         Err(e) => Err(live_errno(e))
 
 # ftruncate(2) of `open` to `len`, in place, as every fd on it sees it.
-# NoSpc past a RAM mount's cap, NoMem, Inval past the largest offset.
+# NoSpc past a RAM mount's cap, NoMem, Inval past the largest offset. Other
+# processes may run before it returns.
 pub fn live_truncate(open: *LiveEntry, len: u64) -> Result<(), Errno>
     live_cap_check(open, len)?
-    var mem = LiveHeap {}
+    # A thread may close the caller's fd meanwhile.
+    open.opens += 1
+    defer live_let_go(open)
+    var mem = SwitchingHeap {}
     match live_resize(@&open.file, @&mem, len, kfs_clock())
         Ok(grew) =>
             live_grew(open, grew)
