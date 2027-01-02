@@ -1,0 +1,121 @@
+# Security regressions of the app endpoint table (src/app.ritz): what the
+# ports one process is given tell it about another's.
+
+import netstack.app { AppPorts, APP_ATTACH_CAP, APP_PORT_EPHEMERAL_MIN }
+import netstack.nat { NatProto }
+
+const PORT_KEY: u64 = 0x9E3779B9
+const SAMPLES: i64 = 4
+const STATE_BITS: i64 = 32
+const PORT_BITS: i64 = 14               # the ephemeral range holds 2^14 ports
+
+var g_ports: AppPorts
+
+# The port attachment `att` is given for port 0.
+[[test_helper]]
+fn port_for(att: i64) -> u32
+    match g_ports.bind(att, 0, NatProto.Udp)
+        Ok(b) => b.port as u32
+        Err(_) =>
+            assert false, "port 0 binds"
+            0
+
+# A 32-bit xorshift (13, 17, 5) whose starting state is unknown: bit `b` of
+# the state is the parity of the starting bits `bits[b]` selects.
+struct SymbolicXorshift
+    bits: [STATE_BITS]u32
+
+impl SymbolicXorshift
+    fn new() -> SymbolicXorshift
+        var x = SymbolicXorshift { bits: [0; STATE_BITS] }
+        for b in 0..STATE_BITS
+            x.bits[b] = 1 << (b as u32)
+        x
+
+    fn xor_shifted_left(self: @&SymbolicXorshift, by: i64)
+        var b: i64 = STATE_BITS - 1
+        while b >= by
+            self.bits[b] = self.bits[b] ^ self.bits[b - by]
+            b -= 1
+
+    fn xor_shifted_right(self: @&SymbolicXorshift, by: i64)
+        for b in 0..(STATE_BITS - by)
+            self.bits[b] = self.bits[b] ^ self.bits[b + by]
+
+    fn step(self: @&SymbolicXorshift)
+        self.xor_shifted_left(13)
+        self.xor_shifted_right(17)
+        self.xor_shifted_left(5)
+
+# Linear equations over the starting state's bits, in echelon form: row `p`
+# has `p` as its highest bit, and its parity is `value[p]`.
+struct Equations
+    mask: [STATE_BITS]u32               # 0: no row with this pivot
+    value: [STATE_BITS]bool
+
+impl Equations
+    fn new() -> Equations
+        Equations { mask: [0; STATE_BITS], value: [false; STATE_BITS] }
+
+    # `mask` and `value` less every row that applies: a mask of 0 is an
+    # equation the rows already decide, its value true when they contradict it.
+    fn reduce(self: @Equations, mask: u32, value: bool) -> (u32, bool)
+        var m: u32 = mask
+        var v: bool = value
+        var p: i64 = STATE_BITS - 1
+        while p >= 0
+            if ((m >> (p as u32)) & 1) == 1 and self.mask[p] != 0
+                m = m ^ self.mask[p]
+                v = v != self.value[p]
+            p -= 1
+        (m, v)
+
+    # False when the equation contradicts the ones already here.
+    fn add(self: @&Equations, mask: u32, value: bool) -> bool
+        let (m, v) = self.reduce(mask, value)
+        if m == 0
+            return not v
+        var top: i64 = STATE_BITS - 1
+        while ((m >> (top as u32)) & 1) == 0
+            top -= 1
+        self.mask[top] = m
+        self.value[top] = v
+        true
+
+# The port after `seen` if a 32-bit xorshift chose them; None when no
+# starting state gives those ports, or they leave the next one open.
+fn next_after(seen: @[SAMPLES]u32) -> Option<u32>
+    var gen = SymbolicXorshift.new()
+    var known = Equations.new()
+    for i in 0..SAMPLES
+        gen.step()
+        let low: u32 = seen[i] - APP_PORT_EPHEMERAL_MIN as u32
+        for b in 0..PORT_BITS
+            if not known.add(gen.bits[b], ((low >> (b as u32)) & 1) == 1)
+                return None
+    gen.step()
+    var low: u32 = 0
+    for b in 0..PORT_BITS
+        let (open, bit) = known.reduce(gen.bits[b], false)
+        if open != 0
+            return None
+        if bit
+            low = low | (1 << (b as u32))
+    Some(APP_PORT_EPHEMERAL_MIN as u32 + low)
+
+# One process binds four ports; the next port goes to another process.
+[[test]]
+fn test_port_0_refuses_to_reveal_the_next_process_port() -> i32
+    g_ports.init(PORT_KEY)
+    for a in 0..APP_ATTACH_CAP
+        g_ports.attach(a)
+    var seen: [SAMPLES]u32 = [0; SAMPLES]
+    for i in 0..SAMPLES
+        seen[i] = port_for(1)
+    let guess: Option<u32> = next_after(@seen)
+    let given: u32 = port_for(0)
+    match guess
+        Some(port) =>
+            assert port != given, "four ports do not give away the fifth"
+        None => pass
+    0

@@ -27,6 +27,7 @@ import netstack.icmpv6 {
     icmpv6_checksum_valid,
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write, ip_from_v4 }
+import netstack.nat { NatProto }
 import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
     seq_add, seq_diff, seq_ge, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
@@ -73,6 +74,7 @@ const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
 const OUR_IP: u32 = 0x0A00020F         # 10.0.2.15
 const PEER_IP: u32 = 0x0A000203        # 10.0.2.3, on-link
 const SVC_SEED: u32 = 0x1234            # the entropy every test's service starts from
+const SVC_PORT_KEY: u64 = 0x5EED        # and the key its ports are picked under
 const NETMASK: u32 = 0xFFFFFF00
 const DNS_IP: u32 = 0x0A000203
 # The loopback NIC's TX buffers: one virtio posted pool.
@@ -119,7 +121,7 @@ fn fresh_tx(tx_limit: u32) -> @&TestSvc
         Err(_) =>
             assert false, "the holds map"
     host_reset(@&g_svc)
-    g_svc.init(page(), SVC_SEED)
+    g_svc.init(page(), SVC_SEED, SVC_PORT_KEY)
     @&g_svc
 
 # ready + link up at `now`: one discover on the TX ring.
@@ -3853,11 +3855,11 @@ fn test_tcp_connect_sends_a_syn_with_its_options_and_reports_connected() -> i32
         return 10
     0
 
-# netd keys its connection table's ports with its seed (RFC 6056's
+# netd keys its connection table's ports with its port key (RFC 6056's
 # secret), so the first CONNECT to a peer leaves from the keyed start of
 # that peer's walk, not the unkeyed one.
 [[test]]
-fn test_tcp_connect_ports_are_keyed_by_the_service_seed() -> i32
+fn test_tcp_connect_ports_are_keyed_by_the_port_key() -> i32
     let svc = bound(10)
     app_attach(svc)
     let ours = ip_from_v4(OUR_IP)
@@ -3865,8 +3867,8 @@ fn test_tcp_connect_ports_are_keyed_by_the_service_seed() -> i32
     let keyed: u16 = g_tcp.first_probe(@ours, @peer, 80)
     g_tcp.key_ports(0)
     let unkeyed: u16 = g_tcp.first_probe(@ours, @peer, 80)
-    g_tcp.key_ports(SVC_SEED as u64)
-    assert keyed != unkeyed, "the seed moves the walk"
+    g_tcp.key_ports(SVC_PORT_KEY)
+    assert keyed != unkeyed, "the key moves the walk"
     assert app_connect(1, PEER_IP, 80), "the CONNECT is published"
     at(svc, 10).service()
     assert resolve_peer(svc), "ARP resolves the peer"
@@ -3876,6 +3878,34 @@ fn test_tcp_connect_ports_are_keyed_by_the_service_seed() -> i32
             assert syn.src_port == keyed, "from the keyed start"
         None =>
             assert false, "a SYN"
+    0
+
+# The local ports a service started on `seed` and `port_key` picks first: a
+# port-0 bind's, and a connect's to PEER_IP.
+[[test_helper]]
+fn first_ports(seed: u32, port_key: u64) -> (u16, u16)
+    let svc = fresh()
+    svc.init(page(), seed, port_key)
+    svc.ports.attach(0)
+    let ours = ip_from_v4(OUR_IP)
+    let peer = ip_from_v4(PEER_IP)
+    match svc.ports.bind(0, 0, NatProto.Udp)
+        Ok(b) => (b.port, g_tcp.first_probe(@ours, @peer, 80))
+        Err(_) =>
+            assert false, "port 0 binds"
+            (0, 0)
+
+# Peers see values drawn from the seed and can work it back, so no port may
+# follow from it.
+[[test]]
+fn test_local_ports_follow_the_port_key_and_not_the_seed() -> i32
+    let (udp, tcp) = first_ports(SVC_SEED, SVC_PORT_KEY)
+    let (udp_reseeded, tcp_reseeded) = first_ports(SVC_SEED + 1, SVC_PORT_KEY)
+    assert udp_reseeded == udp, "the seed leaves the bind alone"
+    assert tcp_reseeded == tcp, "the seed leaves the connect alone"
+    let (udp_rekeyed, tcp_rekeyed) = first_ports(SVC_SEED, SVC_PORT_KEY + 1)
+    assert udp_rekeyed != udp, "the key moves the bind"
+    assert tcp_rekeyed != tcp, "the key moves the connect"
     0
 
 # The answer to a CONNECT is owed, not dropped, when the handshake ends

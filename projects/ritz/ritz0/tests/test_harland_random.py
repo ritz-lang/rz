@@ -36,6 +36,7 @@ TIER1 = RITZ_ROOT.parent / "harland" / "tools" / "test_tier1_boot.sh"
 APP = RITZ_ROOT.parent / "harland" / "netstack" / "src" / "app.ritz"
 NETSVC = RITZ_ROOT.parent / "harland" / "system" / "src" / "netsvc.ritz"
 NETD = RITZ_ROOT.parent / "harland" / "system" / "src" / "netd.ritz"
+ENTROPY = RITZ_ROOT.parent / "harland" / "system" / "src" / "entropy.ritz"
 RITZLIB_RANDOM = RITZ_ROOT / "ritzlib" / "random.ritz"
 CRYPTOSEC = RITZ_ROOT.parent / "cryptosec"
 CHACha = CRYPTOSEC / "lib" / "chacha20.ritz"
@@ -395,12 +396,12 @@ def test_boot_reports_the_entropy_source():
 
 
 @pytest.mark.unit
-def test_netd_seeds_its_port_prng_from_getrandom():
+def test_netd_keys_its_ports_from_getrandom():
     netd = _code(NETD)
-    # netd draws its seed from ritzlib's random_nonzero_u32, which reads the
-    # kernel CSPRNG through getrandom and nothing else.
-    assert re.search(r"import ritzlib\.random \{[^}]*random_nonzero_u32", netd), \
-        "netd's seed must come from ritzlib.random"
+    # netd draws its seed and port key through system.entropy, which reads
+    # the kernel CSPRNG through ritzlib.random and nothing else.
+    assert re.search(r"import system\.entropy \{[^}]*draw_entropy", netd), \
+        "netd's entropy must come from system.entropy"
     rand = _code(RITZLIB_RANDOM)
     draw = _body(rand, "random_nonzero_u32")
     assert "random_fill(" in draw and "rdtsc" not in draw, "the seed is a CSPRNG draw"
@@ -409,13 +410,17 @@ def test_netd_seeds_its_port_prng_from_getrandom():
     assert not re.search(r"svc\.init\([^)]*rdtsc\(\)", netd), \
         "the app source ports must not be seeded from the TSC"
     app = _code(APP)
-    assert re.search(r"rng:\s*u32", app), "AppPorts keeps a PRNG state"
-    assert "next_random" in app, "each ephemeral bind starts at a random offset"
+    assert re.search(r"port_key:\s*u64", app), "AppPorts keeps a 64-bit key"
+    assert "siphash13_seeded(self.port_key" in _body(app, "next_draw"), \
+        "each draw is a keyed hash"
     ephem = _body(app, "ephemeral")
-    assert "next_random" in ephem, "the ephemeral allocator asks for a random start"
+    assert "next_draw" in ephem, "the ephemeral allocator starts from a keyed draw"
     assert "cursor" not in ephem, "a sequential cursor makes source ports predictable"
     netsvc = _code(NETSVC)
-    assert re.search(r"ports\.init\([^)]*(?:seed|rand)", netsvc), "netd's seed reaches AppPorts"
+    assert "ports.init(port_key)" in netsvc, "netd's key reaches AppPorts"
+    entropy = _body(_code(ENTROPY), "draw_entropy")
+    assert "random_fill(" in entropy and "random_nonzero_u32()" in entropy, \
+        "the port key and the seed are separate CSPRNG draws"
     # A CPU without RDSEED/RDRAND must fail the operation, not seed from a
     # timestamp: the TSC is attacker-predictable, so it is not a fallback.
     assert re.search(r"fn random_nonzero_u32\(\)\s*->\s*Result<u32, Errno>", rand), \
@@ -423,7 +428,7 @@ def test_netd_seeds_its_port_prng_from_getrandom():
     # run is generic, its signature over several lines: up to the next fn.
     start = netd.index("\nfn run<")
     run = netd[start:netd.index("\nfn ", start + 1)]
-    assert "match random_nonzero_u32()" in run, "run seeds before it serves"
+    assert "match draw_entropy()" in run, "run draws its entropy before it serves"
     assert "rdtsc" not in run, "no timestamp fallback: netd fails instead"
     assert "refusing to serve predictable ports" in netd, \
         "run refuses to serve when GetRandom has no entropy"
