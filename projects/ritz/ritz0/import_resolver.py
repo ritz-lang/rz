@@ -42,7 +42,6 @@ from resolve import package_sources  # noqa: E402
 from parser import enum_from_name  # noqa: E402
 from trait_bounds import COMPILER_TRAITS  # noqa: E402
 from builtin_types import declares_builtin  # noqa: E402
-from decl_names import names_in  # noqa: E402
 
 
 _CACHED_SPAN = rast.Span("<cached>", 0, 0, 0)
@@ -116,27 +115,6 @@ def _rename_uses(node, name: str, new: str, seen: Set[int]) -> None:
         if child is None or isinstance(child, (str, int, float, bool)):
             continue
         _rename_uses(child, name, new, seen)
-
-
-def _shape(node):
-    """`node` without its spans and source file: what two declarations that
-    say the same have in common."""
-    if isinstance(node, (list, tuple)):
-        return tuple(_shape(child) for child in node)
-    if isinstance(node, dict):
-        return tuple(sorted((str(k), _shape(v)) for k, v in node.items()))
-    if not hasattr(node, '__dataclass_fields__'):
-        return node if isinstance(node, (str, int, float, bool, type(None))) else repr(node)
-    return (type(node).__name__,) + tuple(
-        (attr, _shape(getattr(node, attr, None))) for attr in node.__dataclass_fields__
-        if attr not in ('span', 'type_span', 'is_pub', 'doc', 'attrs'))
-
-
-def _layout_attrs(item) -> List[tuple]:
-    """The attributes of a type that say something of the type itself
-    (`[[packed]]`), not where it exists."""
-    return [(a.name, a.value) for a in getattr(item, 'attrs', None) or ()
-            if a.name not in ('target_os', 'target_arch')]
 
 
 def _same_type_text(a, b) -> bool:
@@ -555,17 +533,11 @@ class ImportResolver:
         self.type_aliases: Dict[str, rast.TypeAlias] = {}
         self.traits: Dict[str, rast.TraitDef] = {}
         # (LANGUAGE_SPEC §15.3) a struct, enum or type alias of a name
-        # another file has registered.  Whether the two are one definition,
-        # and whether two conflict, turns on what each file sees, so
-        # _settle_type_twins decides once the closure is known.
-        # `_type_copies` is, by the type's name in the merged module, every
-        # file whose identical repeat of it was dropped.
+        # another file has registered.  Whether the two conflict turns on
+        # what each file sees, so _settle_type_twins decides once the
+        # closure is known.
         self._type_twins: Dict[str, List[rast.Item]] = {}
-        self._type_copies: Dict[str, Set[str]] = {}
-        # The compiled file's own private consts, which keep their names.
-        self._own_private_consts: Set[str] = set()
-        # The same for a trait (§15.3): one of a name already registered,
-        # differing, from another file; _settle_trait_twins decides.
+        # The same for a trait (§15.3); _settle_trait_twins decides.
         self._trait_twins: Dict[str, List[rast.TraitDef]] = {}
         # Impl blocks indexed by (trait_name or None, type_name)
         self.impls: List[rast.ImplBlock] = []
@@ -645,8 +617,9 @@ class ImportResolver:
         # importing file's directory and the project root (all it reads).
         # A hit has already recorded its misses and tomls.
         self._import_path_cache: Dict[tuple, Optional[str]] = {}
-        # _import_targets' answers, keyed by the importing module's path.
-        self._import_targets_of: dict[str, list[str]] = {}
+        # _import_edges' and _brought_in's answers, by the importing module's path.
+        self._import_edges_of: dict[str, list[tuple[rast.Import, str]]] = {}
+        self._brought_in_of: dict[tuple[str, tuple], dict[str, list[tuple[rast.Item, str]]]] = {}
         # Per dependency: the package root and its source roots.  The package
         # root is a resolution root too, for an import spelled with the
         # package's own directory (`import lib.wire` in dns, whose package
@@ -1493,16 +1466,45 @@ class ImportResolver:
             impl_block.source_file = source_file
             self.impls.append(impl_block)
 
-    def _import_targets(self, path: str) -> list[str]:
-        """The files the imports of the module at `path` resolve to, in
-        import order, unresolvable ones left out; resolved once per module,
-        as the closure passes ask each file again for every type and fn."""
-        targets = self._import_targets_of.get(path)
-        if targets is None:
-            found = (self._resolve_import_path(imp.path, path) for imp in self._imports_of(path))
-            targets = [t for t in found if t is not None]
-            self._import_targets_of[path] = targets
-        return targets
+    def _import_edges(self, path: str) -> list[tuple[rast.Import, str]]:
+        """Each import of the module at `path` and the file it resolves to,
+        in order, unresolvable ones left out; resolved once per module, as
+        the closure passes ask each file again for every type and fn."""
+        edges = self._import_edges_of.get(path)
+        if edges is None:
+            found = ((i, self._resolve_import_path(i.path, path)) for i in self._imports_of(path))
+            edges = [(i, target) for i, target in found if target is not None]
+            self._import_edges_of[path] = edges
+        return edges
+
+    def _brought_in(self, path: str, kinds: tuple) -> dict[str, list[tuple[rast.Item, str]]]:
+        """Each name the imports of the module at `path` bring into its
+        namespace (§15.1), of the declarations `kinds` names, with the items
+        it names and the file that declares each: every name an import's
+        module defines, or those its list names."""
+        names = self._brought_in_of.get((path, kinds))
+        if names is None:
+            names = self._brought_in_of[path, kinds] = {}
+            for imp, target in self._import_edges(path):
+                defined = self._definitions_memo().defined(target, kinds)
+                for name in imp.items or defined:
+                    if name in defined:
+                        names.setdefault(name, []).append(defined[name])
+        return names
+
+    def _has_in_scope(self, path: str, name: str, file: str, kinds: tuple) -> bool:
+        """Is the `name` that `file` declares in the namespace of the module
+        at `path`: declared there, or `pub` and brought in by an import?  A
+        non-`pub` one is private to its file."""
+        return path == file or any(
+            declared_in == file and getattr(item, 'is_pub', False)
+            for item, declared_in in self._brought_in(path, kinds).get(name, ()))
+
+    def _definitions_memo(self):
+        from selective_import import _Definitions
+        if self._definitions is None:
+            self._definitions = _Definitions(self)
+        return self._definitions
 
     def _imports_of(self, path: str) -> List[rast.Import]:
         """The import declarations of the module at `path`."""
@@ -1514,11 +1516,8 @@ class ImportResolver:
     def _sees(self, path: str, fn: rast.FnDef) -> bool:
         """Is `fn` (a `pub` fn) in the namespace of the module at `path`: does
         one of its imports bring it in, directly or by `pub import`?"""
-        from selective_import import _Definitions
-        if self._definitions is None:
-            self._definitions = _Definitions(self)
-        for target in self._import_targets(path):
-            entry = self._definitions.defined(target).get(fn.name)
+        for _, target in self._import_edges(path):
+            entry = self._definitions_memo().defined(target).get(fn.name)
             if (entry is not None and entry[1] == fn.source_file
                     and getattr(entry[0], 'is_pub', False)):
                 return True
@@ -1689,9 +1688,8 @@ class ImportResolver:
                  source_file: str) -> bool:
         """Hold `item` aside, and say so, when another file has registered a
         type of its name (`existing`, the same kind), or it is a held enum's
-        generated `E.from`.  Whether the two are one definition or conflict is
-        the closure's question (_settle_type_twins), not registration
-        order's."""
+        generated `E.from`.  Whether the two conflict is the closure's
+        question (_settle_type_twins), not registration order's."""
         held = self._type_twins.get(item.name, [])
         if isinstance(item, rast.FnDef):
             for enums in self._type_twins.values():
@@ -1713,72 +1711,6 @@ class ImportResolver:
             self._type_twins.setdefault(item.name, []).append(item)
             return True
         return False
-
-    def _same_text(self, a: List[rast.Item], b: List[rast.Item]) -> bool:
-        """Do two files' definitions of one name (a struct's target variants)
-        say the same wherever they meet?"""
-        meet = [(x, y) for x in a for y in b
-                if targets_overlap(target_key(x), target_key(y))]
-        equal = {rast.StructDef: self._structs_equal, rast.EnumDef: self._enums_equal,
-                 rast.TypeAlias: self._type_aliases_equal}
-        return bool(meet) and all(
-            type(x) is type(y) and equal[type(x)](x, y)
-            and _layout_attrs(x) == _layout_attrs(y) for x, y in meet)
-
-    def _one_definition_groups(self, held: Dict[str, Dict[str, List[rast.Item]]]
-                               ) -> Dict[str, List[List[str]]]:
-        """`held` is each held type name's declaring files and what each
-        declares.  The files of each name, grouped by definition, in order:
-        two are one definition when both are `pub`, say the same, and every
-        name they say means one definition in both files (§15.3).  A private
-        type is its own file's however alike another file's is.
-
-        Types name each other in cycles, so this starts from the text alone
-        and splits a group while some name in it means two."""
-        group: Dict[tuple, tuple] = {}   # (name, file) -> its group's first
-        for name, by_file in held.items():
-            for f, items in by_file.items():
-                group[name, f] = (name, next(
-                    (g for g in by_file if g == f or (
-                        group.get((name, g)) == (name, g)
-                        and all(i.is_pub for i in by_file[g] + items)
-                        and self._same_text(by_file[g], items))), f))
-        means = {(name, f): [self._means(f, said, held) for i in items for said in names_in(i)]
-                 for name, by_file in held.items() for f, items in by_file.items()}
-        while True:
-            says = {k: (group[k], [group.get(m, m) for m in means[k]]) for k in group}
-            split: Dict[tuple, tuple] = {}
-            for name, by_file in held.items():
-                for f in by_file:
-                    split[name, f] = (name, next(
-                        g for g in by_file if says[name, g] == says[name, f]))
-            if split == group:
-                break
-            group = split
-        groups: Dict[str, List[List[str]]] = {}
-        for name, by_file in held.items():
-            firsts: Dict[tuple, List[str]] = {}
-            for f in by_file:
-                firsts.setdefault(group[name, f], []).append(f)
-            groups[name] = list(firsts.values())
-        return groups
-
-    def _means(self, path: str, name: str, held: Dict[str, Dict[str, List[rast.Item]]]):
-        """What `name`, in the text of a type the file at `path` declares,
-        means there: a key of `held`'s (name, file), or for a name that means
-        one thing in every file, the name.  An imported private const has a
-        name of its own already (_mangle_private_consts)."""
-        if name in self._own_private_consts and self._is_main_file(path):
-            return (name, path)
-        files = held.get(name)
-        if files is None:
-            return name
-        if path in files:
-            return (name, path)
-        for f in files:
-            if self._type_sees(path, name, {f}):
-                return (name, f)
-        return (name, next((f for f in files if declares_builtin(name, f)), None))
 
     def _cross_kind_twin(self, item: rast.Item, source_file: str) -> bool:
         """AGAST #4914 (LANGUAGE_SPEC §15.3): a struct, enum or type alias
@@ -1804,27 +1736,10 @@ class ImportResolver:
         self._type_twins.setdefault(item.name, []).append(item)
         return True
 
-    def type_copies(self) -> Dict[str, Set[str]]:
-        """Each type's name in the merged module to the files that declared an
-        identical repeat of it, which was dropped (§15.3: one definition)."""
-        return {name: set(files) for name, files in self._type_copies.items()}
-
-    def _type_sees(self, path: str, name: str, files: Set[str]) -> bool:
-        """Does the module at `path` see the type `name` that `files`
-        declare (one definition, or identical repeats of it): declares it,
-        or imports a module that defines it `pub` (§15.1), directly or by
-        `pub import`?  A non-`pub` type is private to its file (AGAST #4963,
-        §15.3), as a non-`pub` fn is: no importer sees it."""
-        from selective_import import TYPE_DECLARATIONS, _Definitions, _is_pub
-        if path in files:
-            return True
-        if self._definitions is None:
-            self._definitions = _Definitions(self)
-        for target in self._import_targets(path):
-            entry = self._definitions.defined(target, TYPE_DECLARATIONS).get(name)
-            if entry is not None and entry[1] in files and _is_pub(entry[0]):
-                return True
-        return False
+    def _type_sees(self, path: str, name: str, file: str) -> bool:
+        """Does the module at `path` see the type `name` of `file`?"""
+        from selective_import import TYPE_DECLARATIONS
+        return self._has_in_scope(path, name, file, TYPE_DECLARATIONS)
 
     def _settle_type_twins(self, source_path: str, rename: bool = True) -> None:
         """Types follow the fn rule (AGAST #4609, LANGUAGE_SPEC §15.3): two
@@ -1846,20 +1761,18 @@ class ImportResolver:
             kept = self.structs.get(name) or [self.enums.get(name) or self.type_aliases.get(name)]
             for item in [k for k in kept if k is not None] + twins:
                 held.setdefault(name, {}).setdefault(item.source_file, []).append(item)
-        # Before any is renamed: it reads each type's text as written.
-        for name, groups in self._one_definition_groups(held).items():
-            self._settle_type_name(name, held[name], groups, source_path, rename)
+        for name, by_file in held.items():
+            self._settle_type_name(name, by_file, source_path, rename)
 
     def _settle_type_name(self, name: str, by_file: Dict[str, List[rast.Item]],
-                          groups: List[List[str]], source_path: str, rename: bool) -> None:
+                          source_path: str, rename: bool) -> None:
         """_settle_type_twins for one name: `by_file` is what each file
-        declares, and each of `groups` the files of one definition."""
+        declares, a struct's target variants together."""
         # A file that sees two only gated apart leaves both standing:
         # resolve_struct_variants judges them on the compiled target.
         meet_by_target = False
-        for path in sorted(self.processed_files) if len(groups) > 1 else ():
-            seen = [f for f in (next((f for f in g if self._type_sees(path, name, {f})), None)
-                                for g in groups) if f is not None]
+        for path in sorted(self.processed_files) if len(by_file) > 1 else ():
+            seen = [f for f in by_file if self._type_sees(path, name, f)]
             together = [(a, b) for i, a in enumerate(seen) for b in seen[i + 1:]
                         if _always_together(by_file[a], by_file[b])]
             if len(seen) >= 2 and not together:
@@ -1872,55 +1785,33 @@ class ImportResolver:
                 raise ImportError(
                     f"Conflicting {kind} definition for '{name}': "
                     f"defined in both {first} and {second}{where}")
-        named = {g[0]: name for g in groups}
         if rename and not meet_by_target:
             # A built-in's ritzlib declaration (`struct Span<T>`) is the
             # type `[T]` and R36's concrete impls name in every file, so
             # it keeps its name even where its twin is the one seen.
-            own = next((g for g in groups if any(declares_builtin(name, f) for f in g)), None)
+            own = next((f for f in by_file if declares_builtin(name, f)), None)
             if own is None:
-                own = next((g for g in groups if self._type_sees(source_path, name, set(g))), None)
-            for g in groups:
-                if g is not own:
-                    named[g[0]] = f"{name}__{file_digest(g[0])}"
-                    seers = {p for p in self.processed_files
-                             if self._type_sees(p, name, set(g))}
-                    self._rename_type(name, named[g[0]], seers)
+                own = next((f for f in by_file if self._type_sees(source_path, name, f)), None)
+            if own is None:
+                # A use of `name` in this file is then import_visibility's
+                # error, which looks up a `pub` type under its written name.
+                own = next((f for f, items in by_file.items() if items[0].is_pub), None)
+            for f in by_file:
+                if f != own:
+                    seers = {p for p in self.processed_files if self._type_sees(p, name, f)}
+                    self._rename_type(name, f"{name}__{file_digest(f)}", seers)
         self.structs.pop(name, None)
         self.enums.pop(name, None)
         self.type_aliases.pop(name, None)
         del self._type_twins[name]
-        for g in groups:
-            # The first file's definition stands for each repeat of it, a
-            # variant for a target the first doesn't declare for itself.
-            standing: List[rast.Item] = []
-            for f in g:
-                fresh = [i for i in by_file[f] if f == g[0]
-                         or target_key(i) not in {target_key(s) for s in standing}]
-                standing.extend(fresh)
-                if f != g[0]:
-                    self._type_copies.setdefault(named[g[0]], set()).add(f)
-            for item in standing:
+        for items in by_file.values():
+            for item in items:
                 self._file_type(item)
 
-    def _trait_sees(self, path: str, name: str, files: Set[str]) -> bool:
-        """Is the trait `name` that `files` declare in the namespace of the
-        module at `path`: declared there, or `pub` in a module it imports,
-        directly or by `pub import`, whole or with `name` in the import's
-        list (§15.1)?"""
-        from selective_import import TRAIT_DECLARATIONS, _Definitions, _is_pub
-        if path in files:
-            return True
-        if self._definitions is None:
-            self._definitions = _Definitions(self)
-        for imp in self._imports_of(path):
-            target = self._resolve_import_path(imp.path, path)
-            if target is None or (imp.items and name not in imp.items):
-                continue
-            entry = self._definitions.defined(target, TRAIT_DECLARATIONS).get(name)
-            if entry is not None and entry[1] in files and _is_pub(entry[0]):
-                return True
-        return False
+    def _trait_sees(self, path: str, name: str, file: str) -> bool:
+        """Does the module at `path` see the trait `name` of `file`?"""
+        from selective_import import TRAIT_DECLARATIONS
+        return self._has_in_scope(path, name, file, TRAIT_DECLARATIONS)
 
     def _settle_trait_twins(self, source_path: str, rename: bool = True) -> None:
         """Traits follow the fn rule too (LANGUAGE_SPEC §15.3): two traits of
@@ -1936,35 +1827,25 @@ class ImportResolver:
             by_file: Dict[str, rast.TraitDef] = {self.traits[name].source_file: self.traits[name]}
             for twin in held:
                 by_file.setdefault(twin.source_file, twin)
-            # Declarations that say the same are one trait, as a type's
-            # identical repeats are.
-            groups: List[Set[str]] = []
-            for f, trait in by_file.items():
-                same = next((g for g in groups
-                             if _shape(by_file[next(iter(g))]) == _shape(trait)), None)
-                if same is None:
-                    groups.append({f})
-                else:
-                    same.add(f)
             for path in sorted(self.processed_files):
-                seen = [g for g in groups if self._trait_sees(path, name, g)]
+                seen = sorted(f for f in by_file if self._trait_sees(path, name, f))
                 if len(seen) >= 2:
-                    first, second = sorted(min(g) for g in seen)[:2]
-                    where = '' if any(path in g for g in seen) else f"; {path} sees both"
+                    first, second = seen[:2]
+                    where = '' if path in seen else f"; {path} sees both"
                     raise ImportError(
                         f"Conflicting trait definition for '{name}': "
                         f"defined in both {first} and {second}{where}")
             del self._trait_twins[name]
             if not rename:
                 continue
-            own = next((g for g in groups if self._trait_sees(source_path, name, g)), groups[0])
-            self.traits[name] = by_file[min(own)]
-            for group in groups:
-                if group is own:
+            own = next((f for f in by_file if self._trait_sees(source_path, name, f)),
+                       next(iter(by_file)))
+            self.traits[name] = by_file[own]
+            for f, trait in by_file.items():
+                if f == own:
                     continue
-                new = f"{name}__{file_digest(min(group))}"
-                seers = {p for p in self.processed_files if self._trait_sees(p, name, group)}
-                trait = by_file[min(group)]
+                new = f"{name}__{file_digest(f)}"
+                seers = {p for p in self.processed_files if self._trait_sees(p, name, f)}
                 trait.written_name = name
                 self.traits[new] = trait
                 self._rename_trait(name, new, seers)
@@ -2005,17 +1886,10 @@ class ImportResolver:
         """The enums in the namespace of the module at `path`, by the names
         they have here: its own, and those its imports bring in: all a plain
         import's module defines, only what a selective import lists (§15.1)."""
-        from selective_import import _Definitions
-        if self._definitions is None:
-            self._definitions = _Definitions(self)
+        from selective_import import TYPE_DECLARATIONS
         names = {e.name for e in self.enums.values() if e.source_file == path}
-        for imp in self._imports_of(path):
-            target = self._resolve_import_path(imp.path, path)
-            if target is None:
-                continue
-            for name, (item, _) in self._definitions.defined(target).items():
-                if isinstance(item, rast.EnumDef) and (not imp.items or name in imp.items):
-                    names.add(item.name)
+        names.update(item.name for named in self._brought_in(path, TYPE_DECLARATIONS).values()
+                     for item, _ in named if isinstance(item, rast.EnumDef))
         return names
 
     def _qualify_seen_variants(self) -> None:
@@ -2104,7 +1978,7 @@ class ImportResolver:
         if isinstance(item, rast.StructDef):
             # LANGUAGE_SPEC §17.2: a [[target_os]] / [[target_arch]] struct
             # exists only on its target, so a name may have one variant per
-            # target pair. Two that always coexist --
+            # target pair. Two of one file that always coexist --
             # both ungated, or both gated to the same pair -- must be
             # identical (an identical repeat is dropped). A gated variant
             # beside an ungated one coexists only on its own target: another
@@ -2216,8 +2090,7 @@ class ImportResolver:
         elif isinstance(item, rast.TraitDef):
             existing = self.traits.get(item.name)
             if (existing is not None and existing.source_file != source_file
-                    and item.name not in COMPILER_TRAITS
-                    and _shape(existing) != _shape(item)):
+                    and item.name not in COMPILER_TRAITS):
                 # Another module's trait of this name: both stand unless
                 # some file sees the two (_settle_trait_twins).
                 self._trait_twins.setdefault(item.name, []).append(item)
@@ -2241,16 +2114,17 @@ class ImportResolver:
 
     def resolve_struct_variants(self, module: rast.Module) -> rast.Module:
         """After target_os filtering, at most one definition of each struct
-        name may remain (AGAST #4054): drop identical repeats, and reject a
-        differing pair (a gated variant beside an ungated one on its own
-        target)."""
+        name may remain (AGAST #4054): drop one file's identical repeats, and
+        reject any other pair (a gated variant beside an ungated one on its
+        own target)."""
         kept: Dict[str, rast.StructDef] = {}
         items = []
         for item in module.items:
             if isinstance(item, rast.StructDef):
                 first = kept.get(item.name)
                 if first is not None:
-                    if not self._structs_equal(first, item):
+                    if (first.source_file != item.source_file
+                            or not self._structs_equal(first, item)):
                         raise ImportError(
                             f"Conflicting struct definition for '{item.name}': "
                             f"defined in both {first.source_file} and {item.source_file}"
@@ -2328,8 +2202,6 @@ class ImportResolver:
         both emitted two globals of one name.  A view for another target
         stays (fd.ritz's Harland-only O_NONBLOCK leaves sys's for Linux)."""
         own = self._is_main_file(getattr(item, 'source_file', '') or '')
-        if own and not item.is_pub:
-            self._own_private_consts.add(item.name)
         if item.is_pub or own:
             existing = self.constants.get(item.name)
             if existing is not None:

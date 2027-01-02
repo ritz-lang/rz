@@ -8897,22 +8897,23 @@ fn main() -> i32
     area()
 ```
 
-Types follow the fn rule (AGAST #4609). A struct, enum or type alias conflicts
-with another of its name only in the namespace of a file that sees both: one
-that declares one and imports the other `pub`, or imports both `pub`, directly
-or by `pub import`. A type declared without `pub` is private to its file, as a
-private fn is (AGAST #4963): it is in no importer's namespace, so it conflicts
-with no importer's own type of its name, nor with another import's private one.
-A type that a module reaches only through its own plain `import` is
-not in its importers' namespaces (§15.4), so it conflicts with nothing there.
-The two are two types, and each file's code means the one it sees. An identical
-repeat in one file, or of two `pub` types, is one definition, not two. Two
-`pub` types are identical when they say the same, attributes other than
-`[[target_os]]` and `[[target_arch]]` included, and every name they say means
-one declaration in both files. `pub struct S` over a field `inner: Inner` is
-two types where each file has an `Inner` of its own, and so it is with a type
-alias, or a const that sizes an array. A private type is its own file's however
-alike another file's is, and so are its methods. Here `ritzlib.box` imports
+A type belongs to the file that declares it (LARB R83). A file's namespace is
+what it declares and what its imports bring in: every `pub` type for a plain
+import, only the listed ones for an import with a list (§15.1). A struct, enum
+or type alias conflicts with another of its name only in a file that has both
+in its namespace: one that declares one and imports the other, or imports
+both, directly or by `pub import`. The error names both files. A type declared
+without `pub` is private to its file, as a private fn is (AGAST #4963): it is
+in no importer's namespace, so it conflicts with no importer's own type of its
+name, nor with another import's private one. A type that a module reaches only
+through its own plain `import` is not in its importers' namespaces (§15.4), so
+it conflicts with nothing there.
+
+Two files' declarations of one name are two types, however alike, and each
+file's code means the one it sees. One declaration reached by two paths, as by
+two modules that `pub import` it, is one. So is an identical repeat in one
+file. A file that needs only one of two `X`s lists what it takes from the
+other's module and leaves `X` out. Here `ritzlib.box` imports
 `ritzlib.memory`, whose `Heap` this file never sees, so its own `Heap` builds:
 
 ```ritz
@@ -8955,23 +8956,43 @@ fn main() -> i32
     0
 ```
 
+A list that leaves `Heap` out keeps the two apart:
+
+```ritz
+import ritzlib.memory { malloc, free }
+
+struct Heap
+    used: i64
+
+fn main() -> i32
+    let p = malloc(8)
+    free(p)
+    let h = Heap { used: 0 }
+    h.used as i32
+```
+
 A bare variant is judged over the enums its file sees. `Comment` is ambiguous
 only where two enums that the file sees both declare it, not because an enum
 some import uses privately declares one too. A method's symbol is `T_m`
 with a key of its type's declaration text, and of its file for a private type
 or a type whose text names something private to the file, so two types of one
-name in one program may each have a method of one name. A
+name in one program may each have a method of one name. Two `pub` types of the
+same text that name nothing private have one key, so that a declaration-only
+`= extern` header (§5.3) can name the other file's method without saying which
+file it is. Where both have a method of one name, a compile that reaches both
+refuses it: "`S.get` and a.ritz:5's have one symbol". A
 generic's instance for one of them and its instance for the other are shared
 only if they are the same code (§11.4), and so is a generated `E.from`, so
 neither type ever runs the other's.
 
-Traits follow the fn rule too. Two `pub` traits of one name in different
-modules coexist when no file has both in its namespace, declared or imported,
-directly or by `pub import`: each `impl Trait for T`, each bound `T: Trait`
+Traits follow the same rule. Two `pub` traits of one name in different modules
+are two, however alike, and coexist when no file has both in its namespace,
+declared or imported, directly or by `pub import`: each `impl Trait for T`, each bound `T: Trait`
 and each check of an impl against its trait (§12.1, §16.4) means the trait in
-the namespace of the file it is written in. A selective import brings in only
-the names it lists. A file that has both is a compile error naming both
-files. Declarations that say the same are one trait.
+the namespace of the file it is written in. A file that has both is a compile
+error naming both files. A trait the compiler knows without a declaration
+(`Drop`, `Index`, `Add` and the like) is the compiler's wherever it is spelled,
+so its declarations never conflict.
 
 A trait's name and a type's are two names. A trait and a struct, enum or type
 alias of one name never conflict, and each is judged among its own kind: a

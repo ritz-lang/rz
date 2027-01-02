@@ -112,11 +112,15 @@ def test_twin_across_imports(compiler, tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_identical_same_target_in_two_imports_accepted(compiler, tmp_path):
-    """As for ungated structs, an identical repeat is not a conflict."""
-    _write(tmp_path, {"ma": LINUX_P, "mb": LINUX_P,
-                      "t": "import ma\nimport mb\n\n" + MAINS})
-    _accepted(compiler, tmp_path, "t")
+def test_one_text_in_two_imports_is_two_structs(compiler, tmp_path):
+    """As for ungated structs, two files' are two however alike, and meet on
+    each target that has both."""
+    for mb in (LINUX_P, LINUX_P.split("\n", 1)[1]):
+        _write(tmp_path, {"ma": LINUX_P, "mb": mb,
+                          "t": "import ma\nimport mb\n\n" + MAINS})
+        proc, _ = _compile(compiler, tmp_path, "t")
+        out = proc.stderr + proc.stdout
+        assert proc.returncode != 0 and PREFIX in out, f"{compiler} accepted two Ps:\n{out}"
 
 
 @pytest.mark.integration

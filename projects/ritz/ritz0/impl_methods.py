@@ -6,7 +6,10 @@ or trait, defines it, so a second definition is refused at its `fn`:
     main.ritz:6:5: `P.eq` is already defined at main.ritz:4
 
 A concrete instantiation of a built-in target (`impl Size for Span<u8>`,
-R36's revisit) is its own type. Runs after target filtering, so
+R36's revisit) is its own type.  Two files' types of one name are two, but a
+method's symbol carries its type's text, not its file (§15.3), so where the
+text is the same their methods of one name are refused too: the link could
+hold only one. Runs after target filtering, so
 twins gated to different targets never meet. Two impls of one generic trait
 are §12.3's error, not this one. ritz1 says the same
 (ritz1/src/impl_methods.ritz).
@@ -36,6 +39,9 @@ def check_duplicate_methods(module: rast.Module) -> list[str]:
     """One located error per method that repeats a name its type already
     has, in module order."""
     seen: dict[tuple[str, str], tuple[rast.ImplBlock, rast.FnDef]] = {}
+    keys = {item.name: item.decl_key for item in module.items
+            if isinstance(item, (rast.StructDef, rast.EnumDef)) and not item.type_params}
+    of_symbol: dict[tuple[int, str], tuple[rast.ImplBlock, rast.FnDef]] = {}
     errors = []
     for impl in module.items:
         if not isinstance(impl, rast.ImplBlock):
@@ -43,12 +49,32 @@ def check_duplicate_methods(module: rast.Module) -> list[str]:
         target = _target(impl)
         for method in impl.methods:
             first_impl, first = seen.setdefault((target, method.name), (impl, method))
-            if first is method or _second_generic_trait_impl(first_impl, impl):
+            if first is method:
+                errors += _alike_type_error(impl, method, keys, of_symbol)
+                continue
+            if _second_generic_trait_impl(first_impl, impl):
                 continue
             at = f"{Path(first.span.file).name}:{first.span.line}"
             errors.append(f"{method.span}: `{impl.type_name}.{method.name}` "
                           f"is already defined at {at}")
     return errors
+
+
+def _alike_type_error(impl: rast.ImplBlock, method: rast.FnDef, keys: dict[str, int],
+                      of_symbol: dict[tuple[int, str], tuple[rast.ImplBlock, rast.FnDef]]
+                      ) -> list[str]:
+    """The error for `method` when another file's type, of the same name and
+    text, has one of its name."""
+    key = keys.get(impl.type_name)
+    if not key:
+        return []
+    first_impl, first = of_symbol.setdefault((key, method.name), (impl, method))
+    if first_impl.type_name == impl.type_name:
+        return []
+    written = getattr(method, 'symbol_type', None) or impl.type_name
+    at = f"{Path(first.span.file).name}:{first.span.line}"
+    return [f"{method.span}: `{written}.{method.name}` and {at}'s have one symbol: the two "
+            f"files' `{written}` say the same, so one program can't hold both methods"]
 
 
 def check_async_agreement(module: rast.Module) -> list[str]:
