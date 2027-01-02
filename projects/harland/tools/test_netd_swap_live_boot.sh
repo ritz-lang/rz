@@ -180,6 +180,10 @@ spawns = $spawns
 kind = "namespace"
 path = "/"
 rights = ["read", "write", "execute", "create", "delete", "list"]
+
+[[cap]]
+kind = "net"
+rights = ["attach"]
 TOML
 }
 role swap_stream "\"stream\", \"$STREAM_BYTES\"" false

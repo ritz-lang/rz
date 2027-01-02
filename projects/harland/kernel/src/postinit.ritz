@@ -130,7 +130,7 @@ import arch.x86_64.percpu { CPU_KSTACK, cpu_index, cpu_stack_guard }
 import arch.x86_64.apic { x2apic_mode, lapic_id, lapic_icr_lo_mmio, lapic_send_fixed_ipi }
 import proc.job { JobAccount, JobLimits, ROOT_JOB, g_jobs }
 import proc.table {
-    Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, PROC_CHILD_LIVE, PROC_REAP_STATUS,
+    Proc, MAX_PROCS, PROC_BSP_CPU, PROC_BLOCKED, BLOCK_WAIT, PROC_CHILD_LIVE, PROC_REAP_STATUS,
     proc_child_status, proc_at, proc_current, proc_current_pid, proc_current_slot, proc_is_init,
     proc_live_count, proc_reap_pending, proc_new_child, proc_abort_child, MarkError, proc_slot_of,
     proc_ctx, proc_state
@@ -143,12 +143,13 @@ import fs.syscall { fs_process_pid }
 import syscall.stack { kstack_top }
 import syscall.runtime.process {
     process_create_init, process_destroy_init, process_spawn_image,
-    process_wait, process_mark_exit, SPAWN_IMAGE_MAX_PAGES
+    process_wait, process_mark_exit, process_spawn_image_with, ImageCap, ImageGift,
+    SPAWN_IMAGE_MAX_PAGES
 }
 import ritzlib.span { Span, span_from_ptr }
 import cap.types {
     CapHandle, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_HYPERVISOR, CAP_RIGHT_READ, CAP_RIGHT_CREATE,
-    CAP_RIGHT_ALL, cap_handle_is_valid,
+    CAP_RIGHT_ALL, CAP_RIGHT_CONNECT, CAP_TYPE_NETWORK, cap_handle_is_valid,
 }
 import cap.table {
     CapTable, cap_kernel_grant, cap_table_alloc, cap_table_free_pid, cap_table_insert,
@@ -1775,12 +1776,28 @@ const ATTACH_FAKES: u32 = 9
 const ATTACH_RETIRED: u32 = 8
 const ATTACH_APPS: u64 = 2
 
+# A capability table for `pid`, no process, that may use the network.
+fn network_app_table(pid: u32) -> bool
+    let table: *CapTable = cap_table_alloc(pid)
+    if table == null
+        return false
+    cap_handle_is_valid(cap_table_insert(table, CAP_TYPE_NETWORK, CAP_RIGHT_CONNECT, 0))
+
+# The stub that attaches, as its app `which`: its pid or a negative errno.
+fn spawn_attach_app(which: u64) -> i64
+    let network = ImageCap { kind: CAP_TYPE_NETWORK, rights: CAP_RIGHT_CONNECT, object: 0 }
+    match process_spawn_image_with(
+        driver_stub(), DRIVER_STUB_APP, which, PROC_BSP_CPU, ImageGift.Cap(network),
+    )
+        Ok(pid) => pid as i64
+        Err(e) => e as i64
+
 fn net_attach_self_test() -> bool
     klog("\nTesting NetAttach and the service inbox...\n")
     var ok: bool = true
     var f: u32 = 0
     while f < ATTACH_FAKES
-        if cap_table_alloc(ATTACH_FAKE_PID + f) == 0 as *CapTable
+        if not network_app_table(ATTACH_FAKE_PID + f)
             ok = false
         f = f + 1
     let nodev: bool = net_attach_for(ATTACH_FAKE_PID) == Errno.NoDev as i64
@@ -1790,6 +1807,7 @@ fn net_attach_self_test() -> bool
     var exist: bool = false
     var again: bool = false
     var gone: bool = false
+    var barred: bool = false
     var dropped: bool = false
     var revoked: bool = false
     var apps_ok: bool = false
@@ -1811,8 +1829,13 @@ fn net_attach_self_test() -> bool
             i = i + 1
         queued = queued and waitset_inbox_len(service) == ATTACH_RETIRED
         exist = net_attach_for(ATTACH_FAKE_PID) == Errno.Exist as i64
+        let no_network: u32 = ATTACH_FAKE_PID + ATTACH_FAKES
+        barred = cap_table_alloc(no_network) != null
+        barred = barred and net_attach_for(no_network) == Errno.Perm as i64
+        barred = barred and waitset_inbox_len(service) == ATTACH_RETIRED
+        cap_table_free_pid(no_network)
         let ninth: u32 = ATTACH_FAKE_PID + ATTACH_RETIRED
-        again = net_attach_for(ninth) == Errno.Again as i64 and cap_table_get(ninth).active_count == 0 and waitset_inbox_len(service) == ATTACH_RETIRED
+        again = net_attach_for(ninth) == Errno.Again as i64 and cap_table_get(ninth).active_count == 1 and waitset_inbox_len(service) == ATTACH_RETIRED
         net_service_register(0)
         gone = net_attach_for(ATTACH_FAKE_PID) == Errno.Exist as i64 and net_attach_for(ninth) == Errno.NoDev as i64
         net_service_register(service as u32)
@@ -1838,7 +1861,7 @@ fn net_attach_self_test() -> bool
             apps_ok = true
             var a: u64 = 0
             while a < ATTACH_APPS
-                let app: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_APP, a)
+                let app: i64 = spawn_attach_app(a)
                 var code: i64 = app
                 if app > 0
                     code = process_wait(app as i32)
@@ -1870,6 +1893,8 @@ fn net_attach_self_test() -> bool
         klog(", the eight attaches did not each leave a record")
     if not exist
         klog(", a second attach was not Exist")
+    if not barred
+        klog(", an attach without the NETWORK capability was not Perm")
     if not again
         klog(", a ninth record was not Again, or it made something")
     if not gone
@@ -1883,7 +1908,7 @@ fn net_attach_self_test() -> bool
     if not freed
         klog(", an exchange outlived the test")
     klog("\n")
-    let refusals: bool = nodev and queued and exist and again and gone
+    let refusals: bool = nodev and queued and exist and again and gone and barred
     return attach_status_ok(status) and refusals and dropped and revoked and apps_ok and freed
 
 # The service stub's status: ten records, the eight retired ones refused.
@@ -2037,13 +2062,17 @@ const DRIVER_STUB_ADDR: u64 = 15
 # The stub's address handle: a fresh table's first grant.
 const ADDR_TEST_H_PUBLISH: u64 = 1 << 32
 const ADDR_TEST_APP_PID: u32 = 0x47420
+# Attaches once the service has exited.
+const ADDR_TEST_LATE_PID: u32 = 0x47421
 # The stub passed every step and faulted (DRIVER_FAULT_STATUS, a #PF).
 const ADDR_TEST_STATUS: i64 = 142
 
 fn net_addr_self_test() -> bool
     klog("\nTesting NetPublish and NetAddr on the service's address object...\n")
     let object: u64 = shm_create(1).unwrap_or(0)
-    if object == 0 or cap_table_alloc(ADDR_TEST_APP_PID) == 0 as *CapTable
+    let tables: bool =
+        network_app_table(ADDR_TEST_APP_PID) and network_app_table(ADDR_TEST_LATE_PID)
+    if object == 0 or not tables
         klog("  object or app table not made\n")
         if object != 0
             shm_destroy(object)
@@ -2078,7 +2107,7 @@ fn net_addr_self_test() -> bool
         let mine: CapHandle = cap_kernel_grant(1, CAP_TYPE_SHM, rights | CAP_RIGHT_PUBLISH, object)
         refused = net_publish_for(1, packed_handle(mine)) == Errno.Perm as i64
         cap_revoke(cap_table_get(1), mine)
-        detached = net_attach_for(ADDR_TEST_APP_PID + 1) == Errno.NoDev as i64
+        detached = net_attach_for(ADDR_TEST_LATE_PID) == Errno.NoDev as i64
         let second: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_ADDR, 0)
         if second > 0
             after = drv_stub_status(second as u64)
@@ -2086,6 +2115,7 @@ fn net_addr_self_test() -> bool
     net_addr_register(0)
     net_service_register(0)
     cap_table_free_pid(ADDR_TEST_APP_PID)
+    cap_table_free_pid(ADDR_TEST_LATE_PID)
     # The stub's exit retired the address object and its exchange and
     # dropped their mappings: both reclaimed.
     let freed: bool = not shm_exists(object) and net_exchanges_reclaimed()

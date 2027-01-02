@@ -101,9 +101,11 @@ rights = ["read"]
 
 [[cap]]
 kind = "resolver"
+rights = ["read"]
 
 [[cap]]
 kind = "net"
+rights = ["attach"]
 
 [[cap]]
 kind = "connect"
@@ -231,9 +233,11 @@ rights = ["read", "list"]
 
 [[cap]]
 kind = "resolver"
+rights = ["read"]
 
 [[cap]]
 kind = "net"
+rights = ["attach"]
 ```
 
 Why this and not the other two:
@@ -544,9 +548,9 @@ It holds nothing on svcd.admin, nothing of roomd's, no other room's
 directory, no home, no device. Anything it starts is in its job, so a
 teardown or a limit takes all of it.
 
-**Network (H-D4, #7230).** NetAttach checks no capability today. H1 adds
-the `net` kind and makes NetAttach require it, so egress is granted, as
-everything else is. v1 rooms reach any host, as on a Linux host; an
+**Network (H-D4, #7230).** NetAttach requires a capability, which a
+manifest grants with the `net` kind (SUPERVISOR.md §26.5), so egress is
+granted, as everything else is. v1 rooms reach any host, as on a Linux host; an
 allowlist is a later card.
 
 ### 8.3 Secrets
