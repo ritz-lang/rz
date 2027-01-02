@@ -35,6 +35,8 @@ SYSCALL_PROBES = {
         "checks the integer the kernel returns for each FirstLink, refused or answered",
     "projects/harland/tier1/src/readdir64_child.ritz":
         "checks the integer the kernel returns for MKDIR at the raw ABI",
+    "projects/harland/tier1/src/ring_guard_test.ritz":
+        "maps the storage ring itself, for ritzlib never stores to the pages this checks are read-only",
     "projects/harland/tier1/src/spawn_caps_child.ritz":
         "checks the integer the kernel returns for a refused FB_MAP after spawn",
     "projects/harland/tier1/src/tool_io.ritz":
