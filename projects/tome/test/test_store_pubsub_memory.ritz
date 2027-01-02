@@ -10,6 +10,9 @@ import ritzlib.strview
 import ritzlib.timer
 import lib.tome
 import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
 
 # ============================================================================
 # Pub/Sub Tests
@@ -348,114 +351,51 @@ fn test_maxmemory_config() -> i32
 
     return 0
 
-# Test: LRU eviction
-[[test]]
-fn test_eviction_lru() -> i32
+const EVICT_LIMIT: i64 = 4096
+const EVICT_WRITES: i64 = 100
+
+# Writes more keys than EVICT_LIMIT holds, each with a TTL: the store, run
+# under `policy`, with "persistent" (no TTL) in it from the start.
+fn overfilled(policy: i32) -> Store
     var store: Store = store_new()
-
-    # Set small max memory
-    store_set_maxmemory(@store, 100)
-    store_set_eviction_policy(@store, EVICT_LRU)
-
-    # Add some keys
-    store_set(@store, "old1", "x")
-    store_set(@store, "old2", "y")
-
-    # Access old1 to make it more recently used
-    store_get(@store, "old1")
-
-    # Add more keys to trigger eviction
-    store_set(@store, "new1", "aaaaaaaaaaaaaaaaaaaaaaaaaa")
-    store_set(@store, "new2", "bbbbbbbbbbbbbbbbbbbbbbbbbb")
-    store_set(@store, "new3", "cccccccccccccccccccccccccc")
-
-    # Memory should be under limit (or close to it)
-    let mem: i64 = store_memory_usage(@store)
-    if mem > 150  # Allow some slack
-        return 1
-
-    # old1 should be more likely to survive (accessed recently)
-    # old2 should be more likely evicted (older access)
-    # Can't guarantee order but eviction should have happened
-
-    return 0
-
-# Test: Random eviction
-[[test]]
-fn test_eviction_random() -> i32
-    var store: Store = store_new()
-
-    store_set_maxmemory(@store, 80)
-    store_set_eviction_policy(@store, EVICT_RANDOM)
-
-    # Add keys until we hit the limit
-    store_set(@store, "k1", "value1")
-    store_set(@store, "k2", "value2")
-    store_set(@store, "k3", "value3")
-    store_set(@store, "k4", "value4")
-
-    # Memory should be under or around limit
-    let mem: i64 = store_memory_usage(@store)
-    if mem > 120
-        return 1
-
-    # Some keys may have been evicted
-    let count: i64 = store_len(@store)
-    if count > 4
-        return 1
-
-    return 0
-
-# Test: Volatile TTL eviction (only evicts keys with expiration)
-[[test]]
-fn test_eviction_volatile_ttl() -> i32
-    var store: Store = store_new()
-
-    store_set_maxmemory(@store, 60)
-    store_set_eviction_policy(@store, EVICT_VOLATILE_TTL)
-
-    # Add persistent key
+    store_set_maxmemory(@store, EVICT_LIMIT)
+    store_set_eviction_policy(@store, policy)
     store_set(@store, "persistent", "stays")
+    for i in 0..EVICT_WRITES
+        var key: String = string_from("k")
+        key.push_i64(i)
+        store_setex(@store, key.as_view(), "value", 100 + i)
+    store
 
-    # Add keys with TTL
-    store_setex(@store, "expires1", "data1", 100)
-    store_setex(@store, "expires2", "data2", 50)  # Closer to expiration
-    store_setex(@store, "expires3", "data3", 200)
-
-    # Add more to trigger eviction
-    store_setex(@store, "expires4", "moredata", 150)
-
-    # Persistent key should still exist (no TTL)
-    if store_exists(@store, "persistent") != 1
-        return 1
-
-    return 0
-
-# Test: No eviction policy (default)
 [[test]]
-fn test_eviction_none() -> i32
-    var store: Store = store_new()
+fn test_every_policy_evicts_down_to_the_limit() -> i32
+    let policies: []i32 = [
+        EVICT_LRU, EVICT_RANDOM, EVICT_VOLATILE_LRU, EVICT_VOLATILE_RANDOM, EVICT_VOLATILE_TTL,
+    ]
+    for policy in policies
+        var store: Store = overfilled(policy)
+        assert store_memory_usage(@store) <= EVICT_LIMIT, "the limit holds"
+        assert store_exists(@store, "k99") == 1, "the last write was taken"
+        assert store_len(@store) < EVICT_WRITES, "others made room"
+    0
 
-    # Default policy is EVICT_NONE
-    store_set_maxmemory(@store, 50)
-    # Don't set eviction policy - defaults to NONE
+[[test]]
+fn test_volatile_policies_keep_a_key_without_a_ttl() -> i32
+    for policy in [EVICT_VOLATILE_LRU, EVICT_VOLATILE_RANDOM, EVICT_VOLATILE_TTL]
+        var store: Store = overfilled(policy)
+        assert store_exists(@store, "persistent") == 1, "it has no TTL"
+    0
 
-    # Add keys - should still work even with limit
-    store_set(@store, "k1", "v1")
-    store_set(@store, "k2", "v2")
-    store_set(@store, "k3", "v3")
-
-    # With EVICT_NONE, no eviction happens
-    # Keys are still added (memory tracking happens but no eviction)
-    if store_len(@store) != 3
-        return 1
-
-    return 0
+[[test]]
+fn test_eviction_none_refuses_a_write_past_the_limit() -> i32
+    var store: Store = overfilled(EVICT_NONE)
+    assert store_memory_usage(@store) <= EVICT_LIMIT, "the limit holds"
+    assert store_exists(@store, "persistent") == 1, "nothing is evicted"
+    assert store_exists(@store, "k0") == 1, "nothing is evicted"
+    assert store_set(@store, "one more", "value").is_err(), "the write is refused"
+    0
 
 # Test: Memory tracking with complex types
-# Note: Memory for complex types is tracked on key creation and deletion,
-# but not on every element add (for performance). This test verifies
-# that deletion properly frees memory.
 [[test]]
 fn test_memory_complex_types() -> i32
     var store: Store = store_new()
@@ -477,8 +417,7 @@ fn test_memory_complex_types() -> i32
     if with_complex <= baseline
         return 1
 
-    # Delete complex types - memory should decrease significantly
-    # because entry_memory calculates full value size on deletion
+    # Delete complex types - memory should decrease
     store_del(@store, "mylist")
     let after_list_del: i64 = store_memory_usage(@store)
     if after_list_del >= with_complex

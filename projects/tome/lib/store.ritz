@@ -8,6 +8,7 @@ import ritzlib.gvec
 import ritzlib.hash
 import ritzlib.hashmap
 import ritzlib.option
+import ritzlib.result
 import ritzlib.span
 import ritzlib.str
 import ritzlib.string
@@ -44,11 +45,27 @@ struct Entry
 fn entry_blank() -> Entry
     Entry { key: string_new(), value: string_new(), value_slot: -1, value_type: VALUE_NONE, expires_at: 0, last_access: 0 }
 
+# An Entry and its slot in the map.
+const ENTRY_MEMORY: i64 = sizeof(Entry) + sizeof(HashMapEntry<StrView, i64>)
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why a write left the store as it was.
+pub enum StoreError
+    WrongType            # the key holds another type of value
+    OutOfMemory          # over the memory limit, with nothing the policy may evict
+    TtlTooLong           # past STORE_MAX_TTL_SECS
+
+# The longest expiry, in seconds: its count of milliseconds fits an i64.
+pub const STORE_MAX_TTL_SECS: i64 = 9223372036854775
+
 # ============================================================================
 # Eviction Policies
 # ============================================================================
 
-const EVICT_NONE: i32 = 0        # No eviction, return error when full
+const EVICT_NONE: i32 = 0        # No eviction: a write past the limit is refused
 const EVICT_LRU: i32 = 1         # Evict least recently used keys
 const EVICT_RANDOM: i32 = 2      # Evict random keys
 const EVICT_VOLATILE_LRU: i32 = 3   # Evict LRU among keys with TTL
@@ -102,58 +119,23 @@ pub fn store_with_cap(cap: i64) -> Store
 # Memory Management
 # ============================================================================
 
-# Calculate memory used by a String
-fn string_memory(s: @String) -> i64
-    return s.len() + 1  # Length + null terminator
-
-# Calculate memory used by an entry's value: an estimate of what its
-# structures hold, plus the bytes of every String in them.
+# The memory an entry's value holds.
 fn entry_value_memory(s: *Store, entry: *Entry) -> i64
-    if entry.value_type == VALUE_STRING
-        return string_memory(@entry.value)
-    else if entry.value_type == VALUE_LIST
-        let list: @List = s.lists.item(entry.value_slot)
-        # List memory: struct + nodes + string data
-        var mem: i64 = 24  # List struct
-        mem += list.len * 40  # a slot per element
-        for k in 0..list.len
-            mem += list_elem(list, k).len + 1
-        return mem
-    else if entry.value_type == VALUE_SET
-        let set: @Set = s.sets.item(entry.value_slot)
-        # Set memory: struct + index table + string data
-        var mem: i64 = 32  # Set struct
-        mem += set.index.cap() * 24  # index slots
-        for i in 0..set.members.slots()
-            if set.members.is_live(i)
-                mem += string_memory(set.members.item(i))
-        return mem
-    else if entry.value_type == VALUE_ZSET
-        let zset: @ZSet = s.zsets.item(entry.value_slot)
-        # ZSet memory: struct + skip list nodes + index + strings
-        var mem: i64 = 48  # ZSet struct estimate
-        mem += zset.index.cap() * 32  # index slots
-        # Skip list nodes (estimate based on length)
-        mem += zset.len * 64  # Average node size with forward links
-        return mem
-    else if entry.value_type == VALUE_HASH
-        let h: @Hash = s.hashes.item(entry.value_slot)
-        # Hash memory: struct + index table + string data
-        var mem: i64 = 32  # Hash struct
-        mem += h.index.cap() * 36  # index slots (field + value + state)
-        for i in 0..h.fields.slots()
-            if h.fields.is_live(i)
-                let f: @HashField = h.fields.item(i)
-                mem += string_memory(@f.field)
-                mem += string_memory(@f.value)
-        return mem
-    return 0
+    match entry.value_type
+        VALUE_STRING => string_memory((entry.value).as_view())
+        VALUE_LIST => list_memory(s.lists.item(entry.value_slot))
+        VALUE_SET => set_memory(s.sets.item(entry.value_slot))
+        VALUE_ZSET => zset_memory(s.zsets.item(entry.value_slot))
+        VALUE_HASH => hash_memory(s.hashes.item(entry.value_slot))
+        _ => 0
 
-# Calculate total memory used by an entry
+# The memory `key` takes, whatever its value.
+fn key_memory(key: StrView) -> i64
+    ENTRY_MEMORY + string_memory(key)
+
+# The memory an entry holds: its key, its place in the table and its value.
 pub fn entry_memory(s: *Store, entry: *Entry) -> i64
-    var mem: i64 = string_memory(@entry.key)
-    mem += entry_value_memory(s, entry)
-    return mem
+    key_memory((entry.key).as_view()) + entry_value_memory(s, entry)
 
 # Element k (in 0..len) of a list, borrowed.
 pub fn list_elem(list: @List, k: i64) -> StrView
@@ -166,7 +148,9 @@ fn store_random(s: *Store) -> u64
     s.rng_state = s.rng_state *% 6364136223846793005 +% 1442695040888963407
     return s.rng_state
 
-# Set maximum memory limit
+# Set the memory limit.  A write that would pass it evicts other keys by the
+# policy, and is refused when that is not enough.  A collection's table
+# doubling can pass the limit by that table's size; the next write is refused.
 pub fn store_set_maxmemory(s: *Store, bytes: i64)
     s.maxmemory = bytes
 
@@ -259,92 +243,146 @@ pub fn store_live_entry(s: *Store, key: StrView) -> Option<@&Entry>
             return Some(entry)
         None => return None
 
-# Sample random map slots for an eviction victim: up to `want` entries that
-# pass the policy's filter (all entries, or only those with a TTL), in at
-# most `tries` probes, keeping the best by the policy's measure.  The
-# victim's entry slot, or None.
-fn store_sample_victim(s: *Store, volatile: bool, by_ttl: bool, want: i32, tries: i32) -> Option<i64>
+# The entry slot for a write to key, or None when key is free: an expired
+# entry is erased first, so the write can't land on a value nobody can read.
+fn store_slot_for_write(s: *Store, key: StrView) -> Option<i64>
+    let slot: i64 = s.map.get(key)?
+    let expires_at: i64 = s.entries.item(slot).expires_at
+    if expires_at > 0 and time_now_secs() >= expires_at
+        store_erase_slot(s, slot)
+        return None
+    Some(slot)
+
+# ============================================================================
+# Eviction
+# ============================================================================
+
+const NO_SLOT: i64 = -1      # no entry to keep
+const LRU_SAMPLES: i32 = 5   # candidates an LRU or TTL policy chooses between
+
+# Walk the map once, from a random slot, for up to `want` entries the policy
+# may evict (all, or only those with a TTL; never `keep`), and pick the best
+# by the policy's measure.  The victim's entry slot, or None.
+fn store_sample_victim(s: *Store, volatile: bool, by_ttl: bool, want: i32, keep: i64) -> Option<i64>
     let cap: i64 = s.map.cap()
-    var best: i64 = -1
-    var best_key: i64 = 9223372036854775807  # i64 max
+    let start: i64 = ((store_random(s) >> 33) as i64) % cap
+    var best: Option<i64> = None
+    var best_key: i64 = 0
     var samples: i32 = 0
-    var attempts: i32 = 0
-    while samples < want && attempts < tries
-        attempts += 1
-        let idx: i64 = (store_random(s) as i64) % cap
-        if idx < 0 or s.map.slot_state(idx) != Slot.Full
+    for probe in 0..cap
+        if samples == want
+            break
+        let idx: i64 = (start + probe) % cap
+        if s.map.slot_state(idx) != Slot.Full
             continue
         let slot: i64 = s.map.slot_value(idx)
         let entry: @Entry = s.entries.item(slot)
-        if volatile and entry.expires_at <= 0
+        if slot == keep or (volatile and entry.expires_at <= 0)
             continue
-        var measure: i64 = entry.last_access
-        if by_ttl
-            measure = entry.expires_at
-        if measure < best_key or best < 0
+        let measure: i64 = if by_ttl then entry.expires_at else entry.last_access
+        if samples == 0 or measure < best_key
             best_key = measure
-            best = slot
+            best = Some(slot)
         samples += 1
-    if best < 0
-        return None
-    return Some(best)
+    best
 
-# Find a key to evict based on policy: its entry slot, or None.
-fn store_find_evict_candidate(s: *Store) -> Option<i64>
-    if s.eviction_policy == EVICT_NONE or s.map.len() == 0
-        return None
-    if s.eviction_policy == EVICT_RANDOM
-        return store_sample_victim(s, false, false, 1, 20)
-    if s.eviction_policy == EVICT_LRU
-        return store_sample_victim(s, false, false, 5, 20)
-    if s.eviction_policy == EVICT_VOLATILE_LRU
-        return store_sample_victim(s, true, false, 5, 50)
-    if s.eviction_policy == EVICT_VOLATILE_RANDOM
-        return store_sample_victim(s, true, false, 1, 50)
-    if s.eviction_policy == EVICT_VOLATILE_TTL
-        return store_sample_victim(s, true, true, 5, 50)
-    return None
+# The entry slot the policy evicts next, never `keep`, or None.
+fn store_find_evict_candidate(s: *Store, keep: i64) -> Option<i64>
+    match s.eviction_policy
+        EVICT_RANDOM => store_sample_victim(s, false, false, 1, keep)
+        EVICT_LRU => store_sample_victim(s, false, false, LRU_SAMPLES, keep)
+        EVICT_VOLATILE_LRU => store_sample_victim(s, true, false, LRU_SAMPLES, keep)
+        EVICT_VOLATILE_RANDOM => store_sample_victim(s, true, false, 1, keep)
+        EVICT_VOLATILE_TTL => store_sample_victim(s, true, true, LRU_SAMPLES, keep)
+        _ => None
 
-# Evict keys until we're under maxmemory. Returns number of keys evicted.
-fn store_evict_if_needed(s: *Store) -> i64
-    if s.maxmemory <= 0
-        return 0  # No limit
+# Evict entries other than `keep` until `need` more bytes fit the limit.
+# False when nothing is left to evict.
+fn store_evict_for(s: *Store, need: i64, keep: i64) -> bool
+    while s.used_memory + need > s.maxmemory
+        match store_find_evict_candidate(s, keep)
+            Some(slot) => store_erase_slot(s, slot)
+            None => return false
+    true
 
-    var evicted: i64 = 0
-    while s.used_memory > s.maxmemory
-        match store_find_evict_candidate(s)
-            Some(slot) =>
-                store_erase_slot(s, slot)
-                evicted += 1
-            None => break  # Can't evict anything
+# Make room for `need` more bytes in the entry `keep` (NO_SLOT: a new one),
+# which is never evicted.  A write too big for the whole limit evicts nothing.
+fn store_make_room(s: *Store, need: i64, keep: i64) -> Result<(), StoreError>
+    if s.maxmemory <= 0 or need <= 0
+        return Ok(())
+    let held: i64 = if keep == NO_SLOT then 0 else entry_memory(s, s.entries.at(keep))
+    if held + need > s.maxmemory or not store_evict_for(s, need, keep)
+        return Err(StoreError.OutOfMemory)
+    Ok(())
 
-    return evicted
+# Account for a write that changed the entry for `key` by `delta` bytes.
+pub fn store_count_change(s: *Store, key: StrView, delta: i64)
+    s.used_memory += delta
+    if s.maxmemory > 0 and delta > 0
+        store_evict_for(s, 0, s.map.get(key).unwrap_or(NO_SLOT))
+
+# ============================================================================
+# Collections
+# ============================================================================
+
+# The pool slot of key's collection of type `kind`, with room made for a write
+# of `more` bytes, or None when the key is free.
+pub fn store_open_collection(
+    s: *Store,
+    key: StrView,
+    kind: i32,
+    more: i64
+) -> Result<Option<i64>, StoreError>
+    let slot: i64 = match store_slot_for_write(s, key)
+        Some(found) => found
+        None => return Ok(None)
+    let entry: @Entry = s.entries.item(slot)
+    if entry.value_type != kind
+        return Err(StoreError.WrongType)
+    store_make_room(s, more, slot)?
+    Ok(Some(entry.value_slot))
+
+# Make room for a new key whose value holds `bytes`.
+pub fn store_make_room_for_key(s: *Store, key: StrView, bytes: i64) -> Result<(), StoreError>
+    store_make_room(s, key_memory(key) + bytes, NO_SLOT)
+
+# A new entry for the free `key`, holding the collection in `value_slot` of
+# the pool for `kind`.  Returns value_slot.
+pub fn store_add_collection(s: *Store, key: StrView, kind: i32, value_slot: i64) -> i64
+    let fresh: @&Entry = store_create_entry(s, key)
+    fresh.value_slot = value_slot
+    fresh.value_type = kind
+    s.used_memory += entry_memory(s, fresh)
+    value_slot
 
 # ============================================================================
 # Core operations
 # ============================================================================
 
-# Set a key to a string value.
-pub fn store_set(s: *Store, key: StrView, value: StrView)
+# Set a key to a string value.  A live key keeps its expiry.
+pub fn store_set(s: *Store, key: StrView, value: StrView) -> Result<(), StoreError>
     let now: i64 = time_now_secs()
-    match store_find_entry(s, key)
-        Some(entry) =>
-            # Update existing: a value of another type goes first
-            let old_mem: i64 = entry_value_memory(s, entry)
+    # Copied first: `value` may view an entry that is evicted or replaced here.
+    let owned: String = string_from_strview(value)
+    let value_memory: i64 = string_memory(value)
+    match store_slot_for_write(s, key)
+        Some(slot) =>
+            let entry: @&Entry = s.entries.at(slot)
+            let delta: i64 = value_memory - entry_value_memory(s, entry)
+            store_make_room(s, delta, slot)?
             store_drop_value(s, entry)
-            entry.value = string_from_strview(value)
+            entry.value = owned
             entry.value_type = VALUE_STRING
             entry.last_access = now
-            s.used_memory += entry_value_memory(s, entry) - old_mem
+            s.used_memory += delta
         None =>
+            store_make_room_for_key(s, key, value_memory)?
             let fresh: @&Entry = store_create_entry(s, key)
-            fresh.value = string_from_strview(value)
+            fresh.value = owned
             fresh.value_type = VALUE_STRING
             fresh.last_access = now
             s.used_memory += entry_memory(s, fresh)
-
-    # Evict if needed
-    store_evict_if_needed(s)
+    Ok(())
 
 # The string value at `key` as a borrowed view (every byte, NULs included),
 # or None if the key is missing, expired or not a string.  The view is valid
@@ -415,41 +453,34 @@ pub fn store_clear(s: *Store)
 # TTL Operations
 # ============================================================================
 
-# Set a key with an expiration time (in seconds from now).
+# When an entry given `ttl_secs` from now expires: 0 (never) for a TTL of 0
+# or less.
+fn expiry_after(ttl_secs: i64) -> Result<i64, StoreError>
+    if ttl_secs > STORE_MAX_TTL_SECS
+        return Err(StoreError.TtlTooLong)
+    if ttl_secs <= 0
+        return Ok(0)
+    Ok(time_now_secs() + ttl_secs)
+
+# Set a key that expires `ttl_secs` from now (0 or less: never).
 # Similar to Redis SETEX.
-pub fn store_setex(s: *Store, key: StrView, value: StrView, ttl_secs: i64)
-    # First, do a normal set
-    store_set(s, key, value)
-
-    # Then find the entry and set expiration
+pub fn store_setex(s: *Store, key: StrView, value: StrView, ttl_secs: i64) -> Result<(), StoreError>
+    let expires_at: i64 = expiry_after(ttl_secs)?
+    store_set(s, key, value)?
     match store_find_entry(s, key)
-        Some(entry) =>
-            if ttl_secs > 0
-                entry.expires_at = time_now_secs() + ttl_secs
-            else
-                entry.expires_at = 0  # No expiration
-        None => pass  # Evicted at once (shouldn't happen after set)
+        Some(entry) => entry.expires_at = expires_at
+        None => unreachable("store_set keeps the key it wrote")
+    Ok(())
 
-# Set expiration on an existing key. Returns 1 if key exists, 0 otherwise.
-# Similar to Redis EXPIRE.
-pub fn store_expire(s: *Store, key: StrView, ttl_secs: i64) -> i32
-    let entry: @&Entry = match store_find_entry(s, key)
-        Some(e) => e
-        None => return 0  # Key not found
-
-    # Check if already expired
-    if entry.expires_at > 0
-        let now: i64 = time_now_secs()
-        if now >= entry.expires_at
-            # Lazy delete expired key
-            store_erase_entry(s, entry)
-            return 0
-
-    if ttl_secs > 0
-        entry.expires_at = time_now_secs() + ttl_secs
-    else
-        entry.expires_at = 0  # Remove expiration
-    return 1
+# Make an existing key expire `ttl_secs` from now (0 or less: never).  False
+# when there is no such key.  Similar to Redis EXPIRE.
+pub fn store_expire(s: *Store, key: StrView, ttl_secs: i64) -> Result<bool, StoreError>
+    let expires_at: i64 = expiry_after(ttl_secs)?
+    match store_slot_for_write(s, key)
+        Some(slot) =>
+            s.entries.at(slot).expires_at = expires_at
+            Ok(true)
+        None => Ok(false)
 
 # Get the remaining TTL for a key in seconds.
 # Returns: -2 if key doesn't exist, -1 if no expiration, >= 0 for TTL.
@@ -515,7 +546,7 @@ impl Store
             return 1
         return 0
 
-    fn set(self: @&Store, key: StrView, value: StrView)
+    fn set(self: @&Store, key: StrView, value: StrView) -> Result<(), StoreError>
         store_set(self, key, value)
 
     fn get(self: @&Store, key: StrView) -> Option<StrView>
@@ -527,10 +558,10 @@ impl Store
     fn del(self: @&Store, key: StrView) -> i32
         return store_del(self, key)
 
-    fn setex(self: @&Store, key: StrView, value: StrView, ttl_secs: i64)
+    fn setex(self: @&Store, key: StrView, value: StrView, ttl_secs: i64) -> Result<(), StoreError>
         store_setex(self, key, value, ttl_secs)
 
-    fn expire(self: @&Store, key: StrView, ttl_secs: i64) -> i32
+    fn expire(self: @&Store, key: StrView, ttl_secs: i64) -> Result<bool, StoreError>
         return store_expire(self, key, ttl_secs)
 
     fn ttl(self: @Store, key: StrView) -> i64

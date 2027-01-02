@@ -5,6 +5,7 @@
 
 import ritzlib.gvec
 import ritzlib.option
+import ritzlib.result
 import ritzlib.string
 import ritzlib.strview
 import tome.store_types
@@ -40,6 +41,7 @@ fn list_lpush(list: @&List, value: StrView) -> i64
     list.head = (list.head - 1) & (list.ring.len() - 1)
     list.ring.replace(list.head, string_from_strview(value))
     list.len += 1
+    list.bytes += string_memory(value)
     return list.len
 
 # Push a value to the right (tail) of the list. Returns new length.
@@ -48,6 +50,7 @@ fn list_rpush(list: @&List, value: StrView) -> i64
         list_grow(list)
     list.ring.replace(list_slot(list, list.len), string_from_strview(value))
     list.len += 1
+    list.bytes += string_memory(value)
     return list.len
 
 # Pop a value from the left (head). Returns the owned string.
@@ -58,6 +61,7 @@ fn list_lpop(list: @&List) -> String
     let result: String = list.ring.replace(list.head, string_new())
     list.head = (list.head + 1) & (list.ring.len() - 1)
     list.len -= 1
+    list.bytes -= string_memory(result.as_view())
     return result
 
 # Pop a value from the right (tail). Returns the owned string.
@@ -67,6 +71,7 @@ fn list_rpop(list: @&List) -> String
         return string_new()
     let result: String = list.ring.replace(list_slot(list, list.len - 1), string_new())
     list.len -= 1
+    list.bytes -= string_memory(result.as_view())
     return result
 
 # A missing element: ptr is null (a present one, even empty, is non-null).
@@ -90,25 +95,15 @@ fn list_index(list: @List, index: i64) -> StrView
 # Store List Operations
 # ============================================================================
 
-# Helper: Get or create list for key. None if key exists with wrong type.
-fn store_get_or_create_list(s: *Store, key: StrView) -> Option<@&List>
-    match store_find_entry(s, key)
-        Some(entry) =>
-            if entry.value_type == VALUE_LIST
-                return Some(s.lists.at(entry.value_slot))
-            return None  # Wrong type
+# key's list, created if the key is free, with room for `more` bytes.
+fn store_list_for_write(s: *Store, key: StrView, more: i64) -> Result<@&List, StoreError>
+    match store_open_collection(s, key, VALUE_LIST, more)?
+        Some(slot) => return Ok(s.lists.at(slot))
         None => pass
-
-    # Create new list
-    let slot: i64 = s.lists.insert(list_new())
-    let fresh: @&Entry = store_create_entry(s, key)
-    fresh.value_slot = slot
-    fresh.value_type = VALUE_LIST
-
-    # Track initial memory (key + empty list struct)
-    s.used_memory += entry_memory(s, fresh)
-
-    return Some(s.lists.at(slot))
+    var empty: List = list_new()
+    store_make_room_for_key(s, key, list_memory(@empty) + more)?
+    let fresh: i64 = store_add_collection(s, key, VALUE_LIST, s.lists.insert(empty))
+    Ok(s.lists.at(fresh))
 
 # Helper: Get existing list for key. None if not found, expired or wrong type.
 fn store_get_list(s: *Store, key: StrView) -> Option<@&List>
@@ -119,33 +114,45 @@ fn store_get_list(s: *Store, key: StrView) -> Option<@&List>
             return None  # Wrong type
         None => return None
 
-# LPUSH: Push value(s) to head of list. Returns new length.
-# Creates list if key doesn't exist.
-pub fn store_lpush(s: *Store, key: StrView, value: StrView) -> i64
-    match store_get_or_create_list(s, key)
-        Some(list) => return list_lpush(list, value)
-        None => return -1  # Key exists with wrong type
+# LPUSH: Push a value to the head of the list, created if the key is free.
+# The new length.
+pub fn store_lpush(s: *Store, key: StrView, value: StrView) -> Result<i64, StoreError>
+    let list: @&List = store_list_for_write(s, key, string_memory(value))?
+    let before: i64 = list_memory(list)
+    let len: i64 = list_lpush(list, value)
+    store_count_change(s, key, list_memory(list) - before)
+    Ok(len)
 
-# RPUSH: Push value(s) to tail of list. Returns new length.
-# Creates list if key doesn't exist.
-pub fn store_rpush(s: *Store, key: StrView, value: StrView) -> i64
-    match store_get_or_create_list(s, key)
-        Some(list) => return list_rpush(list, value)
-        None => return -1  # Key exists with wrong type
+# RPUSH: Push a value to the tail of the list, created if the key is free.
+# The new length.
+pub fn store_rpush(s: *Store, key: StrView, value: StrView) -> Result<i64, StoreError>
+    let list: @&List = store_list_for_write(s, key, string_memory(value))?
+    let before: i64 = list_memory(list)
+    let len: i64 = list_rpush(list, value)
+    store_count_change(s, key, list_memory(list) - before)
+    Ok(len)
 
-# LPOP: Remove and return head element. Returns owned string (caller drops).
-# Returns empty string if key doesn't exist or is empty.
+# LPOP: Remove and return the head element, or an empty string when there
+# is none.
 pub fn store_lpop(s: *Store, key: StrView) -> String
-    match store_get_list(s, key)
-        Some(list) => return list_lpop(list)
+    let list: @&List = match store_get_list(s, key)
+        Some(l) => l
         None => return string_new()
+    let before: i64 = list_memory(list)
+    let popped: String = list_lpop(list)
+    store_count_change(s, key, list_memory(list) - before)
+    popped
 
-# RPOP: Remove and return tail element. Returns owned string (caller drops).
-# Returns empty string if key doesn't exist or is empty.
+# RPOP: Remove and return the tail element, or an empty string when there
+# is none.
 pub fn store_rpop(s: *Store, key: StrView) -> String
-    match store_get_list(s, key)
-        Some(list) => return list_rpop(list)
+    let list: @&List = match store_get_list(s, key)
+        Some(l) => l
         None => return string_new()
+    let before: i64 = list_memory(list)
+    let popped: String = list_rpop(list)
+    store_count_change(s, key, list_memory(list) - before)
+    popped
 
 # LLEN: Get length of list. Returns 0 if key doesn't exist.
 # Returns -1 if key exists with wrong type.

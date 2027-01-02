@@ -5,6 +5,7 @@
 import ritzlib.gvec
 import ritzlib.hashmap
 import ritzlib.option
+import ritzlib.result
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.cmp  # zset_compare -> Ordering
@@ -45,7 +46,7 @@ fn zset_create_node(level: i32, member: String, score: f64) -> ZSetNode
 
 # Create a new sorted set: just the header, on every level.
 pub fn zset_new() -> ZSet
-    var zset: ZSet = ZSet { nodes: pool_new<ZSetNode>(), level: 1, len: 0, index: hashmap_new<StrView, i64>() }
+    var zset: ZSet = ZSet { nodes: pool_new<ZSetNode>(), level: 1, len: 0, index: hashmap_new<StrView, i64>(), bytes: 0 }
     zset.nodes.insert(zset_create_node(ZSET_MAX_LEVEL, string_new(), 0.0))  # slot ZHEAD
     return zset
 
@@ -118,6 +119,7 @@ pub fn zset_add(zset: @&ZSet, member: StrView, score: f64) -> i32
 
     zset.len += 1
     zset.index.insert((zset.nodes.item(node).member).as_view(), node)
+    zset.bytes += string_memory(member)
 
     if existed
         return 0  # Updated
@@ -149,6 +151,7 @@ pub fn zset_remove(zset: @&ZSet, member: StrView) -> i32
     while zset.level > 1 && zset_next(zset, ZHEAD, zset.level - 1) == ZNIL
         zset.level -= 1
 
+    zset.bytes -= string_memory(member)
     # Out of the index first: its key views the node's member bytes.
     zset.index.remove(member)
     zset.nodes.remove(x, zset_node_blank())
@@ -255,22 +258,15 @@ pub fn zset_revrange(zset: @ZSet, start: i64, stop: i64) -> Vec<StrView>
 # Store Sorted Set Operations
 # ============================================================================
 
-# Helper: Get or create zset for key. None if key exists with wrong type.
-fn store_get_or_create_zset(s: *Store, key: StrView) -> Option<@&ZSet>
-    match store_find_entry(s, key)
-        Some(entry) =>
-            if entry.value_type == VALUE_ZSET
-                return Some(s.zsets.at(entry.value_slot))
-            return None  # Wrong type
+# key's zset, created if the key is free, with room for `more` bytes.
+fn store_zset_for_write(s: *Store, key: StrView, more: i64) -> Result<@&ZSet, StoreError>
+    match store_open_collection(s, key, VALUE_ZSET, more)?
+        Some(slot) => return Ok(s.zsets.at(slot))
         None => pass
-
-    # Create new zset
-    let slot: i64 = s.zsets.insert(zset_new())
-    let fresh: @&Entry = store_create_entry(s, key)
-    fresh.value_slot = slot
-    fresh.value_type = VALUE_ZSET
-    s.used_memory += entry_memory(s, fresh)
-    return Some(s.zsets.at(slot))
+    var empty: ZSet = zset_new()
+    store_make_room_for_key(s, key, zset_memory(@empty) + more)?
+    let fresh: i64 = store_add_collection(s, key, VALUE_ZSET, s.zsets.insert(empty))
+    Ok(s.zsets.at(fresh))
 
 # Helper: Get existing zset for key. None if not found, expired or wrong type.
 fn store_get_zset(s: *Store, key: StrView) -> Option<@&ZSet>
@@ -281,12 +277,16 @@ fn store_get_zset(s: *Store, key: StrView) -> Option<@&ZSet>
             return None  # Wrong type
         None => return None
 
-# ZADD: Add member with score. Returns 1 if added, 0 if updated.
-# Creates zset if key doesn't exist. Returns -1 if key exists with wrong type.
-pub fn store_zadd(s: *Store, key: StrView, score: f64, member: StrView) -> i64
-    match store_get_or_create_zset(s, key)
-        Some(zset) => return zset_add(zset, member, score) as i64
-        None => return -1  # Key exists with wrong type
+# ZADD: Give a member of the zset, created if the key is free, a score.  True
+# if the member is new.
+pub fn store_zadd(s: *Store, key: StrView, score: f64, member: StrView) -> Result<bool, StoreError>
+    var old_score: f64 = 0.0
+    let known: bool = store_zscore(s, key, member, @&old_score) == 1
+    let zset: @&ZSet = store_zset_for_write(s, key, if known then 0 else string_memory(member))?
+    let before: i64 = zset_memory(zset)
+    zset_add(zset, member, score)
+    store_count_change(s, key, zset_memory(zset) - before)
+    Ok(not known)
 
 # ZREM: Remove member. Returns 1 if removed, 0 if not found.
 # Returns -1 if key exists with wrong type.
@@ -295,7 +295,11 @@ pub fn store_zrem(s: *Store, key: StrView, member: StrView) -> i64
         Some(entry) =>
             if entry.value_type != VALUE_ZSET
                 return -1  # Wrong type
-            return zset_remove(s.zsets.at(entry.value_slot), member) as i64
+            let zset: @&ZSet = s.zsets.at(entry.value_slot)
+            let before: i64 = zset_memory(zset)
+            let removed: i32 = zset_remove(zset, member)
+            store_count_change(s, key, zset_memory(zset) - before)
+            return removed as i64
         None => return 0
 
 # ZSCORE: Get score for member. Returns 1 if found (score in out param), 0 if not.
