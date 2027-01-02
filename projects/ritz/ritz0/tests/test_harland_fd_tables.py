@@ -1916,7 +1916,7 @@ def test_a_storage_exchange_brings_its_process_to_the_bsp_to_exit():
     assert make.index("proc_note_bsp_rows_of(slot)") < make.index("link_publish(")
     rows = _fn(PROCESS, "exit_bsp_rows")
     steps = ["fs_process_end()", "store_link_process_end(proc_current_slot())",
-             "served_table().drop_pid(", "store_link_service_exited(", "cap_retire_held_shm("]
+             "served_table().vacate(", "store_link_service_exited(", "cap_retire_held_shm("]
     at = [rows.index(step) for step in steps]
     assert at == sorted(at), rows
 

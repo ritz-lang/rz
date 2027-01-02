@@ -6,12 +6,20 @@
 # object they share. The process's own CPU reads its row; only the BSP
 # makes one. A service's exit marks each row it served and wakes the
 # callers parked on them (BLOCK_SERVICE, tagged with the object): each
-# call on such a row from then on is Gone, and the next makes a new row.
+# is told Restarted, and the next call on a path makes a new row. Until
+# the service has a server again that call waits for one (link_wait_mount:
+# BLOCK_MOUNT, tagged with the service's registry id).
+#
+# A process may set a limit on its waits (link_limit_set): each request,
+# and each wait for a server or for room in its inbox, then ends TimedOut
+# when it passes. svcd sets one, since the service it would wait for may be
+# the one it is to start. The limit is the waiting process's: a spawn waits
+# for its child's exchange by its own.
 #
 # A parked call also ends when the service, still running, lets the
 # exchange go (its latch for the object goes, which wakes the caller:
 # proc/waitset.ritz shm_latch_drop), and when its own process is told to
-# exit (PROC_REAP): a service that never answers holds nobody.
+# exit (PROC_REAP): a service that never answers holds nobody for good.
 #
 # A new exchange is announced on the service's inbox. A caller that finds
 # that full waits for the service to collect it (link_wait_room).
@@ -25,10 +33,13 @@ import syscall.errno { Errno }
 import mm.user { is_users, user_copy }
 import sync.spin { SpinLock, SpinGuard, spin_set_irqsave, spin_irq_off, spin_irq_restore }
 import proc.table {
-    BLOCK_INBOX, BLOCK_SERVICE, MAX_PROCS, proc_block, proc_reap_current, proc_unblock_current,
-    proc_wake_tagged,
+    BLOCK_INBOX, BLOCK_MOUNT, BLOCK_SERVICE, MAX_PROCS, proc_block, proc_current_pid,
+    proc_current_slot, proc_reap_current, proc_unblock_current, proc_wake_tagged,
 }
-import proc.waitset { INBOX_CAP, shm_latch_held, shm_latch_post_peers, waitset_inbox_len }
+import proc.waitset {
+    INBOX_CAP, shm_latch_held, shm_latch_post_peers, waitset_arm, waitset_disarm, waitset_inbox_len,
+}
+import fs.served { served_table }
 import driver_abi.wait { EVENT_DATA }
 import storage_abi.ring { StoreClient }
 import storage_abi.client { Waiter, CallError }
@@ -37,11 +48,19 @@ import storage_abi.client { Waiter, CallError }
 # fs/served_fs: the scheduler is named here, as fs/pool_glue.ritz names it.
 extern fn sched_block()
 
+# arch/x86_64/tsc.ritz's, declared so the host test keeps the time.
+extern fn deadline_after_us(us: u64) -> u64
+extern fn deadline_passed(deadline: u64) -> bool
+
 # mm/uptr.ritz's, declared so the host test says which pages are there.
 extern fn uptr_still_mapped(addr: u64, len: u64, writes: bool) -> bool
 
 # The most bytes copied with IF=0: a whole arena would hold interrupts off.
 const COPY_MAX: i64 = 65536
+
+# The TSC deadline of a wait with no limit.
+pub const NO_LIMIT: u64 = 0
+const US_PER_MS: u64 = 1000
 
 # Why a process has no exchange.
 pub enum StoreLinkError
@@ -51,6 +70,7 @@ pub enum StoreLinkError
     Crowded             # the service's inbox is full: link_wait_room, then ask again
     NoService           # the service has gone, or the caller is to exit
     OwnMount            # the caller is the service: it would wait on itself
+    TimedOut            # the caller's limit passed first
 
 impl StoreLinkError
     pub fn errno(self: StoreLinkError) -> Errno
@@ -60,22 +80,36 @@ impl StoreLinkError
             NoMem => Errno.NoMem
             NoService => Errno.Io
             OwnMount => Errno.Busy
+            TimedOut => Errno.TimedOut
 
 # What a call does with its slot's row.
 pub enum LinkRoute
     Current             # the row is live, with this service, which is still there
     Make                # a new row replaces whatever is there (on the BSP)
 
+# How the service of a row stands (LinkRow.ended).
+const ROW_SERVED: u32 = 0
+const ROW_LET_GO: u32 = 1           # it runs on, but let the exchange go
+const ROW_EXITED: u32 = 2
+
 # One slot's exchange.
 pub struct LinkRow
     live: bool
-    service_gone: u32   # 1 once the service exited; set on the BSP, read by the parked caller
+    ended: u32          # ROW_*: set on the BSP, or by the caller that finds it let go
     service: u32
     pid: u32
     object: u64
 
 var g_rows: [MAX_PROCS]LinkRow
 var g_row_count: i32 = 0
+
+# The limit process `pid` set on its waits. A pid is never used again, so a
+# limit another process left in the slot is not taken for the caller's.
+struct WaitLimit
+    pid: u64
+    ms: u64
+
+var g_limits: [MAX_PROCS]WaitLimit
 var g_link_irq: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0],
 }
@@ -87,7 +121,8 @@ fn slot_ok(slot: i32) -> bool
 pub fn link_rows_reset()
     for slot in 0..MAX_PROCS
         g_rows[slot].live = false
-        atomic_store(@g_rows[slot].service_gone, 0)
+        atomic_store(@g_rows[slot].ended, ROW_SERVED)
+        g_limits[slot].pid = 0
     g_row_count = 0
     spin_set_irqsave(@g_link_irq, true)
 
@@ -105,16 +140,32 @@ pub fn link_row_at(slot: i32) -> Option<LinkRow>
         return None
     Some(g_rows[slot])
 
-# Whether the service of slot `slot`'s row has exited.
+# Whether slot `slot`'s exchange is over: its service exited or let it go.
 pub fn link_row_gone(slot: i32) -> bool
-    slot_ok(slot) and atomic_load(@g_rows[slot].service_gone) != 0
+    slot_ok(slot) and atomic_load(@g_rows[slot].ended) != ROW_SERVED
+
+# The running process waits at most `ms` for a service from here on; 0 is
+# for as long as it takes.
+pub fn link_limit_set(ms: u64)
+    let slot: i32 = proc_current_slot()
+    if slot_ok(slot)
+        g_limits[slot] = WaitLimit { pid: proc_current_pid(), ms: ms }
+
+# When a wait the running process starts now is to end, or NO_LIMIT.
+pub fn link_until() -> u64
+    let slot: i32 = proc_current_slot()
+    if not slot_ok(slot) or g_limits[slot].pid != proc_current_pid() or g_limits[slot].ms == 0
+        return NO_LIMIT
+    deadline_after_us(g_limits[slot].ms * US_PER_MS)
+
+fn is_past(until: u64) -> bool
+    until != NO_LIMIT and deadline_passed(until)
 
 # What the process `caller` in slot `slot` does to reach service
 # `service`. OwnMount when it is the service, which would wait on itself
 # (checked first: a service's own row is never made). A row another
 # process left in the slot is never the caller's: its authority page is that
-# process's. Forward when a row
-# must be made and this is not the BSP.
+# process's. Forward when a row must be made and this is not the BSP.
 pub fn link_route(
     slot: i32, caller: u32, service: u32, on_bsp: bool,
 ) -> Result<LinkRoute, StoreLinkError>
@@ -136,7 +187,7 @@ pub fn link_row_add(slot: i32, service: u32, pid: u32, object: u64)
     if not slot_ok(slot) or g_rows[slot].live
         return
     g_rows[slot] = LinkRow {
-        live: true, service_gone: 0, service: service, pid: pid, object: object,
+        live: true, ended: ROW_SERVED, service: service, pid: pid, object: object,
     }
     g_row_count += 1
     # The row before the look at the service: an exit drops its mounts
@@ -144,16 +195,16 @@ pub fn link_row_add(slot: i32, service: u32, pid: u32, object: u64)
     fence()
 
 # Slot `slot`'s row was made with a service that `serving` says still
-# serves, as read after link_row_add: when it does not, the row is gone.
+# serves, as read after link_row_add: when it does not, it has exited.
 pub fn link_row_confirm(slot: i32, serving: bool)
     if not serving
-        link_row_mark_gone(slot)
+        link_row_mark(slot, ROW_EXITED)
 
-# Slot `slot`'s exchange is over: each call on it is Gone, and the next
+# Slot `slot`'s exchange is over, as `how` says: the next call on a path
 # makes a new one.
-fn link_row_mark_gone(slot: i32)
+fn link_row_mark(slot: i32, how: u32)
     if slot_ok(slot)
-        atomic_store(@g_rows[slot].service_gone, 1)
+        atomic_store(@g_rows[slot].ended, how)
 
 # Slot `slot`'s row closes: the row it was, for its object to be let go.
 pub fn link_row_end(slot: i32) -> Option<LinkRow>
@@ -163,52 +214,114 @@ pub fn link_row_end(slot: i32) -> Option<LinkRow>
     g_row_count -= 1
     Some(g_rows[slot])
 
-# Service `pid` exited: every row it served is gone, and a caller parked
-# on one wakes to Gone.
+# Process `pid`, a service, exited: every row it served is over, and a
+# caller parked on one wakes to Restarted.
 pub fn link_rows_service_exited(pid: u32)
-    # Its mounts went before this sweep: a row made on another CPU after it
-    # finds them gone (link_row_confirm).
+    # Its mount is vacant by now: a row made on another CPU after this sweep
+    # finds it so (link_row_confirm).
     fence()
     for slot in 0..MAX_PROCS
         if g_rows[slot].live and g_rows[slot].service == pid
-            atomic_store(@g_rows[slot].service_gone, 1)
+            atomic_store(@g_rows[slot].ended, ROW_EXITED)
             proc_wake_tagged(BLOCK_SERVICE, g_rows[slot].object)
+
+# Service `service`, a registry id, has a server that serves its mount:
+# each caller waiting for one looks at the mount again.
+pub fn link_rows_mounted(service: u32)
+    fence()
+    proc_wake_tagged(BLOCK_MOUNT, service as u64)
 
 # Park the caller until service `service`'s inbox has room or the service
 # has gone: either way the next try says which. NoService when the caller is
-# told to exit.
-pub fn link_wait_room(service: u32) -> Result<(), StoreLinkError>
+# told to exit, TimedOut when `until` passes first.
+pub fn link_wait_room(service: u32, until: u64) -> Result<(), StoreLinkError>
     let g: SpinGuard = spin_irq_off(@g_link_irq)
     proc_block(BLOCK_INBOX, service as u64)
-    if waitset_inbox_len(service as u64) < INBOX_CAP or proc_reap_current() != 0
-        proc_unblock_current()
-    else
-        sched_block()
+    sleep_unless(has_room(service), until)
     spin_irq_restore(g)
+    woken(has_room(service), until)
+
+fn has_room(service: u32) -> bool
+    waitset_inbox_len(service as u64) < INBOX_CAP
+
+# Park the caller until service `service`, a registry id, has a server on
+# its mount, or has no mount any more. NoService when the caller is told to
+# exit, TimedOut when `until` passes first.
+pub fn link_wait_mount(service: u32, until: u64) -> Result<(), StoreLinkError>
+    let g: SpinGuard = spin_irq_off(@g_link_irq)
+    proc_block(BLOCK_MOUNT, service as u64)
+    sleep_unless(not is_vacant(service), until)
+    spin_irq_restore(g)
+    woken(not is_vacant(service), until)
+
+fn is_vacant(service: u32) -> bool
+    match served_table().server_of(service)
+        Some(pid) => pid == 0
+        None => false
+
+# The caller has said it is blocked, with IF=0: sleep until a wake or
+# `until`, unless what it waits for is there (`ready`), it is to exit, or
+# `until` has passed.
+fn sleep_unless(ready: bool, until: u64)
+    if ready or proc_reap_current() != 0 or is_past(until)
+        proc_unblock_current()
+        return
+    if until == NO_LIMIT
+        sched_block()
+        return
+    let me: i32 = proc_current_slot()
+    waitset_arm(me, until)
+    sched_block()
+    waitset_disarm(me)
+
+# What a park came to: nothing yet is Ok, and the caller looks again.
+fn woken(ready: bool, until: u64) -> Result<(), StoreLinkError>
     if proc_reap_current() != 0
         return Err(StoreLinkError.NoService)
+    if not ready and is_past(until)
+        return Err(StoreLinkError.TimedOut)
     Ok(())
 
 # How a proxied call waits: the caller parks until the service notifies
-# the exchange, leaves or lets the exchange go, or the caller is told to
-# exit.
+# the exchange, leaves or lets the exchange go, the caller is told to
+# exit, or its limit passes.
 pub struct LinkWait
     slot: i32
     object: u64
     pid: u64
     service: u64
+    until: u64          # when the request under way times out, or NO_LIMIT
 
 impl LinkWait
-    # Whether the call is over without an answer: the exchange is gone,
-    # the service holds it no more (it gets a latch with the handle
-    # link_make grants it, so that is never before it attached), or the
-    # caller is to exit. A service that let go makes the row gone.
-    fn cut_off(self: @LinkWait) -> bool
+    # How process `pid` in slot `slot` waits for `service`, a pid, on the
+    # exchange `object`.
+    pub fn new(slot: i32, object: u64, pid: u32, service: u32) -> LinkWait
+        LinkWait {
+            slot: slot, object: object, pid: pid as u64, service: service as u64, until: NO_LIMIT,
+        }
+
+    # The process the exchange is with.
+    pub fn server(self: @LinkWait) -> u32
+        self.service as u32
+
+    # Why the call is over without an answer, or None while it is not: the
+    # service exited, the service holds the exchange no more (it gets a
+    # latch with the handle link_make grants it, so that is never before it
+    # attached), the caller is to exit, or its limit passed.
+    fn cut_off(self: @LinkWait) -> Option<CallError>
         if not link_row_gone(self.slot) and not shm_latch_held(self.object, self.service)
-            link_row_mark_gone(self.slot)
-        link_row_gone(self.slot) or proc_reap_current() != 0
+            link_row_mark(self.slot, ROW_LET_GO)
+        let ended: u32 = atomic_load(@g_rows[self.slot].ended)
+        if ended == ROW_EXITED
+            return Some(CallError.Restarted)
+        if ended == ROW_LET_GO or proc_reap_current() != 0
+            return Some(CallError.Gone)
+        if is_past(self.until) then Some(CallError.TimedOut) else None
 
 impl Waiter for LinkWait
+    fn starts(self: @&LinkWait)
+        self.until = link_until()
+
     # A service that holds the exchange no more takes no post: the wait
     # that follows finds it has let go (cut_off).
     fn notify(self: @&LinkWait) -> Result<(), CallError>
@@ -218,18 +331,18 @@ impl Waiter for LinkWait
         Ok(())
 
     # Block, then look once more: an answer or a cut-off that came before
-    # the block would otherwise be a wake nobody sees.
+    # the block would otherwise be a wake nobody sees. An answer that is
+    # there counts, whatever else has happened.
     fn wait(self: @&LinkWait, client: @StoreClient) -> Result<(), CallError>
         let g: SpinGuard = spin_irq_off(@g_link_irq)
         proc_block(BLOCK_SERVICE, self.object)
-        if client.answered() or self.cut_off()
-            proc_unblock_current()
-        else
-            sched_block()
+        sleep_unless(client.answered() or self.cut_off().is_some(), self.until)
         spin_irq_restore(g)
-        if self.cut_off()
-            return Err(CallError.Gone)
-        Ok(())
+        if client.answered()
+            return Ok(())
+        match self.cut_off()
+            Some(why) => Err(why)
+            None => Ok(())
 
     # Copy in pieces. The caller's buffer was checked before the call, which
     # may have parked since: each piece looks at its pages again, and IF=0

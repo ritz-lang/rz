@@ -1,7 +1,7 @@
 # Harland Syscall Runtime - Service names
 #
 # ServiceServe, ServiceHandover, ServiceConnect, ServiceNarrow, ServiceHold,
-# ServiceRelease and ServiceMount: the caller's registers become checked
+# ServiceRelease, ServiceMount and ServiceLimit: the caller's registers become checked
 # values here, and ipc/service.ritz acts for the calling process. A caller
 # parked on a held name sleeps here too.
 # Each sys_*_handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
@@ -16,11 +16,12 @@ import arch.x86_64.tsc { deadline_after_us, time_ns }
 import mm.uptr { uptr_check_read }
 import syscall.errno { Errno }
 import cap.types { cap_handle_pack, cap_handle_unpack }
+import fs.link_rows { link_limit_set, link_rows_mounted }
 import fs.served { ServedRefusal, SERVED_PREFIX_MAX, served_table }
 import ipc.service {
     ServiceError, ServiceName, Turn, SERVICE_NAME_MAX, service_connect,
-    service_handover, service_hold, service_is_server, service_narrow, service_release,
-    service_serve, service_turn, service_unpark,
+    service_handover, service_hold, service_narrow, service_release,
+    service_serve, service_served_by, service_turn, service_unpark,
 }
 import proc.sched { sched_block }
 import proc.table {
@@ -39,6 +40,9 @@ const SEAT_STANDBY: u64 = 1 << 32
 const SPEC_GRANT_SHIFT: u64 = 32
 
 const NS_PER_US: u64 = 1000
+
+# The longest limit ServiceLimit sets, in ms: a day.
+const SERVICE_LIMIT_MAX_MS: u64 = 86_400_000
 
 # The name at user address `ptr`, copied. Errno.Inval for one no service may
 # have, Errno.Fault when it can't be read.
@@ -158,8 +162,9 @@ pub fn sys_service_narrow_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 
 # service_mount(name, len, prefix, len) -> 0 or -errno: the caller, the live
 # server of `name`, serves every path at or below `prefix` from now on
-# (fs/served.ritz), until it exits. The prefix is copied before it is
-# checked. Perm when the caller does not serve `name`.
+# (fs/served.ritz), until it exits. Callers that waited for a server of the
+# name go on. The prefix is copied before it is checked. Perm when the
+# caller does not serve `name`.
 pub fn sys_service_mount_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let name: ServiceName = match name_in(rdi, rsi)
         Ok(n) => n
@@ -174,11 +179,24 @@ pub fn sys_service_mount_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let whole: [u8] = @copy
     user_copy(whole, span_from_ptr<u8>(rdx as *u8, r10 as i64))
     let pid: u32 = current_pid()
-    if not service_is_server(pid, @name)
-        return Errno.Perm as i64
-    match served_table().add(pid, strview_from_bytes(whole.to(r10 as i64)))
-        Ok(_) => 0
+    let service: u32 = match service_served_by(pid, @name)
+        Some(id) => id
+        None => return Errno.Perm as i64
+    match served_table().add(pid, service, strview_from_bytes(whole.to(r10 as i64)))
+        Ok(_) =>
+            link_rows_mounted(service)
+            0
         Err(why) => served_errno(why) as i64
+
+# service_limit(ms) -> 0: each wait of the caller's for a service that
+# serves paths ends with TimedOut after `ms` from now on, 0 for never. Inval
+# past SERVICE_LIMIT_MAX_MS. A process starts with none, its parent's
+# notwithstanding.
+pub fn sys_service_limit_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdi > SERVICE_LIMIT_MAX_MS
+        return Errno.Inval as i64
+    link_limit_set(rdi)
+    0
 
 fn served_errno(why: ServedRefusal) -> Errno
     match why

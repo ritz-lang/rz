@@ -1342,6 +1342,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_goliathd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_storage_crash_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_exchange_handover_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-swap" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_swap_live_boot.sh",
@@ -4206,6 +4208,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with an NVMe disk driven from user space',
     'Boot harland with a SATA disk driven from user space',
     'Boot harland with a pool served by goliathd',
+    'Boot harland killing goliathd under load',
     "Boot harland handing a service's app exchanges over with the NIC",
     'Boot harland swapping netd live under traffic',
     'Boot indium and crash netd under rperf and ssh',

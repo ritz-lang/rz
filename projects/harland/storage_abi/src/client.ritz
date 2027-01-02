@@ -10,6 +10,11 @@
 # The arena is the service's from the publish until the answer arrives, so
 # the answer's data range is read only after it has; the client gives the
 # range back with its next call.
+#
+# A wait may have a limit. A call that reaches it is TimedOut and its
+# request withdrawn: the service does not run it unless it has taken it
+# already. It still owes the answer, which the client takes (store_answer)
+# before its next call.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -21,6 +26,9 @@ import storage_abi.ring { StoreClient, RingBroken }
 
 # How a client waits for its answer.
 pub trait Waiter
+    # A call starts: a waiter with a limit counts it from here.
+    fn starts(self: @&Self)
+
     # Wake the service: it said it is parked, and a request waits.
     fn notify(self: @&Self) -> Result<(), CallError>
 
@@ -40,7 +48,9 @@ pub enum CallError
     Busy                          # a request is already outstanding
     TooBig                        # its paths and data do not fit in the arena
     Stray(u32)                    # an answer for a tag this client did not send
-    Gone                          # the service is gone, or the wait was cut off
+    Gone                          # the service let the exchange go, or the wait was cut off
+    Restarted                     # the service exited: the request was done, or it was not
+    TimedOut                      # the wait's limit came first; the answer is still owed
     Fault                         # the caller's buffer is not there: nothing was sent
 
 # One request: its kind, its fields, its paths, and a data range of
@@ -61,7 +71,8 @@ pub struct Answered
     aux: u64
     data: ArenaRange
 
-# Run `call` on `client` under `tag` and wait for its answer.
+# Run `call` on `client` under `tag` and wait for its answer. The answer to
+# every call before it has been taken.
 pub fn store_call<W: Waiter>(
     client: @&StoreClient, waiter: @&W, tag: u32, call: @Call,
 ) -> Result<Answered, CallError>
@@ -88,10 +99,27 @@ pub fn store_call<W: Waiter>(
         Err(why) => return Err(CallError.Broken(why))
     if client.service_parked()
         waiter.notify()?
+    let done: StoreDone = match store_answer<W>(client, waiter, tag)
+        Ok(d) => d
+        Err(why) =>
+            match why
+                # A close is left to be done: nobody asks for it again.
+                TimedOut =>
+                    if call.kind != StoreKind.Close
+                        client.withdraw(tag)
+                _ => pass
+            return Err(why)
+    Ok(Answered { status: done.status, value: done.value, aux: done.aux, data: args.data })
+
+# The answer to the one request outstanding, sent under `tag`, waiting for
+# it if it has not come.
+pub fn store_answer<W: Waiter>(
+    client: @&StoreClient, waiter: @&W, tag: u32,
+) -> Result<StoreDone, CallError>
     let done: StoreDone = answer_for(client, waiter)?
     if done.tag != tag
         return Err(CallError.Stray(done.tag))
-    Ok(Answered { status: done.status, value: done.value, aux: done.aux, data: args.data })
+    Ok(done)
 
 fn place_text(placer: @&ArenaPlacer, text: StrView) -> Result<ArenaRange, CallError>
     if text.len == 0

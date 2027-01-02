@@ -2069,6 +2069,10 @@ not stop its services at one. Four rules are more exact than the table:
 - `svc enable`, `svc rollback` and `svc restart --binary` are refused too:
   the first says nothing, and the other two run a build without a rehearsal.
   Going back to an old build is a swap to it.
+- An exit with `EXIT_DEVICE_UNFIT` (`ritzlib.svc_control`) is the one it is
+  not tried again after: the kernel could not reset the service's disk and
+  gives it to nobody, so svcd logs that and restarts the machine, which init
+  lends it POWER for.
 - A swap to a signed package is refused, since its signature stands for a
   rehearsal. An update's new build of the service starts with the next boot
   (§9.3).
@@ -2128,7 +2132,9 @@ beside the copies it must keep.
 when the watch window ends. A rollback in it drops the new one. The room is what
 `statfs` gives for `/run`, less 1 MiB svcd leaves for everyone else. The
 kernel does not cap `/run` yet, so that is the RAM left. Its log is in RAM
-too (§20.2), and a collector that will not start does not hold it up. svcd itself and
+too (§20.2), and a collector that will not start does not hold it up. svcd and
+init wait at most 5 s for a service that serves files (`ServiceLimit`), so one
+asked for a program on the pool goes on to start the service. svcd itself and
 the verbs that need the pool are not treated apart yet.
 
 ### 23.4 The swap
