@@ -38,10 +38,12 @@ import init_caps {
     INIT_NAMESPACE_HANDLE, INIT_PAGER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE,
     INIT_ROOT_JOB_HANDLE, INIT_SERVICE_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE,
     LOGINS_SERVICE_RIGHTS, Loan,
-    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, grant_sources, service_sources, user_service_sources,
+    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, remote_look, service_sources,
+    sshd_sources, user_service_sources,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
-import svc_abi.svc_admin { SSHD_DIR }
+import lib.svcd_line { USER_SERVICES_RIGHTS }
+import svc_abi.svc_admin { ADMIN_USER, SSHD_DIR }
 import svc_abi.svc_logs { own_log }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import svc.svclog_args { CONSOLE_FLAG, LinesTo, SVCLOG_PATH, collect_args }
@@ -544,13 +546,14 @@ fn spawn_run(launched: @&Command, path: StrView) -> Result<Child, Errno>
 # service from its manifest in /etc/services and restarts it on a crash;
 # init restarts svcd on the same backoff and budget. svcd can't yet adopt
 # the service jobs a dead svcd leaves, so its exit ends `system` and the
-# next svcd starts every service afresh. init stays PID 1 throughout.
-pub fn services_mode() -> i32
+# next svcd starts every service afresh. init stays PID 1 throughout. svcd
+# may look at `remote`, where sshd runs.
+pub fn services_mode(remote: @Option<Job>) -> i32
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let clock: Instant = Instant.now()
     var restarts: Restarts = restarts_new()
     loop
-        match run_svcd(@root)
+        match run_svcd(@root, remote)
             Ok(code) => print("[init] svcd exited {code}\n")
             Err(e) => print("[init] svcd did not start (errno {e.code()})\n")
         match restarts.on_crash(clock.elapsed().as_millis())
@@ -562,11 +565,11 @@ pub fn services_mode() -> i32
                 return stay_alive()
 
 # Start svcd in a new `system` job and wait for it; then end the job, and
-# every service in it. svcd holds what svcd_command seeds and service_sources
+# every service in it. svcd holds what svcd_command seeds and system_sources
 # lends, and nothing else.
-fn run_svcd(root: @Job) -> Result<i32, Errno>
+fn run_svcd(root: @Job, remote: @Option<Job>) -> Result<i32, Errno>
     let system: Job = root.create_child()?
-    let ran: Result<i32, Errno> = spawn_svcd(@system)
+    let ran: Result<i32, Errno> = spawn_svcd(@system, remote)
     end_system(@system)
     ran
 
@@ -577,28 +580,46 @@ pub fn end_system(system: @Job)
         Err(e) => print("[init] could not end the system job (errno {e.code()})\n")
     let _ = system.handle().revoke()
 
-fn spawn_svcd(system: @Job) -> Result<i32, Errno>
+# What the svcd of the system's services is lent, whatever the mode: a look at
+# `remote` too, where sshd runs.
+fn system_sources(remote: @Option<Job>) -> Vec<Loan>
+    var sources: Vec<Loan> = service_sources()
+    match *remote
+        Some(job) => sources.push(remote_look(@job))
+        None => pass
+    sources
+
+fn spawn_svcd(system: @Job, remote: @Option<Job>) -> Result<i32, Errno>
     let args: [3]StrView = [SVCD_PATH, SERVICES_DIR, CONSOLE_FLAG]
     let names: LentCap = LentCap.narrowed(INIT_SERVICE_HANDLE, SVCD_SERVICE_RIGHTS)?
     var cmd: Command = svcd_command(system, @args, @names)?
-    let _lent: Vec<LentCap> = lend_all(@&cmd, service_sources())?
+    let _lent: Vec<LentCap> = lend_all(@&cmd, system_sources(remote))?
     var child: Child = spawn_logged(@&cmd, SERVICES_DIR, ServicesLog.Console)?
     print("[init] svcd started (pid {child.pid()})\n")
     # Nothing unlocks a volume in this mode: storage is as it will be.
     tell_storage_settled()
     child.wait()
 
-# sshd=on: start sshd's svcd when `mode` keeps the machine up, the image's
-# authorized keys seeded into /home first; a boot that powers off after one
-# program has no use for it.
-pub fn start_sshd_beside(mode: @BootMode)
-    match *mode
-        Shell | Login | Prism | PrismV2 | Services | Unlock =>
-            seed_ssh_keys()
-            let _ = start_svcd_beside(
-                SSHD_DIR, "sshd's svcd", LOGINS_SERVICE_RIGHTS, grant_sources(),
-                ServicesLog.Console)
-        Suite | Prismd | Run => print("[init] sshd=on ignored: this boot powers off\n")
+# Start sshd's svcd, its logins' jobs to be made under `remote`, the image's
+# authorized keys seeded into /home first. Where a svcd runs the system's
+# services, each login may ask it for its own account's.
+pub fn start_sshd_beside(mode: @BootMode, remote: @Job)
+    seed_ssh_keys()
+    let asks: Option<LentCap> = if mode.has_services() then user_services_asker() else None
+    let _ = start_svcd_beside(SvcdBeside {
+        dir: SSHD_DIR, what: "sshd's svcd", name_rights: LOGINS_SERVICE_RIGHTS,
+        sources: sshd_sources(remote), asks: asks, log: ServicesLog.Console,
+    })
+
+# The capability svcd's login service gives each session to ask for its
+# account's own services with. None, logged, when the kernel makes none:
+# sessions then start without it.
+fn user_services_asker() -> Option<LentCap>
+    match LentCap.asking(USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE, ADMIN_USER)
+        Ok(asks) => Some(asks)
+        Err(e) =>
+            print("[init] logins over ssh can't ask for services (errno {e.code()})\n")
+            None
 
 # Seed the homes' authorized_keys from the image (src/ssh_seed.ritz). A home
 # that can't be written is logged and sshd starts anyway: it refuses every key
@@ -649,16 +670,20 @@ pub fn seed_starter_files()
 # on the netd about to go.
 # True when svcd is still to be told that storage has settled: a volume
 # waiting for its key or for setup settles only later.
-pub fn start_services_beside(mode: @BootMode, jobs: @Option<LoginJobs>, log: ServicesLog) -> bool
+pub fn start_services_beside(
+    mode: @BootMode, jobs: @Option<LoginJobs>, remote: @Option<Job>, log: ServicesLog,
+) -> bool
     if not mode.starts_services()
         return false
     let hands_over: bool = kernel_netd_runs()
-    var sources: Vec<Loan> = service_sources()
+    var sources: Vec<Loan> = system_sources(remote)
     match *jobs
         Some(j) => lend_for_users(@&sources, @j)
         None => pass
-    let started: bool = start_svcd_beside(
-        SERVICES_DIR, "the services' svcd", SVCD_SERVICE_RIGHTS, sources, log)
+    let started: bool = start_svcd_beside(SvcdBeside {
+        dir: SERVICES_DIR, what: "the services' svcd", name_rights: SVCD_SERVICE_RIGHTS,
+        sources: sources, asks: None, log: log,
+    })
     if not started
         return false
     let settled: bool = storage_has_settled()
@@ -695,14 +720,20 @@ fn settle_network()
         sleep_ms(LEASE_POLL_MS)
     print("[init] svcd's netd has no lease after {LEASE_WAIT_MS} ms\n")
 
-# A svcd, `what` in its log lines, in a `system` job of its own, supervising
-# the manifests in `dir` beside whatever the mode runs, holding every service
-# name with `name_rights` and lent `sources` too, it and its services writing
-# to `log`. init does not wait for it, and a failure to start it (logged;
-# false) leaves the mode running without it.
-fn start_svcd_beside(
-    dir: StrView, what: StrView, name_rights: u32, sources: Vec<Loan>, log: ServicesLog,
-) -> bool
+# A svcd that runs beside whatever the mode does.
+struct SvcdBeside
+    dir: StrView                # its manifests
+    what: StrView               # its name in init's log lines
+    name_rights: u32            # what it holds every service name with
+    sources: Vec<Loan>
+    asks: Option<LentCap>       # what its login service's sessions ask for services with
+    log: ServicesLog            # where it and its services write
+
+# Start `plan`'s svcd in a `system` job of its own. init does not wait for
+# it, and a failure to start it (logged; false) leaves the mode running
+# without it.
+fn start_svcd_beside(plan: SvcdBeside) -> bool
+    let what: StrView = plan.what
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let system: Job = match root.create_child()
         Ok(j) => j
@@ -711,11 +742,11 @@ fn start_svcd_beside(
             return false
     var args: Vec<StrView> = vec_new<StrView>()
     args.push(SVCD_PATH)
-    args.push(dir)
-    match log
+    args.push(plan.dir)
+    match plan.log
         Console => args.push(CONSOLE_FLAG)
         File => pass
-    let names: LentCap = match LentCap.narrowed(INIT_SERVICE_HANDLE, name_rights)
+    let names: LentCap = match LentCap.narrowed(INIT_SERVICE_HANDLE, plan.name_rights)
         Ok(n) => n
         Err(e) =>
             print("[init] no service names for {what} (errno {e.code()})\n")
@@ -725,12 +756,20 @@ fn start_svcd_beside(
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
             return false
-    let _lent: Vec<LentCap> = match lend_all(@&cmd, sources)
+    let _lent: Vec<LentCap> = match lend_all(@&cmd, plan.sources)
         Ok(held) => held
         Err(e) =>
             print("[init] {what} did not start (errno {e.code()})\n")
             return false
-    match spawn_logged(@&cmd, dir, log)
+    match @plan.asks
+        Some(asks) =>
+            match asks.seed_into(@&cmd)
+                Ok(_) => pass
+                Err(e) =>
+                    print("[init] {what} did not start (errno {e.code()})\n")
+                    return false
+        None => pass
+    match spawn_logged(@&cmd, plan.dir, plan.log)
         Ok(child) =>
             print("[init] {what} started (pid {child.pid()})\n")
             true

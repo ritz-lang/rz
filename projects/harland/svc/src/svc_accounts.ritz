@@ -1,6 +1,7 @@
 # svc_accounts: the accounts svcd was told of, and whose session each job is
 # (docs/SUPERVISOR.md 22.2). Whoever starts sessions says so, in notices
-# (authd lib/session_notice.ritz); a request never does.
+# (authd lib/session_notice.ritz); a request never does. Where a session's job
+# is made tells a login here from one over ssh, which brings no home key.
 #
 # Pure: test/test_svc_accounts.ritz runs it on the host.
 
@@ -10,9 +11,18 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import lib.session_notice { SessionAccount }
 
+# Where a session's job is made.
+pub enum Place
+    Here                        # under `users`, by authd: at the console or a display
+    Remote                      # under `remote`, by sshd
+
+pub struct Session
+    job: u64
+    place: Place
+
 pub struct Member
     who: SessionAccount
-    sessions: Vec<u64>          # the job of each session of it there is
+    sessions: Vec<Session>
     unlocked: bool              # the kernel holds its home key for its services' job
     greeted: bool               # its first login since boot has started what is enabled
 
@@ -32,25 +42,24 @@ impl Accounts
                 self.members[i].who = who
                 return i
         self.members.push(Member {
-            who: who, sessions: vec_new<u64>(), unlocked: false, greeted: false,
+            who: who, sessions: vec_new<Session>(), unlocked: false, greeted: false,
         })
         self.members.len() - 1
 
-    # The job `job` is a session of `who`, and of no one else: the account's
-    # index.
-    pub fn started(self: @&Accounts, job: u64, who: SessionAccount) -> i64
-        let _ = self.ended(job)
+    # `session` is one of `who`, and of no one else: the account's index.
+    pub fn started(self: @&Accounts, session: Session, who: SessionAccount) -> i64
+        let _ = self.ended(session.job)
         let at: i64 = self.known(who)
-        self.members[at].sessions.push(job)
+        self.members[at].sessions.push(session)
         at
 
     # The session `job` is over: the index of its account, None for a job
     # that was no session.
     pub fn ended(self: @&Accounts, job: u64) -> Option<i64>
         let at: i64 = self.of_session(job)?
-        let sessions: @&Vec<u64> = @&self.members[at].sessions
+        let sessions: @&Vec<Session> = @&self.members[at].sessions
         for i in 0..sessions.len()
-            if sessions[i] == job
+            if sessions[i].job == job
                 sessions.remove_at(i)
                 return Some(at)
         None
@@ -58,30 +67,49 @@ impl Accounts
     # The account whose session the job `job` is.
     pub fn of_session(self: @Accounts, job: u64) -> Option<i64>
         for i in 0..self.members.len()
-            let sessions: @Vec<u64> = @self.members[i].sessions
+            let sessions: @Vec<Session> = @self.members[i].sessions
             for s in 0..sessions.len()
-                if sessions[s] == job
+                if sessions[s].job == job
                     return Some(i)
         None
 
-    pub fn is_logged_in(self: @Accounts, at: i64) -> bool
-        self.members[at].sessions.len() > 0
+    # The account the session `job` may bring the home key of: None for a
+    # login over ssh, as for a job that is no session.
+    pub fn keyed(self: @Accounts, job: u64) -> Option<i64>
+        for i in 0..self.members.len()
+            let sessions: @Vec<Session> = @self.members[i].sessions
+            for s in 0..sessions.len()
+                if sessions[s].job == job and sessions[s].place == Place.Here
+                    return Some(i)
+        None
+
+    # Whether the home of account `at` stays open for its services: while it
+    # is logged in here. A login over ssh keeps none open.
+    pub fn holds_home(self: @Accounts, at: i64) -> bool
+        let sessions: @Vec<Session> = @self.members[at].sessions
+        for s in 0..sessions.len()
+            if sessions[s].place == Place.Here
+                return true
+        false
 
 # The jobs sessions run in, which the kernel answers for.
 pub trait SessionJobs
-    # Ok for a job there is; Err(Srch) or Err(NoEnt) for one that has ended.
-    fn look(self: @Self, job: u64) -> Result<(), Errno>
+    # Ok when its job is where it was made; Err(Srch) or Err(NoEnt) for one
+    # that has ended.
+    fn look(self: @Self, session: Session) -> Result<(), Errno>
 
 # Forget each session of account `at` whose job has ended: one that did while
-# no authd ran is never said to be over. A job that may still be there is
-# kept.
+# what started it was down is never said to be over. A job that may still be
+# there is kept.
 pub fn forget_ended<J: SessionJobs>(accounts: @&Accounts, at: i64, jobs: @J)
-    let sessions: Vec<u64> = accounts.members[at].sessions.clone()
+    var sessions: Vec<Session> = vec_new<Session>()
+    for i in 0..accounts.members[at].sessions.len()
+        sessions.push(accounts.members[at].sessions[i])
     for i in 0..sessions.len()
         match jobs.look(sessions[i])
             Ok(_) => pass
             Err(e) =>
                 match e
                     Srch | NoEnt =>
-                        let _ = accounts.ended(sessions[i])
+                        let _ = accounts.ended(sessions[i].job)
                     _ => pass

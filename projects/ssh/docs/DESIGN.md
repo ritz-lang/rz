@@ -193,7 +193,13 @@ and tested the same way: the tree's own client logs in to it through memory
   64 bytes, a command at 16 KiB and a dimension at 4096.
 - **Exit**: `exit(status)` sends `exit-status`, EOF and CLOSE once the
   output the client's window held back has gone.
-
+- **A login has a job of its own** (`src/sshd_jobs.ritz`), made once its user
+  has authenticated. svcd is told whose session it is before the program
+  starts, and that it is over once the job has ended. Every way out of a
+  connection ends the job, and with it whatever the login left running:
+  nothing started over ssh outlives its connection. A client that vanishes
+  without closing its TCP connection is noticed by netd's keepalive, within
+  two minutes.
 - **A forwarded agent is sshd's, not the session's.** sshd takes
   `auth-agent-req@openssh.com` and tells the session nothing of it. It opens
   an agent channel only to have a key of `/var/lib/sshd/elevate_keys` approve

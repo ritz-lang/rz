@@ -436,6 +436,12 @@ waiting for approval…
 - **What may be asked for.** The `Service` kind, and `Password`, below. A request
   with a task (§3.4) is refused `scope-unsupported`: only prism-session can
   have `updated` describe it, so an update is approved on a display.
+  A service's pending install is asked for as on a display:
+  `svc install web.toml --binary web` proposes it, with no signature, and
+  `sudo --service web -- svc install --approve web` has one sign for it. The
+  login holds only the right to ask for its own account's services and
+  installs; svcd knows whose it is because sshd, which authenticated the user,
+  says so (SUPERVISOR.md §22.2).
 - **For how long.** As in §7.2: until `sudo` exits, or `--for` up to 15
   minutes. A request the agent was asked about and that failed holds the
   session's next one off for 5 s (`TooSoon`). Approving takes at most a

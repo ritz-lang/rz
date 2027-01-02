@@ -10,6 +10,7 @@ which QEMU's user network gives the guest as 10.0.2.2. Nothing outlives
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import secrets
@@ -22,7 +23,8 @@ from pathlib import Path
 
 from deckard_session import AUTH_SECRET_ENV, AUTH_USER, git
 from session_guest import free_port
-from ssh_elevation_session import MANIFEST, SERVICE
+from ssh_elevation_session import INSTALLED, MANIFEST, SERVICE, SHARED
+from ssh_logins_session import LONERS, loner_manifest
 
 TOOLS = Path(__file__).resolve().parent
 PROJECTS = TOOLS.parents[1]
@@ -34,9 +36,12 @@ HOST_ADDRESS = "10.0.2.2"
 DEFAULT_ANSWER = HOST_ADDRESS
 CORP_ANSWER = "192.0.2.2"
 SLIRP = "user,id=net0"
-# The account the console and ssh log in to, its name also its password. One
-# account: adduser makes only a store's first without an administrator.
+STORAGE_BYTES = 256 << 20
+# The accounts ssh logs in to, and the administrator who makes them: each
+# one's name is also its password.
 ACCOUNT = "harland"
+SECOND = "jimmy"
+ADMIN = "operator"
 
 DNS_READY = r"^fixture: listening on 127\.0\.0\.1:(\d+),"
 DNS_ON_V6 = "fixture: also on [::1]:{port} over UDP"
@@ -87,13 +92,16 @@ class ServerLog:
 
 
 class Host:
-    """One boot's fixtures. `timeout` caps each server's start."""
+    """One boot's fixtures. `bin_dir` holds the image's programs; `timeout`
+    caps each server's start."""
 
-    def __init__(self, work: Path, timeout: float):
+    def __init__(self, work: Path, bin_dir: Path, timeout: float):
         self.work = work
+        self.bin_dir = bin_dir
         self.timeout = timeout
         self.image: list[str] = []
         self.netdev = SLIRP
+        self.disks: list[str] = []      # QEMU's arguments for more disks
         self.procs: list[subprocess.Popen] = []
 
     def server(self, name: str, argv: list, ready: str, cwd: Path | None = None
@@ -318,24 +326,25 @@ def git_ssh(h: Host) -> None:
     known = h.work / "known_hosts"
     known.write_text(f"[{HOST_ADDRESS}]:{h.git_ssh_port} {kind} {key}\n")
     h.add_file(Path(m[2]), "/keys/id_ed25519")
-    h.add_file(known, "/home/guest/.ssh/known_hosts")
+    h.add_file(known, "/etc/skel/guest/.ssh/known_hosts")
 
 
 def account(h: Host) -> None:
-    """The account, and two keys: `good`, which it authorizes, and `bad`,
-    which nobody does."""
+    """The accounts, and three keys: `good`, which ACCOUNT authorizes,
+    `second`, which SECOND does, and `bad`, which nobody does."""
     adduser = built(PROJECTS / "authd/build/debug/adduser")
-    store, home = h.work / "authd", h.work / "home"
-    keys = home / ACCOUNT / ".ssh"
+    store = h.work / "authd"
     store.mkdir()
-    keys.mkdir(parents=True)
-    h.run([adduser, "--store", store, ACCOUNT], stdin=f"{ACCOUNT}\n")
-    h.good_key, h.bad_key = h.work / "good", h.work / "bad"
-    for key in (h.good_key, h.bad_key):
+    h.run([adduser, "--store", store, "--admin", ADMIN], stdin=f"{ADMIN}\n")
+    for name in (ACCOUNT, SECOND):
+        h.run([adduser, "--store", store, "--as", ADMIN, name], stdin=f"{name}\n{ADMIN}\n")
+    h.good_key, h.second_key, h.bad_key = (h.work / name for name in ("good", "second", "bad"))
+    for key in (h.good_key, h.second_key, h.bad_key):
         h.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", key.name, "-f", key])
-    (keys / "authorized_keys").write_bytes(h.good_key.with_suffix(".pub").read_bytes())
     h.add_dir(store, "/etc/authd")
-    h.add_dir(home, "/home")
+    # init copies it into the home, which a storage disk would hide.
+    for key, name in ((h.good_key, ACCOUNT), (h.second_key, SECOND)):
+        h.add_file(key.with_suffix(".pub"), f"/etc/sshd/authorized_keys/{name}")
 
 
 def beacon(h: Host) -> None:
@@ -343,6 +352,45 @@ def beacon(h: Host) -> None:
     manifest = h.work / f"{SERVICE}.toml"
     manifest.write_text(MANIFEST)
     h.add_file(manifest, f"/etc/services/{SERVICE}.toml")
+
+
+def loners(h: Host) -> None:
+    """Services that ask svcd for what only a login may."""
+    for name in LONERS:
+        manifest = h.work / f"{name}.toml"
+        manifest.write_text(loner_manifest(name))
+        h.add_file(manifest, f"/etc/services/{name}.toml")
+
+
+def storage(h: Host) -> None:
+    """A blank disk, which the boot makes its pool: /var and /home are kept."""
+    disk = h.work / "storage.img"
+    with open(disk, "wb") as f:
+        f.truncate(STORAGE_BYTES)
+    h.disks += ["-drive", f"file={disk},format=raw,if=none,id=storage",
+                "-device", "virtio-blk-pci,drive=storage,disable-legacy=on"]
+
+
+def installable(h: Host) -> None:
+    """In SHARED, a system service for a session to install: INSTALLED, a
+    copy of sleep, signed by a development chain the image trusts."""
+    manifest = PROJECTS / f"harland/svc/test/fixtures/services_install/{INSTALLED}.toml"
+    binary = built(h.bin_dir / "sleep.elf")
+    keys, index, signed = h.work / "keys", h.work / f"{INSTALLED}.index", h.work / f"{INSTALLED}.sig"
+    pkgkeys = [sys.executable, TOOLS / "pkgkeys.py"]
+    h.run([*pkgkeys, "dev-root", "--dir", keys])
+    index.write_text(f'service = "{INSTALLED}"\nsha256 = "{_sha256(binary)}"\n'
+                     f'manifest = "{_sha256(manifest)}"\n')
+    h.run([*pkgkeys, "sign-index", "--cert", keys / "release.cert",
+           "--signer", f"file:{keys / 'release.key'}", "--index", index, "--out", signed])
+    h.image += ["--dev-keys", str(keys)]
+    for src, name in ((manifest, f"{INSTALLED}.toml"), (binary, INSTALLED),
+                      (signed, f"{INSTALLED}.sig")):
+        h.add_file(src, f"{SHARED}/{name}")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def link_inputs(h: Host) -> None:

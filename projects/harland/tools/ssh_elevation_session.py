@@ -4,7 +4,7 @@ prism's docs/ELEVATION.md, "Over ssh").
 
 The boot runs /bin/sshd (init's `sshd=on`) and SERVICE, a service that only
 waits. `key` logs in to the account and is in the host's agent; `other` is a
-key nobody allows. What the client forwards is a Relay before that agent,
+key nobody allows; `second` is another account and the key it logs in with. What the client forwards is a Relay before that agent,
 which records each request and can change what is to be signed.
 
   no key on the elevate list        refused: key-not-allowed
@@ -14,6 +14,12 @@ which records each request and can change what is to be signed.
   no forwarded agent                refused: no-agent, no fall back
   a signature over something else   refused, and svcd mints nothing
   a grant for one service           says nothing of another
+  `svc install` of a signed service is pending with what it asks for;
+                                    `sudo --service web -- svc install
+                                    --approve web` installs it, for one
+                                    signature; then it is enabled and runs
+  another account meanwhile         sees nothing of that proposal and can't
+                                    approve it, by itself or by its own key
   the session                       is told of no agent, and asking for
                                     nothing sends the agent nothing
 
@@ -42,6 +48,10 @@ exec = "/test/order_probe"
 args = ["hold"]
 restart = "never"
 '''
+# The system service a session installs (session_fixtures.installable), and
+# where the image has its manifest, binary and signature.
+INSTALLED = "web"
+SHARED = "/share"
 ELEVATE_KEYS = "/var/lib/sshd/elevate_keys"
 LISTENING = b"sshd: listening on port 22"
 SSH_WAIT = 120.0
@@ -141,12 +151,13 @@ def _fingerprint(key: Path) -> str:
     return listed.stdout.split()[1]
 
 
-def elevation_checks(guest: Guest, port: int, account: str, key: Path, other: Path) -> None:
+def elevation_checks(guest: Guest, port: int, account: str, key: Path, other: Path,
+                     second: tuple[str, Path]) -> None:
     guest.wait_for(LISTENING, "sshd did not listen")
     guest.settle()
     start = len(guest.con.seen)
-    with _agent_with(key) as relay:
-        _play(guest, relay, port, account, key, other)
+    with _agent_with(key) as relay, _agent_with(second[1]) as seconds:
+        _play(guest, relay, port, account, key, other, (*second, seconds))
     guest.settle()
     console = guest.con.seen[start:].decode(errors="replace")
     for line in (f"elevation granted user={account}", f"service={SERVICE}: {_fingerprint(key)}",
@@ -155,8 +166,13 @@ def elevation_checks(guest: Guest, port: int, account: str, key: Path, other: Pa
         guest.verdict(line in console, f"the console says `{line}`", console[-3000:])
 
 
-def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other: Path) -> None:
+def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other: Path,
+          second: tuple[str, Path, Relay]) -> None:
     def ssh(command: str, forward: bool = True) -> subprocess.CompletedProcess[str]:
+        return login(command, account, key, relay, forward)
+
+    def login(command: str, user: str, key: Path, relay: Relay,
+              forward: bool = True) -> subprocess.CompletedProcess[str]:
         relay.asked.clear()
         return guest.host(
             ["env", f"SSH_AUTH_SOCK={relay.agent}", "ssh", "-F", "/dev/null",
@@ -165,7 +181,7 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
              # The login has the agent itself, so the relay hears only sshd.
              "-o", "IdentitiesOnly=yes",
              "-o", f"ForwardAgent={relay.path if forward else 'no'}",
-             "-p", str(port), "-i", str(key), f"{account}@127.0.0.1", command], SSH_WAIT)
+             "-p", str(port), "-i", str(key), f"{user}@127.0.0.1", command], SSH_WAIT)
 
     def said(r: subprocess.CompletedProcess[str]) -> str:
         return (f"exit {r.returncode}, stdout {r.stdout[-400:]!r}, stderr {r.stderr[-400:]!r}, "
@@ -181,7 +197,7 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
     stop = f"sudo --service {SERVICE} -- svc stop {SERVICE}"
 
     r = ssh(f"svc stop {SERVICE}")
-    guest.verdict(r.returncode == 1 and "svc: refused: no right to connect" in r.stdout,
+    guest.verdict(r.returncode == 1 and f"no control right on {SERVICE}" in r.stdout,
                   "a login without `sudo` can't stop a system service", said(r))
 
     allow(other)
@@ -223,3 +239,33 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
     r = ssh(f"sudo --service {SERVICE} -- svc stop netd")
     guest.verdict(r.returncode == 1 and "no control right on netd" in r.stdout,
                   "a grant for one service is none for another", said(r))
+
+    r = ssh(f"cp {SHARED}/{INSTALLED} {SHARED}/{INSTALLED}.toml {SHARED}/{INSTALLED}.sig . && "
+            f"svc install {INSTALLED}.toml --binary {INSTALLED}")
+    guest.verdict(r.returncode == 0 and "namespace /: read list" in r.stdout
+                  and f"passed: {INSTALLED} is pending: sudo --service {INSTALLED}" in r.stdout,
+                  "a login proposes a signed system service, and is told what it asks for", said(r))
+    guest.verdict(not relay.asked, "a proposal needs no signature", said(r))
+
+    approve = f"svc install --approve {INSTALLED}"
+    elevated = f"sudo --service {INSTALLED} -- "
+    for asked, what in ((f"svc status {INSTALLED}", "read"), (approve, "approve"),
+                        (elevated + approve, "elevate to approve")):
+        r = login(asked, *second)
+        guest.verdict(r.returncode == 1 and "refused: " in r.stdout
+                      and "namespace" not in r.stdout,
+                      f"another account can't {what} what is pending", said(r))
+    r = login("svc list", *second)
+    guest.verdict(INSTALLED not in r.stdout, "nor is it told of it", said(r))
+
+    r = ssh(approve)
+    guest.verdict(r.returncode == 1 and "refused: " in r.stdout,
+                  "its proposer can't approve it without `sudo`", said(r))
+    refused(ssh(elevated + approve, forward=False), "no-agent", "nor without an agent")
+    r = ssh(elevated + approve)
+    guest.verdict(r.returncode == 0 and f"{INSTALLED} is installed" in r.stdout,
+                  "the allowed key's signature approves the install", said(r))
+    guest.verdict(relay.asked.count(SIGN_REQUEST) == 1, "for one signature of its own", said(r))
+    r = ssh(f"{elevated}svc enable --now {INSTALLED} && {elevated}svc status {INSTALLED}")
+    guest.verdict(r.returncode == 0 and 'state = "ready"' in r.stdout,
+                  "and the installed service is enabled and runs", said(r))

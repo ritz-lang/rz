@@ -68,6 +68,7 @@ import resolve_session  # noqa: E402
 import session_fixtures as fixtures  # noqa: E402
 import shell_session  # noqa: E402
 import ssh_elevation_session  # noqa: E402
+import ssh_logins_session  # noqa: E402
 import sshd_session  # noqa: E402
 from session_fixtures import CORP_ANSWER, DEFAULT_ANSWER, Host  # noqa: E402
 from session_guest import BootFailed, Guest, NoPrompt, QemuMissing, free_port  # noqa: E402
@@ -266,7 +267,12 @@ def play_sshd(guest: Guest, host: Host) -> None:
 
 def play_ssh_elevation(guest: Guest, host: Host) -> None:
     ssh_elevation_session.elevation_checks(guest, _sshd_port(guest), fixtures.ACCOUNT,
-                                           host.good_key, host.bad_key)
+                                           host.good_key, host.bad_key,
+                                           (fixtures.SECOND, host.second_key))
+
+
+def play_ssh_logins(guest: Guest, host: Host) -> None:
+    ssh_logins_session.logins_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key)
 
 
 def play_ritz1(guest: Guest, _host: Host) -> None:
@@ -345,7 +351,10 @@ SUITES: dict[str, Suite] = {
         Test("grab", play_grab, (fixtures.grab,)),
         Test("rperf", play_rperf),
         Test("sshd", play_sshd, (fixtures.dns, fixtures.account)),
-        Test("ssh-elevation", play_ssh_elevation, (fixtures.account, fixtures.beacon)),
+        Test("ssh-elevation", play_ssh_elevation,
+             (fixtures.account, fixtures.beacon, fixtures.storage, fixtures.installable)),
+        Test("ssh-logins", play_ssh_logins,
+             (fixtures.account, fixtures.storage, fixtures.installable, fixtures.loners)),
         Test("deckard", play_deckard, (fixtures.dns, fixtures.git_http)),
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),
@@ -427,7 +436,8 @@ def machine(image: Image, suite: Suite, host: Host) -> list[str]:
         shutil.copyfile(image.ovmf_vars, work / "vars.fd")
         argv += ["-drive", f"if=pflash,format=raw,file={work}/vars.fd"]
     return [*argv, "-drive", f"format=raw,file=fat:rw:{work}/esp", "-device", disk,
-            "-drive", f"file={work}/initramfs.qcow2,format=qcow2,if=none,id=initramfs", *net]
+            "-drive", f"file={work}/initramfs.qcow2,format=qcow2,if=none,id=initramfs", *host.disks,
+            *net]
 
 
 def stage(image: Image, suite: Suite, host: Host) -> None:
@@ -548,7 +558,7 @@ def boot_and_play(image: Image, name: str, tests: Sequence[Test], work: Path, se
                   timeout: float) -> boot_suite.BootLog:
     """Boot the machine of suite `name` with the fixtures `tests` use, and
     play them."""
-    suite, log, host = SUITES[name], Transcript(), Host(work, timeout)
+    suite, log, host = SUITES[name], Transcript(), Host(work, image.bin_dir, timeout)
     guest = None
     try:
         for start in dict.fromkeys(f for t in tests for f in t.uses):

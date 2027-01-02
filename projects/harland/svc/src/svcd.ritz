@@ -3,16 +3,17 @@
 # init starts svcd in the `system` job, seeded with that job (every right)
 # and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, PAGER, SERVICE
 # on netd and SERVICE for any name, and nothing else. The svcd of the
-# system's services is lent DATASET too, and the svcd sshd runs under the
-# source of every account grant, for a manifest with `logins = true`. The
-# svcd authd runs under is lent the GPU and AUDIO besides, `users`, the job
-# sessions are made under, on a display the job its seat runs in, and where
-# users have services of their own what authd gives each session to reach
-# them. The system's is lent `services`, the job those run under. svcd
-# reads every manifest in /etc/services, or in the directory its one
-# argument names (src/svc_manifest.ritz), and starts each service in a job
-# of its own under `system`, with exactly the capabilities its manifest
-# lists, each narrowed to the manifest's rights.
+# system's services is lent DATASET too. The svcds authd and sshd run under
+# are lent the source of every account grant, for a manifest with
+# `logins = true`, the job their logins' jobs are made under, `users` and
+# `remote`, and where users have services of their own what gives each login
+# a way to them. authd's is lent the GPU and AUDIO besides, and on a display
+# the job its seat runs in. The system's is lent a look at both jobs, and
+# `services`, the job users' services run under. svcd reads every manifest
+# in /etc/services, or in the directory its one argument names
+# (src/svc_manifest.ritz), and starts each service in a job of its own under
+# `system`, with exactly the capabilities its manifest lists, each narrowed
+# to the manifest's rights.
 # When a service exits, svcd ends its job, so no helper outlives it, and
 # restarts it under its manifest's policy after a backoff
 # (src/svc_restart.ritz), with the same capabilities in a fresh job.
@@ -215,7 +216,7 @@ import lib.scratch { scratch_make, scratch_path, scratch_remove }
 import lib.session_notice { Notice, SessionAccount, services_job_body }
 import lib.svcd_line { USER_SERVICES_RIGHTS, user_services_seed }
 import lib.view { Mount, hide_shipped }
-import svc_accounts { Accounts, SessionJobs, accounts_new, forget_ended }
+import svc_accounts { Accounts, Place, Session, SessionJobs, accounts_new, forget_ended }
 import svc_records { NoRecord, Records }
 import svc_user_caps { CutFrom, SessionReach }
 import svc_user_check {
@@ -230,8 +231,8 @@ import svcd_binary {
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants {
-    CONSOLE_RIGHTS, LoginJob, SEAT_JOB_RIGHTS, SERVICES_JOB_RIGHTS, SESSION_DEVICES, SessionCap,
-    SessionDevice, USERS_RIGHTS, login_job_seed, session_cap, source_rights,
+    CONSOLE_RIGHTS, LoginJob, REMOTE_RIGHTS, SEAT_JOB_RIGHTS, SERVICES_JOB_RIGHTS, SESSION_DEVICES,
+    SessionCap, SessionDevice, USERS_RIGHTS, login_job_seed, session_cap, source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin {
@@ -264,14 +265,19 @@ const EXIT_LOST: i32 = -1
 # How often svcd looks at the page of a service for its Ready or its Drained.
 const PAGE_POLL_MS: i64 = 20
 
+# What a caller whose home key no login has brought since it was locked is
+# told of its own services.
+const HOME_SHUT: StrView = "the home is locked: a login at the machine opens it, one over ssh can't"
+
 # What svcd can give: the job it makes service jobs under, and the one
 # handle of each kind a manifest may grant.
 struct Holdings
     system: Job
     users: Option<CapHandle>    # the job login sessions run under: lent by init, held by init
+    remote: Option<CapHandle>   # the job logins over ssh run under, likewise
     seat: Option<CapHandle>     # the job a display's seat runs in, lent on a display alone
     services: Option<CapHandle> # the job users' own services run under, lent where svcd runs them
-    user_services: Option<CapHandle>    # asks for a caller's own services, for authd to pass on
+    user_services: Option<CapHandle>    # asks for a caller's own services, for logins to pass on
     console: Option<CapHandle>  # holding the text console, lent where users log in there
     namespace: Option<CapHandle>
     channel: Option<CapHandle>
@@ -316,6 +322,7 @@ enum SeedKind
     Logins(Grant)               # what an account may be granted (`logins = true`)
     Device(SessionDevice)       # what every session may have (`logins = true`)
     Users                       # the job sessions are made under (`logins = true`)
+    Remote                      # the job logins over ssh are made under (`logins = true`)
     Seat                        # the job a display's seat runs in (`logins = true`)
     Console                     # holding the text console (`logins = true`)
     ServicesJob                 # the job users' own services run under (`logins = true`)
@@ -328,6 +335,7 @@ impl SeedKind
             Logins(grant) => grant.word()
             Device(device) => device.word()
             Users => "users"
+            Remote => "remote"
             Seat => "seat job"
             Console => "console"
             ServicesJob => "services job"
@@ -1184,13 +1192,13 @@ impl Seed
                     Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
             Device(_) => self.source.narrow(rights)
-            Users | Seat | Console | ServicesJob | UserServices => self.source.narrow(rights)
+            Users | Remote | Seat => self.source.narrow(rights)
+            Console | ServicesJob | UserServices => self.source.narrow(rights)
 
 # The manifest's caps, each matched to the handle svcd gives it from, then
 # for a service that starts logins what its LoginService is lent: the
-# source of every account grant, and for authd every session device,
-# `users` and, when svcd holds it, the seat's job, in that order, by which
-# the service tells the two jobs apart:
+# source of every account grant, and the jobs and devices its policy names,
+# each job told from the others by its rights (LoginJob.of_rights):
 # NotHeld for a kind svcd holds none of, before anything is made.
 fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
     var seeds: Vec<Seed> = vec_new<Seed>()
@@ -1223,6 +1231,11 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             Some(source) =>
                 seeds.push(Seed { kind: SeedKind.Users, source: source, rights: USERS_RIGHTS })
             None => return Err(StartError.NotHeld(SeedKind.Users))
+    if service.lends_remote()
+        match holdings.remote
+            Some(source) =>
+                seeds.push(Seed { kind: SeedKind.Remote, source: source, rights: REMOTE_RIGHTS })
+            None => return Err(StartError.NotHeld(SeedKind.Remote))
     if service.lends_seat_job()
         match holdings.seat
             Some(source) =>
@@ -1233,12 +1246,13 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             Some(source) =>
                 seeds.push(Seed { kind: SeedKind.Console, source: source, rights: CONSOLE_RIGHTS })
             None => pass
-    if service.lends_user_services()
+    if service.lends_services_job()
         match holdings.services
             Some(source) =>
                 let rights: u32 = SERVICES_JOB_RIGHTS
                 seeds.push(Seed { kind: SeedKind.ServicesJob, source: source, rights: rights })
             None => pass
+    if service.lends_user_services()
         match holdings.user_services
             Some(source) =>
                 let rights: u32 = USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE
@@ -3724,16 +3738,30 @@ impl Service
                     _ => pass
             _ => pass
 
-# The job login sessions run under, if svcd was lent it.
-struct UsersJob
+# The jobs login sessions run under, those svcd was lent.
+struct LoginJobs
     users: Option<CapHandle>
+    remote: Option<CapHandle>
 
-impl SessionJobs for UsersJob
-    fn look(self: @UsersJob, job: u64) -> Result<(), Errno>
-        let users: CapHandle = match self.users
+impl LoginJobs
+    # Where the job `job` is made, which is what says whose it is: None for
+    # one under neither, as no session's is.
+    fn session(self: @LoginJobs, job: u64) -> Option<Session>
+        let local = Session { job: job, place: Place.Here }
+        if self.look(local).is_ok()
+            return Some(local)
+        let over_ssh = Session { job: job, place: Place.Remote }
+        if self.look(over_ssh).is_ok() then Some(over_ssh) else None
+
+impl SessionJobs for LoginJobs
+    fn look(self: @LoginJobs, session: Session) -> Result<(), Errno>
+        let lent: Option<CapHandle> = match session.place
+            Here => self.users
+            Remote => self.remote
+        let parent: CapHandle = match lent
             Some(h) => h
             None => return Err(Errno.NoDev)
-        let opened: Job = Job.from_handle(users).open_child(job)?
+        let opened: Job = Job.from_handle(parent).open_child(session.job)?
         let _ = opened.handle().close()
         Ok(())
 
@@ -3806,19 +3834,25 @@ impl Users
                 self.hear_account(who, now_ms)
                 answer(@caller, Outcome.Passed, "account known")
 
-    # Whether `job` is a job made directly under `users`, as a session's is.
-    fn is_session_job(self: @Users, job: u64) -> bool
-        self.session_jobs().look(job).is_ok()
+    fn login_jobs(self: @Users) -> LoginJobs
+        LoginJobs { users: self.holdings.users, remote: self.holdings.remote }
 
-    fn session_jobs(self: @Users) -> UsersJob
-        UsersJob { users: self.holdings.users }
-
+    # A login over ssh is told no services job: it has no home key to have
+    # held for one.
     fn hear_started(self: @&Users, job: u64, who: SessionAccount, caller: CapHandle)
-        if not self.is_session_job(job)
-            answer(@caller, Outcome.Refused, "the job is no session's")
-            return
-        let account: i64 = self.accounts.started(job, who)
+        let jobs: LoginJobs = self.login_jobs()
+        let session: Session = match jobs.session(job)
+            Some(s) => s
+            None =>
+                answer(@caller, Outcome.Refused, "the job is no session's")
+                return
+        let account: i64 = self.accounts.started(session, who)
+        forget_ended(@&self.accounts, account, @jobs)
         self.learn(account)
+        if session.place == Place.Remote
+            print("[svcd] job {job} is a session of {self.who(account).name.as_view()}, over ssh\n")
+            answer(@caller, Outcome.Passed, "session known")
+            return
         let services: Result<u64, Errno> = match self.made_set(account, UserStart.Login)
             Ok(s) => self.sets[s].job.id()
             Err(e) => Err(e)
@@ -3834,10 +3868,10 @@ impl Users
     # The home key is held for the services of session `job`'s account: read
     # them, and at its first login since boot start those that are enabled.
     fn hear_held(self: @&Users, job: u64, caller: CapHandle, now_ms: i64)
-        let account: i64 = match self.accounts.of_session(job)
+        let account: i64 = match self.accounts.keyed(job)
             Some(at) => at
             None =>
-                answer(@caller, Outcome.Refused, "the job is no session's")
+                answer(@caller, Outcome.Refused, "the job is no session's that brings a home key")
                 return
         let s: i64 = match self.set_of(account, UserStart.Login)
             Some(i) => i
@@ -3862,7 +3896,7 @@ impl Users
     # not have any more.
     fn hear_account(self: @&Users, who: SessionAccount, now_ms: i64)
         let account: i64 = self.accounts.known(who)
-        let jobs: UsersJob = self.session_jobs()
+        let jobs: LoginJobs = self.login_jobs()
         forget_ended(@&self.accounts, account, @jobs)
         self.learn(account)
         let is_new: bool = self.set_of(account, UserStart.Boot).is_none()
@@ -3916,9 +3950,7 @@ impl Users
         match self.account_of(pid)
             Some(at) =>
                 if not self.accounts.members[at].unlocked
-                    answer(
-                        @caller, Outcome.Refused, "the home is not open to the account's services",
-                    )
+                    answer(@caller, Outcome.Refused, HOME_SHUT)
                 else if self.asks.len() >= USER_ASKS_MAX
                     answer(@caller, Outcome.Refused, "svcd has too many callers: ask again")
                 else
@@ -3965,14 +3997,15 @@ impl Users
             due = earliest(due, self.sets[i].sup.due_ms(now_ms))
         due
 
-    # End the job of each account that is not logged in and has no service
-    # running in it: the kernel then wipes the home key held for it.
+    # End the job of each account that no login here holds the home of and that
+    # has no service running in it: the kernel then wipes the home key held
+    # for it.
     fn end_idle(self: @&Users)
         var i: i64 = 0
         while i < self.sets.len()
             let account: i64 = self.sets[i].account
             let is_over: bool = self.sets[i].from == UserStart.Login and
-                not self.accounts.is_logged_in(account) and not self.sets[i].is_busy()
+                not self.accounts.holds_home(account) and not self.sets[i].is_busy()
             if not is_over
                 i += 1
                 continue
@@ -4245,6 +4278,7 @@ pub fn main(args: Span<StrView>) -> i32
     let holdings: Holdings = Holdings {
         system: Job.from_handle(system),
         users: login_job_seed(LoginJob.Users, LOGIN_JOB_SEEDS),
+        remote: login_job_seed(LoginJob.Remote, LOGIN_JOB_SEEDS),
         seat: login_job_seed(LoginJob.Seat, LOGIN_JOB_SEEDS),
         services: login_job_seed(LoginJob.Services, LOGIN_JOB_SEEDS),
         user_services: user_services_seed(),

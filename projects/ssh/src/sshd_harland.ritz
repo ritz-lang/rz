@@ -15,6 +15,10 @@
 # The host key is made on the first start and kept at
 # /var/lib/sshd/ssh_host_ed25519_key, which persists where /var does.
 #
+# Each login runs in a job of its own, which svcd is told is its account's
+# session (sshd_jobs.ritz) and which ends with the connection, whichever way
+# that goes.
+#
 # When netd exits, every connection goes with it: sshd drops them, attaches
 # to the netd that replaces it and listens again, without svcd counting a
 # crash of its own.
@@ -36,7 +40,7 @@ import ritzlib.timer { now_millis }
 
 import libnet.blocking { ParkFor, g_exchange, net_attach, park_exchange, reconnect, wake_netd }
 import libnet.error { NetError }
-import libnet.tcp { TcpListener, TcpStream }
+import libnet.tcp { Keepalive, KeepaliveTuning, TcpListener, TcpStream }
 
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.random { random_bytes }
@@ -53,6 +57,7 @@ import ssh.server.userauth { AuthRefusal }
 import sshd_accounts { LoginAccount, StoreAccounts, login_account, store_accounts }
 import sshd_elevation { AgentOrder, Elevations }
 import sshd_elevation_io { Endpoint, SystemElevation, open_endpoint }
+import sshd_jobs { end_left_logins }
 import sshd_session { Login, LoginError, Output, start_session }
 import sshd_startups { Startup, startup_to_drop }
 import sshd_throttle { Throttle, throttle_new }
@@ -72,6 +77,11 @@ const LOGIN_GRACE_MS: i64 = 30_000
 # Connections served at once; of them, at most MAX_STARTUPS may still be
 # logging in (sshd_startups.ritz).
 const MAX_CONNECTIONS: i64 = 8
+# A client silent for KEEPALIVE_IDLE_MS is probed; one that answers none of
+# the probes, for it lost its network or its power, is gone after two minutes.
+const KEEPALIVE_IDLE_MS: u32 = 60_000
+const KEEPALIVE_INTERVAL_MS: u32 = 15_000
+const KEEPALIVE_PROBES: u8 = 4
 # A park lasts at most this long, so a session's output is forwarded within
 # it; every network event ends it sooner.
 const PARK_MS: u64 = 20
@@ -107,6 +117,7 @@ pub fn main(args: Span<StrView>) -> i32
         Err(_) =>
             print("sshd: no network service\n")
             return EXIT_NO_NET
+    end_left_logins()
     var throttle: Throttle = throttle_new()
     loop
         let why: NetError = serve_port(port, key_text.as_view(), @&throttle)
@@ -128,6 +139,16 @@ fn serve_port(port: u16, key_text: StrView, throttle: @&Throttle) -> NetError
         Err(e) => return e
     print("sshd: listening on port {port}\n")
     var slots: Vec<Slot> = vec_new<Slot>()
+    let why: NetError = serve_slots(@listener, @&slots, key_text, throttle)
+    for i in 0..slots.len()
+        slots[i].conn.finish()
+    why
+
+# Serve the connections `listener` takes, in `slots`, until it fails: why it
+# did, with those still open in `slots`.
+fn serve_slots(
+    listener: @TcpListener, slots: @&Vec<Slot>, key_text: StrView, throttle: @&Throttle,
+) -> NetError
     var chunk: [READ_CHUNK]u8
     let buf: [u8] = span_of_bytes<[READ_CHUNK]u8>(@&chunk)
     loop
@@ -137,7 +158,7 @@ fn serve_port(port: u16, key_text: StrView, throttle: @&Throttle) -> NetError
                 Ok(found) =>
                     match found
                         Some(stream) =>
-                            admit(@&slots, stream, key_text, throttle)
+                            admit(slots, stream, key_text, throttle)
                             moved = true
                         None => pass
                 Err(e) => return e
@@ -235,14 +256,29 @@ struct Slot
     server: Server<HarlandRng, StoreAccounts>
     conn: Conn
     started: i64
+    probed: bool                 # netd was asked to probe a silent client
     done: bool
 
 impl Slot
+    # Have netd probe the client while it is silent. Tried again at the next
+    # step while the ring to netd is full.
+    fn probe_when_silent(self: @&Slot)
+        if self.probed
+            return
+        let timing = KeepaliveTuning {
+            idle_ms: Some(KEEPALIVE_IDLE_MS), interval_ms: Some(KEEPALIVE_INTERVAL_MS),
+            probes: Some(KEEPALIVE_PROBES),
+        }
+        match self.stream.set_keepalive(Keepalive.Tuned(timing))
+            Ok(sent) => self.probed = sent.is_some()
+            Err(_) => self.conn.peer_gone = true
+
     # Move whatever is ready one step: the socket's bytes into the server,
     # its events into the program, the program's output back. True when
     # anything moved; `done` once the connection is over.
     fn step(self: @&Slot, buf: [u8], throttle: @&Throttle) -> bool
         var moved: bool = false
+        self.probe_when_silent()
         if not self.conn.peer_gone
             match self.stream.read(buf)
                 Ok(got) =>
@@ -309,7 +345,9 @@ fn admit(slots: @&Vec<Slot>, stream: TcpStream, key_text: StrView, throttle: @Th
         peer: peer, user: None, login: None, elevation: None, pending: vec_new<u8>(),
         exited: false, peer_gone: false
     }
-    slots.push(Slot { stream: stream, server: server, conn: conn, started: now, done: false })
+    slots.push(Slot {
+        stream: stream, server: server, conn: conn, started: now, probed: false, done: false,
+    })
 
 # With MAX_STARTUPS logins in progress, end the one that started first.
 fn make_room(slots: @&Vec<Slot>)

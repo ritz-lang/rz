@@ -1,0 +1,97 @@
+# sshd_jobs.ritz - the job each login runs in
+#
+# A login's program runs in a job of its own, made once its user has
+# authenticated under `remote`, which init holds and lends sshd. Ending the
+# job ends all the login started, and nothing of another login of the same
+# account. svcd is told whose session the job is before the program starts,
+# and that it is over once the job has ended, so a program of the login may
+# ask it for its account's own services, or to have one installed
+# (projects/harland/docs/SUPERVISOR.md 22.2). A login starts whether or not
+# svcd answers.
+#
+# A dropped SessionJob ends its job, so no way out of a connection leaves one
+# behind. What an sshd that crashed left, the next one ends before it listens.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+
+import lib.job_ids { listed_job_ids }
+import lib.session_grants { LoginJob, login_job_seed }
+import lib.session_notice { Notice, SessionAccount }
+import lib.svcd_line { tell_svcd, user_services_seed }
+
+pub struct SessionJob
+    job: Job
+    id: u64
+
+impl SessionJob
+    # A new job, announced as a session of `account`, who has authenticated.
+    # Err(NoDev) when sshd was lent no job to make one under.
+    pub fn open(account: SessionAccount) -> Result<SessionJob, Errno>
+        let remote: Job = match remote_job()
+            Some(r) => r
+            None => return Err(Errno.NoDev)
+        let job: Job = remote.create_child()?
+        let id: u64 = match job.id()
+            Ok(n) => n
+            Err(e) =>
+                end_job(@job)
+                return Err(e)
+        tell(Notice.Started(id, account))
+        Ok(SessionJob { job: job, id: id })
+
+    # sshd's handle on the job, with every right.
+    pub fn job(self: @SessionJob) -> Job
+        self.job
+
+impl Drop for SessionJob
+    fn drop(self: @&SessionJob)
+        end_job(@self.job)
+        tell(Notice.Ended(self.id))
+
+fn remote_job() -> Option<Job>
+    Some(Job.from_handle(login_job_seed(LoginJob.Remote, 0)?))
+
+# End every login an earlier sshd left running: nobody is at its other end.
+pub fn end_left_logins()
+    let remote: Job = match remote_job()
+        Some(r) => r
+        None => return
+    let ids: Vec<u64> = match listed_job_ids()
+        Ok(found) => found
+        Err(e) =>
+            print("sshd: the logins left running can't be listed: {e.message()}\n")
+            return
+    for i in 0..ids.len()
+        # Most are no login's: open_child finds only those under `remote`.
+        match remote.open_child(ids[i])
+            Ok(job) =>
+                print("sshd: ending a login left running in job {ids[i]}\n")
+                end_job(@job)
+                tell(Notice.Ended(ids[i]))
+            Err(e) =>
+                match e
+                    NoEnt | Srch => pass
+                    _ => print("sshd: job {ids[i]} can't be looked at: {e.message()}\n")
+
+# End `job` and drop sshd's handle on it. Err(Srch) is a job that has ended.
+fn end_job(job: @Job)
+    match job.end()
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Srch => pass
+                _ => print("sshd: a login's job could not be ended: {e.message()}\n")
+    let _ = job.handle().revoke()
+
+# Tell svcd `notice`, on a machine whose svcd runs users' services.
+fn tell(notice: Notice)
+    if user_services_seed().is_none()
+        return
+    match tell_svcd(@notice)
+        Ok(_) => pass
+        Err(e) => print("sshd: {e.describe().as_view()}\n")

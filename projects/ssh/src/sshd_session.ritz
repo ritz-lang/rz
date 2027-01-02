@@ -5,17 +5,19 @@
 # (authd's lib/view.ritz: the system read-only, /dev, the home and /tmp
 # read-write; /tmp as well, because sshd holds no key and so the home may be
 # locked), the record of whose session it is (authd's
-# lib/session_owner.ritz), SPAWN on sshd's job so the shell can run
-# programs, a RESOLVER so they can look names up, and what the account's
+# lib/session_owner.ritz), SPAWN on its own job (sshd_jobs.ritz) so the
+# shell can run programs, a RESOLVER so they can look names up, and what the
+# account's
 # bundle grants (authd's lib/session_grants.ritz), with HOME, USER and TERM
 # set. When the client asked for a terminal the program runs on a new pty
 # sized as asked; otherwise its stdin and stdout are pipes and its stderr
 # shares stdout. It starts in the home, or in / when that can't be entered:
 # sshd logs why, and a terminal shows it too. Its shell is seeded with an
 # elevation endpoint (sshd_elevation.ritz) first of all, and told so in the
-# environment, which rzsh passes on to every command. sshd's handles of all
-# it gave are revoked when the session ends, and with them every copy the
-# program made.
+# environment, which rzsh passes on to every command. Where svcd runs users'
+# services it may ask for its account's own. sshd's handles of all it gave
+# are revoked when the session ends, and with them every copy the program
+# made; then its job ends, and with it all it left running.
 
 import ritzlib.cap {
     CAP_RIGHT_CONNECT, CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT, CAP_RIGHT_READ, CAP_TYPE_NAMESPACE,
@@ -27,7 +29,7 @@ import ritzlib.fd { Fd, Pipe, TryRead, pipe, fd_borrow }
 import ritzlib.elevation { ELEVATE_SEED_VAR }
 import ritzlib.fs { chdir }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.job { CAP_TYPE_JOB, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN }
+import ritzlib.job { JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -44,6 +46,7 @@ import lib.view { Scratch, ViewError, owner_mount, revoke_all, session_view }
 import ssh.server.channel { ClientPty }
 
 import sshd_accounts { LoginAccount }
+import sshd_jobs { SessionJob }
 
 pub const SHELL: StrView = "/bin/rzsh"
 const DEFAULT_TERM: StrView = "dumb"
@@ -52,12 +55,12 @@ const MAX_DIM: u32 = 1000
 # same place in every command, since a session over ssh has no display.
 const ELEVATION_SEED: i64 = 0
 # Where sshd itself runs.
-const SSHD_DIR: StrView = "/"
+const OWN_DIR: StrView = "/"
 
 # Why a session's program did not start.
 pub enum LoginError
     NoNamespace                  # sshd holds no namespace to narrow
-    NoJob                        # sshd holds no job to spawn in
+    NoJob(Errno)                 # no job could be made for it
     NoResolver                   # sshd holds no resolver to give a copy of
     Endpoint(Errno)              # it could be given no way to ask for an elevation
     View(ViewError)              # the user's view could not be made
@@ -71,7 +74,7 @@ impl LoginError
     pub fn describe(self: LoginError) -> StrView
         match self
             NoNamespace => "no namespace to narrow"
-            NoJob => "no job to spawn in"
+            NoJob(_) => "no job to run in"
             NoResolver => "no resolver to look names up with"
             Endpoint(_) => "no elevation endpoint"
             View(_) => "the user's view could not be made"
@@ -96,6 +99,7 @@ pub struct Login
     stdout: Option<Fd>           # the read end of stdout's pipe, without a pty
     held: Vec<CapHandle>         # sshd's copies of all the program was given
     exited: Option<i32>
+    job: SessionJob              # its end is the login's
 
 impl Login
     # Hand `data` to the program's input. False once its end is gone.
@@ -176,6 +180,7 @@ impl Login
                 Some(-1)
 
     # Stop the program if it still runs and revoke everything it was given.
+    # What it started runs until the login is dropped, and its job with it.
     pub fn end(self: @&Login)
         if self.exited.is_none()
             self.child.stop()
@@ -212,7 +217,8 @@ fn hold_session_names(held: @&Vec<CapHandle>) -> Result<(), Errno>
 # `account`, with what its bundle grants, on a pty when `pty` is Some. A home
 # that can't be entered leaves it in / and says so. `elevation` is the shell's
 # end of its elevation endpoint, which is revoked with the rest of what the
-# session was given, or here if it does not start.
+# session was given, or here if it does not start. svcd knows the session
+# before its first program runs.
 pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPty>,
                      cmd_line: Option<StrView>, elevation: CapHandle) -> Result<Login, LoginError>
     var held: Vec<CapHandle> = vec_new<CapHandle>()
@@ -222,11 +228,6 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
         None =>
             revoke_all(@held)
             return Err(LoginError.NoNamespace)
-    let own: CapHandle = match seed_of_type(CAP_TYPE_JOB)
-        Some(h) => h
-        None =>
-            revoke_all(@held)
-            return Err(LoginError.NoJob)
     let resolver: CapHandle = match seed_of_type(CAP_TYPE_RESOLVER)
         Some(h) => h
         None =>
@@ -244,12 +245,17 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
         Err(e) =>
             revoke_all(@held)
             return Err(LoginError.Owner(e))
-    let job: CapHandle = match own.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
-        Ok(h) => h
+    let session: SessionJob = match SessionJob.open(account.session())
+        Ok(made) => made
+        Err(e) =>
+            revoke_all(@held)
+            return Err(LoginError.NoJob(e))
+    let job: Job = session.job()
+    match job.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
+        Ok(own) => held.push(own.handle())
         Err(e) =>
             revoke_all(@held)
             return Err(LoginError.Spawn(e))
-    held.push(job)
     let lookups: CapHandle = match resolver.narrow(CAP_RIGHT_READ | CAP_RIGHT_GRANT)
         Ok(h) => h
         Err(e) =>
@@ -285,6 +291,7 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
             argv.push(line)
         None => pass
     var cmd: Command = command(SHELL, span_from_vec<StrView>(@argv))
+    cmd.in_job(@job)
     cmd.exact_caps()
     cmd.environment(@env)
     match seed_all(@&cmd, @held)
@@ -307,9 +314,9 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
     # The program starts in the directory sshd is in, which is the home only
     # until it has started.
     let login: Result<Login, LoginError> = match pty
-        Some(request) => spawn_on_pty(@&cmd, @request, notice.as_view(), held)
-        None => spawn_on_pipes(@&cmd, held)
-    let _ = chdir(SSHD_DIR)
+        Some(request) => spawn_on_pty(@&cmd, @request, notice.as_view(), held, session)
+        None => spawn_on_pipes(@&cmd, held, session)
+    let _ = chdir(OWN_DIR)
     login
 
 fn seed_all(cmd: @&Command, caps: @Vec<CapHandle>) -> Result<(), Errno>
@@ -319,7 +326,7 @@ fn seed_all(cmd: @&Command, caps: @Vec<CapHandle>) -> Result<(), Errno>
 
 # Start `cmd` on a new pty, which shows `notice` first.
 fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView,
-                held: Vec<CapHandle>) -> Result<Login, LoginError>
+                held: Vec<CapHandle>, session: SessionJob) -> Result<Login, LoginError>
     var pty: Pty = match pty_open()
         Ok(p) => p
         Err(e) =>
@@ -338,14 +345,15 @@ fn spawn_on_pty(cmd: @&Command, request: @ClientPty, notice: StrView,
         Ok(child) =>
             Ok(Login {
                 child: child, pty: Some(pty), stdin: None, stdout: None,
-                held: held, exited: None
+                held: held, exited: None, job: session
             })
         Err(e) =>
             let _ = pty.close()
             revoke_all(@held)
             Err(LoginError.Spawn(e))
 
-fn spawn_on_pipes(cmd: @&Command, held: Vec<CapHandle>) -> Result<Login, LoginError>
+fn spawn_on_pipes(cmd: @&Command, held: Vec<CapHandle>,
+                  session: SessionJob) -> Result<Login, LoginError>
     var input: Pipe = match pipe()
         Ok(p) => p
         Err(e) =>
@@ -367,7 +375,7 @@ fn spawn_on_pipes(cmd: @&Command, held: Vec<CapHandle>) -> Result<Login, LoginEr
         Ok(child) =>
             Ok(Login {
                 child: child, pty: None, stdin: Some(input.write), stdout: Some(output.read),
-                held: held, exited: None
+                held: held, exited: None, job: session
             })
         Err(e) =>
             let _ = input.write.close()

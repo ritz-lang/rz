@@ -188,8 +188,9 @@ the svcd each runs under, and are revoked when it ends. A changed bundle counts 
 One per login, spawned by authd into a fresh job under `users`. It holds:
 
 - its job (SPAWN, KILL, GRANT, INSPECT, TRACE, and DERIVE to narrow a copy
-  for each Prism app). An ssh session has SPAWN and GRANT alone: it runs in
-  sshd's job, where TRACE would reach sshd and every other ssh login,
+  for each Prism app). A login over ssh has a job of its own too, under
+  `remote`, made by sshd, and holds SPAWN and GRANT alone on it. What either
+  leaves running ends with its job,
 - the user's bundle, including a NAMESPACE narrowed to that user's view
   (read-only `/bin`, `/share`, `/etc`; read-write `/home/<user>` and `/tmp`),
 - a control channel to authd (for unlock and escalation) and one to prismd

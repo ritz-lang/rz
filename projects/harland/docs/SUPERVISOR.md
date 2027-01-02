@@ -250,6 +250,17 @@ authd for that by the session's job (`EndSession`).
   account's job and start services there, and the logins' svcd the same for
   authd, which has the kernel hold an account's home key for its job
   (`SERVICES_JOB_RIGHTS`).
+- **`remote`**, under root, on a boot with `sshd=on`: the jobs of logins over
+  ssh, one each, made by sshd once the user has authenticated. init makes and
+  holds it in every mode sshd runs in, also those no authd does. It is not
+  `users`, because authd takes up every job there as a session of its own.
+  It lends the svcd sshd runs under CREATE, INSPECT, KILL and TRACE on it,
+  which lends them on to sshd (`REMOTE_RIGHTS`), and the services' svcd
+  INSPECT and TRACE, to tell a login's job by (§22.2). TRACE is what marks a
+  handle as `remote`'s: sshd has it on each job it makes anyway. A login's job
+  ends with its connection, and with it all it left running. If sshd dies its
+  logins' jobs stay, with nobody at the other end, and the next sshd ends
+  them before it listens.
 - **The seat's job**, on a display: prism-session runs in init's own job, and
   authd grants it each session's job there. init lends the svcd authd runs
   under a copy of that job, and svcd lends authd one narrowed to
@@ -257,8 +268,9 @@ authd for that by the session's job (`EndSession`).
   no copy, which is how authd knows which of the two it serves.
 
 authd is lent up to three jobs, and which it has depends on the machine, so it
-tells them apart by their rights, not their order (`LoginJob.of_rights`):
-SPAWN is held on `services` alone, INSPECT on `users` but not the seat's.
+tells them apart by their rights, not their order (`LoginJob.of_rights`), as
+svcd and sshd do: TRACE is held on `remote` alone, SPAWN on `services` alone,
+INSPECT on `users` but not the seat's.
 
 **The logins' svcd.** authd reads its accounts from the storage volume and is
 wanted only where people log in, so init starts it a svcd of its own, on
@@ -345,8 +357,10 @@ The rules:
   POWER. These are the kernel's or svcd's own.
 - **`logins = true`** is for a service that starts login sessions. It is
   seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
-  INSPECT on netd), authd the session devices, `users`, the seat's job and
-  what users' own services take too (§3.3), and gives each session what its account's bundle says
+  INSPECT on netd) and the right its sessions ask for their users' own
+  services with; authd the session devices, `users`, `services` and the seat's
+  job too, and sshd `remote` (§3.3). It gives each session what its account's
+  bundle says
   ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
   services svcd names in its own code may set it, authd and sshd: a
   manifest of any other name that sets it is refused, whether svcd loads
@@ -372,7 +386,7 @@ The rules:
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | DATASET (write, boot): it stages a clone of the system and confirms it; connects to `net`, `resolver` and `svcd.admin` | §11 |
-| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `spawns = true`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in its own job (`spawns`: SPAWN on that job, one seed), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
 The `sysfs` kind replaces ambient `sysfs_register`: a service may
@@ -1708,9 +1722,9 @@ lists the one it connects with first.
 | Holder | Rights |
 |---|---|
 | the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
-| a session authd starts | `user` |
+| a session authd or sshd starts | `user` |
 | authd | `sessions`, and `mint` for the text console's elevations, in its manifest; and `user`, lent beside it to seed into sessions |
-| sshd | `mint`; `sessions` and `user` once it gives each login a job of its own (§22.2) |
+| sshd | `mint` and `sessions` in its manifest; and `user`, lent beside it to seed into logins |
 | prism-session | `mint` |
 | `updated` (§11) | `swap`, `view` |
 | `roomd` (ROOM_HOST.md §2.2) | `instances` on the template `room` |
@@ -1846,16 +1860,39 @@ that is because the process that made the session told it:
    before it answers if nothing runs in it, so the home is locked by the time
    the next prompt is up.
 
+sshd says the same of its logins, in less: `session-started` once the user has
+authenticated and before the login's first program runs, and `session-ended`
+once its job has ended, whichever way the connection went (a clean exit, a
+client that is gone, netd's end, a program that did not start). Two logins of
+one account are two sessions. sshd has no home key, so there is no step 2 or
+3: svcd answers with no services job, and refuses a `session-held` for such a
+session. Which of the two a session is svcd reads from the job's parent,
+`users` or `remote`, and takes nobody's word for it.
+
+What a login over ssh can do with its `user` right follows:
+
+- **`svc install`** of a system service, which waits for an approval as
+  anyone's does: `sudo --service NAME -- svc install --approve NAME`, signed
+  by a key allowed to elevate (§21.4, §21.5). Another account neither sees
+  the proposal nor can approve it. svcd reads the files as the account's
+  session reaches them, so not from `/tmp`, and from the home only while that
+  is open.
+- **`svc --user`** only while the home is open: because the account is logged
+  in at the machine too, or a service of its own still runs. A key opens no
+  home, so a login over ssh alone is refused, and told so. Nor does it keep a
+  home open: when the last login at the machine ends and no service of the
+  account runs, its home is locked, whoever is on ssh.
+
 authd waits a short while for svcd, and a login goes on without user services
-if it does not answer. When authd starts it also tells svcd of every account
+if it does not answer; so does sshd's. When authd starts it also tells svcd of every account
 (`authd/lib/roll_call.ritz`), and of one again when its bundle changes; svcd
 starts the account's `boot` services then, and forgets each session of it
 whose job has ended, since one that did while no authd ran is never
 announced as over.
 
-Not built: authd does not announce its live sessions again after svcd
-restarts, and sshd announces none, so `svc --user` over ssh is refused. For
-that, sshd has to give each login a job of its own, where they share sshd's.
+Not built: neither authd nor sshd announces its live sessions again after
+svcd restarts. Such a session is refused, as in no account's session, until
+its user logs in again.
 
 A caller in no announced job is refused: a system service, or the console of
 a machine without accounts, whose user already administers the system set.
@@ -1934,9 +1971,10 @@ account, or one whose bundle no longer covers the service, does not start it;
 if it runs, it is stopped. Any account may have them (O-D3, #7122, is open;
 this is the recommendation).
 
-A login over ssh with a key brings no password and unlocks no home. On a
-machine reached only that way, `start = "boot"` is the form that survives a
-reboot. Such a login can still act on a system service, with `sudo` and a
+A login over ssh with a key brings no password and unlocks no home, so
+`svc --user` is refused there (§22.2), and `enable` of a `boot` service is done
+once from a login at the machine. On a machine reached only over ssh, a
+service is a system one, installed and approved there. Such a login can still act on a system service, with `sudo` and a
 signature from a key allowed to elevate (§21.4).
 
 ## 23. Root-critical services
