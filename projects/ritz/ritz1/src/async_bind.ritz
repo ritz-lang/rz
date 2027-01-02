@@ -12,9 +12,10 @@
 #
 # A lending match owns nothing, and nothing is held or dropped.  Under
 # `match @&place` each binding is a reference into the place, kept in its
-# field as a reference local is.  Under `match @place` each is the payload
-# where it lies, read-only: its field keeps `@payload`, and a mention reads
-# through it.
+# field as a reference local is.  Under `match @place` each is a copy, taken
+# as the arm is entered, and a second field keeps `@payload` for the mentions
+# that read the payload in the place (AlPlaceUse).  A move-only payload is
+# not copied: its one field keeps `@payload`, and a mention reads through it.
 
 import ritzlib.sys
 import ritzlib.io
@@ -27,7 +28,7 @@ import ast
 import async_ast
 import compile_arena
 import async_typing   # the module's async fns, a fn's locals and states
-import async_analysis # a fn's locals and awaits, what an arm binds
+import async_analysis # a fn's locals and awaits, what an arm binds, which mentions read its place
 import async_slot     # a move-only value the future holds: its slot, flag and drops
 
 # The record of `arm`; None for the arm of no match that owns its scrutinee.
@@ -48,7 +49,7 @@ fn ao_binds(a: *AlFn, arm: *MatchArm) -> *AlBind
 
 # `rec`'s arm keeps a value of `t`'s type: bound to `name`, or with no name
 # (`at` its place in the pattern, -1 the whole value) under its field's.
-fn ao_add_bind(a: *AlFn, rec: *AlArm, name: StrView, at: i32, t: *AlLocal, span: SrcSpan)
+fn ao_add_bind(a: *AlFn, rec: *AlArm, name: StrView, at: i32, t: *AlLocal, span: SrcSpan) -> *AlBind
     let l: *AlLocal = compile_new<AlLocal>()
     al_copy_type(l, t)
     l.lent = t.lent
@@ -67,11 +68,27 @@ fn ao_add_bind(a: *AlFn, rec: *AlArm, name: StrView, at: i32, t: *AlLocal, span:
         b.held = true
     if rec.binds == null
         rec.binds = b
-        return
+        return b
     var last: *AlBind = rec.binds
     while last.next != null
         last = last.next
     last.next = b
+    b
+
+# `rec`'s arm of a lending match binds `name` to what `t` is of: a reference
+# into the place, or a copy, with a field for the payload in the place where a
+# mention reads it there.
+fn ao_bind_lent(a: *AlFn, rec: *AlArm, name: StrView, at: i32, t: *AlLocal, span: SrcSpan)
+    let b: *AlBind = ao_add_bind(a, rec, name, at, t, span)
+    if t.lent or not al_reads_place(a, rec.arm, name)
+        return
+    let l: *AlLocal = compile_new<AlLocal>()
+    al_copy_type(l, t)
+    # An array or a pointer has no such field: its copy serves.
+    if al_lend(l, TypeKind.Ref) and l.lent
+        l.name = al_numbered("__place$", a.nbinds)
+        l.span = span
+        b.place = l
 
 # Payload `at` of `rec`'s arm, which the pattern leaves unnamed, is held when
 # some drop must run for it.  One whose type a field can't hold is dropped as
@@ -80,7 +97,7 @@ fn ao_hold_payload(lower: *AsyncLower, a: *AlFn, rec: *AlArm, ty: StrView, at: i
     var t: AlLocal
     al_set_scalar(@t, TypeKind.Void)
     if al_payload_type(lower, @t, ty, rec.arm, at) and ao_slot_type(lower, @t)
-        ao_add_bind(a, rec, strview_empty(), at, @t, span)
+        let _ = ao_add_bind(a, rec, strview_empty(), at, @t, span)
 
 # Payload `at` of `rec`'s arm is bound to `name`: the payload itself, or with
 # `lend` a reference to it.
@@ -92,12 +109,15 @@ fn ao_bind_payload(lower: *AsyncLower, a: *AlFn, rec: *AlArm, ty: StrView, name:
         format_into(@&m, "cannot infer the type of `{name}`, which this arm binds out of the value its `match` matches and the future keeps across the arm's states")
         al_refuse(lower.ctx, a, @&m, span)
         return
-    if lend != TypeKind.Void and not al_lend(@t, lend)
+    if lend != TypeKind.Void and not al_lend_binding(lower, @t, lend)
         # open #7578: no field keeps a reference to one (al_lend_ptr_ptr).
         format_into(@&m, "ritz1 can't yet keep `{name}`, a pointer to a pointer to an N-D array this arm lends out of the place its `match @&` matches, across the arm's states")
         al_refuse(lower.ctx, a, @&m, span)
         return
-    ao_add_bind(a, rec, name, at, @t, span)
+    if lend == TypeKind.Ref
+        ao_bind_lent(a, rec, name, at, @t, span)
+    else
+        let _ = ao_add_bind(a, rec, name, at, @t, span)
 
 # What `rec`'s arm binds of a scrutinee of `scrut`'s type, as al_arm_names
 # reads a pattern.  `lend`: the reference a lending match's bindings are,
@@ -108,14 +128,16 @@ fn ao_bind_arm(lower: *AsyncLower, a: *AlFn, rec: *AlArm, scrut: *AlLocal, lend:
     let owns: bool = lend == TypeKind.Void
     if arm.pattern_kind == PatKind.Wildcard
         if owns
-            ao_add_bind(a, rec, strview_empty(), 0 - 1, scrut, arm.head_span)
+            let _ = ao_add_bind(a, rec, strview_empty(), 0 - 1, scrut, arm.head_span)
         return
     if arm.pattern_kind == PatKind.Ident and arm.qualifier.ptr == null
         if not al_names_variant(lower, ty, arm.pattern_name)
             var whole: AlLocal
             al_set_struct(@whole, ty)
-            if owns or al_lend(@whole, lend)
-                ao_add_bind(a, rec, arm.pattern_name, 0 - 1, @whole, arm.pattern_span)
+            if lend == TypeKind.Ref and al_lend_binding(lower, @whole, lend)
+                ao_bind_lent(a, rec, arm.pattern_name, 0 - 1, @whole, arm.pattern_span)
+            else if owns or al_lend(@whole, lend)
+                let _ = ao_add_bind(a, rec, arm.pattern_name, 0 - 1, @whole, arm.pattern_span)
         return
     if arm.pattern_kind != PatKind.Variant
         return
@@ -167,6 +189,7 @@ pub fn ao_enter_arm(a: *AlFn, arm: *MatchArm)
             r.name = b.name
             r.field = b.local.name
             r.local = b.local
+            r.place = b.place
             r.next = a.renames
             a.renames = r
         b = b.next
@@ -188,6 +211,10 @@ pub fn ao_arm_stores(a: *AlFn, arm: *MatchArm, after: *Stmt, span: SrcSpan) -> *
                 st.next = last
             last.next = head
             head = st
+            if b.place != null
+                let placed: *Stmt = al_assign_self(b.place.name, al_addr_of(b.name, span), span)
+                placed.next = head
+                head = placed
         b = b.next
     head
 
