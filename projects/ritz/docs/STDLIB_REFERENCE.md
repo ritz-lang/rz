@@ -2403,20 +2403,21 @@ struct BigInt
 | `bigint_from_decimal` | `fn(text: StrView) -> Result<BigInt, BigIntError>` | Decimal, optional sign |
 | `bigint_from_radix` | `fn(text: StrView, radix: i64) -> Result<BigInt, BigIntError>` | Radix 2..=36, optional sign |
 
+**Operators** (LANGUAGE_SPEC §7.13): `a + b`, `a - b`, `a * b` (Karatsuba above
+32 limbs) and `-a`, with `+=`, `-=` and `*=`. Both operands are lent, so `a` and
+`b` are still yours, and the result is a new `BigInt`. Through a reference, read
+it first: `*r + *s`. Division and the shifts can fail, so they are methods.
+
 **Methods** (`impl BigInt`):
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `a.is_zero()` | `fn() -> bool` | Exactly zero |
 | `a.is_negative()` | `fn() -> bool` | Less than zero |
-| `a.sign()` | `fn() -> i64` | -1, 0 or 1 |
+| `a.sign()` | `fn() -> Sign` | `Negative`, `Zero` or `Positive` |
 | `a.bit_length()` | `fn() -> i64` | Significant bits of the magnitude |
 | `a.clone()` | `fn() -> BigInt` | Copy |
-| `a.neg()` | `fn() -> BigInt` | Additive inverse |
 | `a.abs()` | `fn() -> BigInt` | Magnitude |
-| `a.add(@b)` | `fn(other: @BigInt) -> BigInt` | Sum |
-| `a.sub(@b)` | `fn(other: @BigInt) -> BigInt` | Difference |
-| `a.mul(@b)` | `fn(other: @BigInt) -> BigInt` | Product (Karatsuba above 32 limbs) |
 | `a.divmod_trunc(@b)` | `fn(other: @BigInt) -> Result<DivMod, BigIntError>` | Truncating quotient and remainder |
 | `a.divmod_floor(@b)` | `fn(other: @BigInt) -> Result<DivMod, BigIntError>` | Floor quotient and remainder (Python) |
 | `a.div_trunc(@b)`, `a.rem_trunc(@b)` | `fn(other: @BigInt) -> Result<BigInt, BigIntError>` | One half of `divmod_trunc` |

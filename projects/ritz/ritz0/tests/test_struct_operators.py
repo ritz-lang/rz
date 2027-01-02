@@ -533,6 +533,58 @@ impl Mul for Digits
         return 2
     0
 """),
+    # What a `for` binds is an operand, whatever it walks (§6.3).
+    "for_binding": ("""\
+import ritzlib.gvec
+
+struct Step
+    by: Meters
+
+struct Meters
+    n: i64
+
+impl Sub for Meters
+    fn sub(self: @Meters, other: @Meters) -> Meters
+        Meters { n: self.n - other.n }
+
+fn over_vec(steps: @Vec<Step>, less: Meters) -> i64
+    var total: i64 = 0
+    for step in steps
+        total += (step.by - less).n
+    total
+
+fn over_span(all: [Meters], less: Meters) -> i64
+    var total: i64 = 0
+    for m in all
+        total += (m - less).n
+    total
+
+fn over_any<T>(all: @Vec<T>, less: T) -> i64
+    var total: i64 = 0
+    for m in all
+        total += (m - less).n
+    total
+
+""", """\
+    let less: Meters = Meters { n: 1 }
+    let array: [2]Meters = [Meters { n: 5 }, Meters { n: 8 }]
+    var steps: Vec<Step> = vec_new()
+    var all: Vec<Meters> = vec_new()
+    var total: i64 = 0
+    for m in @array
+        steps.push(Step { by: m })
+        all.push(m)
+        total += (m - less).n
+    if total != 11
+        return 1
+    if over_vec(@steps, less) != 11
+        return 2
+    if over_span(@array, less) != 11
+        return 3
+    if over_any<Meters>(@all, less) != 11
+        return 4
+    0
+"""),
     "in_a_placeholder": ("import ritzlib.io\n\n" + PAIR, """\
     let a: Pair<i32> = Pair<i32> { a: 1, b: 2 }
     print("{(a + a).b}\\n")
