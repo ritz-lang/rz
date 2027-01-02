@@ -41,7 +41,7 @@ import goliath.volume {
 import storage_abi.exchange {
     StatRecord, EntryHead, SpaceRecord, STORE_OPEN_WRITE, STORE_OPEN_CREATE, STORE_OPEN_EXCL,
     STORE_OPEN_TRUNC, STORE_END_OF_DIR, STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_RIGHT_CREATE,
-    STORE_RIGHT_DELETE, STORE_WRITE_APPEND,
+    STORE_RIGHT_DELETE, STORE_RIGHT_LIST, STORE_WRITE_APPEND,
 }
 import storage_abi.request { StoreKind, StoreFileKind, ArenaRange }
 import goliathd.authority { Authority, root_holds }
@@ -187,15 +187,17 @@ impl<D: LabelDevice + Gathering> Pool<D>
         Outcome.Answered(answer)
 
     fn run(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
+        if not may_ask(t, c.auth)
+            return Err(Errno.Perm)
         match t.kind
             Stat =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let p: StrView = self.reach(t.path())?
                 let st: VolumeStat = checked<VolumeStat>(self.vol.stat(p))?
                 put_stat(c.arena, t.data, @st)?
                 Ok(NOTHING)
             Open => self.open(t, c)
             OpenDir =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let p: StrView = self.reach(t.path())?
                 let d: DirHandle = checked<DirHandle>(self.vol.open_dir(p))?
                 held_id(c, Held.Dir(d), STORE_RIGHT_READ)
             Close => self.close(t.handle, c)
@@ -222,13 +224,13 @@ impl<D: LabelDevice + Gathering> Pool<D>
                 checked<()>(self.vol.sync())?
                 Ok(NOTHING)
             Mkdir =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_CREATE)?
+                let p: StrView = self.reach(t.path())?
                 let mode: u32 = mode_of(t.arg)?
                 let now: i64 = self.change()
                 checked<()>(self.vol.make_dir(p, mode, now))?
                 Ok(NOTHING)
             Remove =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
+                let p: StrView = self.reach(t.path())?
                 let st: VolumeStat = checked<VolumeStat>(self.vol.stat(p))?
                 if st.kind.is_directory()
                     return Err(Errno.IsDir)
@@ -236,30 +238,30 @@ impl<D: LabelDevice + Gathering> Pool<D>
                 checked<()>(self.vol.remove(p, now))?
                 Ok(NOTHING)
             RemoveDir =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
+                let p: StrView = self.reach(t.path())?
                 let now: i64 = self.change()
                 checked<()>(self.vol.remove_dir(p, now))?
                 Ok(NOTHING)
             Rename =>
-                let from: StrView = self.reach(c, t.path(), STORE_RIGHT_DELETE)?
-                let to: StrView = self.reach(c, t.path2(), STORE_RIGHT_CREATE)?
+                let from: StrView = self.reach(t.path())?
+                let to: StrView = self.reach(t.path2())?
                 let now: i64 = self.change()
                 checked<()>(self.vol.move_to(from, to, now))?
                 Ok(NOTHING)
             Link =>
-                let from: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
-                let to: StrView = self.reach(c, t.path2(), STORE_RIGHT_CREATE)?
+                let from: StrView = self.reach(t.path())?
+                let to: StrView = self.reach(t.path2())?
                 let now: i64 = self.change()
                 checked<()>(self.vol.hard_link(from, to, now))?
                 Ok(NOTHING)
             Symlink =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_CREATE)?
+                let p: StrView = self.reach(t.path())?
                 let mtime: i64 = time_of(t.arg)?
                 self.change()
                 checked<()>(self.vol.make_symlink(p, t.path2(), mtime))?
                 Ok(NOTHING)
             ReadLink =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+                let p: StrView = self.reach(t.path())?
                 let target: SecretBytes = checked<SecretBytes>(self.vol.read_link(p))?
                 let out: Span<u8> = slice(c.arena, t.data)
                 let n: i64 = if target.len() < out.len then target.len() else out.len
@@ -267,7 +269,7 @@ impl<D: LabelDevice + Gathering> Pool<D>
                 out[0..n].copy_from(bytes[0..n])
                 Ok(Reply { value: n as u64, aux: target.len() as u64 })
             Chmod =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
+                let p: StrView = self.reach(t.path())?
                 let mode: u32 = mode_of(t.arg)?
                 let now: i64 = self.change()
                 checked<()>(self.vol.set_mode(p, mode, now))?
@@ -283,35 +285,27 @@ impl<D: LabelDevice + Gathering> Pool<D>
                         Ok(NOTHING)
                     None => Err(Errno.BadF)
             SetModified =>
-                let p: StrView = self.reach(c, t.path(), STORE_RIGHT_WRITE)?
+                let p: StrView = self.reach(t.path())?
                 let mtime: i64 = time_of(t.arg)?
                 self.change()
                 checked<()>(self.vol.set_mtime(p, mtime))?
                 Ok(NOTHING)
             Space =>
-                if not c.auth.holds(STORE_RIGHT_READ)
-                    return Err(Errno.Acces)
                 put_space(c.arena, t.data, self.space())?
                 Ok(NOTHING)
             ReadFile => self.read_file(t, c)
             # It names another exchange's handle: the server runs it
             # (Server.share), with both tables.
             Share => Err(Errno.Inval)
-            # Any caller may ask: a sync changes nothing and shows nothing,
-            # and the kernel lets only a process that may write its
-            # namespace call sync(2).
             Sync =>
                 self.stats.syncs += 1
                 checked<()>(self.vol.sync())?
                 Ok(NOTHING)
 
-    # The volume's path for the absolute `path`, once the caller's
-    # authority reaches it with `rights`. A path the pool is not served at
-    # is not found; one the caller may not touch is refused first, so a
-    # refusal says nothing about what is there.
-    fn reach(self: @Pool<D>, c: @&Caller, path: StrView, rights: u32) -> Result<StrView, Errno>
-        if not c.auth.allows(path, rights)
-            return Err(Errno.Acces)
+    # The volume's path for the absolute `path`: NoEnt for one the pool is
+    # not served at. may_ask() has allowed it, so a refusal said nothing
+    # about what is there.
+    fn reach(self: @Pool<D>, path: StrView) -> Result<StrView, Errno>
         let mount: StrView = self.mount.as_view()
         if not root_holds(mount, path)
             return Err(Errno.NoEnt)
@@ -335,12 +329,7 @@ impl<D: LabelDevice + Gathering> Pool<D>
         let trunc: bool = (t.flags & STORE_OPEN_TRUNC) != 0
         if (excl and not creates) or (trunc and not writes)
             return Err(Errno.Inval)
-        var rights: u32 = STORE_RIGHT_READ
-        if writes
-            rights = rights | STORE_RIGHT_WRITE
-        if creates
-            rights = rights | STORE_RIGHT_CREATE
-        let p: StrView = self.reach(c, t.path(), rights)?
+        let p: StrView = self.reach(t.path())?
         let mode: u32 = mode_of(t.arg)?
         if creates
             self.create(p, mode, excl)?
@@ -453,7 +442,7 @@ impl<D: LabelDevice + Gathering> Pool<D>
         Ok(Reply { value: page.entries.len() as u64, aux: next })
 
     fn read_file(self: @&Pool<D>, t: @Taken, c: @&Caller) -> Result<Reply, Errno>
-        let p: StrView = self.reach(c, t.path(), STORE_RIGHT_READ)?
+        let p: StrView = self.reach(t.path())?
         let f: FileHandle = checked<FileHandle>(self.vol.open_file(p))?
         let read: Result<Reply, Errno> = self.read_whole(@f, slice(c.arena, t.data))
         self.close_volume_file(f)
@@ -472,6 +461,43 @@ impl<D: LabelDevice + Gathering> Pool<D>
             free: (self.vol.groups().space().free_blocks() * BLOCK_SIZE) as u64,
             writable: if room > 0 then (room * BLOCK_SIZE) as u64 else 0,
         }
+
+# Whether the client may make request `t`, by the rule the kernel holds the
+# same call to (kernel syscall/runtime/file.ritz): a client may write its
+# requests itself, and then no one else has asked.
+#
+# A path needs one capability that reaches it with every right of the call.
+# A call on an open handle needs its right on some part of the tree, at the
+# call and not only at the open: a right taken away since is gone, and a
+# process given an fd by another uses it with the rights it has.
+fn may_ask(t: @Taken, auth: @Authority) -> bool
+    match t.kind
+        Stat | ReadLink | ReadFile => auth.allows(t.path(), STORE_RIGHT_READ)
+        Open => auth.allows(t.path(), open_rights(t.flags))
+        # open(2) of a directory needs READ and readdir LIST.
+        OpenDir =>
+            auth.allows(t.path(), STORE_RIGHT_READ) or auth.allows(t.path(), STORE_RIGHT_LIST)
+        Mkdir | Symlink => auth.allows(t.path(), STORE_RIGHT_CREATE)
+        Remove | RemoveDir => auth.allows(t.path(), STORE_RIGHT_DELETE)
+        Chmod | SetModified => auth.allows(t.path(), STORE_RIGHT_WRITE)
+        Rename =>
+            auth.allows(t.path(), STORE_RIGHT_DELETE) and auth.allows(t.path2(), STORE_RIGHT_CREATE)
+        Link =>
+            auth.allows(t.path(), STORE_RIGHT_WRITE) and auth.allows(t.path2(), STORE_RIGHT_CREATE)
+        Read => auth.holds_any(STORE_RIGHT_READ)
+        Entries => auth.holds_any(STORE_RIGHT_LIST)
+        Write | Truncate | ChmodHandle | Sync => auth.holds_any(STORE_RIGHT_WRITE)
+        StatHandle | Fsync => auth.holds_any(STORE_RIGHT_READ | STORE_RIGHT_WRITE)
+        Space => auth.holds(STORE_RIGHT_READ)
+        # The kernel closes for a process that holds nothing any more, and
+        # refuses a Share itself (Server.share).
+        Close | Share => true
+
+# What opening a file with `flags` needs at its path.
+fn open_rights(flags: u16) -> u32
+    let writes: u32 = if (flags & STORE_OPEN_WRITE) != 0 then STORE_RIGHT_WRITE else 0
+    let creates: u32 = if (flags & STORE_OPEN_CREATE) != 0 then STORE_RIGHT_CREATE else 0
+    STORE_RIGHT_READ | writes | creates
 
 # Whether a request of `kind` changes nothing, in the pool or in the
 # caller's handles, before it answers: only such a request may stop on a

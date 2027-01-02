@@ -1,0 +1,124 @@
+# Requests only a hostile client sends: one that writes its own ring, past
+# every check the kernel makes of a system call's arguments.
+
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+import storage_abi.exchange { AuthCap, STORE_OPEN_CREATE, STORE_OPEN_WRITE }
+import storage_abi.request { ReqArgs, StoreKind, NO_ARGS }
+import goliathd.pool { Pool, Reply }
+import test.support.ram_disk { RamDisk }
+import test.support.served { served_pool }
+import test.support.session { ALL_RIGHTS, Session, auth_cap, session, session_with }
+
+const TOP: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# Numbers that wrap, turn negative or pass the end when something is added.
+const EDGES: [6]u64 = [
+    TOP, TOP - 3, TOP - 4096, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFC,
+]
+
+[[test_helper]]
+fn opened(s: @&Session, pool: @&Pool<RamDisk>, kind: StoreKind, flags: u16, path: StrView) -> u32
+    var args: ReqArgs = NO_ARGS
+    args.flags = flags
+    match s.ask(pool, kind, args, path)
+        Ok(r) => r.value as u32
+        Err(_) =>
+            assert false, "it opens"
+            0
+
+# A client that may do anything, and its file `path` holding `text`.
+[[test_helper]]
+fn write_file(s: @&Session, pool: @&Pool<RamDisk>, path: StrView, text: StrView) -> u32
+    let file: u32 = opened(s, pool, StoreKind.Open, STORE_OPEN_WRITE | STORE_OPEN_CREATE, path)
+    var args: ReqArgs = NO_ARGS
+    args.handle = file
+    assert s.ask_with(pool, StoreKind.Write, args, "", "", text.len, text.as_bytes()).is_ok()
+    file
+
+[[test]]
+fn test_pool_refuses_an_offset_no_file_reaches() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let file: u32 = write_file(@&s, @&pool, "/store/f", "kept")
+    let none: [0]u8 = []
+    for i in 0..6
+        var args: ReqArgs = NO_ARGS
+        args.handle = file
+        args.offset = EDGES[i]
+        match s.ask_with(@&pool, StoreKind.Read, args, "", "", 8, @none)
+            Ok(r) => assert r.value == 0, "nothing is there"
+            Err(_) => pass
+        let put: Result<Reply, Errno> =
+            s.ask_with(@&pool, StoreKind.Write, args, "", "", 4, "over".as_bytes())
+        assert put.is_err(), "no such place"
+        assert s.ask(@&pool, StoreKind.Truncate, args, "").is_err(), "no such size"
+    match s.ask_with(@&pool, StoreKind.ReadFile, NO_ARGS, "/store/f", "", 8, @none)
+        Ok(r) =>
+            assert r.value == 4 and r.aux == 4, "the file is as it was"
+            assert strview_from_bytes(s.data()).starts_with("kept")
+        Err(_) => assert false, "the file reads"
+    0
+
+[[test]]
+fn test_pool_refuses_a_cookie_it_never_gave() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    write_file(@&s, @&pool, "/store/f", "x")
+    let dir: u32 = opened(@&s, @&pool, StoreKind.OpenDir, 0, "/store")
+    let none: [0]u8 = []
+    for i in 0..6
+        var args: ReqArgs = NO_ARGS
+        args.handle = dir
+        args.offset = EDGES[i]
+        match s.ask_with(@&pool, StoreKind.Entries, args, "", "", 608, @none)
+            Ok(r) => assert r.value <= 2, "no more than fit"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_pool_takes_any_time_and_goes_on() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    write_file(@&s, @&pool, "/store/f", "x")
+    for i in 0..6
+        var args: ReqArgs = NO_ARGS
+        args.arg = EDGES[i]
+        let set: Result<Reply, Errno> = s.ask(@&pool, StoreKind.SetModified, args, "/store/f")
+        assert set.is_ok() == (EDGES[i] >> 63 == 0), "a time before the epoch is refused"
+    assert s.ask(@&pool, StoreKind.Mkdir, NO_ARGS, "/store/d").is_ok(), "a time is left"
+    assert s.ask(@&pool, StoreKind.Sync, NO_ARGS, "").is_ok()
+    0
+
+# A link the client may make anywhere it may create, naming what it may not
+# read: the service never follows one, for only the kernel can judge where it
+# leads.
+[[test]]
+fn test_pool_refuses_to_follow_a_link_out_of_the_authority() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var owner: Session = session()
+    assert owner.ask(@&pool, StoreKind.Mkdir, NO_ARGS, "/store/mine").is_ok()
+    assert owner.ask(@&pool, StoreKind.Mkdir, NO_ARGS, "/store/theirs").is_ok()
+    write_file(@&owner, @&pool, "/store/theirs/secret", "hidden")
+    let caps: [1]AuthCap = [auth_cap("/store/mine", ALL_RIGHTS)]
+    var s: Session = session_with(@caps)
+    let none: [0]u8 = []
+    let targets: [4]StrView = [
+        "/store/theirs", "../theirs", "/store/theirs/secret", "../theirs/secret",
+    ]
+    let links: [4]StrView = ["/store/mine/1", "/store/mine/2", "/store/mine/3", "/store/mine/4"]
+    let inside: [2]StrView = ["/store/mine/1/secret", "/store/mine/2/secret"]
+    for i in 0..4
+        let made: Result<Reply, Errno> =
+            s.ask_with(@&pool, StoreKind.Symlink, NO_ARGS, links[i], targets[i], 0, @none)
+        assert made.is_ok()
+        assert s.ask(@&pool, StoreKind.Open, NO_ARGS, links[i]).is_err(), "a link is no file"
+        assert s.ask(@&pool, StoreKind.OpenDir, NO_ARGS, links[i]).is_err(), "nor a directory"
+        assert s.ask_with(@&pool, StoreKind.ReadFile, NO_ARGS, links[i], "", 8, @none).is_err()
+    for i in 0..2
+        assert s.ask(@&pool, StoreKind.Open, NO_ARGS, inside[i]).is_err(), "nothing is below a link"
+        assert s.ask(@&pool, StoreKind.Remove, NO_ARGS, inside[i]).is_err()
+        assert s.ask_with(@&pool, StoreKind.Stat, NO_ARGS, inside[i], "", 40, @none).is_err()
+    0
