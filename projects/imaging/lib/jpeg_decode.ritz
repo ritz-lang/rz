@@ -24,7 +24,7 @@ import ritzlib.result { Result }
 import image { Image, ImageError }
 import jpeg_colour { Plane, planes_to_image }
 import jpeg_frame {
-    Component, Frame, Scan, ScanMember, ceil_div, coding_of, is_frame
+    Component, Frame, McuGrid, Scan, ScanMember, coding_of, is_frame
 }
 import jpeg_huffman { JpegBits, JpegHuffman }
 import jpeg_idct { idct_block }
@@ -37,6 +37,7 @@ const BLOCK_SIZE: i64 = 8
 const LAST_COEFFICIENT: i64 = 63
 const ZERO_RUN_16: u8 = 0xF0
 const RESTART_MARKERS: i64 = 8
+const BITS_PER_BYTE: i64 = 8
 const HIGH_NIBBLE: u8 = 4       # the shift to a byte's high four bits
 const LOW_NIBBLE: u8 = 0x0F
 
@@ -106,9 +107,6 @@ impl JpegDecoder
         self.tables.reset()?
         var markers: MarkerReader = MarkerReader.new(bytes)
         read_to_frame(@&markers, @&self.tables, @&self.frame)?
-        shape_planes(@self.frame, @&self.planes)?
-        if self.frame.is_progressive()
-            shape_coefficients(@self.frame, @&self.coefficients)?
         var scans: i64 = 0
         var end: i64 = bytes.len
         loop
@@ -122,6 +120,8 @@ impl JpegDecoder
             if segment.kind == SOS
                 self.scan.parse(@self.frame, @self.tables, segment.data)?
                 self.frame.begin_scan(@self.scan, @self.tables)?
+                if scans == 0
+                    self.shape_for_first_scan(bytes.len - markers.at)?
                 let decoded: Result<i64, ImageError> = self.decode_scan(bytes, markers.at)
                 match scan_end(@self.frame, scans, decoded)?
                     Some(at) => markers.at = at
@@ -137,6 +137,18 @@ impl JpegDecoder
             self.transform_coefficients()
         assemble(@self.frame, @self.planes, @&self.full, out)?
         Ok(end)
+
+    # Allocates the frame's planes and coefficients, now that its first scan is
+    # known and `bytes_left` bytes follow the scan's header. Truncated, and
+    # nothing allocated, when those cannot hold a bit for each of its blocks,
+    # the least a first scan sends.
+    fn shape_for_first_scan(self: @&JpegDecoder, bytes_left: i64) -> Result<(), ImageError>
+        if self.frame.blocks_of(@self.scan) > bytes_left * BITS_PER_BYTE
+            return Err(ImageError.Truncated)
+        shape_planes(@self.frame, @&self.planes)?
+        if self.frame.is_progressive()
+            shape_coefficients(@self.frame, @&self.coefficients)?
+        Ok(())
 
     # Decodes the entropy-coded data at `bytes[at]` into the scan's planes, or
     # a progressive frame's coefficients, and returns the offset of the marker
@@ -156,20 +168,11 @@ impl JpegDecoder
     # Decodes each MCU of the scan, minding restart intervals.
     fn decode_mcus(self: @&JpegDecoder, bits: @&JpegBits) -> Result<(), ImageError>
         self.scan.restart()
-
-        # A scan of one component codes each of its blocks as an MCU of its own,
-        # covering only the blocks that hold image samples.
         let single: bool = self.scan.members.len() == 1
-        let only: i64 = self.scan.members[0].index
-        var across: i64 = self.frame.mcus_x
-        var down: i64 = self.frame.mcus_y
-        if single
-            across = ceil_div(self.planes[only].width, BLOCK_SIZE)
-            down = ceil_div(self.planes[only].height, BLOCK_SIZE)
-
+        let mcus: McuGrid = self.frame.mcus_of(@self.scan)
         let interval: i64 = self.tables.restart_interval
         var next_restart: i64 = 0
-        for n in 0..(across * down)
+        for n in 0..(mcus.across * mcus.down)
             if interval > 0 and n > 0 and n % interval == 0
                 if not bits.restart(next_restart)
                     return Err(ImageError.BadImageData)
@@ -178,9 +181,9 @@ impl JpegDecoder
             if bits.overran()
                 return Err(ImageError.Truncated)
             if single
-                self.decode_block(bits, 0, n % across, n / across)?
+                self.decode_block(bits, 0, n % mcus.across, n / mcus.across)?
             else
-                self.decode_mcu(bits, n % across, n / across)?
+                self.decode_mcu(bits, n % mcus.across, n / mcus.across)?
         Ok(())
 
     # Decodes the interleaved MCU at column `mx`, row `my`: each member's h x v
@@ -272,9 +275,7 @@ fn shape_planes(frame: @Frame, planes: @&Vec<Plane>) -> Result<(), ImageError>
         let v: i64 = frame.components[i].v
         let stride: i64 = frame.mcus_x * h * BLOCK_SIZE
         let rows: i64 = frame.mcus_y * v * BLOCK_SIZE
-        let width: i64 = ceil_div(frame.width * h, frame.h_max)
-        let height: i64 = ceil_div(frame.height * v, frame.v_max)
-        planes[i].reshape(stride, rows, width, height)?
+        planes[i].reshape(stride, rows, frame.samples_across(i), frame.samples_down(i))?
     Ok(())
 
 

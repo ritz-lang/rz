@@ -182,7 +182,8 @@ before anything is allocated; inflated PNG data is capped at exactly the size
 the header implies; LZW data is refused before its indices are allocated
 when it is too short to hold the frame, and a GIF's canvas is allocated only
 once its first frame has decoded, so a caller can refuse `Animation.width` x
-`height` first; a progressive JPEG's coefficients take two bytes per sample
+`height` first; a JPEG's planes are allocated only when the data after its
+first scan header could hold that scan; a progressive JPEG's coefficients take two bytes per sample
 of its padded planes; at most 64 scans may code a component, as a scan of a
 few bytes can visit every block; every length, code and index is checked
 against what is left.
