@@ -1,0 +1,128 @@
+# test/test_sec_vorbis.ritz - Vorbis setup headers built to cost the decoder
+# more than they hold.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+
+import audio.vorbis { VorbisSynth }
+import audio.vorbis_codebook { VorbisError }
+import audio.vorbis_setup { VorbisIdent, VorbisSetup, parse_vorbis_setup }
+
+const MAX_DIMENSIONS: i64 = 65535
+const LONG_BLOCK: i64 = 8192
+const SYNC: i64 = 0x564342
+
+
+# Fields written lowest bit first, as Vorbis packs them.
+struct BitWriter
+    out: Vec<u8>
+    bit: i64
+
+impl BitWriter
+    fn new() -> BitWriter
+        BitWriter { out: vec_new<u8>(), bit: 0 }
+
+    fn put(self: @&BitWriter, v: i64, n: i64)
+        for i in 0..n
+            if self.bit % 8 == 0
+                self.out.push(0)
+            let one: u8 = ((v >> i) & 1) as u8
+            self.out[self.bit / 8] = self.out[self.bit / 8] | (one << ((self.bit % 8) as u8))
+            self.bit += 1
+
+    fn bytes(self: @BitWriter) -> [u8]
+        self.out[0..self.out.len]
+
+
+# A setup header: one codebook of two entries, each a 65535-value vector,
+# and a residue of one-sample partitions coded by it in all eight passes.
+fn wide_vector_setup() -> BitWriter
+    var w = BitWriter.new()
+    w.put(5, 8)
+    for b in "vorbis"
+        w.put(b as i64, 8)
+    w.put(0, 8)                 # one codebook
+    w.put(SYNC, 24)
+    w.put(MAX_DIMENSIONS, 16)
+    w.put(2, 24)
+    w.put(0, 2)                 # neither ordered nor sparse
+    w.put(0, 10)                # two codewords of one bit
+    w.put(1, 4)                 # a lattice
+    w.put(0, 32)
+    w.put(0, 32)
+    w.put(0, 4)
+    w.put(0, 1)
+    w.put(0, 1)                 # its one value
+    w.put(0, 6)
+    w.put(0, 16)
+    w.put(0, 6)                 # one floor, of type 1, with no partitions
+    w.put(1, 16)
+    w.put(0, 5)
+    w.put(0, 2)
+    w.put(4, 4)
+    w.put(0, 6)                 # one residue, of type 1, over the whole block
+    w.put(1, 16)
+    w.put(0, 24)
+    w.put(0xFFFFFF, 24)
+    w.put(0, 24)                # partitions of one sample
+    w.put(0, 6)
+    w.put(0, 8)
+    w.put(7, 3)
+    w.put(1, 1)
+    w.put(31, 5)
+    for _ in 0..8
+        w.put(0, 8)
+    w.put(0, 6)                 # one mapping
+    w.put(0, 16)
+    w.put(0, 4)
+    w.put(0, 24)
+    w.put(0, 6)                 # one mode, a long block
+    w.put(1, 1)
+    w.put(0, 32)
+    w.put(0, 8)
+    w.put(1, 1)
+    w
+
+
+# A decoder for stereo long blocks with the setup above.
+[[test_helper]]
+fn wide_vector_synth() -> VorbisSynth
+    let ident = VorbisIdent {
+        channels: 2, rate: 44100, bitrate_max: 0, bitrate_nominal: 0, bitrate_min: 0,
+        blocksize_short: LONG_BLOCK, blocksize_long: LONG_BLOCK
+    }
+    let w: BitWriter = wide_vector_setup()
+    match parse_vorbis_setup(w.bytes(), @ident)
+        Ok(setup) => VorbisSynth.new(setup)
+        Err(e) =>
+            eprint("{e.describe()}\n")
+            assert false, "the setup header parses"
+            VorbisSynth.new(parse_vorbis_setup(w.bytes(), @ident).unwrap())
+
+
+# Decodes a packet of `len` bytes, both floors used and then zeros, a
+# codeword a bit.
+[[test_helper]]
+fn decodes_zeros(len: i64)
+    var synth: VorbisSynth = wide_vector_synth()
+    var packet: Vec<u8> = vec_zeroed<u8>(len)
+    packet[0] = 0x08            # channel 0's floor flag
+    packet[2] = 0x10            # channel 1's
+    match synth.decode(packet[0..packet.len])
+        Ok(frames) =>
+            assert frames == 0, "the first packet gives no output"
+        Err(_) =>
+            assert false, "the packet decodes"
+
+
+# 8 KB: the residue bits a stereo block of 8192 can hold.
+[[test]]
+fn test_vorbis_residue_survives_vectors_wider_than_their_partition() -> i32
+    decodes_zeros(8200)
+    0
+
+
+[[test]]
+fn test_vorbis_residue_decodes_a_short_packet_of_wide_vectors() -> i32
+    decodes_zeros(64)
+    0
