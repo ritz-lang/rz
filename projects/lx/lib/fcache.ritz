@@ -23,6 +23,7 @@ import ritzlib.strview { StrView }
 import lib.fd { HOST_FD_CAP }
 import lib.guestpath { PathBuf, PATH_BUF_CAP }
 import lib.hostpos { HostPositions }
+import lib.names { INO_HOME, INO_TAG }
 
 # Chains of lines, by page and by file. A power of two.
 const BUCKET_BITS: u64 = 14
@@ -70,13 +71,20 @@ pub struct CacheLine
     used: bool
     cut: bool                           # a truncate left the page past the file's end
 
-# A file that descriptors or lines know by `key`, and the name it was
-# opened as. A file no rename can reach, one that lost its last name or
-# whose name does not fit, has an empty one.
+# A file that descriptors, lines or watches know by `key`, and the name it
+# was opened as. A file no rename can reach, or whose name does not fit, has
+# an empty one.
 struct KnownFile
     key: u64                            # 0: a free entry
-    refs: i64                           # the descriptors and lines that use `key`
+    refs: i64                           # the descriptors, lines and watches that use `key`
+    gone: bool                          # it lost its last name, which was `name`
     name: PathBuf
+
+# What the guest opened a host descriptor's file for.
+pub enum OpenUse
+    Reads
+    Writes                              # and may read
+    Names                               # O_PATH
 
 # What pages_past found: `count` pages, and where it stopped, for the next
 # call to go on from.
@@ -92,7 +100,7 @@ pub struct FileCache
     by_page: [BUCKETS]i32               # the first line of each chain
     by_file: [BUCKETS]i32
     files: [HOST_FD_CAP]u64             # the file each host descriptor has open
-    writing: [HOST_FD_CAP]bool          # and whether the guest opened it for writing
+    uses: [HOST_FD_CAP]OpenUse          # and what the guest opened it for
     places: HostPositions               # and where in it each one is
     nameless: u64                       # files that lost their last name
     known: [KNOWN_CAP]KnownFile
@@ -181,20 +189,24 @@ impl FileCache
         if self.files[host] != 0
             self.release(self.files[host])
         self.files[host] = ino
-        self.writing[host] = false
-        self.hold(ino, name)
+        self.uses[host] = OpenUse.Reads
+        let _held: bool = self.hold(ino, name)
 
-    # The guest opened `host`'s file for writing.
-    pub fn opened_to_write(self: @&FileCache, host: i64)
+    # The guest opened `host`'s file for `use`.
+    pub fn opened_for(self: @&FileCache, host: i64, use: OpenUse)
         if 0 <= host < HOST_FD_CAP
-            self.writing[host] = true
+            self.uses[host] = use
+
+    # What the guest opened `host`'s file for, as opened_for was told.
+    pub fn use_of(self: @FileCache, host: i64) -> OpenUse
+        if 0 <= host < HOST_FD_CAP then self.uses[host] else OpenUse.Names
 
     # Whether a descriptor that writes file `ino` is open.
     pub fn is_written(self: @FileCache, ino: u64) -> bool
         if ino == 0
             return false
         for host in 0..HOST_FD_CAP
-            if self.files[host] == ino and self.writing[host]
+            if self.files[host] == ino and self.uses[host] == OpenUse.Writes
                 return true
         false
 
@@ -215,27 +227,31 @@ impl FileCache
                 return Some(i)
         None
 
-    # One more descriptor or line knows the file by `key`, named `name`
-    # if the cache did not know it yet.
-    fn hold(self: @&FileCache, key: u64, name: StrView)
+    # One more descriptor, line or watch knows the file by `key`, named
+    # `name` if the cache did not know it yet. Whether the cache has room for
+    # it: if not, there is nothing to release.
+    pub fn hold(self: @&FileCache, key: u64, name: StrView) -> bool
         match self.known_of(key)
             Some(i) =>
                 self.known[i].refs += 1
-                return
+                return true
             None => pass
         for i in 0..KNOWN_CAP
             if self.known[i].key == 0
                 self.known[i].key = key
                 self.known[i].refs = 1
+                self.known[i].gone = false
                 self.known[i].name.len = 0
                 match self.known[i].name.set(name)
                     Ok(_) => pass
                     Err(_) => pass              # too long: no name
                 if i >= self.known_top
                     self.known_top = i + 1
-                return
+                return true
+        false
 
-    fn release(self: @&FileCache, key: u64)
+    # One that held the file by `key` is done with it.
+    pub fn release(self: @&FileCache, key: u64)
         match self.known_of(key)
             Some(i) =>
                 self.known[i].refs -= 1
@@ -249,7 +265,7 @@ impl FileCache
         let start: i64 = if from < 0 then 0 else from
         for i in start..self.known_top
             let entry: @KnownFile = @self.known[i]
-            if entry.key != 0 and entry.name.len >= dir.len and entry.name.view().starts_with(dir)
+            if entry.key != 0 and not entry.gone and entry.name.len >= dir.len and entry.name.view().starts_with(dir)
                 if entry.name.len == dir.len or entry.name.bytes[dir.len] == '/'
                     return Some(i)
         None
@@ -267,8 +283,16 @@ impl FileCache
     # The name file `key` is known by, or None. A view into the cache, good
     # until its entry changes.
     pub fn name_of(self: @FileCache, key: u64) -> Option<StrView>
+        if self.is_nameless(key) then None else self.last_name(key)
+
+    # name_of, or for a file that lost its last name, that name.
+    pub fn last_name(self: @FileCache, key: u64) -> Option<StrView>
         let i: i64 = self.known_of(key)?
         if self.known[i].name.len == 0 then None else Some(self.known[i].name.view())
+
+    # Whether `key` is that of a file that lost its last name (unnamed).
+    pub fn is_nameless(self: @FileCache, key: u64) -> bool
+        (key & (INO_TAG | INO_HOME | NAMELESS)) == NAMELESS
 
     # The key of known file `index`. 0 for a free entry.
     pub fn key_at(self: @FileCache, index: i64) -> u64
@@ -288,18 +312,11 @@ impl FileCache
         let name: @&PathBuf = @&self.known[index].name
         if cut < 0 or cut > name.len
             return None
-        let tail: i64 = name.len - cut
-        if to.len + tail > PATH_BUF_CAP
-            name.len = 0
-            return None
-        # The tail moves first, from the end it moves toward.
-        for k in 0..tail
-            let i: i64 = if to.len > cut then tail - 1 - k else k
-            name.bytes[to.len + i] = name.bytes[cut + i]
-        for i in 0..to.len
-            name.bytes[i] = to.get(i)
-        name.len = to.len + tail
-        Some(name.view())
+        match name.replace_head(cut, to)
+            Ok(_) => Some(name.view())
+            Err(_) =>
+                name.len = 0
+                None
 
     # A host descriptor open on file `ino`, or None.
     pub fn host_with(self: @FileCache, ino: u64) -> Option<i64>
@@ -353,7 +370,7 @@ impl FileCache
         let key: u64 = NAMELESS | self.nameless
         self.renamed(ino, key)
         match self.known_of(key)
-            Some(i) => self.known[i].name.len = 0
+            Some(i) => self.known[i].gone = true
             None => pass
         key
 
@@ -444,7 +461,7 @@ impl FileCache
         }
         self.chain(index)
         self.count += 1
-        self.hold(ino, "")
+        let _held: bool = self.hold(ino, "")
         true
 
     # Forget line `index`, whose page no mapping holds.

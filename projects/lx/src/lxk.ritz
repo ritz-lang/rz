@@ -117,6 +117,13 @@ import lib.creds {
     NGROUPS_CAP, O_ACCMODE,
     OPEN_TRUNCATE, R_OK, W_OK, X_OK,
 }
+import lib.inotify {
+    watch_ask, FileWatch, WatchAsk, WatchTable, IN_ACCESS, IN_ATTRIB, IN_CLOSE_NOWRITE,
+    IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM,
+    IN_MOVED_TO, IN_MOVE_SELF, IN_OPEN, LINUX_INOTIFY_ADD_WATCH, LINUX_INOTIFY_INIT,
+    LINUX_INOTIFY_INIT1, LINUX_INOTIFY_RM_WATCH,
+}
+import lib.notequeue { Event, NoteQueue, IN_IGNORED }
 import lib.ipcabi {
     read_msq_set, write_msginfo, write_msqid_ds, write_semid_ds, write_seminfo, MSGINFO_BYTES,
     MSQID_DS_BYTES, SEMID_DS_BYTES, SEMINFO_BYTES,
@@ -146,7 +153,7 @@ import lib.synth {
     TaskView,
     fd_dirents, pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
-    proc_pid_path, PidPath, ProcState, write_children, write_fdinfo, write_maps,
+    proc_pid_path, PidPath, ProcState, write_children, write_fdinfo, write_maps, write_watch,
     write_meminfo, write_net_dev, write_smaps, write_stat, write_status, write_uptime,
     write_limits, write_loadavg, LoadCounts,
 }
@@ -255,7 +262,7 @@ import lib.fileflags {
     stat_flags_known, sync_range_ask, transfer_ask,
 }
 import lib.filetimes { TIMES_BYTES, TimesForm }
-import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
+import lib.fcache { CacheLine, FileCache, OpenUse, LineSync, PagesPast }
 import lib.parked { ParkedLink, ParkedLinks, PARK_FROM, dir_of, is_parked_name }
 import lib.pagecache { Confirmed, Insert, PageCache }
 import lib.freshpage { filled_or_wiped }
@@ -1134,9 +1141,9 @@ fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<StrVi
             if not slot_is_dir(slot)
                 return Err(ENOTDIR)
             let scratch: @&PathScratch = lookup_scratch()
-            let dn: i64 = match g_fds.copy_path(slot, @scratch.dir)
-                Ok(k) => k
-                Err(_) => return Err(EFAULT)
+            let dn: i64 = name_now(slot, @scratch.dir)
+            if dn < 0
+                return Err(dn)
             searched_from(bytes_view(@scratch.dir, dn), text, last, ids)
 
 # `path` against `base`, as absolute_from, when the task, asking as `ids`,
@@ -1484,10 +1491,12 @@ fn apply_close(plan: ClosePlan) -> Closed
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
                 wake_anything()
-                match g_cache.file_of(host)
-                    Some(ino) => regrow_from(host, ino)
-                    None => pass
+                let file: u64 = g_cache.file_of(host).unwrap_or(0)
+                if file != 0
+                    regrow_from(host, file)
+                    tell_closed(host, file)
                 g_cache.closed(host)
+                end_if_unused(file)
                 return Closed { rc: hypercall(NATIVE_CLOSE, host, 0, 0, 0), last: true }
             Closed { rc: 0, last: false }
         ClosePlan.Socket(id) => Closed { rc: 0, last: drop_sock(id) }
@@ -1508,6 +1517,7 @@ fn apply_close(plan: ClosePlan) -> Closed
 fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
     let file: FileKey = plan.file(owner, slot)
     let done: Closed = apply_close(plan)
+    g_closing.len = 0
     if done.last
         g_epolls.forget(file)
         if g_flock.release(file)
@@ -1554,7 +1564,7 @@ fn pipe_end_of(slot: i64) -> Option<PipeEnd>
             match obj
                 Fifo(open) =>
                     Some(PipeEnd { id: open.pipe, end: open.end, nonblock: g_objs.nonblocking(id) })
-                Memory | Mqueue | Uring | Event | Timer | Signal | Pty | Link => None
+                Memory | Mqueue | Uring | Event | Timer | Signal | Pty | Inotify | Link => None
         FdKind.Empty | FdKind.Stdio | FdKind.Host => None
         FdKind.Synth | FdKind.Socket | FdKind.Epoll => None
 
@@ -3197,14 +3207,20 @@ fn open_fdinfo(fd: i64, n: i64, flags: u64) -> i64
         shown = shown | O_CLOEXEC
     var text: Fill = fill_into(g_synth)
     write_fdinfo(@&text, if here < 0 then 0 else here, shown, mount_of(fd))
-    let bytes: StrView = text.view()
+    match g_fds.object_of(fd_slot(fd as u64))
+        Some(id) => list_watches(@&text, id)
+        None => pass
+    let bytes: [u8] = text.view().as_bytes()
     var file: MemoryFile = MemoryFile.new()
-    let page: u64 = memory_page(@&file, 0, true)
-    if page == 0
-        release_memory(file)
-        return ENOMEM
-    span_at(page, bytes.len).copy_from(bytes.as_bytes())
-    file.size = bytes.len as u64
+    while file.size < bytes.len as u64
+        let page: u64 = memory_page(@&file, file.size, true)
+        if page == 0
+            release_memory(file)
+            return ENOMEM
+        let rest: [u8] = bytes[file.size as i64..bytes.len]
+        let part: [u8] = if rest.len > PAGE as i64 then rest[0..PAGE as i64] else rest
+        span_at(page, part.len).copy_from(part)
+        file.size += part.len as u64
     install_opened(Obj.Memory(file), n, flags)
 
 # fstat of an open FIFO: its file's, which it may have outlived.
@@ -3267,9 +3283,8 @@ fn fstat_fd(fd: u64, statbuf: StatTarget) -> i64
         FdKind.Object | FdKind.Epoll => object_stat(slot, statbuf)
         FdKind.Stdio | FdKind.Host =>
             var remembered: [GUEST_PATH_CAP]u8
-            let remembered_n: i64 = match g_fds.copy_path(slot, @remembered)
-                Ok(k) => k
-                Err(_) => 0
+            let named: i64 = path_into(slot, @remembered)
+            let remembered_n: i64 = if named < 0 then 0 else named
             host_fstat(g_fds.host_of(slot), statbuf, @remembered, remembered_n)
 
 fn stat_copied(nr: i64, n: i64, statbuf: StatTarget) -> i64
@@ -3463,7 +3478,7 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
         g_path[i] = built[i]
         i += 1
     let create: u64 = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC
-    host_open(full, create, mode)
+    open_file(full, create, mode, Making.Unnamed)
 
 # An exclusive create (O_CREAT with O_EXCL) asks the host first: a name
 # already there is EEXIST whatever the directory allows, as on Linux, and
@@ -3472,6 +3487,14 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
 fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if (flags & O_TMPFILE) != 0
         return open_unnamed(n, mode)
+    open_file(n, flags, mode, Making.Named)
+
+# Whether a file an open makes has the name it was opened by.
+enum Making
+    Named
+    Unnamed                 # O_TMPFILE
+
+fn open_file(n: i64, flags: u64, mode: u64, making: Making) -> i64
     let exclusive: bool = (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
     if exclusive and g_shm.knows(bytes_view(g_path, n))
         return EEXIST
@@ -3519,9 +3542,17 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
             Err(e) => return unmake(@host, got, e)
     g_shm.learn(bytes_view(g_path, n))
     match made_in
-        Some(dir) => record_created(n, dir)
+        Some(dir) =>
+            record_created(n, dir)
+            if making == Making.Named
+                tell_made(n, Kind.File)
         None => pass
-    install_host_file(got, n, use, flags)
+    let fd: i64 = install_host_file(got, n, use, flags)
+    if fd >= 0 and (flags & O_PATH) == 0
+        tell_slot(fd, IN_OPEN)
+        if made_in.is_none() and (flags & OPEN_TRUNCATE) != 0
+            tell_slot(fd, IN_MODIFY)
+    fd
 
 # Whether open flags `flags` may change the file: write access, or O_TRUNC.
 fn opens_for_write(flags: u64) -> bool
@@ -3548,8 +3579,9 @@ fn runs_image(n: i64) -> bool
 fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
     g_cache.opened(file, ino, name)
     match access_of_flags(asked)
-        FdAccess.Write | FdAccess.ReadWrite => g_cache.opened_to_write(file)
-        FdAccess.Neither | FdAccess.Read | FdAccess.PathOnly => pass
+        FdAccess.Write | FdAccess.ReadWrite => g_cache.opened_for(file, OpenUse.Writes)
+        FdAccess.PathOnly => g_cache.opened_for(file, OpenUse.Names)
+        FdAccess.Neither | FdAccess.Read => pass
     if (asked & OPEN_TRUNCATE) != 0
         bus_past_end(ino, 0)
     ra_opened(file, ino)
@@ -3643,7 +3675,13 @@ fn open_fifo(n: i64, flags: u64) -> i64
             0
         Ready(open) =>
             wake_retry()
-            install_opened(Obj.Fifo(open), n, flags)
+            install_fifo(open, n, flags)
+
+fn install_fifo(open: FifoOpen, n: i64, flags: u64) -> i64
+    let fd: i64 = install_opened(Obj.Fifo(open), n, flags)
+    if fd >= 0
+        tell_slot(fd, IN_OPEN)
+    fd
 
 # A descriptor for `obj`, opened with `flags` as g_path[0..n]. What the
 # object holds is its own from here, and given back when this fails.
@@ -3672,14 +3710,37 @@ fn is_link_fd(slot: i64) -> bool
         Some(obj) =>
             match obj
                 Link => true
-                Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => false
+                Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Inotify => false
         None => false
 
-# The path `slot` was opened as, copied into g_path: its length, or an errno.
-fn path_of_slot(slot: i64) -> i64
-    match g_fds.copy_path(slot, g_path)
-        Ok(n) => if n <= 0 then ENOENT else n
+# A name of what `slot` has open as the files are named now, into `dest`: its
+# length, ENOENT when every name of it is gone, or an errno.
+fn name_now(slot: i64, dest: [u8]) -> i64
+    let n: i64 = match g_fds.copy_path(slot, dest)
+        Ok(k) => k
+        Err(fail) => return fd_errno(fail)
+    match file_key(slot)
+        Some(key) =>
+            if n == 0 or name_key(bytes_view(dest, n)) == key
+                return n
+            let known: StrView = g_cache.name_of(key).unwrap_or("")
+            if known.len == 0 or name_key(known) != key
+                return ENOENT
+            take_bytes(known.as_bytes(), known.len, dest)
+        None => n
+
+# name_now, or for a file with no name left the path `slot` was opened as.
+fn path_into(slot: i64, dest: [u8]) -> i64
+    let now: i64 = name_now(slot, dest)
+    if now != ENOENT
+        return if now == 0 then ENOENT else now
+    match g_fds.copy_path(slot, dest)
+        Ok(n) => n
         Err(fail) => fd_errno(fail)
+
+# path_into for g_path.
+fn path_of_slot(slot: i64) -> i64
+    path_into(slot, g_path)
 
 # The FIFO open `slot` names, or None when it is no FIFO's descriptor.
 fn fifo_at(slot: i64) -> Option<FifoOpen>
@@ -3687,7 +3748,7 @@ fn fifo_at(slot: i64) -> Option<FifoOpen>
     let obj: Obj = g_objs.get(id)?
     match obj
         Fifo(open) => Some(open)
-        Memory | Event | Timer | Signal | Mqueue | Uring | Pty | Link => None
+        Memory | Event | Timer | Signal | Mqueue | Uring | Pty | Inotify | Link => None
 
 # Task `slot`'s open of a FIFO under way, given up: its end goes.
 fn drop_opening(slot: i64)
@@ -3714,7 +3775,7 @@ fn resume_opening(n: i64, flags: u64) -> Option<i64>
     match g_fifos.met(held.opening)
         Some(open) =>
             g_tasks[g_cur].opening = None
-            Some(install_opened(Obj.Fifo(open), n, flags))
+            Some(install_fifo(open, n, flags))
         None =>
             g_yield = true
             Some(0)
@@ -3845,6 +3906,7 @@ fn linux_close(fd: u64) -> i64
     if not may_close(slot)
         return 0
     let file: Option<u64> = file_key(slot)
+    note_closing(g_fds, slot)
     match g_fds.close(slot)
         Ok(plan) =>
             drop_file_locks(file)
@@ -4048,9 +4110,9 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
         return EBADF
     if count == 0
         return 0
-    let n: i64 = match g_fds.copy_path(fd, g_path)
-        Ok(k) => k
-        Err(_) => return EFAULT
+    let n: i64 = path_of_slot(fd)
+    if n < 0
+        return n
     if g_fds.pos_of(fd) < 2
         return directory_prefix(fd, va, count, g_path, n)
     var raw: [4096]u8
@@ -4082,7 +4144,11 @@ fn linux_getdents(fd: u64, va: u64, count: u64) -> i64
             if not slot_is_dir(slot)
                 return ENOTDIR
             dents_synth(slot, va, count)
-        FdKind.Host => dents_host(slot, va, count)
+        FdKind.Host =>
+            let listed: i64 = dents_host(slot, va, count)
+            if listed >= 0
+                tell_slot(slot, IN_ACCESS | IN_ISDIR)
+            listed
 
 # True when `more` bytes of mappings keep the process within RLIMIT_AS.
 # The break counts from its floor; the image and the stack are not counted.
@@ -5816,6 +5882,7 @@ fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
     )
     if made == 0
         record_created(n, dir)
+        tell_made(n, Kind.File)
     made
 
 fn linux_symlink(target_va: u64, link_va: u64) -> i64
@@ -5898,17 +5965,9 @@ fn copy_user_bytes(va: u64, dest: [u8], n: i64) -> bool
         i += 1
     true
 
-# The path stored for `fd`, or an errno.
+# path_into for the descriptor `fd`.
 fn path_of_fd(fd: i64, dest: [u8]) -> i64
-    if fd < 0
-        return EBADF
-    let slot: i64 = fd_slot(fd as u64)
-    match g_fds.copy_path(slot, dest)
-        Ok(k) =>
-            if k <= 0
-                return ENOENT
-            k
-        Err(_) => EBADF
+    if fd < 0 then EBADF else path_into(fd_slot(fd as u64), dest)
 
 fn live_fd(fd: i64) -> bool
     match g_fds.kind_of(fd_slot(fd as u64))
@@ -5997,6 +6056,7 @@ fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
     var bits: u64 = dir_creation_mode(mode, g_tasks[g_cur].umask)
     if (dir.perm & S_ISGID) != 0
         bits = bits | (S_ISGID as u64)
+    tell_made(n, Kind.Dir)
     hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, bits as i64, 0)
 
 fn linux_mkdir(path_va: u64, mode: u64) -> i64
@@ -6035,6 +6095,8 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
         if removed == 0
             g_owners.forget(key)
             g_shm.forget_all()
+            end_if_unused(file_unnamed(key))
+            tell_dir(keyed_view(bytes_view(g_path, n), FinalLink.Keep), IN_DELETE | IN_ISDIR)
         return removed
     let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
@@ -6045,13 +6107,15 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
         if last
             g_fifos.unlink(key)
             g_owners.forget(key)
-            file_unnamed(key)
+            tell_name_gone(file_unnamed(key))
         else
             g_cache.name_gone(key, name.view())
+            tell_name_gone(key)
+        tell_dir(name.view(), IN_DELETE)
     rc
 
 # File `from` is known as `to` from now on: its owner, its FIFO, its
-# pages, the descriptors open on it and the locks on it follow.
+# pages, the descriptors open on it, and the locks and watches on it follow.
 fn file_renamed(from: u64, to: u64)
     g_owners.rename(from, to)
     g_fifos.rename(from, to)
@@ -6059,19 +6123,34 @@ fn file_renamed(from: u64, to: u64)
     g_ra.renamed(from, to)
     g_flock.renamed(from, to)
     g_reclocks.renamed(from, to)
+    g_notes.renamed(from, to)
 
-# File `ino` lost its last name: what is open or locked on it keeps it,
-# and a new file of the name is another file.
-fn file_unnamed(ino: u64)
+# File `ino` lost its last name: what is open or locked on it, or watches
+# it, keeps it, and a new file of the name is another file. What it is known
+# by from now on.
+fn file_unnamed(ino: u64) -> u64
     g_ra.drop_file(ino)
     let key: u64 = g_cache.unnamed(ino)
     g_flock.renamed(ino, key)
     g_reclocks.renamed(ino, key)
+    g_notes.renamed(ino, key)
+    key
+
+# Every task whose working directory, root or program is `from`, or below
+# it, has it by `to` from now on. A path that would not fit stays, and leads
+# nowhere.
+fn tasks_moved(from: StrView, to: StrView)
+    for slot in 0..g_task_top
+        let task: @&Task = @&g_tasks[slot]
+        let _cwd: Result<(), PathError> = task.cwd.follow_rename(from, to)
+        let _root: Result<(), PathError> = task.root.follow_rename(from, to)
+        let _exe: Result<(), PathError> = task.exe.follow_rename(from, to)
 
 # The files the cache knows by the name `from`, or by a name below it, go
 # by `to` in its place. One below it takes the key its new name gives: its
 # pages, descriptors and locks follow it there.
 fn names_moved(from: StrView, to: StrView)
+    tasks_moved(from, to)
     g_parked.dir_renamed(from, to)
     var next: Option<i64> = g_cache.named_under(from, 0)
     loop
@@ -6096,7 +6175,8 @@ fn name_moved(index: i64, cut: i64, to: StrView)
                 let moved: u64 = g_names.inode(new_ino)
                 if moved != key
                     file_renamed(key, moved)
-        None => file_unnamed(key)
+        None =>
+            let _key: u64 = file_unnamed(key)
 
 fn linux_unlink(path_va: u64) -> i64
     linux_unlinkat(cwd_fd(), path_va, 0)
@@ -6242,15 +6322,25 @@ fn two_names(naming: Naming, olddir: u64, old_va: u64, newdir: u64, new_va: u64)
             let linked: i64 = name_host(NATIVE_LINK, @from.host, @to.host)
             if linked == 0
                 g_names.link(file_ino(from.name.view()), file_ino(to.name.view()))
+                tell_watches(name_key(from.name.view()), About.itself(IN_ATTRIB))
+                tell_dir(to.name.view(), IN_CREATE)
             linked
         Rename(ask) =>
             match ask
-                Replace | NoReplace => move_name(@from, @to)
+                Replace | NoReplace =>
+                    let moves: bool = name_key(from.name.view()) != name_key(to.name.view())
+                    match move_name(@from, @to)
+                        Ok(over) =>
+                            if moves
+                                tell_move(@from.name, @to.name, over)
+                            0
+                        Err(e) => e
                 Exchange => swap_names(@from, @to)
 
 # Rename `from` to `to`, replacing what is there, on the host and in what
-# lxk keeps by name. 0, or the host's errno with nothing changed.
-fn move_name(from: @NameEnd, to: @NameEnd) -> i64
+# lxk keeps by name: the file `to` named before, if another, as it is known
+# now. Err is the host's errno, with nothing changed.
+fn move_name(from: @NameEnd, to: @NameEnd) -> Result<Option<u64>, i64>
     let src: u64 = file_ino(from.name.view())
     let dst: u64 = file_ino(to.name.view())
     let before: u64 = g_names.inode(src)
@@ -6261,16 +6351,18 @@ fn move_name(from: @NameEnd, to: @NameEnd) -> i64
     if rc == ENOTEMPTY and not g_parked.is_empty() and unpark_dir(to.name.view())
         rc = name_host(NATIVE_RENAME, @from.host, @to.host)
     if rc != 0
-        return rc
+        return Err(rc)
     g_names.rename(src, dst)
+    var replaced: Option<u64> = None
     if replaces
-        file_unnamed(over)
+        replaced = Some(file_unnamed(over))
     else if over != before
         g_cache.name_gone(over, to.name.view())
+        replaced = Some(over)
     file_renamed(before, g_names.inode(dst))
     names_moved(from.name.view(), to.name.view())
     g_shm.forget_all()
-    0
+    Ok(replaced)
 
 # The files at `a` and `b`, both there, change places. The host has no such
 # call, so `a` steps aside under a name no guest path may be. No other
@@ -6287,11 +6379,16 @@ fn swap_names(a: @NameEnd, b: @NameEnd) -> i64
     let id: i64 = match g_parked.add(dir_of(a.name.view()))
         Some(made) => made
         None => return ENOMEM
-    let swapped: i64 = match spare_name(id)
+    let swapped: Result<Option<u64>, i64> = match spare_name(id)
         Some(aside) => swap_through(a, b, @aside)
-        None => ENOMEM
+        None => Err(ENOMEM)
     g_parked.forget(id)
-    swapped
+    match swapped
+        Ok(_) =>
+            tell_move(@a.name, @b.name, None)
+            tell_move(@b.name, @a.name, None)
+            0
+        Err(e) => e
 
 # The name parked link `id` would have, which nothing on the host has. None
 # when other guests have them all.
@@ -6303,18 +6400,16 @@ fn spare_name(id: i64) -> Option<NameEnd>
         g_parked.rename(id)
     None
 
-fn swap_through(a: @NameEnd, b: @NameEnd, aside: @NameEnd) -> i64
-    let stepped: i64 = move_name(a, aside)
-    if stepped < 0
-        return stepped
-    let first: i64 = move_name(b, a)
-    if first < 0
-        let _back: i64 = move_name(aside, a)
+fn swap_through(a: @NameEnd, b: @NameEnd, aside: @NameEnd) -> Result<Option<u64>, i64>
+    move_name(a, aside)?
+    let first: Result<Option<u64>, i64> = move_name(b, a)
+    if first.is_err()
+        let _back: Result<Option<u64>, i64> = move_name(aside, a)
         return first
-    let second: i64 = move_name(aside, b)
-    if second < 0
-        let _b: i64 = move_name(a, b)
-        let _a: i64 = move_name(aside, a)
+    let second: Result<Option<u64>, i64> = move_name(aside, b)
+    if second.is_err()
+        let _b: Result<Option<u64>, i64> = move_name(a, b)
+        let _a: Result<Option<u64>, i64> = move_name(aside, a)
     second
 
 # 0 when the task may make the name g_path[0..to_n] for the file
@@ -6454,7 +6549,8 @@ fn set_times(n: i64, times: @Option<[TIMES_BYTES]u8>, flags: u64) -> i64
         stamp = timespec_ns(@raw, 0)
         if stamp.is_none()
             return EINVAL
-    if u64_at(@raw, 24) == current
+    let modified: u64 = u64_at(@raw, 24)
+    if modified == current
         put_timespec(@raw, 16, now_ns(CLOCK_REALTIME))
     let named: i64 = @host.bytes[0] as i64
     var rc: i64 = hypercall(NATIVE_UTIMENSAT, named, host.len + 1, @raw[0] as i64, flag_n)
@@ -6463,12 +6559,14 @@ fn set_times(n: i64, times: @Option<[TIMES_BYTES]u8>, flags: u64) -> i64
         # none to set; Linux never refuses one.
         rc = 0
     if rc == 0
+        let last: FinalLink = at_final(flags)
         match stamp
             Some(ns) =>
-                let nofollow: bool = (flags & AT_SYMLINK_NOFOLLOW) != 0
-                let last: FinalLink = if nofollow then FinalLink.Keep else FinalLink.Follow
                 g_names.touch(g_names.inode(name_ino(n, last)), ns)
-            None => pass
+                tell_path(n, last, if modified == omit then IN_ACCESS else IN_ATTRIB)
+            None =>
+                if modified != omit
+                    tell_path(n, last, IN_MODIFY)
     rc
 
 fn linux_fchmod(fd: u64, mode: u64) -> i64
@@ -6481,7 +6579,10 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64
             let allowed: i64 = may_chmod(n, false)
             if allowed < 0
                 return allowed
-            hypercall(NATIVE_FCHMOD, host, mode_kept(n, mode) as i64, 0, 0)
+            let done: i64 = hypercall(NATIVE_FCHMOD, host, mode_kept(n, mode) as i64, 0, 0)
+            if done == 0
+                tell_slot(fd_slot(fd), IN_ATTRIB)
+            done
         SyncPlan.Nothing =>
             match slave_at(fd_slot(fd))
                 Some(number) => return chmod_pts(number, mode)
@@ -6540,6 +6641,7 @@ fn chmod_path(n: i64, mode: u64) -> i64
     let done: i64 = hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, bits as i64, 0)
     if done == 0
         g_fifos.chmod(owner_key_at(n, true), bits as u32)
+        tell_path(n, FinalLink.Follow, IN_ATTRIB)
     done
 
 # chown, lchown and fchownat: the owner and group lxk keeps for the file,
@@ -6599,7 +6701,10 @@ fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
     match g_owners.change(key, was, owner)
         Ok(_) => pass
         Err(_) => return ENOSPC
-    drop_set_id_bits(n, follow)
+    let done: i64 = drop_set_id_bits(n, follow)
+    if done == 0
+        tell_path(n, if follow then FinalLink.Follow else FinalLink.Keep, IN_ATTRIB)
+    done
 
 # `was` with the ids a chown gives, ID_KEEP leaving one as it is.
 fn kept_owner(was: Owner, uid: u32, gid: u32) -> Owner
@@ -6639,10 +6744,8 @@ fn linux_fstatfs(fd: u64, va: u64) -> i64
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Host | FdKind.Socket | FdKind.Object | FdKind.Epoll => pass
-    let n: i64 = match g_fds.copy_path(slot, g_path)
-        Ok(k) => k
-        Err(_) => return EFAULT
-    statfs_copied(n, va)
+    let n: i64 = path_of_slot(slot)
+    if n < 0 then n else statfs_copied(n, va)
 
 # A synthesized file system holds no blocks.
 fn synth_statfs(fs: SynthFs, va: u64) -> i64
@@ -6769,10 +6872,10 @@ fn linux_fchdir(fd: u64) -> i64
         FdKind.Synth | FdKind.Host =>
             if not slot_is_dir(slot)
                 return ENOTDIR
-    let n: i64 = match g_fds.copy_path(slot, g_path)
-        Ok(k) => k
-        Err(_) => return EFAULT
-    if n <= 0
+    let n: i64 = name_now(slot, g_path)
+    if n < 0
+        return n
+    if n == 0
         return ENOENT
     enter_dir(n)
 
@@ -7832,6 +7935,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
     if src != dest and not may_close(dest)
         return 0
     let replaced: Option<u64> = file_key(dest)
+    note_closing(g_fds, dest)
     match g_fds.dup2(src, dest)
         Err(fail) => fd_errno(fail)
         Ok(result) =>
@@ -9970,6 +10074,7 @@ fn close_dead_files(slot: i64)
     let owner: i64 = files_owner(slot)
     for fd in 0..FD_SLOTS
         let table: @&FdTable = @&g_tasks[owner].fds
+        note_closing(table, fd as i64)
         match table.close(fd as i64)
             Ok(plan) =>
                 let _closed: i64 = close_slot(owner, fd, plan)
@@ -10951,6 +11056,8 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     g_cache.opened(fd, name_key(name), name)
     let cut: i64 = truncate_host(fd, length)
     close_native(fd)
+    if cut == 0
+        tell_path(n, FinalLink.Follow, IN_MODIFY)
     cut
 
 const SIGXFSZ_NUM: i64 = 25
@@ -11168,9 +11275,12 @@ fn linux_fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64
                 return EBADF
             if end > I64_MAX as u64
                 return EFBIG
-            match how
+            let done: i64 = match how
                 Grow => grow_file(g_fds.host_of(slot), end)
                 KeepSize => 0
+            if done == 0 and not call_waits()
+                tell_slot(slot, IN_MODIFY)
+            done
         FdKind.Object =>
             match object_id(fd)
                 Ok(id) => fallocate_memory(id, end, how)
@@ -12928,6 +13038,11 @@ fn open_program(path: StrView) -> Result<Program, i64>
     if g_cache.is_written(program.key)
         return Err(ETXTBSY)
     program.cache_as = cache_name(fd, path_key)
+    # Linux has read it and closed it by the time it runs.
+    if not g_notes.is_idle()
+        let file: ToldFile = file_at(path, FinalLink.Follow)
+        for event in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE]
+            tell_file(@file, event)
     Ok(program)
 
 # The page cache's name for the program open on host descriptor `fd`, whose
@@ -15076,7 +15191,7 @@ fn object_key(id: i64) -> WaitKey
     match g_objs.get(id)
         Some(obj) =>
             match obj
-                Event => WaitKey.Object(id)
+                Event | Inotify => WaitKey.Object(id)
                 Fifo(open) => WaitKey.Pipe(open.pipe)
                 Timer | Signal | Memory | Mqueue | Uring | Pty | Link => WaitKey.Anything
         None => WaitKey.Anything
@@ -15237,7 +15352,7 @@ fn object_edges(id: i64) -> Edges
                 Mqueue(q, _) => own.plus(g_queues[q].edges)
                 Uring(ring) => own.plus(Edges { input: ring_completions(ring), output: 0 })
                 Signal => own.plus(g_signal_edges)
-                Memory | Event | Timer | Link => own
+                Memory | Event | Timer | Inotify | Link => own
         None => own
 
 # Socket `id` took what the host had for it, or was told to wait: what is
@@ -15274,7 +15389,7 @@ fn is_memory(id: i64) -> bool
         Some(obj) =>
             match obj
                 Memory => true
-                Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => false
+                Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Inotify | Link => false
         None => false
 
 fn linux_epoll_create(size: u64) -> i64
@@ -15357,7 +15472,7 @@ fn next_tick_ns(fd: i64) -> Option<u64>
         Timer(timer) =>
             let now: u64 = now_ns(timer.clock)
             if timer.due(now) then None else timer.wait_ns(now)
-        Memory | Mqueue | Uring | Event | Signal | Fifo | Pty | Link => None
+        Memory | Mqueue | Uring | Event | Signal | Fifo | Pty | Inotify | Link => None
 
 # Whether the caller's descriptor at `watch`'s number still names the file
 # it watches: epoll_wait polls a watch through it. A watch whose number was
@@ -18245,6 +18360,7 @@ fn make_marked(n: i64, text: [u8], perm: u64) -> i64
     if closed < 0
         return closed
     record_created(n, dir)
+    tell_made(n, Kind.File)
     0
 
 # mknodat: a node of lib.nodefile, or an empty file when `mode` names no
@@ -19360,7 +19476,7 @@ fn render(node: Node, subject: Subject) -> i64
                 ProcTimerSlack =>
                     let slack: u64 = g_tasks[slot].persona.timer_slack_ns
                     format_into(@&out, "{slack}\n")
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | ProcInotifyEvents | ProcInotifyInstances | ProcInotifyWatches => unreachable("fixed text renders above")
                 ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => unreachable("fixed text renders above")
                 ProcSysvMsg => write_msg_list(@&out, g_msgs)
                 ProcSysvSem => write_sem_list(@&out, g_sems)
@@ -19378,7 +19494,7 @@ fn render(node: Node, subject: Subject) -> i64
                 ProcShmMax => format_into(@&out, "{g_segs.limits.size}\n")
                 ProcShmAll => format_into(@&out, "{g_segs.limits.pages}\n")
                 ProcShmMni => format_into(@&out, "{g_segs.limits.segments}\n")
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => unreachable("a directory does not render")
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc | ProcSysInotify => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -19520,8 +19636,8 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         ProcPagemap => read_pagemap(fd, va, count)
         ProcMem => move_mem(fd, va, count, MemWay.Read)
         ProcAuxv => read_auxv(fd, va, count)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => unreachable("a directory is EISDIR above")
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | ProcInotifyEvents | ProcInotifyInstances | ProcInotifyWatches => read_rendered(fd, node, va, count)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc | ProcSysInotify => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
@@ -19551,8 +19667,8 @@ fn write_synth(fd: i64, count: u64) -> i64
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack | ProcLimits => EBADF
                 ProcSysvMsg | ProcSysvSem | ProcSysvShm | ProcMsgMax | ProcMsgMnb | ProcMsgMni | ProcSem | ProcShmMax | ProcShmAll | ProcShmMni => EBADF
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => EBADF
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | ProcInotifyEvents | ProcInotifyInstances | ProcInotifyWatches | EtcPasswd | EtcGroup => EBADF
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc | ProcSysInotify => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -19639,8 +19755,8 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             if access_of_flags(flags).writes() and access_copied(n, W_OK, AT_EACCESS) < 0
                 return EACCES
             install_node(node, n, flags)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => install_node(node, n, flags)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | ProcInotifyEvents | ProcInotifyInstances | ProcInotifyWatches => install_node(node, n, flags)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc | ProcSysInotify => install_node(node, n, flags)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n, flags)
 
@@ -19779,7 +19895,7 @@ fn memory_file(id: i64) -> Option<MemoryFile>
     let obj: Obj = g_objs.get(id)?
     match obj
         Memory(file) => Some(file)
-        Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => None
+        Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Inotify | Link => None
 
 # The page of `file` holding byte `at`, below MEMORY_LIMIT: 0 when there
 # is none. With `allocate`, a missing page is made, the file holding one
@@ -19852,7 +19968,10 @@ fn release_object(id: i64) -> bool
                 Memory =>
                     g_maps.forget_object(id)
                     give_back(obj)
-                Fifo | Pty | Event | Timer | Signal | Link => give_back(obj)
+                Fifo(open) =>
+                    tell_fifo_closed(open)
+                    give_back(obj)
+                Pty | Event | Timer | Signal | Inotify | Link => give_back(obj)
         None => pass
     true
 
@@ -19863,6 +19982,7 @@ fn give_back(obj: Obj)
         Memory(file) => release_memory(file)
         Fifo(open) => release_fifo(open.pipe, open.end)
         Pty(open) => release_pty(open)
+        Inotify(instance) => close_inotify(instance)
         Uring | Mqueue | Event | Timer | Signal | Link => pass
 
 # A file's hold on its page `gpa`, at offset `off`, dropped: the mappings
@@ -20911,6 +21031,389 @@ fn linux_eventfd(initval: u64, flags: u64) -> i64
     let ev: EventFd = EventFd.new(initval & U32_MAX, mode)
     install_obj(Obj.Event(ev), (flags & EFD_NONBLOCK) != 0, (flags & EFD_CLOEXEC) != 0)
 
+# inotify (lib.inotify): what the guest's own calls do to its files. Nothing
+# tells lxk what other programs of the host do to them, and a synthesized
+# file (/proc, /dev, /sys) may be watched but has no events.
+
+# The name the descriptor being closed was opened by, while a file is watched.
+var g_closing: PathBuf
+var g_notes: *WatchTable
+
+const INOTIFY_LINK: StrView = "anon_inode:inotify"
+
+fn linux_inotify_init(flags: u64) -> i64
+    if (flags & ~(EFD_NONBLOCK | EFD_CLOEXEC)) != 0
+        return EINVAL
+    let page: u64 = alloc_cow()
+    if page == 0
+        return ENOMEM
+    let instance: i64 = match g_notes.open(page)
+        Some(made) => made
+        None =>
+            free_cow(page)
+            return EMFILE
+    let id: i64 = match g_objs.create(Obj.Inotify(instance), (flags & EFD_NONBLOCK) != 0)
+        Ok(made) => made
+        Err(_) =>
+            close_inotify(instance)
+            return ENFILE
+    g_notes.instances[instance].object = id
+    match g_fds.install_named(id, INOTIFY_LINK)
+        Ok(fd) =>
+            g_fds.set_cloexec(fd, (flags & EFD_CLOEXEC) != 0)
+            fd
+        Err(fail) =>
+            let _freed: bool = release_object(id)
+            fd_errno(fail)
+
+# The inotify instance object `id` is, or None.
+fn instance_of(id: i64) -> Option<i64>
+    match g_objs.get(id)?
+        Inotify(instance) => Some(instance)
+        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => None
+
+fn instance_at(fd: u64) -> Result<i64, i64>
+    let id: i64 = object_id(fd)?
+    match instance_of(id)
+        Some(instance) => Ok(instance)
+        None => Err(EINVAL)
+
+fn linux_inotify_add_watch(fd: u64, path_va: u64, mask: u32) -> i64
+    let ask: WatchAsk = match watch_ask(mask)
+        Some(asked) => asked
+        None => return EINVAL
+    let instance: i64 = match instance_at(fd)
+        Ok(found) => found
+        Err(e) => return e
+    let file: ToldFile = match file_to_watch(path_va, @ask)
+        Ok(found) => found
+        Err(e) => return e
+    match g_notes.add(instance, file.key, ask)
+        Ok(added) =>
+            if added.fresh and g_notes.may_follow() and g_cache.hold(file.key, file.name.view())
+                g_notes.follow(added.at)
+            added.number as i64
+        Err(e) => e.errno()
+
+# The file at the caller's `path_va`, which it must be allowed to read.
+fn file_to_watch(path_va: u64, ask: @WatchAsk) -> Result<ToldFile, i64>
+    let last: FinalLink = if ask.follows then FinalLink.Follow else FinalLink.Keep
+    let n: i64 = resolve_user(cwd_fd(), path_va, last)
+    if n < 0
+        return Err(n)
+    if n == 0
+        return Err(ENOENT)
+    let path: StrView = bytes_view(g_path, n)
+    match proc_self_fd(path)
+        Some(open) =>
+            if ask.follows
+                return match slot_file(fd_slot(open as u64))
+                    Some(file) => Ok(file)
+                    None => Err(ENOENT)
+        None => pass
+    let links: u64 = if ask.follows then 0 else AT_SYMLINK_NOFOLLOW
+    let allowed: i64 = access_copied(n, R_OK, AT_EACCESS | links)
+    if allowed < 0
+        return Err(allowed)
+    let file: ToldFile = file_at(path, last)
+    if ask.only_dir and kind_of(file.name.view()) != Kind.Dir
+        return Err(ENOTDIR)
+    Ok(file)
+
+fn linux_inotify_rm_watch(fd: u64, number: u64) -> i64
+    let instance: i64 = match instance_at(fd)
+        Ok(found) => found
+        Err(e) => return e
+    match g_notes.numbered(instance, c_int(number))
+        Ok(at) =>
+            end_watch(at)
+            0
+        Err(e) => e.errno()
+
+# As many whole events as fit in the caller's `count` bytes. EINVAL when the
+# first does not.
+fn read_inotify(id: i64, instance: i64, va: u64, count: u64) -> i64
+    let queue: @&NoteQueue = @&g_notes.instances[instance].queue
+    if queue.count == 0
+        return object_block(id)
+    var done: u64 = 0
+    loop
+        let event: [u8] = match queue.front()
+            Some(bytes) => bytes
+            None => return done as i64
+        if event.len as u64 > count - done
+            return if done == 0 then EINVAL else done as i64
+        let copied: i64 = copy_to_user_at(va + done, event, 0, event.len)
+        done += event.len as u64
+        match queue.drop_front()
+            Some(page) => free_cow(page)
+            None => pass
+        if copied < 0
+            return copied
+
+# Instance `instance` has no descriptor left.
+fn close_inotify(instance: i64)
+    var at: Option<i64> = g_notes.next_of(instance, 0)
+    loop
+        match at
+            Some(slot) =>
+                forget_watch(slot)
+                at = g_notes.next_of(instance, slot + 1)
+            None => break
+    loop
+        match g_notes.instances[instance].queue.give_page()
+            Some(page) => free_cow(page)
+            None => break
+    g_notes.close(instance)
+
+# The watch in slot `at` goes without a word.
+fn forget_watch(at: i64)
+    let was: FileWatch = g_notes.remove(at)
+    if was.followed
+        g_cache.release(was.file)
+
+# The watch in slot `at` goes, and its instance hears of it.
+fn end_watch(at: i64)
+    let was: FileWatch = g_notes.at(at)
+    forget_watch(at)
+    queue_event(was.instance, @Event { watch: was.number, mask: IN_IGNORED, cookie: 0, name: "" })
+
+fn queue_event(instance: i64, event: @Event)
+    let queue: @&NoteQueue = @&g_notes.instances[instance].queue
+    if queue.needs_page(event)
+        let page: u64 = alloc_cow()
+        if page != 0
+            queue.add_page(page)
+    if queue.push(event)
+        let id: i64 = g_notes.instances[instance].object
+        g_objs.arrived(id)
+        wake_on(WaitKey.Object(id))
+
+# The watches of object `id`, when it is an inotify instance, as its fdinfo
+# lists them: as many as g_synth holds.
+fn list_watches(out: @&Fill, id: i64)
+    let instance: i64 = match instance_of(id)
+        Some(found) => found
+        None => return
+    var at: Option<i64> = g_notes.next_of(instance, 0)
+    loop
+        let slot: i64 = match at
+            Some(found) => found
+            None => return
+        let watch: FileWatch = g_notes.at(slot)
+        let whole: i64 = out.len
+        write_watch(out, watch.number, watch.file, ROOT_MOUNT, watch.mask)
+        if out.short
+            out.len = whole
+            return
+        at = g_notes.next_of(instance, slot + 1)
+
+# What an event says beyond its kind: whose name it gives, if any, and
+# whether that name is gone.
+struct About
+    event: u32
+    cookie: u32
+    name: StrView
+    gone: bool
+
+impl About
+    # Of `event` on the watched file itself.
+    fn itself(event: u32) -> About
+        About { event: event, cookie: 0, name: "", gone: false }
+
+# Tell the watches on file `key` what `about` says.
+fn tell_watches(key: u64, about: About)
+    var at: Option<i64> = g_notes.first_on(key)
+    loop
+        let slot: i64 = match at
+            Some(found) => found
+            None => return
+        at = g_notes.next_on(slot)
+        let watch: FileWatch = g_notes.at(slot)
+        if watch.wants(about.event, about.gone)
+            let event: Event = Event {
+                watch: watch.number, mask: about.event, cookie: about.cookie, name: about.name,
+            }
+            queue_event(watch.instance, @event)
+            if watch.is_oneshot()
+                end_watch(slot)
+
+enum Kind
+    File
+    Dir
+
+# A file something happened to: its key, the name it happened by, empty when
+# no one knows, and whether that name is gone.
+struct ToldFile
+    key: u64
+    name: PathBuf
+    gone: bool
+
+# The file at the guest path `path`.
+fn file_at(path: StrView, last: FinalLink) -> ToldFile
+    hold_lock_in_walks()
+    let name: PathBuf = keyed_name(path, last)
+    ToldFile { key: name_key(name.view()), name: name, gone: false }
+
+# File `key`, which was opened as `opened`.
+fn file_opened_as(key: u64, opened: @PathBuf) -> ToldFile
+    if opened.len > 0 and name_key(opened.view()) == key
+        return ToldFile { key: key, name: *opened, gone: false }
+    match g_cache.last_name(key)
+        Some(name) =>
+            ToldFile {
+                key: key, name: PathBuf.from(name).unwrap_or(PathBuf.empty()),
+                gone: g_cache.is_nameless(key),
+            }
+        None => ToldFile { key: key, name: *opened, gone: true }
+
+fn name_of_slot(table: @FdTable, slot: i64) -> PathBuf
+    var name: PathBuf = PathBuf.empty()
+    match table.copy_path(slot, @name.bytes)
+        Ok(n) => name.len = n
+        Err(_) => pass
+    name
+
+# The host file or the FIFO descriptor slot `slot` has open.
+fn slot_file(slot: i64) -> Option<ToldFile>
+    let key: u64 = match fifo_at(slot)
+        Some(open) => g_fifos.file_of(open.pipe)?.ino
+        None => file_key(slot)?
+    Some(file_opened_as(key, @name_of_slot(g_fds, slot)))
+
+fn kind_of(name: StrView) -> Kind
+    match lookup_path(name)
+        SynthHit.Found(node) =>
+            return if stat_class_of(node.class()) == StatClass.Dir then Kind.Dir else Kind.File
+        SynthHit.Missing | SynthHit.NotSynth | SynthHit.FdInfo | SynthHit.Pts => pass
+    let host: PathBuf = match host_of_view(name)
+        Ok(found) => found
+        Err(_) => return Kind.File
+    var st: Stat
+    let got: i64 = hypercall(NATIVE_LSTAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
+    if got == 0 and st.kind == FileKind.Dir then Kind.Dir else Kind.File
+
+fn leaf_of(name: StrView) -> StrView
+    name.skip(name.rfind("/") + 1)
+
+# `event` happened to `file`: its directory hears of it first, by name.
+fn tell_file(file: @ToldFile, event: u32)
+    if g_notes.is_idle()
+        return
+    let name: StrView = file.name.view()
+    let above: u64 = if name.len > 1 then name_key(dir_of(name)) else 0
+    if g_notes.first_on(file.key).is_none() and g_notes.first_on(above).is_none()
+        return
+    var bits: u32 = event
+    # Only files are read and written; a listing says it is a directory.
+    if (event & (IN_ACCESS | IN_MODIFY)) == 0 and kind_of(name) == Kind.Dir
+        bits = bits | IN_ISDIR
+    tell_watches(above, About { event: bits, cookie: 0, name: leaf_of(name), gone: file.gone })
+    tell_watches(file.key, About { event: bits, cookie: 0, name: "", gone: file.gone })
+
+fn tell_slot(slot: i64, event: u32)
+    if g_notes.is_idle()
+        return
+    match slot_file(slot)
+        Some(file) => tell_file(@file, event)
+        None => pass
+
+# `event` happened to the file at g_path[0..n].
+fn tell_path(n: i64, last: FinalLink, event: u32)
+    if not g_notes.is_idle()
+        tell_file(@file_at(bytes_view(g_path, n), last), event)
+
+# A call through host file `slot` came to `moved`, which are bytes or not.
+fn tell_moved(slot: i64, moved: i64, event: u32)
+    if moved > 0 and not call_waits()
+        tell_slot(slot, event)
+
+# A call that copies from `from` to `to` came to `moved`, which it returns. A
+# FIFO's bytes are not told of.
+fn tell_copied(from: u64, to: u64, moved: i64) -> i64
+    if g_fds.kind_of(fd_slot(from)) == FdKind.Host
+        tell_moved(fd_slot(from), moved, IN_ACCESS)
+    if g_fds.kind_of(fd_slot(to)) == FdKind.Host
+        tell_moved(fd_slot(to), moved, IN_MODIFY)
+    moved
+
+# `event`, one about a name, happened to the last name of the guest path
+# `name`, which has no link to follow: its directory hears of it.
+fn tell_dir(name: StrView, event: u32)
+    if g_notes.is_idle() or name.len <= 1
+        return
+    tell_watches(name_key(dir_of(name)), About {
+        event: event, cookie: 0, name: leaf_of(name), gone: false,
+    })
+
+# The task made the file g_path[0..n].
+fn tell_made(n: i64, kind: Kind)
+    if g_notes.is_idle()
+        return
+    let file: ToldFile = file_at(bytes_view(g_path, n), FinalLink.Keep)
+    tell_dir(file.name.view(), if kind == Kind.Dir then IN_CREATE | IN_ISDIR else IN_CREATE)
+
+# A name of file `key` is gone, and with its last one the file itself once
+# nothing has it open.
+fn tell_name_gone(key: u64)
+    tell_watches(key, About.itself(IN_ATTRIB))
+    end_if_unused(key)
+
+# The watches on file `key` end if it has no name and no descriptor. Linux
+# waits for its mappings too.
+fn end_if_unused(key: u64)
+    if g_notes.first_on(key).is_none() or not g_cache.is_nameless(key)
+        return
+    if g_cache.host_with(key).is_some()
+        return
+    tell_watches(key, About.itself(IN_DELETE_SELF))
+    loop
+        match g_notes.first_on(key)
+            Some(at) => end_watch(at)
+            None => return
+
+# What was at `from` is at `to` now, in place of file `over` if that had
+# the name.
+fn tell_move(from: @PathBuf, to: @PathBuf, over: Option<u64>)
+    if g_notes.is_idle()
+        return
+    let kind: Kind = kind_of(to.view())
+    let dir: u32 = if kind == Kind.Dir then IN_ISDIR else 0
+    let cookie: u32 = g_notes.new_cookie()
+    tell_watches(name_key(dir_of(from.view())), About {
+        event: IN_MOVED_FROM | dir, cookie: cookie, name: leaf_of(from.view()), gone: false,
+    })
+    tell_watches(name_key(dir_of(to.view())), About {
+        event: IN_MOVED_TO | dir, cookie: cookie, name: leaf_of(to.view()), gone: false,
+    })
+    let replaced: u64 = over.unwrap_or(0)
+    tell_watches(replaced, About.itself(IN_ATTRIB | dir))
+    tell_watches(name_key(to.view()), About.itself(IN_MOVE_SELF))
+    end_if_unused(replaced)
+
+# Slot `slot` of `table` is about to be closed.
+fn note_closing(table: @FdTable, slot: i64)
+    if not g_notes.is_idle()
+        g_closing = name_of_slot(table, slot)
+
+# The last descriptor of file `key`, open on host descriptor `host`, closes.
+fn tell_closed(host: i64, key: u64)
+    if g_notes.is_idle()
+        return
+    let event: u32 = match g_cache.use_of(host)
+        Names => return
+        Reads => IN_CLOSE_NOWRITE
+        Writes => IN_CLOSE_WRITE
+    tell_file(@file_opened_as(key, @g_closing), event)
+
+fn tell_fifo_closed(open: FifoOpen)
+    if g_notes.is_idle()
+        return
+    let event: u32 = if open.end == PIPE_READ then IN_CLOSE_NOWRITE else IN_CLOSE_WRITE
+    match g_fifos.file_of(open.pipe)
+        Some(file) => tell_file(@file_opened_as(file.ino, @g_closing), event)
+        None => pass
+
 fn linux_timerfd_create(clock: u64, flags: u64) -> i64
     let id: i64 = clock as i64
     if id != CLOCK_REALTIME and id != CLOCK_MONOTONIC and id != CLOCK_BOOTTIME
@@ -20936,7 +21439,7 @@ fn timer_of(fd: u64) -> Result<(i64, TimerFd), i64>
         Some(obj) =>
             match obj
                 Timer(t) => Ok((id, t))
-                Event | Signal | Memory | Mqueue | Uring | Fifo | Pty | Link => Err(EINVAL)
+                Event | Signal | Memory | Mqueue | Uring | Fifo | Pty | Inotify | Link => Err(EINVAL)
         None => Err(EBADF)
 
 fn timespec_ns(raw: [u8], at: i64) -> Option<u64>
@@ -21234,7 +21737,7 @@ fn linux_signalfd(fd: u64, mask_va: u64, size: u64, flags: u64) -> i64
         Some(obj) =>
             match obj
                 Signal => g_objs.set(id, Obj.Signal(mask))
-                Event | Timer | Memory | Mqueue | Uring | Fifo | Pty | Link => return EINVAL
+                Event | Timer | Memory | Mqueue | Uring | Fifo | Pty | Inotify | Link => return EINVAL
         None => return EBADF
     fd as i64
 
@@ -21246,8 +21749,9 @@ fn would_block(id: i64) -> i64
     g_yield = true
     0
 
-# would_block for a call on eventfd `id`, which only its counter ends.
-fn counter_block(id: i64) -> i64
+# would_block for a call on eventfd or inotify `id`, which only what happens
+# to the object ends.
+fn object_block(id: i64) -> i64
     g_awaits.add(WaitKey.Object(id))
     would_block(id)
 
@@ -21323,7 +21827,7 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
                         return wrote
                     wake_on(WaitKey.Object(id))
                     U64_BYTES
-                Err(_) => counter_block(id)
+                Err(_) => object_block(id)
         Timer(t) =>
             if count < (U64_BYTES as u64)
                 return EINVAL
@@ -21352,6 +21856,7 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
             read_pipe(open.pipe, g_objs.nonblocking(id), va, count)
         Pty(open) => read_pty(id, open, va, count)
         Signal(mask) => read_signal(id, mask, va, count)
+        Inotify(instance) => read_inotify(id, instance, va, count)
 
 fn write_object(slot: i64, va: u64, count: u64) -> i64
     let id: i64 = match g_fds.object_of(slot)
@@ -21377,8 +21882,9 @@ fn write_object(slot: i64, va: u64, count: u64) -> i64
                 Err(e) =>
                     match e
                         ObjError.Invalid => EINVAL
-                        ObjError.WouldBlock => counter_block(id)
+                        ObjError.WouldBlock => object_block(id)
         Memory(file) => memory_io(id, file, va, count, true)
+        Inotify => EBADF
         Timer | Signal | Mqueue | Uring | Link => EINVAL
         Fifo(open) =>
             if open.end == PIPE_READ
@@ -21395,6 +21901,7 @@ fn object_ready(id: i64) -> (bool, bool)
                 Mqueue(q, _) => (not g_queues[q].empty(), not g_queues[q].full())
                 Memory | Link => (true, true)
                 Event(ev) => (ev.readable(), ev.writable())
+                Inotify(instance) => (g_notes.instances[instance].queue.count > 0, false)
                 Timer(t) => (t.due(now_ns(t.clock)), false)
                 Signal(mask) =>
                     let pending: u64 = if task_ok(g_cur) then g_tasks[g_cur].pending else 0
@@ -21421,7 +21928,7 @@ fn stream_revents(obj: Obj) -> u8
     match obj
         Fifo(open) => fifo_revents(open)
         Pty(open) => g_ptys[open.pty].revents(open.side)
-        Memory | Mqueue | Uring | Event | Timer | Signal | Link => 0
+        Memory | Mqueue | Uring | Event | Timer | Signal | Inotify | Link => 0
 
 # The hangup and error bits of object `id`, which poll reports unasked.
 fn object_hangup(id: i64) -> u8
@@ -21461,6 +21968,7 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
                     Fifo(open) => return Some(open.end | nb)
                     Pty(open) => return Some(open.access | nb)
                     Link => return Some((O_PATH | O_NOFOLLOW) as i64)
+                    Inotify => return Some(nb)
                     Memory | Uring | Event | Timer | Signal => pass
             None => pass
         return Some(O_RDWR_FLAG | nb)
@@ -21472,11 +21980,16 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
             Some(obj) =>
                 match obj
                     Fifo(open) => Some(pipe_size_fcntl(open.pipe, cmd, arg))
-                    Memory | Uring | Event | Timer | Signal | Mqueue | Pty | Link => Some(EBADF)
+                    Memory | Uring | Event | Timer | Signal | Mqueue | Pty | Inotify | Link => Some(EBADF)
             None => Some(EBADF)
     None
 
 fn object_ioctl(id: i64, request: u64, arg: u64) -> i64
+    if request == FIONREAD
+        match instance_of(id)
+            Some(instance) =>
+                return store_user_i32(arg, g_notes.instances[instance].queue.bytes)
+            None => pass
     if request != FIONBIO
         return match pty_of(id)
             Some(open) => pty_ioctl(open, request, arg)
@@ -21507,7 +22020,7 @@ fn pty_of(id: i64) -> Option<PtyOpen>
     let obj: Obj = g_objs.get(id)?
     match obj
         Pty(open) => Some(open)
-        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Link => None
+        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Inotify | Link => None
 
 # The terminal's end `slot` names, or None for any other descriptor.
 fn pty_at(slot: i64) -> Option<PtyOpen>
@@ -22584,7 +23097,9 @@ fn host_io(slot: i64, buf: UserBuf, off: u64, write: bool, wait: DiskWait) -> i6
             Bytes(n) => count = n
             Refused => return EFBIG
             Waits => return 0
-    transfer(g_fds.host_of(slot), buf, count, at, write, wait)
+    let moved: i64 = transfer(g_fds.host_of(slot), buf, count, at, write, wait)
+    tell_moved(slot, moved, if write then IN_MODIFY else IN_ACCESS)
+    moved
 
 # What RLIMIT_FSIZE lets a write to a host file do.
 enum WriteLimit
@@ -23520,9 +24035,9 @@ fn linux_xattr(
 
 fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Option<i64>
     if nr == LINUX_SENDFILE
-        return Some(linux_sendfile(a1, a2, a3, a4))
+        return Some(tell_copied(a2, a1, linux_sendfile(a1, a2, a3, a4)))
     if nr == LINUX_COPY_FILE_RANGE
-        return Some(linux_copy_file_range(a1, a2, a3, a4, a5, a6))
+        return Some(tell_copied(a1, a3, linux_copy_file_range(a1, a2, a3, a4, a5, a6)))
     if nr == LINUX_PREAD64
         return Some(at_offset(a1, a4, a2, a3, false))
     if nr == LINUX_PWRITE64
@@ -23565,6 +24080,14 @@ fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Op
         return Some(linux_eventfd(a1, 0))
     if nr == LINUX_EVENTFD2
         return Some(linux_eventfd(a1, a2))
+    if nr == LINUX_INOTIFY_INIT
+        return Some(linux_inotify_init(0))
+    if nr == LINUX_INOTIFY_INIT1
+        return Some(linux_inotify_init(a1))
+    if nr == LINUX_INOTIFY_ADD_WATCH
+        return Some(linux_inotify_add_watch(a1, a2, a3 as u32))
+    if nr == LINUX_INOTIFY_RM_WATCH
+        return Some(linux_inotify_rm_watch(a1, a2))
     if nr == LINUX_TIMERFD_CREATE
         return Some(linux_timerfd_create(a1, a2))
     if nr == LINUX_TIMERFD_SETTIME
@@ -23762,7 +24285,12 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
                 # looks at the size, so SIGXFSZ never comes first.
                 if not g_fds.may_write(fd_slot(a1))
                     return EINVAL
-                if has_turn(host) then truncate_host(host, a2 as i64) else 0
+                if not has_turn(host)
+                    return 0
+                let cut: i64 = truncate_host(host, a2 as i64)
+                if cut == 0
+                    tell_slot(fd_slot(a1), IN_MODIFY)
+                cut
             SyncPlan.Nothing => EINVAL
             SyncPlan.Bad => EBADF
     if nr == LINUX_TRUNCATE
@@ -23974,7 +24502,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_RENAMEAT2
         return linux_renameat(a1, a2, a3, a4, a5)
     if nr == LINUX_SPLICE
-        return linux_splice(a1, a2, a3, a4, a5, a6)
+        return tell_copied(a1, a3, linux_splice(a1, a2, a3, a4, a5, a6))
     if nr == LINUX_TEE
         return linux_tee(a1, a2, a3, a4)
     if nr == LINUX_LINK
@@ -24576,6 +25104,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_queues = plan.queues_gpa as *Queue
     g_sems = plan.sems_gpa as *SemTable
     g_msgs = plan.msgs_gpa as *MsgTable
+    g_notes = plan.notes_gpa as *WatchTable
     g_ptys = span_from_ptr<Pty>(plan.ptys_gpa as *Pty, PTY_CAP)
     # Empty, as the image's zeroed globals were.
     var page: u64 = plan.pipes_gpa
