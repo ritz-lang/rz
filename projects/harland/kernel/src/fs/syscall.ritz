@@ -68,6 +68,9 @@ import fs.served_fs {
     served_write, served_set_modified, served_stat, served_sync, served_append, served_give
 }
 import fs.served_form { ServedSyncs, sync_answer }
+import fs.store_link { store_ring_lent }
+import fs.lent { lent_flags, lent_position }
+import storage_abi.exchange { LentFile, STORE_LENT_MAX }
 import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
@@ -124,6 +127,14 @@ enum DirSource
     Sys                     # /sys's live children (fs/sysdata.ritz)
     Passage                 # the way to the process's mounts (fs/passage.ritz)
 
+# Lent files. A process that has its storage ring mapped (fs/store_link.ritz)
+# asks the service for reads and writes itself, so the position of each
+# served file it alone has open is lent to it: it is kept in the exchange
+# (LentFile), where its requests and these calls move the same one.
+# fs_file takes it into the FsFile before a call, fs_moved puts it back
+# after. An fd whose file another fd or process comes to share is not lent
+# any more (fs_unlend), and the process makes its calls here.
+
 # One open file.
 struct FsFile
     ns: *Namespace         # The namespace holding the blob (persistent under /var)
@@ -162,6 +173,8 @@ struct FsFile
     served: Option<ServedFile>  # A file or directory a service serves
                                 # (fs/served_fs.ritz): its handle there; the
                                 # blob and pool fields go unused
+    lent: bool              # a served file whose position the process keeps
+                            # ("Lent files")
 
 # A rename's change to one writable fd's path (sys_rename), held between
 # reserving it and committing or undoing it.
@@ -281,7 +294,60 @@ fn fs_file_to_close(p: *FsProc, fd: i32) -> *FsFile
     let f: *FsFile = fs_file_row(p, fd)
     if f != null
         settle_file(f)
+        match lent_of(f, fd)
+            Some(lent) => f.position = lent_position(lent, f.dir)
+            None => pass
     f
+
+# Where `f`, the calling process's fd `fd`, is lent to it, or None when it is
+# not, or the service it is from has exited.
+fn lent_of(f: *FsFile, fd: i32) -> Option<@&LentFile>
+    if not f.lent
+        return None
+    match f.served
+        Some(file) => store_ring_lent(file.service, fd)
+        None => None
+
+# The calling process's served file fd was moved to `position`.
+fn fs_moved(f: *FsFile, fd: i32, position: u64)
+    f.position = position
+    match lent_of(f, fd)
+        Some(lent) => atomic_store(@lent.position, position)
+        None => pass
+
+# Lend p's fd, p the calling process, if it is a served file's only fd and
+# the process has its ring mapped.
+fn fs_lend(p: *FsProc, fd: i32)
+    let f: *FsFile = fs_file_row(p, fd)
+    if f == null or f.lent or p.fds.refs(fd) != 1 or fs_shared_of(p, fd).is_some() or fs_was_told(p, fd)
+        return
+    let file: ServedFile = match f.served
+        Some(found) => found
+        None => return
+    match store_ring_lent(file.service, fd)
+        Some(lent) =>
+            lent.flags = lent_flags(f.flags, f.dir)
+            atomic_store(@lent.position, f.position)
+            atomic_store(@lent.handle, file.handle)
+            f.lent = true
+        None => pass
+
+# The calling process's fd, lent no more: its position is the kernel's again.
+fn fs_unlend(f: *FsFile, fd: i32)
+    match lent_of(f, fd)
+        Some(lent) =>
+            f.position = lent_position(lent, f.dir)
+            atomic_store(@lent.handle, 0)
+        None => pass
+    f.lent = false
+
+# Lend the calling process each fd that may be: it has just mapped its ring.
+pub fn fs_lend_files()
+    let p: *FsProc = fs_current_proc()
+    if p == null
+        return
+    for fd in 0..STORE_LENT_MAX as i32
+        fs_lend(p, fd)
 
 # `answer`, what the service gave to a call on p's served file fd. A
 # Restarted one is the only one that fd gives: the handle was the last
@@ -313,6 +379,7 @@ fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
             d.file.op = None
             d.file.live = None
             d.file.served = None
+            d.file.lent = false
             d.shared = None
             d.told = false
             d.file.dir_file = 0
@@ -1184,6 +1251,8 @@ fn add_served_row(p: *FsProc, file: ServedFile, flags: i32) -> Result<i32, Errno
     f.sync_mark = kfs_sync_mark()
     f.pool = PoolFd.NotPool
     f.served = Some(file)
+    f.lent = false
+    fs_lend(p, fd)
     Ok(fd)
 
 # An open on a CPU other than the BSP, of `path` (absolute, its parents'
@@ -1467,8 +1536,10 @@ fn stat_file(f: *FsFile) -> Option<Stat>
 
 pub fn sys_dup(fd: i32) -> i64
     let p: *FsProc = fs_current_proc()
-    if fs_file_row(p, fd) == null
+    let f: *FsFile = fs_file_row(p, fd)
+    if f == null
         return Errno.BadF as i64
+    fs_unlend(f, fd)
     match p.fds.dup(fd)
         Ok(n) => n as i64
         Err(e) => e as i64
@@ -1714,6 +1785,7 @@ fn fs_close_pool(p: *FsProc, fd: i32, f: *FsFile, o: PoolOpen, by: CloseBy) -> i
 # service answers; 0 or the close's Errno.
 fn fs_close_served(p: *FsProc, fd: i32, f: *FsFile, file: ServedFile, by: CloseBy) -> i32
     let asks: bool = by == CloseBy.Close and not fs_was_told(p, fd)
+    fs_unlend(f, fd)
     let closed: Result<(), Errno> = if asks then served_close(@file) else Ok(())
     f.served = None
     f.position = 0
@@ -1766,7 +1838,7 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
         Some(file) =>
             return match fs_tell(p, fd, served_read(@file, f.position, span_from_ptr<u8>(buf, count as i64)))
                 Ok(n) =>
-                    f.position = f.position + n as u64
+                    fs_moved(f, fd, f.position + n as u64)
                     n
                 Err(e) => e as i64
         None => pass
@@ -1941,13 +2013,13 @@ fn reserve_run(f: *FsFile, run: WriteRun) -> Result<(), Errno>
 # A write to a served file at the fd's position, or for an O_APPEND fd at
 # the file's end as the service finds it, which another appender cannot
 # also be given: the bytes written.
-fn fs_write_served(f: *FsFile, file: @ServedFile, data: Span<u8>) -> Result<i64, Errno>
+fn fs_write_served(f: *FsFile, fd: i32, file: @ServedFile, data: Span<u8>) -> Result<i64, Errno>
     if (f.flags & O_APPEND) != 0
         let w = served_append(file, data)?
-        f.position = w.end
+        fs_moved(f, fd, w.end)
         return Ok(w.bytes)
     let n: i64 = served_write(file, f.position, data)?
-    f.position = f.position + n as u64
+    fs_moved(f, fd, f.position + n as u64)
     Ok(n)
 
 pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
@@ -1965,7 +2037,7 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
     match f.served
         Some(file) =>
             let data: [u8] = span_from_ptr<u8>(buf, count as i64)
-            return match fs_tell(p, fd, fs_write_served(f, @file, data))
+            return match fs_tell(p, fd, fs_write_served(f, fd, @file, data))
                 Ok(n) => n
                 Err(e) => e as i64
         None => pass
@@ -2296,7 +2368,7 @@ pub fn sys_getdents64(fd: i32, out: Span<u8>) -> Result<i64, Errno>
     match f.served
         Some(file) =>
             let listed: ServedFill = fs_tell(p, fd, served_entries(@file, f.position, out))?
-            f.position = listed.next
+            fs_moved(f, fd, listed.next)
             return Ok(listed.bytes)
         None => pass
     match (*f).pool
@@ -2337,7 +2409,7 @@ pub fn fs_dir_put_back(fd: i32, place: DirPlace)
     let f: *FsFile = fs_file(fs_current_proc(), fd)
     if f != null
         f.pool = place.pool
-        f.position = place.position
+        fs_moved(f, fd, place.position)
 
 # ============================================================================
 # sys_lseek - Seek in a file
@@ -2394,7 +2466,7 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> Result<i64, Errno>
         End => seek_target(fs_tell(p, fd, seek_end(f))?, offset)?
         Data => fs_tell(p, fd, seek_region(f, offset, Region.Data))?
         Hole => fs_tell(p, fd, seek_region(f, offset, Region.Hole))?
-    f.position = target
+    fs_moved(f, fd, target)
     Ok(target as i64)
 
 # ============================================================================
@@ -3631,6 +3703,7 @@ fn fs_share_file(p: *FsProc, fd: i32) -> Result<*SharedFile, Errno>
     let s: *SharedFile = kalloc_for(sizeof(SharedFile) as u64, HeapUse.Tables) as *SharedFile
     if s == null
         return Err(Errno.NoMem)
+    fs_unlend(@&d.file as *FsFile, fd)
     s.file = d.file
     s.holders = HolderCount.none()
     s.holders.up()

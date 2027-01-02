@@ -1,0 +1,331 @@
+# File calls a process writes on its own ring (ritzlib.harland.store_files)
+# against a small service: one file, one directory and one link below /var.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.harland.store_caller { Sleeper, StoreError }
+import ritzlib.harland.store_exchange {
+    AuthPage, EntryHead, LentFile, MountName, StatRecord, StoreDone, StoreReq, STORE_ARENA_SIZE,
+    STORE_AUTH_OFF, STORE_END_OF_DIR, STORE_EXCHANGE_SIZE, STORE_GRANT_OVER, STORE_LENT_APPEND,
+    STORE_LENT_DIR, STORE_LENT_OFF, STORE_LENT_READ, STORE_LENT_WRITE, STORE_MOUNT_OFF,
+    STORE_OPEN_TRUNC,
+}
+import ritzlib.harland.store_files { StoreFiles }
+import ritzlib.harland.store_request { StoreFileKind }
+import ritzlib.harland.store_ring { StoreClient, StoreServer, store_region }
+import storage_abi.request { StoreKind, NO_ARGS, store_req }
+
+const HANDLE: u32 = 0x105
+const FD: i32 = 5
+const NEVER: i64 = 0x7FFF_FFFF
+
+# The service, run inside the client's sleep.
+struct Disk
+    server: StoreServer
+    data: Vec<u8>                 # /var/f
+    asked: i64
+    opens: i64
+    closes: i64
+    leaves: bool                  # exits at the next request
+    quits_at: i64                 # exits once it has answered so many
+    refuses: i32                  # a write's or an fsync's status
+
+impl Disk
+    fn answer(self: @&Disk, seq: u64, req: StoreReq)
+        let arena: Span<u8> = self.server.arena()
+        let path: StrView = strview_from_bytes(arena[req.path_off as i64..(req.path_off + req.path_len) as i64])
+        let into: Span<u8> = arena[req.data_off as i64..(req.data_off + req.data_len) as i64]
+        var done = StoreDone { tag: req.tag, status: 0, value: 0, aux: 0, _pad: 0 }
+        match StoreKind.from(req.kind).unwrap()
+            Stat =>
+                done.status = self.stat(path, into)
+            ReadFile =>
+                done.status = self.status_of(path)
+                if done.status == 0
+                    done.value = self.copy_out(0, into)
+                    done.aux = self.data.len() as u64
+            Open =>
+                done.status = self.status_of(path)
+                done.value = HANDLE as u64
+                if done.status == 0
+                    self.opens += 1
+                if done.status == 0 and (req.flags & STORE_OPEN_TRUNC) != 0
+                    self.data = vec_new<u8>()
+            Read =>
+                done.value = self.copy_out(req.offset as i64, into)
+            Write =>
+                done.status = self.refuses
+                if self.refuses == 0
+                    self.data.push_span(into)
+                done.value = req.data_len as u64
+                done.aux = self.data.len() as u64
+            Fsync =>
+                done.status = self.refuses
+            Close =>
+                self.closes += 1
+            Entries =>
+                done.value = put_entry(into, if req.offset == 0 then "first" else "second")
+                done.aux = if req.offset == 0 then 1 else STORE_END_OF_DIR
+            _ =>
+                done.status = -22
+        match self.server.answer(seq, done)
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn status_of(self: @Disk, path: StrView) -> i32
+        if path.eq("/var/f")
+            return 0
+        if path.eq("/var/link") then -22 else if path.starts_with("/var/link/") then -20 else -2
+
+    fn stat(self: @Disk, path: StrView, into: Span<u8>) -> i32
+        let is_link: bool = path.eq("/var/link")
+        let status: i32 = self.status_of(path)
+        if status != 0 and not is_link
+            return status
+        var rec: StatRecord
+        span_of_bytes<StatRecord>(@&rec).zero()
+        rec.size = self.data.len() as u64
+        rec.kind = if is_link then StoreFileKind.Symlink as u8 else StoreFileKind.File as u8
+        into.copy_from(span_of_bytes<StatRecord>(@&rec))
+        0
+
+    fn copy_out(self: @Disk, at: i64, into: Span<u8>) -> u64
+        let left: i64 = if at < self.data.len() then self.data.len() - at else 0
+        let n: i64 = if left < into.len then left else into.len
+        let all: Span<u8> = span_from_vec<u8>(@self.data)
+        into[0..n].copy_from(all[at..at + n])
+        n as u64
+
+fn put_entry(into: Span<u8>, name: StrView) -> u64
+    var head: EntryHead
+    span_of_bytes<EntryHead>(@&head).zero()
+    head.stat.ino = 9
+    head.stat.kind = StoreFileKind.Dir as u8
+    head.name_len = name.len as u32
+    let at: i64 = sizeof(EntryHead) as i64
+    into[0..at].copy_from(span_of_bytes<EntryHead>(@&head))
+    into[at..at + name.len].copy_from(name.as_bytes())
+    1
+
+impl Sleeper for Disk
+    fn sleep(self: @&Disk, client: @StoreClient) -> Result<(), StoreError>
+        if self.leaves or self.asked >= self.quits_at
+            return Err(StoreError.Restarted)
+        match self.server.take()
+            Ok(t) =>
+                match t
+                    Request(seq, req) =>
+                        self.asked += 1
+                        self.answer(seq, req)
+                    Empty | Stalled => pass
+            Err(_) => pass
+        Ok(())
+
+    fn wake_and_sleep(self: @&Disk, client: @StoreClient) -> Result<(), StoreError>
+        self.sleep(client)
+
+    fn is_beside(self: @Disk) -> bool
+        false
+
+fn files(mem: @Vec<u8>, size: i64) -> StoreFiles<Disk>
+    let base: u64 = mem.as_ptr() as u64
+    let mount: @&MountName = @&*((base + STORE_MOUNT_OFF) as *MountName)
+    let name: StrView = "/var"
+    for i in 0..name.len
+        mount.bytes[i] = name.get(i)
+    mount.len = name.len as u64
+    var data: Vec<u8> = vec_zeroed<u8>(size)
+    for i in 0..size
+        data[i] = (i % 251) as u8
+    StoreFiles.new(base, Disk {
+        server: StoreServer.new(store_region(base)), data: data, asked: 0, opens: 0, closes: 0,
+        leaves: false, quits_at: NEVER, refuses: 0,
+    }, 0)
+
+fn exchange() -> Vec<u8>
+    vec_zeroed<u8>(STORE_EXCHANGE_SIZE as i64)
+
+# The kernel lends fd FD as `flags`.
+fn lend(mem: @Vec<u8>, flags: u32, position: u64) -> @&LentFile
+    let at: u64 = mem.as_ptr() as u64 + STORE_LENT_OFF + FD as u64 * sizeof(LentFile) as u64
+    let file: @&LentFile = @&*(at as *LentFile)
+    file.handle = HANDLE
+    file.flags = flags
+    file.position = position
+    file
+
+[[test]]
+fn test_files_stat_answers_for_a_file_and_for_none() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    assert fs.stat("/var/f", true).unwrap().unwrap().size == 100, "its record"
+    match fs.stat("/var/none", true).unwrap()
+        Ok(_) => assert false, "there is none"
+        Err(e) => assert e.code() == Errno.NoEnt.code(), "and no call says it again"
+    0
+
+[[test]]
+fn test_files_leave_links_to_the_system_call() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    assert fs.stat("/var/link", true).is_none(), "the kernel follows it"
+    assert fs.stat("/var/link", false).unwrap().is_ok(), "lstat asks for the link itself"
+    assert fs.stat("/var/link/x", false).is_none(), "a link on the way"
+    assert fs.read_file("/var/link").is_none()
+    assert fs.write_file("/var/link", "x".as_bytes(), 0x1A4).is_none()
+    0
+
+[[test]]
+fn test_files_ask_nothing_about_a_path_that_is_not_the_services() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    let paths: [9]StrView = [
+        "/etc/f", "/variable", "var/f", "", "/var/", "/var//f", "/var/./f", "/var/../etc/f", "/var/..",
+    ]
+    for i in 0..9
+        assert fs.stat(paths[i], true).is_none(), "not its to answer"
+    assert fs.sleeper().asked == 0, "nothing was sent"
+    0
+
+[[test]]
+fn test_files_read_file_in_one_request_when_it_fits() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 5000)
+    let text: String = fs.read_file("/var/f").unwrap().unwrap()
+    assert text.len() == 5000
+    assert text.as_view().as_bytes()[4999] == (4999 % 251) as u8, "its last byte"
+    assert fs.sleeper().asked == 1
+    0
+
+[[test]]
+fn test_files_read_file_longer_than_the_arena() -> i32
+    let mem: Vec<u8> = exchange()
+    let size: i64 = STORE_ARENA_SIZE as i64 * 2 + 77
+    var fs: StoreFiles<Disk> = files(@mem, size)
+    let text: String = fs.read_file("/var/f").unwrap().unwrap()
+    assert text.len() == size
+    let bytes: [u8] = text.as_view().as_bytes()
+    for i in [0, STORE_ARENA_SIZE as i64, size - 1]
+        assert bytes[i] == (i % 251) as u8, "each piece at its place"
+    assert fs.sleeper().opens == 1 and fs.sleeper().closes == 1, "the handle went back"
+    0
+
+[[test]]
+fn test_files_write_file_replaces_it_and_gives_the_handle_back() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    assert fs.write_file("/var/f", "hello".as_bytes(), 0x1A4).unwrap().unwrap() == 5
+    assert strview_from_bytes(span_from_vec<u8>(@fs.sleeper().data)).eq("hello")
+    fs.sleeper().refuses = -28
+    match fs.write_file("/var/f", "more".as_bytes(), 0x1A4).unwrap()
+        Ok(_) => assert false, "no room"
+        Err(e) => assert e.code() == Errno.NoSpc.code()
+    assert fs.sleeper().opens == 2 and fs.sleeper().closes == 2, "after a refusal too"
+    0
+
+[[test]]
+fn test_files_read_and_write_move_the_position_the_kernel_shares() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    let file: @&LentFile = lend(@mem, STORE_LENT_READ, 10)
+    var buf: [60]u8 = [0; 60]
+    assert fs.read(FD, @buf).unwrap().unwrap() == 60
+    assert buf[0] == 10 and file.position == 70
+    assert fs.read(FD, @buf).unwrap().unwrap() == 30, "short at the end"
+    assert fs.read(FD, @buf).unwrap().unwrap() == 0 and file.position == 100, "then the end"
+    assert fs.write(FD, "no".as_bytes()).is_none(), "opened to read"
+    file.flags = STORE_LENT_WRITE | STORE_LENT_APPEND
+    file.position = 0
+    assert fs.write(FD, "ab".as_bytes()).unwrap().unwrap() == 2
+    assert file.position == 102, "an append goes to the end as the service finds it"
+    0
+
+# A read longer than one request whose service exits part way: what was read
+# is given, for the position is past it and a second call would miss it.
+[[test]]
+fn test_files_read_gives_what_came_before_the_service_exited() -> i32
+    let mem: Vec<u8> = exchange()
+    let size: i64 = STORE_ARENA_SIZE as i64 + 100
+    var f: StoreFiles<Disk> = files(@mem, size)
+    let file: @&LentFile = lend(@mem, STORE_LENT_READ, 0)
+    f.sleeper().quits_at = 1
+    let into: Vec<u8> = vec_zeroed<u8>(size)
+    match f.read(FD, span_from_vec<u8>(@into))
+        Some(r) => assert r.unwrap() == STORE_ARENA_SIZE as i64, "the piece that came"
+        None => assert false, "the call is not made again from the moved position"
+    assert file.position == STORE_ARENA_SIZE, "and the position is its end"
+    0
+
+[[test]]
+fn test_files_leave_an_fd_that_is_not_lent_to_the_system_call() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    var buf: [8]u8 = [0; 8]
+    assert fs.read(FD, @buf).is_none(), "handle 0"
+    assert fs.read(-1, @buf).is_none() and fs.read(100000, @buf).is_none(), "past the lent ones"
+    lend(@mem, STORE_LENT_DIR, 0)
+    assert fs.read(FD, @buf).is_none(), "a directory is not read"
+    0
+
+[[test]]
+fn test_files_fsync_passes_a_failure_on_once() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    lend(@mem, STORE_LENT_WRITE, 0)
+    assert fs.fsync(FD).unwrap().is_ok()
+    fs.sleeper().refuses = -5
+    match fs.fsync(FD).unwrap()
+        Ok(_) => assert false, "it failed"
+        Err(e) => assert e.code() == Errno.Io.code(), "a second try could say it did not"
+    0
+
+[[test]]
+fn test_files_entries_are_getdents_records() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 0)
+    let file: @&LentFile = lend(@mem, STORE_LENT_DIR, 0)
+    var out: [256]u8 = [0xFF; 256]
+    let all: [u8] = @out
+    assert fs.entries(FD, all).unwrap().unwrap() == 32, "19, the name and its NUL, to 8"
+    assert out[0] == 9 and out[16] == 32 and out[18] == 4, "its number, its length, a directory"
+    assert strview_from_bytes(all[19..24]).eq("first") and out[24] == 0
+    assert fs.entries(FD, all).unwrap().unwrap() == 32, "the next page"
+    assert strview_from_bytes(all[19..25]).eq("second")
+    assert fs.entries(FD, all).unwrap().unwrap() == 0, "the end"
+    assert file.position == STORE_END_OF_DIR
+    0
+
+[[test]]
+fn test_files_stop_asking_once_the_service_is_gone() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    fs.sleeper().leaves = true
+    assert fs.stat("/var/f", true).is_none(), "the system call waits for the next"
+    assert fs.is_over()
+    let mem2: Vec<u8> = exchange()
+    var told: StoreFiles<Disk> = files(@mem2, 100)
+    let page: @&AuthPage = @&*((mem2.as_ptr() as u64 + STORE_AUTH_OFF) as *AuthPage)
+    page.grant = STORE_GRANT_OVER
+    assert told.is_over() and told.stat("/var/f", true).is_none()
+    assert told.sleeper().asked == 0, "the kernel said so before it was asked"
+    0
+
+# The kernel's proxy uses the ring between two of the process's calls.
+[[test]]
+fn test_files_take_the_ring_up_after_the_kernels_calls() -> i32
+    let mem: Vec<u8> = exchange()
+    var fs: StoreFiles<Disk> = files(@mem, 100)
+    var kernel: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    for round in 0..3u32
+        assert fs.stat("/var/f", true).unwrap().is_ok()
+        assert kernel.rejoin().unwrap()
+        assert kernel.submit(store_req(StoreKind.Close, round, @NO_ARGS)).is_ok()
+        assert fs.stat("/var/f", true).is_none(), "its answer is still out"
+        assert fs.sleeper().sleep(@kernel).is_ok()
+        assert kernel.reap().unwrap().is_some()
+    0

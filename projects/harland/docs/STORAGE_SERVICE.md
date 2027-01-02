@@ -577,15 +577,43 @@ is what `Spawn` needs anyway, and a binary built last year keeps working. The
 ring and the mapping are faster ways to the same handles, adopted by ritzlib
 one operation at a time.
 
+**The ring, as built** (`ritzlib/harland/own_ring.ritz`, `store_files.ritz`).
+After a process's eighth file call ritzlib asks for its exchange with
+`StoreRing`, and from then on makes `stat`, `read`, `write`, `fsync`, a whole
+file's read and write, and a directory's listing by requests of its own.
+`open`, `close` and `seek` are still system calls, for the fd is the kernel's.
+A process that makes a few calls never maps the ring, and one that limits its
+waits (`service_limit`) stops using it, since a limit is the kernel's to keep.
+ritzlib makes the system call whenever only the kernel can answer: a path with
+a link on it or outside the mount, an fd that is not lent, an exchange that is
+over. An error the service gives to a write or an fsync is passed on, never
+tried again.
+
+- **Two writers, one end.** The kernel still writes the same rings for the
+  calls that remain. They take turns, for a process has one thread: each reads
+  the shared indexes again before it writes, drops an answer nobody took, and
+  starts only with nothing outstanding (`StoreClient.rejoin`). A guest would
+  be a second thread, so `VmMap` refuses a range with the exchange in it, and
+  the kernel gives up on a ring that changes while it waits for it. The
+  process can't take the ring from under the kernel either: it is in the
+  driver windows, where `Munmap` and a `MAP_FIXED` `Mmap` are Inval.
+- **Waiting is `StoreRingWait`, not `ShmWait`.** The process holds no handle on
+  its exchange, so it cannot pass it on, and a sleeper wakes for a service's
+  exit as a proxied call does.
+
 The fd table stays in the kernel. An fd on a pool file holds the service's
 handle id; `Spawn` copies it to a child and tells the service, and a process's
-exit closes its handles when the kernel retires its exchange. ritzlib asks
-once per fd for the handle behind it.
+exit closes its handles when the kernel retires its exchange. The kernel lends
+the handle behind an fd to the process, in a table of 128 on page 0 of the
+exchange (`LentFile`), so ritzlib asks for none.
 
 The file offset stays with the fd too, in the kernel's file entry that
 inheritors share, and every request carries its offset: the service keeps
-none. ritzlib keeps the position itself while the entry has one user. When
-a parent and a child share it, ritzlib reads through the proxy, which for
+none. While the entry has one user the position is in the lent table, where a
+system call and a request of the process's own move the same one. The process
+can write anything there, which only misplaces its own reads: the kernel
+bounds it before it adds to it. When a parent and a child share the entry,
+ritzlib reads through the proxy, which for
 cached data is one local call and asks nobody (5.5).
 
 ### 5.2 The exchange
@@ -1835,9 +1863,22 @@ Read as four statements:
    `SYS_LOCAL`, which is a requirement on ST3, not an observation.
 4. **A cached read stops being a call:** 0.42 µs against 5.7 and 21.9 µs.
 
-What is not measured: the proxy and the ring themselves (they do not
-exist; the shared-memory round trip stands in for them, and it is the same
-mechanism netd's rings use); the cost of a fault that maps a present object
+The ring and the proxy as built, from `storeprobe` on a file of `/var` in a
+KVM guest, medians of 20,000 calls of one client [m]:
+
+| Call the service answers | Ring, client on another CPU | Proxy, the same | Ring, client on the service's CPU | Proxy, the same |
+|---|---|---|---|---|
+| `fsync` of a clean file | 3.9 µs | 21.0 µs | 14.8 µs | 18.0 µs |
+| `stat` | 6.0 µs | 25.9 µs | 16.6 µs | 21.2 µs |
+| seek and read 4 KiB | 6.9 µs | 12.1 µs | 17.4 µs | 18.1 µs |
+| open, read 4 KiB, close | 27.3 µs | 32.0 µs | 49.7 µs | 50.7 µs |
+
+The `fsync` of a clean file does no work in the pool, so its 3.9 µs is the
+boundary and the service's own round. About 3.0 µs of it is that round, and
+2.6 of those are `decode`, which clears two 1 KiB path buffers for every
+request, with a path or without.
+
+What is not measured: the cost of a fault that maps a present object
 page; anything on bare metal; ChaCha20-Poly1305.
 
 ### 10.2 Throughput

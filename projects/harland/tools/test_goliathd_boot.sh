@@ -17,6 +17,8 @@
 #   - storeprobe ran, its file probes on /var among them;
 #   - stdio_file_test ran on /var: a served file as a child's stdin,
 #     stdout and stderr, appended to by both, and read while it grows;
+#   - ring_guard_test ran on /var: a process that maps its storage ring is
+#     killed when it stores to the ring's authority page or grant page;
 #   - the disk image on the host holds a Goliath pool;
 #   - no panic, exception or kernel complaint.
 #
@@ -70,7 +72,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/goliathd.elf" \
          "$INITRAMFS_BIN/diskperf.elf" "$INITRAMFS_BIN/storeprobe.elf" \
          "$INITRAMFS_TEST/goliathd_check.elf" "$INITRAMFS_TEST/stdio_file_test.elf" \
-         "$INITRAMFS_TEST/stdio_file_child.elf"; do
+         "$INITRAMFS_TEST/stdio_file_child.elf" "$INITRAMFS_TEST/ring_guard_test.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -176,6 +178,8 @@ has "[goliathd_check] diskperf exited 0" || fail "diskperf did not exit 0"
 has "[goliathd_check] storeprobe exited 0" || fail "storeprobe did not exit 0"
 has "[goliathd_check] stdio_file_test exited 0" \
     || fail "a served file as a child's stdio: $(grep -aF "[stdio_file_test] FAIL" "$LOG" | head -n 1)"
+has "[goliathd_check] ring_guard_test exited 0" \
+    || fail "a client's ring: $(grep -aF "[ring_guard_test] FAIL" "$LOG" | head -n 1)"
 has "[goliathd_check] done" || fail "goliathd_check did not finish"
 has "[svcd] goliathd_check exited 0" || fail "goliathd_check did not exit 0"
 
@@ -188,7 +192,7 @@ PY
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, goliathd, check, device) ---"
-    grep -aE "\[(svcd|goliathd|goliathd_check|stdio_file_test|device|quiesce|init|blk)\]" "$LOG" | tail -n 60
+    grep -aE "\[(svcd|goliathd|goliathd_check|stdio_file_test|ring_guard_test|device|quiesce|init|blk)\]" "$LOG" | tail -n 60
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
     echo "--- qemu ---"
@@ -196,5 +200,5 @@ if [ "$ok" -eq 0 ]; then
     exit 1
 fi
 grep -aE "^diskperf: |^storeprobe: |\[goliathd|\[stdio_file_test\]" "$LOG"
-echo "PASS: goliathd served /var through the kernel's proxy, and diskperf, storeprobe and stdio_file_test ran on it"
+echo "PASS: goliathd served /var through the kernel's proxy, and diskperf, storeprobe, stdio_file_test and ring_guard_test ran on it"
 exit 0

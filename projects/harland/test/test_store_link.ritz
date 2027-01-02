@@ -17,10 +17,15 @@ import cap.table {
     cap_table_entry, cap_table_insert, cap_table_install, cap_tables_irqsave,
     cap_watch_authority,
 }
-import fs.link_rows { link_rows_reset }
+import fs.link_rows { link_row_at, link_rows_reset }
 import fs.served { served_table }
-import fs.store_link { store_link_add, store_link_authority_changed, store_link_irqsave }
-import storage_abi.exchange { AuthPage, STORE_RIGHT_READ, STORE_RIGHT_WRITE }
+import fs.store_link {
+    MappedRing, store_link_add, store_link_authority_changed, store_link_irqsave, store_link_service_exited,
+    store_ring_announce,
+}
+import storage_abi.exchange {
+    AuthPage, STORE_EXCHANGE_SIZE, STORE_GRANT_OVER, STORE_GRANT_OWN_RING, STORE_RIGHT_READ, STORE_RIGHT_WRITE,
+}
 import goliathd.authority { Authority }
 
 # The hooks of the modules reached through the capability table: one CPU,
@@ -271,4 +276,46 @@ fn test_cap_table_entry_reads_a_live_entry_and_no_other() -> i32
         None => assert false, "the entry is there"
     assert cap_close(f.parent.table, h), "closed"
     assert cap_table_entry(f.parent.table, h.index as i64).is_none(), "a free entry"
+    0
+
+# goliathd refuses a Share from a client that writes its own ring by this
+# word alone, so nothing that writes the page again may lose it.
+[[test]]
+fn test_store_link_a_client_with_its_ring_is_known_through_every_change() -> i32
+    let f: Family = family()
+    let mine: CapHandle = whole_tree(f.parent.table, ALL)
+    granted(f.parent.table, mine, f.child.table, ALL)
+    assert f.child.page.grant == 0, "the kernel writes its ring"
+    match link_row_at(1)
+        Some(row) => assert store_ring_announce(1, @row), "its service is there"
+        None => assert false, "the child has an exchange"
+    assert f.child.page.grant == STORE_GRANT_OWN_RING, "told before the ring is mapped"
+    assert cap_revoke(f.parent.table, mine), "the parent revokes"
+    assert not may(@f.child, STORE_RIGHT_READ), "the page was written again"
+    assert f.child.page.grant == STORE_GRANT_OWN_RING, "and says it still"
+    assert f.grandchild.page.grant == 0, "of no other client"
+    store_link_service_exited(SERVICE)
+    let over: u32 = STORE_GRANT_OWN_RING | STORE_GRANT_OVER
+    assert f.child.page.grant == over, "and that nothing is answered now"
+    assert f.grandchild.page.grant == 0, "a proxied client is not told there"
+    0
+
+# A guest runs on another CPU, and keeps the frames it was lent when the
+# exchange is unmapped: no page of a mapped ring may be lent to one.
+[[test]]
+fn test_mapped_ring_refuses_any_page_of_it_to_a_guest() -> i32
+    let page: u64 = 4096
+    let at: u64 = 0x7000_0000
+    let size: u64 = STORE_EXCHANGE_SIZE
+    let ring = MappedRing { pid: CHILD, object: OBJECT, at: at }
+    assert ring.meets(CHILD, at, page), "its first page"
+    assert ring.meets(CHILD, at + size - page, page), "its last, the grant page's side"
+    assert ring.meets(CHILD, at - page, 2 * page), "a run that reaches into it"
+    assert ring.meets(CHILD, at - page, size + 2 * page), "a run around it"
+    assert ring.meets(CHILD, at - page, 0xFFFF_FFFF_FFFF_F000), "a run no address space has"
+    assert not ring.meets(CHILD, at - page, page), "the page before"
+    assert not ring.meets(CHILD, at + size, page), "the page after"
+    assert not ring.meets(PARENT, at, page), "another process's page at that address"
+    let none = MappedRing { pid: CHILD, object: OBJECT, at: 0 }
+    assert not none.meets(CHILD, 0, page), "announced, and not mapped"
     0

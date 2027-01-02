@@ -16,6 +16,7 @@ import cap.types {
     CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
     cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
 }
+import fs.store_link { store_ring_meets, store_ring_suppose }
 import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
@@ -33,6 +34,7 @@ import syscall.runtime.memory {
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap_handler,
     sys_munmap_handler,
 }
+import vm.error { VmError }
 import vm.runner { RunShare }
 import vm.guest {
     guest_write_hyper_page, GUEST_PERM_AT, GUEST_TEXT_AT, GUEST_SYS_WRITE,
@@ -119,6 +121,8 @@ pub fn sys_vm_map_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let vm_id: u64 = match cap_object(rdi, CAP_TYPE_VM, CAP_RIGHT_WRITE)
         Ok(id) => id
         Err(e) => return e as i64
+    if store_ring_meets(rdx, r10)
+        return VmError.Unreadable.errno() as i64
     match vm_map_user(vm_id as i64, rsi, rdx, r10)
         Ok(_) => 0
         Err(e) => e.errno() as i64
@@ -299,6 +303,18 @@ fn sec_unmap_keeps_guest_frame(vm: i64) -> bool
     klog(if next == frame then " frame reused\n" else " frame kept\n")
     next != frame and replaced == Errno.Busy as i64
 
+# The caller's storage ring is never lent, for the guest would write it
+# beside the caller. sec_revoke_under lends this same shared page once it is
+# no ring.
+fn sec_ring_refused(vm: i64, at: u64) -> bool
+    store_ring_suppose(at)
+    let lent: i64 = sys_vm_map_handler(vm as u64, SEC_GPA, at, GUEST_LEN)
+    store_ring_suppose(0)
+    klog("[vm-sec] map of the caller's storage ring: ")
+    klog_dec(lent)
+    klog("\n")
+    lent == Errno.Fault as i64
+
 # A shared object a guest maps outlives its owner's last handle: revoked
 # while the VM lives, its pages stay the object's, and they go with the VM.
 fn sec_revoke_keeps_guest_object() -> bool
@@ -326,6 +342,7 @@ fn sec_revoke_under(vm: i64) -> bool
     let at: i64 = sys_shm_map_handler(shm as u64, 0, 0, 0)
     if at < 0
         return vm_fail("sec shm map", at)
+    let refused: bool = sec_ring_refused(vm, at as u64)
     let lent: i64 = sys_vm_map_handler(vm as u64, SEC_GPA, at as u64, GUEST_LEN)
     let revoked: i64 = sys_cap_revoke_handler(shm as u64, 0, 0, 0)
     let kept: bool = shm_exists(g_sec_object)
@@ -334,7 +351,7 @@ fn sec_revoke_under(vm: i64) -> bool
     klog(" revoke ")
     klog_dec(revoked)
     klog(if kept then " pages kept\n" else " pages freed\n")
-    lent == 0 and revoked == 0 and kept
+    refused and lent == 0 and revoked == 0 and kept
 
 # 16 MiB of pid 1's address space that nothing touches, mapped into the
 # boot guest above its other pages.

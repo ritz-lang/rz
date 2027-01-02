@@ -1,0 +1,233 @@
+# ritzlib/harland/store_caller.ritz - a process's own end of its storage exchange
+#
+# The caller writes its requests into the ring itself, as many at a time as
+# fit, so a service that is awake answers them with no system call. It polls
+# for the answers, then says it is parked and sleeps. A parked service takes
+# longer to wake than a poll is worth, so then the caller sleeps at once and
+# leaves its CPU to others. How it sleeps and wakes the service is the
+# Sleeper's.
+#
+# Requests go in batches: each is laid out in the arena and published, and
+# the next batch waits until every answer to this one is in and copied out,
+# so the arena is reused from its front. The service posts an answer before
+# it gives the request's slot back, so a batch takes at most half the ring:
+# the batch before it may still hold the other half.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Arrival, poll_before_park }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import ritzlib.harland.store_exchange { StoreDone, STORE_DEPTH }
+import ritzlib.harland.store_request { StoreKind, ArenaPlacer, ArenaRange, ReqArgs, NO_RANGE, store_req }
+import ritzlib.harland.store_ring { StoreClient, Submit }
+import ritzlib.harland.store_request { Answered, Call }
+
+# The most requests in the ring at once.
+pub const STORE_BATCH_MAX: i64 = STORE_DEPTH as i64 / 2
+
+# Why a request has no answer. All but TooBig and Busy end the exchange.
+pub enum StoreError
+    TooBig                        # its paths and data do not fit in the arena: not sent
+    Restarted                     # the service exited: the request was done, or it was not
+    Gone                          # the exchange is over: nothing was sent
+    TimedOut                      # the process's limit came first: it may yet be done
+    Busy                          # a request another call left is unanswered: nothing was sent
+    Broken                        # the service broke the ring, or its answer cannot be true
+
+# How a caller waits once it has polled for long enough.
+pub trait Sleeper
+    # Sleep until the service may have answered. The client has said it is
+    # parked and found no answer; a wake that finds none is fine.
+    fn sleep(self: @&Self, client: @StoreClient) -> Result<(), StoreError>
+
+    # Wake the service, which said it is parked while requests wait, then
+    # sleep as `sleep` does.
+    fn wake_and_sleep(self: @&Self, client: @StoreClient) -> Result<(), StoreError>
+
+    # Whether the service runs on this caller's CPU, where a poll would only
+    # keep it from answering: as the last sleep found it, for either may move.
+    fn is_beside(self: @Self) -> bool
+
+# One request, and where the bytes of its answer go, as many as fit.
+pub struct Ask
+    call: Call
+    into: Span<u8>
+
+# The completion ring, as what a poll looks at.
+struct Answers
+    client: @StoreClient
+
+impl Arrival for Answers
+    fn has_arrived(self: @Answers) -> bool
+        self.client.answered()
+
+pub struct StoreCaller<S>
+    client: StoreClient
+    sleeper: S
+    window_us: i64                # how long it polls before it sleeps
+    tag: u32                      # the next request's
+    over: bool
+
+impl<S: Sleeper> StoreCaller<S>
+    # The caller of a new exchange, which polls for `window_us` before it
+    # sleeps, and not at all while it runs on the service's CPU.
+    pub fn new(client: StoreClient, sleeper: S, window_us: i64) -> StoreCaller<S>
+        var end: StoreClient = client
+        end.sits_beside(sleeper.is_beside())
+        StoreCaller { client: end, sleeper: sleeper, window_us: window_us, tag: 0, over: false }
+
+    pub fn sleeper(self: @&StoreCaller<S>) -> @&S
+        @&self.sleeper
+
+    # The bytes of `a`'s data range the service filled, in the arena: good
+    # until the next call. For an answer with no `into` of its own.
+    pub fn filled(self: @&StoreCaller<S>, kind: StoreKind, a: @Answered) -> Span<u8>
+        let n: i64 = filled_by(kind, a).unwrap_or(0)
+        let from: i64 = a.data.off as i64
+        let arena: Span<u8> = self.client.arena()
+        arena[from..from + n]
+
+    # Whether the exchange has ended: every call from now on is Gone.
+    pub fn is_over(self: @StoreCaller<S>) -> bool
+        self.over
+
+    # One request and its answer, whose status is the service's.
+    pub fn ask(self: @&StoreCaller<S>, one: @Ask) -> Result<Answered, StoreError>
+        let asks: [1]Ask = [*one]
+        var answers: [1]Answered = [Answered { status: 0, value: 0, aux: 0, data: NO_RANGE }]
+        self.run(@asks, @answers)?
+        Ok(answers[0])
+
+    # Every request of `asks`, its answer in the same place of `answers`,
+    # which is as long. The service may run those of one batch in any order,
+    # so none may depend on another. On an error some may have been done.
+    pub fn run(self: @&StoreCaller<S>, asks: [Ask], answers: [Answered]) -> Result<(), StoreError>
+        if self.over
+            return Err(StoreError.Gone)
+        # The kernel's proxy may have used the ring since the last call.
+        match self.client.rejoin()
+            Ok(is_free) =>
+                if not is_free
+                    return Err(StoreError.Busy)
+            Err(_) => return Err(self.broke())
+        var done: i64 = 0
+        while done < asks.len
+            done += self.batch(asks[done..asks.len], answers[done..asks.len])?
+        Ok(())
+
+    # As many of `asks` as fit at once, sent and answered: how many.
+    fn batch(self: @&StoreCaller<S>, asks: [Ask], answers: [Answered]) -> Result<i64, StoreError>
+        let first: u32 = self.tag
+        let sent: i64 = self.send(asks, answers)?
+        if sent == 0
+            return Err(StoreError.TooBig)
+        match self.collect(first, asks[0..sent], answers)
+            Ok(_) => Ok(sent)
+            Err(why) =>
+                self.over = true
+                Err(why)
+
+    # Publish the front of `asks`, up to what the ring and the arena take,
+    # noting where each one's data is: how many.
+    fn send(self: @&StoreCaller<S>, asks: [Ask], answers: [Answered]) -> Result<i64, StoreError>
+        var placer: ArenaPlacer = ArenaPlacer.new(self.client.arena())
+        var n: i64 = 0
+        while n < asks.len and n < STORE_BATCH_MAX
+            let call: Call = asks[n].call
+            let args: ReqArgs = match laid_out(@&placer, self.client.arena(), @call)
+                Some(a) => a
+                None => break
+            match self.client.submit(store_req(call.kind, self.tag, @args))
+                Ok(s) =>
+                    match s
+                        Sent => pass
+                        Full => return Err(self.broke())
+                Err(_) => return Err(self.broke())
+            answers[n] = Answered { status: 0, value: 0, aux: 0, data: args.data }
+            self.tag = self.tag +% 1
+            n += 1
+        Ok(n)
+
+    # The answers to `asks`, sent under the tags from `first` on, in
+    # whatever order they come.
+    fn collect(self: @&StoreCaller<S>, first: u32, asks: [Ask], answers: [Answered]) -> Result<(), StoreError>
+        if self.client.service_parked()
+            self.client.park(true)
+            self.woken(self.sleeper.wake_and_sleep(@self.client))?
+        var is_in: [STORE_BATCH_MAX]bool = [false; STORE_BATCH_MAX]
+        for _ in 0..asks.len
+            let d: StoreDone = self.next_answer()?
+            let i: i64 = (d.tag -% first) as i64
+            if i >= asks.len or is_in[i]
+                return Err(StoreError.Broken)
+            is_in[i] = true
+            let a = Answered { status: d.status, value: d.value, aux: d.aux, data: answers[i].data }
+            let got: i64 = match filled_by(asks[i].call.kind, @a)
+                Some(bytes) => bytes
+                None => return Err(StoreError.Broken)
+            let n: i64 = if got < asks[i].into.len then got else asks[i].into.len
+            let from: i64 = a.data.off as i64
+            let arena: Span<u8> = self.client.arena()
+            asks[i].into[0..n].copy_from(arena[from..from + n])
+            answers[i] = a
+        Ok(())
+
+    # The next answer: poll for it, then say parked, look once more, and
+    # sleep; awake again whatever the sleep did.
+    fn next_answer(self: @&StoreCaller<S>) -> Result<StoreDone, StoreError>
+        loop
+            let window_us: i64 = if self.sleeper.is_beside() then 0 else self.window_us
+            if not poll_before_park(@Answers { client: @self.client }, window_us)
+                self.client.park(true)
+                let slept: Result<(), StoreError> =
+                    if self.client.answered() then Ok(()) else self.sleeper.sleep(@self.client)
+                self.woken(slept)?
+            match self.client.reap()
+                Ok(d) =>
+                    match d
+                        Some(found) => return Ok(found)
+                        None => pass
+                Err(_) => return Err(StoreError.Broken)
+
+    # Awake again after a sleep that came to `slept`, where it now runs.
+    fn woken(self: @&StoreCaller<S>, slept: Result<(), StoreError>) -> Result<(), StoreError>
+        self.client.sits_beside(self.sleeper.is_beside())
+        slept
+
+    fn broke(self: @&StoreCaller<S>) -> StoreError
+        self.over = true
+        StoreError.Broken
+
+# `call`'s fields with its paths and data placed in `arena`, or None when
+# they do not fit in what is left of it.
+fn laid_out(placer: @&ArenaPlacer, arena: Span<u8>, call: @Call) -> Option<ReqArgs>
+    var args: ReqArgs = call.args
+    args.path = text_at(placer, call.path)?
+    args.path2 = text_at(placer, call.path2)?
+    args.data = NO_RANGE
+    if call.data > 0
+        if call.put.len > call.data
+            return None
+        args.data = placer.reserve(call.data)?
+        let at: i64 = args.data.off as i64
+        arena[at..at + call.put.len].copy_from(call.put)
+    Some(args)
+
+fn text_at(placer: @&ArenaPlacer, text: StrView) -> Option<ArenaRange>
+    if text.len == 0 then Some(NO_RANGE) else placer.place(text.as_bytes())
+
+# How many bytes of its data range the service filled for a request of
+# `kind`: the count it gives for a read, the whole range for records, none
+# for a refusal or a request that only sends. None when it claims more than
+# the range holds.
+fn filled_by(kind: StoreKind, a: @Answered) -> Option<i64>
+    if a.status != 0
+        return Some(0)
+    match kind
+        Read | ReadFile | ReadLink =>
+            if a.value > a.data.len as u64 then None else Some(a.value as i64)
+        Stat | StatHandle | Entries | Space => Some(a.data.len as i64)
+        Open | OpenDir | Close | Write | Truncate | Fsync | Mkdir | Remove | RemoveDir => Some(0)
+        Rename | Link | Symlink | Chmod | ChmodHandle | SetModified | Sync | Share => Some(0)

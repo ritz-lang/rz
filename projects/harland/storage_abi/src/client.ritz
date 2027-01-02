@@ -22,6 +22,7 @@ import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import storage_abi.exchange { StoreDone }
 import storage_abi.request { StoreKind, ArenaRange, ArenaPlacer, ReqArgs, NO_RANGE, store_req }
+pub import storage_abi.request { Call, Answered }
 import storage_abi.ring { StoreClient, RingBroken }
 
 # How a client waits for its answer.
@@ -35,7 +36,8 @@ pub trait Waiter
     # Sleep until the service may have answered. The client has said it is
     # parked and found no answer; a wake that finds none is fine. A waiter
     # that sleeps looks at `client.answered()` once more after it says it
-    # sleeps, so a wake sent in between is not lost.
+    # sleeps, so a wake sent in between is not lost. A waiter with a limit
+    # keeps to it even when every look finds an answer that is then gone.
     fn wait(self: @&Self, client: @StoreClient) -> Result<(), CallError>
 
     # Copy `from` to `to`, of one length: one is the arena, the other a
@@ -52,24 +54,6 @@ pub enum CallError
     Restarted                     # the service exited: the request was done, or it was not
     TimedOut                      # the wait's limit came first; the answer is still owed
     Fault                         # the caller's buffer is not there: nothing was sent
-
-# One request: its kind, its fields, its paths, and a data range of
-# `data` bytes whose front `put` fills.
-pub struct Call
-    kind: StoreKind
-    args: ReqArgs
-    path: StrView
-    path2: StrView
-    data: i64
-    put: Span<u8>
-
-# The service's answer: its status (0 or a negative errno), value and aux,
-# and where in the arena the request's data range was.
-pub struct Answered
-    status: i32
-    value: u64
-    aux: u64
-    data: ArenaRange
 
 # Run `call` on `client` under `tag` and wait for its answer. The answer to
 # every call before it has been taken.
@@ -120,6 +104,30 @@ pub fn store_answer<W: Waiter>(
     if done.tag != tag
         return Err(CallError.Stray(done.tag))
     Ok(done)
+
+# Take the ring up after the process it is mapped into has written it
+# (StoreClient.rejoin), once the service has answered what was left there.
+# Meanwhile no request is added and no answer taken back: a ring where that
+# happens has another writer, which could keep this looking for ever.
+pub fn store_rejoin<W: Waiter>(client: @&StoreClient, waiter: @&W) -> Result<(), CallError>
+    var is_first: bool = true
+    loop
+        let asked: u64 = client.sub_write
+        let posted: u64 = client.done_read
+        match client.rejoin()
+            Ok(is_free) =>
+                if is_free
+                    return Ok(())
+            Err(why) => return Err(CallError.Broken(why))
+        if not is_first and client.sub_write != asked
+            return Err(CallError.Busy)
+        if not is_first and client.done_read < posted
+            return Err(CallError.Broken(RingBroken.Backwards))
+        is_first = false
+        client.park(true)
+        let waited: Result<(), CallError> = waiter.wait(client)
+        client.park(false)
+        waited?
 
 fn place_text(placer: @&ArenaPlacer, text: StrView) -> Result<ArenaRange, CallError>
     if text.len == 0

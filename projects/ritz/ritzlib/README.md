@@ -132,7 +132,13 @@ pub fn main() -> i32
 | `harland/abi.ritz` | `ritzlib.harland.abi` | Native syscall numbers and the records that cross the Harland boundary. |
 | `harland/dataset.ritz` | `ritzlib.harland.dataset` | Harland's file systems, as stat names them. |
 | `harland/device.ritz` | `ritzlib.harland.device` | Which devices a Harland DEVICE capability covers. |
+| `harland/own_ring.ritz` | `ritzlib.harland.own_ring` | this process's own storage ring |
 | `harland/stat.ritz` | `ritzlib.harland.stat` | The Harland file record. |
+| `harland/store_caller.ritz` | `ritzlib.harland.store_caller` | a process's own end of its storage exchange |
+| `harland/store_exchange.ritz` | `ritzlib.harland.store_exchange` | the storage exchange's layout (docs/STORAGE_SERVICE.md section 5.2) |
+| `harland/store_files.ritz` | `ritzlib.harland.store_files` | file calls as requests a process writes itself |
+| `harland/store_request.ritz` | `ritzlib.harland.store_request` | the request kinds and the client's half of the codec |
+| `harland/store_ring.ritz` | `ritzlib.harland.store_ring` | the two ends of a storage exchange |
 | `harland/syscall_table.ritz` | `ritzlib.harland.syscall_table` | Each native syscall's name and argument kinds, for tracers. |
 | `harland/trace_event.ritz` | `ritzlib.harland.trace_event` | One syscall event as TraceRead copies it. |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |

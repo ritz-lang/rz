@@ -1,0 +1,68 @@
+# The kernel's end of a ring somebody else writes while the kernel waits on
+# it: no store to the shared indexes may keep the kernel from giving up.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import storage_abi.exchange { STORE_DEPTH, STORE_REGION_SIZE }
+import storage_abi.ring { StoreClient, StoreRegion, store_region }
+import storage_abi.client { CallError, Waiter, store_rejoin }
+
+# Looks at the ring no real exchange needs: past them the test ends the wait.
+const TOO_MANY: i64 = 1000
+
+enum Meddling
+    AsksMore                    # one request more, and one answer, each time
+    TakesBack                   # an answer is there, then is not
+
+# A writer on another CPU, which has stored again whenever the kernel looks.
+struct Meddler
+    region: StoreRegion
+    how: Meddling
+    looks: i64
+
+impl Waiter for Meddler
+    fn starts(self: @&Meddler)
+        pass
+
+    fn notify(self: @&Meddler) -> Result<(), CallError>
+        Ok(())
+
+    fn wait(self: @&Meddler, client: @StoreClient) -> Result<(), CallError>
+        self.looks += 1
+        if self.looks > TOO_MANY
+            return Err(CallError.Gone)
+        match self.how
+            AsksMore =>
+                self.region.sub.write_idx += 1
+                self.region.sub.read_idx += 1
+                self.region.done.write_idx += 1
+            TakesBack =>
+                self.region.done.write_idx = (self.looks % 2) as u64
+        Ok(())
+
+    fn copy(self: @&Meddler, to: [u8], from: [u8]) -> Result<(), CallError>
+        to.copy_from(from)
+        Ok(())
+
+# How often store_rejoin looked at a ring with `asked` requests outstanding
+# while it was meddled with.
+[[test_helper]]
+fn looks_at(how: Meddling, asked: u64) -> i64
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    let r: StoreRegion = store_region(mem.as_ptr() as u64)
+    r.sub.write_idx = asked
+    var client: StoreClient = StoreClient.new(r)
+    var meddler = Meddler { region: r, how: how, looks: 0 }
+    assert store_rejoin<Meddler>(@&client, @&meddler).is_err(), "the ring is not free"
+    meddler.looks
+
+[[test]]
+fn test_store_rejoin_refuses_a_request_written_while_it_waits() -> i32
+    assert looks_at(Meddling.AsksMore, 2) <= STORE_DEPTH as i64, "given up"
+    0
+
+[[test]]
+fn test_store_rejoin_refuses_an_answer_taken_back() -> i32
+    assert looks_at(Meddling.TakesBack, 2) <= STORE_DEPTH as i64, "given up"
+    0

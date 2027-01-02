@@ -372,6 +372,8 @@ File (group 1), 37 calls:
 | ReadNow | — | 35 | 0x123 |
 | FileStart | — | 36 | 0x124 |
 | FirstLink | — | 37 | 0x125 |
+| StoreRing | — | 38 | 0x126 |
+| StoreRingWait | — | 39 | 0x127 |
 
 `WriteNow(fd, buf, len)` is `Write` that never waits for room: a pipe or a
 pty with none is `-EAGAIN`, one with too little takes what fits, and any
@@ -518,8 +520,8 @@ and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
 It takes the caller's own pages, device registers the caller maps, and
 shared memory: one object a call, which the VM then holds, so its pages stay
 until the VM is destroyed even if the caller's handle is revoked. A file's
-page, a shared program page or a DMA run lent by another process is
-`-EFAULT`. While the VM lives, `Munmap` of those pages and a `MAP_FIXED`
+page, a shared program page, a DMA run lent by another process or the
+caller's own storage ring (`StoreRing`) is `-EFAULT`. While the VM lives, `Munmap` of those pages and a `MAP_FIXED`
 `Mmap` over them are `-EBUSY`.
 `VmDestroy(vm)` needs DELETE. `VcpuRun(vcpu)` needs EXECUTE and returns 0
 when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,

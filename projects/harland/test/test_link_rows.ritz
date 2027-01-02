@@ -20,8 +20,8 @@ import proc.waitset {
 }
 import storage_abi.exchange { StoreDone, STORE_REGION_SIZE }
 import storage_abi.request { StoreKind, NO_ARGS, store_req }
-import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
-import storage_abi.client { Waiter }
+import storage_abi.ring { StoreClient, StoreRegion, StoreServer, Take, store_region }
+import storage_abi.client { CallError, Waiter }
 import serial { StrView }
 import fs.served { served_table }
 import fs.store_proxy { ProxyEnd }
@@ -374,6 +374,55 @@ fn test_link_rows_an_answer_counts_whatever_came_after_it() -> i32
     link_rows_service_exited(GOLIATHD)
     assert end.waiter().wait(@client).is_ok()
     assert g_blocks == 0
+    0
+
+# A service that shows an answer at each look and takes it back before the
+# caller can reap it, which leaves the caller's count of them where it was.
+[[test_helper]]
+fn flickered(end: @&ProxyEnd<LinkWait>, client: @StoreClient) -> CallError
+    assert end.waiter().wait(client).is_ok(), "the answer may be there to reap"
+    match end.waiter().wait(client)
+        Ok(_) =>
+            assert false, "an answer that was not reaped excuses no second wait"
+            CallError.Fault
+        Err(why) => why
+
+[[test]]
+fn test_link_wait_refuses_a_second_answer_taken_back_past_the_limit() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    let region: StoreRegion = store_region(r.mem.as_ptr() as u64)
+    let client: StoreClient = StoreClient.new(region)
+    link_limit_set(5)
+    end.waiter().starts()
+    atomic_store(@region.done.write_idx, 1)
+    assert end.waiter().wait(@client).is_ok(), "within the limit"
+    g_now += 6 * TICK_US
+    match flickered(@&end, @client)
+        TimedOut => pass
+        _ => assert false, "TimedOut"
+    end.waiter().starts()
+    g_now += 6 * TICK_US
+    assert end.waiter().wait(@client).is_ok(), "an answer excuses the next call once too"
+    0
+
+[[test]]
+fn test_link_wait_refuses_to_hold_a_killed_caller_for_an_answer_taken_back() -> i32
+    let slot: i32 = fresh()
+    link_row_add(slot, GOLIATHD, CALLER, OBJECT)
+    let r: Rig = rig()
+    var end: ProxyEnd<LinkWait> = end_on(@r, slot)
+    let region: StoreRegion = store_region(r.mem.as_ptr() as u64)
+    let client: StoreClient = StoreClient.new(region)
+    end.waiter().starts()
+    atomic_store(@region.done.write_idx, 1)
+    kill_caller()
+    match flickered(@&end, @client)
+        Gone => pass
+        _ => assert false, "Gone"
+    assert proc_state(slot) != PROC_BLOCKED, "it can exit"
     0
 
 [[test]]
