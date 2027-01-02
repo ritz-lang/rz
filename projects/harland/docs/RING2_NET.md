@@ -465,9 +465,9 @@ behind that MAC, advertising the `fec0::/64` link with the gateway at
 
 netd turns IPv6 on (`NetSvc.set_ipv6`) and configures it with
 `netstack/src/slaac.ritz` (RFC 4862). Link up forms the link-local
-address from an RFC 7217 stable identifier, keyed by a secret drawn from
-netd's seed (stable for the boot: netd has no store to keep one across
-boots), and probes it at once: DAD's Neighbor Solicitation from `::` to
+address from an RFC 7217 stable identifier, keyed by a GetRandom secret of
+its own (stable for the boot, a live swap included: netd has no store to
+keep one across boots), and probes it at once: DAD's Neighbor Solicitation from `::` to
 its solicited-node group. A router solicitation follows within a random
 second, up to three four seconds apart, from the link-local address once
 its DAD has finished. Each autonomous /64 a router advertisement carries

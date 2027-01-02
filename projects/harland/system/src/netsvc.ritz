@@ -142,6 +142,7 @@ import netstack.icmpv6 {
     icmpv6_parse, icmpv6_write, icmpv6_echo_respond, icmpv6_message_frame_write,
 }
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write, udp6_parse, udp6_frame_write }
+import netstack.draws { KeyedDraws }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
 import netstack.sntp { SntpClient, SntpSample, SntpAction, Clock, SntpRng, SNTP_PORT, SNTP_CLIENT_PORT, SNTP_PACKET_LEN, sntp_start, sntp_receive }
 import netstack.app {
@@ -159,13 +160,14 @@ import netstack.tcp.segment {
     tcp6_frame_write, tcp6_frame_write_partial,
 }
 import netstack.tcp.conn {
-    Conn, AppCommand, Actions, Reply, Event, Rng,
+    Conn, AppCommand, Actions, Reply, Event,
     OUR_MSS, RCV_CAP_MAX, RCV_ARENA, APP_ETIMEDOUT, APP_EHOSTUNREACH, APP_EADDRNOTAVAIL,
     MAX_REPLIES,
     rst_actions, earlier, send_pool_map, send_pool_use,
 }
 import netstack.tcp.table {
-    ConnTable, Routed, OpenError, MAX_CONN, MAX_LISTENERS, MAX_HALF_OPEN, table_open_active,
+    ConnTable, Opening, Routed, OpenError, MAX_CONN, MAX_LISTENERS, MAX_HALF_OPEN,
+    table_open_active,
 }
 import net_abi.app {
     AppDesc, AppAddr, APP_ADDR_V4, APP_ADDR_V6,
@@ -195,6 +197,7 @@ import ritzlib.net_addr { IpAddr, Ipv6Addr }
 import ritzlib.rand { SplitMix64 }
 import sys_abi.sys { SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL }
 import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
+import netstack.secrets { StackSecrets }
 import system.netcapture { Capture, CaptureRequest }
 import system.version { NETD_VERSION }
 
@@ -717,22 +720,6 @@ pub fn tcp_prefault()
 pub var g_hold_off: [MAX_CONN]i64
 pub var g_hold_len: [MAX_CONN]i64
 
-# The Rng the connection table draws ISNs from. netd seeds it from
-# GetRandom (docs/TCP.md section 5); a host test seeds it.
-struct SvcRng
-    s: u32
-
-impl Rng for SvcRng
-    fn next_u32(self: @&SvcRng) -> u32
-        var x = self.s
-        if x == 0
-            x = 0x6E657464           # "netd": xorshift needs a non-zero state
-        x = x ^ (x << 13)
-        x = x ^ (x >> 17)
-        x = x ^ (x << 5)
-        self.s = x
-        x
-
 # The connection table (docs/TCP.md section 1). Its Conn slots are large,
 # so it is this module's global rather than a NetSvc field: reading a field
 # of a struct that big loads it whole in ritz0's codegen. One service runs
@@ -848,9 +835,8 @@ struct WallAnchor
     wall_ns: u64
     mono_ns: u64
 
-# The entropy SNTP stamps the transmit timestamp's low bits from: two draws
-# of the service's own xorshift, advanced by the caller so this borrows
-# nothing.
+# The entropy SNTP stamps the transmit timestamp's low bits from: one of the
+# service's own draws, made by the caller so this borrows nothing.
 struct OneShotRng
     value: u64
 
@@ -964,14 +950,15 @@ pub struct NetSvc<N: Queue + NicControl, C: NetClock, W: AppWake>
     # Requests the app exchanges consumed and events they were posted, for
     # progress(): a poll pass that moved none of them found no work.
     app_moves: u64
-    rand: u32
+    # Every random number a peer may see but the TCP openings: DHCP ids and
+    # jitter, SNTP nonces, the router solicitation delay.
+    draws: KeyedDraws
     counters: NetCounters
     # TCP connection counters, netd's one block (docs/TCP.md section 8):
     # /sys/net/tcp reads it, the TCP wiring reports to it.
     tcp: TcpStats
     # The TCP wiring, parallel to g_tcp's Conn slots.
     tcp_slots: [MAX_CONN]TcpSlot
-    tcp_rng: SvcRng
     # One APP_WRITE's unaccepted tail per connection (TCP_PEND_ROW bytes
     # each), retried after an ACK rather than dropped.
     tcp_pend: [TCP_PEND_LEN]u8
@@ -1072,11 +1059,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.ports.owner(port, proto).is_some()
 
     # The service over the address page at `addr_page`, nothing published,
-    # on the NIC already in `nic` (netd brought it up). `seed` (any non-zero
-    # value) seeds the DHCP jitter, transaction ids and ISNs, which peers
-    # see; `port_key` is the secret local ports are picked under, a draw of
-    # its own because `seed` can be worked back from what it seeds.
-    pub fn init(self: @&NetSvc<N, C, W>, addr_page: u64, seed: u32, port_key: u64)
+    # on the NIC already in `nic` (netd brought it up). `secrets` are this
+    # service's alone: two that share them make the same choices.
+    pub fn init(self: @&NetSvc<N, C, W>, addr_page: u64, secrets: @StackSecrets)
         self.tx_held = None
         self.tx_csum_start = 0
         self.tx_csum_off = 0
@@ -1095,8 +1080,10 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.wall_anchor = None
         self.ntp_fallback = NtpFallback.LeaseOnly
         self.arp.init()
-        self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
-        self.slaac = Slaac.new(SlaacConfig.new([0, 0, 0, 0, 0, 0], [0; 16], 0))
+        self.draws = KeyedDraws.new(secrets.draw_key)
+        let jitter = SplitMix64.new(self.draws.next_u64())
+        self.neighbors = neighbor_table_new(jitter, REACHABLE_TIME_MS, RETRANS_TIMER_MS)
+        self.slaac = Slaac.new(SlaacConfig.new([0, 0, 0, 0, 0, 0], secrets.iid_secret, 0))
         self.ipv6 = false
         self.ra_dns = RaDnsLease.new()
         self.v6_now = 0
@@ -1115,7 +1102,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         for a in 0..APP_ATTACH_CAP
             self.apps[a].live = false
             self.apps[a].revoke = false
-        self.ports.init(port_key)
+        self.ports.init(secrets.port_key)
         self.app_serial = 0
         self.app_more = false
         self.hold_left = 0
@@ -1140,13 +1127,11 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         self.doorbells = 0
         self.masked = false
         self.app_moves = 0
-        self.rand = seed
-        if self.rand == 0
-            self.rand = 0x6E657464           # "netd": xorshift needs a non-zero state
         self.counters = NetCounters { rx_frames: 0, rx_bytes: 0, rx_rejects: 0, rx_drops: 0, rx_otherhost: 0, udp_unbound: 0, tx_frames: 0, tx_bytes: 0, tx_copies: 0, tx_queued: 0, send_fails: 0, arp_drops: 0, lx0_drops: 0, nat_drops: 0 }
         self.tcp = TcpStats.new()
         g_tcp.init()
-        g_tcp.key_ports(port_key)
+        g_tcp.key_ports(secrets.port_key)
+        g_tcp.key_openings(secrets.isn_key)
         for i in 0..MAX_CONN
             self.tcp_slots[i].att = -1
             self.tcp_slots[i].req = 0
@@ -1161,12 +1146,11 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.tcp_slots[i].posted_head = 0
             self.tcp_slots[i].posted_count = 0
             self.tcp_slots[i].recv_until = 0
-        self.tcp_rng = SvcRng { s: seed }
         for i in 0..MAX_LISTENERS
             self.listeners[i].live = false
         self.lx0 = Bridge.new(BridgeConfig.default())
         self.dnat = DnatTable.new()
-        self.nat = NatTable.new(seed ^ 0x5A5A5A5A)
+        self.nat = NatTable.new(secrets.nat_key)
         self.lx0_head = 0
         self.lx0_count = 0
         self.lx0_moves = 0
@@ -1190,7 +1174,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # address. Returns the generation; netd's next call is NetPublish.
     pub fn ready(self: @&NetSvc<N, C, W>, link: NetInfo) -> u64
         self.link = link
-        self.dhcp = DhcpClient.new(link.mac, self.next_rand())
+        self.dhcp = DhcpClient.new(link.mac, self.draws.next_u32())
         self.publish(None)
         self.generation
 
@@ -1305,7 +1289,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         let want = link.link_up != 0
         if want and not self.up
             self.up = true
-            let r = self.next_rand()
+            let r = self.draws.next_u32()
             let step = self.dhcp.start(now, r)
             self.dhcp_apply(step, now)
             if self.ipv6
@@ -1996,7 +1980,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         if udp.src_port != DHCP_SERVER_PORT or udp.dst_port != DHCP_CLIENT_PORT
             self.udp_to_socket(ip, udp)
             return
-        let r = self.next_rand()
+        let r = self.draws.next_u32()
         match self.dhcp.receive(udp.payload, now, r)
             Ok(step) => self.dhcp_apply(step, now)
             Err(_) =>
@@ -2398,17 +2382,12 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
 
     # Link up: a fresh table with the link-local address (DAD starts at
     # once) and the first router solicitation after its random delay. The
-    # RFC 7217 secret comes from the service's seed, so the identifiers are
-    # stable for this boot; netd has no store to keep one across boots.
+    # RFC 7217 secret is the one the service started with, so the identifiers
+    # are stable for this boot; netd has no store to keep one across boots.
     fn v6_start(self: @&NetSvc<N, C, W>, now: u64)
-        var secret: [16]u8 = [0; 16]
-        for i in 0..2
-            let word: u64 = self.next_rand64()
-            for b in 0..8
-                secret[i * 8 + b] = ((word >> (56 - 8 * b)) & 0xFF) as u8
-        self.slaac = Slaac.new(SlaacConfig.new(self.link.mac, secret, 0))
+        self.slaac = Slaac.new(SlaacConfig.new(self.link.mac, self.slaac.config.secret, 0))
         self.ra_dns.clear()
-        var rng = DelayRng { value: self.next_rand() }
+        var rng = DelayRng { value: self.draws.next_u32() }
         match slaac_start(@&self.slaac, now, @&rng)
             Ok(_) => pass
             Err(_) =>
@@ -2688,12 +2667,11 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         if held >= self.listeners[l].backlog
             self.tcp.note_drop_backlog_full()
             return true
-        var rng = self.tcp_rng
-        let iss: u32 = rng.next_u32()
-        self.tcp_rng = rng
         let att: i64 = self.listeners[l].att
         let handle: u32 = self.ports.alloc_handle(att)
-        let conn = Conn.new_passive(local, seg.dst_port, src, seg.src_port, iss, handle)
+        let start: Opening = g_tcp.opening(@local, seg.dst_port, @src, seg.src_port, self.now_ns)
+        var conn = Conn.new_passive(local, seg.dst_port, src, seg.src_port, start.iss, handle)
+        conn.offset_timestamps(start.ts_offset)
         let opened = g_tcp.insert(conn)
         let slot = match opened
             Some(s) => s
@@ -3656,9 +3634,9 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             Some(e) => e
             None => return
         let handle: u32 = self.ports.alloc_handle(a)
-        var rng = self.tcp_rng
-        let opened = table_open_active(@&g_tcp, ends.local, ends.remote, d.port, handle, @&rng)
-        self.tcp_rng = rng
+        let opened = table_open_active(
+            @&g_tcp, ends.local, ends.remote, d.port, handle, self.now_ns
+        )
         let slot = match opened
             Ok(s) => s
             Err(e) =>
@@ -5212,7 +5190,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
     # DHCP retransmits and lease timers, ARP retries and give-ups, then
     # ping deadlines.
     fn tick(self: @&NetSvc<N, C, W>, now: u64)
-        let r = self.next_rand()
+        let r = self.draws.next_u32()
         let step = self.dhcp.tick(now, r)
         self.dhcp_apply(step, now)
         var events: [16]ArpEvent      # ARP_HOP_CAP: one per hop at most
@@ -5275,7 +5253,7 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                 return Sent.Failed
         self.anchor_wall()
         let clock = SvcClock { wall: self.wall_at(self.now_ns), mono: self.now_ns }
-        var rng = OneShotRng { value: self.next_rand64() }
+        var rng = OneShotRng { value: self.draws.next_u64() }
         var request: [SNTP_PACKET_LEN]u8
         let payload: [u8] = @request
         match sntp_start(@&self.sntp, @clock, @&rng, payload)
@@ -5310,12 +5288,6 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
                     SntpAction.Keep => pass
             Err(_) =>
                 self.counters.rx_drops += 1
-
-    # Two xorshift32 draws as one u64, for the SNTP nonce.
-    fn next_rand64(self: @&NetSvc<N, C, W>) -> u64
-        let hi: u64 = self.next_rand() as u64
-        let lo: u64 = self.next_rand() as u64
-        ((hi << 32) | lo) | 1
 
     # No lease is held or due soon: the link is down, or DHCP's last message
     # went unanswered.
@@ -5361,15 +5333,6 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             rec.search_len = search.len as u8
             for i in 0..search.len
                 rec.search[i] = search[i]
-
-    # xorshift32: the DHCP jitter and transaction ids. Not a secret.
-    fn next_rand(self: @&NetSvc<N, C, W>) -> u32
-        var x = self.rand
-        x = x ^ (x << 13)
-        x = x ^ (x >> 17)
-        x = x ^ (x << 5)
-        self.rand = x
-        x
 
     # ------------------------------------------------------------------
     # /sys/net: what this service owns, as the kernel's mount reads it
