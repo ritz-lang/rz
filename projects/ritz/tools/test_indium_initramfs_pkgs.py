@@ -404,7 +404,7 @@ def test_the_staged_directories_hold_exactly_the_plan(plan, tmp_path):
 DISTRIBUTION = INDIUM / "docs" / "DISTRIBUTION.md"
 BUILDER_SECTION = "### 5.5 The builder image"
 # A program the builder image runs, by where its path is written: the
-# guest build's toolchain, the services svcd starts, init's login, shell and
+# guest build's toolchain, svcd and the services it starts, init's login, shell and
 # Prism modes, the program authd starts at a login, and the split session's.
 BUILDER_NEEDS = (
     (PROJECTS / "rz/src/guest_build.ritz", r'path_join\(root, "(bin/[\w.-]+)"\)'),
@@ -413,6 +413,7 @@ BUILDER_NEEDS = (
     (INDIUM / "src/init_modes.ritz", r'"(/bin/[\w.-]+)"'),
     (INDIUM / "src/init_split.ritz", r'"(/bin/[\w.-]+)"'),
     (INDIUM / "src/init_setup.ritz", r'"(/bin/[\w.-]+)"'),
+    (INDIUM / "src/init_svcd.ritz", r'"(/bin/[\w.-]+)"'),
     (PROJECTS / "authd/lib/session_host.ritz", r'"(/bin/[\w.-]+)"'),
     (PROJECTS / "prism/src/broker/lock.ritz", r'PROMPT_PROGRAM: StrView = "(/bin/[\w.-]+)"'),
     (PROJECTS / "prism/src/broker/registry.ritz", r'TERMINAL_PROGRAM: StrView = "(/bin/[\w.-]+)"'),

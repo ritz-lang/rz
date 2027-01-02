@@ -87,7 +87,7 @@ older:
  kernel ── init (root job: mode, bootstrap caps, restarts svcd)
              │
              └── svcd (supervisor; holds JOB on `system` and `users`)
-                   ├── job system/authd    ← /etc/logins/authd.toml (§3.3)
+                   ├── job system/authd    ← /etc/services/authd.toml (§3.3)
                    ├── job system/resolvd  ← /etc/services/resolvd.toml
                    ├── job system/prismd   ← /etc/services/prismd.toml
                    ├── job system/updated  ← /etc/services/updated.toml
@@ -185,13 +185,14 @@ is wiped at logout. A job it can't read, or whose process list it can't
 read in full, is kept: a doubt kills nothing (`authd/lib/session_host.ritz`,
 `session_over`).
 
-**What runs today:** authd runs under a svcd of its own (§3.3) in
-`mode=login` and `mode=prism-v2`. Two boots swap it with a session logged
+**What runs today:** svcd runs authd in `mode=login` and `mode=prism-v2`
+(§17.4). Two boots swap it with a session logged
 in, have a build that never becomes ready refused, and roll back:
 `tools/test_login_boot.sh` (boot 2, on the console: the session's shell runs
 on, and its logout under the authd rolled back to wipes the home key) and
-indium's `tools/test_prism_boot.sh` (its split stage, on a display: the
-session is locked and unlocked by the authd swapped in). Nothing but authd
+indium's `tools/test_prism_boot.sh` (its split and elevate stages, on a
+display: the session is locked and unlocked, and its `sudo` answered, by the
+authd swapped in). Nothing but authd
 creates jobs under `users`, and no other authd is alive at activation (§7.1
 step 6), so an empty job there is never one that is about to be spawned
 into. That is why an account's services have their jobs under `services`
@@ -225,11 +226,11 @@ authd for that by the session's job (`EndSession`).
 
 - **`system`**, under root: owned by init, delegated to svcd. One child job
   per service, named after the service.
-- **`users`**, under root: created by init at boot and held by init. init
-  lends the svcd a login service runs under a copy with CREATE, INSPECT,
-  KILL, GRANT (to seed it on) and DERIVE, and lends it again to any svcd it
-  restarts. svcd narrows
-  the login service's copy (`logins = true`, §4.1) to CREATE, INSPECT and
+- **`users`**, under root: created by init at boot, where people log in, and
+  held by init. init lends svcd a copy with CREATE, INSPECT, KILL, GRANT (to
+  seed it on) and DERIVE, and lends it again to any svcd it restarts. svcd
+  tells by it whether a caller is in a session (§22.2), and narrows authd's
+  copy (`logins = true`, §4.1) to CREATE, INSPECT and
   KILL (authd `lib/session_grants.ritz` `USERS_RIGHTS`):
   - CREATE makes each session's job;
   - INSPECT is what JobOpen needs to reopen one after a swap (§3.2);
@@ -245,18 +246,18 @@ authd for that by the session's job (`EndSession`).
   - **authd dies:** the sessions stay, since each holds its own job, and
     the next authd gets a fresh copy from svcd.
   - **init dies:** only that takes `users`, and every session with it.
-- **`services`**, under root, where an svcd runs beside the logins
-  (`mode=login`, `mode=prism-v2`): the jobs of accounts' own services (§22.1).
-  init makes and holds it with `users` (`indium/src/login_jobs.ritz`). It
-  lends the services' svcd CREATE, INSPECT and SPAWN on it, to make each
-  account's job and start services there, and the logins' svcd the same for
-  authd, which has the kernel hold an account's home key for its job
+- **`services`**, under root, where people log in (`mode=login`,
+  `mode=prism-v2`): the jobs of accounts' own services (§22.1). init makes one
+  for each svcd it starts and ends it with that svcd, which can't adopt what
+  the last one ran (§3.2). It lends svcd CREATE, INSPECT and SPAWN on it, to
+  make each account's job and start services there, and svcd lends authd the
+  same, which has the kernel hold an account's home key for its job
   (`SERVICES_JOB_RIGHTS`).
 - **`remote`**, under root: the jobs of logins over ssh, one each, made by
   sshd once the user has authenticated. init makes and holds it in every mode
   someone logs in to, whether or not sshd runs yet, also those no authd does.
   It is not `users`, because authd takes up every job there as a session of
-  its own. It lends the services' svcd CREATE, INSPECT, KILL and TRACE on it,
+  its own. It lends svcd CREATE, INSPECT, KILL and TRACE on it,
   which lends them on to sshd (`REMOTE_RIGHTS`) and itself tells a login's job
   by it (§22.2). TRACE is what marks a
   handle as `remote`'s: sshd has it on each job it makes anyway. A login's job
@@ -264,8 +265,8 @@ authd for that by the session's job (`EndSession`).
   logins' jobs stay, with nobody at the other end, and the next sshd ends
   them before it listens.
 - **The seat's job**, on a display: prism-session runs in init's own job, and
-  authd grants it each session's job there. init lends the svcd authd runs
-  under a copy of that job, and svcd lends authd one narrowed to
+  authd grants it each session's job there. init lends svcd a copy of that
+  job, and svcd lends authd one narrowed to
   `SEAT_JOB_RIGHTS` (authd `lib/session_grants.ritz`). On the console there is no seat and
   no copy, which is how authd knows which of the two it serves.
 
@@ -274,19 +275,17 @@ tells them apart by their rights, not their order (`LoginJob.of_rights`), as
 svcd and sshd do: TRACE is held on `remote` alone, SPAWN on `services` alone,
 INSPECT on `users` but not the seat's.
 
-**The logins' svcd.** authd reads its accounts from the storage volume and is
-wanted only where people log in, so init starts it a svcd of its own, on
-`/etc/logins`, in those two modes once the volume is ready
-(`indium/src/init_logins.ritz`), until §17.4 makes the machine's svcds one.
-That svcd is lent what authd gives sessions: `users`, the seat's job,
-the sources of the account grants, GPU and AUDIO, and for users' own services
-`services` and the `user` right on `svcd.admin`. When it exits, init ends
-its `system` job, and authd with it, and starts it again on the §5.3 backoff
-and budget: the sessions run on and the next authd adopts them, but nobody
-logs in or unlocks in between, and past the budget nobody does until a
-reboot. Its `svcd.admin/etc/logins` name takes a swap from a holder of the
-`swap` right on it. No login session holds that right today, so on a shipped
-image nothing asks for one.
+**When svcd exits.** init keeps svcd running in every mode
+(`indium/src/init_svcd.ritz`). When svcd exits, init ends its `system` and
+`services` jobs, and every service with them, authd and sshd too, and starts
+it again on the §5.3 backoff and budget. The login sessions run on, each in
+its job under `users`: the next authd takes them up and wipes their home keys
+at logout, as the one before would have (`tools/test_login_boot.sh` boot 2).
+Nobody logs in or unlocks in between, and past the budget nobody does until a
+reboot. A login over ssh ends with the sshd that held its connection, and a
+session that was open has none of its own services until its user logs in
+again (§22.2). Adoption (§3.2) will end none of them.
+
 - A service's helpers (a resolvd worker, a future netd TCP worker) are
   spawned into its own job, so a restart takes them with it.
 
@@ -341,9 +340,9 @@ service = "svcd.admin"
 rights = ["sessions", "mint"]
 ```
 
-This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
-namespace, a channel, a resolver or `net` lets the service narrow a copy for
-what it starts.
+This is `projects/indium/services/authd.toml` without its comments, `modes` and
+`console`. `derive` on a namespace, a channel, a resolver or `net` lets the
+service narrow a copy for what it starts.
 
 A namespace's `path` may be one directory, or one file (§26.2): the service then
 has that subtree and nothing beside it. It can list the directories on the way
@@ -391,7 +390,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `net` (attach, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `net` (attach, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `modes = ["login", "prism"]`, `console = true`. It starts once storage has settled (§23.2), as the accounts are on the pool. It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3) | `health_ms = 10000`: it is ready once it drives the NIC, which the kernel's netd may have to give up first. `NetAttach` reaches it, which takes the `net` capability (§26.5), not a name: the name `net` is still to come (§18.1) |
 | resolvd | NAMESPACE `/` (read), for `/etc/resolve.toml` and the hosts file it names; `net`; RESOLVER (`serve`); serves `resolver` | `after = ["netd"]`, `health_ms = 5000`. Ready once it holds its name, netd or not: a machine with no NIC still has its hosts file |
 | wifid | WIFI (read, write, assign); `net` | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
@@ -402,7 +401,7 @@ The rules:
 | sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); `net` (attach, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `after = ["netd"]`, `enabled = false`: the boot word `sshd=on` enables it for one boot, `svc enable sshd` for every one (§17.4). `console = true`, for the host key it prints. It starts once storage has settled (§23.2), as its host key and the accounts are on the pool. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its command line names, and starts the services of the boot mode `--mode` names (§17.3) |
 
-The manifests of netd, resolvd, wifid, updated, updatefetch, update-check and sshd are
+The manifests of authd, netd, resolvd, wifid, updated, updatefetch, update-check and sshd are
 `projects/indium/services/`. They are the image's `/etc/services`, which svcd
 runs beside every mode people work in.
 
@@ -572,7 +571,7 @@ from its message. resolvd serves profiles and the admin right this way,
 `svcd.admin` the swap right, and `updated` the apply right (§11).
 
 svcd serves `svcd.admin`; a svcd given another directory serves
-`svcd.admin<dir>` (`svcd.admin/etc/logins`). `svc` connects, sends one
+`svcd.admin<dir>`, which a test may start beside the system's. `svc` connects, sends one
 request and gets one verdict (`harland/svc_abi/src/svc_admin.ritz`). svcd
 refuses a client whose grant word has no right at all before it reads what
 the client sent, and one without its request's right (§21.2) once it has. A
@@ -1044,9 +1043,7 @@ There is no root, so no user is an updater by default:
    a manifest adds ("authd will also hold: connecting to net"), and by path
    every file with no record that is replaced and every other file changed
    under `/etc`, such as a login key or the app registry. The manifests
-   compared are those in `/etc/services`, and authd's, which a svcd of its
-   own reads in `/etc/logins`: a package's changes to that start with the
-   next boot. `updated` remembers the
+   compared are those in `/etc/services`. `updated` remembers the
    SHA-256 of each signed index. A request names at most six packages. When a path holds no
    package, the answer is the same whether a file is there or not: `updated`
    reads files the asker may not. A request it can't do is refused here, with
@@ -1439,21 +1436,31 @@ after a program (`mode=test`, `mode=prismd`, `run=`, `client=`) start no svcd.
 
 **Decided (D7).** One svcd supervises every service.
 
-**Built**, for sshd:
+**Built**, for authd and sshd:
 
-- its manifest is `/etc/services/sshd.toml`, with `enabled = false`;
+- authd's manifest is `/etc/services/authd.toml`, for the modes `login` and
+  `prism`. A boot whose people do not log in (`mode=prism`, the v1 desktop)
+  has no `users` job, and svcd says so and leaves authd `inactive`;
+- sshd's is `/etc/services/sshd.toml`, with `enabled = false`;
 - `sshd=on` and `sshd=off` make init write `/run/etc/services/sshd.state`
   before it starts svcd. The boot word therefore wins for one boot, and
   `svc enable sshd` is the lasting form;
 - svcd lists a service with `logins = true` at once and starts it only when
   storage has settled (§23.2). init says so after the unlock and after a
-  first-boot setup, and puts the image's authorized keys in the homes first.
+  first-boot setup, and puts the image's authorized keys in the homes first;
+- svcd holds the source of everything a login may be given, so `logins = true`
+  is read from the image's manifests and a signed package's alone. An override
+  in `/run/etc` or `/var/etc` that says it is refused, and so is a
+  `svc swap --manifest` of one.
 
-**To come:** authd's manifest moves from `/etc/logins` to `/etc/services`
-(#7806), and `prismd` becomes a manifest as §4.2 has it (#7807), so init no
+While svcd runs an `overlap` swap it answers nobody else. A login or a logout in
+that time goes on without it: authd waits one second for svcd to take a session's
+account, and that session then has none of its own services.
+
+**To come:** `prismd` becomes a manifest as §4.2 has it (#7807), so init no
 longer starts any service but svcd. svcd keeps its directory argument for
-tests, which replaces `/etc/services`. The name `svcd.admin<dir>` (#7021) goes
-with the logins' svcd: there is then one `svcd.admin`.
+tests, which replaces `/etc/services`, and serves `svcd.admin<dir>` then
+(§6.2).
 
 **Decided (D8).** The names stay `svcd` and `svc`.
 
@@ -1855,7 +1862,7 @@ asks for, §21.5), a password, `mint`, a grant to `sudo` with SEED, and a
 revoke when the lease ends. authd reads the password from the console itself,
 and the kernel cuts the session's programs off from what is typed until it
 has it (ELEVATION.md §4.4). What lets it is INPUT with ASSIGN, which init
-lends the logins' svcd on the text console alone; without it authd offers its
+lends svcd on the text console alone; without it authd offers its
 sessions no elevation. A build that is swapped out refuses the prompt it has up
 and revokes its grants, and the next one serves the name. An account whose password nobody knows is refused
 `no-password`: it elevates over ssh, and is given a password there.
@@ -2085,8 +2092,8 @@ not stop its services at one. Four rules are more exact than the table:
 - An exit with `EXIT_DEVICE_UNFIT` (`ritzlib.svc_control`) is the one it is
   not tried again after: the kernel could not reset the service's disk and
   gives it to nobody, so svcd logs that and restarts the machine, with the
-  source of POWER it holds for sshd's sessions (§4.2). No other service can be
-  lent that.
+  source of POWER it holds for login sessions (§4.2). Only the login services
+  can be lent that.
 - A swap to a signed package is refused, since its signature stands for a
   rehearsal. An update's new build of the service starts with the next boot
   (§9.3).

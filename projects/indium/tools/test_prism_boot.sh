@@ -181,9 +181,9 @@
 # A failed part ends the boot; PRISM_APPS=<part> boots it alone.
 #
 # The elevate stage boots the split session with /bin/elevate-probe in its
-# app registry and runs commands under `sudo` (prism_m1.py elevate): the
-# request raises prism-prompt on prismd's secure layer, Ctrl+Alt+Del raises
-# it again, the login's password grants the command POWER, the program that
+# app registry, swaps authd under the login, locks and unlocks the session,
+# and runs commands under `sudo` (prism_m1.py elevate): the request raises
+# prism-prompt on prismd's secure layer, Ctrl+Alt+Del raises it again, the login's password grants the command POWER, the program that
 # command starts has none, and the grant is revoked when the command exits
 # or its lease runs out. A wrong password grants nothing, no key typed at
 # the prompt reaches the terminal, a DISPLAY is refused, and a client that
@@ -777,8 +777,8 @@ qemu_build=("${ON_VOLUME[@]}")
 # How long the guest's cold build of steven may take, the flicks included.
 BUILD_SESSION_S=0
 
-# The split stage's root carries what swaps authd while its login runs
-# (projects/harland/tools/authd_swap_files.sh); its checker polls, so no
+# The split and the elevate stage's roots carry what swaps authd while a login
+# runs (projects/harland/tools/authd_swap_files.sh); its checker polls, so no
 # other stage has it.
 SPLIT_ESP="$WORK/split-esp"
 on_volume "$SPLIT_ESP" "${qemu_machine[@]}"
@@ -984,7 +984,8 @@ boot_split() {
 boot_elevate() {
     local dir="$WORK/elevate"
     mkdir -p "$dir"
-    image_volume "$ELEVATE_ESP" "-- mode=prism-v2" \
+    authd_swap_files "$WORK/elevate-swap" || { echo "FAIL: signing the authd builds failed" >&2; return 1; }
+    image_volume "$ELEVATE_ESP" "-- mode=prism-v2" "${AUTHD_SWAP_ARGS[@]}" \
         --file "$SCRIPT_DIR/elevate_apps.conf:/etc/prism/apps.conf" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$SOCK_DIR/elevate-qmp.sock" \
         --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 3 / 2))" -- \
@@ -1943,8 +1944,8 @@ stage_elevate() {
     printf '%s\n' "$out"
     boot_times elevate "$WORK/elevate-serial.log"
     if [ "$rc" -eq 0 ]; then
-        for marker in "PLAIN " "PROMPT " "WRONG " "GRANT " "NOPASS " "REVOKE " "NOLEAK " \
-                "EXPIRE " "REFUSE " "COVER " "LOG " "RELOGIN " "PHRASE " "POWEROFF "; do
+        for marker in "SWAP " "LOCK " "UNLOCK " "PLAIN " "PROMPT " "WRONG " "GRANT " "NOPASS " \
+                "REVOKE " "NOLEAK " "EXPIRE " "REFUSE " "COVER " "LOG " "RELOGIN " "PHRASE " "POWEROFF "; do
             if ! printf '%s\n' "$out" | grep -q "^$marker"; then
                 echo "FAIL: the elevate boot did not report '$marker'" >&2
                 rc=1

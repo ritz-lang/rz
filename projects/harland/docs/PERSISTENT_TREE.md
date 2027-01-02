@@ -303,7 +303,7 @@ as the system and cannot change it.
 | Reader | Paths below `/etc` |
 |---|---|
 | `dns` (`lookup_host`, `default_server`, resolvd, `confine`) | `resolv.conf`, `hosts`, `resolve.toml` and the hosts file it names |
-| `svcd` | `services/*.toml`, `logins/*.toml` |
+| `svcd` | `services/*.toml` |
 | `indium` init (`ssh_seed`) | `sshd/authorized_keys/*` |
 | `prism` (wm, session, broker, `prism-open`) | `prism/apps.conf`, `packages/installed.toml`, `prism/apps/*.conf` |
 | `ssh` client | `ssh/ssh_config` and what it includes |

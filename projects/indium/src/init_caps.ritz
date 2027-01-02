@@ -6,21 +6,22 @@
 # test_cap_policy.ritz holds the same contract): the nth insert is index
 # n - 1, generation n. Spawn inherits none of them: init seeds each where
 # it goes, and GPU and AUDIO only into user sessions, the one program a boot
-# runs, and the svcd authd runs under, for authd to give each session its
-# copy: no other svcd holds either. SERVICE for any name
-# goes to svcd alone; a session without accounts gets one name of it.
+# runs, and svcd where people log in, for authd to give each session its
+# copy. SERVICE for any name goes to svcd alone; a session without accounts gets one name of it.
 #
 # Pure, so test/test_init_caps.ritz runs it on the host.
 
 import ritzlib.cap { CAP_RIGHT_BOOT, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT }
-import ritzlib.cap { CAP_RIGHT_INSPECT, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
+import ritzlib.cap { CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_WRITE }
 import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_HANDOVER, CAP_RIGHT_SERVE }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.job { JOB_RIGHT_INSPECT, JOB_RIGHT_SERVICE, JOB_RIGHT_TRACE, Job }
+import ritzlib.job { JOB_RIGHT_SERVICE, JOB_RIGHT_TRACE, Job }
 
+import boot_mode { LoginPlace }
 import lib.grants { Bundle, GRANTS, Grant }
 import lib.session_grants {
-    REMOTE_SOURCE_RIGHTS, SERVICES_JOB_RIGHTS, SessionDevice, session_cap, source_rights,
+    CONSOLE_SOURCE_RIGHTS, REMOTE_SOURCE_RIGHTS, SEAT_JOB_SOURCE_RIGHTS,
+    SERVICES_JOB_SOURCE_RIGHTS, SessionDevice, USERS_SOURCE_RIGHTS, session_cap, source_rights,
 }
 import svc_abi.svc_admin {
     ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_STORAGE, ADMIN_SWAP, ADMIN_VIEW,
@@ -62,9 +63,8 @@ pub const INIT_WIFI_HANDLE: u64 = (15 << 32) | 14
 pub const INIT_NET_SERVICE_HANDLE: u64 = (16 << 32) | 15
 # CLOCK, every right: setting the wall clock.
 pub const INIT_CLOCK_HANDLE: u64 = (17 << 32) | 16
-# DATASET, every right: updating the system. Only the svcd of the system's
-# services is lent it, to grant from a manifest and to report that a boot
-# came up.
+# DATASET, every right: updating the system. Only svcd is lent it, to grant
+# from a manifest and to report that a boot came up.
 pub const INIT_DATASET_HANDLE: u64 = (18 << 32) | 17
 # PAGER, every right. svcd gets it, to seed into the storage service, and so
 # do the two programs that fill objects of their own: pager_test, storeprobe.
@@ -152,7 +152,7 @@ fn handle_of(grant: Grant) -> u64
         Hypervisor => INIT_HYPERVISOR_HANDLE
         Capture => INIT_NET_SERVICE_HANDLE
 
-# The source of every grant, for the svcds that authd and sshd, which start
+# The source of every grant, for the svcd that authd and sshd, which start
 # login sessions, run under: each session is seeded from these with what its
 # account's bundle grants (authd lib/session_grants.ritz). The one of SERVICE
 # on netd serves a service whose manifest asks to capture packets too.
@@ -162,22 +162,13 @@ pub fn grant_sources() -> Vec<Loan>
         loans.push(Loan { packed: handle_of(grant), rights: source_rights(grant) })
     loans
 
-# What the svcd authd runs under is lent for its sessions: the source of
-# every grant, and of the devices every session has. It is seeded every
-# right to WIFI as any svcd is, and lends authd the source rights of it.
-pub fn login_sources() -> Vec<Loan>
-    var loans: Vec<Loan> = grant_sources()
-    loans.push(Loan { packed: INIT_GPU_HANDLE, rights: SessionDevice.Gpu.source_rights() })
-    loans.push(Loan { packed: INIT_AUDIO_HANDLE, rights: SessionDevice.Audio.source_rights() })
-    loans
-
-# What the svcd of the system's services is lent beside its seeds: the source
-# of every grant, for the sessions sshd starts, DATASET, to narrow one for
-# the service that updates the system and to report that the boot came up,
-# and `remote`, where there is one, for sshd to make each login's job under.
+# What svcd is lent beside its seeds: the source of every grant, for the
+# sessions authd and sshd start, DATASET, to narrow one for the service that
+# updates the system and to report that the boot came up, and `remote`, where
+# there is one, for sshd to make each login's job under.
 # With the source of POWER svcd itself restarts a machine whose root disk no
-# service can have again. It lends that one to sshd alone: no manifest can name
-# the kind (harland svc/src/svc_manifest.ritz).
+# service can have again. It lends that one to the login services alone: no
+# manifest can name the kind (harland svc/src/svc_manifest.ritz).
 pub fn service_sources(remote: Option<Job>) -> Vec<Loan>
     var loans: Vec<Loan> = grant_sources()
     let dataset: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_BOOT | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
@@ -188,18 +179,24 @@ pub fn service_sources(remote: Option<Job>) -> Vec<Loan>
         None => pass
     loans
 
-# What svcd is lent beside those to run the users' own services: `services`,
-# to make each account's a job under, INSPECT on `users`, to tell a session's
-# job from any other, and the source of each device a service may share with
-# its account's session.
-pub fn user_service_sources(users: @Job, services: @Job) -> Vec<Loan>
+# What svcd is lent beside those in a boot whose people log in at `place`, for
+# authd and the users' own services: `users`, which authd makes each session a
+# job under and svcd looks in, `services`, which svcd makes each account's
+# services a job under, the source of each device a session or a service of
+# its account may have, and what authd needs where people sit. On the console
+# that is the right to read it alone, and on a display init's own job, which
+# the seat runs in. WIFI is among every svcd's seeds. svcd tells the jobs
+# apart by their rights (authd LoginJob.of_rights).
+pub fn login_sources(users: @Job, services: @Job, place: LoginPlace) -> Vec<Loan>
     var loans: Vec<Loan> = vec_new<Loan>()
-    loans.push(Loan { packed: users.handle().packed(), rights: JOB_RIGHT_INSPECT | CAP_RIGHT_GRANT })
-    loans.push(Loan {
-        packed: services.handle().packed(), rights: SERVICES_JOB_RIGHTS | CAP_RIGHT_GRANT,
-    })
+    loans.push(Loan { packed: users.handle().packed(), rights: USERS_SOURCE_RIGHTS })
+    loans.push(Loan { packed: services.handle().packed(), rights: SERVICES_JOB_SOURCE_RIGHTS })
     loans.push(Loan { packed: INIT_GPU_HANDLE, rights: SessionDevice.Gpu.source_rights() })
     loans.push(Loan { packed: INIT_AUDIO_HANDLE, rights: SessionDevice.Audio.source_rights() })
+    let at_place: Loan = match place
+        Console => Loan { packed: INIT_INPUT_HANDLE, rights: CONSOLE_SOURCE_RIGHTS }
+        Display => Loan { packed: INIT_ROOT_JOB_HANDLE, rights: SEAT_JOB_SOURCE_RIGHTS }
+    loans.push(at_place)
     loans
 
 fn admin_caps() -> Vec<Loan>

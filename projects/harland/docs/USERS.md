@@ -181,7 +181,8 @@ The kind of session decides only how a program reaches a grant:
   terminal's.
 
 A session's copies are narrowed from ones init lends authd and sshd through
-the svcd each runs under, and are revoked when it ends. A changed bundle counts from the account's next login.
+svcd, and are revoked when it ends. A changed bundle counts from the
+account's next login.
 
 ### The session process
 

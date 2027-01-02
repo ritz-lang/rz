@@ -1,8 +1,8 @@
 #!/bin/bash
 # Boot Harland in mode=login and log in on the serial console
-# (projects/harland/docs/USERS.md, part 2, "Login"): init starts the
-# svcd authd runs under and /bin/login; a login starts a session whose rzsh runs on the
-# console in the session's job, and its logout brings the prompt back.
+# (projects/harland/docs/USERS.md, part 2, "Login"): init has
+# svcd run authd and runs /bin/login; a login starts a session whose rzsh runs
+# on the console in the session's job, and its logout brings the prompt back.
 #
 # The image carries four accounts made on the host by authd's adduser into
 # /etc/authd: operator, an administrator, harland (password harland), jimmy
@@ -62,7 +62,8 @@
 #     build, which `sudo` has start the service again, refuses one that never
 #     becomes ready, and rolls back; his shell runs on through all three, and
 #     his logout under the last authd still wipes his key
-#     (tools/authd_swap_files.sh);
+#     (tools/authd_swap_files.sh). Then svcd is killed under his login:
+#     init starts it again, and his shell runs on, logs out and logs in;
 #   - boot 3 runs /test/etc_layers_check: /etc refuses writes, /run/etc and
 #     /var/etc override it in that order, both are left holding a hostname,
 #     and the account newcomer is added to the store in /var/lib/authd;
@@ -246,12 +247,13 @@ finish() {
     exit 1
 }
 
-# login LOG BOOT WORDS...: one mode=login boot driven by login_session.py,
+# login LOG BOOT WORDS...: one mode=login boot, LOGIN_WORDS after the mode on
+# its command line, driven by login_session.py,
 # which adds the serial port (a unix socket it listens on).
 login() {
     local log="$1"
     shift
-    boot_words "mode=login"
+    boot_words "mode=login${LOGIN_WORDS:+ $LOGIN_WORDS}"
     python3 "$SCRIPT_DIR/login_session.py" "$log" "$TIMEOUT" "$@" -- "${QEMU[@]}"
     finish "$log" "$?"
 }
@@ -289,6 +291,8 @@ python3 "$SCRIPT_DIR/login_session.py" "$LOGS/shell5.log" "$TIMEOUT" 5 \
 finish "$LOGS/shell5.log" "$?"
 
 echo "=== Boot 6: mode=login, the disk stalled under each login"
+# Whether svcd took authd for hung is in its log.
+LOGIN_WORDS="services-log=console"
 STALLED="$WORK/stalled.img"
 truncate -s 512M "$STALLED"
 QEMU=("${QEMU[@]/"file=$STORAGE,"/"file=$STALLED,"}")

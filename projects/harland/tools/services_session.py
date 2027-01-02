@@ -146,7 +146,7 @@ def services_checks(guest: Guest, answer: str) -> None:
 
 
 def sshd_checks(guest: Guest, on: bool) -> None:
-    """The services' svcd is the one svcd, and runs sshd in a boot with
+    """svcd runs sshd in a boot with
     `sshd=on` alone; with `off` it knows sshd and leaves it."""
     def count(program: str) -> int:
         rows = [line.split() for line in guest.capture("ps")]

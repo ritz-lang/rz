@@ -7,7 +7,8 @@ import ritzlib.cap {
     CAP_RIGHT_INSPECT, CAP_RIGHT_READ, CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_WRITE,
 }
 import ritzlib.gvec { Vec }
-import ritzlib.job { JOB_RIGHT_INSPECT, JOB_RIGHT_SERVICE, JOB_RIGHT_TRACE, Job }
+import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_SERVICE, JOB_RIGHT_TRACE, Job }
+import boot_mode { LoginPlace }
 import init_caps {
     CONSOLE_JOB_RIGHTS, Holder, INIT_AUDIO_HANDLE, INIT_BLOCK_HANDLE, INIT_CHANNEL_HANDLE,
     INIT_CLOCK_HANDLE, INIT_DEVICE_HANDLE, INIT_DISPLAY_HANDLE, INIT_GPU_HANDLE,
@@ -17,11 +18,12 @@ import init_caps {
     INIT_SERVICE_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE, INIT_DATASET_HANDLE, LOCAL_ADMIN_GRANT,
     LOCAL_ADMIN_RIGHTS,
     Loan, MARKING_JOB_RIGHTS, STORAGE_WORD_GRANT, SVCD_SERVICE_RIGHTS,
-    grant_sources, login_sources, service_sources, user_service_sources,
+    grant_sources, login_sources, service_sources,
 }
 import lib.grants { GRANTS }
 import lib.session_grants {
-    LoginJob, REMOTE_SOURCE_RIGHTS, SERVICES_JOB_RIGHTS, SessionDevice,
+    CONSOLE_SOURCE_RIGHTS, LoginJob, REMOTE_SOURCE_RIGHTS, SEAT_JOB_SOURCE_RIGHTS,
+    SERVICES_JOB_SOURCE_RIGHTS, SessionDevice, USERS_SOURCE_RIGHTS,
 }
 import svc_abi.svc_admin {
     ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_SWAP, ADMIN_VIEW, allows,
@@ -69,19 +71,6 @@ fn test_init_caps_a_session_passes_gpu_and_audio_to_everything_it_starts() -> i3
     assert rights == (CAP_RIGHT_WRITE | CAP_RIGHT_INHERIT | CAP_RIGHT_SEED), "use, inherit, seed"
     assert (rights & CAP_RIGHT_GRANT) == 0, "it grants nothing on"
     assert (rights & CAP_RIGHT_DERIVE) == 0, "nor narrows"
-    0
-
-# svcd narrows authd's copy from what it is lent, so it is lent each device
-# with all authd's source rights; WIFI it is seeded with every right.
-[[test]]
-fn test_init_caps_authds_svcd_is_lent_the_grants_and_the_session_devices() -> i32
-    let lent: Vec<Loan> = login_sources()
-    assert lent.len() == GRANTS.len + 2, "the grants, the gpu and audio"
-    let grants: Vec<Loan> = grant_sources()
-    for i in 0..grants.len()
-        check_loan(lent[i], grants[i].packed, grants[i].rights)
-    check_loan(lent[GRANTS.len], INIT_GPU_HANDLE, SessionDevice.Gpu.source_rights())
-    check_loan(lent[GRANTS.len + 1], INIT_AUDIO_HANDLE, SessionDevice.Audio.source_rights())
     0
 
 [[test]]
@@ -142,8 +131,9 @@ fn test_init_caps_svcd_is_lent_every_grant_the_dataset_and_the_job_of_logins_ove
     assert service_sources(None).len() == grants.len() + 1, "no job in a boot with none"
     0
 
-# svcd restarts a machine with the source sshd's sessions have POWER from. It
-# is one capability, so sshd, which takes the first of the kind, can narrow it.
+# svcd restarts a machine with the source login sessions have POWER from. It is
+# one capability, so a login service, which takes the first of the kind, can
+# narrow it.
 [[test]]
 fn test_init_caps_svcd_is_lent_power_once_to_use_and_to_narrow() -> i32
     let lent: Vec<Loan> = service_sources(None)
@@ -152,23 +142,34 @@ fn test_init_caps_svcd_is_lent_power_once_to_use_and_to_narrow() -> i32
         if lent[i].packed == INIT_POWER_HANDLE
             found += 1
             assert (lent[i].rights & CAP_RIGHT_EXECUTE) != 0, "svcd can restart the machine"
-            assert (lent[i].rights & CAP_RIGHT_DERIVE) != 0, "sshd's is narrowed from it"
+            assert (lent[i].rights & CAP_RIGHT_DERIVE) != 0, "a session's is narrowed from it"
     assert found == 1, "one"
     0
 
-# svcd makes each account's services a job under `services`, can only look
-# under `users`, and narrows a service's devices from the sources a login's are.
-[[test]]
-fn test_init_caps_svcd_is_lent_what_user_services_share_with_a_session() -> i32
+# What svcd is lent where people log in at `place`: the jobs of their
+# sessions and of their services, which it tells apart by the rights, and each
+# device with all authd's source rights. WIFI it is seeded with every right.
+[[test_helper]]
+fn lent_at(place: LoginPlace) -> Vec<Loan>
     let users: Job = Job.from_handle(CapHandle.from_packed(USERS_HANDLE))
     let services: Job = Job.from_handle(CapHandle.from_packed(SERVICES_HANDLE))
-    let lent: Vec<Loan> = user_service_sources(@users, @services)
-    assert lent.len() == 4, "four"
-    check_loan(lent[0], USERS_HANDLE, JOB_RIGHT_INSPECT | CAP_RIGHT_GRANT)
-    check_loan(lent[1], SERVICES_HANDLE, SERVICES_JOB_RIGHTS | CAP_RIGHT_GRANT)
-    let device: u32 = SessionDevice.Gpu.source_rights()
-    check_loan(lent[2], INIT_GPU_HANDLE, device)
-    check_loan(lent[3], INIT_AUDIO_HANDLE, device)
+    let lent: Vec<Loan> = login_sources(@users, @services, place)
+    assert lent.len() == 5, "two jobs, two devices, and the place's own"
+    check_loan(lent[0], USERS_HANDLE, USERS_SOURCE_RIGHTS)
+    assert LoginJob.of_rights(lent[0].rights) == LoginJob.Users, "svcd knows `users`"
+    check_loan(lent[1], SERVICES_HANDLE, SERVICES_JOB_SOURCE_RIGHTS)
+    assert LoginJob.of_rights(lent[1].rights) == LoginJob.Services, "and `services`"
+    check_loan(lent[2], INIT_GPU_HANDLE, SessionDevice.Gpu.source_rights())
+    check_loan(lent[3], INIT_AUDIO_HANDLE, SessionDevice.Audio.source_rights())
+    lent
+
+[[test]]
+fn test_init_caps_a_console_lends_reading_it_alone_and_a_display_its_seats_job() -> i32
+    check_loan(lent_at(LoginPlace.Console)[4], INIT_INPUT_HANDLE, CONSOLE_SOURCE_RIGHTS)
+    let seat: Loan = lent_at(LoginPlace.Display)[4]
+    check_loan(seat, INIT_ROOT_JOB_HANDLE, SEAT_JOB_SOURCE_RIGHTS)
+    assert LoginJob.of_rights(seat.rights) == LoginJob.Seat, "svcd takes it for the seat's"
+    assert (seat.rights & JOB_RIGHT_KILL) == 0, "and can't end init's job"
     0
 
 # The console no login started is an administrator's session, so it holds

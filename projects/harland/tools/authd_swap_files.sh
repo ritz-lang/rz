@@ -21,6 +21,7 @@ name = "authd_swap_check"
 exec = "/test/authd_swap_check"
 restart = "never"
 spawns = true
+console = true
 
 [[cap]]
 kind = "namespace"
@@ -29,15 +30,19 @@ rights = ["read", "write", "execute", "list"]
 
 [[cap]]
 kind = "connect"
-service = "svcd.admin/etc/logins"
+service = "svcd.admin"
 rights = ["swap"]
+
+[[cap]]
+kind = "job"
+rights = ["kill"]
 TOML
     AUTHD_SWAP_ARGS=(
         --dev-keys "$dir/keys"
         --file "$INITRAMFS_BIN/authd.elf:/test/authd_next"
         --file "$dir/authd_next.sig:/test/authd_next.sig"
         --file "$dir/authd_swap_check.sig:/test/authd_swap_check.sig"
-        --file "$dir/swap_check.toml:/etc/logins/swap_check.toml"
+        --file "$dir/swap_check.toml:/etc/services/swap_check.toml"
     )
 }
 
