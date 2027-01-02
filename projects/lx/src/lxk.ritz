@@ -41,7 +41,7 @@ import libvm.stub { mail_read, write_gdt, write_tss_desc }
 import lib.args {
     ARGV_CAP, Accounts, GuestUser, Starter, read_account_file, read_account_source, read_arg,
     read_arg_count, read_bind, read_bind_count, read_nic, read_cwd, read_env,
-    read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
+    read_env_count, read_faults, read_launch_path, read_root, read_user, ENV_CAP,
 }
 import lib.filekey { FileKey }
 import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
@@ -84,6 +84,7 @@ import lib.reclock {
     LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
 }
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
+import lib.faultline { Death, LINE_BYTES }
 import lib.spans { Span64, SpanSet }
 import lib.imagemap { IMAGE_LOADS, ImageFile, ImageMap, PagePart }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
@@ -13524,6 +13525,7 @@ pub fn gp_handle(cs: u64) -> i64
     SIGSEGV_NUM
 
 pub fn user_segv()
+    g_fault = Fault { addr: 0, code: SI_KERNEL }
     fatal_fault(SIGSEGV_NUM)
 
 # Only a user fault can terminate a task. A supervisor fault still
@@ -13631,7 +13633,23 @@ fn leave_fault(waits: bool)
         take_deferred_stop()
         schedule()
 
+# With LX_FAULTS set, log what the current task dies of.
+fn log_death(sig: i64)
+    if not g_log_faults or not task_ok(g_cur)
+        return
+    let task: @Task = @g_tasks[g_cur]
+    let death = Death {
+        name: task.persona.name(), pid: task.pid, sig: sig, code: g_fault.code,
+        address: g_fault.addr, ip: task.regs.rip, sp: task.regs.rsp,
+        error: load_u64(cpu_page() + PC_PF_ERR),
+    }
+    var line: [LINE_BYTES]u8 = [0; LINE_BYTES]
+    var out: Fill = fill_into(@line)
+    death.write(@&out)
+    log_text(out.view())
+
 fn fatal_fault(sig: i64)
+    log_death(sig)
     close_all()
     kill_process(g_tasks[g_cur].tgid, g_cur, sig)
     wake_retry()
@@ -16398,6 +16416,8 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
 var g_nic: Option<Nic>
 # Whose accounts /etc/passwd and /etc/group are (the setup page's).
 var g_accounts: Accounts
+# Whether lxk logs the programs their own faults kill (the setup page's).
+var g_log_faults: bool
 
 # The port id of each socket that is an AF_NETLINK NETLINK_ROUTE socket,
 # by socket id; None for any other. Its replies wait in g_loopback's inbox.
@@ -23922,6 +23942,9 @@ fn boot_guest() -> i64
         return stop_at(BootStep.Vf)
     match read_account_source(setup_page)
         Ok(whose) => g_accounts = whose
+        Err(_) => return stop_at(BootStep.Accounts)
+    match read_faults(setup_page)
+        Ok(on) => g_log_faults = on
         Err(_) => return stop_at(BootStep.Accounts)
     match read_cwd(setup_page)
         Ok(cwd) =>

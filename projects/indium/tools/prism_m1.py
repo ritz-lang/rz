@@ -6590,12 +6590,29 @@ def vkcube_gpu(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+# lxk's line for a program its own fault kills (lx lib/faultline.ritz), and
+# what ash prints of it.
+_FAULTED = re.compile(r"lxk: .*killed by signal|^Segmentation fault")
+# What the screen is given to show the rest of a fault's lines.
+FAULT_SETTLE_S = 1
+
+
+def faulted(lines: list[str]) -> bool:
+    """Whether the screen shows a program that a fault killed."""
+    return any(_FAULTED.search(row) for row in lines)
+
+
 def _type_screen(state: Watch, qmp: fbcon_screen.Qmp, line: str, what: str, predicate) -> bool:
     """Type `line` on a cleared screen and wait for one `predicate` accepts,
-    printing the last screen when none comes."""
+    printing the last screen when none comes. A program that a fault kills
+    ends the wait."""
     state.send(qmp, type_keys(f"clear; {line}") + " ret")
-    if state.wait_screen(qmp, what, predicate) is not None:
+    shown = state.wait_screen(qmp, what, lambda s: predicate(s) or faulted(s.lines))
+    if shown is not None and not faulted(shown.lines):
         return True
+    if shown is not None:
+        print(f"FAIL: a fault killed a program while waiting for {what}")
+        time.sleep(FAULT_SETTLE_S)
     frame = state.shot(qmp)
     for row in frame.screen().lines if frame is not None else []:
         if row:
@@ -6629,6 +6646,7 @@ def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -
     print("CAPTURE an administrator's terminal captured a ping")
     if not _traces(state, qmp):
         return False
+    state.send(qmp, type_keys("export LX_FAULTS=1") + " ret")
     if not _type_screen(state, qmp, "linux --root", "ash's prompt",
                         lambda s: any(row.startswith("alpine:") for row in s.lines)):
         return False

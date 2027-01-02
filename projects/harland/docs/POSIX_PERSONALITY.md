@@ -161,6 +161,11 @@ both backends:
 | `invd`, `wbinvd`, `monitor`, `mwait` | nothing happens, but for `wbinvd` on a CPU that offers no exit for it (a VMX one under Hyper-V): it writes the caches back, and no data changes |
 | `vmrun`, `vmload`, `vmsave`, `stgi`, `clgi`, `skinit`, `invlpga`, the VMX instructions | `#UD` |
 
+**CR2 is the guest's own.** A VMCB holds the guest's CR2; a VMCS does not, and
+a page fault of the host's own between a guest's fault and its handler would
+overwrite it. So the host keeps each VMX vCPU's CR2 and writes it back before
+each entry.
+
 **A guest kernel does not keep the CPU.** The host's tick exits any guest,
 one that spins with interrupts off included, with two exceptions: a `#AC`
 whose ring-3 handler has a misaligned stack, and a `#DB` whose frame lands on
@@ -187,7 +192,7 @@ hardware.
 |---|---|
 | Files | Linux fd table → host handles via hypercall. Paths resolve through the session's mounts, so USERS.md's namespaces apply unchanged. `mmap` of a file: lxk's own page cache, filled by hypercall reads. A truncate makes each shared page past the new end fault with SIGBUS, as Linux does; a page a truncate cut reads zeros again once the file grows past it. Unlike Linux, a page a private mapping already copied stays readable past a truncate, and a page that was past the end when it was mapped stays SIGBUS when the file grows. |
 | Processes | `fork`: copy-on-write in the guest page tables. `execve`: lxk's ELF loader. `wait4`, process groups, sessions: all inside lxk. |
-| Signals | lxk writes the frame on the Linux stack and resumes. `rt_sigreturn` is just a syscall. |
+| Signals | lxk writes the frame on the Linux stack and resumes. `rt_sigreturn` is just a syscall. With `LX_FAULTS` set in `linux`'s or `lx`'s environment, lxk names each program its own fault kills, with the address and instruction, on stderr. |
 | Threads | `clone` with thread flags, futexes in lxk, threads spread over vCPUs. |
 | Identity | uid and gid are made up. The session's user has the id of their authd account, `/etc/passwd` and `/etc/group` are generated from authd. That's all uids were ever good for (USERS.md). |
 | tty | termios and ioctls are translated to Harland's tty calls. The pty is Harland's own. |
