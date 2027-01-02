@@ -106,6 +106,7 @@ import lib.nodefile { NODE_FILE_BYTES, NodeAsk, NodeFile, node_asked, parse_node
 import lib.pty {
     PTY_CAP, Pty, PtyOpen, PtySide, ReadStep, Terminal, Typed, WINSIZE_BYTES, WinSize,
 }
+import lib.textread { KeptText, RowRun, TextMark }
 import lib.termios { ECHO, ICANON, TERMIOS2_BYTES, TOSTOP, LinuxTermios, TermiosCall, termios_call }
 import lib.fdobj {
     EventFd, EventMode, MemoryFile, Obj, ObjError, ObjTable, SIGINFO_BYTES, TimerArm, TimerFd, TimerSetting,
@@ -1471,6 +1472,9 @@ struct Closed
 fn apply_close(plan: ClosePlan) -> Closed
     match plan
         ClosePlan.Local => Closed { rc: 0, last: true }
+        ClosePlan.Text(page) =>
+            release_text(page)
+            Closed { rc: 0, last: true }
         ClosePlan.Host(host) =>
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
@@ -11025,7 +11029,8 @@ fn alloc_task() -> i64
         g_task_top = found + 1
     found
 
-# A slot was copied from `slot`: one more slot names its host file.
+# A slot was copied from `slot`: one more slot names its file, or shares
+# the text kept for its reads.
 fn hold_host_of(slot: i64)
     match g_fds.kind_of(slot)
         FdKind.Host => g_host_refs.hold(g_fds.host_of(slot))
@@ -11041,7 +11046,8 @@ fn hold_host_of(slot: i64)
             match g_fds.object_of(slot)
                 Some(id) => g_objs.hold(id)
                 None => pass
-        FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Pipe => pass
+        FdKind.Synth => hold_text(g_fds, slot)
+        FdKind.Empty | FdKind.Stdio | FdKind.Pipe => pass
 
 fn bump_pipes(table: @FdTable)
     for fd in 0..(FD_SLOTS as i64)
@@ -19407,25 +19413,61 @@ enum MapList
     Rows                # /proc/self/maps
     Sizes               # /proc/self/smaps
 
-fn list_maps(out: @&Fill, how: MapList)
-    list_shown(out, how, CLOCK_PAGE_VA, false, "[vvar]")
-    list_shown(out, how, VDSO_VA, true, "[vdso]")
-    if g_break.current > g_break.floor
-        list_range(out, how, g_break.floor & PTE_ADDR, g_break.current, "[heap]")
-    for i in 0..g_anon.len()
-        match g_anon.range_at(i)
-            Some(r) => list_range(out, how, r.start, r.end, "")
-            None => pass
-    list_range(out, how, STACK_LO, STACK_HI, "[stack]")
+fn list_maps(out: @&Fill, how: MapList, rows: @&RowRun)
+    list_shown(out, how, rows, shown_page(CLOCK_PAGE_VA, false, "[vvar]"))
+    list_shown(out, how, rows, shown_page(VDSO_VA, true, "[vdso]"))
+    while rows.wants(out.len)
+        match region_from(rows.next)
+            Some(region) =>
+                let end: u64 = list_row(out, how, region)
+                rows.next = round_up_page(end)
+            None => return
 
 # The row of the page of lxk's own that programs see at `va`.
-fn list_shown(out: @&Fill, how: MapList, va: u64, runs: bool, name: StrView)
-    let row: MapRow = MapRow {
+fn shown_page(va: u64, runs: bool, name: StrView) -> MapRow
+    MapRow {
         lo: va, hi: va + PAGE, read: true, write: false, exec: runs, shared: false, name: name,
     }
+
+# `page`, a shown_page, if it is still to list. They all lie below
+# everything a program maps.
+fn list_shown(out: @&Fill, how: MapList, rows: @&RowRun, page: MapRow)
+    if rows.next > page.lo or not rows.wants(out.len)
+        return
+    rows.next = page.hi
     match how
-        Rows => write_maps(out, [row])
-        Sizes => write_smaps(out, row, 0, 0)
+        Rows => write_maps(out, [page])
+        Sizes => write_smaps(out, page, 0, 0)
+
+# A run of a program's address space, and what maps calls it.
+struct Region
+    lo: u64
+    hi: u64
+    name: StrView
+
+# The lowest region with bytes at `at` or above, from there on: the heap,
+# the stack or an anonymous range. None above the last.
+fn region_from(at: u64) -> Option<Region>
+    let brk: Region = Region { lo: g_break.floor & PTE_ADDR, hi: g_break.current, name: "[heap]" }
+    let stack: Region = Region { lo: STACK_LO, hi: STACK_HI, name: "[stack]" }
+    var best: Option<Region> = None
+    if g_break.current > g_break.floor
+        best = lower_region(best, brk, at)
+    best = lower_region(best, stack, at)
+    match g_anon.range_from(at)
+        Some(r) => lower_region(best, Region { lo: r.start, hi: r.end, name: "" }, at)
+        None => best
+
+# `best`, or the part of `other` from `at` on when that starts lower.
+fn lower_region(best: Option<Region>, other: Region, at: u64) -> Option<Region>
+    if other.hi <= at
+        return best
+    let part: Region = Region {
+        lo: if other.lo < at then at else other.lo, hi: other.hi, name: other.name,
+    }
+    match best
+        Some(found) => if part.lo < found.lo then Some(part) else best
+        None => Some(part)
 
 # Pages of one kind from some address on.
 struct Extent
@@ -19458,22 +19500,21 @@ fn is_shared(va: u64) -> bool
         Some(leaf) => (leaf.raw & PTE_SHARED) != 0
         None => false
 
-# The rows of [start, end), one for each run of pages with one protection,
-# all shared or none, and all locked or none.
-fn list_range(out: @&Fill, how: MapList, start: u64, end: u64, name: StrView)
+# The first row of `region`, and its end: a run of pages with one
+# protection, all shared or none, and all locked or none.
+fn list_row(out: @&Fill, how: MapList, region: Region) -> u64
     let locks: @SpanSet = @locks_of_vm().spans
-    var lo: u64 = start
-    while lo < end
-        let run: Extent = extent_at(lo, locks.next_edge(lo, vm_prots().next_edge(lo, end)))
-        let prot: u64 = vm_prots().prot_at(lo).unwrap_or(PROT_READ | PROT_WRITE)
-        let row: MapRow = MapRow {
-            lo: lo, hi: run.end, read: (prot & PROT_READ) != 0, write: (prot & PROT_WRITE) != 0,
-            exec: (prot & PROT_EXEC) != 0, shared: run.shared, name: name,
-        }
-        match how
-            Rows => write_maps(out, [row])
-            Sizes => write_smaps(out, row, run.rss, if locks.holds(lo) then run.end - lo else 0)
-        lo = run.end
+    let lo: u64 = region.lo
+    let run: Extent = extent_at(lo, locks.next_edge(lo, vm_prots().next_edge(lo, region.hi)))
+    let prot: u64 = vm_prots().prot_at(lo).unwrap_or(PROT_READ | PROT_WRITE)
+    let row: MapRow = MapRow {
+        lo: lo, hi: run.end, read: (prot & PROT_READ) != 0, write: (prot & PROT_WRITE) != 0,
+        exec: (prot & PROT_EXEC) != 0, shared: run.shared, name: region.name,
+    }
+    match how
+        Rows => write_maps(out, [row])
+        Sizes => write_smaps(out, row, run.rss, if locks.holds(lo) then run.end - lo else 0)
+    run.end
 
 const PAGEMAP_ENTRY: u64 = 8
 const PAGEMAP_PRESENT: u64 = 0x8000000000000000
@@ -19499,14 +19540,15 @@ fn read_pagemap(fd: i64, va: u64, count: u64) -> i64
     bytes as i64
 
 # The children thread `forker` has, by pid: those it forked and those it
-# adopted, each until it is waited for.
-fn render_children(out: @&Fill, forker: i64)
+# adopted, each until it is waited for. A row's key is its pid.
+fn render_children(out: @&Fill, forker: i64, rows: @&RowRun)
     var one: [1]i64 = [0]
-    loop
-        match child_after(forker, one[0])
+    while rows.wants(out.len)
+        match child_after(forker, rows.next as i64 - 1)
             Some(pid) =>
                 one[0] = pid
                 write_children(out, @one)
+                rows.next = (pid + 1) as u64
             None => return
 
 # The lowest pid above `pid` of a child of thread `forker`. A zombie that
@@ -19538,8 +19580,10 @@ fn load_counts() -> LoadCounts
     counts
 
 # The bytes of `node` as the calling task sees them, in g_synth: the
-# count, or EFBIG's stand-in EFAULT when they do not fit.
-fn render(node: Node, subject: Subject) -> i64
+# count, or EFBIG's stand-in EFAULT when they do not fit. A file that lists
+# rows gives those `rows` asks for, and moves it past them; its text is
+# empty past the last row.
+fn render(node: Node, subject: Subject, rows: @&RowRun) -> i64
     let slot: i64 = subject.slot
     var out: Fill = fill_into(g_synth)
     match synth_text(node)
@@ -19551,15 +19595,15 @@ fn render(node: Node, subject: Subject) -> i64
                     let pages: i64 = resident_pages(read_cr3() & PTE_ADDR, 0)
                     format_into(@&out, "{pages} {pages} 0 0 0 0 0\n")
                 ProcStat => write_stat(@&out, @task_view(subject))
-                ProcMaps => list_maps_of(@&out, slot)
-                ProcSmaps => list_maps(@&out, MapList.Sizes)
+                ProcMaps => list_maps_of(@&out, slot, rows)
+                ProcSmaps => list_maps(@&out, MapList.Sizes, rows)
                 ProcPagemap => unreachable("read_pagemap makes it")
                 ProcMem => unreachable("read_mem reads it")
                 ProcAuxv => unreachable("read_auxv reads it")
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
-                ProcChildren => render_children(@&out, g_tasks[slot].pid)
+                ProcChildren => render_children(@&out, g_tasks[slot].pid, rows)
                 ProcComm =>
                     let name: StrView = g_tasks[slot].persona.name()
                     format_into(@&out, "{name}\n")
@@ -19579,27 +19623,144 @@ fn render(node: Node, subject: Subject) -> i64
         Some(n) => n
         None => EFAULT
 
+# The kept text in `page`, which a descriptor's mark names: a page of the
+# copy pool that keep_text filled and that only lxk reaches until its last
+# holder frees it.
+fn kept_text(page: u64) -> @&KeptText
+    page as @&KeptText
+
+# A slot was copied from `fd` of `table`: one more reads on from its text.
+fn hold_text(table: @FdTable, fd: i64)
+    match table.kept_of(fd)
+        Some(page) => kept_text(page).hold()
+        None => pass
+
+# One slot fewer reads on from the text in `page`; the last frees it.
+fn release_text(page: u64)
+    if kept_text(page).release()
+        free_cow(page)
+
+# A page that keeps `rest`, which starts at file position `start`; None for
+# an empty one. Err(ENOMEM) when there is no page, as on Linux.
+fn keep_text(start: i64, rest: [u8]) -> Result<Option<u64>, i64>
+    if rest.len == 0
+        return Ok(None)
+    let page: u64 = alloc_cow()
+    if page == 0
+        return Err(ENOMEM)
+    match kept_text(page).fill(start, rest)
+        Ok(_) => Ok(Some(page))
+        Err(_) =>
+            free_cow(page)
+            Err(ENOMEM)
+
+# `fd`'s reads have got to `mark`; the text its last mark kept is released.
+fn move_mark(fd: i64, mark: TextMark)
+    match g_fds.kept_of(fd)
+        Some(page) => release_text(page)
+        None => pass
+    g_fds.set_mark(fd, mark)
+
+# A read of a file whose text is made as it is read (lib.textread): first
+# what the last read left of it, then more made now.
 fn read_rendered(fd: i64, node: Node, va: u64, count: u64) -> i64
+    let want: i64 = as_count(count)
+    if want == 0
+        return 0
+    let kept: i64 = read_kept(fd, va, want)
+    if kept < 0 or kept == want
+        return kept
+    let made: i64 = read_made(fd, node, va + kept as u64, want - kept)
+    if kept == 0
+        return made
+    if made > 0 then kept + made else kept
+
+# The start of the text kept for `fd`'s next read, as a read of `want`
+# bytes: 0 when none is kept.
+fn read_kept(fd: i64, va: u64, want: i64) -> i64
+    let pos: i64 = g_fds.pos_of(fd)
+    let mark: TextMark = match g_fds.mark_of(fd)
+        Some(found) => found
+        None => return 0
+    let page: u64 = match mark.kept
+        Some(gpa) => gpa
+        None => return 0
+    let rest: [u8] = kept_text(page).from(pos)
+    let n: i64 = if rest.len < want then rest.len else want
+    let copied: i64 = copy_to_user_at(va, rest, 0, n)
+    if copied < 0
+        return copied
+    g_fds.set_pos(fd, pos + n)
+    if n == rest.len
+        move_mark(fd, TextMark { read_to: pos + n, kept: None, next_row: mark.next_row })
+    else
+        g_fds.set_mark(fd, TextMark { read_to: pos + n, kept: mark.kept, next_row: mark.next_row })
+    n
+
+# The bytes of rows one rendering makes, which leaves g_synth room for the
+# last of them.
+const ROWS_ROOM: i64 = SYNTH_BYTES - PAGE as i64
+
+# A read of `want` bytes of a text made now: from the next row, where the
+# last read ended, or the whole file's from `fd`'s position. What it makes
+# and does not take is kept for the next read.
+fn read_made(fd: i64, node: Node, va: u64, want: i64) -> i64
+    let pos: i64 = g_fds.pos_of(fd)
+    var next: u64 = 0
+    var skip: i64 = pos
+    match g_fds.mark_of(fd)
+        Some(mark) =>
+            next = match mark.next_row
+                Some(row) => row
+                None => return 0
+            skip = 0
+        None => move_mark(fd, TextMark.unread())
     let subject: Subject = match subject_of(fd)
         Some(s) => s
         None => return ESRCH
-    let total: i64 = render(node, subject)
-    if total < 0
-        return total
-    let end: i64 = if node.lists_rows() then total else g_fds.end_of_text(fd, total)
-    read_stored(g_synth, end, fd, va, count)
+    loop
+        var rows: RowRun = RowRun.new(next, skip, want, ROWS_ROOM)
+        let made: i64 = render(node, subject, @&rows)
+        if made < 0
+            return made
+        let next_row: Option<u64> = if node.lists_rows() then Some(rows.next) else None
+        if made > skip
+            return take_made(fd, va, want, g_synth[skip..made], next_row)
+        if made == 0 or next_row.is_none()
+            g_fds.set_mark(fd, TextMark { read_to: pos, kept: None, next_row: next_row })
+            return 0
+        skip -= made
+        next = rows.next
+
+# A read of `want` bytes of `text`, which lies at `fd`'s position, and the
+# rest kept, with row `next_row` to follow it.
+fn take_made(fd: i64, va: u64, want: i64, text: [u8], next_row: Option<u64>) -> i64
+    let pos: i64 = g_fds.pos_of(fd)
+    let n: i64 = if text.len < want then text.len else want
+    let kept: Option<u64> = match keep_text(pos + n, text[n..text.len])
+        Ok(page) => page
+        Err(errno) => return errno
+    let copied: i64 = copy_to_user_at(va, text, 0, n)
+    if copied < 0
+        match kept
+            Some(page) => release_text(page)
+            None => pass
+        return copied
+    move_mark(fd, TextMark { read_to: pos + n, kept: kept, next_row: next_row })
+    g_fds.set_pos(fd, pos + n)
+    n
 
 # /proc/<pid>/maps: task `slot`'s mappings, listed in its address space;
 # nothing for a task whose address space is gone.
-fn list_maps_of(out: @&Fill, slot: i64)
+fn list_maps_of(out: @&Fill, slot: i64, rows: @&RowRun)
     if vm_owner(slot) == vm_owner(g_cur)
-        list_maps(out, MapList.Rows)
+        list_maps(out, MapList.Rows, rows)
         return
     if not task_live(slot)
         return
     match enter_space(slot)
         Some(home) =>
-            list_maps(out, MapList.Rows)
+            list_maps(out, MapList.Rows, rows)
             leave_space(home)
         None => pass
 
@@ -19752,8 +19913,11 @@ fn seek_synth(fd: i64, offset: u64, whence: u64) -> i64
     let off: i64 = offset as i64
     if (off > 0 and base > I64_MAX - off) or base + off < 0
         return EINVAL
-    g_fds.seek_text(fd, base + off)
-    base + off
+    let to: i64 = base + off
+    if not g_fds.reads_on_at(fd, to)
+        move_mark(fd, TextMark.unread())
+    g_fds.set_pos(fd, to)
+    to
 
 # A new descriptor for the controlling terminal: for the console, the first
 # tty among 0, 1 and 2. ENXIO when the task has none.
@@ -19808,11 +19972,14 @@ fn fd_link(fd: i64, dest: [u8]) -> i64
         return n
     take_bytes(@raw, if n > dest.len then dest.len else n, dest)
 
+# The objects and the kept texts of `table`, which a fork just copied, have
+# one more holder each.
 fn hold_objects(table: @FdTable)
     for fd in 0..FD_SLOTS
         match table.object_of(fd as i64)
             Some(id) => g_objs.hold(id)
             None => pass
+        hold_text(table, fd as i64)
 
 # The new task's ids and prctl state come from `parent`. The parent-death
 # signal is the parent's own and is not inherited.

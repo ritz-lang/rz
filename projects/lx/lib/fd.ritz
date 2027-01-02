@@ -16,6 +16,7 @@ import ritzlib.strview { StrView }
 
 import lib.pipebuf { PIPE_BOTH }
 import lib.synth { Node }
+import lib.textread { TextMark }
 
 # The most descriptors a table holds: Linux's default hard RLIMIT_NOFILE.
 pub const FD_CAP: i64 = 4096
@@ -81,6 +82,7 @@ pub enum FdFail
 # What closing a slot asks the caller to do with the host.
 pub enum ClosePlan
     Local
+    Text(u64)               # a synthesized file's, with the page of its kept text
     Host(i64)
     Pipe(i64, i64)
     Pair(i64, i64)
@@ -90,11 +92,11 @@ pub enum ClosePlan
 
 impl ClosePlan
     # The file this plan closes, for the slot `fd` of the descriptor table
-    # whose owner is `table`. A Local slot shares no file with any other
-    # descriptor, so it is its own: its table and number.
+    # whose owner is `table`. A Local or Text slot shares no file with any
+    # other descriptor, so it is its own: its table and number.
     pub fn file(self: ClosePlan, table: i64, fd: i64) -> FileKey
         match self
-            Local => FileKey.Own(table, fd)
+            Local | Text => FileKey.Own(table, fd)
             Host(host) => FileKey.Host(host)
             Pipe(id, end) => FileKey.Pipe(id, end)
             Pair(rd, wr) => FileKey.Pair(rd, wr)
@@ -120,7 +122,7 @@ pub struct FdSlot
     host: i64
     node: u8                # a Synth slot's Node
     pos: i64
-    text_end: Option<i64>   # where a Synth slot's text ended when last read from its start
+    mark: TextMark          # where a Synth slot's reads of its text have got to
     pipe_id: i64
     pipe_end: i64
     pipe_out: i64
@@ -137,7 +139,7 @@ impl FdSlot
     # A free slot.
     pub fn empty() -> FdSlot
         FdSlot {
-            kind: FdKind.Empty, host: 0, node: 0, pos: 0, text_end: None, pipe_id: 0,
+            kind: FdKind.Empty, host: 0, node: 0, pos: 0, mark: TextMark.unread(), pipe_id: 0,
             pipe_end: 0, pipe_out: 0, sock: 0, obj: 0, epoll: 0, cloexec: false,
             access: FdAccess.Neither, append: false, path_len: 0,
             path: [0; GUEST_PATH_CAP],
@@ -340,28 +342,29 @@ impl FdTable
             Some(at) => self.chunks.store[at].pos = pos
             None => pass
 
-    # Where a read of synthesized file `fd` at its position finds the end of
-    # file, for a text that is `total` bytes long now. A read from the start
-    # sets the end, and later ones keep it however the text changes, so a
-    # reader that reads until 0 gets no tail of a later text.
-    pub fn end_of_text(self: @&FdTable, fd: i64, total: i64) -> i64
-        let at: i64 = match self.live(fd)
-            Some(i) => i
-            None => return total
-        if self.chunks.store[at].pos > 0
-            let end: i64 = self.chunks.store[at].text_end.unwrap_or(total)
-            return if end < total then end else total
-        self.chunks.store[at].text_end = Some(total)
-        total
+    # Where `fd`'s reads have got to, when one at its position goes on from
+    # the last; None when it makes its text anew.
+    pub fn mark_of(self: @FdTable, fd: i64) -> Option<TextMark>
+        let at: i64 = self.live(fd)?
+        let slot: @FdSlot = @self.chunks.store[at]
+        if slot.mark.goes_on_at(slot.pos) then Some(slot.mark) else None
 
-    # Seek synthesized file `fd` to `pos`. A seek that moves makes later
-    # reads end where the text then does.
-    pub fn seek_text(self: @&FdTable, fd: i64, pos: i64)
-        if pos == self.pos_of(fd)
-            return
-        self.set_pos(fd, pos)
+    # Whether a read of `fd` at `pos` would go on from the last.
+    pub fn reads_on_at(self: @FdTable, fd: i64, pos: i64) -> bool
         match self.live(fd)
-            Some(at) => self.chunks.store[at].text_end = None
+            Some(at) => self.chunks.store[at].mark.goes_on_at(pos)
+            None => false
+
+    # The page of the text kept for `fd`'s next read, if one is.
+    pub fn kept_of(self: @FdTable, fd: i64) -> Option<u64>
+        let at: i64 = self.live(fd)?
+        self.chunks.store[at].mark.kept
+
+    # `fd`'s reads have got to `mark`. The caller releases the text its last
+    # mark kept, and has counted the new one's.
+    pub fn set_mark(self: @&FdTable, fd: i64, mark: TextMark)
+        match self.live(fd)
+            Some(at) => self.chunks.store[at].mark = mark
             None => pass
 
     # The lowest free descriptor at or above `min` and below open_max, its
@@ -399,7 +402,11 @@ impl FdTable
     fn plan_of(self: @FdTable, at: i64) -> ClosePlan
         let slot: @FdSlot = @self.chunks.store[at]
         match slot.kind
-            Empty | Stdio | Synth => ClosePlan.Local
+            Empty | Stdio => ClosePlan.Local
+            Synth =>
+                match slot.mark.kept
+                    Some(page) => ClosePlan.Text(page)
+                    None => ClosePlan.Local
             Host => ClosePlan.Host(slot.host)
             Pipe => self.pipe_plan(at)
             Socket => ClosePlan.Socket(slot.sock)
@@ -710,7 +717,8 @@ impl FdTable
         self.copy_slot(src, to)?
         Ok(DupResult.Replaced(old))
 
-    # Drop `fd`. Stdio and a synthesized file are Local: the host descriptor stays.
+    # Drop `fd`. Stdio is Local, as the host descriptor stays, and so is a
+    # synthesized file with no text kept for it.
     # A host file names the descriptor the caller closes.
     pub fn close(self: @&FdTable, fd: i64) -> Result<ClosePlan, FdFail>
         let at: i64 = match self.live(fd)
