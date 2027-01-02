@@ -21,6 +21,13 @@
 # object (mm/shm.ritz kernel_held), so a service's exit, which retires every
 # object it holds, cannot free pages a parked caller is about to touch; the
 # caller's exit lets it go.
+#
+# A process may map its exchange and write its own requests (store_ring_map,
+# section 5.1's ring). The kernel's calls and the process's then take turns
+# on one ring, and the files the process alone has open are lent to it
+# (fs/syscall.ritz): their positions are kept in the exchange. The mapping
+# outlives a service that exits, for the process may be about to touch it:
+# the exchange is marked over, and the next store_ring_map replaces it.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -30,7 +37,8 @@ import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import mm.pmm { PAGE_SIZE }
 import mm.vmm { phys_to_virt }
 import mm.shm {
-    SHM_STORE_LINKS, shm_create_contiguous, shm_kernel_release, shm_page, shm_storage_count,
+    SHM_STORE_LINKS, shm_create_contiguous, shm_kernel_release, shm_map_front, shm_page,
+    shm_storage_count, shm_unmap,
 }
 import cap.types {
     CapHandle, CapInfo, CAP_TYPE_NAMESPACE, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
@@ -41,11 +49,19 @@ import cap.table {
     cap_table_get,
 }
 import cap.namespace { ns_root_path }
-import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_slot, proc_note_bsp_rows_of }
+import proc.table {
+    MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_pid, proc_current_slot, proc_home,
+    proc_note_bsp_rows_of, proc_set_at_user, proc_slot_of,
+}
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { EVENT_ATTACH, EVENT_PEER_CLOSE }
-import storage_abi.exchange { AuthPage, STORE_AUTH_CAPS, STORE_AUTH_OFF, STORE_EXCHANGE_SIZE }
+import storage_abi.exchange {
+    AuthPage, LentFile, STORE_AUTH_CAPS, STORE_AUTH_OFF, STORE_EXCHANGE_SIZE, STORE_GRANT_OVER,
+    STORE_GRANT_OWN_RING, STORE_LENT_MAX, STORE_LENT_OFF, STORE_MOUNT_MAX, STORE_MOUNT_OFF,
+    STORE_REGION_SIZE, MountName,
+}
+import storage_abi.client { CallError }
 import storage_abi.ring { StoreClient, store_region }
 import fs.served { served_table }
 import fs.store_auth { NsGrant, auth_publish }
@@ -60,7 +76,19 @@ extern fn cpu_index() -> i32
 
 const LINK_PAGES: u64 = STORE_EXCHANGE_SIZE / PAGE_SIZE
 
+const RING_PAGES: u64 = STORE_REGION_SIZE / PAGE_SIZE
+
 pub type LinkEnd = ProxyEnd<LinkWait>
+
+# The exchange a slot's process has mapped, and where. `object` may be one
+# whose service has exited, until the process maps its next. A pid is never
+# used again, so what another process left in the slot is not the caller's.
+struct MappedRing
+    pid: u32
+    object: u64
+    at: u64
+
+var g_rings: [MAX_PROCS]MappedRing
 
 # Each slot's end of its exchange; good while fs/link_rows.ritz holds a
 # live row for the slot.
@@ -104,13 +132,13 @@ fn link_in(slot: i32, service: u32, mount: StrView, until: u64) -> Result<@&Link
         return Err(StoreLinkError.NoService)
     let caller: u32 = proc_at(slot).pid as u32
     match link_route(slot, caller, service, cpu_index() == PROC_BSP_CPU)?
-        Current => return Ok(@&g_ends[slot])
+        Current => return Ok(end_of(slot, service))
         Make => pass
     # An exchange with a service that has since left: a new one replaces it.
     store_link_process_end(slot)
     loop
         match link_make(slot, service, mount)
-            Ok(_) => return Ok(@&g_ends[slot])
+            Ok(_) => return Ok(end_of(slot, service))
             Err(why) =>
                 if why != StoreLinkError.Crowded
                     return Err(why)
@@ -124,7 +152,20 @@ pub fn store_link_current(service: u32) -> Option<@&LinkEnd>
     let row: LinkRow = link_row_at(slot)?
     if row.service != service or link_row_gone(slot)
         return None
-    Some(@&g_ends[slot])
+    Some(end_of(slot, service))
+
+# Slot `slot`'s end of its exchange with service `service`, which says
+# whether the process runs on that service's CPU.
+fn end_of(slot: i32, service: u32) -> @&LinkEnd
+    g_ends[slot].sits_beside(shares_home(slot, service))
+    @&g_ends[slot]
+
+# Whether the process in slot `slot` and process `service` have one home
+# CPU: where each runs its own code, wherever a call of it is made.
+fn shares_home(slot: i32, service: u32) -> bool
+    match proc_slot_of(service as u64)
+        Some(at) => proc_home(at) == proc_home(slot)
+        None => false
 
 # BSP, called with IF=1 (a syscall): make slot `slot`'s exchange with
 # service `service`. The object and the row are made with IF=0, so an IRQ
@@ -167,7 +208,8 @@ fn link_reserve(service: u32) -> Result<u64, StoreLinkError>
         None => Err(StoreLinkError.NoMem)
 
 # With IF=0: the caller's authority onto exchange `object`, written after
-# the grant so a revoke the grant's wait served is in it; then the
+# the grant so a revoke the grant's wait served is in it, and again once the
+# row is there for a revoke on another CPU to find; then the
 # service's ATTACH record for handle `h`, and slot `slot`'s row. Crowded,
 # with no row, when the service's inbox takes no record: one came in while
 # the grant was made, or the service has gone, which the next try finds.
@@ -179,7 +221,7 @@ fn link_publish(
     let pid: u32 = proc_at(slot).pid as u32
     let base: u64 = phys_to_virt(shm_page(object, 0))
     let page: @&AuthPage = @&*((base + STORE_AUTH_OFF) as *AuthPage)
-    write_authority(page, pid, mount)
+    write_authority(page, pid, mount, 0)
     if not waitset_inbox_post_grant(service as u64, cap_handle_pack(h), EVENT_ATTACH, pid)
         return Err(StoreLinkError.Crowded)
     let wait = LinkWait.new(slot, object, pid, service)
@@ -206,8 +248,8 @@ fn irq_restore(was: bool)
         enable_interrupts()
 
 # Process `pid`'s NAMESPACE capabilities that meet `mount`, onto its
-# authority page `page`.
-fn write_authority(page: @&AuthPage, pid: u32, mount: StrView)
+# authority page `page`, with its grant word.
+fn write_authority(page: @&AuthPage, pid: u32, mount: StrView, grant: u32)
     var grants: [STORE_AUTH_CAPS]NsGrant
     var n: i64 = 0
     var held: u32 = 0
@@ -222,7 +264,7 @@ fn write_authority(page: @&AuthPage, pid: u32, mount: StrView)
                         n += 1
                 None => pass
     let all: [NsGrant] = @grants
-    auth_publish(page, 0, held, mount, all[0..n])
+    auth_publish(page, grant, held, mount, all[0..n])
 
 # Every right of every NAMESPACE capability in `table`, one whose root is
 # gone included, as cap_process_has counts them.
@@ -269,10 +311,23 @@ fn mount_with(slot: i32, pid: u32) -> Option<StrView>
 # made before.
 fn reauthorize(slot: i32, pid: u32)
     let g: SpinGuard = spin_lock(@g_authority)
-    match mount_with(slot, pid)
-        Some(mount) => write_authority(@&*g_pages[slot], pid, mount)
-        None => pass
+    let _ = authorize_held(slot, pid)
     spin_unlock(@g_authority, g)
+
+# reauthorize with the lock held: false when slot `slot`'s exchange is not
+# process `pid`'s, or its service has left the mount.
+fn authorize_held(slot: i32, pid: u32) -> bool
+    match mount_with(slot, pid)
+        Some(mount) =>
+            write_authority(@&*g_pages[slot], pid, mount, ring_grant(slot))
+            true
+        None => false
+
+# The grant word of slot `slot`'s live exchange.
+fn ring_grant(slot: i32) -> u32
+    match link_row_at(slot)
+        Some(row) => if is_ring_of(slot, @row) then STORE_GRANT_OWN_RING else 0
+        None => 0
 
 # The process in `slot` exits: its exchange closes, the service gets
 # PEER_CLOSE and lets its handles go, and the pages go once it unmaps.
@@ -285,6 +340,120 @@ pub fn store_link_process_end(slot: i32)
         None => pass
 
 # Service `pid` exited: every exchange it served is over, and a caller
-# parked on one wakes to Restarted.
+# parked on one wakes to Restarted. A process with its ring mapped reads it
+# on its authority page.
 pub fn store_link_service_exited(pid: u32)
     link_rows_service_exited(pid)
+    for slot in 0..MAX_PROCS
+        let g: SpinGuard = spin_lock(@g_authority)
+        match link_row_at(slot)
+            Some(row) =>
+                if row.service == pid and is_ring_of(slot, @row)
+                    atomic_store(@(*g_pages[slot]).grant, STORE_GRANT_OWN_RING | STORE_GRANT_OVER)
+            None => pass
+        spin_unlock(@g_authority, g)
+
+# ============================================================================
+# The process's own end
+# ============================================================================
+
+# Whether slot `slot`'s process has the exchange of `row` mapped.
+fn is_ring_of(slot: i32, row: @LinkRow) -> bool
+    g_rings[slot].pid == row.pid and g_rings[slot].object == row.object
+
+# The calling process's live exchange, or None when it has none.
+fn current_row() -> Option<LinkRow>
+    let slot: i32 = proc_current_slot()
+    let row: LinkRow = link_row_at(slot)?
+    if row.pid as u64 != proc_current_pid() or link_row_gone(slot)
+        return None
+    Some(row)
+
+# Map the calling process's exchange into it, whose page table is `pml4`:
+# the region to write, the authority and grant pages to read. The address;
+# the one it has when it is mapped already. NoEnt when the process has no
+# exchange with a service that is there, NoMem when the mapping can't be had.
+# The mapping of an exchange that is over goes first.
+#
+# The service is told before the process can write a word, and by the same
+# page it judges each request by (exchange.ritz STORE_GRANT_OWN_RING).
+pub fn store_ring_map(pml4: u64) -> Result<u64, Errno>
+    let slot: i32 = proc_current_slot()
+    let row: LinkRow = match current_row()
+        Some(r) => r
+        None => return Err(Errno.NoEnt)
+    if is_ring_of(slot, @row) and g_rings[slot].at != 0
+        return Ok(g_rings[slot].at)
+    if g_rings[slot].pid == row.pid and g_rings[slot].object != row.object
+        shm_unmap(row.pid, g_rings[slot].object)
+    let g: SpinGuard = spin_lock(@g_authority)
+    g_rings[slot] = MappedRing { pid: row.pid, object: row.object, at: 0 }
+    let told: bool = authorize_held(slot, row.pid)
+    spin_unlock(@g_authority, g)
+    # An exit marks the row before it looks for a ring to mark over, so one
+    # of the two sees the other.
+    if not told or link_row_gone(slot)
+        return Err(Errno.NoEnt)
+    write_mount(row)
+    g_ends[slot].map_ring()
+    let at: i64 = shm_map_front(row.pid, pml4, row.object, RING_PAGES)
+    if at < 0
+        return Err(Errno.NoMem)
+    g_rings[slot].at = at as u64
+    Ok(at as u64)
+
+# Whether the calling process and the service of its exchange are on one CPU.
+pub fn store_ring_shares_cpu() -> bool
+    match current_row()
+        Some(row) => shares_home(proc_current_slot(), row.service)
+        None => false
+
+# The prefix `row`'s service serves, for the process to know its paths by.
+fn write_mount(row: LinkRow)
+    let prefix: StrView = match served_table().mount_of(row.service)
+        Some(mount) => mount
+        None => return
+    if prefix.len as u64 > STORE_MOUNT_MAX
+        return
+    let base: u64 = phys_to_virt(shm_page(row.object, 0)) + STORE_MOUNT_OFF
+    let name: @&MountName = @&*(base as *MountName)
+    for i in 0..prefix.len
+        name.bytes[i] = prefix.get(i)
+    name.len = prefix.len as u64
+
+# What the calling process asks of the kernel for its ring at `at`: wake the
+# service if `wakes`, then sleep, if `sleeps`, until an answer waits there,
+# as a proxied call does. Restarted when that ring's service has exited, or
+# the ring is not the process's any more; Io when the service let the exchange
+# go; TimedOut at the process's own limit. Ok is whether the process and the
+# service are on one CPU now.
+pub fn store_ring_wait(at: u64, wakes: bool, sleeps: bool) -> Result<bool, Errno>
+    let slot: i32 = proc_current_slot()
+    let row: LinkRow = match current_row()
+        Some(r) => r
+        None => return Err(Errno.Restarted)
+    if not is_ring_of(slot, @row) or g_rings[slot].at != at
+        return Err(Errno.Restarted)
+    # Nothing of this CPU is held here, so a caller that wakes behind another
+    # process may go on on an idle one.
+    proc_set_at_user(true)
+    let waited: Result<(), CallError> = g_ends[slot].wait_ring(wakes, sleeps, shares_home(slot, row.service))
+    proc_set_at_user(false)
+    match waited
+        Ok(_) => Ok(shares_home(slot, row.service))
+        Err(why) =>
+            match why
+                Restarted => Err(Errno.Restarted)
+                TimedOut => Err(Errno.TimedOut)
+                _ => Err(Errno.Io)
+
+# Where the calling process's fd `fd` is lent to it: None unless it has the
+# ring of its exchange with service `service` mapped, or for an fd past
+# those that can be. Good until the process's next call on a path.
+pub fn store_ring_lent(service: u32, fd: i32) -> Option<@&LentFile>
+    let slot: i32 = proc_current_slot()
+    let row: LinkRow = current_row()?
+    if row.service != service or not is_ring_of(slot, @row) or fd < 0 or fd as u64 >= STORE_LENT_MAX
+        return None
+    let base: u64 = phys_to_virt(shm_page(row.object, 0)) + STORE_LENT_OFF
+    Some(@&*((base + fd as u64 * sizeof(LentFile) as u64) as *LentFile))
