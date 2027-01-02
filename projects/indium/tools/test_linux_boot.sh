@@ -21,7 +21,8 @@
 #                                  leaving no file, and owned by the user in
 #                                  /tmp
 #   chown 70:70 /etc/motd         the island's root may
-#   ls -a /, cat /.lx-owners       the table is out of the guest's sight
+#   ls -a /, cat and ln -s on      the table is out of the guest's sight
+#   /.lx-owners
 #   exit                           back at rzsh's prompt
 #   linux stat /etc/motd           the next container sees 70:70; rzsh's
 #                                  exit powers the machine off
@@ -155,6 +156,8 @@ ss.SESSION = [
      lambda ls: any(line.strip() == "0" for line in ls), ALPINE),
     ("cat /.lx-owners", "nor opened by its name",
      lambda ls: any("No such file" in line for line in ls), ALPINE),
+    ("ln -s /.lx-owners/. /srv/peek", "nor linked to, through a dot",
+     lambda ls: any("Permission denied" in line for line in ls), ALPINE),
     ("exit", "ash exits back to rzsh",
      lambda ls: not any(line.startswith("linux:") for line in ls)),
     ("linux stat -c motd=%u:%g /etc/motd", "the next container sees the chown",
