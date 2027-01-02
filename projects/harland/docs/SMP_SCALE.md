@@ -463,7 +463,14 @@ the rest: a batch process may change its home, an interactive one or a service
 - **What may move** is a batch process that waits at home on its way to user
   code (`ExecContext.at_user`) or has not run yet. One preempted or woken
   inside a system call stays until it next returns to user code, since that
-  code may hold what is its CPU's. So does one an edit of its rows is chasing.
+  code may hold what is its CPU's, unless the call said it sleeps holding
+  nothing of its CPU (`proc_set_at_user` around the wait: `StoreRingWait`
+  does). So does one an edit of its rows is chasing.
+- **A wake behind a busy CPU is given away at once** while another CPU is idle
+  and would run batch work (`proc_seek_work`): the wake asks the busy CPU to
+  pick again, and its safe point hands the process over. An idle CPU asks only
+  when it goes idle, so without this a process that wakes later waits for the
+  busy CPU's next tick.
 - **Where it goes** (`proc/share_work.ritz pick_taker`): to the lowest idle
   CPU, one a service holds only when no other is idle. With none idle, to the
   CPU where the fewest batch processes wait, if two fewer wait there than
