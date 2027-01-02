@@ -464,12 +464,14 @@ CLEAR = "c l e a r ret"
 # What the shell runs, each command on a clear screen, with how the first line
 # it prints must start: the default account's environment, ssh-keygen finding
 # ~/.ssh through it, and the help of the tools the image ships for the user.
+# Only the first line of a help is printed: the whole text can be longer than
+# the pane, which scrolls that line off the screen.
 SHELL_RUNS = (
     ("echo $HOME $USER $LOGNAME $SHELL", "/home/harland harland harland /bin/rzsh"),
     ("ssh-keygen -l", "ssh-keygen: cannot read key file /home/harland/.ssh/id_ed25519"),
-    ("/bin/deckard --help", "usage: deckard"),
-    ("/bin/grab --help", "usage: grab"),
-    ("/bin/ssh-keygen -h", "Usage: ssh-keygen"),
+    ("/bin/deckard --help | head -n 1", "usage: deckard"),
+    ("/bin/grab --help | head -n 1", "grab - fetch an HTTP(S) URL"),
+    ("/bin/ssh-keygen -h | head -n 1", "Usage: ssh-keygen"),
 )
 # The graphics demo, run from the terminal. It maps the frame for itself,
 # so its triangle must stay until the next key restores the session. `_` is
