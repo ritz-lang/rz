@@ -140,7 +140,7 @@ def logins_checks(guest: Guest, port: int, account: str, key: Path) -> None:
     lost = _announced(started, account)
     start = len(guest.con.seen)
     for verb in ("stop", "start"):
-        guest.typed(f"svc {verb} sshd --dir /etc/sshd")
+        guest.typed(f"svc {verb} sshd")
     guest.verdict(_waits(guest, lambda: LISTENING.decode() in _since(guest, start)),
                   "sshd is started again", _since(guest, start))
     left.kill()

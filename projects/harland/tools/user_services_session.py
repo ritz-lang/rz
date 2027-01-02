@@ -57,7 +57,7 @@ MAIN = (
     '        if write_file("outside", "x").is_ok()',
     "            return 4",
     '    if args[1].eq("guard")',
-    '        if read_file("/etc/sshd/sshd.toml").is_err()',
+    '        if read_file("/etc/logins/authd.toml").is_err()',
     "            return 5",
     '        if read_file("/etc/authd/accounts").is_ok()',
     "            return 6",

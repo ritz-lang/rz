@@ -601,7 +601,7 @@ class Session:
         self.run_line(f"echo forged > {STORE}/accounts.new",
                       lambda p: p == [f"rzsh: cannot create {STORE}/accounts.new"],
                       "refused, a session makes no file there")
-        self.run_line("cat /etc/sshd/sshd.toml", lambda p: 'name = "sshd"' in p,
+        self.run_line("cat /etc/logins/authd.toml", lambda p: 'name = "authd"' in p,
                       "the rest of /etc is readable")
 
         env = f"/home/{self.user} {self.user} {self.user} /bin/rzsh"

@@ -23,7 +23,7 @@ ssh harland@<the desktop's address>                          # from another mach
   sees the same machine on every boot, so it hands out the same lease. You
   can also pin a DHCP reservation to it. `make indium-desktop-reset-home`
   deletes the disk but leaves the MAC file.
-- **sshd at boot.** The boot line gains `sshd=on`. sshd listens on port 22
+- **sshd at boot.** The boot line gains `sshd=on`, which has svcd start it. sshd listens on port 22
   and accepts **ssh-ed25519 public keys only**. It has no password or
   keyboard-interactive login to turn off, and it refuses root.
 - **An account to log in as.** The image carries an authd store at

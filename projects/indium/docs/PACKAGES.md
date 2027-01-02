@@ -546,8 +546,8 @@ service's, and the service's manifest is the image's, the uninstall is refused
 before the prompt: the service would fail in the next boot, which would then
 fall back and undo the uninstall. So is the uninstall of a service
 that a service which stays names in `requires` or `after`. Losing its program
-is refused for `authd` and `sshd` too, whose manifests are in `/etc/logins`
-and `/etc/sshd`; and a package that holds authd's manifest is never
+is refused for `authd` too, whose manifest is in `/etc/logins`, and for `sshd`
+whether or not it runs; and a package that holds authd's manifest is never
 uninstalled, since nobody could log in after it.
 
 ### 5.5 The name `rz install`

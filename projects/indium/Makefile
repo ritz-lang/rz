@@ -542,7 +542,7 @@ EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 #
 # The EC2 disk's command line: init asks for a login on the serial console,
 # which anybody the AWS account lets connect to it reaches, and starts
-# /bin/sshd beside it (projects/ssh/etc/sshd.toml). setup=ec2 makes the
+# /bin/sshd beside it (services/sshd.toml). setup=ec2 makes the
 # instance's account from its metadata, once; nobody can log in on the console
 # until that account is given a password over ssh (docs/FIRST_BOOT.md, "EC2").
 CMDLINE_ec2 ?= -- mode=login sshd=on setup=ec2

@@ -1,17 +1,17 @@
 # svcd: the service supervisor (projects/harland/docs/SUPERVISOR.md).
 #
 # init starts svcd in the `system` job, seeded with that job (every right)
-# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, PAGER, SERVICE
-# on netd and SERVICE for any name, and nothing else. The svcd of the
-# system's services is lent DATASET too. The svcds authd and sshd run under
-# are lent the source of every account grant, for a manifest with
-# `logins = true`, the job their logins' jobs are made under, `users` and
-# `remote`, and where users have services of their own what gives each login
-# a way to them. authd's is lent the GPU and AUDIO besides, and on a display
-# the job its seat runs in. The system's is lent a look at both jobs, and
-# `services`, the job users' services run under. svcd reads every manifest
-# in /etc/services, or in the directory its one argument names
-# (src/svc_manifest.ritz), and starts each service in a job of its own under
+# and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, WIFI, PAGER and
+# SERVICE for any name, and nothing else. It is lent the source of every
+# account grant, for a manifest with `logins = true`, and the jobs logins are
+# made under. The svcd of the system's services, sshd among them, is lent
+# DATASET and `remote` too, a look at `users`, and `services`, the job users'
+# services run under, with the GPU and AUDIO they may share. The svcd authd
+# runs under is lent `users`, `services`, the GPU and AUDIO, and on a display
+# the job its seat runs in. svcd reads every manifest
+# in /etc/services, or in the directory its command line names
+# (src/svc_manifest.ritz), and starts each service of the boot mode `--mode`
+# names (src/svc_modes.ritz) in a job of its own under
 # `system`, with exactly the capabilities its manifest lists, each narrowed
 # to the manifest's rights.
 # When a service exits, svcd ends its job, so no helper outlives it, and
@@ -95,7 +95,9 @@
 # svcd starts those first, from copies in RAM, tries one that fails again
 # for ever, and refuses to stop it. When the image has one, svcd reads
 # nothing but the image until init says that storage has settled, and only
-# then loads the other manifests and starts their services.
+# then loads the other manifests and starts their services. A service with
+# `logins = true` waits for that word with or without one: the accounts, and
+# sshd's host key, are on the pool.
 #
 # A restart starts the service again outside the crash budget. A restart's or a
 # swap's binary is started only if its signature chains to a trusted root
@@ -177,6 +179,7 @@ import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
     ServiceKind, StartMode, SwapMode, parse_manifest, services_dir,
 }
+import svc_modes { SvcdMode, mode_of }
 import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_idle { IdleClock, idle_clock }
@@ -727,6 +730,19 @@ impl Service
         let origin: Origin = if self.current.installed then Origin.Installed else Origin.System
         has_started(self.state, origin)
 
+    # What the boot does with a service whose dependencies can be met: start
+    # it, unless it is disabled, not one of boot mode `mode`, or its timer's to
+    # start.
+    fn begin_boot(self: @&Service, mode: Option<SvcdMode>, now_ms: i64)
+        if not self.enabled.on
+            print("[svcd] {self.name()} is disabled\n")
+            self.turn_timer_off()
+        else if not self.manifest().starts_in(mode)
+            print("[svcd] {self.name()} is not started in this boot's mode\n")
+            self.turn_timer_off()
+        else if self.manifest().timer.is_none()
+            self.begin(now_ms)
+
     # svcd's own start of the service: at boot, or on demand.
     fn begin(self: @&Service, now_ms: i64)
         match self.manifest().start
@@ -1265,7 +1281,7 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
 fn start_logged(
     holdings: @Holdings, logs: @&Logs, manifest: @Manifest, program: StrView, role: Role,
 ) -> Result<Running, StartError>
-    var output: RunOutput = logs.begin_run(manifest.name.as_view(), manifest.log_kib)
+    var output: RunOutput = logs.begin_run(manifest)
     let started = start_service(holdings, manifest, program, role, @output, None)
     output.close()
     started
@@ -1443,6 +1459,8 @@ struct StopUnderway
 struct Supervisor
     dir: String                 # its manifests'; empty for an account's
     awaits_storage: bool        # only the root-critical ones are here until storage settles
+    logins_wait: bool           # those with `logins` are here, and start once it has
+    mode: Option<SvcdMode>      # this boot's; None when svcd was not told
     holdings: Holdings
     logs: Logs
     graph: Graph
@@ -1457,12 +1475,17 @@ struct Supervisor
     names: Names                # what the services serve, and how the kernel answers for it
 
 # The services with a manifest in `dir`, or when some are root-critical those
-# alone, the others held until Supervisor.storage_settled.
-fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
+# alone, the others held until Supervisor.storage_settled. Of the system's,
+# the login services wait for that too: what they know people by is on the
+# pool. init starts the svcd of another directory once the pool is there.
+fn supervisor_new(
+    dir: StrView, mode: Option<SvcdMode>, holdings: Holdings, logs: Logs,
+) -> Supervisor
     let first: Vec<Manifest> = root_critical_manifests(dir)
     let none: Vec<Manifest> = vec_new<Manifest>()
     var sup = Supervisor {
-        dir: string_from(dir), awaits_storage: first.len() > 0, holdings: holdings, logs: logs,
+        dir: string_from(dir), awaits_storage: first.len() > 0,
+        logins_wait: dir.eq(DEFAULT_SERVICES_DIR), mode: mode, holdings: holdings, logs: logs,
         graph: graph_new(@none, @none), kernel: vec_new<Manifest>(), services: vec_new<Service>(),
         numbers: numbers_new(), enables: Records.Etc(EnableStore.system(dir)),
         starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(), zone: TimeZone.utc(),
@@ -1514,11 +1537,10 @@ impl Supervisor
                     print("[svcd] {service.name()} not started: {why.as_view()}\n")
                     service.step(Event.GiveUp(Reason.Dependencies), now_ms)
                 None =>
-                    if not service.enabled.on
-                        print("[svcd] {service.name()} is disabled\n")
-                        service.turn_timer_off()
-                    else if service.manifest().timer.is_none()
-                        service.begin(now_ms)
+                    if self.logins_wait and service.manifest().logins.is_some()
+                        print("[svcd] {service.name()} waits for storage to settle\n")
+                    else
+                        service.begin_boot(self.mode, now_ms)
             self.services.push(service)
         self.start_wanted(now_ms)
 
@@ -1543,12 +1565,33 @@ impl Supervisor
     # Storage is as it will be this boot: start what waited for that. False
     # when nothing did.
     fn storage_settled(self: @&Supervisor, now_ms: i64) -> bool
+        let logins: bool = self.start_logins(now_ms)
         if not self.awaits_storage
-            return false
+            return logins
         self.awaits_storage = false
         self.supervise_rest(now_ms)
         self.number_services()
         true
+
+    # Start the login services that waited for storage, each by its enable
+    # record on the pool. False when none did.
+    fn start_logins(self: @&Supervisor, now_ms: i64) -> bool
+        if not self.logins_wait
+            return false
+        self.logins_wait = false
+        var any: bool = false
+        for i in 0..self.services.len()
+            if self.services[i].manifest().logins.is_none()
+                continue
+            # A request may have started it meanwhile.
+            match self.services[i].state
+                Inactive => pass
+                Listening | Waiting | Starting | Ready | Stopping | Failed => continue
+            any = true
+            self.services[i].enabled = enabled_of(self.services[i].manifest(), @self.enables)
+            self.services[i].begin_boot(self.mode, now_ms)
+        self.start_wanted(now_ms)
+        any
 
     fn find(self: @Supervisor, name: StrView) -> Option<i64>
         for i in 0..self.services.len()
@@ -3380,16 +3423,22 @@ fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView
     sup.services[at].begin_restart(Leave.Drained, now_ms)
     sup.await_start(at, caller, StartKind.Restart, string_new(), now_ms)
 
-# A service that does not run, enabled as its record in `enables` or its
-# manifest says. A root-critical one always is, and no record of it is read.
-fn service_new(manifest: Manifest, enables: @Records) -> Service
-    var enabled: Enabled = Enabled.by_default(true)
-    if not manifest.root_critical
-        enabled = enables.read(manifest.name.as_view(), manifest.enabled)
+# Whether the records have `manifest`'s service start without being asked; a
+# record that does not say is named on the console.
+fn enabled_of(manifest: @Manifest, enables: @Records) -> Enabled
+    if manifest.root_critical
+        return Enabled.by_default(true)
+    let enabled: Enabled = enables.read(manifest.name.as_view(), manifest.enabled)
     match enabled.fault()
         Some(fault) =>
             print("[svcd] {manifest.name.as_view()}'s enable record is refused: {fault}\n")
         None => pass
+    enabled
+
+# A service that does not run, enabled as its record in `enables` or its
+# manifest says. A root-critical one always is, and no record of it is read.
+fn service_new(manifest: Manifest, enables: @Records) -> Service
+    let enabled: Enabled = enabled_of(@manifest, enables)
     Service {
         current: Build { binary: None, manifest: manifest, installed: false },
         previous: None,
@@ -3800,7 +3849,8 @@ impl Users
             sup: Supervisor {
                 holdings: holdings, logs: logs_none(), graph: graph_new(@none, @none),
                 kernel: vec_new<Manifest>(),
-                dir: string_new(), awaits_storage: false, services: vec_new<Service>(),
+                dir: string_new(), awaits_storage: false, logins_wait: false, mode: None,
+                services: vec_new<Service>(),
                 numbers: numbers_new(), enables: enables, starts: vec_new<StartUnderway>(),
                 stops: vec_new<StopUnderway>(), zone: TimeZone.utc(), catching_up: None,
                 names: names_new(),
@@ -4299,7 +4349,11 @@ pub fn main(args: Span<StrView>) -> i32
     }
     let dir: StrView = services_dir(args)
     let logs: Logs = logs_new(@holdings.system, holdings.namespace, dir, lines_to(args))
-    var sup: Supervisor = supervisor_new(dir, holdings, logs)
+    var mode: Option<SvcdMode> = None
+    match mode_of(args)
+        Ok(named) => mode = named
+        Err(word) => print("[svcd] no boot mode `{word}`: starting the services of every mode\n")
+    var sup: Supervisor = supervisor_new(dir, mode, holdings, logs)
     if not sup.awaits_storage
         print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)

@@ -20,8 +20,7 @@ import ritzlib.job { JOB_RIGHT_INSPECT, JOB_RIGHT_SERVICE, JOB_RIGHT_TRACE, Job 
 
 import lib.grants { Bundle, GRANTS, Grant }
 import lib.session_grants {
-    REMOTE_LOOK_RIGHTS, REMOTE_SOURCE_RIGHTS, SERVICES_JOB_RIGHTS, SessionDevice, session_cap,
-    source_rights,
+    REMOTE_SOURCE_RIGHTS, SERVICES_JOB_RIGHTS, SessionDevice, session_cap, source_rights,
 }
 import svc_abi.svc_admin {
     ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_STORAGE, ADMIN_SWAP, ADMIN_VIEW,
@@ -71,8 +70,7 @@ pub const INIT_DATASET_HANDLE: u64 = (18 << 32) | 17
 # do the two programs that fill objects of their own: pager_test, storeprobe.
 pub const INIT_PAGER_HANDLE: u64 = (19 << 32) | 18
 # SERVICE for any name, every right. Only svcd gets it, narrowed to
-# SVCD_SERVICE_RIGHTS or, where it starts a login service, to
-# LOGINS_SERVICE_RIGHTS; init narrows it to one name for what it lends a session.
+# SVCD_SERVICE_RIGHTS; init narrows it to one name for what it lends a session.
 pub const INIT_SERVICE_HANDLE: u64 = (20 << 32) | 19
 
 # The copy of the root job's handle the console shell is seeded with, beside
@@ -87,15 +85,12 @@ pub const CONSOLE_JOB_RIGHTS: u32 = JOB_RIGHT_TRACE | CAP_RIGHT_INHERIT | CAP_RI
 pub const MARKING_JOB_RIGHTS: u32 = JOB_RIGHT_SERVICE | CAP_RIGHT_SEED
 
 # What svcd holds on every service name: each right a manifest may grant, the
-# handover it keeps to itself, and making a capability for one name. Without
-# INHERIT nothing svcd starts gets it unasked.
+# handover it keeps to itself, making a capability for one name, and INHERIT,
+# so that a name a login service lends a session reaches what the session
+# starts. svcd spawns each service with exact capabilities, so none inherits
+# this.
 pub const SVCD_SERVICE_RIGHTS: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_CONNECT | CAP_RIGHT_HANDOVER |
-    CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT
-
-# What the svcds that authd and sshd run under hold: INHERIT too, so that a
-# name lent to a session reaches what the session starts. Each spawns its
-# services with exact capabilities, so none inherits this.
-pub const LOGINS_SERVICE_RIGHTS: u32 = SVCD_SERVICE_RIGHTS | CAP_RIGHT_INHERIT
+    CAP_RIGHT_DERIVE | CAP_RIGHT_GRANT | CAP_RIGHT_INHERIT
 
 # What the session of a machine without accounts holds on svcd's name, so
 # that whoever is at its console can run `svc`: connecting, for everything
@@ -155,7 +150,8 @@ fn handle_of(grant: Grant) -> u64
 
 # The source of every grant, for the svcds that authd and sshd, which start
 # login sessions, run under: each session is seeded from these with what its
-# account's bundle grants (authd lib/session_grants.ritz).
+# account's bundle grants (authd lib/session_grants.ritz). The one of SERVICE
+# on netd serves a service whose manifest asks to capture packets too.
 pub fn grant_sources() -> Vec<Loan>
     var loans: Vec<Loan> = vec_new<Loan>()
     for grant in GRANTS
@@ -171,21 +167,24 @@ pub fn login_sources() -> Vec<Loan>
     loans.push(Loan { packed: INIT_AUDIO_HANDLE, rights: SessionDevice.Audio.source_rights() })
     loans
 
-# What the svcd of the system's services is lent beside its seeds: SERVICE on
-# netd, to narrow a copy for a service whose manifest asks to capture
-# packets, and DATASET, to narrow one for the service that updates the
-# system and to report that the boot came up.
-pub fn service_sources() -> Vec<Loan>
-    let lends: u32 = CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
-    var loans: Vec<Loan> = vec_new<Loan>()
-    loans.push(Loan { packed: INIT_NET_SERVICE_HANDLE, rights: CAP_RIGHT_INSPECT | lends })
-    loans.push(Loan { packed: INIT_DATASET_HANDLE, rights: CAP_RIGHT_WRITE | CAP_RIGHT_BOOT | lends })
+# What the svcd of the system's services is lent beside its seeds: the source
+# of every grant, for the sessions sshd starts, DATASET, to narrow one for
+# the service that updates the system and to report that the boot came up,
+# and `remote`, where there is one, for sshd to make each login's job under.
+pub fn service_sources(remote: Option<Job>) -> Vec<Loan>
+    var loans: Vec<Loan> = grant_sources()
+    let dataset: u32 = CAP_RIGHT_WRITE | CAP_RIGHT_BOOT | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
+    loans.push(Loan { packed: INIT_DATASET_HANDLE, rights: dataset })
+    match remote
+        Some(job) =>
+            loans.push(Loan { packed: job.handle().packed(), rights: REMOTE_SOURCE_RIGHTS })
+        None => pass
     loans
 
 # What svcd is lent beside those to run the users' own services: `services`,
 # to make each account's a job under, INSPECT on `users`, to tell a session's
-# job from any other, and the source of each capability a service may share
-# with its account's session.
+# job from any other, and the source of each device a service may share with
+# its account's session.
 pub fn user_service_sources(users: @Job, services: @Job) -> Vec<Loan>
     var loans: Vec<Loan> = vec_new<Loan>()
     loans.push(Loan { packed: users.handle().packed(), rights: JOB_RIGHT_INSPECT | CAP_RIGHT_GRANT })
@@ -194,19 +193,6 @@ pub fn user_service_sources(users: @Job, services: @Job) -> Vec<Loan>
     })
     loans.push(Loan { packed: INIT_GPU_HANDLE, rights: SessionDevice.Gpu.source_rights() })
     loans.push(Loan { packed: INIT_AUDIO_HANDLE, rights: SessionDevice.Audio.source_rights() })
-    loans.push(Loan { packed: INIT_HYPERVISOR_HANDLE, rights: source_rights(Grant.Hypervisor) })
-    loans
-
-# What the svcd of the system's services is lent where sshd runs: a look at
-# `remote`, to tell a login's job by.
-pub fn remote_look(remote: @Job) -> Loan
-    Loan { packed: remote.handle().packed(), rights: REMOTE_LOOK_RIGHTS | CAP_RIGHT_GRANT }
-
-# What the svcd sshd runs under is lent for its logins: the source of every
-# grant, and of the job each login's job is made under.
-pub fn sshd_sources(remote: @Job) -> Vec<Loan>
-    var loans: Vec<Loan> = grant_sources()
-    loans.push(Loan { packed: remote.handle().packed(), rights: REMOTE_SOURCE_RIGHTS })
     loans
 
 fn admin_caps() -> Vec<Loan>

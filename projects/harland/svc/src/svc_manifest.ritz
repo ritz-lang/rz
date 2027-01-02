@@ -58,6 +58,12 @@
 #                                  # (docs/SUPERVISOR.md section 18). Not
 #                                  # demand for a one-shot, nor either
 #                                  # beside a [timer]
+#     modes = ["login", "prism"]   # the boot modes that start it: shell, login,
+#                                  # prism, services; every one by default
+#                                  # (docs/SUPERVISOR.md 17.3)
+#     console = false              # true: its lines go to the console as well
+#                                  # as its log, in every boot. Only the
+#                                  # image's own manifests may ask for it.
 #     idle_ms = 0                  # demand, with control: stopped after this
 #                                  # long with no client, at most a day; 0 never
 #
@@ -124,6 +130,7 @@ import svc_abi.svc_admin {
     ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
 }
 import update_ask { APPROVAL_SERVICE }
+import svc_modes { MODE_FLAG, SvcdMode }
 pub import svc_restart { RestartPolicy }
 import svc_schedule {
     EVERY_MIN_MS, MissedRun, Schedule, When, parse_calendar, parse_duration_ms,
@@ -237,6 +244,8 @@ pub struct Manifest
     root_critical: bool         # svcd's rules for it are src/svc_critical.ritz's
     limits: JobLimits           # what svcd puts on its job
     log_kib: i64
+    console: bool               # its lines go to the console too, whatever the boot says
+    modes: Option<Vec<SvcdMode>>    # the boot modes that start it; None: every one
     start: StartMode
     idle_ms: i64                # on demand: how long without a client stops it; 0 never
 
@@ -358,9 +367,28 @@ impl Manifest
             caps: self.caps.clone(), names: names, spawns: self.spawns, logins: self.logins,
             control: self.control, health_ms: self.health_ms, swap: self.swap,
             drain_ms: self.drain_ms, cpu: self.cpu, root_critical: self.root_critical,
-            limits: self.limits, log_kib: self.log_kib,
-            start: self.start, idle_ms: self.idle_ms,
+            limits: self.limits, log_kib: self.log_kib, console: self.console,
+            modes: self.own_modes(), start: self.start, idle_ms: self.idle_ms,
         }
+
+    fn own_modes(self: @Manifest) -> Option<Vec<SvcdMode>>
+        match @self.modes
+            Some(modes) => Some(modes.clone())
+            None => None
+
+    # Whether a boot in `mode` starts the service. A svcd told of no mode
+    # leaves no service out for it.
+    pub fn starts_in(self: @Manifest, mode: Option<SvcdMode>) -> bool
+        let now: SvcdMode = match mode
+            Some(m) => m
+            None => return true
+        match @self.modes
+            Some(modes) =>
+                for i in 0..modes.len()
+                    if modes[i] == now
+                        return true
+                false
+            None => true
 
     # The names in its `serves`: views into the manifest.
     pub fn served_names(self: @Manifest) -> Vec<StrView>
@@ -565,12 +593,12 @@ const CONNECT_KEYS: [3]StrView = ["kind", "service", "rights"]
 # the machine's power.
 const NEVER_GRANTABLE: [6]StrView = ["irq", "mmio", "block", "shm", "ioport", "power"]
 
-# The manifest directory svcd's command line `args` names (`svcd [DIR]`), or
-# DEFAULT_SERVICES_DIR. init starts a second svcd on an image's optional
-# services, such as sshd's, so they never mix with /etc/services.
+# The manifest directory svcd's command line `args` names
+# (`svcd [--mode MODE] [DIR]`), or DEFAULT_SERVICES_DIR: authd's svcd, and a
+# test's, read another.
 pub fn services_dir(args: Span<StrView>) -> StrView
     for i in 1..args.len
-        if not args[i].starts_with("--")
+        if not args[i].starts_with("--") and not args[i - 1].eq(MODE_FLAG)
             return args[i]
     DEFAULT_SERVICES_DIR
 
@@ -762,6 +790,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         root_critical: root_critical,
         limits: limits,
         log_kib: log_kib.unwrap_or(LOG_KIB_DEFAULT),
+        console: console_of(@doc, layer)?,
+        modes: modes_of(@doc)?,
         start: start,
         idle_ms: idle_ms,
     })
@@ -778,6 +808,7 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
         key.eq("enabled") or key.eq("kind") or key.eq("timer") or key.eq("start") or
         key.eq("idle_ms") or key.eq("log_kib") or
+        key.eq("modes") or key.eq("console") or
         key.eq("root_critical")
 
 # The text at `key`: Missing when absent, WrongType when not text.
@@ -1024,6 +1055,30 @@ fn cpu_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<CpuShare, ManifestEr
     match layer
         Image => Ok(CpuShare.Service)
         Temporary | Persistent | Unlayered => Err(ManifestError.NotFromImage("cpu = \"service\""))
+
+# Whether the service writes to the console, which the image alone may say: it
+# is where the machine's user types.
+fn console_of(doc: @TomlDocument, layer: ConfigLayer) -> Result<bool, ManifestError>
+    let asked: bool = flag_of(doc, "console")?
+    match layer
+        Image => Ok(asked)
+        Temporary | Persistent | Unlayered =>
+            if asked then Err(ManifestError.NotFromImage("console = true")) else Ok(false)
+
+# The modes in `modes`; None without the key. A list of none is refused: a
+# service no boot starts says `enabled = false`.
+fn modes_of(doc: @TomlDocument) -> Result<Option<Vec<SvcdMode>>, ManifestError>
+    if doc.get("modes").is_none()
+        return Ok(None)
+    let words: Vec<String> = texts_of(doc, "modes")?
+    if words.len() == 0
+        return Err(ManifestError.BadValue("modes", string_new()))
+    var modes: Vec<SvcdMode> = vec_new<SvcdMode>()
+    for i in 0..words.len()
+        match SvcdMode.named(words[i].as_view())
+            Some(mode) => modes.push(mode)
+            None => return Err(ManifestError.BadValue("modes", words[i].clone()))
+    Ok(Some(modes))
 
 # The least memory_mib: a service and its log collector start in less.
 const MEMORY_MIB_MIN: i64 = 16

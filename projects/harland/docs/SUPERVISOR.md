@@ -32,6 +32,7 @@ Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 | init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
 | netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel resets the NIC and answers NoDev to NetAddr; svcd, where it runs, restarts netd (§4.3), and a boot with no svcd has no network until reboot |
 | resolvd | svcd, once netd is ready (`indium/services/resolvd.toml`) | NAMESPACE `/` (read) and RESOLVER with GRANT, from its manifest; it becomes the resolver with `ResolverServe` | svcd restarts it (§5.3). A netd that goes does not take it along: it attaches to the next one |
+| sshd | svcd, once storage has settled, on a boot with `sshd=on` or after `svc enable sshd` (`indium/services/sshd.toml`) | §4.2's, from its manifest, and the sources of what it gives logins | svcd restarts it, and the next one ends the logins the last left (§3.3) |
 | prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
 | prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
 | prism_session (v1) | init (`run_session`) | DISPLAY and INPUT, seeded at spawn | init stays alive and shows the last frame |
@@ -250,13 +251,13 @@ authd for that by the session's job (`EndSession`).
   account's job and start services there, and the logins' svcd the same for
   authd, which has the kernel hold an account's home key for its job
   (`SERVICES_JOB_RIGHTS`).
-- **`remote`**, under root, on a boot with `sshd=on`: the jobs of logins over
-  ssh, one each, made by sshd once the user has authenticated. init makes and
-  holds it in every mode sshd runs in, also those no authd does. It is not
-  `users`, because authd takes up every job there as a session of its own.
-  It lends the svcd sshd runs under CREATE, INSPECT, KILL and TRACE on it,
-  which lends them on to sshd (`REMOTE_RIGHTS`), and the services' svcd
-  INSPECT and TRACE, to tell a login's job by (§22.2). TRACE is what marks a
+- **`remote`**, under root: the jobs of logins over ssh, one each, made by
+  sshd once the user has authenticated. init makes and holds it in every mode
+  someone logs in to, whether or not sshd runs yet, also those no authd does.
+  It is not `users`, because authd takes up every job there as a session of
+  its own. It lends the services' svcd CREATE, INSPECT, KILL and TRACE on it,
+  which lends them on to sshd (`REMOTE_RIGHTS`) and itself tells a login's job
+  by it (§22.2). TRACE is what marks a
   handle as `remote`'s: sshd has it on each job it makes anyway. A login's job
   ends with its connection, and with it all it left running. If sshd dies its
   logins' jobs stay, with nobody at the other end, and the next sshd ends
@@ -276,7 +277,7 @@ INSPECT on `users` but not the seat's.
 wanted only where people log in, so init starts it a svcd of its own, on
 `/etc/logins`, in those two modes once the volume is ready
 (`indium/src/init_logins.ritz`), until §17.4 makes the machine's svcds one.
-That svcd alone is lent what authd gives sessions: `users`, the seat's job,
+That svcd is lent what authd gives sessions: `users`, the seat's job,
 the sources of the account grants, GPU and AUDIO, and for users' own services
 `services` and the `user` right on `svcd.admin`. When it exits, init ends
 its `system` job, and authd with it, and starts it again on the §5.3 backoff
@@ -386,10 +387,10 @@ The rules:
 | wifid | WIFI (read, write, assign) | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
 | updated | NAMESPACE `/` (read, write, create, delete, list); DATASET (write, boot): it stages a clone of the system and confirms it; connects to `svcd.admin` (`swap`, `view`); serves `updated` and `updated.approve` | §11. `start = "demand"`: the first request starts it, and it then stays. It has no `idle_ms`, as it answers nothing while an install runs |
-| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
-| svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
+| sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `after = ["netd"]`, `enabled = false`: the boot word `sshd=on` enables it for one boot, `svc enable sshd` for every one (§17.4). `console = true`, for the host key it prints. It starts once storage has settled (§23.2), as its host key and the accounts are on the pool. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
+| svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its command line names, and starts the services of the boot mode `--mode` names (§17.3) |
 
-The manifests of netd, resolvd, wifid and updated are
+The manifests of netd, resolvd, wifid, updated and sshd are
 `projects/indium/services/`. They are the image's `/etc/services`, which svcd
 runs beside every mode people work in.
 
@@ -555,7 +556,7 @@ from its message. resolvd serves profiles and the admin right this way,
 `svcd.admin` the swap right, and `updated` the apply right (§11).
 
 svcd serves `svcd.admin`; a svcd given another directory serves
-`svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
+`svcd.admin<dir>` (`svcd.admin/etc/logins`). `svc` connects, sends one
 request and gets one verdict (`harland/svc_abi/src/svc_admin.ritz`). svcd
 refuses a client whose grant word has no right at all before it reads what
 the client sent, and one without its request's right (§21.2) once it has. A
@@ -1019,9 +1020,9 @@ There is no root, so no user is an updater by default:
    a manifest adds ("authd will also hold: connecting to net"), and by path
    every file with no record that is replaced and every other file changed
    under `/etc`, such as a login key or the app registry. The manifests
-   compared are those in `/etc/services`, and the ones init's other svcds
-   read, in `/etc/logins` (authd's) and `/etc/sshd`: a package's changes to the
-   services of those two start with the next boot. `updated` remembers the
+   compared are those in `/etc/services`, and authd's, which a svcd of its
+   own reads in `/etc/logins`: a package's changes to that start with the
+   next boot. `updated` remembers the
    SHA-256 of each signed index. A request names at most six packages. When a path holds no
    package, the answer is the same whether a file is there or not: `updated`
    reads files the asker may not. A request it can't do is refused here, with
@@ -1377,25 +1378,31 @@ was started from an older one.
 
 init passes svcd its mode as `--mode shell|login|prism|services`
 (`prism-session`, `prism-v2` and `unlock` are `prism`). `modes` lists the
-modes that start the service; absent, all four. Boots that power off after a
-program (`mode=test`, `mode=prismd`, `run=`, `client=`) start no svcd.
+modes that start the service; absent, all four. An empty list is refused:
+`enabled = false` is how a manifest says never. A service of another mode is
+`inactive`, and `svc start` or a dependant still starts it. A svcd told of no
+mode, as a test's is, starts the services of all of them. Boots that power off
+after a program (`mode=test`, `mode=prismd`, `run=`, `client=`) start no svcd.
 
 ### 17.4 One svcd
 
-**Decided (D7).** One svcd supervises every service. Today `sshd=on` makes
-init start a second one on `/etc/sshd`; that goes:
+**Decided (D7).** One svcd supervises every service.
 
-- sshd's manifest moves to `/etc/services/sshd.toml` with `enabled = false`.
+**Built**, for sshd:
+
+- its manifest is `/etc/services/sshd.toml`, with `enabled = false`;
 - `sshd=on` and `sshd=off` make init write `/run/etc/services/sshd.state`
   before it starts svcd. The boot word therefore wins for one boot, and
-  `svc enable sshd` is the lasting form.
-- svcd keeps its directory argument for tests, which replaces
-  `/etc/services`. The name `svcd.admin<dir>` (#7021) goes with the second
-  svcd: there is one `svcd.admin`.
+  `svc enable sshd` is the lasting form;
+- svcd lists a service with `logins = true` at once and starts it only when
+  storage has settled (§23.2). init says so after the unlock and after a
+  first-boot setup, and puts the image's authorized keys in the homes first.
 
-`mode=login` starts this svcd too, authd's manifest moves from `/etc/logins`
-to `/etc/services`, and `prismd` becomes a manifest as §4.2 has it, so init no
-longer starts any service but svcd. Built so far: `resolvd`'s manifest.
+**To come:** authd's manifest moves from `/etc/logins` to `/etc/services`
+(#7806), and `prismd` becomes a manifest as §4.2 has it (#7807), so init no
+longer starts any service but svcd. svcd keeps its directory argument for
+tests, which replaces `/etc/services`. The name `svcd.admin<dir>` (#7021) goes
+with the logins' svcd: there is then one `svcd.admin`.
 
 **Decided (D8).** The names stay `svcd` and `svc`.
 
@@ -1603,7 +1610,7 @@ A record is one line: the time (UTC, to the ms; `+12.345` since boot while
 the wall clock is unknown), a space, and the text. A line past 4000 bytes is
 split, so a record fits one message. svcd's own `[svcd]` lines are a log of
 their own, `svcd`, whose collector init starts; a svcd of another services
-directory has that in its log's name (`svcd-etc-sshd`).
+directory has that in its log's name (`svcd-etc-logins`).
 
 The collector adds each line to an open segment (`RUN.SEQ.open`) as it comes,
 so `svc logs` has it at once, and closes the segment after 16 KiB or 1 s, for
@@ -1620,7 +1627,9 @@ starts is no part of authd's log: it gets authd's stdin, the console, as all
 three of its streams.
 
 `services-log=console` makes every collector copy each line to the console
-as well, which the boot tests read.
+as well, which the boot tests read. `console = true` in a manifest of the
+image does so for that service in every boot: sshd's host key is checked there
+before a first login.
 
 ### 20.3 On disk
 
@@ -2045,8 +2054,8 @@ first phase is empty: svcd starts everything at once, as if it had been told.
 **Built**, without svcstore. init says it with one `svcd.admin` request,
 `action = "storage-settled"`, on a connection that carries the `storage`
 right (§21.3, `indium/src/init_storage.ritz`). It asks as soon as svcd is up
-when `/sys/storage/state` is final, and after the unlock when the volume was
-`locked` or waiting for setup. In `mode=services`, where nothing unlocks a
+when `/sys/storage/state` is final and the boot has no setup to do, and
+otherwise after the unlock or the setup. In `mode=services`, where nothing unlocks a
 volume, it says so to each svcd it starts. Until then svcd answers
 a request about any other service with `storage has not settled`, and refuses
 an install (§21.5), since it can't know yet which names are taken.
@@ -2054,7 +2063,12 @@ an install (§21.5), since it can't know yet which names are taken.
 On a boot with a locked volume, init still waits for svcd's netd to take the
 NIC before it unlocks. With a root-critical service in the image that netd
 comes after the unlock, so the wait runs out (5 s, logged). The boot that
-first ships one (STORAGE_SERVICE.md ST14) has to move that wait.
+first ships one (STORAGE_SERVICE.md ST14) has to move that wait, and to start
+netd before a setup that needs the network (`setup=ec2`).
+
+A service with `logins = true` (§4.1) waits for the same word with or without
+a root-critical service in the image, and its enable record is read again then.
+It holds up neither the others nor the report that the boot came up.
 
 ### 23.3 Nothing may need the disk
 
@@ -2121,6 +2135,7 @@ refusal. "Not user" means a user manifest may not have it (§22.1).
 | `drain_ms` | integer, 1 to 600000; to 5000 with `swap = "overlap"` or `idle_ms` | 2000 | 16.3 |
 | `idle_ms` | integer, 0 to 86400000 | 0, never. Needs `start = "demand"` and `control = true`; refused beside `root_critical` | 18.4 |
 | `log_kib` | integer, 64 to 65536 | 4096 | 20.3 |
+| `console` | bool; `true` in the image's manifests only | `false` | 20.2 |
 | `root_critical` | bool; the image's manifests only | `false` | 23.1 |
 | `cpu` | `"any"`, `"service"`; `"service"` in the image's manifests only | `"any"` | STORAGE_SERVICE.md 4.1 |
 | `[timer] every` | duration | none | 19.2 |

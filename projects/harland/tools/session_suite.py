@@ -268,7 +268,12 @@ def play_services(guest: Guest, _host: Host) -> None:
     services_session.services_checks(guest, DEFAULT_ANSWER)
 
 
+def play_sshd_off(guest: Guest, _host: Host) -> None:
+    services_session.sshd_checks(guest, on=False)
+
+
 def play_sshd(guest: Guest, host: Host) -> None:
+    services_session.sshd_checks(guest, on=True)
     sshd_session.sshd_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key,
                              host.bad_key, "example.test", DEFAULT_ANSWER)
 
@@ -344,8 +349,9 @@ class Suite:
 # Shell first: it needs the console as the boot left it. A `last` test ends
 # the guest or its shell; without one the boot is stopped after the tests.
 SUITES: dict[str, Suite] = {
-    "console": Suite(words="mode=shell", tests=(
+    "console": Suite(words="mode=shell sshd=off", tests=(
         Test("shell", play_shell, (fixtures.link_inputs, fixtures.rz_workspace), console=True),
+        Test("sshd-off", play_sshd_off),
         Test("ritz1", play_ritz1, kvm=True),
         Test("toolchain", play_toolchain, (fixtures.link_inputs, fixtures.isr_stubs), kvm=True),
         Test("selfhost", play_selfhost, (fixtures.compiler_sources,), kvm=True),

@@ -1,7 +1,7 @@
 """Indium's own services under svcd, on a running system (session_suite.py;
 docs/SUPERVISOR.md 15-20). The image's manifests are the ones that ship;
 beside them are an ASKER, which asks `updated` what only an approved user may,
-and a TICKER, a one-shot with a timer.
+a TICKER, a one-shot with a timer, and a DESKTOP service of another boot mode.
 
   the start            resolvd is started once netd is ready
   svc stop, svc start  take the name service away and bring it back, and
@@ -11,7 +11,10 @@ and a TICKER, a one-shot with a timer.
   answers              Pings all through the lookup
   a client             starts `updated`, which was not running
   a timer              runs the TICKER
+  another mode         leaves DESKTOP out, until it is asked for
   svc logs NAME        prints the lines of that service alone
+
+sshd_checks is the same svcd's sshd, in a boot with it and in one without.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from session_guest import Guest
 
 WAIT = 30.0
 PROBE = "/test/resolvd_probe"
-ASKER, TICKER = "update_asker", "ticker"
+ASKER, TICKER, DESKTOP = "update_asker", "ticker", "desktop_only"
 TICK = "the timer ran"
 MANIFESTS = {
     ASKER: f'''# Asks the updater for a rollback nobody approved (services_session.py).
@@ -49,10 +52,18 @@ name = "{TICKER}"
 exec = "/bin/echo"
 args = ["{TICK}"]
 kind = "oneshot"
+modes = ["shell"]
 
 [timer]
 after_boot = "2s"
 every = "1h"
+''',
+    DESKTOP: f'''# Starts with the desktop, which this boot is not (services_session.py).
+name = "{DESKTOP}"
+exec = "/bin/echo"
+args = ["a desktop"]
+kind = "oneshot"
+modes = ["prism"]
 ''',
 }
 # What svcd says as it ends a resolvd that answers no Ping, and how long it
@@ -118,12 +129,39 @@ def services_checks(guest: Guest, answer: str) -> None:
     said = _status(guest, TICKER)
     guest.verdict("next_run_in_ms" in said, "svc status says when it runs next", str(said))
 
+    def ran() -> bool:
+        return any("a desktop" in line for line in _log(guest, DESKTOP))
+
+    guest.verdict(not ran(), "a service of another boot mode does not start",
+                  "\n".join(_log(guest, DESKTOP)))
+    done(f"svc start {DESKTOP}")
+    guest.verdict(_waits(guest, ran), "until it is asked for", "\n".join(_log(guest, DESKTOP)))
+
     for name, mark in MARKS.items():
         lines = _log(guest, name)
         others = [line for line in lines
                   if any(other in line for other in MARKS.values() if other != mark)]
         guest.verdict(any(mark in line for line in lines) and not others,
                       f"svc logs {name} has no other service's lines", "\n".join(others or lines))
+
+
+def sshd_checks(guest: Guest, on: bool) -> None:
+    """The services' svcd is the one svcd, and runs sshd in a boot with
+    `sshd=on` alone; with `off` it knows sshd and leaves it."""
+    def count(program: str) -> int:
+        rows = [line.split() for line in guest.capture("ps")]
+        return sum(1 for row in rows if row and row[-1] == program)
+
+    want = "ready" if on else "inactive"
+    guest.verdict(_waits(guest, lambda: _status(guest, "sshd").get("state") == want),
+                  f"svc status: sshd is {want}", str(_status(guest, "sshd")))
+    log = _log(guest, "svcd")
+    then = "[svcd] started sshd " if on else "[svcd] sshd is disabled"
+    guest.verdict(_follows(log, "[svcd] sshd waits for storage to settle", then),
+                  "svcd looks at it once storage has settled", "\n".join(log))
+    svcds, sshds = count("svcd"), count("sshd")
+    guest.verdict(svcds == 1, "one svcd runs", str(svcds))
+    guest.verdict(sshds == int(on), f"{int(on)} sshd runs", str(sshds))
 
 
 def _silent_server(guest: Guest) -> None:
