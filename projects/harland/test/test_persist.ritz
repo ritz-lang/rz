@@ -37,7 +37,7 @@ import goliath.txg { HELD_STATES }
 import goliath.volume {
     VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
 }
-import fs.scrub_pace { SCRUB_STEP_BLOCKS }
+import fs.scrub_pace { SCRUB_PASS_NS, SCRUB_STEP_BLOCKS }
 import fs.g2 { KernelVolume, KernelDisk, g2_format, g2_open, g2_open_system, DiskAccess }
 import klog { klog_serial, ring_clear, ring_copy }
 import syscall.errno { Errno }
@@ -87,6 +87,9 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
     if d.fail_write or lba + count as u64 > d.sectors
         return -5
+    let work: FlushWork = g_send_work
+    g_send_work = FlushWork.Nothing
+    beside_the_flush(work)
     d.writes = d.writes + 1
     d.written = d.written + count as i64
     let disk: [u8] = d.data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
@@ -150,7 +153,8 @@ enum HolderWork
     SyncsThenWrites # it fsynced, then wrote /late
     LooksAtTheEnd   # a lookup left while an fsync came back for the gate, and another came
 
-# What other callers do while the device flushes, once (beside_the_flush).
+# What other callers do while the device flushes, or takes a write, once
+# (beside_the_flush).
 enum FlushWork
     Nothing
     Stats           # a stat of /f
@@ -159,8 +163,11 @@ enum FlushWork
     LooksForAReopen # a stat while the volume is due to be opened again
     HoldsTheGate    # a lookup is inside the gate when the flush ends
     Cuts            # a power cut, the image read back
+    Scrubs          # a scrub step, long due
+    ReadsRecord     # a read of /big, none of its records kept in memory
 
 var g_flush_work: FlushWork = FlushWork.Nothing
+var g_send_work: FlushWork = FlushWork.Nothing  # the same, while the device takes the next write
 var g_fail_flush: bool = false
 var g_may_park: bool = true     # what the gate's can_park says
 var g_beside: Option<*Persist> = None  # the pool the callers beside the flush use
@@ -169,6 +176,8 @@ var g_beside_waited: i32 = 0    # and those that would have parked (EAGAIN)
 var g_work_was_due: bool = false # a commit or scrub was due beside the flush
 var g_end_first: bool = false   # a lookup waited while an fsync came back for the gate
 var g_cut_whole: bool = false   # the power cut beside the flush left its changes whole
+
+var g_record_whole: bool = false # the record read beside the write was whole
 
 # What the parked holder or the waker does to make a commit fail.
 enum WakeWork
@@ -265,6 +274,13 @@ fn beside_the_flush(work: FlushWork)
             let before: bool = image_reads(@g_rig.dev, "/f", "committed") and
                 image_reads(@g_rig.dev, "/d/g", "")
             g_cut_whole = synced or before
+        FlushWork.Scrubs =>
+            g_manual_ns += SCRUB_PASS_NS
+            beside<()>(p.scrub_later())
+        FlushWork.ReadsRecord =>
+            g_record_budget = 0
+            beside<VolumeStat>(p.stat("/big"))
+            g_record_whole = whole_reads(p, "/big")
 
 # Every kind of lookup of /f, /d and /l, and what work is due meanwhile.
 fn look_beside(p: @&Persist)
@@ -338,6 +354,7 @@ fn rig_wire(r: *Rig) -> *Rig
     g_can_park = true
     g_disk = @r.disk
     g_rig = r
+    g_send_work = FlushWork.Nothing
     g_flush_work = FlushWork.Nothing
     g_fail_flush = false
     g_may_park = true
@@ -1083,6 +1100,132 @@ fn test_a_stat_beside_an_fsyncs_flush_does_not_wait() -> i32
     assert g_beside_waited == 0, "the stat did not wait"
     assert g_beside_ok == 1, "it was served"
     assert not p.gate.held and not p.gate.is_busy(), "the gate is back and open"
+    0
+
+# A stat that comes while the device still takes the fsync's log write is
+# served at once too: a disk with an iops cap queues writes, not flushes.
+[[test]]
+fn test_a_stat_beside_an_fsyncs_log_write_does_not_wait() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    let flushes: i64 = r.disk.flushes
+    g_send_work = FlushWork.Stats
+    assert p.fsync(@&mark).is_ok()
+    assert r.disk.flushes == flushes + 1, "a log write and a flush, no commit"
+    assert g_beside_waited == 0, "the stat did not wait"
+    assert g_beside_ok == 1, "it was served"
+    assert not p.gate.held and not p.gate.is_busy(), "the gate is back and open"
+    0
+
+# Every lookup goes ahead beside the log write, and nothing is due.
+[[test]]
+fn test_lookups_beside_an_fsyncs_log_write_do_not_wait() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_send_work = FlushWork.Looks
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_waited == 0, "no lookup waited"
+    assert g_beside_ok == 13, "each was served"
+    assert not g_work_was_due, "no commit or scrub was due beside the write"
+    assert image_reads(@r.dev, "/f", "synced"), "the fsync's change is durable"
+    0
+
+# A change, a commit and another fsync wait for the log write.
+[[test]]
+fn test_changes_beside_an_fsyncs_log_write_wait_for_it() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_send_work = FlushWork.Changes
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_ok == 0, "nothing changed beside the write"
+    assert g_beside_waited == 5, "each waited"
+    assert image_reads(@r.dev, "/f", "synced")
+    0
+
+# A scrub step due while the log write is on its way waits: it checks what
+# the disk holds, and the volume answers from memory until the write lands.
+[[test]]
+fn test_a_scrub_beside_an_fsyncs_log_write_waits_for_it() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    p.clock = manual_clock
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_send_work = FlushWork.Scrubs
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_ok == 0 and g_beside_waited == 1, "the scrub waited"
+    assert p.scrub_pace.is_due(manual_clock()), "and is still due"
+    0
+
+# The default record size: a record leaves memory for the disk once it is full.
+const WHOLE_RECORD_BYTES: i64 = 131072
+# What of it an earlier fsync logged, so the record and the log records of the
+# rest fit one held run and none of it goes out before the gate is lent.
+const LOGGED_BYTES: i64 = 98304
+
+fn whole_record() -> Vec<u8>
+    var data: Vec<u8> = vec_zeroed<u8>(WHOLE_RECORD_BYTES)
+    for i in 0..WHOLE_RECORD_BYTES
+        data[i] = (i % 251) as u8
+    data
+
+fn whole_reads(p: @&Persist, path: StrView) -> bool
+    let want: Vec<u8> = whole_record()
+    match live_text(p, path)
+        Ok(got) => span_from_vec<u8>(@got).eq(@span_from_vec<u8>(@want))
+        Err(_) => false
+
+# File data on its way to the disk reads whole from memory, though none of
+# it is kept as a record.
+[[test]]
+fn test_a_record_beside_its_own_write_reads_whole() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    p.record_budget = told_budget
+    g_record_budget = MIB as i64
+    let data: Vec<u8> = whole_record()
+    var mark: SyncMark = p.sync_mark()
+    assert p.write_file(@file_commit("/big", data[0..LOGGED_BYTES])).is_ok()
+    assert p.fsync(@&mark).is_ok()
+    let h: FileHandle = match p.open("/big")
+        Ok(opened) => opened
+        Err(_) => return 1
+    assert p.write_at(@h, LOGGED_BYTES as u64, data[LOGGED_BYTES..WHOLE_RECORD_BYTES]).is_ok()
+    g_beside = Some(@p)
+    g_record_whole = false
+    let writes: i64 = r.disk.writes
+    g_send_work = FlushWork.ReadsRecord
+    assert p.fsync(@&mark).is_ok()
+    assert r.disk.writes > writes, "the data and the log were written"
+    assert g_record_whole, "the record read whole"
+    assert whole_reads(@&p, "/big"), "and does from the disk"
+    0
+
+# A power cut before the device takes the log write leaves the fsync's
+# changes whole.
+[[test]]
+fn test_a_power_cut_during_an_fsyncs_log_write_leaves_its_changes_whole() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    assert plain(@&p, "/d/g", "too").is_ok()
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_send_work = FlushWork.Cuts
+    assert p.fsync(@&mark).is_ok()
+    assert g_cut_whole, "in or out whole"
+    assert image_reads(@r.dev, "/f", "synced") and image_reads(@r.dev, "/d/g", "too")
     0
 
 # Every lookup goes ahead beside the flush, and no commit or scrub is due

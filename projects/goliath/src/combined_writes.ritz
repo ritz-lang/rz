@@ -5,11 +5,15 @@
 # runs, each of writes that begin where the one before ended, and sends a
 # run as one write before a read of its bytes, a write over them, a flush,
 # once it reaches MAX_RUN_BYTES, or when a write elsewhere needs its place
-# (the run written least recently goes). Two runs because a Dup chunk
-# writes each block to two places. Writes to the same bytes reach the device
-# in the order they were made; held runs of different bytes may go in any
-# order before the flush. A run still held when the value is dropped is
-# lost, as an unflushed write may be.
+# (the run written least recently goes). Three runs because an fsync writes
+# file data in one place and its log, in a Dup chunk, in two. Writes to the
+# same bytes reach the device in the order they were made; held runs of
+# different bytes may go in any order before the flush. A run still held when
+# the value is dropped is lost, as an unflushed write may be.
+#
+# From `freeze` to `thaw` the runs stay as they are: a flush sends them and
+# keeps them, and reads beside it take their bytes from memory. Only `thaw`
+# drops them, so a read the device is still serving never misses them.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -24,7 +28,13 @@ import goliath.uberblock_ring { LabelDevice, DeviceError }
 pub const MAX_RUN_BYTES: i64 = 256 * 1024
 
 # How many runs are held at once.
-pub const HELD_RUNS: i64 = 2
+pub const HELD_RUNS: i64 = 3
+
+# Whether the held runs must stay as they are.
+enum Hold
+    Open                        # no: writes add to them, and a run sent is dropped
+    Frozen                      # yes, and no flush has sent them yet
+    Sent                        # yes, and a flush has tried to send every one
 
 # Writes held end to end from byte `at`; none when `bytes` is empty.
 struct Run
@@ -39,10 +49,24 @@ impl Run
     fn overlaps(self: @Run, byte: i64, len: i64) -> bool
         not self.bytes.is_empty() and byte < self.ends_at() and self.at < byte + len
 
+    fn covers(self: @Run, byte: i64, len: i64) -> bool
+        self.at <= byte and byte + len <= self.ends_at()
+
+    # Copy the bytes held here of those from `byte` that `into` spans over
+    # their place in `into`.
+    fn read_over(self: @Run, byte: i64, into: [u8])
+        if not self.overlaps(byte, into.len)
+            return
+        let from: i64 = if self.at > byte then self.at else byte
+        let end: i64 = if self.ends_at() < byte + into.len then self.ends_at() else byte + into.len
+        let to: [u8] = into[from - byte..end - byte]
+        to.copy_from(self.bytes[from - self.at..end - self.at])
+
 # A device whose end-to-end writes are held and sent together.
 pub struct CombinedWrites<D>
     dev: D
     runs: Vec<Run>              # HELD_RUNS of them, empty or holding a run
+    hold: Hold
     writes: u64                 # writes taken, to find the least recent run
     lost: Option<DeviceError>   # why a run failed to send, until a flush reports it
 
@@ -52,21 +76,27 @@ impl<D: LabelDevice> CombinedWrites<D>
         var runs: Vec<Run> = vec_new<Run>()
         for _ in 0..HELD_RUNS
             runs.push(Run { bytes: vec_new<u8>(), at: 0, written: 0 })
-        CombinedWrites { dev: dev, runs: runs, writes: 0, lost: None }
+        CombinedWrites { dev: dev, runs: runs, hold: Hold.Open, writes: 0, lost: None }
 
     # The device under the held writes.
     pub fn device(self: @&CombinedWrites<D>) -> @&D
         @&self.dev
 
-    # Send held run `r`, if it holds any. A run that fails is dropped and
-    # its failure kept for the next flush, which must not report a lost
-    # write as durable.
+    fn is_open(self: @CombinedWrites<D>) -> bool
+        match self.hold
+            Open => true
+            Frozen | Sent => false
+
+    # Send held run `r`, if it holds any. It is dropped, sent or not, at
+    # once or by `thaw`, and a failure is kept for the next flush, which must
+    # not report a lost write as durable.
     fn send(self: @&CombinedWrites<D>, r: i64) -> Result<(), DeviceError>
         if self.runs[r].bytes.is_empty()
             return Ok(())
         let held: [u8] = self.runs[r].bytes[0..self.runs[r].bytes.len()]
         let sent: Result<(), DeviceError> = self.dev.write_at(self.runs[r].at, held)
-        self.runs[r].bytes.clear()
+        if self.is_open()
+            self.runs[r].bytes.clear()
         match sent
             Ok(_) => Ok(())
             Err(why) =>
@@ -100,15 +130,49 @@ impl<D: LabelDevice> CombinedWrites<D>
         self.send(oldest)?
         Ok(oldest)
 
+    # A read beside a flush of the frozen runs: the device's bytes, which
+    # the flush may or may not have sent yet, under those held here.
+    fn read_frozen(self: @&CombinedWrites<D>, byte: i64, into: [u8]) -> Result<(), DeviceError>
+        for r in 0..self.runs.len()
+            if self.runs[r].covers(byte, into.len)
+                self.runs[r].read_over(byte, into)
+                return Ok(())
+        self.dev.read_at(byte, into)?
+        for r in 0..self.runs.len()
+            self.runs[r].read_over(byte, into)
+        Ok(())
+
+    # Every held run, sent. A failure is reported once: by this call when
+    # one of its own sends fails, or by it for a run an earlier write failed
+    # to send.
+    fn send_held(self: @&CombinedWrites<D>) -> Result<(), DeviceError>
+        var failed: Option<DeviceError> = None
+        for r in 0..self.runs.len()
+            match self.send(r)
+                Ok(_) => pass
+                Err(why) =>
+                    if failed.is_none()
+                        failed = Some(why)
+        if failed.is_none()
+            failed = self.lost
+        self.lost = None
+        match failed
+            Some(why) => Err(why)
+            None => Ok(())
+
 impl<D: LabelDevice> LabelDevice for CombinedWrites<D>
     fn byte_count(self: @CombinedWrites<D>) -> i64
         self.dev.byte_count()
 
     fn read_at(self: @&CombinedWrites<D>, byte: i64, into: [u8]) -> Result<(), DeviceError>
-        self.send_overlapping(byte, into.len)?
-        self.dev.read_at(byte, into)
+        if self.is_open()
+            self.send_overlapping(byte, into.len)?
+            return self.dev.read_at(byte, into)
+        self.read_frozen(byte, into)
 
     fn write_at(self: @&CombinedWrites<D>, byte: i64, from: [u8]) -> Result<(), DeviceError>
+        if not self.is_open()
+            return Err(DeviceError.Failed)
         # Refused here, not when its run is sent, where it would take the
         # rest of the run with it.
         if byte < 0 or byte > self.dev.byte_count() - from.len
@@ -126,33 +190,24 @@ impl<D: LabelDevice> LabelDevice for CombinedWrites<D>
         # No memory to hold it: the write goes out as it is.
         self.dev.write_at(byte, from)
 
-    # Every held run, sent. A failure is reported once: by this call when
-    # one of its own sends fails, or by it for a run an earlier write failed
-    # to send.
-    fn send_held(self: @&CombinedWrites<D>) -> Result<(), DeviceError>
-        var failed: Option<DeviceError> = None
-        for r in 0..self.runs.len()
-            match self.send(r)
-                Ok(_) => pass
-                Err(why) =>
-                    if failed.is_none()
-                        failed = Some(why)
-        match failed
-            Some(why) =>
-                self.lost = None
-                return Err(why)
-            None => pass
-        match self.lost
-            Some(why) =>
-                self.lost = None
-                Err(why)
-            None => Ok(())
-
     # send_held, then the device's flush: a run that did not reach the
     # device is never flushed as durable.
     fn flush(self: @&CombinedWrites<D>) -> Result<(), DeviceError>
+        if not self.is_open()
+            self.hold = Hold.Sent
         self.send_held()?
         self.dev.flush()
+
+    fn freeze(self: @&CombinedWrites<D>)
+        self.hold = Hold.Frozen
+
+    fn thaw(self: @&CombinedWrites<D>)
+        match self.hold
+            Sent =>
+                for r in 0..self.runs.len()
+                    self.runs[r].bytes.clear()
+            Open | Frozen => pass
+        self.hold = Hold.Open
 
     fn digest(self: @&CombinedWrites<D>, alg: u8, data: [u8], out: [u8]) -> Result<(), HashError>
         self.dev.digest(alg, data, out)

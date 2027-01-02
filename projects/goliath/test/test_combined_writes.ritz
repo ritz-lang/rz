@@ -12,6 +12,7 @@ import goliath.pool_space { PoolSpace }
 import goliath.txg { Groups }
 import goliath.uberblock_ring { LabelDevice }
 import goliath.volume { Volume }
+import test.support.sim_device { SIM_UNLIMITED }
 import test.support.sim_labels { SimLabels, sim_labels }
 import test.support.sim_pool { POOL_SECTORS, pool_options }
 
@@ -118,19 +119,20 @@ fn test_combined_writes_two_interleaved_runs_reach_the_device_as_two() -> i32
     0
 
 [[test]]
-fn test_combined_writes_a_third_place_sends_the_least_recent_run() -> i32
+fn test_combined_writes_a_fourth_place_sends_the_least_recent_run() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
     put(@&d, BLOCK, 2)
     put(@&d, 8 * BLOCK, 3)
-    assert d.device().sim.write_count() == 0, "two places are held"
     put(@&d, 16 * BLOCK, 4)
-    assert d.device().sim.write_count() == 1, "the first run went out for the third place"
-    put(@&d, 8 * BLOCK + BLOCK, 5)
+    assert d.device().sim.write_count() == 0, "three places are held"
+    put(@&d, 24 * BLOCK, 5)
+    assert d.device().sim.write_count() == 1, "the first run went out for the fourth place"
+    put(@&d, 8 * BLOCK + BLOCK, 6)
     assert d.device().sim.write_count() == 1, "the second run still grows"
     flushed(@&d)
-    assert d.device().sim.write_count() == 3, "three runs in all"
-    assert first_byte_at(@&d, 9 * BLOCK) == 5, "the grown run landed whole"
+    assert d.device().sim.write_count() == 4, "four runs in all"
+    assert first_byte_at(@&d, 9 * BLOCK) == 6, "the grown run landed whole"
     0
 
 [[test]]
@@ -165,6 +167,7 @@ fn test_combined_writes_a_run_that_fails_to_send_fails_the_next_flush() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
     put(@&d, 8 * BLOCK, 2)
+    put(@&d, 24 * BLOCK, 4)
     d.device().sim.set_offline(true)
     let b: Vec<u8> = block_of(3)
     match d.write_at(16 * BLOCK, b[0..BLOCK])
@@ -278,47 +281,115 @@ fn test_combined_writes_a_pool_costs_fewer_requests_and_reads_back() -> i32
             assert false, "the last file reads back"
     0
 
-# send_held is a flush's first half: the held runs reach the device, and
-# nothing is flushed until the flush, which then sends nothing more.
+# A flush of frozen runs sends each once and keeps its bytes for the reads
+# beside it until the thaw, which takes writes again.
 [[test]]
-fn test_combined_writes_send_held_sends_the_runs_and_flushes_nothing() -> i32
+fn test_combined_writes_a_frozen_flush_keeps_its_runs_until_the_thaw() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
     put(@&d, 8 * BLOCK, 2)
-    match d.send_held()
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "the runs are sent"
-    assert d.device().sim.write_count() == 2, "both runs went out"
-    assert d.device().sim.flush_count() == 0, "and no flush"
+    d.freeze()
     flushed(@&d)
-    assert d.device().sim.write_count() == 2, "the flush had nothing left to send"
-    assert d.device().sim.flush_count() == 1, "the flush"
+    assert d.device().sim.write_count() == 2, "both runs went out"
+    assert d.device().sim.flush_count() == 1, "and were flushed"
+    let reads: i64 = d.device().sim.read_count()
+    assert first_byte_at(@&d, 0) == 1, "a read beside the flush"
+    assert d.device().sim.read_count() == reads, "was answered from memory"
+    d.thaw()
+    put(@&d, 16 * BLOCK, 3)
+    flushed(@&d)
+    assert d.device().sim.write_count() == 3, "the next flush sends only the new run"
     0
 
-# A run an earlier write failed to send is reported by send_held, once, as
-# the flush would: the flush after it is not told again.
+# Once thawed, a read is the device's answer: one whose bytes changed on the
+# device after the flush is not covered up by what was sent.
 [[test]]
-fn test_combined_writes_send_held_reports_a_lost_run_once() -> i32
+fn test_combined_writes_a_read_after_the_thaw_is_the_devices() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    put(@&d, 0, 1)
+    d.freeze()
+    flushed(@&d)
+    d.device().sim.damage_byte(0, 0x80)
+    assert first_byte_at(@&d, 0) == 1, "beside the flush, from memory"
+    d.thaw()
+    assert first_byte_at(@&d, 0) == 0x81, "after it, from the device"
+    0
+
+# Reads beside frozen runs that overlap none, one or two of them, in part:
+# each block is the newest written to it, and no read sends anything.
+[[test]]
+fn test_combined_writes_a_frozen_read_lays_the_runs_over_the_device() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    for i in 0..8
+        put(@&d, i * BLOCK, 9)
+    flushed(@&d)
+    put(@&d, 2 * BLOCK, 1)
+    put(@&d, 5 * BLOCK, 2)
+    d.freeze()
+    let writes: i64 = d.device().sim.write_count()
+    var all: Vec<u8> = vec_zeroed<u8>(8 * BLOCK)
+    match d.read_at(0, all[0..8 * BLOCK])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read over both"
+    let want: [8]u8 = [9, 9, 1, 9, 9, 2, 9, 9]
+    for i in 0..8
+        assert all[i * BLOCK] == want[i] and all[(i + 1) * BLOCK - 1] == want[i], "each block whole"
+    var tail: Vec<u8> = vec_zeroed<u8>(2 * BLOCK)
+    match d.read_at(5 * BLOCK, tail[0..2 * BLOCK])
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read from a run past its end"
+    assert tail[0] == 2 and tail[BLOCK] == 9, "the run, then the device"
+    assert first_byte_at(@&d, 7 * BLOCK) == 9, "no run there"
+    assert d.device().sim.write_count() == writes, "nothing was sent"
+    0
+
+# A write between the freeze and the thaw is refused and changes nothing.
+[[test]]
+fn test_combined_writes_a_write_while_frozen_is_refused() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    put(@&d, 0, 1)
+    d.freeze()
+    let b: Vec<u8> = block_of(2)
+    match d.write_at(0, b[0..BLOCK])
+        Ok(_) =>
+            assert false, "the write was taken"
+        Err(_) => pass
+    flushed(@&d)
+    d.thaw()
+    assert first_byte_at(@&d, 0) == 1, "what was frozen is what landed"
+    0
+
+# A thaw with no flush since the freeze keeps the runs: nothing sent them.
+[[test]]
+fn test_combined_writes_a_thaw_without_a_flush_loses_no_run() -> i32
+    var d: CombinedWrites<SimLabels> = combined()
+    put(@&d, 0, 1)
+    d.freeze()
+    d.thaw()
+    flushed(@&d)
+    assert d.device().sim.write_count() == 1, "the run was still held"
+    0
+
+# A frozen run that fails to send fails its flush, which flushes nothing;
+# the failure is told once, and the thaw drops the run.
+[[test]]
+fn test_combined_writes_a_frozen_run_that_fails_to_send_is_told_once() -> i32
     var d: CombinedWrites<SimLabels> = combined()
     put(@&d, 0, 1)
     put(@&d, 8 * BLOCK, 2)
-    d.device().sim.set_offline(true)
-    let b: Vec<u8> = block_of(3)
-    match d.write_at(16 * BLOCK, b[0..BLOCK])
+    d.freeze()
+    d.device().sim.set_write_calls(0)
+    match d.flush()
         Ok(_) =>
-            assert false, "the held run could not be sent"
+            assert false, "no run was sent"
         Err(_) => pass
-    d.device().sim.set_offline(false)
-    match d.send_held()
-        Ok(_) =>
-            assert false, "send_held reports the lost run"
-        Err(_) => pass
-    match d.send_held()
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "once"
+    assert d.device().sim.flush_count() == 0, "no flush"
+    d.thaw()
+    d.device().sim.set_write_calls(SIM_UNLIMITED)
     flushed(@&d)
+    assert d.device().sim.write_count() == 0, "the runs are not sent again"
     0
 
 # A flush whose own send fails does not flush the device: what it would make
