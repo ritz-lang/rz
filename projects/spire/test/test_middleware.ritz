@@ -3,9 +3,11 @@
 # Tests for middleware helpers (lib/middleware): CORS, request logging,
 # auth, security and rate-limit headers, request IDs.
 
+import ritzlib.ct { ct_eq }
 import ritzlib.option
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.span { Span, span_from_strview }
 
 import http.types { METHOD_GET, METHOD_OPTIONS, STATUS_NO_CONTENT, STATUS_UNAUTHORIZED }
@@ -17,7 +19,7 @@ import spire.middleware.mod { cors_apply, cors_preflight, is_preflight }
 import spire.middleware.mod { RequestLog, request_log_new, request_log_complete }
 import spire.middleware.mod { request_log_format, request_log_json }
 import spire.middleware.mod { AuthResult, auth_check, auth_is_authenticated, auth_user_id }
-import spire.middleware.mod { auth_unauthorized_response }
+import spire.middleware.mod { TokenVerifier, TokenError, auth_unauthorized_response }
 import spire.middleware.mod { security_headers_apply, security_headers_strict }
 import spire.middleware.mod { rate_limit_headers, get_request_id, set_response_request_id }
 
@@ -110,27 +112,61 @@ fn test_request_log_json_escapes() -> i32
 # Auth
 # ============================================================================
 
-[[test]]
-fn test_auth_bearer() -> i32
+# Two sessions: one live, one past its expiry.
+struct Sessions
+    live: StrView
+    stale: StrView
+
+impl TokenVerifier for Sessions
+    fn verify(self: @Sessions, token: StrView) -> Result<String, TokenError>
+        if ct_eq(token, self.live)
+            return Ok(string_from("user-42"))
+        if ct_eq(token, self.stale)
+            return Err(TokenError.PastExpiry)
+        Err(TokenError.Forged)
+
+# What auth_check says of a request with this Authorization header.
+fn check_header(value: StrView) -> AuthResult
     var req: Request = get_request("/")
-    add_header(@req, "Authorization", "Bearer user-42")
-    let result: AuthResult = auth_check(@req)
-    assert auth_is_authenticated(@result) == 1
-    let ok: bool = match auth_user_id(@result)
-        Some(id) => id.eq("user-42")
-        None => false
-    assert ok
+    add_header(@req, "Authorization", value)
+    let sessions = Sessions { live: "t0ken", stale: "0ld" }
+    auth_check(@req, @sessions)
+
+fn outcome(result: AuthResult) -> StrView
+    match result
+        Authenticated(_) => "Authenticated"
+        InvalidToken => "InvalidToken"
+        MissingToken => "MissingToken"
+        Expired => "Expired"
+
+[[test]]
+fn test_auth_check_names_the_user_the_verifier_gave() -> i32
+    let result: AuthResult = check_header("Bearer t0ken")
+    assert auth_is_authenticated(@result) == 1, "the token is known"
+    match auth_user_id(@result)
+        Some(id) =>
+            assert id.eq("user-42"), "the verifier's user, not the token"
+        None =>
+            assert false, "an authenticated request has a user"
     0
 
 [[test]]
-fn test_auth_missing_and_invalid() -> i32
+fn test_auth_check_says_why_it_refuses() -> i32
     let none: Request = get_request("/")
-    let missing: AuthResult = auth_check(@none)
-    assert auth_is_authenticated(@missing) == 0
-    var basic: Request = get_request("/")
-    add_header(@basic, "Authorization", "Basic abcdefgh")
-    let invalid: AuthResult = auth_check(@basic)
-    assert auth_is_authenticated(@invalid) == 0
+    let sessions = Sessions { live: "t0ken", stale: "0ld" }
+    assert outcome(auth_check(@none, @sessions)).eq("MissingToken"), "no Authorization header"
+    assert outcome(check_header("Digest t0ken")).eq("InvalidToken"), "another scheme"
+    assert outcome(check_header("Bearer user-42")).eq("InvalidToken"), "a token nobody issued"
+    assert outcome(check_header("Bearer 0ld")).eq("Expired"), "a token past its expiry"
+    0
+
+# A user whose token was never set.
+[[test]]
+fn test_auth_check_refuses_an_empty_token() -> i32
+    var req: Request = get_request("/")
+    add_header(@req, "Authorization", "Bearer ")
+    let unset = Sessions { live: "", stale: "0ld" }
+    assert outcome(auth_check(@req, @unset)).eq("InvalidToken"), "no token is not a token"
     0
 
 [[test]]
