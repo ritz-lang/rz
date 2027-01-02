@@ -1,0 +1,166 @@
+# ritzlib.harland.own_ring: this process's own storage ring
+#
+# Maps the exchange the kernel made for the process's file calls
+# (StoreRing, docs/STORAGE_SERVICE.md section 5.1) and answers file calls on
+# it with no system call while the service polls. Each function is the call
+# of the same name, or None when the system call is to be made instead
+# (ritzlib.harland.store_files says when).
+#
+# The ring is mapped once the process has made enough file calls to be worth
+# the mapping, and again after its service was replaced. A process that makes
+# a few calls and exits never maps it.
+#
+# The state is the process's: a Harland process has one thread.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { POLL_WINDOW_US }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+import ritzlib.harland.abi { FileKind, Timespec }
+import ritzlib.harland.dataset { DATASET_POOL }
+import ritzlib.harland.store_caller { Sleeper, StoreError }
+import ritzlib.harland.store_exchange { StatRecord }
+import ritzlib.harland.store_files { StoreFiles }
+import ritzlib.harland.store_request { StoreFileKind }
+import ritzlib.harland.store_ring { StoreClient }
+
+# StoreRingWait's flags.
+const RING_WAKE: i64 = 1
+const RING_SLEEP: i64 = 2
+
+# StoreRing's answer is a page's address with this bit: the service runs on
+# this process's CPU, where a poll would only keep it from answering.
+const RING_SHARES_CPU: i64 = 1
+
+# File calls made before the ring is mapped, and before it is tried again
+# where there was none to map.
+const CALLS_FIRST: u32 = 8
+
+const NANOS_PER_SEC: i64 = 1_000_000_000
+
+# The kernel as what wakes the service and sleeps.
+struct Kernel
+    ring: i64
+
+# What the process does about its ring.
+enum RingUse
+    Waits                       # until `g_calls_left` more calls were made
+    Mapped
+    Off                         # never again: the process limits its waits
+
+var g_use: RingUse = RingUse.Waits
+var g_calls_left: u32 = CALLS_FIRST
+var g_calls_next: u32 = CALLS_FIRST
+var g_files: StoreFiles<Kernel>
+
+impl Sleeper for Kernel
+    fn notify(self: @&Kernel) -> Result<(), StoreError>
+        ring_wait(self.ring, RING_WAKE)
+
+    fn sleep(self: @&Kernel, client: @StoreClient) -> Result<(), StoreError>
+        ring_wait(self.ring, RING_SLEEP)
+
+[[target_os = "harland"]]
+fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+    let rc: i64 = syscall2(SYS_STORE_RING_WAIT, ring, flags)
+    if rc == 0
+        return Ok(())
+    match errno_from_raw(rc as i32)
+        Restarted => Err(StoreError.Restarted)
+        TimedOut => Err(StoreError.TimedOut)
+        _ => Err(StoreError.Gone)
+
+# No other kernel maps a ring.
+[[target_os = "linux"]]
+fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+    Err(StoreError.Gone)
+
+[[target_os = "windows"]]
+fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+    Err(StoreError.Gone)
+
+# The files of the mapped ring, or None while there is none.
+[[target_os = "harland"]]
+fn ring() -> Option<@&StoreFiles<Kernel>>
+    match g_use
+        Off => return None
+        Mapped =>
+            if not g_files.is_over()
+                return Some(@&g_files)
+            g_use = RingUse.Waits
+            g_calls_left = CALLS_FIRST
+            g_calls_next = CALLS_FIRST
+            return None
+        Waits => pass
+    if g_calls_left > 0
+        g_calls_left -= 1
+        return None
+    let at: i64 = syscall0(SYS_STORE_RING)
+    if at < 0
+        # Nothing of this process is a service's yet: ask less and less.
+        if g_calls_next < 1u32 << 20
+            g_calls_next = g_calls_next * 2
+        g_calls_left = g_calls_next
+        return None
+    let window: i64 = if (at & RING_SHARES_CPU) != 0 then 0 else POLL_WINDOW_US
+    let base: i64 = at & ~RING_SHARES_CPU
+    g_files = StoreFiles.new(base as u64, Kernel { ring: base }, window)
+    g_use = RingUse.Mapped
+    Some(@&g_files)
+
+# No call uses the ring from here on: each then ends at the limit the
+# process set on its waits (ritzlib.service service_limit), and a handle a
+# late answer opens is closed, which the kernel does for its own calls.
+[[target_os = "harland"]]
+pub fn own_ring_off()
+    g_use = RingUse.Off
+
+[[target_os = "harland"]]
+pub fn own_stat(path: StrView, follows: bool) -> Option<Result<Stat, Errno>>
+    match ring()?.stat(path, follows)?
+        Ok(rec) => Some(Ok(stat_of(@rec)))
+        Err(e) => Some(Err(e))
+
+[[target_os = "harland"]]
+pub fn own_read_file(path: StrView) -> Option<Result<String, Errno>>
+    ring()?.read_file(path)
+
+[[target_os = "harland"]]
+pub fn own_write_file(path: StrView, content: [u8], mode: i32) -> Option<Result<i64, Errno>>
+    ring()?.write_file(path, content, mode as u32)
+
+[[target_os = "harland"]]
+pub fn own_read(fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+    ring()?.read(fd, out)
+
+[[target_os = "harland"]]
+pub fn own_write(fd: i32, data: [u8]) -> Option<Result<i64, Errno>>
+    ring()?.write(fd, data)
+
+[[target_os = "harland"]]
+pub fn own_fsync(fd: i32) -> Option<Result<(), Errno>>
+    ring()?.fsync(fd)
+
+[[target_os = "harland"]]
+pub fn own_entries(fd: i32, out: [u8]) -> Option<Result<i64, Errno>>
+    ring()?.entries(fd, out)
+
+# The Stat the kernel makes of a service's record (kernel fs/served_form.ritz
+# stat_of_record): a time before the epoch is the epoch.
+[[target_os = "harland"]]
+fn stat_of(rec: @StatRecord) -> Stat
+    let is_dir: bool = rec.kind == StoreFileKind.Dir as u8
+    let is_link: bool = rec.kind == StoreFileKind.Symlink as u8
+    let at: i64 = if rec.mtime_ns < 0 then 0 else rec.mtime_ns
+    Stat {
+        kind: if is_dir then FileKind.Dir else if is_link then FileKind.Symlink else FileKind.File,
+        perm: rec.mode,
+        size: if is_dir then 0 else rec.size,
+        dataset: DATASET_POOL,
+        ino: rec.ino,
+        modified: Timespec { tv_sec: at / NANOS_PER_SEC, tv_nsec: at % NANOS_PER_SEC },
+        links: rec.links as u64,
+    }

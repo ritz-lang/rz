@@ -25,11 +25,13 @@ import ritzlib.harland.store_request { Answered, Call }
 # The most requests in the ring at once.
 pub const BATCH_MAX: i64 = STORE_DEPTH as i64 / 2
 
-# Why a request has no answer. All but TooBig end the exchange.
+# Why a request has no answer. All but TooBig and Busy end the exchange.
 pub enum StoreError
     TooBig                        # its paths and data do not fit in the arena: not sent
     Restarted                     # the service exited: the request was done, or it was not
     Gone                          # the exchange is over: nothing was sent
+    TimedOut                      # the process's limit came first: it may yet be done
+    Busy                          # a request another call left is unanswered: nothing was sent
     Broken                        # the service broke the ring, or its answer cannot be true
 
 # How a caller waits once it has polled for long enough.
@@ -70,6 +72,14 @@ impl<S: Sleeper> StoreCaller<S>
     pub fn sleeper(self: @&StoreCaller<S>) -> @&S
         @&self.sleeper
 
+    # The bytes of `a`'s data range the service filled, in the arena: good
+    # until the next call. For an answer with no `into` of its own.
+    pub fn filled(self: @&StoreCaller<S>, kind: StoreKind, a: @Answered) -> Span<u8>
+        let n: i64 = filled_by(kind, a).unwrap_or(0)
+        let from: i64 = a.data.off as i64
+        let arena: Span<u8> = self.client.arena()
+        arena[from..from + n]
+
     # Whether the exchange has ended: every call from now on is Gone.
     pub fn is_over(self: @StoreCaller<S>) -> bool
         self.over
@@ -87,6 +97,12 @@ impl<S: Sleeper> StoreCaller<S>
     pub fn run(self: @&StoreCaller<S>, asks: [Ask], answers: [Answered]) -> Result<(), StoreError>
         if self.over
             return Err(StoreError.Gone)
+        # The kernel's proxy may have used the ring since the last call.
+        match self.client.rejoin()
+            Ok(is_free) =>
+                if not is_free
+                    return Err(StoreError.Busy)
+            Err(_) => return Err(self.broke())
         var done: i64 = 0
         while done < asks.len
             done += self.batch(asks[done..asks.len], answers[done..asks.len])?
@@ -138,7 +154,7 @@ impl<S: Sleeper> StoreCaller<S>
                 return Err(StoreError.Broken)
             is_in[i] = true
             let a = Answered { status: d.status, value: d.value, aux: d.aux, data: answers[i].data }
-            let got: i64 = match filled(asks[i].call.kind, @a)
+            let got: i64 = match filled_by(asks[i].call.kind, @a)
                 Some(bytes) => bytes
                 None => return Err(StoreError.Broken)
             let n: i64 = if got < asks[i].into.len then got else asks[i].into.len
@@ -191,7 +207,7 @@ fn text_at(placer: @&ArenaPlacer, text: StrView) -> Option<ArenaRange>
 # `kind`: the count it gives for a read, the whole range for records, none
 # for a refusal or a request that only sends. None when it claims more than
 # the range holds.
-fn filled(kind: StoreKind, a: @Answered) -> Option<i64>
+fn filled_by(kind: StoreKind, a: @Answered) -> Option<i64>
     if a.status != 0
         return Some(0)
     match kind
