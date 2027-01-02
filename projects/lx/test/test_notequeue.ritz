@@ -1,0 +1,143 @@
+# An inotify instance's queue: whole events in lent pages, one of each run of
+# the same, and IN_Q_OVERFLOW for what did not fit.
+import ritzlib.endian { endian_read_u32_le }
+import ritzlib.option { Option }
+import ritzlib.strview { strview_from_bytes, StrView }
+
+import lib.notequeue { Event, NoteQueue, EVENT_BYTES, IN_IGNORED, IN_Q_OVERFLOW, QUEUE_MAX, QUEUE_PAGE }
+
+const WORDS: i64 = QUEUE_PAGE / 8
+const PAGES: i64 = 4
+const ATTRIB: u32 = 4
+
+fn note(watch: i32, name: StrView) -> Event
+    Event { watch: watch, mask: ATTRIB, cookie: 0, name: name }
+
+# The mask of the oldest event, 0 for none.
+fn front_mask(queue: @NoteQueue) -> u32
+    match queue.front()
+        Some(event) => endian_read_u32_le(event, 4)
+        None => 0
+
+[[test]]
+fn test_events_come_out_as_linux_lays_them_out() -> i32
+    var memory: [WORDS]u64 = [0xFFFF_FFFF_FFFF_FFFF; WORDS]
+    var queue: NoteQueue = NoteQueue.new(@memory as *u64 as u64)
+    assert queue.front().is_none(), "nothing yet"
+    assert queue.push(@Event { watch: 7, mask: 0x40, cookie: 9, name: "fifteen-letters" })
+    assert queue.push(@Event { watch: 7, mask: 0x40, cookie: 9, name: "sixteen-letters!" })
+    assert queue.push(@note(8, ""))
+    assert queue.count == 3 and queue.bytes == 32 + 48 + 16
+    match queue.front()
+        Some(event) =>
+            assert event.len == 32, "a 15 byte name and its NUL"
+            assert endian_read_u32_le(event, 0) == 7 and endian_read_u32_le(event, 4) == 0x40
+            assert endian_read_u32_le(event, 8) == 9 and endian_read_u32_le(event, 12) == 16
+            assert strview_from_bytes(event[16..31]).eq("fifteen-letters") and event[31] == 0
+        None => assert false, "an event"
+    let _: Option<u64> = queue.drop_front()
+    match queue.front()
+        Some(event) => assert event.len == 48 and event[32] == 0 and event[47] == 0, "padded with zeros"
+        None => assert false, "a second event"
+    let _: Option<u64> = queue.drop_front()
+    assert queue.front().unwrap().len == EVENT_BYTES, "no name, no padding"
+    let _: Option<u64> = queue.drop_front()
+    assert queue.front().is_none() and queue.count == 0 and queue.bytes == 0
+    assert queue.push(@note(9, ""))
+    assert endian_read_u32_le(queue.front().unwrap(), 0) == 9, "what comes after an empty queue"
+    0
+
+[[test]]
+fn test_only_the_same_event_again_is_left_out() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var queue: NoteQueue = NoteQueue.new(@memory as *u64 as u64)
+    assert queue.push(@note(1, "name"))
+    assert not queue.push(@note(1, "name")), "the same"
+    assert not queue.push(@Event { watch: 1, mask: ATTRIB, cookie: 5, name: "name" }), "but its cookie"
+    assert queue.push(@note(1, "names")), "a longer name of as many bytes"
+    assert queue.push(@note(1, "name")), "a shorter one"
+    assert queue.push(@note(2, "name")), "another watch"
+    assert queue.push(@Event { watch: 2, mask: 2, cookie: 0, name: "name" }), "another event"
+    assert queue.push(@note(2, "")), "no name"
+    assert not queue.push(@note(2, ""))
+    let ended: Event = Event { watch: 2, mask: IN_IGNORED, cookie: 0, name: "" }
+    assert queue.push(@ended) and queue.push(@ended), "a watch's end is always told"
+    while queue.count > 0
+        let _: Option<u64> = queue.drop_front()
+    assert queue.push(@ended) and queue.push(@note(2, ""))
+    let _: Option<u64> = queue.drop_front()
+    let _: Option<u64> = queue.drop_front()
+    assert queue.push(@note(2, "")), "the one before was read"
+    0
+
+[[test]]
+fn test_pages_are_lent_and_given_back_in_turn() -> i32
+    var memory: [WORDS * PAGES]u64 = [0; WORDS * PAGES]
+    let base: u64 = @memory as *u64 as u64
+    let page: u64 = QUEUE_PAGE as u64
+    var queue: NoteQueue = NoteQueue.new(base)
+    var lent: i64 = 1
+    for i in 0..600
+        let event: Event = note((i + 1) as i32, "")
+        if queue.needs_page(@event)
+            queue.add_page(base + (lent as u64) * page)
+            lent += 1
+        assert queue.push(@event)
+    assert lent == 3, "254 events fit in a page, with room for one more"
+    var back: i64 = 0
+    for i in 0..600
+        assert endian_read_u32_le(queue.front().unwrap(), 0) == (i + 1) as u32, "in order"
+        match queue.drop_front()
+            Some(done) =>
+                assert done == base + (back as u64) * page, "the page just read"
+                back += 1
+            None => pass
+    assert back == 2, "the last page stays"
+    assert queue.push(@note(1, "")) and queue.front().is_some()
+    assert queue.give_page().unwrap() == base + 2 * page
+    assert queue.give_page().is_none()
+    0
+
+[[test]]
+fn test_no_page_ends_in_an_overflow() -> i32
+    var memory: [WORDS * 2]u64 = [0; WORDS * 2]
+    let base: u64 = @memory as *u64 as u64
+    var queue: NoteQueue = NoteQueue.new(base)
+    var i: i32 = 0
+    while not queue.needs_page(@note(i, ""))
+        assert queue.push(@note(i, ""))
+        i += 1
+    let held: i64 = queue.count
+    assert queue.push(@note(i, "")), "IN_Q_OVERFLOW in its place"
+    assert not queue.push(@note(i, "")) and not queue.push(@note(i + 1, "")), "once"
+    queue.add_page(base + QUEUE_PAGE as u64)
+    assert queue.push(@note(i, "")), "events after it, once there is room"
+    for _ in 0..held
+        assert front_mask(@queue) == ATTRIB
+        let _: Option<u64> = queue.drop_front()
+    assert endian_read_u32_le(queue.front().unwrap(), 0) == 0xFFFF_FFFF, "no watch"
+    assert front_mask(@queue) == IN_Q_OVERFLOW
+    assert queue.drop_front().unwrap() == base
+    assert front_mask(@queue) == ATTRIB
+    0
+
+[[test]]
+fn test_a_full_queue_says_so_again_after_it_is_read() -> i32
+    var memory: [WORDS * 66]u64 = [0; WORDS * 66]
+    let base: u64 = @memory as *u64 as u64
+    var queue: NoteQueue = NoteQueue.new(base)
+    var lent: i64 = 1
+    for i in 0..QUEUE_MAX
+        let event: Event = note(i as i32, "")
+        if queue.needs_page(@event)
+            queue.add_page(base + (lent * QUEUE_PAGE) as u64)
+            lent += 1
+        assert queue.push(@event)
+    assert not queue.needs_page(@note(-5, "")), "a full queue asks for no page"
+    assert queue.push(@note(-5, "")) and queue.count == QUEUE_MAX + 1
+    assert not queue.push(@note(-6, ""))
+    for _ in 0..QUEUE_MAX + 1
+        let _: Option<u64> = queue.drop_front()
+    assert queue.count == 0 and not queue.lossy
+    assert queue.push(@note(1, "")) and front_mask(@queue) == ATTRIB
+    0

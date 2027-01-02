@@ -12560,6 +12560,639 @@ static i64 write_text(const char *path, const char *text) {
     return r;
 }
 
+#define MOVED_DIR "/tmp/c6-moved"
+
+static int same_text(const char *got, i64 n, const char *want) {
+    return n == len(want) && has(got, n, want);
+}
+
+/* A task and a descriptor in a directory stay in it when it, or one above
+   it, gets another name. */
+static void test_moved_dir(void) {
+    char home[256];
+    char name[64] = {0};
+    static char st[144];
+    static char link[18] = "/proc/self/fd/";
+    sys2(SYS_getcwd, home, sizeof(home));
+    sys2(SYS_mkdir, MOVED_DIR, 0755);
+    sys2(SYS_mkdir, MOVED_DIR "/a", 0755);
+    sys2(SYS_mkdir, MOVED_DIR "/a/in", 0755);
+    sys1(SYS_close, sys3(SYS_open, MOVED_DIR "/a/in/f", O_RDWR_CREAT_TRUNC, 0644));
+    i64 dir = sys2(SYS_open, MOVED_DIR "/a/in", 0);
+    sys1(SYS_chdir, MOVED_DIR "/a/in");
+
+    i64 r = sys2(SYS_rename, MOVED_DIR "/a", MOVED_DIR "/longer");
+    i64 n = sys2(SYS_getcwd, name, sizeof(name));
+    check("getcwd once the directory above is renamed", r == 0 && same_text(name, n - 1, MOVED_DIR "/longer/in"), n);
+    r = sys2(SYS_access, "f", 0);
+    check("a relative path still leads from there", r == 0, r);
+    r = sys2(SYS_access, "../in/f", 0);
+    check("and through its parent", r == 0, r);
+    i64 f = sys4(SYS_openat, dir, "f", 0, 0);
+    check("openat from a renamed directory's descriptor", f >= 0, f);
+    sys1(SYS_close, f);
+    link[14] = (char)('0' + dir);
+    n = sys3(SYS_readlink, link, name, sizeof(name));
+    check("its link in /proc has the new name", same_text(name, n, MOVED_DIR "/longer/in"), n);
+
+    sys2(SYS_mkdir, MOVED_DIR "/a", 0755);
+    sys2(SYS_mkdir, MOVED_DIR "/a/in", 0755);
+    f = sys4(SYS_openat, dir, "f", 0, 0);
+    check("a new directory of the old name is another", f >= 0, f);
+    sys1(SYS_close, f);
+    sys1(SYS_chdir, "/");
+    r = sys1(SYS_fchdir, dir);
+    n = sys2(SYS_getcwd, name, sizeof(name));
+    check("fchdir goes where the descriptor is", r == 0 && same_text(name, n - 1, MOVED_DIR "/longer/in"), r);
+    r = sys2(SYS_fchmod, dir, 0700);
+    i64 r2 = sys2(SYS_stat, MOVED_DIR "/longer/in", st);
+    u32 mode = *(u32 *)(st + 24);
+    check("fchmod changes the directory it has open", r == 0 && r2 == 0 && (mode & 0777) == 0700, mode);
+
+    sys2(SYS_rename, "f", "g");
+    r = sys2(SYS_rename, "../in", MOVED_DIR "/in");
+    n = sys2(SYS_getcwd, name, sizeof(name));
+    check("getcwd once the directory itself moves up", r == 0 && same_text(name, n - 1, MOVED_DIR "/in"), n);
+    r = sys1(SYS_unlink, "g");
+    check("unlink by a relative path there", r == 0, r);
+    sys1(SYS_chdir, home);
+
+    r = sys1(SYS_rmdir, MOVED_DIR "/in");
+    sys2(SYS_mkdir, MOVED_DIR "/in", 0755);
+    f = sys4(SYS_openat, dir, "x", O_RDWR_CREAT_TRUNC, 0644);
+    check("nothing is made in a removed directory", r == 0 && f == -ENOENT, f);
+    sys1(SYS_close, dir);
+    sys1(SYS_rmdir, MOVED_DIR "/in");
+    sys1(SYS_rmdir, MOVED_DIR "/a/in");
+    sys1(SYS_rmdir, MOVED_DIR "/a");
+    sys1(SYS_rmdir, MOVED_DIR "/longer");
+    sys1(SYS_rmdir, MOVED_DIR);
+}
+
+/* inotify. Every event is written down as `watch:mask`, its mask in hex, and
+   `:name` when it has one, so a row reads as the list Linux gives. */
+#define SYS_inotify_init 253
+#define SYS_inotify_add_watch 254
+#define SYS_inotify_rm_watch 255
+#define SYS_inotify_init1 294
+#define IN_ALL 0xfff
+#define IN_MODIFY 0x2
+#define IN_ATTRIB 0x4
+#define IN_OPEN 0x20
+#define IN_CREATE 0x100
+#define IN_DELETE 0x200
+#define IN_ONLYDIR 0x1000000
+#define IN_DONT_FOLLOW 0x2000000
+#define IN_EXCL_UNLINK 0x4000000
+#define IN_MASK_CREATE 0x10000000
+#define IN_MASK_ADD 0x20000000
+#define IN_ONESHOT 0x80000000u
+#define IN_NONBLOCK 04000
+#define NOTE_DIR "/tmp/c6-notify"
+#define NOTE_FILE NOTE_DIR "/f"
+
+struct in_event {
+    int wd;
+    u32 mask;
+    u32 cookie;
+    u32 len;
+};
+
+static char note_text[4096];
+static u32 note_cookies[8];
+
+static i64 note_put(i64 at, const char *s) {
+    while (*s != 0 && at < (i64)sizeof(note_text) - 1) {
+        note_text[at++] = *s++;
+    }
+    return at;
+}
+
+static i64 note_hex(i64 at, u32 v) {
+    char digit[2] = {0, 0};
+    int shift = 28;
+    while (shift > 0 && (v >> shift) == 0) {
+        shift -= 4;
+    }
+    for (; shift >= 0; shift -= 4) {
+        digit[0] = "0123456789abcdef"[(v >> shift) & 15];
+        at = note_put(at, digit);
+    }
+    return at;
+}
+
+/* What is queued on `fd`, in note_text, and the cookies that are not 0. */
+static void note_read(i64 fd) {
+    static char raw[8192];
+    i64 at = 0;
+    int cookies = 0;
+    for (;;) {
+        i64 n = sys3(SYS_read, fd, raw, sizeof(raw));
+        if (n <= 0) {
+            break;
+        }
+        for (i64 i = 0; i < n;) {
+            struct in_event *e = (struct in_event *)(raw + i);
+            at = note_put(at, at > 0 ? " " : "");
+            at = note_hex(at, (u32)e->wd);
+            at = note_put(at, ":");
+            at = note_hex(at, e->mask);
+            if (e->len > 0) {
+                at = note_put(at, ":");
+                at = note_put(at, raw + i + sizeof(*e));
+            }
+            if (e->cookie != 0 && cookies < 8) {
+                note_cookies[cookies++] = e->cookie;
+            }
+            i += sizeof(*e) + e->len;
+        }
+    }
+    note_text[at] = 0;
+}
+
+static void note_saw(const char *name, i64 fd, const char *want) {
+    note_read(fd);
+    int ok = len(note_text) == len(want) && has(note_text, len(note_text), want);
+    if (!ok) {
+        out("c6: inotify saw \"");
+        out(note_text);
+        out("\", want \"");
+        out(want);
+        out("\"\n");
+    }
+    check(name, ok, len(note_text));
+}
+
+static i64 note_watch(i64 fd, const char *path, u32 mask) {
+    return sys3(SYS_inotify_add_watch, fd, path, mask);
+}
+
+static i64 note_open(void) {
+    return sys1(SYS_inotify_init1, IN_NONBLOCK);
+}
+
+static void note_clean(void) {
+    static const char *const names[] = {
+        NOTE_FILE, NOTE_DIR "/g", NOTE_DIR "/h", NOTE_DIR "/link", NOTE_DIR "/fifo",
+        NOTE_DIR "/sub/f", NOTE_DIR "/sub/g", NOTE_DIR "/moved/f", NOTE_DIR "/moved/g",
+    };
+    for (u64 i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        sys1(SYS_unlink, names[i]);
+    }
+    sys1(SYS_rmdir, NOTE_DIR "/sub");
+    sys1(SYS_rmdir, NOTE_DIR "/moved");
+    sys1(SYS_rmdir, NOTE_DIR);
+}
+
+/* A fresh NOTE_DIR holding NOTE_FILE with four bytes in it. */
+static void note_setup(void) {
+    note_clean();
+    sys2(SYS_mkdir, NOTE_DIR, 0755);
+    i64 f = sys3(SYS_open, NOTE_FILE, O_RDWR_CREAT_TRUNC, 0644);
+    sys3(SYS_write, f, "four", 4);
+    sys1(SYS_close, f);
+}
+
+static void test_notify_io(void) {
+    char word[16];
+    note_setup();
+    i64 fd = note_open();
+    i64 wd = note_watch(fd, NOTE_DIR, IN_ALL);
+    i64 wd2 = note_watch(fd, NOTE_FILE, IN_ALL);
+    check("inotify numbers its watches from 1", fd >= 0 && wd == 1 && wd2 == 2, wd);
+
+    i64 f = sys2(SYS_open, NOTE_FILE, 2);
+    sys3(SYS_read, f, word, 4);
+    sys3(SYS_write, f, "more", 4);
+    sys1(SYS_close, f);
+    note_saw("a file's open, read, write and close, to its directory first", fd,
+             "1:20:f 2:20 1:1:f 2:1 1:2:f 2:2 1:8:f 2:8");
+
+    f = sys2(SYS_open, NOTE_FILE, 0);
+    i64 d = sys1(SYS_dup, f);
+    sys1(SYS_close, f);
+    note_saw("closing one of two descriptors is no close", fd, "1:20:f 2:20");
+    sys1(SYS_close, d);
+    note_saw("the last one of a file opened to read", fd, "1:10:f 2:10");
+
+    f = sys2(SYS_open, NOTE_FILE, 0);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, 0);
+    }
+    sys4(SYS_wait4, child, 0, 0, 0);
+    sys1(SYS_close, f);
+    note_saw("a child's exit closes only its copy", fd, "1:20:f 2:20 1:10:f 2:10");
+
+    f = sys2(SYS_open, NOTE_FILE, 2);
+    note_read(fd);
+    sys3(SYS_lseek, f, 0, 2);
+    sys3(SYS_read, f, word, 4);
+    sys3(SYS_write, f, word, 0);
+    sys3(SYS_read, f, 8, 4);
+    note_saw("a read or write that moves nothing", fd, "");
+    sys4(SYS_pread64, f, word, 2, 0);
+    sys4(SYS_pwrite64, f, "xy", 2, 0);
+    u64 iov[4] = {(u64)word, 2, (u64)(word + 2), 2};
+    sys3(SYS_lseek, f, 0, 0);
+    sys3(SYS_readv, f, iov, 2);
+    sys3(SYS_writev, f, iov, 2);
+    note_saw("the calls that take an offset or a vector", fd,
+             "1:1:f 2:1 1:2:f 2:2 1:1:f 2:1 1:2:f 2:2");
+
+    i64 g = sys3(SYS_open, NOTE_DIR "/g", O_RDWR_CREAT_TRUNC, 0644);
+    note_saw("a new file is made, then opened", fd, "1:100:g 1:20:g");
+    u64 from = 0;
+    sys4(SYS_sendfile, g, f, &from, 4);
+    note_saw("sendfile reads one and writes the other", fd, "1:1:f 2:1 1:2:g");
+    u64 to = 0;
+    from = 0;
+    sys6(SYS_copy_file_range, f, (i64)&from, g, (i64)&to, 4, 0);
+    note_saw("so does copy_file_range", fd, "1:1:f 2:1 1:2:g");
+    int pipe[2];
+    sys1(SYS_pipe, pipe);
+    from = 0;
+    sys6(SYS_splice, f, (i64)&from, pipe[1], 0, 4, 0);
+    sys6(SYS_splice, pipe[0], 0, g, 0, 4, 0);
+    note_saw("so does a splice", fd, "1:1:f 2:1 1:2:g");
+    sys1(SYS_close, pipe[0]);
+    sys1(SYS_close, pipe[1]);
+    sys1(SYS_close, g);
+    sys1(SYS_close, f);
+    note_read(fd);
+
+    f = sys2(SYS_open, NOTE_FILE, O_RDWR_CREAT_TRUNC);
+    note_saw("an open that empties the file", fd, "1:20:f 2:20 1:2:f 2:2");
+    sys2(SYS_ftruncate, f, 2);
+    sys2(SYS_truncate, NOTE_FILE, 1);
+    sys4(SYS_fallocate, f, 0, 0, 64);
+    note_read(fd);
+    check("truncate, ftruncate and fallocate change it",
+          has(note_text, len(note_text), "1:2:f 2:2 1:2:f 2:2"), len(note_text));
+    sys1(SYS_close, f);
+    f = sys2(SYS_open, NOTE_FILE, O_PATH_);
+    sys1(SYS_close, f);
+    note_saw("an O_PATH open is not told", fd, "1:8:f 2:8");
+
+    f = sys2(SYS_open, NOTE_DIR, O_DIRECTORY_);
+    static char dents[1024];
+    sys3(SYS_getdents64, f, dents, sizeof(dents));
+    sys1(SYS_close, f);
+    note_saw("a directory listed", fd, "1:40000020 1:40000001 1:40000010");
+    f = sys2(SYS_open, NOTE_DIR "/none", 0);
+    sys1(SYS_unlink, NOTE_DIR "/none");
+    sys2(SYS_mkdir, NOTE_FILE, 0755);
+    note_saw("calls that fail", fd, "");
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_names(void) {
+    note_setup();
+    i64 fd = note_open();
+    note_watch(fd, NOTE_DIR, IN_ALL);
+    note_watch(fd, NOTE_FILE, IN_ALL);
+    sys2(SYS_chmod, NOTE_FILE, 0600);
+    sys3(SYS_chown, NOTE_FILE, sys0(SYS_getuid), -1);
+    note_saw("chmod and chown", fd, "1:4:f 2:4 1:4:f 2:4");
+    i64 by = sys2(SYS_open, NOTE_FILE, 0);
+    note_read(fd);
+    sys2(SYS_fchmod, by, 0640);
+    note_saw("fchmod", fd, "1:4:f 2:4");
+    sys1(SYS_close, by);
+    note_read(fd);
+    struct timespec64 both[2] = {{1000, 0}, {2000, 0}};
+    sys4(SYS_utimensat, AT_FDCWD, NOTE_FILE, both, 0);
+    both[0].nsec = 0x3ffffffe;
+    sys4(SYS_utimensat, AT_FDCWD, NOTE_FILE, both, 0);
+    both[0].nsec = 0;
+    both[1].nsec = 0x3ffffffe;
+    sys4(SYS_utimensat, AT_FDCWD, NOTE_FILE, both, 0);
+    both[0].nsec = 0x3ffffffe;
+    sys4(SYS_utimensat, AT_FDCWD, NOTE_FILE, both, 0);
+    note_saw("both times, one, the other and neither", fd, "1:4:f 2:4 1:2:f 2:2 1:1:f 2:1");
+
+    sys2(SYS_link, NOTE_FILE, NOTE_DIR "/g");
+    note_saw("a second name", fd, "2:4 1:100:g");
+    i64 f = sys2(SYS_open, NOTE_DIR "/g", 0);
+    sys1(SYS_close, f);
+    note_saw("a file opened by its second name", fd, "1:20:g 2:20 1:10:g 2:10");
+    sys1(SYS_unlink, NOTE_DIR "/g");
+    note_saw("one name of two gone", fd, "2:4 1:200:g");
+    sys2(SYS_symlink, "f", NOTE_DIR "/link");
+    sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+    sys3(SYS_mknod, NOTE_DIR "/fifo", 010644, 0);
+    note_saw("a link, a directory and a FIFO made", fd, "1:100:link 1:40000100:sub 1:100:fifo");
+    f = sys2(SYS_open, NOTE_DIR "/link", 0);
+    sys1(SYS_close, f);
+    sys2(SYS_chmod, NOTE_DIR "/sub", 0700);
+    note_saw("a file through a link, and a directory's mode", fd,
+             "1:20:f 2:20 1:10:f 2:10 1:40000004:sub");
+    f = sys2(SYS_open, NOTE_DIR "/fifo", 2);
+    char byte = 0;
+    sys3(SYS_write, f, "x", 1);
+    sys3(SYS_read, f, &byte, 1);
+    sys1(SYS_close, f);
+    note_saw("a FIFO in use: what goes through it is not told", fd, "1:20:fifo 1:8:fifo");
+    sys1(SYS_unlink, NOTE_DIR "/link");
+    sys1(SYS_rmdir, NOTE_DIR "/sub");
+    sys1(SYS_unlink, NOTE_DIR "/fifo");
+    note_saw("they go", fd, "1:200:link 1:40000200:sub 1:200:fifo");
+
+    sys1(SYS_unlink, NOTE_FILE);
+    note_saw("the last name of a watched file gone", fd, "2:4 2:400 2:8000 1:200:f");
+    f = sys3(SYS_open, NOTE_FILE, O_RDWR_CREAT_TRUNC, 0644);
+    sys1(SYS_close, f);
+    note_saw("a new file of its name is not watched", fd, "1:100:f 1:20:f 1:8:f");
+    i64 wd = note_watch(fd, NOTE_FILE, IN_ALL);
+    check("and its watch has a new number", wd == 3, wd);
+
+    f = sys2(SYS_open, NOTE_FILE, 1);
+    note_read(fd);
+    sys1(SYS_unlink, NOTE_FILE);
+    note_saw("a watched file unlinked while it is open", fd, "3:4 1:200:f");
+    sys3(SYS_write, f, "late", 4);
+    note_saw("is still told of", fd, "1:2:f 3:2");
+    sys1(SYS_close, f);
+    note_saw("and ends with its last descriptor", fd, "1:8:f 3:8 3:400 3:8000");
+    sys1(SYS_rmdir, NOTE_DIR);
+    note_saw("a watched directory gone", fd, "1:400 1:8000");
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_moves(void) {
+    note_setup();
+    sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+    i64 fd = note_open();
+    note_watch(fd, NOTE_DIR, IN_ALL);
+    note_watch(fd, NOTE_DIR "/sub", IN_ALL);
+    note_watch(fd, NOTE_FILE, IN_ALL);
+    sys2(SYS_rename, NOTE_FILE, NOTE_DIR "/sub/f");
+    note_saw("a file moved between watched directories", fd, "1:40:f 2:80:f 3:800");
+    check("the two halves of a move share a cookie",
+          note_cookies[0] != 0 && note_cookies[0] == note_cookies[1], note_cookies[0]);
+    u32 first = note_cookies[0];
+    sys2(SYS_chmod, NOTE_DIR "/sub/f", 0600);
+    note_saw("its watch moves with it", fd, "2:4:f 3:4");
+
+    sys2(SYS_rename, NOTE_DIR "/sub", NOTE_DIR "/moved");
+    note_saw("a watched directory moved", fd, "1:40000040:sub 1:40000080:moved 2:800");
+    check("another move has another cookie", note_cookies[0] != first, note_cookies[0]);
+    sys2(SYS_chmod, NOTE_DIR "/moved/f", 0644);
+    i64 f = sys3(SYS_open, NOTE_DIR "/moved/g", O_RDWR_CREAT_TRUNC, 0644);
+    sys1(SYS_close, f);
+    note_saw("it and what is in it are still watched", fd, "2:4:f 3:4 2:100:g 2:20:g 2:8:g");
+    sys2(SYS_rename, NOTE_DIR "/moved/g", NOTE_DIR "/moved/f");
+    note_saw("a watched file replaced", fd, "2:40:g 2:80:f 3:4 3:400 3:8000");
+
+    f = sys3(SYS_open, NOTE_DIR "/g", O_RDWR_CREAT_TRUNC, 0644);
+    sys1(SYS_close, f);
+    note_read(fd);
+    i64 r = sys5(SYS_renameat2, AT_FDCWD, NOTE_DIR "/g", AT_FDCWD, NOTE_DIR "/moved/f", 2);
+    note_read(fd);
+    check("an exchange is two moves", r == 0 && has(note_text, len(note_text),
+          "1:40:g 2:80:f 2:40:f 1:80:g"), r);
+    sys2(SYS_rename, NOTE_DIR "/g", NOTE_DIR "/g");
+    sys2(SYS_rename, NOTE_DIR "/none", NOTE_DIR "/g");
+    note_saw("a move to the same name, or of nothing", fd, "");
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_flags(void) {
+    note_setup();
+    sys2(SYS_symlink, "f", NOTE_DIR "/link");
+    i64 fd = note_open();
+    i64 f = sys2(SYS_open, NOTE_FILE, 0);
+    i64 got[14] = {
+        sys1(SYS_inotify_init1, 1), note_watch(fd, NOTE_FILE, 0),
+        note_watch(fd, NOTE_FILE, IN_MASK_ADD | IN_MASK_CREATE | IN_OPEN), note_watch(f, NOTE_FILE, IN_ALL),
+        note_watch(999, NOTE_FILE, IN_ALL), note_watch(fd, NOTE_DIR "/none", IN_ALL),
+        note_watch(fd, (const char *)8, IN_ALL), note_watch(fd, NOTE_FILE, IN_ALL | IN_ONLYDIR),
+        sys2(SYS_inotify_rm_watch, fd, 1), sys2(SYS_inotify_rm_watch, f, 1),
+        sys2(SYS_inotify_rm_watch, 999, 1), sys3(SYS_write, fd, "x", 1),
+        note_watch(fd, "", IN_ALL), note_watch(fd, NOTE_FILE, 0x1000),
+    };
+    const i64 want[14] = {
+        -EINVAL, -EINVAL, -EINVAL, -EINVAL, -EBADF, -ENOENT, -EFAULT, -ENOTDIR, -EINVAL, -EINVAL,
+        -EBADF, -EBADF, -ENOENT, -EINVAL,
+    };
+    int wrong = first_wrong("inotify", got, want, 14);
+    check("inotify calls refuse what Linux refuses", wrong == 0, wrong);
+    sys1(SYS_close, f);
+
+    i64 wd = note_watch(fd, NOTE_FILE, IN_OPEN);
+    i64 again = note_watch(fd, NOTE_DIR "/link", IN_ATTRIB);
+    sys2(SYS_chmod, NOTE_FILE, 0600);
+    f = sys2(SYS_open, NOTE_FILE, 0);
+    sys1(SYS_close, f);
+    check("one file has one watch, by any name", wd == 1 && again == 1, again);
+    note_saw("a second add replaces the mask", fd, "1:4");
+    again = note_watch(fd, NOTE_FILE, IN_OPEN | IN_MASK_ADD);
+    sys2(SYS_chmod, NOTE_FILE, 0644);
+    f = sys2(SYS_open, NOTE_FILE, 0);
+    sys1(SYS_close, f);
+    note_saw("IN_MASK_ADD adds to it", fd, "1:4 1:20");
+    again = note_watch(fd, NOTE_FILE, IN_OPEN | IN_MASK_CREATE);
+    check("IN_MASK_CREATE refuses a second watch", again == -EEXIST, again);
+    wd = note_watch(fd, NOTE_DIR "/link", IN_ALL | IN_DONT_FOLLOW);
+    sys1(SYS_unlink, NOTE_DIR "/link");
+    check("IN_DONT_FOLLOW watches the link itself", wd == 2, wd);
+    note_saw("until the link goes", fd, "2:4 2:400 2:8000");
+
+    i64 r = sys2(SYS_inotify_rm_watch, fd, 1);
+    sys2(SYS_chmod, NOTE_FILE, 0600);
+    check("inotify_rm_watch", r == 0 && sys2(SYS_inotify_rm_watch, fd, 1) == -EINVAL, r);
+    note_saw("a watch taken away says so", fd, "1:8000");
+
+    note_watch(fd, NOTE_FILE, IN_ATTRIB | IN_ONESHOT);
+    sys2(SYS_chmod, NOTE_FILE, 0644);
+    sys2(SYS_chmod, NOTE_FILE, 0600);
+    note_saw("IN_ONESHOT tells of one event", fd, "3:4 3:8000");
+
+    note_watch(fd, NOTE_DIR, IN_MODIFY | IN_EXCL_UNLINK);
+    f = sys2(SYS_open, NOTE_FILE, 1);
+    sys3(SYS_write, f, "a", 1);
+    sys1(SYS_unlink, NOTE_FILE);
+    sys3(SYS_write, f, "b", 1);
+    sys1(SYS_close, f);
+    note_saw("IN_EXCL_UNLINK ends with the name", fd, "4:2:f");
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_queue(void) {
+    char raw[64];
+    note_setup();
+    i64 fd = note_open();
+    i64 other = note_open();
+    note_watch(fd, NOTE_DIR, IN_ATTRIB);
+    note_watch(other, NOTE_FILE, IN_ATTRIB);
+    i64 r = sys3(SYS_read, fd, raw, sizeof(raw));
+    check("nothing queued is EAGAIN", r == -EAGAIN, r);
+    for (int i = 0; i < 3; i++) {
+        sys2(SYS_chmod, NOTE_FILE, 0600 + i);
+    }
+    sys2(SYS_chmod, NOTE_DIR, 0700);
+    int queued = 0;
+    sys3(SYS_ioctl, fd, FIONREAD, &queued);
+    check("the same event again is one, and FIONREAD counts bytes", queued == 48, queued);
+    struct pollfd64 p = {(int)fd, 5, 0};
+    r = sys3(SYS_poll, &p, 1, 0);
+    check("an inotify with events polls readable", r == 1 && p.revents == 1, p.revents);
+    i64 small = sys3(SYS_read, fd, raw, 16);
+    i64 one = sys3(SYS_read, fd, raw, 47);
+    i64 two = sys3(SYS_read, fd, raw, sizeof(raw));
+    check("a read gives whole events", small == -EINVAL && one == 32 && two == 16, one);
+    r = sys3(SYS_read, fd, 8, 64);
+    check("a read of none to a bad buffer", r == -EAGAIN, r);
+    r = sys3(SYS_poll, &p, 1, 0);
+    check("one without is not", r == 0, r);
+    note_saw("each instance has its own events", other, "1:4");
+
+    i64 wait = sys0(SYS_inotify_init);
+    note_watch(wait, NOTE_DIR, IN_CREATE);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+        sleep_ms(5000);
+        sys1(SYS_exit, 0);
+    }
+    i64 began = now_ms();
+    r = sys3(SYS_read, wait, raw, sizeof(raw));
+    i64 took = now_ms() - began;
+    check("a read waits for an event", r == 32 && ((struct in_event *)raw)->mask == 0x40000100, r);
+    check("and for nothing else", took < 2500, took);
+    sys2(SYS_kill, child, 9);
+    sys4(SYS_wait4, child, 0, 0, 0);
+    p.fd = (int)wait;
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        sys1(SYS_rmdir, NOTE_DIR "/sub");
+        sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+        sys1(SYS_exit, 0);
+    }
+    r = sys3(SYS_poll, &p, 1, 5000);
+    check("so does a poll", r == 1 && p.revents == 1, r);
+    sys4(SYS_wait4, child, 0, 0, 0);
+    i64 ep = sys1(SYS_epoll_create1, 0);
+    epoll_add(ep, 1, wait, EPOLLIN | EPOLLET, 7);
+    u32 ready[3];
+    i64 before = sys4(SYS_epoll_wait, ep, ready, 1, 0);
+    i64 still = sys4(SYS_epoll_wait, ep, ready, 1, 0);
+    sys1(SYS_rmdir, NOTE_DIR "/sub");
+    sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+    sys1(SYS_rmdir, NOTE_DIR "/sub");
+    i64 merged = sys4(SYS_epoll_wait, ep, ready, 1, 0);
+    sys2(SYS_symlink, "f", NOTE_DIR "/link");
+    i64 after = sys4(SYS_epoll_wait, ep, ready, 1, 0);
+    check("an edge-triggered epoll hears each new event",
+          before == 1 && still == 0 && merged == 0 && after == 1, merged * 10 + after);
+    sys1(SYS_close, ep);
+    sys1(SYS_close, wait);
+    sys1(SYS_close, other);
+    sys1(SYS_close, fd);
+
+    i64 n = slurp("/proc/sys/fs/inotify/max_queued_events");
+    int most = 0;
+    for (i64 i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
+        most = most * 10 + buf[i] - '0';
+    }
+    check("the queue's size is in /proc", most > 0, most);
+    check("so are the other two limits", slurp("/proc/sys/fs/inotify/max_user_instances") > 1 &&
+          slurp("/proc/sys/fs/inotify/max_user_watches") > 1, n);
+    fd = note_open();
+    note_watch(fd, NOTE_FILE, IN_ALL);
+    sys2(SYS_fcntl, fd, 1);
+    i64 f = sys2(SYS_open, NOTE_FILE, 2);
+    for (int i = 0; i < most / 2 + 2; i++) {
+        sys4(SYS_pread64, f, raw, 1, 0);
+        sys4(SYS_pwrite64, f, raw, 1, 0);
+    }
+    sys1(SYS_close, f);
+    sys3(SYS_ioctl, fd, FIONREAD, &queued);
+    static struct in_event all[256];
+    struct in_event last = {0, 0, 0, 0};
+    i64 events = 0;
+    while ((r = sys3(SYS_read, fd, all, sizeof(all))) > 0) {
+        events += r / 16;
+        last = all[r / 16 - 1];
+    }
+    check("a full queue ends with IN_Q_OVERFLOW", events == most + 1 && last.wd == -1 &&
+          last.mask == 0x4000 && queued == (most + 1) * 16, events);
+    sys2(SYS_chmod, NOTE_FILE, 0600);
+    note_saw("and takes events again once read", fd, "1:4");
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_descriptor(void) {
+    static char path[32] = "/proc/self/fdinfo/";
+    note_setup();
+    i64 fd = note_open();
+    note_watch(fd, NOTE_FILE, IN_MODIFY | IN_ONESHOT);
+    note_watch(fd, NOTE_DIR, IN_ALL | IN_EXCL_UNLINK | IN_ONLYDIR);
+    path[18] = (char)('0' + fd);
+    i64 n = slurp(path);
+    check("its fdinfo lists the watches", has(buf, n, "inotify wd:1 ino:") && has(buf, n, "inotify wd:2 ino:"), n);
+    check("with their masks", has(buf, n, " mask:80000002 ignored_mask:0 ") && has(buf, n, " mask:4000fff ignored_mask:0 "), n);
+    static char link[18] = "/proc/self/fd/";
+    link[14] = (char)('0' + fd);
+    char name[32] = {0};
+    n = sys3(SYS_readlink, link, name, sizeof(name));
+    check("its name in /proc", n == 18 && has(name, n, "anon_inode:inotify"), n);
+    i64 copy = sys1(SYS_dup, fd);
+    sys1(SYS_close, fd);
+    sys2(SYS_mkdir, NOTE_DIR "/sub", 0755);
+    note_saw("a dup keeps the instance", copy, "2:40000100:sub");
+    sys1(SYS_close, copy);
+    i64 first = -1;
+    i64 made = 0;
+    static i64 held[256];
+    for (; made < 256; made++) {
+        held[made] = note_open();
+        if (held[made] < 0) {
+            first = held[made];
+            break;
+        }
+    }
+    check("instances run out with EMFILE", made >= 64 && first == -EMFILE, made);
+    for (i64 i = 0; i < made; i++) {
+        sys1(SYS_close, held[i]);
+    }
+    fd = note_open();
+    check("and closing them gives them back", fd >= 0, fd);
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify_exec(void) {
+    note_setup();
+    i64 self = sys2(SYS_open, "/proc/self/exe", 0);
+    copy_file_to(self, NOTE_DIR "/g");
+    sys1(SYS_close, self);
+    i64 fd = note_open();
+    note_watch(fd, NOTE_DIR, IN_ALL);
+    int status = run_mode(NOTE_DIR "/g", "exec-check");
+    note_saw("a program run", fd, "1:20:g 1:1:g 1:10:g");
+    check("which ran", status != 99, status);
+    sys1(SYS_close, fd);
+    note_clean();
+}
+
+static void test_notify(void) {
+    test_notify_exec();
+    test_notify_io();
+    test_notify_names();
+    test_notify_moves();
+    test_notify_flags();
+    test_notify_queue();
+    test_notify_descriptor();
+}
+
 /* Root lowers a System V IPC limit under /proc/sys/kernel, and the calls
    are held to it. Each is put back to what it read at the start. */
 static void test_ipc_limits(void) {
@@ -12755,6 +13388,8 @@ int main(void) {
     test_no_exec();
     test_file_arguments();
     test_sysv_ipc();
+    test_moved_dir();
+    test_notify();
     return tally("");
 }
 
@@ -12848,6 +13483,14 @@ void start_c(u64 *sp) {
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "sysv-ipc")) {
         test_sysv_ipc();
         sys1(SYS_exit, tally("sysv-ipc "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "moved-dir")) {
+        test_moved_dir();
+        sys1(SYS_exit, tally("moved-dir "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "inotify")) {
+        test_notify();
+        sys1(SYS_exit, tally("inotify "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "ipc-limits")) {
         test_ipc_limits();
