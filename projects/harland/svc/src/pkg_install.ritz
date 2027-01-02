@@ -6,9 +6,11 @@
 # checks each index against the running system's keys and files and against
 # the installed record as the packages before it leave it, clones the system,
 # writes each file into the clone once its hash holds, and records the
-# packages there. What runs is never written. On any failure the clone is
-# discarded, so the packages are installed whole or not at all. Booting the
-# clone is a separate act, the caller's (ritzlib.dataset's confirm).
+# packages there. A file of the system's own that a package replaces is kept
+# in the clone, below REPLACED_DIR, for the uninstall to put back. What runs
+# is never written. On any failure the clone is discarded, so the packages
+# are installed whole or not at all. Booting the clone is a separate act, the
+# caller's (ritzlib.dataset's confirm).
 #
 # The system is behind SystemTree: harland_system.ritz is the one this runs
 # on, and in test/ it is the kernel's own datasets on a RAM disk.
@@ -33,7 +35,17 @@ import svc_trust {
 
 pub const INDEX_NAME: StrView = "index.signed"
 pub const FILES_DIR: StrView = "files"
+# Where a clone keeps the system's own files that packages replaced, each at
+# its path below. It is none of the directories a running system shows.
+const REPLACED_DIR: StrView = "/replaced"
 const READ_PIECE: i64 = 16384
+
+# Where a clone keeps the system's own file that a package has replaced at
+# `path`.
+pub fn kept_path(path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{REPLACED_DIR}{path}")
+    out
 
 # Why a package was not installed.
 pub enum InstallError
@@ -51,6 +63,8 @@ pub enum InstallError
     Clone(Errno)                        # the system could not be cloned
     NoFile(String, ConfineError)        # the path of a file the package can't give
     HashMismatch(String)                # the path of a file that is not the one signed
+    SetAside(String, Errno)             # the path of a file of the system's own that
+                                        # could not be kept
     Write(String, Errno)                # the path that could not be written in the clone
 
 impl InstallError
@@ -72,6 +86,7 @@ impl InstallError
             Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
             NoFile(p, e) => format_into(@&out, "{p.as_view()}: {e.describe().as_view()}")
             HashMismatch(p) => format_into(@&out, "{p.as_view()} is not the file signed")
+            SetAside(p, e) => format_into(@&out, "{p.as_view()} was not set aside ({e.name()})")
             Write(p, e) => format_into(@&out, "{p.as_view()} was not written ({e.name()})")
         out
 
@@ -89,7 +104,7 @@ impl Refusal
 
 # What an install did with a package.
 pub enum Change
-    Installed
+    Installed(Vec<String>)              # over these files of the system's own, which are kept
     Unchanged                           # that release was installed already, every file intact
 
 pub struct PackageOutcome
@@ -131,6 +146,10 @@ pub trait SystemTree
     # Remove the file at `path` from the clone, a link itself and not its
     # target; NoEnt when there is none.
     fn remove(self: @&Self, path: StrView) -> Result<(), Errno>
+    # Move the file at `from` in the clone, a link itself and not its target,
+    # to `to`, with its directories, in place of a file there; NoEnt when
+    # there is none, IsDir for a directory.
+    fn rename(self: @&Self, from: StrView, to: StrView) -> Result<(), Errno>
     # Remove the clone.
     fn discard(self: @&Self) -> Result<(), Errno>
 
@@ -287,7 +306,7 @@ fn has_package(outcomes: @Vec<PackageOutcome>, name: StrView) -> bool
 
 fn changes(outcome: @PackageOutcome) -> bool
     match outcome.change
-        Installed => true
+        Installed(_) => true
         Unchanged => false
 
 # The clone's name, or None when no package changes anything.
@@ -316,9 +335,14 @@ fn admit<S: SystemTree>(
     if is_intact<S>(sys, index, @signed.cert.root_key, record)?
         return Ok(Change.Unchanged)
     check_newer(index, record, downgrade)?
-    check_recorded<S>(sys, index, record, downgrade)?
-    match record.record(index, @signed.cert)
-        Ok(_) => Ok(Change.Installed)
+    let replaced: Vec<String> = unrecorded_files<S>(sys, index, record)?
+    match downgrade
+        Refused =>
+            if not replaced.is_empty()
+                return Err(InstallError.Unrecorded(replaced[0].clone()))
+        Approved => pass
+    match record.record(index, @signed.cert, @replaced)
+        Ok(_) => Ok(Change.Installed(replaced))
         Err(e) => Err(InstallError.NextRecord(e))
 
 # Whether the running system has this very release: its sequence, the root
@@ -373,24 +397,21 @@ fn check_newer(
             Ok(())
         Approved => Ok(())
 
-# Ok when each file the package would replace is recorded as its own, or
-# `downgrade` lets it replace one with no record.
-fn check_recorded<S: SystemTree>(
-    sys: @&S, index: @PackageIndex, record: @Installed, downgrade: Downgrade,
-) -> Result<(), InstallError>
+# The files of `index` that are on `sys` and in no package's record.
+pub fn unrecorded_files<S: SystemTree>(
+    sys: @&S, index: @PackageIndex, record: @Installed,
+) -> Result<Vec<String>, InstallError>
     let fresh: Vec<String> = match record.new_files(index)
         Ok(paths) => paths
         Err(e) => return Err(InstallError.NextRecord(e))
-    match downgrade
-        Approved => return Ok(())
-        Refused => pass
+    var found: Vec<String> = vec_new<String>()
     for i in 0..fresh.len()
         match sys.holds(fresh[i].as_view())
             Ok(there) =>
                 if there
-                    return Err(InstallError.Unrecorded(fresh[i].clone()))
+                    found.push(fresh[i].clone())
             Err(e) => return Err(InstallError.Lookup(fresh[i].clone(), e))
-    Ok(())
+    Ok(found)
 
 # Write the files of each package that changes something into the staged
 # clone, then the record.
@@ -398,14 +419,26 @@ fn fill_clone<S: SystemTree>(
     sys: @&S, packages: [PackageDir], outcomes: @Vec<PackageOutcome>, record: StrView,
 ) -> Result<(), Refusal>
     for i in 0..outcomes.len()
-        if not changes(@outcomes[i])
-            continue
+        let replaced: @Vec<String> = match @outcomes[i].change
+            Installed(paths) => @paths
+            Unchanged => continue
+        match set_aside<S>(sys, replaced)
+            Ok(_) => pass
+            Err(why) => return Err(Refusal.Package(i, why))
         match copy_files_in<S>(sys, @packages[i], @outcomes[i].index)
             Ok(_) => pass
             Err(why) => return Err(Refusal.Package(i, why))
     match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
         Ok(_) => Ok(())
         Err(e) => Err(Refusal.System(InstallError.Write(string_from(INSTALLED_PATH), e)))
+
+fn set_aside<S: SystemTree>(sys: @&S, paths: @Vec<String>) -> Result<(), InstallError>
+    for i in 0..paths.len()
+        let path: StrView = paths[i].as_view()
+        match sys.rename(path, kept_path(path).as_view())
+            Ok(_) => pass
+            Err(e) => return Err(InstallError.SetAside(paths[i].clone(), e))
+    Ok(())
 
 fn copy_files_in<S: SystemTree>(
     sys: @&S, package: @PackageDir, index: @PackageIndex,

@@ -7,6 +7,7 @@
 #     sequence = 1742
 #     root = "<the root key it was installed under, 64 lowercase hex digits>"
 #     files = ["/bin/authd", "/etc/services/authd.toml"]
+#     replaced = ["/bin/authd"]
 #
 #     [[root]]
 #     key = "<the root key, 64 lowercase hex digits>"
@@ -25,6 +26,11 @@
 #
 # A package's root key says who signed it, so that an update from a channel
 # leaves a local build alone.
+#
+# `replaced` is which of the files the system had of its own, in no package's
+# record, when the package first installed them: an uninstall puts those back
+# (src/pkg_uninstall.ritz). A record without it does not say, and its package
+# stays installed.
 #
 # An uninstalled package keeps its entry, with no files: its sequence still
 # refuses an older release.
@@ -49,6 +55,8 @@ pub const INSTALLED_PATH: StrView = "/etc/packages/installed.toml"
 # The longest record that is written or read: tens of thousands of files.
 pub const MAX_INSTALLED_BYTES: i64 = 4194304
 
+# The keys every package has; `replaced` is one more.
+const PACKAGE_KEYS: i64 = 5
 const MAX_SEQUENCE: u64 = 0x7fffffffffffffff
 
 # Why a record does not read, or can't be made.
@@ -82,17 +90,55 @@ struct InstalledPackage
     sequence: i64
     root_key: [32]u8            # of the root its release was signed under
     files: Vec<String>          # the paths of every file it ever installed
+    replaced: Option<Vec<String>>   # those the system had of its own; None when not known
 
 impl InstalledPackage
     # False once it was uninstalled: its entry stays, with no files.
     fn is_installed(self: @InstalledPackage) -> bool
         not self.files.is_empty()
 
+    # What uninstalling it does to its files; None when what it replaced is
+    # not known.
+    fn uninstalled(self: @InstalledPackage) -> Option<Uninstalled>
+        let replaced: @Vec<String> = match @self.replaced
+            Some(paths) => @paths
+            None => return None
+        let own: HashMap<StrView, bool> = path_set(replaced)
+        var removed: Vec<String> = vec_new<String>()
+        var restored: Vec<String> = vec_new<String>()
+        for i in 0..self.files.len()
+            if own.contains(self.files[i].as_view())
+                restored.push(self.files[i].clone())
+            else
+                removed.push(self.files[i].clone())
+        Some(Uninstalled {
+            version: self.version.clone(), sequence: self.sequence, removed: removed,
+            restored: restored,
+        })
+
+fn path_set(paths: @Vec<String>) -> HashMap<StrView, bool>
+    var found: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..paths.len()
+        found.insert(paths[i].as_view(), true)
+    found
+
+fn paths_copied(paths: @Vec<String>) -> Vec<String>
+    var copies: Vec<String> = vec_new<String>()
+    for i in 0..paths.len()
+        copies.push(paths[i].clone())
+    copies
+
 # A package whose files the record gave up.
 pub struct Uninstalled
     version: String
     sequence: i64
-    files: Vec<String>
+    removed: Vec<String>        # the files the package added
+    restored: Vec<String>       # the files it replaced, which the system has its own of
+
+# Why the record does not give a package's files up.
+pub enum ForgetError
+    NotInstalled                # it has no files of that package
+    Untold                      # it does not say which of them the system had of its own
 
 # The highest cert sequence a root key's packages were installed under.
 struct CertFloor
@@ -125,34 +171,54 @@ pub fn parse_installed(text: StrView) -> Result<Installed, InstalledError>
 fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
     let tables: [TomlValue] = items_of(value, "package")?
     for i in 0..tables.len
-        if tables[i].table_len() != 5
+        let optional: i64 = if tables[i].get_field("replaced").is_some() then 1 else 0
+        if tables[i].table_len() != PACKAGE_KEYS + optional
             return Err(InstalledError.Malformed("package"))
         let name: StrView = text_field(@tables[i], "name")?
         if not is_package_name(name) or out.package(name).is_some()
             return Err(InstalledError.Malformed("name"))
+        let files: Vec<String> = paths_field(@tables[i], "files")?
+        let replaced: Option<Vec<String>> = replaced_field(@tables[i], @files)?
         out.packages.push(InstalledPackage {
             name: string_from(name),
             version: string_from(text_field(@tables[i], "version")?),
             sequence: sequence_field(@tables[i], "sequence")?,
             root_key: key_field(@tables[i], "root")?,
-            files: files_field(@tables[i])?,
+            files: files,
+            replaced: replaced,
         })
     if out.owners().len() != out.file_count()
         return Err(InstalledError.Malformed("files"))
     Ok(())
 
-fn files_field(table: @TomlValue) -> Result<Vec<String>, InstalledError>
-    let value: @TomlValue = match table.get_field("files")
+# The `replaced` of a package that has `files`; None when it gives none. One
+# with no files has replaced nothing.
+fn replaced_field(
+    table: @TomlValue, files: @Vec<String>,
+) -> Result<Option<Vec<String>>, InstalledError>
+    if table.get_field("replaced").is_none()
+        return Ok(if files.is_empty() then Some(vec_new<String>()) else None)
+    let replaced: Vec<String> = paths_field(table, "replaced")?
+    if path_set(@replaced).len() != replaced.len()
+        return Err(InstalledError.Malformed("replaced"))
+    let installed: HashMap<StrView, bool> = path_set(files)
+    for i in 0..replaced.len()
+        if not installed.contains(replaced[i].as_view())
+            return Err(InstalledError.Malformed("replaced"))
+    Ok(Some(replaced))
+
+fn paths_field(table: @TomlValue, key: StrView) -> Result<Vec<String>, InstalledError>
+    let value: @TomlValue = match table.get_field(key)
         Some(v) => v
-        None => return Err(InstalledError.Malformed("files"))
-    let paths: [TomlValue] = items_of(value, "files")?
+        None => return Err(InstalledError.Malformed(key))
+    let paths: [TomlValue] = items_of(value, key)?
     var files: Vec<String> = vec_new<String>()
     for i in 0..paths.len
         let path: StrView = match paths[i].get_string()
             Some(text) => text
-            None => return Err(InstalledError.Malformed("files"))
+            None => return Err(InstalledError.Malformed(key))
         if check_path(path).is_err()
-            return Err(InstalledError.Malformed("files"))
+            return Err(InstalledError.Malformed(key))
         files.push(string_from(path))
     Ok(files)
 
@@ -190,6 +256,12 @@ fn sequence_field(table: @TomlValue, key: StrView) -> Result<i64, InstalledError
                 Some(n) => if n >= 0 then Ok(n) else Err(InstalledError.Malformed(key))
                 None => Err(InstalledError.Malformed(key))
         None => Err(InstalledError.Malformed(key))
+
+fn path_list(paths: @Vec<String>) -> TomlValue
+    var items: Vec<TomlValue> = vec_new<TomlValue>()
+    for i in 0..paths.len()
+        items.push(TomlValue.Text(paths[i].clone()))
+    TomlValue.Array(items)
 
 impl Installed
     # The sequence of the installed package `name`, or None.
@@ -313,11 +385,11 @@ impl Installed
                     self.floors[i].sequence = sequence
             None => self.floors.push(CertFloor { root_key: *root_key, sequence: sequence })
 
-    # Record that `index`, signed under `cert`, is installed. A root's cert
-    # sequence never falls, whatever is installed. On Err the record is as it
-    # was.
+    # Record that `index`, signed under `cert`, is installed, and that of its
+    # new_files the system had `replaced` of its own. A root's cert sequence
+    # never falls, whatever is installed. On Err the record is as it was.
     pub fn record(
-        self: @&Installed, index: @PackageIndex, cert: @ReleaseCert,
+        self: @&Installed, index: @PackageIndex, cert: @ReleaseCert, replaced: @Vec<String>,
     ) -> Result<(), InstalledError>
         if cert.sequence > MAX_SEQUENCE
             return Err(InstalledError.CertSequence(cert.sequence))
@@ -331,22 +403,32 @@ impl Installed
                 self.packages[i].root_key = cert.root_key
                 for j in 0..fresh.len()
                     self.packages[i].files.push(fresh[j].clone())
+                match @&self.packages[i].replaced
+                    Some(known) =>
+                        for j in 0..replaced.len()
+                            known.push(replaced[j].clone())
+                    None => pass
             None => self.packages.push(InstalledPackage {
                 name: index.name.clone(), version: index.version.clone(),
                 sequence: index.sequence, root_key: cert.root_key, files: fresh,
+                replaced: Some(paths_copied(replaced)),
             })
         Ok(())
 
     # Take the files of the package `name` out of the record: what it was.
-    # Its entry stays, with its sequence. None when it has no files here.
-    pub fn forget_files(self: @&Installed, name: StrView) -> Option<Uninstalled>
-        let i: i64 = self.package_index(name)?
+    # Its entry stays, with its sequence. On Err the record is as it was.
+    pub fn forget_files(self: @&Installed, name: StrView) -> Result<Uninstalled, ForgetError>
+        let i: i64 = match self.package_index(name)
+            Some(at) => at
+            None => return Err(ForgetError.NotInstalled)
         if not self.packages[i].is_installed()
-            return None
-        Some(Uninstalled {
-            version: self.packages[i].version.clone(), sequence: self.packages[i].sequence,
-            files: self.packages[i].files.take(),
-        })
+            return Err(ForgetError.NotInstalled)
+        let gone: Uninstalled = match self.packages[i].uninstalled()
+            Some(known) => known
+            None => return Err(ForgetError.Untold)
+        self.packages[i].files.clear()
+        self.packages[i].replaced = Some(vec_new<String>())
+        Ok(gone)
 
     # The text parse_installed reads back to this record. TooLarge for one
     # that no later boot would read.
@@ -359,10 +441,10 @@ impl Installed
             fields.push(toml_entry("sequence", TomlValue.Integer(self.packages[i].sequence)))
             let root: String = hex_encode(@self.packages[i].root_key)
             fields.push(toml_entry("root", TomlValue.Text(root)))
-            var files: Vec<TomlValue> = vec_new<TomlValue>()
-            for j in 0..self.packages[i].files.len()
-                files.push(TomlValue.Text(self.packages[i].files[j].clone()))
-            fields.push(toml_entry("files", TomlValue.Array(files)))
+            fields.push(toml_entry("files", path_list(@self.packages[i].files)))
+            match @self.packages[i].replaced
+                Some(paths) => fields.push(toml_entry("replaced", path_list(@paths)))
+                None => pass
             packages.push(TomlValue.Table(fields))
         var roots: Vec<TomlValue> = vec_new<TomlValue>()
         for i in 0..self.floors.len()
