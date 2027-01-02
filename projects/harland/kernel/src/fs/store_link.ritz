@@ -6,7 +6,9 @@
 # writes it through the physmap and maps it nowhere. The service gets the
 # only handle, by an ATTACH record on its inbox whose grant word is the
 # caller's pid, and the kernel writes the caller's authority onto the
-# object's authority page before that record is posted.
+# object's authority page before that record is posted, and again whenever
+# the caller's table gains or loses a NAMESPACE capability
+# (store_link_authority_changed).
 #
 # A call parks the caller (fs/link_rows.ritz LinkWait) until the
 # service's ShmNotify on the exchange, which finds no other holder and
@@ -30,12 +32,16 @@ import mm.shm {
     SHM_STORE_LINKS, shm_create_contiguous, shm_kernel_release, shm_page, shm_storage_count,
 }
 import cap.types {
-    CapHandle, CAP_TYPE_NAMESPACE, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    CapHandle, CapInfo, CAP_TYPE_NAMESPACE, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
     cap_handle_is_valid, cap_handle_pack,
 }
-import cap.table { CapTable, CAP_TABLE_SIZE, cap_table_get, cap_kernel_grant, cap_kernel_take_back }
+import cap.table {
+    CapTable, CAP_TABLE_SIZE, cap_kernel_grant, cap_kernel_take_back, cap_table_entry,
+    cap_table_get,
+}
 import cap.namespace { ns_root_path }
 import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_at, proc_current_slot, proc_note_bsp_rows_of }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { EVENT_ATTACH, EVENT_PEER_CLOSE }
 import storage_abi.exchange { AuthPage, STORE_AUTH_CAPS, STORE_AUTH_OFF, STORE_EXCHANGE_SIZE }
@@ -57,6 +63,20 @@ pub type LinkEnd = ProxyEnd<LinkWait>
 # Each slot's end of its exchange; good while fs/link_rows.ritz holds a
 # live row for the slot.
 var g_ends: [MAX_PROCS]LinkEnd
+
+# The authority page of each live row's exchange, through the physmap.
+var g_pages: [MAX_PROCS]*AuthPage
+
+# Held to write a live row's authority page, and to end a row, whose page
+# another CPU may be writing. A leaf: nothing is taken or waited for under it.
+var g_authority: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0],
+}
+
+# Whether the page lock saves and clears IF (the kernel: on; a hosted test:
+# off).
+pub fn store_link_irqsave(on: bool)
+    spin_set_irqsave(@g_authority, on)
 
 # The calling process's exchange with the service `served` names, made
 # now if it has none, or if the one it has was with a service that left.
@@ -155,14 +175,21 @@ fn link_publish(
     defer irq_restore(was)
     let pid: u32 = proc_at(slot).pid as u32
     let base: u64 = phys_to_virt(shm_page(object, 0))
-    write_authority(base, pid, mount)
+    let page: @&AuthPage = @&*((base + STORE_AUTH_OFF) as *AuthPage)
+    write_authority(page, pid, mount)
     if not waitset_inbox_post_grant(service as u64, cap_handle_pack(h), EVENT_ATTACH, pid)
         return Err(StoreLinkError.Crowded)
     let wait = LinkWait { slot: slot, object: object, pid: pid as u64, service: service as u64 }
     g_ends[slot] = ProxyEnd.new(StoreClient.new(store_region(base)), wait)
-    link_row_add(slot, service, pid, object)
+    store_link_add(slot, service, pid, object, page)
     link_row_confirm(slot, served_table().mount_of(service).is_some())
     Ok(())
+
+# Slot `slot`'s row: process `pid`'s exchange `object` with `service`, whose
+# authority page is `page`. The page stays until the row ends.
+pub fn store_link_add(slot: i32, service: u32, pid: u32, object: u64, page: @&AuthPage)
+    g_pages[slot] = page
+    link_row_add(slot, service, pid, object)
 
 # IF saved, then cleared: whether it was set.
 fn irq_save() -> bool
@@ -175,46 +202,68 @@ fn irq_restore(was: bool)
     if was
         enable_interrupts()
 
-# The caller's NAMESPACE capabilities that meet `mount`, onto the
-# authority page of the exchange at `base`.
-fn write_authority(base: u64, pid: u32, mount: StrView)
+# Process `pid`'s NAMESPACE capabilities that meet `mount`, onto its
+# authority page `page`.
+fn write_authority(page: @&AuthPage, pid: u32, mount: StrView)
     var grants: [STORE_AUTH_CAPS]NsGrant
     var n: i64 = 0
     let table: *CapTable = cap_table_get(pid)
     if table != null
         for i in 0..CAP_TABLE_SIZE as i64
-            let e = table.entries[i]
-            if e.cap_type == CAP_TYPE_NAMESPACE and n < STORE_AUTH_CAPS as i64
-                match ns_root_path(e.object_id)
-                    Some(root) =>
-                        grants[n] = NsGrant { rights: e.rights, root: root }
+            match ns_grant_at(@*table, i)
+                Some(grant) =>
+                    if n < STORE_AUTH_CAPS as i64
+                        grants[n] = grant
                         n += 1
-                    None => pass
+                None => pass
     let all: [NsGrant] = @grants
-    let page: @&AuthPage = @&*((base + STORE_AUTH_OFF) as *AuthPage)
     auth_publish(page, 0, mount, all[0..n])
 
-# Process `pid`'s capabilities changed (NsNarrow, CapRevoke, CapClose):
-# each exchange it has is given its authority again, so the next request
-# is judged by what it holds now. Its own CPU calls this for its own pid,
-# so its row is not being made under it.
+# Entry `i` of `table` as the service is told of it: None unless it is a
+# NAMESPACE capability whose root is still there.
+fn ns_grant_at(table: @CapTable, i: i64) -> Option<NsGrant>
+    let e: CapInfo = cap_table_entry(table, i)?
+    if e.cap_type != CAP_TYPE_NAMESPACE
+        return None
+    let root: StrView = ns_root_path(e.object_id)?
+    Some(NsGrant { rights: e.rights, root: root })
+
+# Process `pid`'s NAMESPACE capabilities changed, by its own call on its own
+# CPU or by another process's on the BSP: each exchange it has is given its
+# authority again, so the next request is judged by what it holds now.
 pub fn store_link_authority_changed(pid: u32)
     for slot in 0..MAX_PROCS
-        match link_row_at(slot)
-            Some(row) =>
-                if row.pid == pid
-                    reauthorize(@row)
-            None => pass
+        if row_of(slot, pid).is_some()
+            reauthorize(slot, pid)
 
-fn reauthorize(row: @LinkRow)
-    match served_table().mount_of(row.service)
-        Some(mount) => write_authority(phys_to_virt(shm_page(row.object, 0)), row.pid, mount)
+# Slot `slot`'s row when it is process `pid`'s.
+fn row_of(slot: i32, pid: u32) -> Option<LinkRow>
+    let row: LinkRow = link_row_at(slot)?
+    if row.pid == pid then Some(row) else None
+
+# The mount slot `slot`'s exchange is with, when it is process `pid`'s and
+# its service has not left.
+fn mount_with(slot: i32, pid: u32) -> Option<StrView>
+    let row: LinkRow = row_of(slot, pid)?
+    served_table().mount_of(row.service)
+
+# Slot `slot`'s page written again, if it is still process `pid`'s. The
+# table is read under the lock: whoever writes last has seen every change
+# made before.
+fn reauthorize(slot: i32, pid: u32)
+    let g: SpinGuard = spin_lock(@g_authority)
+    match mount_with(slot, pid)
+        Some(mount) => write_authority(@&*g_pages[slot], pid, mount)
         None => pass
+    spin_unlock(@g_authority, g)
 
 # The process in `slot` exits: its exchange closes, the service gets
 # PEER_CLOSE and lets its handles go, and the pages go once it unmaps.
 pub fn store_link_process_end(slot: i32)
-    match link_row_end(slot)
+    let g: SpinGuard = spin_lock(@g_authority)
+    let ended: Option<LinkRow> = link_row_end(slot)
+    spin_unlock(@g_authority, g)
+    match ended
         Some(row) => shm_kernel_release(row.object, row.pid as u64, EVENT_PEER_CLOSE)
         None => pass
 

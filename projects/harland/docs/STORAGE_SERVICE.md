@@ -604,9 +604,11 @@ call or `ServiceConnect("storage")` (#7021), as `NetAttach` makes netd's:
   the caller's NAMESPACE capabilities (subtree and rights; a login has
   sixteen) and its grant word. The service checks every lookup against it,
   on the path as resolved, which is where SYSTEM.md section 2 puts the check
-  today. `NsNarrow` and `CapRevoke` rewrite the page under a sequence
-  counter, so a revoked right is gone at the next request, not the next
-  connect. Before the kernel maps the ring into its process it sets
+  today. The page is rewritten under a sequence counter whenever the
+  caller's table gains or loses a NAMESPACE capability, by its own call or
+  another process's (a grant, the revoke of what it holds a copy of, the
+  granter's exit), so a revoked right is gone at the next request, not the
+  next connect. Before the kernel maps the ring into its process it sets
   `STORE_GRANT_OWN_RING` in the grant word. `Share` names another process by
   pid, which is then the client's word and not the kernel's, so the service
   refuses it there, by a read of the page made after it took the request;

@@ -13,8 +13,8 @@
 # the same way (cap_revoke_serve). A process that left the CPU before the
 # request was served is not written there: the reply says it moved, and the
 # sender asks the CPU it is on now. What a drop changes beyond the table (a
-# channel's reference, the last-handle hook) is the BSP's, which runs it
-# (after_drop).
+# channel's reference, the authority a storage service was told of, the
+# last-handle hook) is the BSP's, which runs it (after_drop).
 #
 # A revoke orders itself against a copy of what it revokes by SMP_USER.md §2
 # "A revoke against a copy": the source dropped first (revoke_copies' caller),
@@ -166,8 +166,10 @@ fn table_of_serial(serial: u64) -> Option<*CapTable>
 # ============================================================================
 
 # Take the tables' memory from the heap, unless some is installed, and mark
-# every slot free. With no memory every cap_table_alloc is null.
-pub fn cap_table_init()
+# every slot free. With no memory every cap_table_alloc is null. `changed` is
+# told of every NAMESPACE capability from the first (cap_watch_authority).
+pub fn cap_table_init(changed: AuthorityChanged)
+    cap_watch_authority(changed)
     klog("Initializing capability tables... ")
     if cap_tables == null
         cap_tables = kalloc_for(cap_table_storage_bytes(), HeapUse.Tables) as *CapTable
@@ -622,6 +624,8 @@ fn insert_copy(
     # for the object holds it
     if is_invalid(h) and cap_type == CAP_TYPE_SHM and not had_latch
         shm_latch_drop(object_id, pid as u64)
+    if not is_invalid(h)
+        tell_authority(pid, cap_type)
     h
 
 # The entry written into `table` by the CPU its process is on: here, or a
@@ -661,6 +665,24 @@ pub fn cap_table_lookup(table: *CapTable, handle: CapHandle) -> *CapEntry
         return 0 as *CapEntry
 
     return entry
+
+# Entry `i` of `table`, from any CPU: None when it is free, or when its
+# owner freed or reused it during the read, which would pair one
+# capability's type with another's object. The caller keeps the table.
+pub fn cap_table_entry(table: @CapTable, i: i64) -> Option<CapInfo>
+    if not (0 <= i < CAP_TABLE_SIZE as i64)
+        return None
+    let entry: *CapEntry = @table.entries[i]
+    let head: Head = head_of(entry)
+    if head.cap_type == CAP_TYPE_NONE
+        return None
+    compiler_barrier()
+    let info = CapInfo {
+        cap_type: head.cap_type, _padding: [0, 0, 0], rights: entry.rights,
+        object_id: entry.object_id,
+    }
+    compiler_barrier()
+    if head_of(entry).live_as(head.generation) then Some(info) else None
 
 # Whether `table` has `entries` free entries. It holds only while nothing
 # else writes the table: for its own process, on its own CPU.
@@ -1580,13 +1602,36 @@ fn take_where_on(held: EntryRef) -> Option<Taken>
             RemoteDrop.NotHeld => return None
             RemoteDrop.Moved => chase.moved()
 
+# Told that process `pid`'s table has gained a NAMESPACE capability or lost
+# one: by the process's own call, a grant or a revoke of another's, or the
+# exit of who granted it.
+pub type AuthorityChanged = fn(u32)
+
+var g_authority_changed: Option<AuthorityChanged> = None
+
+# `changed` keeps a copy of processes' NAMESPACE authority, and brings it up
+# to date before the call that changed the table is over. It runs on the CPU
+# that call is on.
+pub fn cap_watch_authority(changed: AuthorityChanged)
+    g_authority_changed = Some(changed)
+
+# Process `pid`'s table gained or lost a capability of `cap_type`.
+fn tell_authority(pid: u32, cap_type: u8)
+    if cap_type != CAP_TYPE_NAMESPACE
+        return
+    match g_authority_changed
+        Some(changed) => changed(pid)
+        None => pass
+
 # What follows process `pid`'s drop of `taken`, on the BSP, which owns
 # every row it touches: the entry's reference on a channel endpoint (the
-# last closes it) and the last-handle hook.
+# last closes it), the watcher of NAMESPACE authority and the last-handle
+# hook.
 fn after_drop(pid: u32, taken: Taken)
     require_bsp("a capability drop's follow-up")
     if taken.cap_type == CAP_TYPE_CHANNEL and taken.object_id != 0
         unref_endpoint(taken.object_id)
+    tell_authority(pid, taken.cap_type)
     if cap_type_is_kernel_granted(taken.cap_type) and taken.last
         cap_last_handle_dropped(pid, taken.cap_type, taken.object_id, taken.last_holder)
 
