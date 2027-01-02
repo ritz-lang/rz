@@ -97,6 +97,8 @@ fn test_start_reset_sets_only_the_reset_bit() -> i32
 - A value with a wire or register encoding is an `enum E: u8` (or wider)
   read through `E.from`, not an integer compared with constants.
 - A linker symbol is `extern var name: u8`, addressed with `@name`.
+- A fn or `var` that `asm`, a linker script or an `extern` names carries
+  `[[export]]`: its bare name is its link symbol (§17.9).
 - A layout another component depends on has a test that checks `sizeof` and
   the field offsets.
 

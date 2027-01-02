@@ -295,11 +295,13 @@ ATTRS = {
     # LANGUAGE_SPEC §17.8: a call's result may not be
     # discarded (emitter_llvmlite.py _reject_discarded_must_use).
     "must_use": (False, ("fn",)),
+    # LANGUAGE_SPEC §17.9: the bare name is the link symbol.
+    "export": (False, ("fn", "var")),
 }
 
 # A free fn's attributes a method refuses: the test tables list free fns
-# (§17.1), and a method's ABI is the compiler's.
-METHOD_REFUSED_ATTRS = ("test", "bench", "fuzz", "naked", "callconv")
+# (§17.1), and a method's ABI and symbol are the compiler's.
+METHOD_REFUSED_ATTRS = ("test", "bench", "fuzz", "naked", "callconv", "export")
 
 # `[[callconv = "<name>"]]` values. "c" is the default, written out.
 CALLCONVS = ("c", "win64")
@@ -307,6 +309,8 @@ CALLCONVS = ("c", "win64")
 # The tail of every "can't be `= extern`" diagnostic. ritz1
 # prints the same words (ritz1/src/ast_helpers.ritz decl_refused).
 DECL_REFUSED = "cannot be declaration-only (= extern)"
+# Likewise of every "can't be exported" one (ast_helpers.ritz export_refused).
+EXPORT_REFUSED = "cannot be [[export]]"
 
 # LARB R46a (spec §2.2): inside ( [ { there is no layout, so no
 # block can open there.  ritz1 prints the same words.
@@ -2829,6 +2833,14 @@ class Parser:
             self._advance()
             ret_type = self.parse_type()
 
+        if any(a.name == "export" for a in attrs):
+            if type_params:
+                raise ParseError(f"generic fn '{name_tok.value}' {EXPORT_REFUSED}: "
+                                 f"each instance is its own symbol", span)
+            if is_async:
+                raise ParseError(f"async fn '{name_tok.value}' {EXPORT_REFUSED}: "
+                                 f"only Ritz can drive its future", span)
+
         if self._at(TokenType.EQ) and self._peek_at(1, TokenType.EXTERN):
             # Declaration only (LANGUAGE_SPEC §5.3).
             self._advance()
@@ -3162,8 +3174,8 @@ class Parser:
         _infer_length(const_type, value)
         return rast.ConstDef(span, name, const_type, value, is_pub=is_pub, attrs=attrs or [])
 
-    def parse_var_def(self, is_pub: bool = False,
-                      keyword: TokenType = TokenType.VAR) -> rast.VarDef:
+    def parse_var_def(self, is_pub: bool = False, keyword: TokenType = TokenType.VAR,
+                      attrs: List[rast.Attr] = None) -> rast.VarDef:
         """Parse a module-level variable: var counter: i32 = 0.  With
         `keyword=LET`, the `let` the emitter refuses (LARB R60)."""
         span = self._current().span
@@ -3188,7 +3200,7 @@ class Parser:
             raise ParseError("Module-level variable must have a type annotation or initializer", span)
 
         return rast.VarDef(span, name, var_type, value, is_pub=is_pub, eq_span=eq_span,
-                           is_let=keyword == TokenType.LET)
+                           is_let=keyword == TokenType.LET, attrs=attrs or [])
 
     def parse_extern_var(self, is_pub: bool = False) -> rast.VarDef:
         """`extern var NAME: T` (LANGUAGE_SPEC §5.3, AGAST #1879).
@@ -3500,8 +3512,7 @@ class Parser:
         if self._at(TokenType.FN):
             return self.parse_fn(attrs, is_pub=is_pub, start=start)
         if self._at(TokenType.EXTERN) and self._peek_at(1, TokenType.VAR):
-            if attrs:
-                raise ParseError("Attributes not allowed on extern var", attrs[0].span)
+            self._check_attrs_apply(attrs, "extern var")
             return self.parse_extern_var(is_pub=is_pub)
         if self._at(TokenType.EXTERN):
             self._check_attrs_apply(attrs, "extern fn")
@@ -3521,9 +3532,8 @@ class Parser:
         if self._at(TokenType.CONST):
             return self.parse_const(attrs=attrs, is_pub=is_pub)
         if self._at(TokenType.VAR):
-            if attrs:
-                raise ParseError("Attributes not allowed on module-level variables (yet)", self._current().span)
-            return self.parse_var_def(is_pub=is_pub)
+            self._check_attrs_apply(attrs, "var")
+            return self.parse_var_def(is_pub=is_pub, attrs=attrs)
         if self._at(TokenType.LET):
             # LARB R60: there is no module-level `let`.  Parsed as a global,
             # and refused at the `let` by the emitter (`is_let`).

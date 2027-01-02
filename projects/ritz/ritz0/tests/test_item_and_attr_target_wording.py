@@ -49,6 +49,26 @@ ROWS = {
     "target_arch_on_extern_fn": ('[[^target_arch = "x86_64"]]\nextern fn ext() -> i32\n',
                                  "attribute 'target_arch' applies to fn or struct or const or impl items, "
                                  "not extern fn"),
+    "inline_on_var": ("[[^inline]]\nvar g: i32 = 0\n",
+                      "attribute 'inline' applies to fn items, not var"),
+    # `[[export]]` takes a free fn or a var with one symbol, and no value
+    # (LANGUAGE_SPEC §17.9).
+    "export_on_struct": ("[[^export]]\nstruct Q\n    x: i32\n",
+                         "attribute 'export' applies to fn or var items, not struct"),
+    "export_on_const": ("[[^export]]\nconst K: i32 = 1\n",
+                        "attribute 'export' applies to fn or var items, not const"),
+    "export_on_extern_fn": ("[[^export]]\nextern fn ext() -> i32\n",
+                            "attribute 'export' applies to fn or var items, not extern fn"),
+    "export_on_extern_var": ("[[^export]]\nextern var ext: i32\n",
+                             "attribute 'export' applies to fn or var items, not extern var"),
+    "export_with_value": ('[[^export = "name"]]\nfn g() -> i32\n    0\n',
+                          "attribute 'export' takes no value: [[export]]"),
+    "export_on_method": (f"{STRUCT_P}impl P\n    [[^export]]\n{METHOD}",
+                         "attribute 'export' applies to free fns, not methods"),
+    "export_on_generic_fn": ("[[export]]\n^fn pick<T>(x: T) -> T\n    x\n",
+                             "generic fn 'pick' cannot be [[export]]: each instance is its own symbol"),
+    "export_on_async_fn": ("[[export]]\n^async fn fetch() -> i32\n    0\n",
+                           "async fn 'fetch' cannot be [[export]]: only Ritz can drive its future"),
 }
 
 

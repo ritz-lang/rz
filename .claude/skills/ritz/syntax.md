@@ -145,7 +145,7 @@ pub fn main(args: Span<StrView>) -> i32
   under `P =>`.
 - **Attributes** (§17), on the line above the item: `[[test]]`,
   `[[test_helper]]`, `[[packed]]`, `[[inline]]`, `[[always_inline]]`,
-  `[[noinline]]`, `[[must_use]]`, `[[naked]]`, `[[target_os = "linux"]]`,
+  `[[noinline]]`, `[[must_use]]`, `[[naked]]`, `[[export]]`, `[[target_os = "linux"]]`,
   `[[target_arch = "x86_64"]]`, `[[callconv = "win64"]]`. Nothing else exists,
   and an unknown one is an error.
 - **Modules** (§15). `import a.b` brings in `b`'s `pub` items by their bare

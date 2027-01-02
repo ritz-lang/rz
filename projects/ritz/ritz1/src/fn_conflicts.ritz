@@ -13,11 +13,16 @@
 # whatever the target compiled for: gated-out fns never reach the module, so
 # the parser notes them for fn_variants_check.  Two generated `E__from` fns
 # come from enums already checked identical, so they do not conflict.
+#
+# An `[[export]]` name is one per program (§17.9): an exported private fn
+# meets every fn whose symbol is the bare name, seen or not, and an exported
+# `var` meets every other exported definition of its name.
 # `extern fn` declarations (body == null) are not definitions.
 #
 # The diagnostic names the earlier definition first in ritz0's registration
 # order, where a file's imports come before the file's own items.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -52,18 +57,24 @@ fn fns_conflict(ctx: @&ParseCtx, a: *FnDef, b: *FnDef) -> bool
     # A gated variant in the module is its file's fn on this target.
     not fns_coexist(ctx, a.name, fn_site(a), fn_site(b))
 
-# Where a fn is defined, and who sees it.
+# Where a fn or an exported var is defined, and who sees it.
 struct FnSite
     file: StrView
     line: i32
     col: i32
     is_pub: bool
+    exported: bool
+
+impl FnSite
+    # True when the link symbol is the bare name.
+    fn keeps_name(self: @FnSite) -> bool
+        self.is_pub or self.exported
 
 fn fn_site(f: @FnDef) -> FnSite
-    FnSite { file: f.def_file, line: f.line, col: f.col, is_pub: f.is_pub }
+    FnSite { file: f.def_file, line: f.line, col: f.col, is_pub: f.is_pub, exported: f.exported }
 
 fn variant_site(v: @FnVariant) -> FnSite
-    FnSite { file: v.file, line: v.line, col: v.col, is_pub: v.is_pub }
+    FnSite { file: v.file, line: v.line, col: v.col, is_pub: v.is_pub, exported: v.exported }
 
 # Does an import of the file `from` bring in the `pub` fn `name` of `owner`?
 fn file_sees(ctx: @&ParseCtx, from: StrView, name: StrView, owner: StrView) -> bool
@@ -73,11 +84,12 @@ fn file_sees(ctx: @&ParseCtx, from: StrView, name: StrView, owner: StrView) -> b
 
 # True if two fns called `name` may both exist on one target: a private fn is
 # in its own file's namespace only, so it clashes only with a fn of its file
-# and a `pub` fn its file imports (directly, or by `pub import`).
+# and a `pub` fn its file imports (directly, or by `pub import`).  Two that
+# keep the bare name as their symbol never coexist.
 fn fns_coexist(ctx: @&ParseCtx, name: StrView, a: FnSite, b: FnSite) -> bool
     if a.file.eq(b.file)
         return false
-    if a.is_pub and b.is_pub
+    if a.keeps_name() and b.keeps_name()
         return false
     if not a.is_pub and not b.is_pub
         return true
@@ -89,8 +101,11 @@ fn fns_coexist(ctx: @&ParseCtx, name: StrView, a: FnSite, b: FnSite) -> bool
 # "Conflicting function definition for 'X': defined in both <earlier> and
 # <later>", or "defined twice, first at line N" when one file has both.
 fn report_fn_conflict(ctx: @&ParseCtx, name: StrView, earlier: FnSite, later: FnSite)
+    report_conflict(ctx, "function", name, earlier, later)
+
+fn report_conflict(ctx: @&ParseCtx, what: StrView, name: StrView, earlier: FnSite, later: FnSite)
     diag_error_at(ctx, later.file, diag_span(later.line, later.col))
-    eprint("Conflicting function definition for '{name}': ")
+    eprint("Conflicting {what} definition for '{name}': ")
     if earlier.file.eq(later.file)
         eprint("defined twice, first at line {earlier.line}\n")
     else
@@ -179,4 +194,67 @@ pub fn fn_variants_check(ctx: @&ParseCtx) -> bool
                     report_fn_conflict(ctx, noted.name, first, site)
                 bad = true
             None => pass
+    bad
+
+# One `[[export]]` definition.
+struct Export
+    name: StrView
+    site: FnSite
+    is_var: bool
+
+fn exports_of(m: @Module) -> Vec<Export>
+    var all: Vec<Export> = vec_new<Export>()
+    var f: *FnDef = m.functions
+    while f != null
+        if f.exported
+            all.push(Export { name: f.name, site: fn_site(f), is_var: false })
+        f = f.next
+    var g: *GlobalVarDef = m.globals
+    while g != null
+        if g.exported
+            let site: FnSite = FnSite {
+                file: g.src_file, line: g.line, col: g.col, is_pub: g.is_pub, exported: true
+            }
+            all.push(Export { name: g.name, site: site, is_var: true })
+        g = g.next
+    all
+
+# True if `a` and `b` are one exported name defined twice.  Two fns are
+# fns_conflict's to judge: they may be variants for two targets.
+fn exports_conflict(a: @Export, b: @Export) -> bool
+    (a.is_var or b.is_var) and a.name.eq(b.name)
+
+# Two exported definitions of one name inside a single freshly parsed file.
+# True if there was one.
+pub fn check_export_dups_in_file(ctx: @&ParseCtx, m: @Module) -> bool
+    let exports: Vec<Export> = exports_of(m)
+    var bad: bool = false
+    for i in 0..exports.len()
+        let a: Export = exports.get(i)
+        for j in i + 1..exports.len()
+            let b: Export = exports.get(j)
+            if exports_conflict(@a, @b)
+                if a.site.line < b.site.line
+                    report_conflict(ctx, "exported", a.name, a.site, b.site)
+                else
+                    report_conflict(ctx, "exported", a.name, b.site, a.site)
+                bad = true
+    bad
+
+# check_fn_conflicts' rule for the exported names of `m` and its import
+# `other`, where one of the two is a `var`.  True if there was a conflict.
+pub fn check_export_conflicts(ctx: @&ParseCtx, m: @Module, other: @Module, m_path: StrView) -> bool
+    let theirs: Vec<Export> = exports_of(other)
+    if theirs.len() == 0
+        return false
+    let ours: Vec<Export> = exports_of(m)
+    var bad: bool = false
+    for c in theirs
+        for e in ours
+            if exports_conflict(@e, @c)
+                if e.site.file.eq(m_path)
+                    report_conflict(ctx, "exported", c.name, c.site, e.site)
+                else
+                    report_conflict(ctx, "exported", c.name, e.site, c.site)
+                bad = true
     bad
