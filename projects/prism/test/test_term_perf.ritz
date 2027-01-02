@@ -4,8 +4,8 @@
 #
 # The work a frame does, the cells it rasterises and the rows it
 # composites, is counted, which no host stretches. Its CPU time is held to
-# a budget in the host's own units, multiples of an opaque full-screen
-# copy: a loaded host stretches CPU time too (shared caches, memory
+# a budget in the host's own units, multiples of a copy of an opaque pane
+# as large: a loaded host stretches CPU time too (shared caches, memory
 # bandwidth and hyperthreads), and the copy with it.
 
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
@@ -147,22 +147,31 @@ fn test_the_composite_writes_only_the_damaged_rows() -> i32
     0
 
 # Each budget is the CPU time of a frame in opaque copies: copies of an
-# opaque pane over the whole screen. The two are timed in rounds, a round
+# opaque pane as large as the frame. The two are timed in rounds, a round
 # of each in turn, and each counts its fastest round: load lengthens a
 # round and never shortens one, and taking the two in turn gives both the
-# load of the moment.
+# load of the moment. The costs noted beside the budgets are ritz1's on
+# five server CPUs, AMD and Intel, idle and with every thread busy.
 const ROUNDS: i64 = 8
 # A stream round's frames: a 64 KiB batch each for cat and ls, one line
 # each for the scroll.
 const STREAM_FRAMES: i64 = 4
 const SCROLL_FRAMES: i64 = 8
-# A composite round's full-screen composites.
+# A full-screen round's composites.
 const COMPOSITES: i64 = 4
+# The blend is timed on a strip one text row high, whose three buffers stay
+# in the CPU's cache. Over the whole screen a copy waits on memory and a
+# blend on its arithmetic, and the ratio of the two is the host's: from one
+# CPU to the next a blend cost 3.0-4.8 copies and a blend of each pixel on
+# its own as few as 5.1.
+const STRIP_H: i64 = 40
+# A strip round's composites: the pixels of a full-screen round.
+const STRIPS: i64 = COMPOSITES * H / STRIP_H
 # The budgets, in opaque copies a frame.
 const CAT_COPIES: i64 = 16
 const LS_COPIES: i64 = 20
 const SCROLL_COPIES: i64 = 8
-const BLEND_COPIES: i64 = 5
+const BLEND_COPIES: i64 = 6
 
 # Work timed a round at a time.
 trait Round
@@ -188,24 +197,25 @@ impl Round for Stream
             self.glass.show(self.replay.next(self.batch))
             let _painted = glass_frame(@&self.glass, @&self.out)
 
-# A full screen of `cat` lines on a pane in `theme`, composited over the
-# whole screen COMPOSITES times a round.
+# A pane in `theme` full of `cat` lines, as wide as the screen and `height`
+# high, composited whole `times` times a round.
 struct Composites
     glass: Glass
     out: RamFrame
+    times: i64
 
 impl Composites
-    fn new(faces: ScreenFaces, theme: Theme) -> Composites
-        var out: RamFrame = RamFrame.new(W, H)
-        var glass: Glass = Glass.with_theme(faces, W, H, theme)
+    fn new(faces: ScreenFaces, theme: Theme, height: i64, times: i64) -> Composites
+        var out: RamFrame = RamFrame.new(W, height)
+        var glass: Glass = Glass.with_theme(faces, W, height, theme)
         for _ in 0..glass.rows()
             glass.show(CAT_LINE)
         let _painted = glass_frame(@&glass, @&out)
-        Composites { glass: glass, out: out }
+        Composites { glass: glass, out: out, times: times }
 
 impl Round for Composites
     fn run(self: @&Composites)
-        for _ in 0..COMPOSITES
+        for _ in 0..self.times
             glass_recomposite(@&self.glass, @&self.out)
 
 # The CPU microseconds of the fastest round of some work and of the opaque
@@ -215,11 +225,11 @@ struct Fastest
     copy: i64
 
 impl Fastest
-    # A frame of the work in opaque copies, rounded up, when a round of it
-    # is `frames` frames.
-    fn frame_copies(self: @Fastest, frames: i64) -> i64
+    # A frame of the work in opaque copies, rounded up, when a round is
+    # `frames` frames of the work and `copies` copies.
+    fn frame_copies(self: @Fastest, frames: i64, copies: i64) -> i64
         let per_copy: i64 = frames * self.copy
-        (self.work * COMPOSITES + per_copy - 1) / per_copy
+        (self.work * copies + per_copy - 1) / per_copy
 
 fn round_micros<R: Round>(work: @&R) -> i64
     let start: CpuInstant = CpuInstant.now()
@@ -237,60 +247,57 @@ fn fastest<R: Round>(work: @&R, copy: @&Composites) -> Fastest
             best.copy = c
     best
 
-fn opaque_copy(faces: ScreenFaces) -> Composites
-    Composites.new(faces, Theme.dark())
-
 # The fastest rounds of `replay` streamed `batch` bytes a frame, `frames`
 # frames a round, and of the opaque copy.
 fn stream_against_copy(replay: Replay, batch: i64, frames: i64) -> Fastest
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
     var stream: Stream = Stream.new(faces, replay, batch, frames)
-    var copy: Composites = opaque_copy(faces)
+    var copy: Composites = Composites.new(faces, Theme.dark(), H, COMPOSITES)
     fastest(@&stream, @&copy)
 
-# `cat` of a text file, a 64 KiB batch a frame. Under ritz1 a frame cost
-# 7.1-7.4 copies: the budget leaves 2.2x.
+# `cat` of a text file, a 64 KiB batch a frame. A frame cost 5.0-8.0
+# copies: the budget leaves 2x.
 [[test]]
 fn test_a_cat_stream_frame_costs_at_most_16_opaque_copies() -> i32
     let cat: Replay = Replay.new(cat_text(STREAM_FRAMES * BATCH))
     let f: Fastest = stream_against_copy(cat, BATCH, STREAM_FRAMES)
     assert f.copy > 0, "the copy took measurable time"
-    assert f.frame_copies(STREAM_FRAMES) <= CAT_COPIES, "a cat frame inside its budget"
+    assert f.frame_copies(STREAM_FRAMES, COMPOSITES) <= CAT_COPIES, "a cat frame inside its budget"
     0
 
-# `ls -R`'s short paths, a 64 KiB batch a frame. Under ritz1 a frame cost
-# 9.7-10.0 copies: the budget leaves 2x.
+# `ls -R`'s short paths, a 64 KiB batch a frame. A frame cost 5.5-10.2
+# copies: the budget leaves 1.9x.
 [[test]]
 fn test_an_ls_stream_frame_costs_at_most_20_opaque_copies() -> i32
     let ls: Replay = Replay.new(ls_text(STREAM_FRAMES * BATCH))
     let f: Fastest = stream_against_copy(ls, BATCH, STREAM_FRAMES)
     assert f.copy > 0, "the copy took measurable time"
-    assert f.frame_copies(STREAM_FRAMES) <= LS_COPIES, "an ls frame inside its budget"
+    assert f.frame_copies(STREAM_FRAMES, COMPOSITES) <= LS_COPIES, "an ls frame inside its budget"
     0
 
 # One line a frame scrolling a full screen, nearly all of it the composite
-# of the whole pane a scroll damages. Under ritz1 a frame cost 3.6-3.8
-# copies: the budget leaves 2.1x.
+# of the whole pane a scroll damages. A frame cost 2.9-6.0 copies: the
+# budget leaves 1.3x.
 [[test]]
 fn test_a_one_line_scroll_frame_costs_at_most_8_opaque_copies() -> i32
     let line: Replay = Replay.new(cat_text(CAT_LINE.len))
     let f: Fastest = stream_against_copy(line, CAT_LINE.len, SCROLL_FRAMES)
     assert f.copy > 0, "the copy took measurable time"
-    assert f.frame_copies(SCROLL_FRAMES) <= SCROLL_COPIES, "a scrolled line inside its budget"
+    assert f.frame_copies(SCROLL_FRAMES, COMPOSITES) <= SCROLL_COPIES, "a scrolled line in budget"
     0
 
-# Blending the translucent pane over the wallpaper across the whole screen
-# costs at most 5 copies of the opaque pane. Under ritz1 it cost 3.0-3.1;
-# blending every pixel of the pane's one colour on its own costs 7.2 and
-# fails it.
+# Blending a strip of the translucent pane over the wallpaper costs at most
+# 6 copies of an opaque one. It cost 3.2-4.8; blending every pixel of the
+# pane's one colour on its own goes over the budget on each of the CPUs.
 [[test]]
-fn test_blending_the_translucent_pane_costs_at_most_5_opaque_copies() -> i32
+fn test_blending_the_translucent_pane_costs_at_most_6_opaque_copies() -> i32
     var font: MonoFont = repo_font()
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
-    var blend: Composites = Composites.new(faces, Theme.terminal())
-    var copy: Composites = opaque_copy(faces)
+    var blend: Composites = Composites.new(faces, Theme.terminal(), STRIP_H, STRIPS)
+    var copy: Composites = Composites.new(faces, Theme.dark(), STRIP_H, STRIPS)
+    assert blend.glass.rows() == 1, "the strip holds a text row"
     let f: Fastest = fastest(@&blend, @&copy)
     assert f.copy > 0, "the copy took measurable time"
-    assert f.frame_copies(COMPOSITES) <= BLEND_COPIES, "the translucent composite inside its budget"
+    assert f.frame_copies(STRIPS, STRIPS) <= BLEND_COPIES, "the blend inside its budget"
     0
