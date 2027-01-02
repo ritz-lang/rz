@@ -965,7 +965,8 @@ def relayout(tokens: list[Token], continuations: set[int]) -> list[Token]:
 
     LARB R46 (spec §2.2, AGAST #3387): a line after one ending in a binary
     operator or `as` opens and closes no block, and must be indented at
-    least as far as the statement's first line.  The lexer can't tell a
+    least as far as the statement's first line; so does a deeper one after a
+    binding's `=` or an assert's `,` (R84).  The lexer can't tell a
     binary `>` / `>>` from a generic list's close (`fn f() -> Vec<T>` then
     its body), so the parser, which can, names each continuation line (by
     line number) and asks for the layout again.

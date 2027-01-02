@@ -99,8 +99,21 @@ pub fn main(args: Span<StrView>) -> i32
 
 - **Layout** (§2.2). Four spaces, never a tab. One statement per line; there
   is no `;`. A line that ends in a binary operator (or `and`/`or`/`as`)
-  continues on the next. No block opens inside `(`, `[` or `{`: bind a
-  multi-line `if` or `match` to a `let` first. `pass` is the empty statement.
+  continues on the next, and so does one that ends in the `=` of a binding or
+  an assignment, or in `assert c,`, when the next line is indented deeper. No
+  block opens on a continuation line, nor inside `(`, `[` or `{`: start a
+  multi-line `if` or `match` on the statement's first line (`let t = match n`).
+  A one-line `if` breaks only in parentheses. `pass` is the empty statement.
+
+  ```ritz
+  const USAGE: StrView =
+      "usage: greet [--loud] NAME"
+
+  fn lower(a: i64, b: i64) -> i64
+      let lo: i64 = (if a < b then a
+                     else b)
+      lo
+  ```
 - **Literals** (§2.6). `42`, `0xFF`, `0b1010`, `1_000_000`, `100u16` (suffix
   lowercase); no octal. `'a'` is a `u8`. `"text"` is a `StrView`. Escapes:
   `\n \t \r \\ \" \' \0 \e \xNN`, and `\{ \}` for a brace.

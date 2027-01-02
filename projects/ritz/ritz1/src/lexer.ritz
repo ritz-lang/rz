@@ -42,6 +42,12 @@ const MAX_INDENT_DEPTH: i32 = 64
 const MAX_BRACKET_DEPTH: i32 = 64
 
 
+# ritz0's words (parser.py BLOCK_ON_CONTINUATION).
+const BLOCK_ON_CONTINUATION: StrView = "a block can't open on a continuation line: start the `if`/`match` on the statement's first line, or bind it to a `let`"
+
+# Lexer.enum_indent outside an enum's body.
+const NO_ENUM: i32 = -1
+
 # Lexer state
 # NOTE: Using i64 for position/length fields to handle large files; i32 elsewhere for efficiency
 struct Lexer
@@ -82,6 +88,17 @@ struct Lexer
   # continuation only if it is deeper (cont_line 2).
   cont_line: i32           # 1 if the next line is a continuation, 2 if it is when deeper
   decl_line: i32           # 1 once this line has `fn`, `struct`, ... outside brackets
+  # A line ending in the `=` of a binding or an assignment, or in an assert's
+  # `,`, is joined to the next when that one is deeper: no NEWLINE
+  # and no INDENT between them.
+  stmt_head: i32           # the statement's first token past `pub`, 0 before it
+  has_assert: bool         # the statement has an `assert` outside brackets
+  enum_indent: i32         # the indent of the `enum` whose body this is, or NO_ENUM
+  # No block opens on a continuation line: a `match` outside
+  # brackets there is refused, and an `if` whose line ends before its `then`.
+  on_continuation: bool    # this line continues the one before, up to an arm's `=>`
+  open_ifs: i32            # `if`s on continuation lines still waiting for a `then`
+  open_if: Token           # the first of them, for the error
   # Cooked-string scratch buffer (escapes expanded)..
   #
   # A fixed `[8192]i8` arena shared by *every* string
@@ -149,6 +166,16 @@ fn lexer_layout_reset(lex: *Lexer)
   lex.before_last_kind = 0
   lex.cont_line = 0
   lex.decl_line = 0
+  lexer_start_statement(lex)
+  lex.enum_indent = NO_ENUM
+
+# The next token is a statement's or an item's first.
+fn lexer_start_statement(lex: *Lexer)
+  lex.stmt_head = 0
+  lex.has_assert = false
+  lex.on_continuation = false
+  lex.open_ifs = 0
+  lex.open_if = token_new(TOK_EOF, strview_empty(), 0, 0)
 
 # Not in, or about to enter, an asm body.
 fn lexer_asm_reset(lex: *Lexer)
@@ -236,6 +263,47 @@ fn lexer_ends_in_operator(lex: *Lexer) -> i32
     return 2
   1
 
+# The indent of the next line that holds more than blanks and a comment, or
+# None at the end of the source.  lex.pos is at the start of a line.
+fn lexer_next_indent(lex: *Lexer) -> Option<i32>
+  var line_start: i64 = lex.pos
+  var at: i64 = lex.pos
+  while at < lex.src.len
+    let c: u8 = lex.src.get(at)
+    if c == '#'
+      while at < lex.src.len and lex.src.get(at) != '\n'
+        at += 1
+    else if c == '\n'
+      at += 1
+      line_start = at
+    else if c == ' '
+      at += 1
+    else
+      return Some((at - line_start) as i32)
+  None
+
+# Whether the last token is one only a value can follow: the `=` (or `+=`, ...)
+# of a binding or an assignment, or an assert's `,`.  An enum's
+# discriminant, a type alias and a `= extern` have an `=` that is neither.
+fn lexer_wants_value(lex: *Lexer) -> bool
+  match lex.last_kind
+    TOK_COMMA => lex.has_assert
+    TOK_ASSIGN =>
+      match lex.stmt_head
+        TOK_TYPE | TOK_FN | TOK_ASYNC | TOK_EXTERN => false
+        _ => lex.enum_indent == NO_ENUM
+    TOK_PLUS_EQ | TOK_MINUS_EQ | TOK_STAR_EQ | TOK_SLASH_EQ => true
+    TOK_PLUSPCT_EQ | TOK_MINUSPCT_EQ | TOK_STARPCT_EQ => true
+    _ => false
+
+# Whether the line just ended, outside brackets, is joined to the next one.
+fn lexer_joins_deeper(lex: *Lexer) -> bool
+  if not lexer_wants_value(lex)
+    return false
+  match lexer_next_indent(lex)
+    Some(indent) => indent > lex.indent_stack[lex.indent_depth - 1]
+    None => false
+
 # Does the NEWLINE at `toks[at]` end a line that the next one continues (LARB
 # R46), as lexer_ends_in_operator decided while lexing?  `line_col` is the
 # column of the statement's first token.  A continuation brings no INDENT; one
@@ -265,6 +333,17 @@ fn lexer_fail_block(lex: *Lexer, at: StrView, line: i32, col: i32) -> Token
     lex.error_msg = "a block can't open inside `[`: bind the `if`/`match` to a `let` first"
   if bracket == 123
     lex.error_msg = "a block can't open inside `{`: bind the `if`/`match` to a `let` first"
+  lexer_stop_at(lex, at, line, col)
+
+# Fatal TOK_ERROR at an `if` / `match` keyword that would open a block on a
+# continuation line.  ritz0's message.
+fn lexer_fail_continued_block(lex: *Lexer, keyword: Token) -> Token
+  lex.error_msg = BLOCK_ON_CONTINUATION
+  lexer_stop_at(lex, keyword.text, keyword.line, keyword.col)
+
+# The fatal TOK_ERROR at (at, line, col), its message already set: the next
+# lexer_next returns EOF.
+fn lexer_stop_at(lex: *Lexer, at: StrView, line: i32, col: i32) -> Token
   lex.pos = lex.src.len
   lex.pending_dedents = 0
   lex.cont_line = 0
@@ -491,10 +570,15 @@ fn lexer_handle_indent(lex: *Lexer) -> Option<Token>
   if lex.cont_line != 0
     lex.cont_line = 0
     lex.at_line_start = 0
+    lex.on_continuation = true
     if indent < current
       lex.col = 1
       return Some(lexer_fail(lex, "continuation line is indented less than the statement it continues; indent it at least as far as the statement's first line"))
     return None
+
+  lexer_start_statement(lex)
+  if indent <= lex.enum_indent
+    lex.enum_indent = NO_ENUM
 
   if indent > current
     # Deeper indentation - push and emit INDENT
@@ -520,6 +604,29 @@ fn lexer_handle_indent(lex: *Lexer) -> Option<Token>
 
   # Same indentation - just continue
   lex.at_line_start = 0
+  None
+
+# Note what `tok`, outside brackets, says of its statement (Lexer.stmt_head
+# to open_if).  The error to return if it opens a block on a continuation line.
+fn lexer_note_statement(lex: *Lexer, tok: Token) -> Option<Token>
+  if lex.stmt_head == 0 and tok.kind != TOK_PUB and not lexer_is_layout(tok.kind)
+    lex.stmt_head = tok.kind
+  match tok.kind
+    TOK_ENUM => lex.enum_indent = lex.line_indent
+    TOK_ASSERT => lex.has_assert = true
+    TOK_FAT_ARROW => lex.on_continuation = false
+    TOK_THEN =>
+      if lex.open_ifs > 0
+        lex.open_ifs -= 1
+    TOK_MATCH =>
+      if lex.on_continuation
+        return Some(lexer_fail_continued_block(lex, tok))
+    TOK_IF =>
+      if lex.on_continuation
+        if lex.open_ifs == 0
+          lex.open_if = tok
+        lex.open_ifs += 1
+    _ => pass
   None
 
 # Get next token from the lexer, noting the `if` / `match` inside brackets
@@ -552,6 +659,9 @@ pub fn lexer_next(lex: *Lexer) -> Token
       lex.decl_line = 1
     if tok.kind == TOK_IMPL or tok.kind == TOK_TRAIT or tok.kind == TOK_TYPE or tok.kind == TOK_EXTERN
       lex.decl_line = 1
+    match lexer_note_statement(lex, tok)
+      Some(bad) => tok = bad
+      None => pass
   lex.before_last_kind = lex.last_kind
   lex.last_kind = tok.kind
   tok
@@ -1078,16 +1188,24 @@ fn lexer_newline(lex: *Lexer) -> Option<Token>
     if lex.if_line != 0 and lex.if_depth == lex.bracket_depth and not lexer_is_infix(lex.last_kind)
       return Some(lexer_fail_block(lex, lex.if_text, lex.if_line, lex.if_col))
     return None
+  if lex.open_ifs > 0 and not lexer_is_infix(lex.last_kind)
+    return Some(lexer_fail_continued_block(lex, lex.open_if))
   # Outside them, a line ending in an operator makes the next one a
-  # continuation (LARB R46).
+  # continuation (LARB R46); a line that wants a value is joined to a deeper one.
   lex.cont_line = lexer_ends_in_operator(lex)
   lex.decl_line = 0
+  if lexer_joins_deeper(lex)
+    lex.cont_line = 1
+    return None
   Some(lexer_token(lex, TOK_NEWLINE, start, 1, line, col))
+
+fn lexer_is_layout(kind: i32) -> bool
+  kind == TOK_NEWLINE or kind == TOK_INDENT or kind == TOK_DEDENT
 
 # Whether a file ending straight after a `last` token ends a line first: not
 # before any token (EOF), after an error, or after a layout token.
 fn lexer_ends_line_at_eof(last: i32) -> bool
-  last != TOK_EOF and last != TOK_ERROR and last != TOK_NEWLINE and last != TOK_INDENT and last != TOK_DEDENT
+  last != TOK_EOF and last != TOK_ERROR and not lexer_is_layout(last)
 
 fn lexer_next_token(lex: *Lexer) -> Token
   if lex.pending_dedents > 0

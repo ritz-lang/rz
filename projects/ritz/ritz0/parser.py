@@ -352,6 +352,11 @@ def block_in_brackets_message(bracket: str) -> str:
     return f"a block can't open inside `{bracket}`: bind the `if`/`match` to a `let` first"
 
 
+# LARB R84; ritz1's words (lexer.ritz BLOCK_ON_CONTINUATION).
+BLOCK_ON_CONTINUATION = ("a block can't open on a continuation line: start the `if`/`match` on "
+                         "the statement's first line, or bind it to a `let`")
+
+
 def _enclosing_brackets(tokens: List[Token]) -> dict:
     """Map each `if` / `match` token inside brackets to its innermost bracket.
 
@@ -436,8 +441,8 @@ class Parser:
         # (see _split_leading_gt), and continuation relayouts, (None,
         # previous_token_list) (see _continue_after_operator).
         self._angle_splits: List[tuple] = []
-        # Lines that continue an expression after a binary operator or `as`
-        # (LARB R46): they open and close no block.
+        # Lines that continue the one before (LARB R46, R84): they open and
+        # close no block.
         self._continuations: set = set()
         # `if` / `match` tokens inside ( [ { -> the innermost bracket (R46a).
         self._in_brackets = _enclosing_brackets(tokens)
@@ -1448,10 +1453,8 @@ class Parser:
         lexer laid that line out as a block (an INDENT if deeper, DEDENTs if
         shallower); only here is it known that `op_tok` was an operator, so
         the layout is re-derived with the line marked as a continuation.  A
-        same-indent line (#2954) has no layout token and needs nothing.
+        same-indent line (#2954) has no layout token and is only marked.
         """
-        if not self._at(TokenType.INDENT, TokenType.DEDENT):
-            return
         if self.pos == 0 or self.tokens[self.pos - 1].type != TokenType.NEWLINE:
             return
         k = self.pos
@@ -1465,12 +1468,40 @@ class Parser:
             return
         previous = self.tokens
         self._continuations.add(line)
-        try:
-            self.tokens = relayout(previous, self._continuations)
-        except LexerError as e:
-            self._continuations.discard(line)
-            raise ParseError(e.message, e.span)
+        if k > self.pos:
+            try:
+                self.tokens = relayout(previous, self._continuations)
+            except LexerError as e:
+                self._continuations.discard(line)
+                raise ParseError(e.message, e.span)
         self._angle_splits.append((None, (previous, line)))
+
+    def _continue_deeper(self) -> None:
+        """Just past the `=` of a binding or an assignment, or an assert's
+        `,`: when it ends its line, a deeper next line continues it (R84).
+
+        At the same indent nothing is consumed, so the caller reports the
+        unfinished line: `let x =` then `f()` is not `let x = f()`.
+        """
+        end = self.pos
+        self._skip_newlines()
+        if self.pos > end and self._at(TokenType.INDENT):
+            self._continue_after_operator(self.tokens[end - 1])
+        else:
+            self.pos = end
+
+    def _refuse_block_on_continuation(self, keyword_pos: int) -> None:
+        """LARB R84: a block `if` / `match` can't open on a continuation line.
+
+        A pattern's continuation ends at its `=>`, so an arm's body may.
+        """
+        first = keyword_pos
+        while first > 0 and self.tokens[first - 1].type not in (
+                TokenType.NEWLINE, TokenType.INDENT, TokenType.DEDENT, TokenType.FATARROW):
+            first -= 1
+        if (self.tokens[first].span.line in self._continuations
+                and self.tokens[first - 1].type != TokenType.FATARROW):
+            raise ParseError(BLOCK_ON_CONTINUATION, self.tokens[keyword_pos].span)
 
     def parse_prefix(self) -> rast.Expr:
         """Parse a prefix expression."""
@@ -1876,6 +1907,7 @@ class Parser:
 
         # Block style
         self._refuse_block_in_brackets(span)
+        self._refuse_block_on_continuation(if_pos)
         then_block = self.parse_block()
 
         else_block = None
@@ -1931,6 +1963,7 @@ class Parser:
         """Parse a match expression."""
         span = self._current().span
         self._refuse_block_in_brackets(span)
+        self._refuse_block_on_continuation(self.pos)
         self._expect(TokenType.MATCH)
         expr = self.parse_expr()
         # Skip newline before expecting indent (match x\n    ...)
@@ -2046,6 +2079,7 @@ class Parser:
         # Check for assignment (convert to AssignExpr for match arm context)
         if self._at(TokenType.EQ):
             self._advance()
+            self._continue_deeper()
             value = self.parse_expr()
             return rast.AssignExpr(span, expr, value)
 
@@ -2229,10 +2263,10 @@ class Parser:
             # ritz1 uses (ASSERT_CSTRING_MESSAGE).
             if self._at(TokenType.COMMA):
                 self._advance()
+                self._continue_deeper()
                 if self._at(TokenType.CSTRING):
                     raise ParseError(ASSERT_CSTRING_MESSAGE, self._current().span)
-                if self._at(TokenType.STRING):
-                    message = self._advance().value
+                message = self._expect(TokenType.STRING).value
             return rast.AssertStmt(span, condition, message)
 
         # Return
@@ -2294,6 +2328,7 @@ class Parser:
         # Check for assignment
         if self._at(TokenType.EQ, *COMPOUND_ASSIGN_OPS):
             op_tok = self._advance()
+            self._continue_deeper()
             value = self.parse_expr()
             wrap_op = _WRAPPING_ASSIGN_OPS.get(op_tok.type)
             if wrap_op is not None:
@@ -2417,6 +2452,7 @@ class Parser:
                     break
             self._expect(TokenType.RPAREN)
             self._expect(TokenType.EQ)
+            self._continue_deeper()
             value = self.parse_expr()
             return rast.LetTupleStmt(span, names, value, name_spans, paren_span)
 
@@ -2431,6 +2467,7 @@ class Parser:
         value = None
         if self._at(TokenType.EQ):
             self._advance()
+            self._continue_deeper()
             value = self.parse_expr()
 
         _infer_length(type_ann, value)
@@ -2450,6 +2487,7 @@ class Parser:
         value = None
         if self._at(TokenType.EQ):
             self._advance()
+            self._continue_deeper()
             value = self.parse_expr()
 
         _infer_length(type_ann, value)
@@ -3119,6 +3157,7 @@ class Parser:
         self._expect(TokenType.COLON)
         const_type = self._binding_type()
         self._expect(TokenType.EQ)
+        self._continue_deeper()
         value = self.parse_expr()
         _infer_length(const_type, value)
         return rast.ConstDef(span, name, const_type, value, is_pub=is_pub, attrs=attrs or [])
@@ -3141,6 +3180,7 @@ class Parser:
         if self._at(TokenType.EQ):
             eq_span = self._current().span
             self._advance()
+            self._continue_deeper()
             value = self.parse_expr()
         _infer_length(var_type, value)
 
