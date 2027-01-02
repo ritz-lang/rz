@@ -11,6 +11,9 @@ ends. Four services of their own run beside the image's:
                                It counts until then, so its log shows whether
                                its last lines were stored
 
+poweroff_checks makes `end_room@porch` too, an instance of a template, which
+svcd supervises from a record and not from a manifest of the image.
+
 busy_checks ends a machine that is in the middle of something: someone is
 logged in over ssh, and `update-check` waits for the channel's server, which
 takes a connection and never says a word, through `updated` and the fetcher.
@@ -28,6 +31,8 @@ from ssh_logins_session import LISTENING, Login
 
 CHAIN = ("end_base", "end_mid", "end_top")
 STUCK = "end_stuck"
+TEMPLATE = "end_room@"
+ROOM = TEMPLATE + "porch"
 # health_probe's count on the console, and in a log, where each line is stamped.
 SAID = re.compile(rb"\[health_probe\] count (\d+)")
 LOGGED = re.compile(r"Z \[health_probe\] count (\d+)")
@@ -44,6 +49,7 @@ MANIFESTS = {
     "end_mid": _manifest("end_mid", "drain", 'requires = ["end_base"]\n'),
     "end_top": _manifest("end_top", "drain", 'after = ["end_mid"]\n'),
     STUCK: _manifest(STUCK, "count", drain_ms=60000),
+    TEMPLATE: _manifest(TEMPLATE, "drain", '[instance]\nroot = "/var/rooms"\n'),
 }
 
 # What the whole stop may take (init_shutdown.ritz SERVICES_MS), and what the
@@ -53,14 +59,14 @@ LIMIT_SECS = 10.0
 CHECK = "update-check"
 BUSY = (CHECK, "updated", "updatefetch", "sshd")
 SLACK_SECS = 5.0
-STOPPED = re.compile(rb"\[svcd\] stopped ([\w-]+) pid \d+")
+STOPPED = re.compile(rb"\[svcd\] stopped ([\w@-]+) pid \d+")
 TOOK = re.compile(rb"\[svcd\] passed: every service has stopped, in (\d+) ms")
 KERNEL_TAKES_IT = {"poweroff": b"[syscall] ACPI poweroff requested",
                    "reboot": b"[syscall] reboot requested"}
 
 
 def _wait_ready(guest: Guest) -> None:
-    for name in MANIFESTS:
+    for name in (*CHAIN, STUCK):        # a template is no service
         guest.wait_for(f"[svcd] {name} is ready".encode(), f"{name} is not ready")
 
 
@@ -92,9 +98,15 @@ def _machine_ends(guest: Guest, command: str) -> None:
     guest.verdict(status == 0, f"`{command}`: the machine ends", f"QEMU status {status}")
 
 
-def ends_in_order(guest: Guest, command: str) -> None:
+def _make_room(guest: Guest) -> None:
+    guest.typed(f"svc instance create {ROOM}")
+    guest.typed(f"svc enable --now {ROOM}")
+    guest.wait_for(f"[svcd] {ROOM} is ready".encode(), f"{ROOM} is not ready")
+
+
+def ends_in_order(guest: Guest, command: str) -> tuple[bytes, list[str]]:
     """Type `command`: the services stop in reverse order and within the
-    limit, and then the machine ends."""
+    limit, and then the machine ends. What _services_end saw."""
     _wait_ready(guest)
     seen, stopped = _services_end(guest, command)
     chain = [name for name in stopped if name in CHAIN]
@@ -110,6 +122,7 @@ def ends_in_order(guest: Guest, command: str) -> None:
     guest.verdict(b"the last logs are not stored" not in seen,
                   f"`{command}`: svcstore stores the last logs at once")
     _machine_ends(guest, command)
+    return seen, stopped
 
 
 def busy_checks(guest: Guest, port: int, account: str, key: Path) -> None:
@@ -135,9 +148,13 @@ def busy_checks(guest: Guest, port: int, account: str, key: Path) -> None:
 
 
 def poweroff_checks(guest: Guest) -> None:
-    """ends_in_order, and the next boot has every line the services wrote
-    until they were ended."""
-    ends_in_order(guest, "poweroff")
+    """ends_in_order, with an instance of a template among the services, and
+    the next boot has every line the services wrote until they were ended."""
+    _make_room(guest)
+    seen, stopped = ends_in_order(guest, "poweroff")
+    guest.verdict(stopped.count(ROOM) == 1 and f"[svcd] {ROOM} drained".encode() in seen,
+                  f"`poweroff`: {ROOM}, an instance, drained and stopped with them",
+                  f"stopped: {stopped}")
     said = max((int(n) for n in SAID.findall(kernel_lines_apart(guest.con.seen))), default=0)
     guest.power_on()
     guest.run(f"svc logs -n 200 {STUCK}", f"{STUCK}'s last line before the poweroff is on the disk",
