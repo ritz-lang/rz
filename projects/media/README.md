@@ -123,8 +123,9 @@ in the stream's next page, which must carry the continued flag and the
 next sequence number (`BrokenPacket`, `PageLost`). A packet within one page
 is a view of the input; one that spans pages is joined in the reader's
 buffer, valid until the next `next_packet`, so no packet is longer than the
-input. The last packet ending on a page carries the page's granule
-position. `last_granule` scans back from the end for the stream's last
+input. One there is no memory to join is `OutOfMemory`, never handed out
+short, and the next call tries it again. The last packet ending on a page
+carries the page's granule position. `last_granule` scans back from the end for the stream's last
 granule (its duration), and `seek_page(offset)` resyncs on the stream's
 next page that parses, dropping the tail of a packet begun before it.
 Each of these searches CRC-checks at most 4 MiB, and one page more, of
