@@ -661,13 +661,18 @@ static unsigned long long tsc_per_us(void) {
 
 /* --- how the vCPUs run: at once, or in turn, each until it leaves for the
  * host (libvm guest.ritz, Drive). Two threads on two vCPUs echo a count in
- * ring 3, with no call. At once, an echo takes the time a store takes to
- * cross; in turn, it takes two slices, milliseconds.
+ * ring 3, with no call. At once, an echo is quick, the time a store takes to
+ * cross; in turn, it takes two slices, milliseconds, and none is quick.
+ *
+ * No clock ends the count: a host that takes the vCPUs' CPUs away makes some
+ * echoes slow and the run long, but the first moment both vCPUs have a CPU
+ * brings ECHOES quick ones, long before TURNS slow ones. In turn, only slow
+ * ones come.
  *
  * In turn, nothing in lxk can let a thread run beside another vCPU's call,
  * so a case that times such a thread allows the calls it waits out
  * (gap_limit_us). The host checks which of the two its backend gives. */
-enum { ECHOES = 100, ECHO_US = 100, ECHO_WAIT_US = 500000 };
+enum { ECHOES = 100, ECHO_US = 100, TURNS = 200 };
 static int in_turn;
 static int echo_asked, echo_said, echo_stop;
 
@@ -681,18 +686,17 @@ static void *echoer(void *arg) {
 static int how_vcpus_run(void) {
     pthread_t th;
     void *echoed;
-    struct timespec from;
     unsigned long long per_us = tsc_per_us();
     unsigned home = this_cpu();
     if (!per_us || pin((int)home)) return 135;
     start(&th, echoer, (void *)(uintptr_t)((home + 1) % WORKERS));
-    int quick = 0;
-    clock_gettime(CLOCK_MONOTONIC, &from);
-    for (int i = 1; quick < ECHOES && elapsed_us(&from) < ECHO_WAIT_US; i++) {
+    int quick = 0, slow = 0;
+    for (int i = 1; quick < ECHOES && slow < TURNS; i++) {
         unsigned long long asked = rdtsc();
         __atomic_store_n(&echo_asked, i, __ATOMIC_RELEASE);
         while (__atomic_load_n(&echo_said, __ATOMIC_ACQUIRE) != i) {}
         if (rdtsc() - asked < ECHO_US * per_us) quick++;
+        else slow++;
     }
     __atomic_store_n(&echo_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(th, &echoed) || !echoed || pin(-1)) return 136;
