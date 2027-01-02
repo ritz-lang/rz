@@ -132,9 +132,9 @@ PASSWORD_PROMPT = b"password: "
 PHRASE_PROMPT = b"new phrase: "
 PHRASE_REFUSED = b"phrase: wrong password"
 PHRASE_CHANGED = b"phrase: changed; trusted prompts show it from your next login"
-# svcd starts netd, whose own lines go to its log; resolvd says on the console
-# that netd has a lease.
-LEASED = b"[resolvd] lease servers:"
+# init waits for the lease of svcd's netd before it lets anyone log in, and
+# says so when that runs out. netd's and resolvd's own lines go to their logs.
+NO_NETWORK = re.compile(rb"\[init\] svcd's netd (?:has no lease|did not take the NIC)")
 REFUSAL = b"Login incorrect"
 # authd's REJECT_DELAY_MS (projects/authd/lib/authd.ritz), in seconds.
 REJECT_DELAY = 1.0
@@ -521,10 +521,7 @@ class Session:
             return 1
         counted = f"Persistent storage (goliath image: boot {self.boot},".encode()
         self.check(counted in out, f"/var/boots on the storage disk counts boot {self.boot}", out)
-        # Its lease line must not land in a command's output.
-        if LEASED not in self.con.seen:
-            self.expect(LEASED)
-        self.check(LEASED in self.con.seen, "netd has a lease", self.con.buf)
+        self.check(NO_NETWORK.search(self.con.seen) is None, "netd has a lease", self.con.seen)
 
         sent = self.answer(self.user, "wrong-password")
         if not self.check(sent is not None, "login asks for the password", self.con.buf):
@@ -854,8 +851,6 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
-        if LEASED not in self.con.seen:
-            self.expect(LEASED)
         for state in (MADE, OPENED):
             job = self.log_in_stalled(qmp, drive, state)
             if job is None or not self.log_out(job):
@@ -912,8 +907,6 @@ class Session:
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
-        if LEASED not in self.con.seen:
-            self.expect(LEASED)
         full_speed = self.refusal()
         if full_speed is None:
             return 1

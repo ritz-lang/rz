@@ -31,7 +31,7 @@ Related: `USERS.md` (jobs, authd, sessions, keys; stages U1-U6 and K0-K8),
 |---|---|---|---|
 | init | the kernel, as pid 1 | POWER, DISPLAY, CHANNEL, NAMESPACE, RESOLVER (all rights), INPUT | the machine powers off |
 | netd | the kernel, at the seat handoff after the boot self-tests (`kernel/src/main.ritz`, `net_seat_handoff`) | IRQ, MMIO and the link and address pages, granted by the kernel (`net/ring1.ritz`) | the kernel resets the NIC and answers NoDev to NetAddr; svcd, where it runs, restarts netd (§4.3), and a boot with no svcd has no network until reboot |
-| resolvd | init (`start_resolvd` in `indium/src/init_modes.ritz`), fire and forget | the ambient three; it becomes the resolver with `ResolverServe`, which needs RESOLVER with GRANT | resolvd supervises itself: `resolvd` runs `resolvd --serve` and restarts it on a failing exit, 3 times, the pause doubling from 250 ms (`dns/harland/src/resolvd.ritz`) |
+| resolvd | svcd, once netd is ready (`indium/services/resolvd.toml`) | NAMESPACE `/` (read) and RESOLVER with GRANT, from its manifest; it becomes the resolver with `ResolverServe` | svcd restarts it (§5.3). A netd that goes does not take it along: it attaches to the next one |
 | prismd | init (`run_split_session`) | DISPLAY and INPUT by `CapGrant` to its pid, the broker channel's end by packed handle down a stdin pipe | init stops prism-session and falls back to the v1 session; no restart |
 | prism-session | init, after a 700 ms window in which prismd must not exit | the broker channel's other end, down its stdin pipe | init stops prismd and falls back to the v1 session |
 | prism_session (v1) | init (`run_session`) | DISPLAY and INPUT, seeded at spawn | init stays alive and shows the last frame |
@@ -381,15 +381,20 @@ The rules:
 | Service | Holds | Notes |
 |---|---|---|
 | authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.password` (sshd's, ELEVATION.md §6.1), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
-| netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
-| resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
-| wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
+| netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3) | `health_ms = 10000`: it is ready once it drives the NIC, which the kernel's netd may have to give up first. `NetAttach` reaches it, not a name: `net` is still to come (§18.1) |
+| resolvd | NAMESPACE `/` (read), for `/etc/resolve.toml` and the hosts file it names; RESOLVER (`serve`); serves `resolver` | `after = ["netd"]`, `health_ms = 5000`. Ready once it holds its name, netd or not: a machine with no NIC still has its hosts file |
+| wifid | WIFI (read, write, assign) | `after = ["netd"]`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
 | prismd | DISPLAY (write); INPUT (read); serves `prismd` and `prismd.broker` | `swap = "stop-start"`: DISPLAY and INPUT can't be held twice |
-| updated | DATASET (write, boot): it stages a clone of the system and confirms it; connects to `net`, `resolver` and `svcd.admin` | §11 |
+| updated | NAMESPACE `/` (read, write, create, delete, list); DATASET (write, boot): it stages a clone of the system and confirms it; connects to `svcd.admin` (`swap`, `view`); serves `updated` and `updated.approve` | §11. `start = "demand"`: the first request starts it, and it then stays. It has no `idle_ms`, as it answers nothing while an install runs |
 | sshd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); RESOLVER (read, derive); CHANNEL (send, recv); connects to `svcd.admin` (`mint`, `sessions`, §21.4), `authd.password` (ELEVATION.md §6.1) and `prism.a11y`; `logins = true` | `projects/ssh/etc/sshd.toml`, shipped at `/etc/sshd/sshd.toml`: the boot word `sshd=on` makes init start a second svcd (`svcd /etc/sshd`) beside the mode, until §17.4 makes it one. It narrows (`derive`) a login's view from its namespace and starts the user's shell in a job of the login's own under `remote` (§3.3), with what the login's account is granted (`logins`: a source of each grant an account's bundle may name, a seed each; one for `remote`; one for the `user` right each login is given, §21.4). Of the names it connects to it passes on `prism.a11y` alone, to each session: which names a session gets is svcd's own list, never the manifest's, and `svcd.admin` and `authd.password` stay sshd's. prismd serves `prism.a11y` only on a developer's boot with `a11y=on` (prism ARCHITECTURE_V2.md, "Accessibility") |
 | svcd | started by init, not from a manifest | holds the union of what manifests may grant; reads `/etc/services`, or the directory its one argument names |
 
-The `sysfs` kind replaces ambient `sysfs_register`: a service may
+The manifests of netd, resolvd, wifid and updated are
+`projects/indium/services/`. They are the image's `/etc/services`, which svcd
+runs beside every mode people work in.
+
+The `sysfs` kind is not built, so `/sys/net` and `/sys/net/dns` are registered
+without a capability. It replaces ambient `sysfs_register`: a service may
 register only the prefixes its manifest lists (`kind = "sysfs"`,
 `prefix = "/sys/net/dns"`).
 
@@ -1171,7 +1176,8 @@ read once, when svcd starts, not at each start of its service. Built (O4):
 all of §18, and with it §15.3's second row and the last column of §15.1
 (`tools/test_service_demand_boot.sh`). Built (O5): the one-shots, timers and
 missed runs of §19, and the `kind`, `health_ms` and `[timer]` keys of §24
-that they need.
+that they need. The `services` test of the `net` session suite
+(`tools/services_session.py`) plays all of it on the shipped set in one boot.
 
 ### 15.1 The states
 
@@ -1246,8 +1252,9 @@ What the kernel has room for bounds how many services run at once
 (`MAX_JOBS` 256, `MAX_PROCS` 512, `PIPE_MAX` 256, 64 service names per boot).
 Each running service costs a job, a pipe and two processes (its own and its
 log collector, §20.2). A start the kernel refuses for room is a crash like
-any other, and `svc status` names the resource. O7 checks the shipped set
-against these and raises what it needs. Two more bind user services (§22): 16
+any other, and `svc status` names the resource. The shipped set is far below
+all of them: with every service of §4.2 up at once it takes eight jobs and
+pipes, sixteen processes and under twenty names. Two more bind user services (§22): 16
 home-key leases at once (`HOME_LEASES_MAX`), of which each logged-in account
 takes one more for its services job, and 256 distinct narrowed paths
 (`NS_ROOTS_MAX`).
@@ -1387,8 +1394,8 @@ init start a second one on `/etc/sshd`; that goes:
   svcd: there is one `svcd.admin`.
 
 `mode=login` starts this svcd too, authd's manifest moves from `/etc/logins`
-to `/etc/services`, and `prismd` and `resolvd` become manifests as §4.2 has
-them, so init no longer starts any service but svcd.
+to `/etc/services`, and `prismd` becomes a manifest as §4.2 has it, so init no
+longer starts any service but svcd. Built so far: `resolvd`'s manifest.
 
 **Decided (D8).** The names stay `svcd` and `svc`.
 
@@ -2167,7 +2174,7 @@ Still open, each written above as recommended:
 | O4 #7110 | held names in the kernel, start on connect, idle stop | 18 |
 | O5 #7111 | one-shots, timers, missed runs | 19 |
 | O6 #7112 | collectors, svcstore, `svc logs`, crash records | 20 |
-| O7 #7113 | one svcd, boot modes, the shipped manifests, shutdown | 15.4, 16.3, 17.3, 17.4 |
+| O7 #7113 | the shipped manifests: dependencies, `health_ms`, on demand; one boot that plays the milestone. Then one svcd with its boot modes (#7805, #7806), prismd (#7807) and shutdown (#7808) | 4.2, 15.4, 16.3, 17.3, 17.4 |
 | O8 #7114 | user services, elevation and installing | 21.4, 21.5, 22 |
 | #7116 | the storage service; it adds `root_critical` | 23 |
 | H1 #7177 | templates and instances, the `instance` verb and its right, the `net` kind | 26.1-26.3, 26.5 |

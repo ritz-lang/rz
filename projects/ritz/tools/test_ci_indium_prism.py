@@ -496,15 +496,12 @@ def test_init_prism_falls_back_when_the_split_session_fails():
 
 
 @pytest.mark.unit
-def test_every_user_mode_starts_resolvd_before_its_session():
-    """AGAST #5726: without resolvd every lookup through the resolver
-    capability fails. Each mode a user works in starts it first: rzsh, the
-    v1 desktop `make prism` boots, and the split session."""
-    for source in (_init_fn("pub fn shell_mode()"), _prism_mode(), _prism_v2_mode()):
-        assert "start_resolvd()" in source, source
-    for source, session in ((_prism_mode(), "run_session(@&steps)"),
-                            (_prism_v2_mode(), "run_split_session(")):
-        assert source.index("start_resolvd()") < source.index(session), source
+def test_every_image_has_svcd_start_resolvd():
+    """Without resolvd every lookup through the resolver capability fails.
+    svcd starts it, beside each mode a user works in (test_boot_mode.ritz)."""
+    manifest = tomllib.loads((INDIUM / "services" / "resolvd.toml").read_text())
+    assert manifest["exec"] == "/bin/resolvd" and manifest["serves"] == ["resolver"], manifest
+    assert manifest.get("enabled", True) and manifest.get("start", "boot") == "boot", manifest
 
 
 PING_BOOT = INDIUM / "tools" / "test_prism_ping_boot.sh"
@@ -598,7 +595,7 @@ def test_dash_verdict_reads_each_command_at_the_command_column():
     fails; a screen with no table yet is no verdict."""
     ps = _prism_session()
     head = "PID USER   STATE   COMMAND"
-    good = [head, "  1 system BLOCKED init", "  4 system BLOCKED resolvd --serve",
+    good = [head, "  1 system BLOCKED init", "  4 system BLOCKED resolvd --control 3",
             " 10 2      RUNNING dash", "", "network"]
     cases = [
         (good, True, "3 processes"),

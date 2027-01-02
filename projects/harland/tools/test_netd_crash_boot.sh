@@ -96,7 +96,7 @@ SH
 chmod +x "$WORK/ticker"
 
 mkdir -p "$WORK/services"
-cp "$PROJECTS_DIR/indium/services/netd.toml" "$HARLAND_DIR"/svc/test/fixtures/services_netd_crash/*.toml \
+cp "$PROJECTS_DIR"/indium/services/{netd,resolvd}.toml "$HARLAND_DIR"/svc/test/fixtures/services_netd_crash/*.toml \
     "$WORK/services/" || setup_error "the service manifests are missing"
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"

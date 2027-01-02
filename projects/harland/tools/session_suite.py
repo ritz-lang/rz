@@ -65,6 +65,7 @@ import indium_session  # noqa: E402
 import program_session  # noqa: E402
 import resolvd_session  # noqa: E402
 import resolve_session  # noqa: E402
+import services_session  # noqa: E402
 import session_fixtures as fixtures  # noqa: E402
 import shell_session  # noqa: E402
 import ssh_elevation_session  # noqa: E402
@@ -260,6 +261,10 @@ def _sshd_port(guest: Guest) -> int:
     return port
 
 
+def play_services(guest: Guest, _host: Host) -> None:
+    services_session.services_checks(guest, DEFAULT_ANSWER)
+
+
 def play_sshd(guest: Guest, host: Host) -> None:
     sshd_session.sshd_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key,
                              host.bad_key, "example.test", DEFAULT_ANSWER)
@@ -346,6 +351,7 @@ SUITES: dict[str, Suite] = {
     "net": Suite(nic="virtio", words="mode=shell services-log=console sshd=on", tests=(
         Test("dig", play_dig, (fixtures.dns,)),
         Test("resolvd", play_resolvd, (fixtures.dns,)),
+        Test("services", play_services, (fixtures.dns, fixtures.scheduled)),
         Test("resolve", play_resolve, (fixtures.dns, fixtures.hello)),
         Test("tempest", play_tempest, (fixtures.dns, fixtures.pages)),
         Test("grab", play_grab, (fixtures.grab,)),

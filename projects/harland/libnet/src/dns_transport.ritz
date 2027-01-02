@@ -28,6 +28,7 @@ import libnet.client {
     socket_of,
 }
 import libnet.error { NetError, ERRNO_NODEV, ERRNO_NFILE, ERRNO_UNREACHABLE }
+import libnet.records { link_mtu }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
 import libnet.tcp { TcpStream }
 import libnet.session { Session }
@@ -36,63 +37,94 @@ import dns.stream { next_reply, query_frame }
 import dns.tcp_frame { Framer, framer_new }
 import dns.transport { DnsTransport, Reply, DnsTransportError, reply_matches }
 
-# The attachment: a global, since NetExchange is over 1 MiB (libnet's
-# NetExchange.init comment).
+# The attachment, which both transports use: a global, since NetExchange is
+# over 1 MiB (libnet's NetExchange.init comment). The session under it is
+# woken and parked on while the exchange is not retired.
 var g_exchange: NetExchange
+var g_session: Session
 
 # A pending bind, close or full request ring is retried after this long.
 const RETRY_MS: u64 = 100
+
+# What else the program looks after while a query waits for its answer. A
+# server that never answers takes every try's whole timeout, longer than
+# svcd lets a service go without answering a Ping.
+pub trait Meanwhile
+    # Called at least every LOOK_MS of a wait.
+    fn look(self: @&Self)
+
+pub const LOOK_MS: u64 = 250
+
+# For a program with nothing else to do.
+pub struct NothingElse
+
+impl Meanwhile for NothingElse
+    fn look(self: @&NothingElse)
+        pass
+
+# Park until netd posts, `ms` pass or it is time to look up. The caller asks
+# libnet again whichever it was.
+fn wait_reply<M: Meanwhile>(meanwhile: @&M, ms: u64)
+    let limit_ms: u64 = if ms < LOOK_MS then ms else LOOK_MS
+    wait_data(@&g_exchange, @g_session, limit_ms)
+    meanwhile.look()
 
 # True once netd is gone and a query's wait heard it: no later query on
 # this exchange can be answered.
 pub fn exchange_is_retired() -> bool
     g_exchange.is_retired()
 
+# Let go of netd: each query fails at once until the next init_exchange.
+# Also how a program that has not attached yet starts.
+pub fn retire_exchange()
+    g_exchange.retire()
+
 # Reset the exchange onto the region `session` mapped.
 pub fn init_exchange(session: @Session)
+    g_session = *session
     g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
 
-# The transport one dig run exchanges with.
-pub struct HarlandTransport
-    session: Session            # the attached exchange, woken and parked on
-    mtu: Option<u32>            # NetInfo's MTU, or None with no driver
+# Wake netd for whatever the last call published.
+fn wake_netd()
+    if not g_exchange.is_retired()
+        g_session.wake(g_exchange.take_published())
 
-impl HarlandTransport
-    # A transport on `session`, sending at `mtu`.
-    pub fn new(session: Session, mtu: Option<u32>) -> HarlandTransport
-        HarlandTransport { session: session, mtu: mtu }
+# UDP over the attached exchange, whichever netd that is.
+pub struct HarlandTransport<M: Meanwhile>
+    meanwhile: M
 
-    # Wake netd for whatever the last call published.
-    fn wake(self: @&HarlandTransport)
-        self.session.wake(g_exchange.take_published())
+impl<M: Meanwhile> HarlandTransport<M>
+    pub fn new(meanwhile: M) -> HarlandTransport<M>
+        HarlandTransport { meanwhile: meanwhile }
 
     # A bound UDP endpoint on a port the service picks.
-    fn bind(self: @&HarlandTransport) -> Result<u32, DnsTransportError>
+    fn bind(self: @&HarlandTransport<M>) -> Result<u32, DnsTransportError>
         loop
             let r = g_exchange.net_bind(0)
-            self.wake()
+            wake_netd()
             match r
                 BindResult.Bound(handle) => return Ok(handle)
                 BindResult.Err(e) => return Err(DnsTransportError.Io(errno_from_raw(e)))
-                BindResult.Pending => wait_data(@&g_exchange, @self.session, RETRY_MS)
+                BindResult.Pending => wait_reply<M>(@&self.meanwhile, RETRY_MS)
 
     # Publish the query to `server`, retrying while the request ring is full.
     fn send(
-        self: @&HarlandTransport, handle: u32, query: [u8], server: SocketAddr
+        self: @&HarlandTransport<M>, handle: u32, query: [u8], server: SocketAddr
     ) -> Result<(), DnsTransportError>
+        let mtu: Option<u32> = link_mtu()       # None with no driver
         loop
-            let r = g_exchange.net_send_to_peer(handle, query, server, self.mtu)
-            self.wake()
+            let r = g_exchange.net_send_to_peer(handle, query, server, mtu)
+            wake_netd()
             match r
                 SendResult.Sent => return Ok(())
-                SendResult.Pending => wait_space(@&g_exchange, @self.session, RETRY_MS)
+                SendResult.Pending => wait_space(@&g_exchange, @g_session, RETRY_MS)
                 SendResult.BadF => return Err(DnsTransportError.Io(errno_from_raw(ERRNO_BADF)))
                 SendResult.Err(e) => return Err(DnsTransportError.Io(errno_from_raw(e)))
 
     # The first datagram from `server` that matches `query`, waiting until
     # the monotonic `deadline` (ms) passes.
     fn receive(
-        self: @&HarlandTransport, handle: u32,
+        self: @&HarlandTransport<M>, handle: u32,
         query: [u8], server: SocketAddr, deadline: u64
     ) -> Result<Reply, DnsTransportError>
         var dst: AppBytes = [0; 2048]     # APP_SLOT, written out as libnet does
@@ -108,7 +140,7 @@ impl HarlandTransport
                     if reply_matches(query, packet, @from, @server)
                         return Ok(Reply { source: from, packet: packet_of(packet) })
                 RecvResult.Empty =>
-                    wait_data(@&g_exchange, @self.session, deadline - now)
+                    wait_reply<M>(@&self.meanwhile, deadline - now)
                 RecvResult.BadF =>
                     return Err(DnsTransportError.Io(errno_from_raw(ERRNO_BADF)))
                 RecvResult.Err(e) =>
@@ -116,18 +148,18 @@ impl HarlandTransport
 
     # Release the endpoint; a failure here cannot change the exchange's
     # answer, so it is not reported.
-    fn close(self: @&HarlandTransport, handle: u32)
+    fn close(self: @&HarlandTransport<M>, handle: u32)
         loop
             let r = g_exchange.net_close(handle)
-            self.wake()
+            wake_netd()
             match r
                 CloseResult.Closed => return
-                CloseResult.Pending => wait_data(@&g_exchange, @self.session, RETRY_MS)
+                CloseResult.Pending => wait_reply<M>(@&self.meanwhile, RETRY_MS)
                 _ => return
 
-impl DnsTransport for HarlandTransport
+impl<M: Meanwhile> DnsTransport for HarlandTransport<M>
     async fn exchange(
-        self: @&HarlandTransport, query: [u8], server: SocketAddr, deadline: u64
+        self: @&HarlandTransport<M>, query: [u8], server: SocketAddr, deadline: u64
     ) -> Result<Reply, DnsTransportError>
         let handle: u32 = self.bind()?
         defer self.close(handle)
@@ -141,51 +173,46 @@ fn packet_of(bytes: [u8]) -> Vec<u8>
         return vec_new<u8>()
     out
 
-# The TCP transport one dig run asks a truncated answer again with.
-pub struct HarlandTcpTransport
-    session: Session            # the attached exchange, woken and parked on
+# TCP over the attached exchange: what a truncated answer is asked again with.
+pub struct HarlandTcpTransport<M: Meanwhile>
+    meanwhile: M
 
-impl HarlandTcpTransport
-    # A transport on `session`.
-    pub fn new(session: Session) -> HarlandTcpTransport
-        HarlandTcpTransport { session: session }
-
-    # Wake netd for whatever the last call published.
-    fn wake(self: @&HarlandTcpTransport)
-        self.session.wake(g_exchange.take_published())
+impl<M: Meanwhile> HarlandTcpTransport<M>
+    pub fn new(meanwhile: M) -> HarlandTcpTransport<M>
+        HarlandTcpTransport { meanwhile: meanwhile }
 
     # Park until the service posts or the monotonic `deadline` (ms) comes;
     # Err(Timeout) once it has passed.
-    fn park(self: @&HarlandTcpTransport, deadline: u64) -> Result<(), DnsTransportError>
+    fn park(self: @&HarlandTcpTransport<M>, deadline: u64) -> Result<(), DnsTransportError>
         let now: u64 = now_millis() as u64
         if now >= deadline
             return Err(DnsTransportError.Timeout)
-        wait_data(@&g_exchange, @self.session, deadline - now)
+        wait_reply<M>(@&self.meanwhile, deadline - now)
         Ok(())
 
     # A stream to `server` once the handshake completes, before `deadline`.
     fn connect(
-        self: @&HarlandTcpTransport, server: SocketAddr, deadline: u64
+        self: @&HarlandTcpTransport<M>, server: SocketAddr, deadline: u64
     ) -> Result<TcpStream, DnsTransportError>
         loop
             let pending: Option<TcpStream> = match TcpStream.connect(@&g_exchange, server)
                 Ok(v) => v
                 Err(e) => return Err(stream_error(e))
-            self.wake()
+            wake_netd()
             match pending
                 Some(stream) => return Ok(stream)
                 None => self.park(deadline)?
 
     # Queue every byte of `frame`, parking while the request ring is full.
     fn send(
-        self: @&HarlandTcpTransport, stream: @TcpStream, frame: [u8], deadline: u64
+        self: @&HarlandTcpTransport<M>, stream: @TcpStream, frame: [u8], deadline: u64
     ) -> Result<(), DnsTransportError>
         var sent: i64 = 0
         while sent < frame.len
             let n: i64 = match stream.write_all(frame[sent..frame.len])
                 Ok(k) => k
                 Err(e) => return Err(stream_error(e))
-            self.wake()
+            wake_netd()
             if n > 0
                 sent += n
             else
@@ -195,7 +222,7 @@ impl HarlandTcpTransport
     # Read until a frame answers `query`, the server closes, or `deadline`
     # passes.
     fn receive(
-        self: @&HarlandTcpTransport, stream: @TcpStream,
+        self: @&HarlandTcpTransport<M>, stream: @TcpStream,
         query: [u8], server: @SocketAddr, deadline: u64
     ) -> Result<Reply, DnsTransportError>
         var framer: Framer = framer_new()
@@ -218,9 +245,9 @@ impl HarlandTcpTransport
                 None =>
                     self.park(deadline)?
 
-impl DnsTransport for HarlandTcpTransport
+impl<M: Meanwhile> DnsTransport for HarlandTcpTransport<M>
     async fn exchange(
-        self: @&HarlandTcpTransport, query: [u8], server: SocketAddr, deadline: u64
+        self: @&HarlandTcpTransport<M>, query: [u8], server: SocketAddr, deadline: u64
     ) -> Result<Reply, DnsTransportError>
         let frame: Vec<u8> = query_frame(query)?
         let stream: TcpStream = self.connect(server, deadline)?

@@ -14,8 +14,8 @@ BOOTS lists every boot tool whose session waits on `[netd] configured`
 must write the word into the command line it boots. A new boot that waits
 on the line joins the table.
 
-In mode=login svcd's netd always writes to its log: a session there waits
-for resolvd's `[resolvd] lease servers:` (LEASED in login_session.py).
+A mode=login session waits for no such line: init lets nobody log in before
+svcd's netd has its lease (NO_NETWORK in login_session.py).
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_services_log_boots.py -q
@@ -70,7 +70,7 @@ def test_boots_keep_services_on_the_console():
     bad += [f"session suite {name} waits on it too: add `{CONSOLE_WORD}`"
             for name, suite in session_suite.SUITES.items()
             if suite.nic and CONSOLE_WORD not in suite.words]
-    bad += [f"{tool.relative_to(ROOT)} boots mode=login: wait for login_session.LEASED, "
+    bad += [f"{tool.relative_to(ROOT)} boots mode=login: look for login_session.NO_NETWORK, "
             f"not `[netd] configured`"
             for tool in sorted(ROOT.glob("projects/*/tools/*.sh"))
             if LOGIN_SESSION.search(tool.read_text()) and "NETD_CONFIGURED" in tool.read_text()]

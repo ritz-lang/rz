@@ -293,11 +293,18 @@ client.
   (239) and then spawns: `confine --resolver corp -- CMD` or `confine
   --no-resolver -- CMD`. The narrowed capability is READ alone and can only
   be kept or dropped after that, so nothing below it widens it again.
-- **Failure.** `/bin/resolvd` supervises `/bin/resolvd --serve` and starts
-  it again after a failure, up to three times with a doubling pause. When
-  the service exits, each client's handle sees `PEER_CLOSE`, so a call in
-  flight fails with `Closed` instead of hanging, and the client attaches
-  again.
+- **Failure.** svcd starts `/bin/resolvd` after netd and restarts it when it
+  fails (`projects/indium/services/resolvd.toml`, [`SUPERVISOR.md`](SUPERVISOR.md)).
+  When it exits, each client's handle sees `PEER_CLOSE`, so a call in flight
+  fails with `Closed` instead of hanging, and the client attaches again. An
+  attach made while svcd is starting it waits until it is ready.
+- **netd gone.** resolvd stays when netd restarts: it attaches to the next
+  one, and its clients, its cache and what `resolvctl` changed are kept. A
+  request made in between is held for up to 3 s, until the new netd has its
+  lease. If the lease names other servers the cache goes before the request
+  is answered. After 3 s it is answered from the hosts file and the cache,
+  and fails if neither has the name; a netd that is up by then with no lease
+  is on no network, and the cache goes too.
 
 ## The client
 

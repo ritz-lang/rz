@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import services_session
 from deckard_session import AUTH_SECRET_ENV, AUTH_USER, git
 from session_guest import free_port
 from ssh_elevation_session import INSTALLED, MANIFEST, SERVICE, SHARED
@@ -359,6 +360,15 @@ def loners(h: Host) -> None:
     for name in LONERS:
         manifest = h.work / f"{name}.toml"
         manifest.write_text(loner_manifest(name))
+        h.add_file(manifest, f"/etc/services/{name}.toml")
+
+
+def scheduled(h: Host) -> None:
+    """A client of the updater and a one-shot with a timer, beside the
+    image's own services."""
+    for name, text in services_session.MANIFESTS.items():
+        manifest = h.work / f"{name}.toml"
+        manifest.write_text(text)
         h.add_file(manifest, f"/etc/services/{name}.toml")
 
 

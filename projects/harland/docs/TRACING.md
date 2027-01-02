@@ -211,8 +211,8 @@ Who holds it:
 
 A child inherits `TRACE` only from a session's copy, one holding `INHERIT`
 and not `SEED` (`cap_inherit_job`), and only on the job it is born into.
-init's own handle holds `SEED`, so resolvd and the other programs init
-starts do not get it. An exact-caps child holds its seeds alone: svcd gives
+init's own handle holds `SEED`, so the programs init starts do not
+get it. An exact-caps child holds its seeds alone: svcd gives
 a service that spawns `SPAWN`, `GRANT` and `DERIVE` on its job, and sshd
 gives a remote shell `SPAWN` and `GRANT`, so neither can trace. Every
 program of a Prism session inherits the session's `TRACE` today; an app

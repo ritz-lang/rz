@@ -452,7 +452,7 @@ SESSION = [
      _table_has_forwards),
     ("ps", "ps lists the processes from /sys/proc",
      lambda ls: any("rzsh" in line for line in ls)),
-    services_step(3),
+    services_step(4),
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
@@ -1559,7 +1559,7 @@ def strace_program_session(con: "Console", timeout: float) -> int:
     return fails
 
 
-def scripted_session(con: "Console", timeout: float, services: int = 3) -> int | None:
+def scripted_session(con: "Console", timeout: float, services: int = 4) -> int | None:
     """The whole session but `exit`: SESSION on an image with `services`
     services, then the process, terminal, paste and progress checks. The
     number of failed checks; None when a SESSION command never came back to
