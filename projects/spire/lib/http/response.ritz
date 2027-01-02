@@ -4,13 +4,25 @@
 #
 # Provides a high-level response abstraction with convenient builder methods.
 
+import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.strview { StrView }
 
+import http.field_text { valid_header_name, valid_header_value }
 import http.types { STATUS_OK, STATUS_CREATED, STATUS_NO_CONTENT, STATUS_MOVED_PERMANENTLY, STATUS_FOUND, STATUS_SEE_OTHER, STATUS_BAD_REQUEST, STATUS_UNAUTHORIZED, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_INTERNAL_SERVER_ERROR }
 
 # Maximum sizes
 const MAX_BODY_SIZE: i64 = 65536
 const MAX_HEADERS: i64 = 32
+const MAX_HEADER_NAME: i64 = 128
+const MAX_HEADER_VALUE: i64 = 512
+
+# Why a response can't carry a header.
+pub enum HeaderError
+    BadName                  # not an HTTP token
+    BadValue                 # a control byte, such as a line break
+    TooLong                  # over MAX_HEADER_NAME or MAX_HEADER_VALUE
+    TooMany                  # MAX_HEADERS are set already
 
 # Response header
 struct ResponseHeader
@@ -81,42 +93,47 @@ pub fn response_internal_error() -> Response
 # Content Type Helpers
 # ============================================================================
 
+fn response_of_type(content_type: Span<u8>, body: *Span<u8>) -> Response
+    var res: Response = response_ok()
+    match response_set_header(@res, "Content-Type", content_type)
+        Ok(_) => pass
+        Err(_) => unreachable("a content type of ours fits an empty response")
+    response_set_body(@res, body)
+    res
+
 # Set HTML response
 pub fn response_html(body: *Span<u8>) -> Response
-    var res: Response = response_ok()
-    response_set_header(@res, "Content-Type", "text/html; charset=utf-8")
-    response_set_body(@res, body)
-    return res
+    response_of_type("text/html; charset=utf-8", body)
 
 # Set JSON string response
 pub fn response_json_str(body: *Span<u8>) -> Response
-    var res: Response = response_ok()
-    response_set_header(@res, "Content-Type", "application/json")
-    response_set_body(@res, body)
-    return res
+    response_of_type("application/json", body)
 
 # Set plain text response
 pub fn response_text(body: *Span<u8>) -> Response
-    var res: Response = response_ok()
-    response_set_header(@res, "Content-Type", "text/plain; charset=utf-8")
-    response_set_body(@res, body)
-    return res
+    response_of_type("text/plain; charset=utf-8", body)
 
 # ============================================================================
 # Redirects
 # ============================================================================
 
-# 302 Found redirect
-pub fn response_redirect(location: *Span<u8>) -> Response
-    var res: Response = response_with_status(STATUS_FOUND)
-    response_set_header(@res, "Location", *location)
-    return res
+# A `status` redirect, or a 400 when `location` can't be a header: it often
+# comes from the request.
+fn redirect_to(status: i32, location: Span<u8>) -> Response
+    var res: Response = response_with_status(status)
+    match response_set_header(@res, "Location", location)
+        Ok(_) => pass
+        Err(_) =>
+            response_set_status(@res, STATUS_BAD_REQUEST)
+    res
 
-# 301 Moved Permanently redirect
+# 302 Found redirect; 400 when `location` can't be a header
+pub fn response_redirect(location: *Span<u8>) -> Response
+    redirect_to(STATUS_FOUND, *location)
+
+# 301 Moved Permanently redirect; 400 when `location` can't be a header
 pub fn response_redirect_permanent(location: *Span<u8>) -> Response
-    var res: Response = response_with_status(STATUS_MOVED_PERMANENTLY)
-    response_set_header(@res, "Location", *location)
-    return res
+    redirect_to(STATUS_MOVED_PERMANENTLY, *location)
 
 # ============================================================================
 # Accessors
@@ -141,23 +158,30 @@ pub fn response_body_len(self: *Response) -> i64
 pub fn response_set_status(self: *Response, status: i32)
     self.status = status
 
-pub fn response_set_header(self: *Response, name: Span<u8>, value: Span<u8>)
+# Add a header, or leave the response as it was and say why not. A header is
+# never cut to fit.
+pub fn response_set_header(
+    self: *Response,
+    name: Span<u8>,
+    value: Span<u8>
+) -> Result<(), HeaderError>
+    if not valid_header_name(name.as_strview())
+        return Err(HeaderError.BadName)
+    if not valid_header_value(value.as_strview())
+        return Err(HeaderError.BadValue)
+    if name.len > MAX_HEADER_NAME or value.len > MAX_HEADER_VALUE
+        return Err(HeaderError.TooLong)
     if self.header_count >= MAX_HEADERS
-        return
+        return Err(HeaderError.TooMany)
     let idx: i64 = self.header_count
-    # Copy name
-    var i: i64 = 0
-    while i < name.len and i < 128
-        self.headers[idx].name[i] = *(name.ptr + i)
-        i += 1
-    self.headers[idx].name_len = i
-    # Copy value
-    i = 0
-    while i < value.len and i < 512
-        self.headers[idx].value[i] = *(value.ptr + i)
-        i += 1
-    self.headers[idx].value_len = i
+    for i in 0..name.len
+        self.headers[idx].name[i] = name[i]
+    self.headers[idx].name_len = name.len
+    for i in 0..value.len
+        self.headers[idx].value[i] = value[i]
+    self.headers[idx].value_len = value.len
     self.header_count += 1
+    Ok(())
 
 pub fn response_set_body(self: *Response, body: *Span<u8>)
     var i: i64 = 0

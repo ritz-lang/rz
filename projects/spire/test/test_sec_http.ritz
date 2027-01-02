@@ -3,10 +3,12 @@ import ritzlib.ct { ct_eq }
 import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import http.types { METHOD_GET }
+import http.types { METHOD_GET, STATUS_BAD_REQUEST }
+import spire.form.mod { FormData, form_parse, form_get }
 import spire.http.request
+import spire.http.response
 import spire.middleware.mod
 
 fn get_request(path: StrView) -> Request
@@ -37,4 +39,117 @@ fn test_auth_check_refuses_an_unverified_token() -> i32
     let sessions = OneSession { token: "s3cret", user: "admin" }
     let result: AuthResult = auth_check(@req, @sessions)
     assert auth_is_authenticated(@result) == 0, "a name is not a credential"
+    0
+
+# `next=/a%0D%0ASet-Cookie: s=1`, redirected to.
+[[test]]
+fn test_redirect_refuses_a_line_break_in_the_location() -> i32
+    let form: FormData = form_parse("next=/a%0D%0ASet-Cookie:%20s=1")
+    let next: StrView = match form_get(@form, "next")
+        Some(v) => v
+        None => ""
+    let target: Span<u8> = span_from_strview(next)
+    let resp: Response = response_redirect(@target)
+    for i in 0..response_header_count(@resp)
+        let value: Span<u8> = response_header_value(@resp, i)
+        for b in value.as_strview()
+            assert b != 13 and b != 10, "a header value is one line"
+    assert response_status(@resp) == STATUS_BAD_REQUEST, "no redirect without a target"
+    0
+
+fn refusal(result: Result<(), HeaderError>) -> StrView
+    match result
+        Ok(_) => "none"
+        Err(e) =>
+            match e
+                BadName => "BadName"
+                BadValue => "BadValue"
+                TooLong => "TooLong"
+                TooMany => "TooMany"
+
+[[test]]
+fn test_response_set_header_says_why_it_refuses() -> i32
+    var resp: Response = response_ok()
+    var long: String = string_new()
+    for _ in 0..512
+        long.push('v')
+    let fits: Span<u8> = long.as_view().as_bytes()
+    assert refusal(response_set_header(@resp, "X-Long", fits)).eq("none"), "512 bytes fit"
+    assert refusal(response_set_header(@resp, "X: y", "v")).eq("BadName"), "a separator"
+    assert refusal(response_set_header(@resp, "X", "a\nb")).eq("BadValue"), "a line break"
+    long.push('v')
+    let over: Span<u8> = long.as_view().as_bytes()
+    assert refusal(response_set_header(@resp, "X", over)).eq("TooLong"), "513 bytes do not"
+    assert refusal(response_set_header(@resp, over, "v")).eq("TooLong"), "nor as a name"
+    assert response_header_count(@resp) == 1, "a refused header leaves nothing behind"
+    for _ in 1..32
+        assert refusal(response_set_header(@resp, "X", "v")).eq("none"), "32 headers fit"
+    assert refusal(response_set_header(@resp, "X", "v")).eq("TooMany"), "the 33rd does not"
+    0
+
+# A 300-byte token, as a signed one is.
+[[test]]
+fn test_request_refuses_to_cut_a_long_header_value() -> i32
+    var value: String = string_from("Bearer ")
+    for _ in 0..300
+        value.push('t')
+    var req: Request = get_request("/")
+    add_header(@&req, "Authorization", value.as_view())
+    let name: Span<u8> = span_from_strview("Authorization")
+    var got: Span<u8>
+    assert request_header(@req, @name, @got) == 1, "the header is there"
+    assert got.as_strview().eq(value.as_view()), "as it was sent"
+    0
+
+# A form post a browser sends without a preflight, naming JSON in a parameter.
+[[test]]
+fn test_request_is_json_refuses_a_media_type_parameter() -> i32
+    var req: Request = get_request("/")
+    add_header(@&req, "Content-Type", "text/plain; x=application/json")
+    assert request_is_json(@req) == 0, "the media type is text/plain"
+    0
+
+[[test]]
+fn test_request_is_json_reads_the_media_type_in_any_case() -> i32
+    var req: Request = get_request("/")
+    add_header(@&req, "Content-Type", "Application/JSON ; charset=utf-8")
+    assert request_is_json(@req) == 1, "case and space around it don't matter"
+    0
+
+[[test]]
+fn test_request_is_form_refuses_a_media_type_parameter() -> i32
+    var req: Request = get_request("/")
+    add_header(@&req, "Content-Type", "text/plain; x=application/x-www-form-urlencoded")
+    assert request_is_form(@req) == 0, "the media type is text/plain"
+    0
+
+# More of everything than a fixed table holds.
+[[test]]
+fn test_request_keeps_all_it_is_given() -> i32
+    var path: String = string_from("/")
+    for _ in 0..2000
+        path.push('p')
+    var body: String = string_new()
+    for _ in 0..70000
+        body.push('b')
+    var req: Request = get_request(path.as_view())
+    for _ in 0..64
+        add_header(@&req, "X-Pad", "v")
+    add_header(@&req, "X-Last", "here")
+    let text: Span<u8> = body.as_view().as_bytes()
+    request_set_body(@req, @text)
+    assert request_path(@req).as_strview().eq(path.as_view()), "the whole path"
+    assert request_body_len(@req) == 70000, "the whole body"
+    let name: Span<u8> = span_from_strview("X-Last")
+    var got: Span<u8>
+    assert request_header(@req, @name, @got) == 1, "the 65th header"
+    0
+
+# A path with a control byte in it, in the JSON log line.
+[[test]]
+fn test_request_log_json_escapes_a_control_byte() -> i32
+    let req: Request = get_request("/a\nb")
+    let log: RequestLog = request_log_new(@req)
+    let line: String = request_log_json(@log)
+    assert line.contains("\"path\":\"/a\\nb\""), "one line per request"
     0
