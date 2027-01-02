@@ -1,0 +1,191 @@
+# A sync on devices that hold their writes back (CombinedWrites), one or a
+# mirror of two: which device's failure the sync reports, and what may look
+# at the pool between its first step and its last.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import goliath.combined_writes { CombinedWrites }
+import goliath.format { BLOCK_SIZE }
+import goliath.pool_mount { Mounted, PoolDevices, pool_mount }
+import goliath.pool_space { PoolSpace }
+import goliath.ref { Laddr }
+import goliath.scrub { ScrubError, scrub_step }
+import goliath.tree { StoreError }
+import goliath.txg { DeviceFlush, TxgError }
+import goliath.volume { SyncBatch, SyncStart, Volume, VolumeError, volume_open_logged }
+import test.support.file_volume { bytes_of }
+import test.support.sim_device { SimDevice, SIM_UNLIMITED }
+import test.support.sim_labels { SimLabels }
+import test.support.sim_pool { formatted_set }
+
+type Disk = CombinedWrites<SimLabels>
+type Vol = Volume<PoolDevices<Disk>, PoolSpace>
+
+# Past the inline limit, so the file has a record of its own.
+const FILE_BYTES: i64 = 20000
+const SCRUB_BUDGET: i64 = 1000
+
+# The logged volume on `sims`, each behind CombinedWrites, in order.
+[[test_helper]]
+fn logged(sims: [SimLabels]) -> Vol
+    var devs: Vec<Disk> = vec_new<Disk>()
+    for i in 0..sims.len
+        devs.push(CombinedWrites.new(SimLabels { sim: sims[i].sim.copy() }))
+    let mounted: Mounted<Disk> = match pool_mount<Disk>(devs)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the pool mounts"
+            unreachable("the assert stops the test")
+    var g = mounted.groups
+    let id: [16]u8 = g.device().pool_id()
+    match volume_open_logged(g, 1000, id)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+
+fn sim_of(v: @&Vol, d: i64) -> @&SimDevice
+    @&v.groups().device().devs[d].dev.sim
+
+# A volume on `devices` devices, committed, with /f written since.
+[[test_helper]]
+fn owed(devices: i64) -> Vol
+    let sims: Vec<SimLabels> = formatted_set(devices)
+    var v: Vol = logged(sims[0..sims.len()])
+    assert v.commit().is_ok(), "the volume commits"
+    let data: Vec<u8> = bytes_of(FILE_BYTES, 1)
+    assert v.write("/f", data[0..data.len()], None, false, 2000).is_ok(), "the file is written"
+    v
+
+[[test_helper]]
+fn reads_back(v: @&Vol)
+    match v.read("/f")
+        Ok(found) =>
+            let want: Vec<u8> = bytes_of(FILE_BYTES, 1)
+            assert found.len() == want.len(), "the file's length"
+            for i in 0..want.len()
+                assert found[i] == want[i], "the file's bytes"
+        Err(_) =>
+            assert false, "the file reads"
+
+# The volume opened again on copies of its devices, as a power cut now
+# leaves them.
+[[test_helper]]
+fn after_a_cut(v: @&Vol) -> Vol
+    var sims: Vec<SimLabels> = vec_new<SimLabels>()
+    for d in 0..v.groups().device().count()
+        var sim: SimDevice = sim_of(v, d).copy()
+        sim.set_write_calls(SIM_UNLIMITED)
+        sim.power_loss()
+        sims.push(SimLabels { sim: sim })
+    logged(sims[0..sims.len()])
+
+# A mirror one device of which takes no write syncs on the other: Ok, the
+# first absent and not flushed, the change durable.
+[[test_helper]]
+fn syncs_without(bad: i64)
+    var v: Vol = owed(2)
+    let good: i64 = 1 - bad
+    let bad_flushes: i64 = sim_of(@&v, bad).flush_count()
+    let good_flushes: i64 = sim_of(@&v, good).flush_count()
+    sim_of(@&v, bad).set_write_calls(0)
+    assert v.sync().is_ok(), "the mirror carries the sync"
+    let absent: Vec<u64> = v.groups().device().absent_ids()
+    assert absent.len() == 1, "one device is dropped"
+    assert not v.groups().device().present[bad], "the one that took no write"
+    assert sim_of(@&v, bad).flush_count() == bad_flushes, "it is not flushed"
+    assert sim_of(@&v, good).flush_count() == good_flushes + 1, "the other is, once"
+    reads_back(@&v)
+    var back: Vol = after_a_cut(@&v)
+    reads_back(@&back)
+
+[[test]]
+fn test_log_send_that_fails_on_either_mirror_device_syncs_on_the_other() -> i32
+    syncs_without(0)
+    syncs_without(1)
+    0
+
+# No device left to take the writes: the sync is Io, and the one after it,
+# with the last device back, is a commit.
+[[test]]
+fn test_log_send_that_fails_on_both_mirror_devices_fails_the_sync() -> i32
+    var v: Vol = owed(2)
+    sim_of(@&v, 0).set_write_calls(0)
+    sim_of(@&v, 1).set_write_calls(0)
+    match v.sync()
+        Ok(_) =>
+            assert false, "no device took the log"
+        Err(why) =>
+            match why
+                VolumeError.Io => pass
+                _ =>
+                    assert false, "Io"
+    assert v.groups().device().absent_ids().len() == 1, "the last device stays"
+    0
+
+# A block written between a sync's first step and its last is refused before
+# a device sees it, so no mirror device is dropped for refusing it.
+[[test]]
+fn test_log_send_refuses_a_block_write_until_the_sync_ends() -> i32
+    var v: Vol = owed(2)
+    let batch: SyncBatch = match begun(@&v)
+        Some(b) => b
+        None => return 1
+    let block: Vec<u8> = vec_zeroed<u8>(BLOCK_SIZE)
+    match v.groups().device().write_blocks(Laddr { block: 0 }, block[0..BLOCK_SIZE])
+        Ok(_) =>
+            assert false, "the write was taken"
+        Err(why) => assert why == StoreError.ReadOnly, "ReadOnly"
+    let done: DeviceFlush = v.sync_flush()
+    assert v.sync_end(batch, done).is_ok(), "the sync ends"
+    assert v.groups().device().absent_ids().len() == 0, "both devices stay"
+    0
+
+# The batch a sync_begin of `v` leaves to flush; None, the test failed, when
+# it leaves none.
+[[test_helper]]
+fn begun(v: @&Vol) -> Option<SyncBatch>
+    match v.sync_begin()
+        Ok(start) =>
+            match start
+                SyncStart.Flush(batch) => return Some(batch)
+                SyncStart.Durable =>
+                    assert false, "the log is owed a flush"
+        Err(_) =>
+            assert false, "the sync begins"
+    None
+
+# Between a sync's first step and its last a read may be answered from bytes
+# no device has, so a scrub step is refused; after it one runs.
+[[test]]
+fn test_log_send_refuses_a_scrub_until_the_sync_ends() -> i32
+    var v: Vol = owed(1)
+    let batch: SyncBatch = match begun(@&v)
+        Some(b) => b
+        None => return 1
+    let reads: i64 = sim_of(@&v, 0).read_count()
+    scrub_refused(@&v)
+    let done: DeviceFlush = v.sync_flush()
+    scrub_refused(@&v)
+    assert sim_of(@&v, 0).read_count() == reads, "it looked at nothing"
+    reads_back(@&v)
+    assert v.sync_end(batch, done).is_ok(), "the sync ends"
+    assert scrub_step<Disk>(v.groups(), SCRUB_BUDGET).is_ok(), "a scrub runs after it"
+    reads_back(@&v)
+    0
+
+[[test_helper]]
+fn scrub_refused(v: @&Vol)
+    match scrub_step<Disk>(v.groups(), SCRUB_BUDGET)
+        Ok(_) =>
+            assert false, "a scrub ran beside the sync's writes"
+        Err(why) =>
+            match why
+                ScrubError.Txg(busy) =>
+                    match busy
+                        TxgError.Busy => pass
+                        _ =>
+                            assert false, "Busy"
+                _ =>
+                    assert false, "Txg(Busy)"

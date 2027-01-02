@@ -46,7 +46,7 @@ changes nothing else.
 | write | append to `wbuf` | `Volume.write_at` into the open group, in pieces (the shadow for a truncating open) |
 | ftruncate | whole-file rewrite | `Volume.truncate` |
 | close | merge, rewrite the file, save later | the shadow moved over the path; `Volume.close_file`, save later |
-| fsync, O_SYNC close | durable commit of the whole file | `Volume.sync`: one intent-log flush. An fsync lends the save gate to lookups while the device flushes (`fs/save_gate.ritz`); an O_SYNC close flushes holding it |
+| fsync, O_SYNC close | durable commit of the whole file | `Volume.sync`: one intent-log flush. An fsync lends the save gate to lookups while the device takes the log write and flushes (`fs/save_gate.ritz`); an O_SYNC close flushes holding it |
 | fstat | the stat taken at open | `Volume.stat_handle` |
 | stat, lstat, readlink, link resolution | the namespace | `Volume.stat`, `read_link`, `first_link` |
 | getdents, readdir, chdir | the held directory blob | `Volume.entries_page` from a name hash; getdents resumes at the fd's position, a place in hash order (`fs/pool_list.ritz`), so entries made or removed meanwhile move no other |

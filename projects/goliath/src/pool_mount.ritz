@@ -239,6 +239,7 @@ pub struct PoolDevices<D>
     scanning: bool              # a block no copy holds is looked for by hash (salvage)
     scan: BlockScan
     named_keys: Vec<NamedKey>   # each key index a block of the held states names, by dataset
+    flushing: bool              # from flush_begin to flush_end: nothing else is written
     held: Option<HeldWrites>    # Some while nothing may reach the devices: what was written since
 
 impl<D: LabelDevice> PoolDevices<D>
@@ -265,6 +266,7 @@ impl<D: LabelDevice> PoolDevices<D>
             scanning: scanning,
             scan: BlockScan.new(),
             named_keys: vec_new<NamedKey>(),
+            flushing: false,
             held: None,
         }
 
@@ -418,6 +420,11 @@ impl<D: LabelDevice> PoolDevices<D>
     pub fn hold_writes(self: @&PoolDevices<D>)
         self.held = Some(HeldWrites.new())
 
+    # True from `flush_begin` until `flush_end`: a read may be answered from
+    # bytes no device holds yet.
+    pub fn is_flushing(self: @PoolDevices<D>) -> bool
+        self.flushing
+
     # True from `hold_writes` until `release_writes`.
     pub fn holds_writes(self: @PoolDevices<D>) -> bool
         self.held.is_some()
@@ -437,7 +444,7 @@ impl<D: LabelDevice> PoolDevices<D>
     # A device that fails is dropped while another holds the block; Io when
     # no copy landed.
     fn write_every(self: @&PoolDevices<D>, at: Laddr, from: [u8]) -> Result<(), StoreError>
-        if self.read_only
+        if self.read_only or self.flushing
             return Err(StoreError.ReadOnly)
         match @&self.held
             Some(writes) =>
@@ -674,22 +681,21 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
         let done: DeviceFlush = self.flush_devices()
         self.flush_end(done)
 
-    # The queued repairs written, and what each present device holds back
-    # sent; a device that fails to send is dropped as device_failed says.
+    # The queued repairs written, and what every device holds back kept in
+    # place for flush_devices to send.
     fn flush_begin(self: @&PoolDevices<D>) -> Result<(), StoreError>
         if self.held.is_some()
             return Err(StoreError.ReadOnly)
         self.write_repairs()?
         for d in 0..self.devs.len()
-            if not self.present[d]
-                continue
-            match self.devs[d].send_held()
-                Ok(_) => pass
-                Err(e) => self.device_failed(d, store_error(e))?
+            self.devs[d].freeze()
+        self.flushing = true
         Ok(())
 
-    # Each present device flushed, its failure noted for flush_end. Only a
-    # write drops a device, so reads may run beside it.
+    # What each present device holds back sent, then that device flushed, its
+    # failure noted for flush_end: one whose writes were not all sent is not
+    # flushed. Reads may run beside it, and take from memory what is being
+    # sent, so a check of what the devices hold may not (is_flushing).
     fn flush_devices(self: @&PoolDevices<D>) -> DeviceFlush
         var done: DeviceFlush = DeviceFlush.all_flushed()
         for d in 0..self.devs.len()
@@ -700,9 +706,12 @@ impl<D: LabelDevice> RootSink for PoolDevices<D>
                 Err(e) => done.note(d, store_error(e))
         done
 
-    # Each device whose flush failed, dropped as device_failed says, unless
-    # it is absent already.
+    # Each device whose send or flush failed, dropped as device_failed says,
+    # unless it is absent already. No read is running.
     fn flush_end(self: @&PoolDevices<D>, done: DeviceFlush) -> Result<(), StoreError>
+        for d in 0..self.devs.len()
+            self.devs[d].thaw()
+        self.flushing = false
         for i in 0..done.failed.len()
             let d: i64 = done.failed[i].device
             if self.present[d]
@@ -1084,6 +1093,7 @@ pub fn groups_on<D: LabelDevice + NodeStore>(
         scanning: false,
         scan: BlockScan.new(),
         named_keys: named,
+        flushing: false,
         held: None,
     }
     let opened = match sealers
