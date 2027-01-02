@@ -45,6 +45,12 @@ const FULL_SEGMENT: u8 = 255
 # The granule position of a page on which no packet ends.
 const NO_GRANULE: i64 = -1
 
+# The bytes one search may CRC-check in vain. A false header costs up to a
+# page, 65307 bytes, and headers can overlap every few bytes, so unbounded
+# work is thousands of times the input. This is 64 damaged pages of the
+# greatest length.
+const MAX_WASTED_CRC: i64 = 4 * 1024 * 1024
+
 # CRC-32 with polynomial 0x04C11DB7, unreflected, from a zero register and
 # with no final complement: not zlib's CRC-32. Entry i is the register after
 # shifting byte i through it.
@@ -201,30 +207,7 @@ pub fn parse_page(bytes: [u8], at: i64) -> Result<Page, OggError>
     })
 
 
-# The first page starting at or after `from` and before `until` that
-# parses, CRC and all: a capture pattern inside a packet's bytes, or a
-# damaged page, is passed over.
-fn page_from(bytes: [u8], from: i64, until: i64) -> Option<Page>
-    let start: i64 = if from < 0 then 0 else from
-    let end: i64 = if until < bytes.len then until else bytes.len
-    for at in start..end
-        if has_capture(bytes, at)
-            match parse_page(bytes, at)
-                Ok(pg) => return Some(pg)
-                Err(_) => pass
-    None
-
-
-# The page whose capture pattern is at `at`, when one is there and parses.
-fn whole_page_at(bytes: [u8], at: i64) -> Option<Page>
-    if not has_capture(bytes, at)
-        return None
-    match parse_page(bytes, at)
-        Ok(pg) => Some(pg)
-        Err(_) => None
-
-
-# What the first link walk needs of a page header: where the page after it
+# What a page header says without its CRC checked: where the page after it
 # starts, and whether it opens a stream.
 struct PageHop
     next_at: i64
@@ -245,11 +228,72 @@ fn page_hop(bytes: [u8], at: i64) -> Option<PageHop>
     Some(PageHop { next_at: next_at, bos: (bytes[at + AT_FLAGS] & FLAG_BOS) != 0 })
 
 
+# A search of `bytes` for pages that parse, CRC and all. One is made for each
+# whole operation, however many pages it looks at: once MAX_WASTED_CRC bytes
+# have been checked for pages that fail, it finds no more.
+struct PageSearch
+    bytes: [u8]
+    crc_left: i64               # the bytes it may still check in vain
+
+impl PageSearch
+    fn new(bytes: [u8]) -> PageSearch
+        PageSearch { bytes: bytes, crc_left: MAX_WASTED_CRC }
+
+    # The page whose capture pattern is at `at`, when one is there and parses.
+    fn page_at(self: @&PageSearch, at: i64) -> Option<Page>
+        if self.crc_left <= 0 or not has_capture(self.bytes, at)
+            return None
+        match parse_page(self.bytes, at)
+            Ok(pg) => Some(pg)
+            Err(e) =>
+                match e
+                    BadCrc(_) => self.charge(at)
+                    _ => pass       # refused before its CRC was computed
+                None
+
+    # Spend what checking the page at `at` cost.
+    fn charge(self: @&PageSearch, at: i64)
+        match page_hop(self.bytes, at)
+            Some(hop) =>
+                self.crc_left -= hop.next_at - at
+            None => pass
+
+    # The first page starting at or after `from` and before `until` that
+    # parses: a capture pattern inside a packet's bytes, or a damaged page,
+    # is passed over.
+    fn page_from(self: @&PageSearch, from: i64, until: i64) -> Option<Page>
+        var at: i64 = if from < 0 then 0 else from
+        let end: i64 = if until < self.bytes.len then until else self.bytes.len
+        while at < end and self.crc_left > 0
+            match self.page_at(at)
+                Some(pg) => return Some(pg)
+                None => pass
+            at += 1
+        None
+
+    # `page_from`, for a page of the stream `serial`.
+    fn page_of(self: @&PageSearch, serial: u32, from: i64, until: i64) -> Option<Page>
+        var at: i64 = from
+        loop
+            let pg: Page = self.page_from(at, until)?
+            if pg.serial == serial
+                return Some(pg)
+            at = pg.at + pg.len
+
+    # The offset of the first page at or after `from` that parses, or the
+    # input's end.
+    fn resync_at(self: @&PageSearch, from: i64) -> i64
+        match self.page_from(from, self.bytes.len)
+            Some(pg) => pg.at
+            None => self.bytes.len
+
+
 # The first link of a chained file: `bytes` up to the first page that opens a
 # stream after a page that does not, or all of `bytes` when it is not
 # chained. The walk goes from header to header and reads no page's body; past
 # damage it picks up at the next page that parses.
 pub fn first_link(bytes: [u8]) -> [u8]
+    var search = PageSearch.new(bytes)
     var at: i64 = 0
     var opened: bool = false    # past the BOS pages the link begins with
     while at < bytes.len
@@ -260,20 +304,20 @@ pub fn first_link(bytes: [u8]) -> [u8]
                     at = hop.next_at
                 else if not opened
                     at = hop.next_at
-                else if whole_page_at(bytes, at).is_some()
+                else if search.page_at(at).is_some()
                     return bytes[0..at]
                 else
-                    at = resync_at(bytes, at + 1)
-            None => at = resync_at(bytes, at + 1)
+                    at = search.resync_at(at + 1)
+            None => at = search.resync_at(at + 1)
     bytes
 
 
-# The offset of the first page at or after `from` that parses, or the
-# input's end.
-fn resync_at(bytes: [u8], from: i64) -> i64
-    match page_from(bytes, from, bytes.len)
-        Some(pg) => pg.at
-        None => bytes.len
+# Whether the HEADER_LEN bytes at `at` would be, as a page header, one of the
+# stream `serial` with a granule position.
+fn claims_granule(bytes: [u8], at: i64, serial: u32) -> bool
+    if endian_read_u32_le(bytes, at + AT_SERIAL) != serial
+        return false
+    (endian_read_u64_le(bytes, at + AT_GRANULE) as i64) != NO_GRANULE
 
 
 # The index of the last lacing value that ends a packet, if any.
@@ -314,7 +358,8 @@ impl OggReader
     # A reader following the stream of the first page in `bytes`; it follows
     # nothing, and has no packets, when no page parses.
     pub fn new(bytes: [u8]) -> OggReader
-        let first: Option<u32> = match page_from(bytes, 0, bytes.len)
+        var search = PageSearch.new(bytes)
+        let first: Option<u32> = match search.page_from(0, bytes.len)
             Some(pg) => Some(pg.serial)
             None => None
         OggReader.with_chosen(bytes, first)
@@ -429,13 +474,13 @@ impl OggReader
         let want: u32 = match self.chosen
             Some(s) => s
             None => return None
+        var search = PageSearch.new(self.bytes)
         var at: i64 = self.bytes.len - HEADER_LEN
-        while at >= 0
-            match whole_page_at(self.bytes, at)
-                Some(pg) =>
-                    if pg.serial == want and pg.granule.is_some()
-                        return pg.granule
-                None => pass
+        while at >= 0 and search.crc_left > 0
+            if claims_granule(self.bytes, at, want)
+                match search.page_at(at)
+                    Some(pg) => return pg.granule
+                    None => pass
             at -= 1
         None
 
@@ -448,6 +493,27 @@ impl OggReader
     # `seek_page`, for a page that starts before byte `limit`: the bytes
     # from `limit` on are not searched.
     pub fn seek_page_before(self: @&OggReader, offset: i64, limit: i64) -> Option<Page>
+        let want: u32 = self.leave_page()?
+        var search = PageSearch.new(self.bytes)
+        let pg: Page = search.page_of(want, offset, limit)?
+        self.stand_at(@pg)
+        Some(pg)
+
+    # `seek_page_before`, for a page that carries a granule position.
+    pub fn seek_granule_page_before(self: @&OggReader, offset: i64, limit: i64) -> Option<Page>
+        let want: u32 = self.leave_page()?
+        var search = PageSearch.new(self.bytes)
+        var from: i64 = offset
+        loop
+            let pg: Page = search.page_of(want, from, limit)?
+            if pg.granule.is_some()
+                self.stand_at(@pg)
+                return Some(pg)
+            from = pg.at + pg.len
+
+    # Forget the page being read, leaving no packets, and give the serial a
+    # seek looks for.
+    fn leave_page(self: @&OggReader) -> Option<u32>
         self.page = empty_page()
         self.seg = 0
         self.body_at = 0
@@ -456,16 +522,9 @@ impl OggReader
         self.dropping = true
         self.expected_sequence = None
         self.ended = true
-        let want: u32 = match self.chosen
-            Some(s) => s
-            None => return None
-        var from: i64 = offset
-        loop
-            let pg: Page = match page_from(self.bytes, from, limit)
-                Some(found) => found
-                None => return None
-            if pg.serial == want
-                self.next_at = pg.at
-                self.ended = false
-                return Some(pg)
-            from = pg.at + pg.len
+        self.chosen
+
+    # Make `pg` the next page read.
+    fn stand_at(self: @&OggReader, pg: @Page)
+        self.next_at = pg.at
+        self.ended = false

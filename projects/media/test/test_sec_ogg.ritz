@@ -1,0 +1,180 @@
+# test/test_sec_ogg.ritz - hostile Ogg input: overlapping false page headers,
+# each claiming tens of kilobytes to check, must not stall a page search, and
+# the cap that stops them must not cost a damaged file its good pages.
+
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+import media.ogg { OggReader, Page, first_link, ogg_crc }
+
+# One false header every 7 bytes: the next one's bytes make its serial, its
+# 255 lacing values and so a claimed page of about 32 KB.
+const FALSE_HEADER: [7]u8 = ['O', 'g', 'g', 'S', 0, 0xFF, 0xFF]
+const FALSE_SERIAL: u32 = 0x5367674F     # `OggS`, where a false header's serial lies
+const FLOOD_LEN: i64 = 2 * 1024 * 1024
+
+# False headers between two real pages: about 3 MB of checking, under the
+# cap of one search.
+const FALSE_PER_PAGE: i64 = 100
+
+const SERIAL: u32 = 0x5EED
+const OTHER_SERIAL: u32 = 0xB
+const NO_GRANULE: i64 = -1
+const GRANULE: i64 = 700
+
+const AT_GRANULE: i64 = 6
+const AT_SERIAL: i64 = 14
+const AT_CRC: i64 = 22
+const HEADER_LEN: i64 = 27
+const FULL_SEGMENTS: i64 = 255
+
+
+fn push_false_headers(out: @&Vec<u8>, count: i64)
+    for _ in 0..count
+        out.push_span(@FALSE_HEADER)
+
+
+# Appends a page of `serial` whose `segments` lacing values are all `lace`
+# and whose body is zeros.
+fn push_page(out: @&Vec<u8>, serial: u32, granule: i64, segments: i64, lace: u8)
+    var header: [27]u8 = [0; 27]
+    header[0] = 'O'
+    header[1] = 'g'
+    header[2] = 'g'
+    header[3] = 'S'
+    endian_write_u64_le(@header, AT_GRANULE, granule as u64)
+    endian_write_u32_le(@header, AT_SERIAL, serial)
+    header[HEADER_LEN - 1] = segments as u8
+    let at: i64 = out.len()
+    out.push_span(@header)
+    for _ in 0..segments
+        out.push(lace)
+    for _ in 0..(segments * (lace as i64))
+        out.push(0)
+    let crc: u32 = ogg_crc(out[at..out.len()])
+    endian_write_u32_le(out[at..out.len()], AT_CRC, crc)
+
+
+fn push_small_page(out: @&Vec<u8>, serial: u32, granule: i64)
+    push_page(out, serial, granule, 1, 0)
+
+
+# A page of the greatest length.
+fn push_full_page(out: @&Vec<u8>, serial: u32, granule: i64)
+    push_page(out, serial, granule, FULL_SEGMENTS, 255)
+
+
+# Small pages of `serial` without a granule position, false headers after
+# each, FLOOD_LEN bytes of them.
+fn pages_among_false_headers(serial: u32) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    while out.len() < FLOOD_LEN
+        push_small_page(@&out, serial, NO_GRANULE)
+        out.push('X')           # no capture where the page ends: a walk must resync
+        push_false_headers(@&out, FALSE_PER_PAGE)
+    out
+
+
+# The flood alone.
+fn false_headers() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    push_false_headers(@&out, FLOOD_LEN / FALSE_HEADER.len)
+    out
+
+
+# `found` is the page at `at`.
+[[test_helper]]
+fn is_page_at(found: Option<Page>, at: i64)
+    match found
+        Some(pg) =>
+            assert pg.at == at, "the page's offset"
+        None =>
+            assert false, "a page"
+
+
+[[test]]
+fn test_ogg_reader_survives_overlapping_page_headers() -> i32
+    let file: Vec<u8> = false_headers()
+    assert OggReader.new(@file).serial().is_none(), "no page parses"
+    0
+
+
+[[test]]
+fn test_ogg_last_granule_survives_overlapping_page_headers() -> i32
+    let file: Vec<u8> = false_headers()
+    let r = OggReader.for_serial(@file, FALSE_SERIAL)
+    assert r.last_granule().is_none(), "no page parses"
+    0
+
+
+[[test]]
+fn test_ogg_first_link_survives_false_headers_between_pages() -> i32
+    let file: Vec<u8> = pages_among_false_headers(SERIAL)
+    assert first_link(@file).len == file.len(), "one link"
+    0
+
+
+[[test]]
+fn test_ogg_seek_page_survives_false_headers_between_other_streams_pages() -> i32
+    let file: Vec<u8> = pages_among_false_headers(OTHER_SERIAL)
+    var r = OggReader.for_serial(@file, SERIAL)
+    assert r.seek_page(0).is_none(), "no page of the stream"
+    0
+
+
+[[test]]
+fn test_ogg_seek_granule_page_survives_false_headers_between_pages() -> i32
+    let file: Vec<u8> = pages_among_false_headers(SERIAL)
+    var r = OggReader.for_serial(@file, SERIAL)
+    assert r.seek_granule_page_before(0, file.len()).is_none(), "no page has a granule"
+    0
+
+
+[[test]]
+fn test_ogg_seek_granule_page_passes_over_pages_without_one() -> i32
+    var file: Vec<u8> = vec_new<u8>()
+    push_small_page(@&file, SERIAL, NO_GRANULE)
+    push_small_page(@&file, OTHER_SERIAL, GRANULE)
+    let dated: i64 = file.len()
+    push_small_page(@&file, SERIAL, GRANULE)
+    var r = OggReader.for_serial(@file, SERIAL)
+    is_page_at(r.seek_granule_page_before(0, file.len()), dated)
+    assert r.seek_granule_page_before(0, dated).is_none(), "it starts at the limit"
+    0
+
+
+[[test]]
+fn test_ogg_seek_page_resyncs_past_a_run_of_damaged_pages() -> i32
+    var file: Vec<u8> = vec_new<u8>()
+    for _ in 0..32
+        push_full_page(@&file, SERIAL, GRANULE)
+        let last: i64 = file.len() - 1
+        file[last] = 1
+    let good: i64 = file.len()
+    push_small_page(@&file, SERIAL, GRANULE)
+    var r = OggReader.for_serial(@file, SERIAL)
+    is_page_at(r.seek_page(0), good)
+    0
+
+
+[[test]]
+fn test_ogg_seek_page_passes_any_length_of_another_streams_pages() -> i32
+    var file: Vec<u8> = vec_new<u8>()
+    while file.len() < 3 * FLOOD_LEN
+        push_full_page(@&file, OTHER_SERIAL, GRANULE)
+    let wanted: i64 = file.len()
+    push_small_page(@&file, SERIAL, GRANULE)
+    var r = OggReader.for_serial(@file, SERIAL)
+    is_page_at(r.seek_page(0), wanted)
+    0
+
+
+[[test]]
+fn test_ogg_last_granule_is_found_before_another_streams_false_headers() -> i32
+    var file: Vec<u8> = vec_new<u8>()
+    push_small_page(@&file, SERIAL, GRANULE)
+    push_false_headers(@&file, FLOOD_LEN / FALSE_HEADER.len)
+    let r = OggReader.for_serial(@file, SERIAL)
+    assert r.last_granule().unwrap_or(NO_GRANULE) == GRANULE, "the real page's"
+    0
