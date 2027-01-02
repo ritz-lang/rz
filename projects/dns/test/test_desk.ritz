@@ -1,0 +1,393 @@
+# test/test_desk.ritz - resolvd's desk: who waits for whom, and for which network
+#
+# Each test scripts a day on a fake clock (support/fake_door.ritz), serves
+# it to its end, and asks how long each client waited and who answered it.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import dns.admin { AdminRequest }
+import dns.admin_serve { ConfigSource }
+import dns.desk { Desk, MAX_LOOKUPS, desk_new }
+import dns.hosts { Hosts, hosts_new }
+import dns.netd_gap { HOLD_MS, Network }
+import dns.policy { ClientProfile, Policy, client_profile, policy_new }
+import dns.resolve_toml { ResolveFile, ResolveFileError, resolve_file_default }
+import dns.resolver { Resolver, resolver_new }
+import dns.serve { ensure_default_profile }
+import dns.types { RecordType }
+
+import test.support.fake_dns { FakeRandom, fake_random }
+import test.support.fake_door { Act, FakeDoor, SharedClock, SlowNetwork, fake_door, slow_network }
+import test.support.resolver_fixtures { one_server }
+
+# How long a client waits for its reply (libnet's resolve_client).
+const CLIENT_WAIT_MS: u64 = 15_000
+
+# The most clients resolvd takes at once.
+const MAX_CLIENTS: i64 = 70
+
+const HOME: StrView = "10.0.0.1:53"
+const CAFE: StrView = "10.0.0.2:53"
+const CORP: StrView = "10.0.0.3:53"
+const CORP_PROFILE: u32 = 1
+
+struct NoConfig
+
+impl ConfigSource for NoConfig
+    fn load(self: @&NoConfig) -> Result<ResolveFile, ResolveFileError>
+        Ok(resolve_file_default())
+
+    fn load_hosts(self: @&NoConfig, path: StrView) -> Result<Hosts, String>
+        Ok(hosts_new())
+
+type TestDesk = Desk<SlowNetwork, SlowNetwork, SharedClock, FakeRandom, FakeDoor, NoConfig>
+
+# A profile that asks CORP for every name.
+fn corp_profile() -> ClientProfile
+    var profile: ClientProfile = client_profile(CORP_PROFILE, "corp")
+    profile.allow(".")
+    profile.add_rule(".", one_server(CORP))
+    profile
+
+# The desk after it has served `door`'s whole script.
+fn served(door: FakeDoor) -> TestDesk
+    var resolver = resolver_new(slow_network(), slow_network(), SharedClock {}, fake_random(7))
+    var policy: Policy = policy_new()
+    ensure_default_profile(@&policy)
+    policy.add_profile(corp_profile())
+    resolver.set_policy(policy)
+    var desk: TestDesk = desk_new(resolver, Network.before_netd(true, 0), door, NoConfig {})
+    desk.serve()
+    desk
+
+# How long `client` waited; fails the calling test when it got no reply.
+[[test_helper]]
+fn wait_of(desk: @TestDesk, client: u64) -> u64
+    match desk.door().waited(client)
+        Some(ms) => ms
+        None =>
+            assert false, "the client gets a reply"
+            0
+
+[[test]]
+fn test_desk_answers_a_client_behind_three_silent_names() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("silent1.test"))
+    door.at(0, Act.Ask("silent2.test"))
+    door.at(0, Act.Ask("silent3.test"))
+    door.at(0, Act.Ask("good.test"))
+    let desk: TestDesk = served(door)
+    assert wait_of(@desk, 3) < 1000, "a silent name holds nobody up"
+    assert desk.door().answered_by(3).unwrap_or(0) == 1, "and the answer is the server's"
+    0
+
+# Every place at the desk but one asks for a name nobody answers.
+[[test]]
+fn test_desk_answers_the_last_of_a_full_house_in_time() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 1..MAX_CLIENTS
+        door.at(0, Act.AskNumbered("silent", i))
+    door.at(0, Act.Ask("good.test"))
+    let last: u64 = MAX_CLIENTS as u64 - 1
+    let desk: TestDesk = served(door)
+    assert wait_of(@desk, last) < CLIENT_WAIT_MS, "the last client is still waiting"
+    assert desk.door().answered_by(last).unwrap_or(0) == 1, "and gets its address"
+    0
+
+[[test]]
+fn test_desk_answers_from_the_cache_at_once_in_a_full_house() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("known.test"))
+    for i in 1..MAX_CLIENTS
+        door.at(1000, Act.AskNumbered("silent", i))
+    door.at(1000, Act.Ask("known.test"))
+    let desk: TestDesk = served(door)
+    assert wait_of(@desk, MAX_CLIENTS as u64) == 0, "a cached answer waits for no lookup"
+    0
+
+# The lease changes and a client asks before the desk next looks by itself.
+[[test]]
+fn test_desk_reads_the_lease_before_each_request() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("bank.test"))
+    door.at(1100, Act.Renew(CAFE))
+    door.at(1100, Act.Ask("bank.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(0).unwrap_or(0) == 1, "the first network's answer"
+    assert desk.door().answered_by(2).unwrap_or(0) == 2, "the new network's answer"
+    0
+
+# The lease changes while a lookup waits for the old network's server.
+[[test]]
+fn test_desk_drops_an_answer_that_comes_from_the_network_just_left() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("bank.test"))
+    door.at(100, Act.Renew(CAFE))
+    door.at(100, Act.Ask("other.test"))
+    door.at(2000, Act.Ask("bank.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(0).unwrap_or(0) == 2, "the lookup starts again"
+    assert desk.door().answered_by(3).unwrap_or(0) == 2, "and the old answer is not cached"
+    0
+
+[[test]]
+fn test_desk_does_not_cache_an_answer_asked_for_before_a_flush() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("www.test"))
+    door.at(100, Act.Administer(AdminRequest.Flush(None)))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("www.test") == 2, "it is asked again"
+    0
+
+[[test]]
+fn test_desk_asks_a_new_rules_server_for_a_name_already_asked() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("www.corp.test"))
+    door.at(100, Act.Administer(AdminRequest.RuleAdd("corp.test", one_server(CORP))))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(0).unwrap_or(0) == 3, "the rule's server answers"
+    0
+
+[[test]]
+fn test_desk_asks_the_default_server_once_a_rule_is_removed() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Administer(AdminRequest.RuleAdd("corp.test", one_server(CORP))))
+    door.at(100, Act.Ask("www.corp.test"))
+    door.at(200, Act.Administer(AdminRequest.RuleDel("corp.test")))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(1).unwrap_or(0) == 1, "the lease's server answers"
+    0
+
+[[test]]
+fn test_desk_asks_again_when_the_file_is_reloaded_under_a_lookup() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("www.test"))
+    door.at(100, Act.Administer(AdminRequest.Reload))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("www.test") == 2, "under the new file"
+    0
+
+# Clients whose names are cached, asking without a pause.
+[[test]]
+fn test_desk_gives_lookups_a_turn_between_cached_answers() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("known.test"))
+    door.at(1000, Act.Ask("instant.test"))
+    for _ in 0..8
+        door.at(1000, Act.Ask("known.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().replies_before(1) < 4, "the lookup does not wait for all of them"
+    0
+
+# Two networks that name one server address, the link down between two looks.
+[[test]]
+fn test_desk_forgets_a_network_when_the_next_names_the_same_server() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("bank.test"))
+    door.at(1100, Act.Flap(HOME))
+    door.at(1100, Act.Ask("bank.test"))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("bank.test") == 2, "the new network is asked"
+    0
+
+[[test]]
+fn test_desk_keeps_the_cache_over_a_renewal_with_the_same_server() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("www.test"))
+    door.at(1100, Act.Renew(HOME))
+    door.at(1100, Act.Ask("www.test"))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("www.test") == 1, "the cache answers"
+    0
+
+# Alone at the desk, a lookup has all the time a lookup may take.
+[[test]]
+fn test_desk_waits_for_a_slow_server_when_nobody_else_waits() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("slow.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(0).unwrap_or(0) == 1, "the slow answer arrives"
+    0
+
+# As many names at once as there are lookup tasks: each has a task, so none
+# is hurried.
+[[test]]
+fn test_desk_hurries_no_lookup_while_a_task_is_free_for_each() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("slow", i))
+    let desk: TestDesk = served(door)
+    for client in 0..MAX_LOOKUPS
+        assert desk.door().answered_by(client as u64).unwrap_or(0) == 1, "the slow answer arrives"
+    0
+
+# A task that has done its lookup is free again.
+[[test]]
+fn test_desk_hurries_nobody_after_a_busy_spell() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("slow", i))
+    door.at(5000, Act.Ask("slow-a.test"))
+    door.at(5000, Act.Ask("slow-b.test"))
+    let desk: TestDesk = served(door)
+    let first: u64 = MAX_LOOKUPS as u64
+    assert desk.door().answered_by(first).unwrap_or(0) == 1, "the slow answer arrives"
+    assert desk.door().answered_by(first + 1).unwrap_or(0) == 1, "and so does the other"
+    0
+
+# A program that asks and exits, over and over, leaves no work behind it.
+[[test]]
+fn test_desk_asks_no_server_for_a_client_that_has_gone() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for _ in 0..500
+        door.at(0, Act.AskAndLeave("silent.test"))
+    door.at(100, Act.Ask("good.test"))
+    let desk: TestDesk = served(door)
+    assert wait_of(@desk, 500) < 1000, "nobody waits behind those who left"
+    assert desk.resolver().transport().times_asked("silent.test") == 0, "and no server is asked"
+    0
+
+# The same when the client exits just before a task is free for its name.
+[[test]]
+fn test_desk_asks_no_server_for_a_client_that_left_the_line() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("silent", i))
+    door.at(100, Act.Ask("good.test"))
+    door.at(5900, Act.Leave(MAX_LOOKUPS as u64))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("good.test") == 0, "nobody wants it"
+    0
+
+# More clients than tasks ask and exit while every task is busy. They hurry
+# nobody: the one who stays has all the time a lookup may take.
+[[test]]
+fn test_desk_counts_no_departed_client_as_waiting() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("silent", i))
+    door.at(100, Act.Ask("slow.test"))
+    let stays: u64 = MAX_LOOKUPS as u64
+    for i in 0..MAX_LOOKUPS + 1
+        door.at(100, Act.AskNumbered("silent-too", i))
+    for i in 0..MAX_LOOKUPS + 1
+        door.at(200, Act.Leave(stays + 1 + i as u64))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(stays).unwrap_or(0) == 1, "the slow answer arrives"
+    0
+
+# Each query for a name is one more a forged answer may match (RFC 5452, 5),
+# so clients who want one name share one query.
+[[test]]
+fn test_desk_asks_once_for_a_name_several_clients_want() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for _ in 0..4
+        door.at(0, Act.Ask("bank.test"))
+    door.at(100, Act.Ask("BANK.test"))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().asked_in_all() == 1, "one query"
+    for client in 0..5
+        assert desk.door().answered_by(client as u64).unwrap_or(0) == 1, "each is answered"
+    0
+
+# The same, while the name waits in line for a task.
+[[test]]
+fn test_desk_asks_once_for_a_name_wanted_twice_in_line() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("slow", i))
+    door.at(100, Act.Ask("bank.test"))
+    door.at(100, Act.Ask("bank.test"))
+    let desk: TestDesk = served(door)
+    let first: u64 = MAX_LOOKUPS as u64
+    assert desk.resolver().transport().times_asked("bank.test") == 1, "one query"
+    assert desk.door().answered_by(first).unwrap_or(0) == 1, "the first is answered"
+    assert desk.door().answered_by(first + 1).unwrap_or(0) == 1, "and the second"
+    0
+
+[[test]]
+fn test_desk_asks_apart_for_two_types_of_one_name() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("bank.test"))
+    door.at(0, Act.AskType("bank.test", RecordType.Aaaa))
+    let desk: TestDesk = served(door)
+    assert desk.resolver().transport().times_asked("bank.test") == 2, "one query each"
+    0
+
+# A profile with servers of its own gets their answer, and gives it to no
+# other profile.
+[[test]]
+fn test_desk_asks_apart_for_two_profiles() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("bank.test"))
+    door.at(0, Act.AskAs(CORP_PROFILE, "bank.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(0).unwrap_or(0) == 1, "the lease's server"
+    assert desk.door().answered_by(1).unwrap_or(0) == 3, "the profile's own"
+    0
+
+# The lease changes while nobody asks anything.
+[[test]]
+fn test_desk_follows_the_lease_while_nobody_asks() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(1100, Act.Renew(CAFE))
+    door.at(5000, Act.Ask("bank.test"))
+    let desk: TestDesk = served(door)
+    let joined_at: u64 = desk.door().last_joined_at().unwrap_or(0)
+    assert 1100 <= joined_at < 5000, "the new network is joined at the next look"
+    0
+
+# An admin who asks sees the servers of the network the machine is on.
+[[test]]
+fn test_desk_reads_the_lease_before_an_admin_request() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(1100, Act.Renew(CAFE))
+    door.at(1100, Act.Administer(AdminRequest.Reload))
+    let desk: TestDesk = served(door)
+    assert desk.door().last_joined_at().unwrap_or(0) == 1100, "the new network is joined"
+    assert desk.door().replies_before_last_join() == 0, "before the admin has a reply"
+    0
+
+# netd starts again and a client asks while it is away.
+[[test]]
+fn test_desk_holds_a_request_until_the_next_netd_has_its_lease() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(1000, Act.LoseNetd)
+    door.at(1100, Act.Ask("bank.test"))
+    door.at(1500, Act.StartNetd)
+    door.at(2100, Act.Renew(CAFE))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(1).unwrap_or(0) == 2, "the next netd's network answers"
+    assert 1000 <= wait_of(@desk, 1) < 2000, "soon after its lease"
+    0
+
+# More names than lookup tasks are asked for as netd goes: those still in
+# line begin on the next one.
+[[test]]
+fn test_desk_keeps_the_line_over_a_netd_restart() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    for i in 0..MAX_LOOKUPS
+        door.at(0, Act.AskNumbered("silent", i))
+    door.at(0, Act.Ask("good.test"))
+    door.at(100, Act.LoseNetd)
+    door.at(2900, Act.StartNetd)
+    door.at(3000, Act.Renew(CAFE))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(MAX_LOOKUPS as u64).unwrap_or(0) == 2, "the next network's"
+    0
+
+# A machine with no network card: nothing is held for ever.
+[[test]]
+fn test_desk_answers_without_a_netd_once_the_hold_is_over() -> i32
+    var door: FakeDoor = fake_door(HOME)
+    door.at(0, Act.Ask("known.test"))
+    door.at(1000, Act.LoseNetd)
+    door.at(1000, Act.Ask("known.test"))
+    let desk: TestDesk = served(door)
+    assert desk.door().answered_by(2).unwrap_or(0) == 1, "the cache answers"
+    assert HOLD_MS <= wait_of(@desk, 2) < HOLD_MS + 1000, "when the hold ends"
+    0

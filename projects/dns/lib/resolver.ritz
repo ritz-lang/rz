@@ -2,7 +2,10 @@
 #
 # One lookup runs policy, the hosts file, the cache, then the upstream servers
 # in preference order, following CNAME chains within a depth bound.  Every
-# exchange of a lookup ends by one deadline, LOOKUP_MS from its start.  A
+# exchange of a lookup ends by one deadline, LOOKUP_MS from its start.
+# Lookups may run beside each other: when the lease, the rules or the cache
+# are changed under one, it starts again and stores nothing it was told
+# before.  A
 # truncated datagram answer is asked again over the stream transport (TCP,
 # RFC 7766); when the stream fails the lookup moves on to the next server.
 # The cache is dropped when the lease names other servers.  The resolver owns
@@ -45,10 +48,9 @@ const MAX_SERVER_PENALTY: i64 = 8
 const MS_PER_SECOND: u64 = 1000
 const MAX_TTL: u32 = 0xFFFFFFFF
 
-# The longest one lookup may take, over every server, try and CNAME hop.  A
-# resolvd client waits 15 s for its reply and resolvd serves one at a time,
-# so a client can wait out one whole lookup ahead of its own.
-const LOOKUP_MS: u64 = 7000
+# The longest one lookup may take, over every server, try and CNAME hop:
+# under half of the 15 s a resolvd client waits for its reply.
+pub const LOOKUP_MS: u64 = 7000
 
 # Why a lookup has no answer.  Each variant is what the caller can report or
 # act on; a positive answer is the resolver's Ok path.  The values are its
@@ -154,6 +156,7 @@ pub struct Resolver<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>
     hosts: Hosts
     health: Vec<Health>
     config: ResolveConfig
+    epoch: u64              # moves when answers asked for earlier are void
 
 # A resolver over the datagram `transport`, the `stream` transport, `clock`
 # and `random`, with the default config.
@@ -177,6 +180,7 @@ pub fn resolver_with_config<T: DnsTransport, S: DnsTransport, C: Clock, R: Rando
         hosts: hosts_new(),
         health: vec_new<Health>(),
         config: config,
+        epoch: 0,
     }
 
 # What `msg` does to the chain looking for `current`.
@@ -273,6 +277,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
         if not self.policy.has_lease_servers(@policy.default_servers())
             self.cache.clear()
         self.policy = policy
+        self.epoch += 1
 
     # The search list in force, borrowed.
     pub fn search(self: @Resolver<T, S, C, R>) -> @SearchList
@@ -293,6 +298,13 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
         if not self.policy.has_lease_servers(@servers)
             self.cache.clear()
         self.policy.set_lease_servers(servers)
+        self.epoch += 1
+
+    # Replace the lease's server set for a network just joined: nothing the
+    # last one said is kept, even when both name the same servers.
+    pub fn join_network(self: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>)
+        self.cache.clear()
+        self.set_lease_servers(servers)
 
     # The number of cache entries held.
     pub fn cache_len(self: @Resolver<T, S, C, R>) -> i64
@@ -309,6 +321,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     # Drop the cached entries for `name`, or every entry when it is None; the
     # number dropped.
     pub fn flush_cache(self: @&Resolver<T, S, C, R>, name: Option<StrView>) -> i64
+        self.epoch += 1
         match name
             Some(text) => self.cache.flush_name(text)
             None => self.cache.flush_all()
@@ -316,9 +329,11 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     # Add a shared split-DNS rule, replacing the rule for the same suffix.
     pub fn add_rule(self: @&Resolver<T, S, C, R>, suffix: StrView, servers: Vec<SocketAddr>)
         self.policy.add_rule(suffix, servers)
+        self.epoch += 1
 
     # Remove the shared rule for `suffix`; false when there is none.
     pub fn remove_rule(self: @&Resolver<T, S, C, R>, suffix: StrView) -> bool
+        self.epoch += 1
         self.policy.remove_rule(suffix)
 
     # The knobs in force.
@@ -338,21 +353,43 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
     pub async fn resolve(
         self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
     ) -> Result<Message, ResolveError>
+        match self.local_answer(name, qtype, profile)
+            Some(answer) => answer
+            None => await self.ask_servers(name, qtype, profile, LOOKUP_MS)
+
+    # The answer to `name` that needs no server: a refusal, or what the hosts
+    # file or the cache holds.  None when a server has to be asked.
+    pub fn local_answer(
+        self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
+    ) -> Option<Result<Message, ResolveError>>
         let key: String = canonical_name(name)
-        match self.policy.servers_for(key.as_view(), profile)
-            Some(_) => pass
-            None => return Err(ResolveError.Refused)
+        if self.policy.servers_for(key.as_view(), profile).is_none()
+            return Some(Err(ResolveError.Refused))
         if self.hosts.contains_name(key.as_view())
-            return self.hosts_answer(key.as_view(), qtype)
+            return Some(self.hosts_answer(key.as_view(), qtype))
         let now: u64 = self.clock.now_ms()
         match self.cache.lookup(profile, key.as_view(), qtype.value(), CLASS_IN, now)
             Some(cached) =>
                 match cached.kind
-                    Answer => return parse_cached(cached.packet)
-                    NxDomain => return Err(ResolveError.NxDomain)
-                    NoData => return Err(ResolveError.NoData)
-            None => pass
-        await self.resolve_chain(key, qtype, profile, now + LOOKUP_MS)
+                    Answer => Some(parse_cached(cached.packet))
+                    NxDomain => Some(Err(ResolveError.NxDomain))
+                    NoData => Some(Err(ResolveError.NoData))
+            None => None
+
+    # Ask the servers for a `name` local_answer does not have, for at most
+    # `budget_ms`, and cache what they say.
+    pub async fn ask_servers(
+        self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView,
+        budget_ms: u64
+    ) -> Result<Message, ResolveError>
+        let key: String = canonical_name(name)
+        let deadline: u64 = self.clock.now_ms() + budget_ms
+        loop
+            if self.hosts.contains_name(key.as_view())
+                return self.hosts_answer(key.as_view(), qtype)
+            match await self.resolve_chain(key.clone(), qtype, profile, deadline)
+                Some(outcome) => return outcome
+                None => pass
 
     # Resolve `name` through the search list: each candidate in order, the
     # first that is not NXDOMAIN wins.  NODATA from any candidate outranks
@@ -378,11 +415,13 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
 
     # Follow the CNAME chain for `key`, caching the outcome under the original
     # query.  `key` is canonical and owns the original name.  Err(Timeout)
-    # when the chain has no end by the monotonic `deadline`.
+    # when the chain has no end by the monotonic `deadline`.  None when the
+    # epoch moved on the way: what the servers said no longer counts.
     async fn resolve_chain(
         self: @&Resolver<T, S, C, R>, key: String, qtype: RecordType, profile: StrView,
         deadline: u64
-    ) -> Result<Message, ResolveError>
+    ) -> Option<Result<Message, ResolveError>>
+        let epoch: u64 = self.epoch
         var current: String = key.clone()
         var visited: Vec<String> = vec_new<String>()
         defer drain_move<String>(@&visited)
@@ -390,32 +429,34 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
         var depth: i64 = 0
         loop
             if depth > self.config.cname_depth
-                return Err(ResolveError.Malformed)
+                return Some(Err(ResolveError.Malformed))
             if contains_text(@visited, current.as_view())
-                return Err(ResolveError.Malformed)
+                return Some(Err(ResolveError.Malformed))
             visited.push(current.clone())
             let allowed: Option<Vec<SocketAddr>> = self.policy.servers_for(
                 current.as_view(), profile
             )
             let servers: Vec<SocketAddr> = match allowed
                 Some(selected) => selected
-                None => return Err(ResolveError.Refused)
+                None => return Some(Err(ResolveError.Refused))
             let outcome: Attempted = await exchange<T, S, C, R>(
                 self, servers, current.as_view(), qtype, deadline
             )
+            if self.epoch != epoch
+                return None
             let status: AttemptStatus = outcome.status
             match status
                 Ok => pass
-                Truncated => return Err(ResolveError.Truncated)
-                Timeout => return Err(ResolveError.Timeout)
-                Malformed => return Err(ResolveError.Malformed)
-                ServFail => return Err(ResolveError.ServFail)
-                Refused => return Err(ResolveError.Refused)
+                Truncated => return Some(Err(ResolveError.Truncated))
+                Timeout => return Some(Err(ResolveError.Timeout))
+                Malformed => return Some(Err(ResolveError.Malformed))
+                ServFail => return Some(Err(ResolveError.ServFail))
+                Refused => return Some(Err(ResolveError.Refused))
             let packet: Vec<u8> = outcome.packet
             let read: Result<Message, DnsError> = parse_dns_message(packet.as_view().as_bytes())
             let msg: Message = match read
                 Ok(parsed) => parsed
-                Err(_) => return Err(ResolveError.Malformed)
+                Err(_) => return Some(Err(ResolveError.Malformed))
             let ttl: Option<u32> = answer_ttl(@msg)
             match ttl
                 Some(seconds) =>
@@ -426,13 +467,13 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
             match next
                 Answered =>
                     self.store(profile, key.as_view(), qtype, chain_ttl, CachedKind.Answer, @msg)
-                    return Ok(msg)
+                    return Some(Ok(msg))
                 Follow(target) =>
                     current = target
                     depth += 1
                 Stop(error) =>
                     self.cache_failure(profile, key.as_view(), qtype, error, @msg)
-                    return Err(error)
+                    return Some(Err(error))
 
     # Cache a negative outcome (NXDOMAIN or NODATA) under the original query
     # in `profile`'s view when the reply carries an SOA minimum.
