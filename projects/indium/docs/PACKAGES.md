@@ -640,37 +640,40 @@ section 8's test.
 
 ## 8. Linux cross-builds and Indium builds
 
-Both build the same way: `ritz1` → `rllvm` → `rld`, from the same sources
-(`projects/rz/src/build_exec.ritz` on Linux, `guest_build.ritz` on Indium).
-They differ in the toolchain's binaries (Linux ELFs and Harland ELFs of the
+Both build a package by one plan, `projects/rz/src/guest_build.ritz`: `ritz1`
+→ `rllvm` → `rld` from the same sources, each program's objects linked in the
+order its imports are found. On Linux `guest_on_linux.ritz` runs it with the
+checkout's own tools; `rz build` there has a plan of its own, which links in
+path order, so its programs are not a package's. The two systems differ in the toolchain's binaries (Linux ELFs and Harland ELFs of the
 same programs) and in where the tree sits (a host checkout, `/src/rz`,
 `/home/<user>/rz`).
 
-**What they must have in common, whatever is decided:** the format, the
+**What they have in common:** the format, the
 install paths, the version and sequence rules, and the `unit` key, which is
 built from the toolchain's source key and workspace-relative paths so that
 both sides compute the same value from the same inputs.
 
-**Recommended (#7365): byte-identical.** The same `unit` key gives the same
-`sha256`, and a gate test (P8 #7374) builds a starting set (rzsh,
-coreutils, grab, steven) on both sides and compares every file. What it
-buys:
+**A package is byte-identical (#7365).** The same `unit` key gives the same
+`sha256`. What it buys:
 
 - the repository can be built on either side and checked by the other;
 - a local `rz install` of an unedited package equals the installed one, and
   is a no-op;
 - anyone can rebuild a distribution package and compare it.
 
-What it costs: finding what differs and fixing it in the compiler, rllvm or
-rld, not by post-processing. The known suspects: absolute paths (DWARF
-`comp_dir`, private symbol keys, which already hash a path relative to
-`rz.toml`), object and archive member order, and anything that reads a
-clock or the host name. Stripping `/bin` files already drops
-`.debug_line`. Until a package passes the test, the publisher takes only
-Indium-built bytes for it. Once it does, it is listed in
-[`projects/indium/reproducible.toml`](../reproducible.toml), and the
-publisher signs it only when given both builds (`publish --compare DIR`) with
-every file the same.
+[`projects/indium/reproducible.toml`](../reproducible.toml) lists the
+packages held to it. The train gate packages each on Linux and, in one boot,
+on the guest from two trees, and compares every index and file
+(`projects/harland/tools/test_package_bytes_boot.sh`); only `built_on` may
+differ. The publisher signs a listed package only when given both builds
+(`publish --compare DIR`) with every file the same, and takes only
+Indium-built bytes for any other.
+
+A difference is fixed in `rz`, the compiler, `rllvm` or `rld`, not by
+post-processing. What to suspect: absolute paths (DWARF `comp_dir`, private
+symbol keys, which hash a path relative to `rz.toml`), object and archive
+member order, and anything that reads a clock or the host name. Stripping
+`/bin` files drops `.debug_line`.
 
 ## 9. Threats
 

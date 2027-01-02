@@ -1,0 +1,103 @@
+# guest_on_linux.ritz - the guest's build run on a Linux checkout.
+#
+# A package is the same bytes wherever it is built
+# (projects/indium/docs/PACKAGES.md section 8), so Linux builds one by the
+# plan the guest runs (src.guest_build), whose objects link in the order
+# their imports are found, whatever the tree's path. What differs is here:
+# the tools are this tree's Linux ones, and a package's generators are
+# programs Linux links for itself.
+
+import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.job_slots { JobShare }
+import lib.manifest { Manifest }
+import lib.manifest_types { Package }
+import src.build_ctx { BuildContext, report_step_error }
+import src.build_one { BuildRequest, Compiler, build_context, build_generated }
+import src.build_proc { as_strings }
+import src.build_tools { ensure_tool }
+import src.deps { import_namespaces }
+import src.generate { BuiltFor }
+import src.guest_build { Toolchain }
+import src.guest_packages { GeneratedFiles }
+import src.package_record { RITZ_DIR }
+import src.runtime_shim { HARLAND_START, provide_shim }
+
+const PROGRAM_SCRIPT: StrView = "runtime/harland/linker_pie.ld"
+
+# The generated files of a package the guest's plan builds on Linux: the plan
+# links Harland programs, so Linux builds and runs the generators itself.
+pub struct ByLinux
+
+impl GeneratedFiles for ByLinux
+    fn make(self: @ByLinux, manifest: @Manifest, tools: @Toolchain, profile: StrView,
+            jobs: i64) -> bool
+        if manifest.package().generators().len == 0
+            return true
+        build_generated(linux_request(manifest.package(), profile, jobs)) == 0
+
+# A build of `pkg` itself by this tree's ritz1.
+fn linux_request(pkg: @Package, profile: StrView, jobs: i64) -> BuildRequest
+    BuildRequest {
+        project_dir: pkg.dir(), release: profile.eq("release"), compiler: Compiler.Ritz1,
+        jobs: JobShare.alone(jobs), use_cache: true, target_os: None, bin: None,
+        built_for: BuiltFor.Itself,
+    }
+
+# The import roots of a build in the checkout at `workspace`, all that
+# planning one reads. Its tools' paths are empty.
+pub fn checkout_roots(workspace: StrView) -> Toolchain
+    Toolchain {
+        compiler: string_from(""), assembler: string_from(""), linker: string_from(""),
+        start_object: string_from(""), linker_script: string_from(""),
+        ritz_path: path_join(workspace, RITZ_DIR), system_workspace: string_from(workspace),
+    }
+
+# The toolchain of the checkout at `workspace` for the package `manifest`
+# describes: this tree's ritz1, rllvm and rld, each built first when it is
+# stale, and the link inputs an image carries in /lib. None, with the reason
+# printed, when one can't be had.
+pub fn checkout_toolchain(manifest: @Manifest, workspace: StrView, profile: StrView,
+                          jobs: i64) -> Option<Toolchain>
+    match context_of(manifest, profile, jobs)
+        Ok(ctx) => tools_of(@ctx, workspace)
+        Err(message) =>
+            eprint("Error: {message.as_view()}\n")
+            None
+
+fn context_of(manifest: @Manifest, profile: StrView, jobs: i64) -> Result<BuildContext, String>
+    let pkg: @Package = manifest.package()
+    match import_namespaces(manifest.document(), pkg.dir())
+        Ok(namespaces) =>
+            build_context(linux_request(pkg, profile, jobs), pkg.dir(), manifest, pkg,
+                          pkg.build_profile(profile), namespaces)
+        Err(e) => Err(e.message())
+
+fn tools_of(ctx: @BuildContext, workspace: StrView) -> Option<Toolchain>
+    let env_views: Vec<StrView> = as_strings(ctx.compile_env())
+    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
+    var tools: Toolchain = checkout_roots(workspace)
+    tools.compiler = match ctx.compiler_binary
+        Some(path) => path.clone()
+        None => unreachable("ritz1 is a binary")
+    tools.assembler = tool(ctx, "rllvm", env)?
+    tools.linker = tool(ctx, "rld", env)?
+    tools.start_object = match provide_shim(ctx, HARLAND_START, env)
+        Ok(path) => path
+        Err(e) =>
+            report_step_error(@e)
+            return None
+    tools.linker_script = path_join(ctx.root.as_view(), PROGRAM_SCRIPT)
+    Some(tools)
+
+fn tool(ctx: @BuildContext, name: StrView, env: Span<StrView>) -> Option<String>
+    match ensure_tool(ctx, name, env)
+        Ok(path) => Some(path)
+        Err(message) =>
+            eprint("Error: {message.as_view()}\n")
+            None

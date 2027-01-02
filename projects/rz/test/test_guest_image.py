@@ -11,9 +11,12 @@ Then two packages that name one /share/ritzlib by different import search
 paths build in turn on one empty object store: the second links only if the
 store's key tells the first's objects from its own.
 
+Last, `rz package` on this checkout: the program it packs is the one the
+guest's plan builds from a copy of the package in another workspace.
+
     python3 test/test_guest_image.py path/to/rz
 
-Exit 0 when every program links, 1 when one does not, and 77 (skip) when a
+Exit 0 when every program links and the packed one is the guest's, 1 when not, and 77 (skip) when a
 host tool the image needs has not been built.
 """
 
@@ -30,6 +33,12 @@ from pathlib import Path
 SKIP = 77
 ROOT = Path(__file__).resolve().parents[3]
 PROJECTS = ROOT / "projects"
+sys.path.insert(0, str(PROJECTS / "indium" / "tools"))
+import elf_strip  # noqa: E402
+import rzpkg  # noqa: E402
+
+# A package of one Harland program that names no dependency.
+PACKED = "rzsh"
 
 # The image's file, and the host build product it is.
 IMAGE = {
@@ -133,6 +142,36 @@ def second_package_links(rz: Path, tmp: Path) -> bool:
             and build(rz, image, tmp / "plain", manifest("plain", None), STRING_APP, store))
 
 
+def package_is_the_guests(rz: Path, image: Path, tmp: Path) -> bool:
+    """`rz package` of PACKED here, against the release the guest's plan
+    makes of a copy of it, each on an object store of its own."""
+    workspace = tmp / "elsewhere"
+    copy = workspace / "projects" / PACKED
+    shutil.copytree(PROJECTS / PACKED, copy, ignore=shutil.ignore_patterns("build"))
+    shutil.copy(ROOT / "rz.toml", workspace)
+    out = tmp / "packed"
+    env = {k: v for k, v in os.environ.items() if k != "RITZ_PATH"}
+    for store, cwd, argv in (
+            ("guest", workspace, ["build", "--image-root", str(image), f"projects/{PACKED}",
+                                  "--bin", PACKED, "--release"]),
+            ("linux", ROOT, ["package", f"projects/{PACKED}", "-o", str(out)])):
+        run = subprocess.run([str(rz), *argv], cwd=cwd, capture_output=True, text=True,
+                             env={**env, "RITZ_CACHE_DIR": str(tmp / store)}, timeout=1200)
+        if run.returncode != 0:
+            print(f"FAIL: rz {' '.join(argv)} exited {run.returncode}")
+            print(run.stdout[-4000:])
+            print(run.stderr[-4000:])
+            return False
+    package = rzpkg.unpack(next(out.glob(f"*{rzpkg.SUFFIX}")).read_bytes())
+    packed = next(f.data for f in package.files if f.path == f"/bin/{PACKED}")
+    guest = elf_strip.strip((copy / "build" / "release" / PACKED).read_bytes())
+    if packed != guest:
+        print(f"FAIL: rz package's {PACKED} is {len(packed)} bytes, "
+              f"not the guest's {len(guest)}, or other bytes")
+        return False
+    return True
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: test_guest_image.py RZ", file=sys.stderr)
@@ -156,6 +195,9 @@ def main() -> int:
         if not second_package_links(rz, Path(tmp)):
             return 1
         print("ok: a second package with another search path links from the same store")
+        if not package_is_the_guests(rz, image, Path(tmp)):
+            return 1
+        print(f"ok: rz package packs the {PACKED} the guest's plan builds")
     return 0
 
 

@@ -129,6 +129,7 @@ In the gate:
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_selfbuild_boot.sh` | the dev box's image, with the sources on it |
 | `test_scaling_boot.sh` | the same image and build on 16, 8, 4, 2 and 1 CPUs, no other work in the guest: its counters are the figures `scaling_ratchet.toml` holds |
+| `test_package_bytes_boot.sh` | the dev box with the monorepo on its storage disk, kept after the power-off so the host can compare the guest's packages with its own |
 | `test_rz_test_boot.sh --set` | the dev box with the monorepo on its storage disk, a fresh copy for each package's `rz test` |
 
 In no gate, run by hand:

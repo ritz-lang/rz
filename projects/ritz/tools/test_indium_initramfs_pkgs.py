@@ -79,7 +79,7 @@ BOOT_CONSUMERS = tuple(
         "test_virtio_keyboard_boot.sh", "test_pointer_boot.sh", "boot_suite.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_selfbuild_boot.sh",
-        "test_rz_test_boot.sh",
+        "test_rz_test_boot.sh", "test_package_bytes_boot.sh",
         "test_netd_restart_boot.sh", "test_netd_edit_swap_boot.sh",
         "test_prof_boot.sh", "test_service_sched_boot.sh", "test_intent_log_boot.sh", "test_scrub_boot.sh",
         "test_g2_powercut_boot.sh",
