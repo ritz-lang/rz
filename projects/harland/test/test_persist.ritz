@@ -9,6 +9,7 @@
 # park plays the caller that holds it. What a reboot reads is the pool
 # opened again on a copy of the disk.
 
+import ritzlib.secret_bytes { SecretBytes }
 import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.string { String, string_from }
@@ -33,7 +34,9 @@ import goliath.inode { InodeKind }
 import goliath.namespace { NsStat }
 import goliath.ns_text { reads }
 import goliath.txg { HELD_STATES }
-import goliath.volume { VolumeError, VolumeStat, FileHandle, DirHandle, EntriesPage }
+import goliath.volume {
+    VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage
+}
 import fs.scrub_pace { SCRUB_STEP_BLOCKS }
 import fs.g2 { KernelVolume, KernelDisk, g2_format, g2_open, g2_open_system, DiskAccess }
 import klog { klog_serial, ring_clear, ring_copy }
@@ -45,10 +48,11 @@ import fs.open_plan {
     WriteMode, OpenPlan, LinkRule, RuntimeOpen, RuntimeShape, open_plan, link_rule, runtime_open
 }
 import fs.persist {
-    Persist, SaveGate, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes,
-    persist_new, persist_checked, volume_errno, record_budget_for, remove_entry, rename_entry,
-    link_entry, symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs, PoolChange
+    Persist, SaveStats, FileCommit, RemoveKind, SyncMark, Shadow, PoolSpaceBytes, persist_new,
+    persist_checked, volume_errno, record_budget_for, remove_entry, rename_entry, link_entry,
+    symlink_entry, set_modified_entry, SHADOW_DIR, PublishAs, PoolChange
 }
+import fs.save_gate { Entry, Lent, SaveGate, Wake, ENTRY_MASK }
 import fs.file_gens { FileGens, FileStamp }
 import fs.path_stats { PathStats, PathAnswer }
 import fs.pool_list { PoolDir, PoolFill, pool_dirent_fill }
@@ -92,6 +96,11 @@ fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
 
 fn ram_flush(dev: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
+    let work: FlushWork = g_flush_work
+    g_flush_work = FlushWork.Nothing
+    beside_the_flush(work)
+    if g_fail_flush
+        return -5
     d.flushes = d.flushes + 1
     0
 
@@ -131,12 +140,42 @@ var g_holder: *Persist = null
 var g_disk: *RamDisk = null
 var g_holder_work: HolderWork = HolderWork.Nothing
 var g_can_park: bool = true
+var g_rig: *Rig = null
 
 # What the caller holding the gate was doing when another came.
 enum HolderWork
     Nothing
     Saves           # its save was in flight
     Writes          # it was writing /late
+    SyncsThenWrites # it fsynced, then wrote /late
+    LooksAtTheEnd   # a lookup left while an fsync came back for the gate, and another came
+
+# What other callers do while the device flushes, once (beside_the_flush).
+enum FlushWork
+    Nothing
+    Stats           # a stat of /f
+    Looks           # every kind of lookup
+    Changes         # every kind of change, a commit and another fsync
+    LooksForAReopen # a stat while the volume is due to be opened again
+    HoldsTheGate    # a lookup is inside the gate when the flush ends
+    Cuts            # a power cut, the image read back
+
+var g_flush_work: FlushWork = FlushWork.Nothing
+var g_fail_flush: bool = false
+var g_may_park: bool = true     # what the gate's can_park says
+var g_beside: Option<*Persist> = None  # the pool the callers beside the flush use
+var g_beside_ok: i32 = 0        # calls beside the flush that went ahead
+var g_beside_waited: i32 = 0    # and those that would have parked (EAGAIN)
+var g_work_was_due: bool = false # a commit or scrub was due beside the flush
+var g_end_first: bool = false   # a lookup waited while an fsync came back for the gate
+var g_cut_whole: bool = false   # the power cut beside the flush left its changes whole
+
+# What the parked holder or the waker does to make a commit fail.
+enum WakeWork
+    Nothing
+    CommitFails     # another caller's commit fails, and the pool is to be reopened
+
+var g_wake_work: WakeWork = WakeWork.Nothing
 
 fn test_park(_ticket: u64) -> bool
     g_park_calls = g_park_calls + 1
@@ -152,15 +191,107 @@ fn test_park(_ticket: u64) -> bool
             let _ = holder.save()
         HolderWork.Writes =>
             let _ = plain(holder, "/late", "late")
+        HolderWork.SyncsThenWrites =>
+            var other: SyncMark = holder.sync_mark()
+            let _ = holder.fsync(@&other)
+            let _ = plain(holder, "/late", "late")
+        HolderWork.LooksAtTheEnd =>
+            # The lookup inside has left; another comes before the fsync runs
+            g_holder_work = HolderWork.Nothing
+            g_can_park = false
+            g_end_first = errno_is(holder.stat("/f"), Errno.Again)
+            g_can_park = true
         HolderWork.Nothing => pass
     holder.gate.held = false
     true
 
-fn test_wake() -> bool
+fn test_wake(_whom: Wake) -> bool
+    let work: WakeWork = g_wake_work
+    g_wake_work = WakeWork.Nothing
+    match work
+        WakeWork.CommitFails =>
+            g_disk.fail_write = true
+            let _ = g_holder.save()
+            g_disk.fail_write = false
+        WakeWork.Nothing => pass
     false
 
+fn test_can_park() -> bool
+    g_may_park
+
 fn test_gate() -> SaveGate
-    SaveGate.new(test_park, test_wake)
+    SaveGate.new(test_park, test_wake, test_can_park)
+
+# The call beside the flush worked, or waited: one is counted.
+fn beside<T>(r: Result<T, Errno>)
+    match r
+        Ok(_) =>
+            g_beside_ok += 1
+        Err(e) =>
+            if e == Errno.Again
+                g_beside_waited += 1
+
+# `work`, run by other callers of g_beside while the device flushes. A call
+# that would park gets EAGAIN (g_can_park is false) and is counted as one
+# that waited.
+fn beside_the_flush(work: FlushWork)
+    let pool: *Persist = match g_beside
+        Some(beside) => beside
+        None => return
+    let p: @&Persist = @&*pool
+    match work
+        FlushWork.Nothing => pass
+        FlushWork.Stats => beside<VolumeStat>(p.stat("/f"))
+        FlushWork.Looks => look_beside(p)
+        FlushWork.Changes =>
+            beside<()>(plain(p, "/f", "beside"))
+            beside<()>(p.mkdir("/beside", 493))
+            beside<()>(p.remove("/f", RemoveKind.File))
+            beside<()>(p.save())
+            var other: SyncMark = p.sync_mark()
+            beside<()>(p.fsync(@&other))
+        FlushWork.LooksForAReopen =>
+            p.reopen_due = true
+            beside<VolumeStat>(p.stat("/f"))
+            p.reopen_due = false
+            beside<VolumeStat>(p.stat("/f"))
+        FlushWork.HoldsTheGate =>
+            p.gate.held = true
+            g_holder = pool
+            g_holder_work = HolderWork.LooksAtTheEnd
+        FlushWork.Cuts =>
+            let synced: bool = image_reads(@g_rig.dev, "/f", "synced") and
+                image_reads(@g_rig.dev, "/d/g", "too")
+            let before: bool = image_reads(@g_rig.dev, "/f", "committed") and
+                image_reads(@g_rig.dev, "/d/g", "")
+            g_cut_whole = synced or before
+
+# Every kind of lookup of /f, /d and /l, and what work is due meanwhile.
+fn look_beside(p: @&Persist)
+    beside<VolumeStat>(p.stat("/f"))
+    beside<SecretBytes>(p.read_link("/l"))
+    beside<Option<VolumeLink>>(p.first_link("/l", true))
+    beside<Vec<VolumeEntry>>(p.entries("/d"))
+    beside<PoolSpaceBytes>(p.space())
+    match p.open_dir("/d")
+        Ok(d) =>
+            g_beside_ok += 1
+            beside<EntriesPage>(p.entries_page(@d, 0, 8))
+        Err(_) => pass
+    match p.open("/f")
+        Ok(h) =>
+            g_beside_ok += 1
+            var buf: [8]u8 = [0; 8]
+            beside<i64>(p.read_at(@h, 0, @buf))
+            beside<VolumeStat>(p.stat_handle(@h))
+            match p.hold(@h)
+                Ok(second) =>
+                    g_beside_ok += 1
+                    beside<()>(p.close(second))
+                Err(_) => pass
+            beside<()>(p.close(h))
+        Err(_) => pass
+    g_work_was_due = p.commit_due(0) or p.work_due(0)
 
 # A clock that moves CLOCK_STEP_NS each time it is read
 const CLOCK_STEP_NS: u64 = 1000
@@ -206,6 +337,17 @@ fn rig_wire(r: *Rig) -> *Rig
     g_holder_work = HolderWork.Nothing
     g_can_park = true
     g_disk = @r.disk
+    g_rig = r
+    g_flush_work = FlushWork.Nothing
+    g_fail_flush = false
+    g_may_park = true
+    g_beside = None
+    g_beside_ok = 0
+    g_beside_waited = 0
+    g_end_first = false
+    g_work_was_due = false
+    g_cut_whole = false
+    g_wake_work = WakeWork.Nothing
     r
 
 # A rig on a copy of `from`'s disk as a power cut now leaves it: a reboot.
@@ -907,6 +1049,226 @@ fn test_gate_held_and_cannot_park_is_eagain() -> i32
     assert p.pending
     p.gate.held = false
     assert live_reads(@&p, "/f", "x"), "the refused write changed nothing"
+    0
+
+# ============================================================================
+# fsync's flush: the gate lent to lookups
+# ============================================================================
+
+# A pool with /f, a directory /d and a link /l committed, and /f changed
+# since, so an fsync has a log to write and flush; lookups beside the flush
+# go to this pool and get EAGAIN where they would park.
+[[test_helper]]
+fn flush_owed(r: *Rig) -> Persist
+    var p: Persist = anchored(r)
+    assert plain(@&p, "/f", "committed").is_ok()
+    assert p.mkdir("/d", 493).is_ok()
+    assert p.symlink("/l", "/f", 5).is_ok()
+    assert p.save().is_ok()
+    assert plain(@&p, "/f", "synced").is_ok()
+    g_can_park = false
+    p
+
+# The headline: a stat beside an fsync's device flush is served at once, not
+# after the flush.
+[[test]]
+fn test_a_stat_beside_an_fsyncs_flush_does_not_wait() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.Stats
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_waited == 0, "the stat did not wait"
+    assert g_beside_ok == 1, "it was served"
+    assert not p.gate.held and not p.gate.is_busy(), "the gate is back and open"
+    0
+
+# Every lookup goes ahead beside the flush, and no commit or scrub is due
+# while it runs.
+[[test]]
+fn test_lookups_beside_an_fsyncs_flush_do_not_wait() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.Looks
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_waited == 0, "no lookup waited"
+    assert g_beside_ok == 13, "each was served"
+    assert not g_work_was_due, "no commit or scrub was due beside the flush"
+    assert image_reads(@r.dev, "/f", "synced"), "the fsync's change is durable"
+    0
+
+# A change, a commit and another fsync each wait for the flush: none runs
+# beside it, so what the flush ends with is what the fsync wrote.
+[[test]]
+fn test_changes_beside_an_fsyncs_flush_wait_for_it() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.Changes
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_ok == 0, "nothing changed beside the flush"
+    assert g_beside_waited == 5, "each waited"
+    assert live_reads(@&p, "/f", "synced")
+    assert image_reads(@r.dev, "/f", "synced")
+    0
+
+# A lookup that would open the volume again first waits for the flush; the
+# same lookup without that goes ahead.
+[[test]]
+fn test_a_lookup_that_would_reopen_the_pool_waits_for_the_flush() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.LooksForAReopen
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_waited == 1, "the reopen waits"
+    assert g_beside_ok == 1, "the plain stat did not"
+    0
+
+# A caller that can't park (boot, an AP) flushes holding the gate: it could
+# not take the gate back if a lookup held it then.
+[[test]]
+fn test_an_fsync_that_cannot_park_flushes_holding_the_gate() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    g_may_park = false
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.Stats
+    assert p.fsync(@&mark).is_ok()
+    assert g_beside_waited == 1, "the stat found the gate held"
+    assert image_reads(@r.dev, "/f", "synced")
+    0
+
+# The fsync that comes back for the gate after its flush waits out the
+# lookup inside, and goes ahead of a lookup that comes after it.
+[[test]]
+fn test_an_fsync_back_from_its_flush_goes_ahead_of_new_lookups() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    g_beside = Some(@p)
+    g_can_park = true
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.HoldsTheGate
+    assert p.fsync(@&mark).is_ok()
+    assert g_end_first, "the later lookup waited for the fsync's end"
+    assert not p.gate.held and not p.gate.is_busy(), "the gate is open"
+    assert image_reads(@r.dev, "/f", "synced")
+    0
+
+# An fsync that waited for the gate while another sync made its change
+# durable writes nothing, even though a change was made after it called:
+# that one is not its to cover.
+[[test]]
+fn test_an_fsync_whose_change_another_sync_covered_writes_nothing() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "mine").is_ok()
+    g_holder = @p
+    g_holder_work = HolderWork.SyncsThenWrites
+    p.gate.held = true
+    let flushes: i64 = r.disk.flushes
+    assert p.fsync(@&mark).is_ok()
+    assert g_park_calls == 1, "it waited"
+    assert r.disk.flushes - flushes == 1, "the other's flush, and none of its own"
+    assert image_reads(@r.dev, "/f", "mine"), "its change is durable"
+    assert image_reads(@r.dev, "/late", ""), "the later one is not"
+    0
+
+# One that waited while only changes ran syncs itself, and covers them too.
+[[test]]
+fn test_an_fsync_that_waited_out_only_changes_syncs_itself() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "mine").is_ok()
+    g_holder = @p
+    g_holder_work = HolderWork.Writes
+    p.gate.held = true
+    let flushes: i64 = r.disk.flushes
+    assert p.fsync(@&mark).is_ok()
+    assert r.disk.flushes - flushes == 1, "its own flush"
+    assert image_reads(@r.dev, "/f", "mine")
+    assert image_reads(@r.dev, "/late", "late")
+    0
+
+# A flush that fails is EIO at that fsync and at the next of every other
+# handle, once; the change survives the sync after it.
+[[test]]
+fn test_a_failed_flush_is_eio_once_on_every_handle() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var a: SyncMark = p.sync_mark()
+    var b: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "one").is_ok()
+    g_fail_flush = true
+    assert errno_is(p.fsync(@&a), Errno.Io)
+    g_fail_flush = false
+    assert errno_is(p.fsync(@&b), Errno.Io), "b hears of it"
+    assert p.fsync(@&a).is_ok(), "a was told"
+    assert p.fsync(@&b).is_ok(), "b was told"
+    assert image_reads(@r.dev, "/f", "one")
+    0
+
+# An fsync whose log does not reach the device does not flush it, and is EIO.
+[[test]]
+fn test_an_fsync_whose_log_is_not_sent_does_not_flush() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    var mark: SyncMark = p.sync_mark()
+    assert plain(@&p, "/f", "one").is_ok()
+    r.disk.fail_write = true
+    let flushes: i64 = r.disk.flushes
+    assert errno_is(p.fsync(@&mark), Errno.Io)
+    assert r.disk.flushes == flushes, "no flush"
+    r.disk.fail_write = false
+    0
+
+# A power cut during the flush leaves the fsync's changes whole: all of
+# them replayed, or the state before them.
+[[test]]
+fn test_a_power_cut_during_an_fsyncs_flush_leaves_its_changes_whole() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = flush_owed(r)
+    assert plain(@&p, "/d/g", "too").is_ok()
+    g_beside = Some(@p)
+    var mark: SyncMark = p.sync_mark()
+    g_flush_work = FlushWork.Cuts
+    assert p.fsync(@&mark).is_ok()
+    assert g_cut_whole, "in or out whole"
+    assert image_reads(@r.dev, "/f", "synced") and image_reads(@r.dev, "/d/g", "too")
+    0
+
+# A durable write that another caller's failed commit lost between the
+# write and its sync is EIO: the pool was opened again without it.
+[[test]]
+fn test_a_durable_write_a_failed_commit_lost_is_eio() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = anchored(r)
+    g_holder = @p
+    g_wake_work = WakeWork.CommitFails
+    let c: FileCommit = commit_of("/f", "durable", WriteMode.Keep)
+    assert errno_is(p.write_file_durable(@c), Errno.Io)
+    assert live_reads(@&p, "/f", ""), "the reopen lost it"
+    assert image_reads(@r.dev, "/f", "")
     0
 
 # ============================================================================
@@ -3323,20 +3685,35 @@ fn test_a_read_only_open_says_what_the_pool_lost() -> i32
     serves_all_but_the_leaf(c)
     0
 
-# The waiters a gate has asleep, by ticket, and how many of them it woke.
+# The waiters a gate has asleep, by wait word, how many of them it woke and
+# whom the last wake was for.
 var g_asleep: i64 = 0
 var g_wakes: i64 = 0
-var g_tickets: [4]u64 = [0; 4]
+var g_words: [4]u64 = [0; 4]
 var g_gate: *SaveGate = null
+var g_woken_for: Option<Wake> = None
 
-fn wake_one() -> bool
+fn wake_one(whom: Wake) -> bool
+    g_woken_for = Some(whom)
     if g_asleep == 0
         return false
     g_asleep -= 1
     g_wakes += 1
     true
 
-fn never_park(_ticket: u64) -> bool
+# Whether the last wake was for the parked callers of `entry` only.
+fn woke_only(entry: Entry) -> bool
+    match g_woken_for
+        Some(whom) =>
+            match whom
+                Only(kind) => kind == entry
+                Anyone => false
+        None => false
+
+fn never_park(_word: u64) -> bool
+    false
+
+fn never_sleeps() -> bool
     false
 
 # A release wakes one waiter and no other until that one has looked: the
@@ -3344,7 +3721,7 @@ fn never_park(_ticket: u64) -> bool
 # gate is held only parks again.
 [[test]]
 fn test_gate_releases_wake_no_second_waiter_before_the_first_looked() -> i32
-    var gate = SaveGate.new(never_park, wake_one)
+    var gate = SaveGate.new(never_park, wake_one, never_sleeps)
     g_asleep = 3
     g_wakes = 0
     for _i in 0..5
@@ -3354,10 +3731,10 @@ fn test_gate_releases_wake_no_second_waiter_before_the_first_looked() -> i32
     g_asleep = 0
     0
 
-# The woken waiter finds the gate taken again, and parks with the ticket it
+# The woken waiter finds the gate taken again, and parks with the word it
 # had, so it is still first; the next release wakes it once more.
-fn park_twice(ticket: u64) -> bool
-    g_tickets[g_wakes] = ticket
+fn park_twice(word: u64) -> bool
+    g_words[g_wakes] = word
     g_asleep += 1
     g_gate.leave()
     if g_wakes == 1
@@ -3366,7 +3743,7 @@ fn park_twice(ticket: u64) -> bool
 
 [[test]]
 fn test_gate_waiter_keeps_its_ticket_and_is_woken_again() -> i32
-    var gate = SaveGate.new(park_twice, wake_one)
+    var gate = SaveGate.new(park_twice, wake_one, never_sleeps)
     g_gate = @&gate
     g_asleep = 0
     g_wakes = 0
@@ -3375,8 +3752,82 @@ fn test_gate_waiter_keeps_its_ticket_and_is_woken_again() -> i32
     assert gate.enter().is_ok()
     assert g_wakes == 2, "once for each release"
     assert gate.waits == 9, "found held twice"
-    assert g_tickets[0] == 7 and g_tickets[1] == 7, "one ticket"
+    assert g_words[0] == g_words[1], "one ticket"
     assert gate.held, "and it has the gate"
     gate.leave()
+    g_gate = null
+    0
+
+# Parks, its word kept, until the holder leaves.
+fn park_once(word: u64) -> bool
+    g_words[0] = word
+    g_gate.leave()
+    true
+
+# A wait word orders callers by when they came, whatever they came for, and
+# names what that is.
+[[test]]
+fn test_gate_wait_word_is_the_ticket_then_the_entry() -> i32
+    var gate = SaveGate.new(park_once, wake_one, never_sleeps)
+    g_gate = @&gate
+    g_asleep = 0
+    gate.held = true
+    assert gate.enter_look().is_ok()
+    let look: u64 = g_words[0]
+    assert gate.enter().is_ok()
+    let change: u64 = g_words[0]
+    assert (look & ENTRY_MASK) == Entry.Lookup as u64, "a lookup's"
+    assert (change & ENTRY_MASK) == Entry.Change as u64, "a change's"
+    assert look < change, "the first to come has the lower word"
+    g_gate = null
+    0
+
+# While an fsync has the gate lent, a release wakes a lookup; once the fsync
+# waits to take it back, a release wakes the fsync.
+[[test]]
+fn test_gate_lent_wakes_only_those_it_would_admit() -> i32
+    var gate = SaveGate.new(never_park, wake_one, never_sleeps)
+    g_asleep = 0
+    assert gate.enter().is_ok()
+    gate.lend_for_flush()
+    assert woke_only(Entry.Lookup), "the gate is the lookups'"
+    assert gate.enter_look().is_ok(), "one enters"
+    gate.lent = Lent.TakingBack
+    gate.leave()
+    assert woke_only(Entry.Flushed), "the fsync is next"
+    assert errno_is(gate.enter_look(), Errno.Again), "ahead of a new lookup"
+    gate.take_back()
+    gate.leave()
+    assert not woke_only(Entry.Lookup) and not woke_only(Entry.Flushed), "then anyone"
+    0
+
+# Each park of a change: first the holder lends the gate for its flush, then
+# it has it back and leaves.
+fn park_through_a_flush(_word: u64) -> bool
+    g_asleep += 1
+    if g_wakes == 0
+        g_gate.leave()
+        g_gate.held = true
+        g_gate.lend_for_flush()
+        return true
+    g_gate.take_back()
+    g_gate.leave()
+    true
+
+# A change woken just before the gate was lent can't enter it: it hands the
+# wake to a lookup, which would sleep through the flush otherwise.
+[[test]]
+fn test_gate_waiter_it_does_not_admit_passes_the_wake_on() -> i32
+    var gate = SaveGate.new(park_through_a_flush, wake_one, never_sleeps)
+    g_gate = @&gate
+    g_asleep = 1                # the lookup
+    g_wakes = 0
+    g_woken_for = None
+    gate.held = true
+    assert gate.enter().is_ok()
+    assert g_wakes >= 2, "the change, then the lookup"
+    assert gate.held and not gate.is_lent(), "the change had its turn"
+    gate.leave()
+    g_asleep = 0
     g_gate = null
     0

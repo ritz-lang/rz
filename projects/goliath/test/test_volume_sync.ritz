@@ -1,8 +1,13 @@
 # A sync of the whole pool: the logs of every dataset that changed, then one
 # flush (Volume.sync).
 
+import ritzlib.option { Option }
+import ritzlib.gvec { Vec }
+import goliath.volume { SyncBatch, SyncStart }
+import goliath.txg { DeviceFlush }
 import test.support.homes {
-    IO, KEY_A, KEY_B, Vol, clean, crashed, held, holds, key_of, ok, put, refused, salt, two_homes
+    IO, KEY_A, KEY_B, NOT_FOUND, Vol, clean, crashed, held, holds, key_of, ok, put, refused, salt,
+    two_homes
 }
 import test.support.sim_device { SimDevice, SIM_UNLIMITED }
 
@@ -94,4 +99,143 @@ fn test_volume_sync_failed_and_never_made_good_loses_no_older_sync() -> i32
     device(@&v).set_write_calls(1)
     refused<()>(v.sync(), IO)
     all_there(v, 50)
+    0
+
+# ----------------------------------------------------------------------------
+# The sync in three steps: begin and end under the caller's lock, the flush
+# between them without it (Volume.sync_begin, sync_flush, sync_end)
+# ----------------------------------------------------------------------------
+
+# The batch a sync_begin of `v` leaves to flush; None, the test failed, when
+# it leaves none.
+[[test_helper]]
+fn begun(v: @&Vol) -> Option<SyncBatch>
+    match v.sync_begin()
+        Ok(start) =>
+            match start
+                SyncStart.Flush(batch) => return Some(batch)
+                SyncStart.Durable =>
+                    assert false, "the logs are owed a flush"
+        Err(why) =>
+            eprintln("refused: {why.phrase()}")
+            assert false, "the sync begins"
+    None
+
+[[test]]
+fn test_volume_sync_split_flushes_only_in_its_middle_step() -> i32
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 60)
+    let state: u64 = v.groups().device().newest().txg
+    let flushes: i64 = device(@&v).flush_count()
+    let writes: i64 = device(@&v).write_count()
+    let batch: SyncBatch = match begun(@&v)
+        Some(b) => b
+        None => return 1
+    assert device(@&v).write_count() > writes, "the logs are written"
+    assert device(@&v).flush_count() == flushes, "nothing is flushed yet"
+    let flushed: DeviceFlush = v.sync_flush()
+    assert device(@&v).flush_count() == flushes + 1, "one flush for every log"
+    ok(v.sync_end(batch, flushed))
+    assert device(@&v).flush_count() == flushes + 1, "the end flushes nothing"
+    assert v.groups().device().newest().txg == state, "and commits nothing"
+    let again: i64 = device(@&v).write_count()
+    ok(v.sync())
+    assert device(@&v).write_count() == again, "nothing is owed after it"
+    all_there(v, 60)
+    0
+
+# A change made between the begin and the end is not in the batch: the end
+# drops only the records the batch wrote, and the next sync writes the rest.
+[[test]]
+fn test_volume_sync_split_keeps_a_change_made_before_its_end_owed() -> i32
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 70)
+    let batch: SyncBatch = match begun(@&v)
+        Some(b) => b
+        None => return 1
+    let flushed: DeviceFlush = v.sync_flush()
+    held(@&v, "a")
+    put(@&v, "/late", 300, 9)
+    ok(v.select(0))
+    ok(v.sync_end(batch, flushed))
+    let flushes: i64 = device(@&v).flush_count()
+    ok(v.sync())
+    assert device(@&v).flush_count() == flushes + 1, "the late change was still owed"
+    var back: Vol = crashed(v)
+    held(@&back, "a")
+    ok(back.load_key(key_of(KEY_A), salt(62)))
+    holds(@&back, "/late", 300, 9)
+    holds(@&back, "/w", 700, 70)
+    clean(back)
+    0
+
+[[test]]
+fn test_volume_sync_split_with_nothing_owed_is_durable_at_once() -> i32
+    var v: Vol = two_homes(1)
+    let flushes: i64 = device(@&v).flush_count()
+    match v.sync_begin()
+        Ok(start) =>
+            match start
+                SyncStart.Durable => pass
+                SyncStart.Flush(_) =>
+                    assert false, "nothing is owed"
+        Err(_) =>
+            assert false, "the sync begins"
+    assert device(@&v).flush_count() == flushes, "no flush"
+    0
+
+# A flush that fails is the end's error, every log of the batch gives up,
+# and the next sync is a commit that holds every change.
+[[test]]
+fn test_volume_sync_split_whose_flush_fails_is_an_error_and_the_next_sync_commits() -> i32
+    var v: Vol = two_homes(1)
+    all_dirty(@&v, 80)
+    let batch: SyncBatch = match begun(@&v)
+        Some(b) => b
+        None => return 1
+    device(@&v).set_offline(true)
+    let flushed: DeviceFlush = v.sync_flush()
+    device(@&v).set_offline(false)
+    refused<()>(v.sync_end(batch, flushed), IO)
+    let state: u64 = v.groups().device().newest().txg
+    ok(v.sync())
+    assert v.groups().device().newest().txg > state, "a commit"
+    all_there(v, 80)
+    0
+
+# A power cut after the begin wrote the logs and before the flush: what the
+# batch held is in or out whole, never half, and the pool is clean.
+[[test]]
+fn test_volume_sync_split_cut_before_its_flush_loses_the_batch_whole() -> i32
+    var v: Vol = two_homes(1)
+    ok(v.select(0))
+    put(@&v, "/w", 700, 90)
+    put(@&v, "/w2", 700, 91)
+    match begun(@&v)
+        Some(_) => pass
+        None => return 1
+    var back: Vol = crashed(v)
+    refused<Vec<u8>>(back.read("/w"), NOT_FOUND)
+    refused<Vec<u8>>(back.read("/w2"), NOT_FOUND)
+    clean(back)
+    0
+
+# holds_ready: a home the volume holds is ready, locked or not; one it does
+# not hold yet, or has no dataset for, is not. It is open once its key is
+# loaded.
+[[test]]
+fn test_volume_holds_ready_only_what_it_holds() -> i32
+    var v: Vol = two_homes(1)
+    assert v.holds_ready("a") and v.holds_open("a"), "a held home"
+    assert not v.holds_ready("nobody"), "no such dataset"
+    ok(v.select(0))
+    put(@&v, "/w", 700, 1)
+    ok(v.sync())
+    var back: Vol = crashed(v)
+    assert not back.holds_ready("a"), "not held since the volume opened"
+    held(@&back, "a")
+    assert back.holds_ready("a") and not back.holds_open("a"), "held, its key still away"
+    ok(back.load_key(key_of(KEY_A), salt(63)))
+    assert back.holds_open("a"), "its key loaded"
+    clean(back)
     0

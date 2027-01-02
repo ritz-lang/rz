@@ -1,0 +1,289 @@
+# The save gate's queue (fs/save_gate.ritz) under real callers: each is a
+# forked process that sleeps where it parks, the gate is in memory they
+# share, and one runs at a time, when the test says, as in the kernel.
+
+import ritzlib.errno { Errno }
+import ritzlib.futex { futex_wait_shared, futex_wake_shared }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.mapping { MappedMemory, mmap_anon_shared }
+import ritzlib.option { Option }
+import ritzlib.process { ForkResult, fork, kill, set_parent_death_signal, wait_pid }
+import ritzlib.rand { Rng, SplitMix64 }
+import ritzlib.result { Result }
+import ritzlib.sys { sys_exit, SIGKILL }
+import fs.save_gate { Entry, Lent, SaveGate, Wake, ENTRY_MASK }
+
+const MAX_CALLERS: i64 = 6
+const SLEEPERS_MAX: i32 = 7     # every caller, and the test
+const DIRECTOR: i32 = -1        # the test's own turn
+const TURN_MS: i64 = 20000      # longer than any turn: a caller that is stuck ends
+
+enum Job
+    Changes
+    Looks
+    Syncs                       # lends the gate for its flush
+
+enum CallerState
+    Runnable
+    Parked
+    Done
+
+struct Caller
+    job: Job
+    state: CallerState
+    word: u64                   # its wait word, while Parked
+    pid: i32
+
+struct Floor
+    gate: SaveGate
+    turn: i32                   # who runs: a caller's index or DIRECTOR
+    callers: [6]Caller
+    count: i64
+    inside: i64                 # callers that hold the gate
+    flushing: bool              # from a sync's lend until it has the gate back
+    broken: bool                # two were inside, or a change beside a flush
+
+var g_floor: *Floor = null
+var g_me: i32 = DIRECTOR
+
+fn pass_turn(to: i32)
+    g_floor.turn = to
+    let _ = futex_wake_shared(@g_floor.turn, SLEEPERS_MAX)
+
+fn await_turn(who: i32)
+    while true
+        let turn: i32 = g_floor.turn
+        if turn == who
+            return
+        match futex_wait_shared(@g_floor.turn, turn, Some(TURN_MS))
+            Ok(wait) =>
+                match wait
+                    TimedOut => sys_exit(1)
+                    Woken | Changed => pass
+            Err(_) => sys_exit(1)
+
+impl Floor
+    fn enters(self: @&Floor, job: Job)
+        self.inside += 1
+        if self.inside != 1 or (self.flushing and job != Job.Looks)
+            self.broken = true
+
+    fn leaves(self: @&Floor)
+        self.inside -= 1
+        self.gate.leave()
+
+# The caller's turn ends; it goes on when it has another.
+fn rest()
+    pass_turn(DIRECTOR)
+    await_turn(g_me)
+
+fn floor_park(word: u64) -> bool
+    g_floor.callers[g_me].word = word
+    g_floor.callers[g_me].state = CallerState.Parked
+    rest()
+    true
+
+fn floor_can_park() -> bool
+    true
+
+# proc_wake_first's pick for callers of one class: the lowest word.
+fn floor_wake(whom: Wake) -> bool
+    var first: Option<i64> = None
+    for i in 0..g_floor.count
+        let word: u64 = g_floor.callers[i].word
+        if g_floor.callers[i].state != CallerState.Parked or not is_for(whom, word)
+            continue
+        let sooner: bool = match first
+            Some(best) => word < g_floor.callers[best].word
+            None => true
+        if sooner
+            first = Some(i)
+    match first
+        Some(i) =>
+            g_floor.callers[i].state = CallerState.Runnable
+            true
+        None => false
+
+fn is_for(whom: Wake, word: u64) -> bool
+    match whom
+        Anyone => true
+        Only(entry) => (word & ENTRY_MASK) == entry as u64
+
+# What caller `job` does, resting wherever the kernel might run another.
+fn caller_runs(job: Job)
+    let gate: @&SaveGate = @&g_floor.gate
+    let entered: bool = match job
+        Looks => gate.enter_look().is_ok()
+        Changes | Syncs => gate.enter().is_ok()
+    if not entered
+        sys_exit(1)
+    g_floor.enters(job)
+    rest()
+    match job
+        Changes | Looks => pass
+        Syncs =>
+            g_floor.inside -= 1
+            g_floor.flushing = true
+            gate.lend_for_flush()
+            rest()
+            gate.take_back()
+            g_floor.flushing = false
+            g_floor.enters(job)
+            rest()
+    g_floor.leaves()
+
+[[test_helper]]
+fn floor_opens(shared: @MappedMemory, jobs: [Job])
+    g_floor = shared.bytes().ptr as *Floor
+    *g_floor = Floor {
+        gate: SaveGate.new(floor_park, floor_wake, floor_can_park), turn: DIRECTOR,
+        callers: [Caller { job: Job.Looks, state: CallerState.Done, word: 0, pid: 0 }; 6],
+        count: jobs.len(), inside: 0, flushing: false, broken: false
+    }
+    assert jobs.len() <= MAX_CALLERS
+    for i in 0..jobs.len()
+        g_floor.callers[i].job = jobs[i]
+        g_floor.callers[i].state = CallerState.Runnable
+        match fork()
+            Ok(side) =>
+                match side
+                    Child =>
+                        let _ = set_parent_death_signal(SIGKILL)
+                        g_me = i as i32
+                        await_turn(g_me)
+                        caller_runs(jobs[i])
+                        g_floor.callers[i].state = CallerState.Done
+                        pass_turn(DIRECTOR)
+                        sys_exit(0)
+                    Parent(pid) => g_floor.callers[i].pid = pid
+            Err(_) => assert false, "a caller's process"
+
+fn floor_closes()
+    for i in 0..g_floor.count
+        let _ = kill(g_floor.callers[i].pid, SIGKILL)
+        let _ = wait_pid(g_floor.callers[i].pid)
+    g_floor = null
+
+# Caller `i` runs until it rests, parks or is done. No wake may be lost
+# then: if the gate is open and a parked caller could enter, one is on its
+# way.
+[[test_helper]]
+fn runs(i: i64)
+    assert g_floor.callers[i].state == CallerState.Runnable, "it can run"
+    pass_turn(i as i32)
+    await_turn(DIRECTOR)
+    assert not g_floor.broken, "one inside, and no change beside a flush"
+    if not g_floor.gate.held and not g_floor.gate.woken
+        for c in 0..g_floor.count
+            assert not could_enter(@g_floor.callers[c]), "a caller that could enter sleeps on"
+
+fn could_enter(c: @Caller) -> bool
+    if c.state != CallerState.Parked
+        return false
+    match g_floor.gate.lent
+        No => true
+        ToLookups => (c.word & ENTRY_MASK) == Entry.Lookup as u64
+        TakingBack => (c.word & ENTRY_MASK) == Entry.Flushed as u64
+
+fn is_parked(i: i64) -> bool
+    g_floor.callers[i].state == CallerState.Parked
+
+fn is_done(i: i64) -> bool
+    g_floor.callers[i].state == CallerState.Done
+
+# The callers that can run now.
+fn runnable() -> Vec<i64>
+    var ready: Vec<i64> = vec_new<i64>()
+    for i in 0..g_floor.count
+        if g_floor.callers[i].state == CallerState.Runnable
+            ready.push(i)
+    ready
+
+[[test_helper]]
+fn all_done()
+    for i in 0..g_floor.count
+        assert is_done(i), "every caller finished"
+    assert not g_floor.gate.is_busy(), "and the gate is open"
+
+[[test_helper]]
+fn shared_floor() -> MappedMemory
+    match mmap_anon_shared(sizeof(Floor))
+        Ok(shared) => shared
+        Err(_) => unreachable("no shared memory")
+
+# A change heads the queue when the gate is lent: the lookups behind it go
+# through during the flush, and the change once the fsync is done.
+[[test]]
+fn test_lookups_behind_a_change_go_through_a_flush() -> i32
+    let shared: MappedMemory = shared_floor()
+    floor_opens(@shared, [Job.Syncs, Job.Changes, Job.Looks, Job.Looks])
+    defer floor_closes()
+    for i in 0..4
+        runs(i)
+    assert is_parked(1) and is_parked(2) and is_parked(3), "behind the fsync"
+    runs(0)
+    assert is_parked(1), "the head can't enter"
+    for i in 2..4
+        runs(i)
+        runs(i)
+        assert is_done(i), "a lookup went through"
+    assert is_parked(1), "the change still waits"
+    runs(0)
+    runs(0)
+    runs(1)
+    runs(1)
+    all_done()
+    0
+
+# A change is woken, and before it looks an fsync has lent the gate and
+# waits to take it back. The lookup that leaves wakes no one, as one wake is
+# out already: the change must hand that wake to the fsync, or all sleep.
+[[test]]
+fn test_a_wake_spent_on_a_change_reaches_the_fsync() -> i32
+    let shared: MappedMemory = shared_floor()
+    floor_opens(@shared, [Job.Changes, Job.Changes, Job.Syncs, Job.Looks])
+    defer floor_closes()
+    runs(0)
+    runs(1)
+    assert is_parked(1)
+    runs(0)
+    assert is_done(0) and not is_parked(1), "the second change is woken"
+    runs(2)
+    runs(2)
+    runs(3)
+    runs(2)
+    assert is_parked(2), "the fsync waits for the lookup inside"
+    runs(3)
+    assert is_done(3) and is_parked(2), "its leaving woke no one"
+    runs(1)
+    assert is_parked(1) and not is_parked(2), "the change passed the wake on"
+    runs(2)
+    runs(2)
+    runs(1)
+    runs(1)
+    all_done()
+    0
+
+const ROUNDS: u64 = 300
+const TURNS_MAX: i64 = 200      # far more than six callers take
+
+# Six callers of every kind, run in a random order: in each, no wake is lost
+# and all finish.
+[[test]]
+fn test_every_caller_finishes_in_any_order() -> i32
+    let shared: MappedMemory = shared_floor()
+    for seed in 0..ROUNDS
+        floor_opens(@shared, [
+            Job.Syncs, Job.Changes, Job.Looks, Job.Syncs, Job.Looks, Job.Changes
+        ])
+        defer floor_closes()
+        var rng: SplitMix64 = SplitMix64.new(seed)
+        var turns: i64 = 0
+        var ready: Vec<i64> = runnable()
+        while ready.len() > 0
+            assert turns < TURNS_MAX, "the callers wake each other for ever"
+            runs(ready[rng.range(0, ready.len() as u64) as i64])
+            turns += 1
+            ready = runnable()
+        all_done()
+    0
