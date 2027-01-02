@@ -3,6 +3,7 @@
 #
 #     goliathd [--format] MOUNT
 #     goliathd --adopt MOUNT
+#     goliathd --check-schema LEN
 #
 # It takes the disk `service-disk=` leaves for a service (a CAP_TYPE_DEVICE
 # capability svcd gives it), serves the name `storage`, and asks the kernel
@@ -35,7 +36,7 @@
 # and adopts the name once it is frozen. It opens the pool as the snapshot
 # says it was left, writing nothing, then activates the name and serves.
 
-import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
+import ritzlib.cap { CAP_TYPE_DEVICE, CAP_TYPE_SHM, CapHandle, seed_of_type, sysfs_register }
 import ritzlib.driver { device_assign, drv_notify_wait }
 import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.errno { Errno }
@@ -52,11 +53,14 @@ import ritzlib.service {
 }
 import ritzlib.shm { shm_map_handle, shm_notify }
 import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import ritzlib.snapshot_schema { schema_check }
 import ritzlib.span { Span, span_from_ptr, span_of_bytes }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control {
-    ADOPT_FLAG, Asked, CONTROL_FLAG, ControlOp, ControlRefusal, EXIT_DEVICE_UNFIT, SCHEMA_BYTES, Supervised,
-    supervised,
+    ADOPT_FLAG, Asked, CHECK_SCHEMA_FLAG, CONTROL_FLAG, ControlOp, ControlRefusal,
+    EXIT_DEVICE_UNFIT, EXIT_SCHEMA_READS, EXIT_SCHEMA_REFUSED, SCHEMA_BYTES, Supervised,
+    put_refusal, supervised,
 }
 import ritzlib.time { duration_ms, now_unix_ns, sleep }
 import blockdrv.arena { ARENA_RUNS_DEFAULT }
@@ -238,6 +242,7 @@ struct Looper
     early: Vec<Early>
     looked_ns: i64
     record: Option<[u8]>             # the kept memory a Freeze writes, mapped by Prepare
+    adopted: bool                    # it took the name over: svcd's Adopt is done
 
 # While the pool is opened: read the inbox and the control page. No transfer
 # is in flight between two of them, so an interrupt this wait takes is spent.
@@ -263,6 +268,7 @@ impl Looper
             sources: [WaitSource.of(0, 0); WAIT_SOURCE_CAP],
             events: [WaitEvent { handle: 0, bits: 0, grant: 0 }; WAIT_OUT_CAP],
             early: vec_new<Early>(), looked_ns: clock_ns(), record: None,
+            adopted: false,
         }
 
     # The pool is open: serve the clients that came before it was.
@@ -297,7 +303,12 @@ impl Looper
                             Err(why) => self.reply(asked.seq, Err(why))
                     # It overtook the Freeze it cancels: never frozen.
                     Thaw => self.reply(asked.seq, Ok(0))
-                    Ping | SnapshotCopy | Adopt | Reference => self.answer_svcd(server.clients())
+                    Adopt =>
+                        if self.adopted
+                            self.reply(asked.seq, Ok(0))
+                        else
+                            self.reply(asked.seq, Err(ControlRefusal.WrongState))
+                    Ping | SnapshotCopy | Reference => self.answer_svcd(server.clients())
                     Activate | Drain => self.answer_svcd(server.clients())
             None => self.answer_svcd(server.clients())
         Ok(())
@@ -522,11 +533,7 @@ fn schema_into(handle: u64, bytes: u64) -> Result<u64, ControlRefusal>
         Ok(at) => at
         Err(_) => return Err(ControlRefusal.NoBuffer)
     defer revoke(handle)
-    var w: SnapWriter = written<SnapWriter>(
-        snap_writer(span_from_ptr<u8>(va as *u8, SCHEMA_BYTES), SNAPSHOT_BUILD)
-    )?
-    written<()>(swap_schema(@&w))?
-    Ok(written<i64>(w.finish())? as u64)
+    Ok(written<i64>(schema_of(span_from_ptr<u8>(va as *u8, SCHEMA_BYTES)))? as u64)
 
 fn written<T>(r: Result<T, SnapError>) -> Result<T, ControlRefusal>
     match r
@@ -676,6 +683,7 @@ fn run_successor(mount: StrView, svcd: Option<Supervised>) -> Result<(), MainErr
         var gone: HeldExchange = next.exchanges.pop()
         server.pool().release(gone.handles.drain())
     print("[goliathd] took over {mount} in {(clock_ns() - started) / NS_PER_US} us\n")
+    looper.adopted = true
     looper.attach_early(@&server)
     looper.run(@&server)
 
@@ -693,7 +701,13 @@ fn adopt_name(svcd: @Option<Supervised>) -> Result<Inheritance, MainError>
                 if e.code() != Errno.Again.code()
                     return Err(MainError.Serve(e))
         match svcd
-            Some(page) => page.answer(0)
+            Some(page) =>
+                # An Adopt waits until this process serves the name.
+                match page.page.next_asked()
+                    Some(asked) =>
+                        if asked.op.unwrap_or(ControlOp.Ping) != ControlOp.Adopt
+                            page.answer(0)
+                    None => pass
             None => pass
         sleep(duration_ms(ADOPT_POLL_MS))
 
@@ -753,8 +767,48 @@ fn exit_of(e: MainError) -> i32
         Replaced => 0
         _ => EXIT_FAIL
 
+# `goliathd --check-schema LEN`: whether this build reads the state the LEN
+# bytes svcd seeded describe, as the exit status; the refusal goes over them.
+fn check_schema(len: i64) -> i32
+    let live: [u8] = match seeded_schema(len)
+        Some(found) => found
+        None =>
+            print("[goliathd] schema check: no schema was seeded\n")
+            return EXIT_FAIL
+    var buf: [SCHEMA_BYTES]u8 = [0; SCHEMA_BYTES]
+    let own: [u8] = @buf
+    let own_len: i64 = match schema_of(own)
+        Ok(n) => n
+        Err(_) => unreachable("this build's schema fits SCHEMA_BYTES")
+    match schema_check(live, own[0..own_len])
+        Ok(m) =>
+            print("[goliathd] schema check: the live state reads: ")
+            print("{m.skipped} fields skipped, {m.defaulted} defaulted\n")
+            EXIT_SCHEMA_READS
+        Err(why) =>
+            let text: String = why.describe()
+            print("[goliathd] schema check: refused: {text.as_view()}\n")
+            put_refusal(live, text.as_view())
+            EXIT_SCHEMA_REFUSED
+
+fn schema_of(buf: [u8]) -> Result<i64, SnapError>
+    var w: SnapWriter = snap_writer(buf, SNAPSHOT_BUILD)?
+    swap_schema(@&w)?
+    w.finish()
+
+# The first `len` bytes of the buffer svcd seeded, mapped; None without one.
+fn seeded_schema(len: i64) -> Option<[u8]>
+    if not (0 < len <= SCHEMA_BYTES)
+        return None
+    let handle: CapHandle = seed_of_type(CAP_TYPE_SHM)?
+    match shm_map_handle(handle.packed())
+        Ok(va) => Some(span_from_ptr<u8>(va as *u8, len))
+        Err(_) => None
+
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log has a line as soon as it is printed
+    if args.len == 3 and args[1].eq(CHECK_SCHEMA_FLAG)
+        return check_schema(args[2].parse_i64().unwrap_or(0))
     match run(args)
         Ok(_) => 0
         Err(e) =>
