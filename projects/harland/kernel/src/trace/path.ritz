@@ -1,0 +1,51 @@
+# The path a traced call is given (docs/TRACING.md, "Paths").
+#
+# Read from the caller's memory before the call runs, and only for a tracer
+# that asked. What can't be read leaves the event with no path; the call
+# itself then fails or not as it would untraced.
+
+import ritzlib.harland.syscall_table { ArgKind, SYSCALL_ARGS, SyscallRow, syscall_row }
+import ritzlib.harland.trace_event { TracePath }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+import goliath.path { GOLIATH_PATH_MAX }
+import mm.uptr { uptr_check_read, uptr_range_in_user_space, uptr_validate_string }
+import mm.user { user_copy }
+import trace.log { TracedCall }
+
+# `call`, syscall `nr`, is about to run.
+[[noinline]]
+pub fn trace_entering(call: @TracedCall, nr: u64, args: [SYSCALL_ARGS]u64)
+    var path: TracePath = TracePath.none()
+    if call.wants_path()
+        path = path_of(nr, args).unwrap_or(path)
+    call.entering(nr, args, @path)
+
+# The bytes of the path at user address `at`, in argument `index` of a call
+# like `row`'s: its length is the next argument, or it ends at a NUL. None
+# for a length no call takes.
+fn length_of(row: @SyscallRow, index: i64, args: [SYSCALL_ARGS]u64) -> Option<i64>
+    let next: i64 = index + 1
+    if next < SYSCALL_ARGS and row.args[next] == ArgKind.Length
+        if args[next] > GOLIATH_PATH_MAX as u64
+            return None
+        return Some(args[next] as i64)
+    let found: i64 = uptr_validate_string(args[index] as *u8, GOLIATH_PATH_MAX as u64)
+    if found < 0 then None else Some(found)
+
+fn path_of(nr: u64, args: [SYSCALL_ARGS]u64) -> Option<TracePath>
+    let row: SyscallRow = syscall_row(nr)?
+    let index: i64 = row.path_arg()?
+    let whole: i64 = length_of(@row, index, args)?
+    let at: u64 = args[index]
+    if whole == 0 or not uptr_range_in_user_space(at, whole as u64)
+        return None
+    let kept: i64 = TracePath.kept_of(whole)
+    let tail: u64 = at + (whole - kept) as u64
+    if uptr_check_read(tail as *u8, kept as u64) != 0
+        return None
+    var path: TracePath = TracePath.none()
+    let room: Span<u8> = @path.bytes
+    path.len = user_copy(room, span_from_ptr<u8>(tail as *u8, kept)) as u16
+    path.cut = kept < whole
+    Some(path)

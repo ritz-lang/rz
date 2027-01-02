@@ -134,7 +134,8 @@ pub fn main() -> i32
 | `harland/device.ritz` | `ritzlib.harland.device` | Which devices a Harland DEVICE capability covers. |
 | `harland/stat.ritz` | `ritzlib.harland.stat` | The Harland file record. |
 | `harland/syscall_table.ritz` | `ritzlib.harland.syscall_table` | Each native syscall's name and argument kinds, for tracers. |
-| `harland/trace_event.ritz` | `ritzlib.harland.trace_event` | One syscall event as TraceRead copies it. |
+| `harland/trace_event.ritz` | `ritzlib.harland.trace_event` | One syscall event, as a trace's ring holds it. |
+| `harland/trace_ring.ritz` | `ritzlib.harland.trace_ring` | The ring a syscall trace is kept in, and its two ends. |
 | `hash.ritz` | `ritzlib.hash` | keyed hashing: the Hash trait, and FNV-1a |
 | `hashmap.ritz` | `ritzlib.hashmap` | Hash maps: HashMap<K, V>, and HashMapI64 |
 | `heap.ritz` | `ritzlib.heap` | Binary heap priority queue (BinaryHeap<T: Ord>) |

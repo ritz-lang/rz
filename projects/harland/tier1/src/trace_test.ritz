@@ -8,6 +8,9 @@
 #                             make GETPIDS Getpid and OPENS Open, and exit
 #   trace_test tracer PID     trace PID, say so, and read until killed
 #   trace_test holder         hold a child, say so, and wait for a byte
+#   trace_test lookups        wait for a byte, then look up NO_FILE,
+#                             LONG_PATH and a directory, and exit
+#   trace_test scribbler PID  trace PID and write to the ring: it dies
 #
 #   1     a job J to start the children in
 #   2     the caller itself is no target (Inval), nor is a pid nobody has
@@ -24,29 +27,42 @@
 #   8     a held child dropped unstarted is gone
 #   9     and so is one whose parent is killed holding it
 #   10    a job ends with a held child in it
+#   11    a tracer that asked sees the end of each path, whether its length
+#         is an argument or it ends at a NUL, and the call that slept flagged;
+#         one that did not ask sees none
+#   12    the tracer cannot write to the ring
+#   13    a tracer that gives up the ring's handle has let go, and attaching
+#         over and over uses nothing up
+#   14    an untraced process's count of its syscalls is exact
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
 import ritzlib.cap { seeded_handle }
 import ritzlib.command { Child, Command, HeldChild, command }
 import ritzlib.errno { Errno }
+import ritzlib.fs { chdir, read_file }
 import ritzlib.fd { Fd, O_RDONLY, Pipe, fd_open, fd_stdin, fd_stdout, pipe }
 import ritzlib.harland.abi { Syscall }
-import ritzlib.harland.trace_event { SyscallEvent, TRACE_READ_EVENTS }
+import ritzlib.harland.trace_event {
+    SyscallEvent, TRACE_PATH_BYTES, TRACE_READ_EVENTS, TRACE_RING_EVENTS,
+}
+import ritzlib.harland.trace_ring { TraceDrain }
 import ritzlib.job { Job, CAP_TYPE_JOB }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_from_i64 }
+import ritzlib.string { String, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
-import ritzlib.trace { TraceDrain, Tracer }
+import ritzlib.trace { Tracer }
 
 const SELF: StrView = "/test/trace_test"
 const MODE_CALLS: StrView = "calls"
 const MODE_TRACER: StrView = "tracer"
 const MODE_HOLDER: StrView = "holder"
+const MODE_LOOKUPS: StrView = "lookups"
+const MODE_SCRIBBLER: StrView = "scribbler"
 
 const GETPIDS: i64 = 5
 const OPENS: i64 = 3
@@ -54,6 +70,14 @@ const CHILD_CALLS: i64 = GETPIDS + OPENS + 1    # and its Exit
 const CHILD_STATUS: i32 = 9
 const SMALL_TRACE: i64 = 4
 const NO_FILE: StrView = "/test/no-such-file"
+# Longer than an event keeps.
+const LONG_PATH: StrView = "/test/a-directory-that-is-not-there/with-one-below/toml/mod.ritz"
+const LOOKUPS: i64 = 3
+# 128 + the page fault's vector.
+const FAULT_STATUS: i32 = 142
+# More attaches than the kernel has shared objects or mappings.
+const ATTACHES: i64 = 1500
+const COUNTED_CALLS: u64 = 100
 const NO_PROCESS: u64 = 0x7FFFFFF0
 # How long a tracer that has just said it attached gets to reach its read.
 const REACH_READ_MS: i64 = 100
@@ -140,6 +164,108 @@ fn read_to_end(tracer: @&Tracer) -> Result<Record, Errno>
 
 fn is_call(ev: @SyscallEvent, call: Syscall) -> bool
     ev.nr as u64 == call as u64
+
+# The last LOOKUPS + 1 events of a child in MODE_LOOKUPS, its Exit among them,
+# when it looked up what it should have.
+fn check_lookups(record: @Record, paths: bool) -> bool
+    let first: i64 = record.count - LOOKUPS - 1
+    if first < 0
+        return false
+    let short: @SyscallEvent = @record.events[first]
+    let long: @SyscallEvent = @record.events[first + 1]
+    let dir: @SyscallEvent = @record.events[first + 2]
+    if not is_call(short, Syscall.Open) or not is_call(long, Syscall.Open) or
+        not is_call(dir, Syscall.Chdir)
+        return false
+    if not paths
+        return short.path_len == 0 and long.path_len == 0 and dir.path_len == 0
+    short.path_text().eq(NO_FILE) and not short.is_path_cut() and
+        LONG_PATH.ends_with(long.path_text()) and long.path_len as i64 == TRACE_PATH_BYTES and
+        long.is_path_cut() and dir.path_text().eq("/") and not dir.is_path_cut()
+
+# Step 11, for a tracer that asks for paths and one that does not.
+fn check_paths(job: @Job, paths: bool) -> Result<i32, Errno>
+    let args: [2]StrView = [SELF, MODE_LOOKUPS]
+    var it: Driven = start(job, @args)?
+    let pid: u64 = it.child.pid() as u64
+    var tracer: Tracer = if paths
+        Tracer.with_paths(pid, TRACE_RING_EVENTS)?
+    else
+        Tracer.attach(pid)?
+    # It waits for its second byte in a call begun after the attach.
+    it.release()?
+    sleep_ms(REACH_READ_MS)
+    it.release()?
+    let record: Record = read_to_end(@&tracer)?
+    it.finish()?
+    if not check_lookups(@record, paths)
+        for i in 0..record.count
+            let ev: @SyscallEvent = @record.events[i]
+            eprint("trace_test: call {i} is {ev.nr} flags {ev.flags} path '{ev.path_text()}'\n")
+        return Ok(wrong("the paths are not the ones looked up", 11))
+    let waited: @SyscallEvent = @record.events[record.count - LOOKUPS - 2]
+    if not is_call(waited, Syscall.Read) or not waited.is_blocked()
+        return Ok(wrong("the read that waited is not flagged", 11))
+    if record.events[record.count - 1].is_blocked()
+        return Ok(wrong("a call that did not wait is flagged", 11))
+    Ok(0)
+
+# Step 12.
+fn check_read_only(job: @Job) -> Result<i32, Errno>
+    var target: Driven = start_calls(job)?
+    let shown: String = string_from_i64(target.child.pid() as i64)
+    let args: [3]StrView = [SELF, MODE_SCRIBBLER, shown.as_view()]
+    var scribbler: Driven = start(job, @args)?
+    let status: i32 = scribbler.finish()?
+    target.release()?
+    if target.finish()? != CHILD_STATUS or status != FAULT_STATUS
+        eprint("trace_test: the tracer that wrote to the ring exited {status}\n")
+        return Ok(12)
+    Ok(0)
+
+# A trace of `pid` whose ring's handle is given up first: whether `pid` can
+# be traced again at once.
+fn frees_by_revoke(pid: u64) -> Result<bool, Errno>
+    var tracer: Tracer = Tracer.attach(pid)?
+    tracer.object.revoke()?
+    match Tracer.attach(pid)
+        Ok(_) => Ok(true)
+        Err(_) => Ok(false)
+
+# Step 13.
+fn check_rings_come_back(job: @Job) -> Result<i32, Errno>
+    var it: Driven = start_calls(job)?
+    let pid: u64 = it.child.pid() as u64
+    if not frees_by_revoke(pid)?
+        return Ok(wrong("a tracer without its ring's handle still holds the trace", 13))
+    for _ in 0..ATTACHES
+        let _once: Tracer = Tracer.attach(pid)?
+    it.release()?
+    if it.finish()? != CHILD_STATUS
+        return Ok(wrong("the child traced over and over did not exit as it does untraced", 13))
+    Ok(0)
+
+# This process's syscalls so far, the ones that read it included.
+fn my_syscalls() -> Result<u64, Errno>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{process_id()}/syscalls")
+    let text: String = read_file(path.as_view())?
+    match text.as_view().trim().parse_i64()
+        Some(n) => Ok(n as u64)
+        None => Err(Errno.Inval)
+
+# Step 14: two readings in a row cost what a reading does; COUNTED_CALLS
+# between two cost that many more.
+fn check_untraced_count() -> Result<i32, Errno>
+    let a: u64 = my_syscalls()?
+    let b: u64 = my_syscalls()?
+    for _ in 0..COUNTED_CALLS
+        process_id()
+    let c: u64 = my_syscalls()?
+    if (c - b) - (b - a) != COUNTED_CALLS
+        eprint("trace_test: {COUNTED_CALLS} calls were counted as {(c - b) - (b - a)}\n")
+        return Ok(14)
+    Ok(0)
 
 # The child's calls from event `first` on: GETPIDS Getpid, OPENS Open, Exit.
 fn check_calls(record: @Record, first: i64) -> i32
@@ -333,6 +459,16 @@ fn run_test() -> i32
         step = settled(check_orphaned_child(@job), "an orphaned held child", 9)
     if step == 0
         step = settled(check_job_end(@job), "the end of a job with a held child", 10)
+    if step == 0
+        step = settled(check_paths(@job, true), "a trace with paths", 11)
+    if step == 0
+        step = settled(check_paths(@job, false), "a trace without paths", 11)
+    if step == 0
+        step = settled(check_read_only(@job), "a tracer that writes", 12)
+    if step == 0
+        step = settled(check_rings_come_back(@job), "attaching over and over", 13)
+    if step == 0
+        step = settled(check_untraced_count(), "an untraced process's count", 14)
     match job.end()
         Ok(_) => pass
         Err(e) =>
@@ -378,6 +514,42 @@ fn hold_trace(pid: StrView) -> i32
         Ok(_) => 0
         Err(_) => 1
 
+# `trace_test lookups`: after two bytes on stdin, nothing but the lookups.
+fn make_lookups() -> i32
+    let out: Fd = fd_stdout()
+    let input: Fd = fd_stdin()
+    var go: [1]u8 = [0]
+    match out.write_str("u")
+        Ok(_) => pass
+        Err(_) => return 1
+    for _ in 0..2
+        match input.read(@go)
+            Ok(_) => pass
+            Err(_) => return 1
+    for path in [NO_FILE, LONG_PATH]
+        match fd_open(path, O_RDONLY, 0)
+            Ok(_) => return 1
+            Err(_) => pass
+    match chdir("/")
+        Ok(_) => CHILD_STATUS
+        Err(_) => 1
+
+# `trace_test scribbler PID`: write to the ring of PID's trace, which ends
+# this process.
+fn scribble(pid: StrView) -> i32
+    let target: i64 = match pid.parse_i64()
+        Some(n) => n
+        None => return 1
+    let out: Fd = fd_stdout()
+    let tracer: Tracer = match Tracer.attach(target as u64)
+        Ok(t) => t
+        Err(_) => return 1
+    match out.write_str("u")
+        Ok(_) => pass
+        Err(_) => return 1
+    atomic_store(@tracer.ring.header.head, 0)
+    0
+
 # `trace_test holder`: hold a child in the seeded job until killed.
 fn hold_child() -> i32
     let job: Job = Job.from_handle(seeded_handle(0))
@@ -399,6 +571,10 @@ pub fn main(args: Span<StrView>) -> i32
         return hold_child()
     if args.len == 2 and args[1].eq(MODE_CALLS)
         return make_calls()
+    if args.len == 2 and args[1].eq(MODE_LOOKUPS)
+        return make_lookups()
+    if args.len == 3 and args[1].eq(MODE_SCRIBBLER)
+        return scribble(args[2])
     if args.len == 3 and args[1].eq(MODE_TRACER)
         return hold_trace(args[2])
     run_test()

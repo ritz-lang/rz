@@ -84,7 +84,8 @@ struct ShmObject
     in_use: bool
     close_on_drop: bool     # a holder's last revoke retires it (a resolver exchange)
     anonymous: bool         # made by ShmCreate; retired only when no table holds it
-    kernel_held: bool       # the kernel writes it (a storage exchange): never reclaimed until let go
+    kernel_held: bool       # the kernel writes it (a storage exchange, a trace's ring): never
+                            # reclaimed until let go
     storage: bool           # a storage exchange (shm_create_contiguous): its service detaches
                             # when it will, and is never unmapped by force
     _padding: [2]u8
@@ -97,6 +98,7 @@ enum ObjectKind
     Exchange                # two parties
     Anonymous               # ShmCreate: any number of holders
     Storage                 # the kernel and a storage service
+    Ring                    # the kernel writes, and the holder of its one handle reads
 
 # How far a mapping record's mapping is.
 enum MapState
@@ -222,11 +224,21 @@ pub fn shm_create_anonymous(page_count: u64) -> Option<u64>
 # stay, whoever retires it, until shm_kernel_release. None when no run
 # that long is free, or for shm_create's refusals.
 pub fn shm_create_contiguous(page_count: u64) -> Option<u64>
+    shm_create_run(page_count, ObjectKind.Storage)
+
+# A new object as shm_create_contiguous makes, for a ring the kernel fills
+# for one process (trace/log.ritz). Like an anonymous object it is retired
+# with its last handle, and the kernel, which holds it still, is told then
+# (shm_on_ring_dropped).
+pub fn shm_create_ring(page_count: u64) -> Option<u64>
+    shm_create_run(page_count, ObjectKind.Ring)
+
+fn shm_create_run(page_count: u64, kind: ObjectKind) -> Option<u64>
     if page_count == 0 or page_count > SHM_MAX_PAGES
         return None
     let slot: i32 = reserve_object()?
     match contiguous_pages(page_count)
-        Some(list) => Some(publish_object(slot, list, page_count, ObjectKind.Storage))
+        Some(list) => Some(publish_object(slot, list, page_count, kind))
         None =>
             unreserve_object(slot)
             None
@@ -316,10 +328,12 @@ fn publish_object(slot: i32, list: *u64, page_count: u64, kind: ObjectKind) -> u
     let id: u64 = shm_next_id
     shm_next_id += 1
     let storage: bool = kind == ObjectKind.Storage
+    let ring: bool = kind == ObjectKind.Ring
     shm_objects[slot] = ShmObject {
         id: id, pages: list, page_count: page_count, map_count: 0, holders: HolderCount.none(),
         detach_deadline: 0, retired: false, in_use: true, close_on_drop: false,
-        anonymous: kind == ObjectKind.Anonymous, kernel_held: storage, storage: storage,
+        anonymous: ring or kind == ObjectKind.Anonymous, kernel_held: ring or storage,
+        storage: storage,
         _padding: [0, 0], grants_of: 0, opener: 0, opened_to: 0,
     }
     leave(guard)
@@ -394,7 +408,7 @@ fn end_if_done(slot: i32) -> EndedPages
     let done: bool = o.in_use and o.retired and o.map_count == 0 and not o.kernel_held
     if done then end_object(slot) else no_pages()
 
-# The kernel lets go of object `id`, held since shm_create_contiguous: it
+# The kernel lets go of object `id`, held since it was made: it
 # is retired, posting `bits` from `from_pid` to the other holders, and its
 # pages go once nothing maps it. False for an unknown id.
 pub fn shm_kernel_release(id: u64, from_pid: u64, bits: u32) -> bool
@@ -408,6 +422,13 @@ pub fn shm_kernel_release(id: u64, from_pid: u64, bits: u32) -> bool
     leave(guard)
     ended.give_back()
     was_retired or shm_retire(id, from_pid, bits)
+
+# Called with the id of a ring whose last handle has gone while the kernel
+# still holds it, on the CPU that dropped it and with no lock held.
+var shm_ring_dropped: Option<fn(u64)> = None
+
+pub fn shm_on_ring_dropped(dropped: fn(u64))
+    shm_ring_dropped = Some(dropped)
 
 # Free object `id` and its pages at once, without retiring it. Only an
 # object no process maps: false (and nothing freed) while any mapping is
@@ -488,6 +509,7 @@ pub fn shm_retire(id: u64, from_pid: u64, bits: u32) -> bool
         return slot >= 0
     shm_objects[slot].retired = true
     shm_objects[slot].detach_deadline = deadline
+    let held_ring: bool = shm_objects[slot].anonymous and shm_objects[slot].kernel_held
     let ended: EndedPages = end_if_done(slot)
     leave(guard)
     if bits != 0
@@ -497,6 +519,10 @@ pub fn shm_retire(id: u64, from_pid: u64, bits: u32) -> bool
         if was
             enable_interrupts()
     ended.give_back()
+    if held_ring
+        match shm_ring_dropped
+            Some(dropped) => dropped(id)
+            None => pass
     true
 
 # Make object `id` a two-party exchange that closes when either party

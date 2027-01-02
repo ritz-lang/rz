@@ -1,27 +1,30 @@
 # Harland Syscall Runtime - syscall traces (docs/TRACING.md, "Syscall trace")
 #
-#   trace_attach(pid, events) -> the TSC's rate in Hz: record `pid`'s
-#                         syscalls from its next one on, keeping the last
-#                         `events` unread; needs TRACE on its job or above
-#   trace_read(pid, buf, len, *dropped) -> bytes of whole events, once there
-#                         is one; 0 when `pid` has exited and all were read
-#   trace_detach(pid) -> 0: stop, and free the ring
+#   trace_attach(pid, events, flags) -> a READ handle to a shared object:
+#                         the ring (ritzlib/harland/trace_ring.ritz) `pid`'s
+#                         syscalls go to from its next one on, holding the
+#                         last `events`; needs TRACE on its job or above
+#   trace_wait(pid, seen) -> 0 once event number `seen` is in the ring, or
+#                         `pid` has exited
+#   trace_detach(pid) -> 0: stop, and take the ring and its handle back
 #
 # The right is checked at attach; the trace is then the caller's until it
-# detaches or exits. All three run on the BSP, whose heap the rings are in.
+# detaches, drops the handle or exits. All three run on the BSP, as the
+# other calls that make and end a shared object do.
 
-import ritzlib.harland.trace_event {
-    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_READ_EVENTS, TRACE_RING_EVENTS_MAX,
-}
+import ritzlib.harland.trace_event { TRACE_PATHS, TRACE_RING_EVENTS_MAX }
+import ritzlib.harland.trace_ring { TraceRingWriter, TraceSource, trace_ring_bytes_for }
 import ritzlib.option { Option }
-import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
-import mm.user { user_copy, user_store }
 import arch.x86_64.tsc { tsc_hz }
+import cap.table { cap_kernel_grant, cap_kernel_hand_off_shm, is_invalid }
+import cap.types { CAP_RIGHT_READ, CAP_TYPE_SHM, CapHandle, cap_handle_pack }
 import io { disable_interrupts, enable_interrupts }
-import mm.heap { kalloc, kfree }
-import mm.uptr { uptr_check_write, uptr_still_mapped }
-import proc.forwards { Caller }
+import mm.shm {
+    shm_create_ring, shm_destroy, shm_kernel_release, shm_on_ring_dropped, shm_page,
+    shm_pages_for_size,
+}
+import mm.vmm { phys_to_virt }
 import proc.sched { sched_block }
 import proc.table {
     BLOCK_TRACE, PROC_ZOMBIE, proc_block, proc_current, proc_current_pid, proc_reap_pending,
@@ -29,26 +32,35 @@ import proc.table {
 }
 import syscall.errno { Errno }
 import syscall.runtime.job { job_traces_process }
-import trace.log { AttachError, trace_attach, trace_detach, trace_end, trace_read, trace_take_held }
-import trace_abi.ring { Drain }
-import trace_abi.trace { TraceRead }
+import trace.log { AttachError, trace_attach, trace_detach, trace_has_news, trace_take_ring }
+import trace_abi.trace { TraceRing }
 
-const DROPPED_LEN: i64 = 8
+# A trace whose tracer drops its ring's handle ends there. At boot, before
+# any attach.
+pub fn trace_rings_init()
+    shm_on_ring_dropped(ring_dropped)
 
-# A read's events between the trace's lock and the caller's pages. Only the
-# BSP runs TraceRead and it does not sleep between the two, so one serves
-# every reader.
-var g_stage: [TRACE_READ_EVENTS]SyscallEvent
+# On the BSP, however the handle went. CapRevoke's and CapClose's hook
+# requires it (cap_last_handle_dropped). A tracer's exit gets here from its
+# capability table's end, before trace_end: a table that holds any shared
+# object's handle is freed on the BSP (cap_table_frees_here). No other table
+# can hold this one, which has READ alone. So a tracer that has exited holds
+# no trace.
+fn ring_dropped(object: u64)
+    if trace_take_ring(object)
+        shm_kernel_release(object, 0, 0)
 
-# Memory for `events` events from the kernel heap, or None when it is out.
-fn ring_alloc(events: i64) -> Option<[SyscallEvent]>
-    let base: *u8 = kalloc(events as u64 * sizeof(SyscallEvent) as u64)
-    if base == null
-        return None
-    Some(span_from_ptr<SyscallEvent>(base as *SyscallEvent, events))
-
-fn ring_free(slots: [SyscallEvent])
-    kfree(slots.ptr as *u8)
+# An empty ring of `events` events of `pid`, in a shared object of its own,
+# or None when there is no memory for one.
+fn ring_new(pid: u64, events: i64, flags: u64) -> Option<TraceRing>
+    let bytes: i64 = trace_ring_bytes_for(events)
+    let object: u64 = shm_create_ring(shm_pages_for_size(bytes as u64))?
+    let base: *u8 = phys_to_virt(shm_page(object, 0)) as *u8
+    let source = TraceSource { pid: pid, tsc_hz: tsc_hz(), flags: flags }
+    match TraceRingWriter.new(span_from_ptr<u8>(base, bytes), source)
+        Some(writer) =>
+            Some(TraceRing { object: object, writer: writer, paths: (flags & TRACE_PATHS) != 0 })
+        None => unreachable("the object holds at least one event")
 
 # Whether process `pid` has exited and waits for its parent to collect it.
 fn has_exited(pid: u64) -> bool
@@ -56,107 +68,72 @@ fn has_exited(pid: u64) -> bool
         Some(row) => proc_state(row) == PROC_ZOMBIE
         None => true
 
-# trace_attach(pid, events): Perm without TRACE over the process's job, or
-# for no such process; Inval for the caller itself or a size out of range;
-# Srch once it has exited; Busy when it is traced already; NoMem; Again when
-# the kernel holds all the traces it can.
+fn attach_errno(e: AttachError) -> Errno
+    match e
+        NoProcess => Errno.Srch
+        Busy => Errno.Busy
+        NoRoom => Errno.Again
+
+# trace_attach(pid, events, flags): Perm without TRACE over the process's
+# job, or for no such process; Inval for the caller itself, a size out of
+# range or a flag there is not; Srch once it has exited; Busy when it is
+# traced already; NoMem; Again when the kernel holds all the traces it can.
 pub fn sys_trace_attach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not job_traces_process(rdi)
         return Errno.Perm as i64
     let me: u64 = proc_current_pid()
-    if rdi == me or rsi == 0 or rsi > TRACE_RING_EVENTS_MAX as u64
+    if rdi == me or rsi == 0 or rsi > TRACE_RING_EVENTS_MAX as u64 or (rdx & ~TRACE_PATHS) != 0
         return Errno.Inval as i64
     if has_exited(rdi)
         return Errno.Srch as i64
-    let slots: [SyscallEvent] = match ring_alloc(rsi as i64)
-        Some(s) => s
+    let ring: TraceRing = match ring_new(rdi, rsi as i64, rdx)
+        Some(r) => r
         None => return Errno.NoMem as i64
-    match trace_attach(rdi, me, slots)
-        Ok(_) => tsc_hz() as i64
+    let object: u64 = ring.object
+    match trace_attach(rdi, me, ring)
+        Ok(_) => pass
         Err(e) =>
-            ring_free(slots)
-            match e
-                AttachError.NoProcess => Errno.Srch as i64
-                AttachError.Busy => Errno.Busy as i64
-                AttachError.NoRoom => Errno.Again as i64
+            shm_destroy(object)
+            return attach_errno(e) as i64
+    let handle: CapHandle = cap_kernel_grant(me as u32, CAP_TYPE_SHM, CAP_RIGHT_READ, object)
+    if is_invalid(handle)
+        let _ = trace_detach(rdi, me)
+        shm_destroy(object)
+        return Errno.NoMem as i64
+    cap_handle_pack(handle) as i64
 
-# trace_detach(pid): Srch when the caller does not trace it.
+# trace_detach(pid): Srch when the caller does not trace it. The caller's
+# mapping of the ring goes with its handle.
 pub fn sys_trace_detach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    match trace_detach(rdi, proc_current_pid())
-        Some(slots) =>
-            ring_free(slots)
+    let me: u64 = proc_current_pid()
+    match trace_detach(rdi, me)
+        Some(object) =>
+            cap_kernel_hand_off_shm(me as u32, object)
+            shm_kernel_release(object, me, 0)
             0
         None => Errno.Srch as i64
 
-# Process `gone` is exiting: the traces it holds stop, and its own ends.
-pub fn trace_process_exited(gone: Caller)
-    trace_end(gone)
-    loop
-        match trace_take_held(gone.pid)
-            Some(slots) => ring_free(slots)
-            None => return
-
-# What a read of `target` by `me` returns now, or None when it is to wait.
-fn look(target: u64, me: u64, out: [SyscallEvent]) -> Option<Result<Drain, Errno>>
-    let found: TraceRead = match trace_read(target, me, out)
-        Some(r) => r
-        None => return Some(Err(Errno.Srch))
-    match found
-        TraceRead.Events(drained) => Some(Ok(drained))
-        TraceRead.Finished => Some(Ok(Drain { count: 0, dropped: 0 }))
-        TraceRead.Empty => None
-
-# The caller's next events of `target` in `out`, or an empty Drain once
-# `target` has exited and none are left; the caller sleeps until either.
-# Err(Srch) when it does not trace `target`, Err(Again) when it is itself
-# told to exit.
-fn next_events(target: u64, out: [SyscallEvent]) -> Result<Drain, Errno>
+# trace_wait(pid, seen): Srch when the caller does not trace `pid`, Again
+# when it is itself told to exit.
+pub fn sys_trace_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let me: u64 = proc_current_pid()
-    var outcome: Result<Drain, Errno> = Err(Errno.Again)
+    var outcome: i64 = Errno.Again as i64
     disable_interrupts()
     while not proc_reap_pending(proc_current())
         # Blocked before the look: an event recorded on another CPU after it
         # finds this process blocked and wakes it.
-        proc_block(BLOCK_TRACE, target)
-        match look(target, me, out)
-            Some(answer) =>
-                outcome = answer
+        proc_block(BLOCK_TRACE, rdi)
+        match trace_has_news(rdi, me, rsi)
+            Some(news) =>
+                if news
+                    outcome = 0
+                    break
+            None =>
+                outcome = Errno.Srch as i64
                 break
-            None => pass
         # A kill between the loop's check and proc_block woke nobody.
         if not proc_reap_pending(proc_current())
             sched_block()
     proc_unblock_current()
     enable_interrupts()
     outcome
-
-# trace_read(pid, buf, len, *dropped): Srch when the caller does not trace
-# `pid`, Inval when `len` is under one event. `dropped` may be null.
-pub fn sys_trace_read_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    let room: u64 = rdx / SYSCALL_EVENT_LEN as u64
-    if room == 0
-        return Errno.Inval as i64
-    let events: i64 = if room < TRACE_READ_EVENTS as u64 then room as i64 else TRACE_READ_EVENTS
-    let bytes: i64 = events * SYSCALL_EVENT_LEN
-    if uptr_check_write(rsi as *u8, bytes as u64) != 0
-        return Errno.Fault as i64
-    if r10 != 0 and uptr_check_write(r10 as *u8, DROPPED_LEN as u64) != 0
-        return Errno.Fault as i64
-    let stage: [SyscallEvent] = @g_stage
-    let drained: Drain = match next_events(rdi, stage[0..events])
-        Ok(d) => d
-        Err(e) => return e as i64
-    # The sleep may have outlived the shm object the buffers lie in.
-    if not uptr_still_mapped(rsi, bytes as u64, true)
-        return Errno.Fault as i64
-    if r10 != 0 and not uptr_still_mapped(r10, DROPPED_LEN as u64, true)
-        return Errno.Fault as i64
-    let dest: [u8] = span_from_ptr<u8>(rsi as *u8, bytes)
-    var wire: [SYSCALL_EVENT_LEN]u8
-    for i in 0..drained.count
-        if not stage[i].store(@wire, 0)
-            unreachable("the buffer holds one event")
-        user_copy(dest.from(i * SYSCALL_EVENT_LEN), @wire)
-    if r10 != 0
-        user_store(r10 as *u64, drained.dropped)
-    drained.count * SYSCALL_EVENT_LEN

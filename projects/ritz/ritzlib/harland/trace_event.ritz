@@ -1,39 +1,49 @@
-# ritzlib/harland/trace_event.ritz - One syscall event as TraceRead copies it.
+# ritzlib/harland/trace_event.ritz - One syscall event, as a trace's ring holds it.
 # The kernel and a tracer share it, so it is heap-free. Every field is
 # little-endian, in the struct's order, with no padding.
 # projects/harland/docs/TRACING.md, "Syscall trace".
-import ritzlib.endian {
-    endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
-    endian_write_u32_le, endian_write_u64_le,
-}
 import ritzlib.harland.syscall_table { SYSCALL_ARGS }
-import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView, strview_from_bytes }
 
-# Bytes one event occupies in a TraceRead buffer.
-pub const SYSCALL_EVENT_LEN: i64 = 72
+# Bytes one event occupies in a ring.
+pub const SYSCALL_EVENT_LEN: i64 = 128
 
 # Events a trace keeps unless its tracer asks for another number, and the
 # most it may ask for.
 pub const TRACE_RING_EVENTS: i64 = 512
 pub const TRACE_RING_EVENTS_MAX: i64 = 8192
 
-# The most events one TraceRead copies.
+# Events a tracer takes at a time: a page of stack or two.
 pub const TRACE_READ_EVENTS: i64 = 64
+
+# What TraceAttach may be asked to record besides the registers.
+pub const TRACE_PATHS: u64 = 1          # the end of the path a call is given
 
 # SyscallEvent.flags.
 pub const TRACE_FORWARDED: u16 = 1      # some of the call ran on the BSP, not on `cpu`
 pub const TRACE_NO_RETURN: u16 = 2      # recorded on the way in: the call never returns
+pub const TRACE_BLOCKED: u16 = 4        # the process slept in the call at least once
+pub const TRACE_PATH_CUT: u16 = 8       # `path` is the end of a longer one
 
-# Where each field starts in the bytes.
-const AT_SEQ: i64 = 0
-const AT_TSC_IN: i64 = 8
-const AT_TSC_OUT: i64 = 16
-const AT_NR: i64 = 24
-const AT_CPU: i64 = 28
-const AT_FLAGS: i64 = 30
-const AT_ARGS: i64 = 32
-const AT_RESULT: i64 = 64
-const ARG_LEN: i64 = 8
+# The most bytes of a path an event keeps.
+pub const TRACE_PATH_BYTES: i64 = 54
+
+# The path a call was given, as an event keeps it: its last bytes, because
+# the leaf says what was looked for.
+pub struct TracePath
+    bytes: [TRACE_PATH_BYTES]u8
+    len: u16
+    cut: bool                   # the path was longer
+
+impl TracePath
+    # No path: the call takes none, or nobody asked.
+    pub fn none() -> TracePath
+        TracePath { bytes: [0; TRACE_PATH_BYTES], len: 0, cut: false }
+
+    # How many of a `whole`-byte path's last bytes are kept.
+    pub fn kept_of(whole: i64) -> i64
+        if whole < TRACE_PATH_BYTES then whole else TRACE_PATH_BYTES
 
 # One syscall a traced process made.
 pub struct SyscallEvent
@@ -42,9 +52,11 @@ pub struct SyscallEvent
     tsc_out: u64                # and as it left; tsc_in again under TRACE_NO_RETURN
     nr: u32                     # the native syscall number
     cpu: u16                    # the CPU the process made the call on
-    flags: u16                  # TRACE_FORWARDED | TRACE_NO_RETURN
-    args: [SYSCALL_ARGS]u64     # the argument registers; what a pointer names is not read
+    flags: u16                  # TRACE_FORWARDED and the rest
+    args: [SYSCALL_ARGS]u64     # the argument registers, as numbers
     result: i64                 # what the caller got; negative is the failure
+    path_len: u16               # bytes of `path` used: 0 without TRACE_PATHS
+    path: [TRACE_PATH_BYTES]u8
 
 impl SyscallEvent
     # Whether some of the call ran on the BSP and not on `cpu`.
@@ -55,47 +67,28 @@ impl SyscallEvent
     pub fn returned(self: @SyscallEvent) -> bool
         (self.flags & TRACE_NO_RETURN) == 0
 
+    # Whether the process slept in the call.
+    pub fn is_blocked(self: @SyscallEvent) -> bool
+        (self.flags & TRACE_BLOCKED) != 0
+
     # The cycles the call took: 0 when it did not return, or when the CPU it
     # left on reads a TSC behind the one it entered on.
     pub fn cycles(self: @SyscallEvent) -> u64
         if self.tsc_out > self.tsc_in then self.tsc_out - self.tsc_in else 0
 
-    # The event as SYSCALL_EVENT_LEN bytes at `at` in `out`. False, and
-    # nothing written, when those bytes do not all lie in `out`.
-    pub fn store(self: @SyscallEvent, out: [u8], at: i64) -> bool
-        if not fits(out.len, at)
-            return false
-        endian_write_u64_le(out, at + AT_SEQ, self.seq)
-        endian_write_u64_le(out, at + AT_TSC_IN, self.tsc_in)
-        endian_write_u64_le(out, at + AT_TSC_OUT, self.tsc_out)
-        endian_write_u32_le(out, at + AT_NR, self.nr)
-        endian_write_u16_le(out, at + AT_CPU, self.cpu)
-        endian_write_u16_le(out, at + AT_FLAGS, self.flags)
-        for i in 0..SYSCALL_ARGS
-            endian_write_u64_le(out, at + AT_ARGS + i * ARG_LEN, self.args[i])
-        endian_write_u64_le(out, at + AT_RESULT, self.result as u64)
-        true
+    # Keep `path` with the event.
+    pub fn set_path(self: @&SyscallEvent, path: @TracePath)
+        self.path = path.bytes
+        self.path_len = path.len
+        if path.cut
+            self.flags = self.flags | TRACE_PATH_CUT
 
-    # The event `store` wrote at `at` in `raw`, or None when its bytes do
-    # not all lie in `raw`.
-    pub fn load(raw: [u8], at: i64) -> Option<SyscallEvent>
-        if not fits(raw.len, at)
-            return None
-        var ev = SyscallEvent {
-            seq: endian_read_u64_le(raw, at + AT_SEQ),
-            tsc_in: endian_read_u64_le(raw, at + AT_TSC_IN),
-            tsc_out: endian_read_u64_le(raw, at + AT_TSC_OUT),
-            nr: endian_read_u32_le(raw, at + AT_NR),
-            cpu: endian_read_u16_le(raw, at + AT_CPU),
-            flags: endian_read_u16_le(raw, at + AT_FLAGS),
-            args: [0; SYSCALL_ARGS],
-            result: endian_read_u64_le(raw, at + AT_RESULT) as i64,
-        }
-        for i in 0..SYSCALL_ARGS
-            ev.args[i] = endian_read_u64_le(raw, at + AT_ARGS + i * ARG_LEN)
-        Some(ev)
+    # The end of the path the call was given, or empty when none was kept.
+    # A view of the event.
+    pub fn path_text(self: @SyscallEvent) -> StrView
+        let all: Span<u8> = @self.path
+        strview_from_bytes(all.slice(0, self.path_len as i64))
 
-# Whether one event at `at` lies in `len` bytes. `at > len - width`, not
-# `at + width > len`: an offset near i64's top must not overflow into a pass.
-fn fits(len: i64, at: i64) -> bool
-    at >= 0 and at <= len - SYSCALL_EVENT_LEN
+    # Whether path_text is the end of a longer path.
+    pub fn is_path_cut(self: @SyscallEvent) -> bool
+        (self.flags & TRACE_PATH_CUT) != 0

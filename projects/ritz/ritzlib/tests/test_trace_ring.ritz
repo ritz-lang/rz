@@ -1,0 +1,227 @@
+# ritzlib.harland.trace_ring: both ends of a ring over one piece of memory.
+import ritzlib.harland.trace_event {
+    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_PATHS, TRACE_PATH_BYTES,
+}
+import ritzlib.harland.trace_ring {
+    TraceDrain, TraceRingHeader, TraceRingReader, TraceRingWriter, TraceSource,
+    TRACE_RING_HEADER_BYTES, trace_ring_bytes_for,
+}
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+
+const SLOTS: i64 = 4
+const WORDS: i64 = (TRACE_RING_HEADER_BYTES + SLOTS * SYSCALL_EVENT_LEN) / 8
+const HZ: u64 = 1000
+const PID: u64 = 7
+const SOURCE: TraceSource = TraceSource { pid: PID, tsc_hz: HZ, flags: TRACE_PATHS }
+const SEQ_BUSY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# A ring's memory, aligned as a page is.
+struct Memory
+    words: [WORDS]u64
+
+impl Memory
+    fn bytes(self: @&Memory) -> Span<u8>
+        span_from_ptr<u8>(@self.words[0] as *u8, WORDS * 8)
+
+    fn header(self: @&Memory) -> *TraceRingHeader
+        @self.words[0] as *TraceRingHeader
+
+    fn slot(self: @&Memory, at: i64) -> *SyscallEvent
+        (self.bytes().ptr + TRACE_RING_HEADER_BYTES + at * SYSCALL_EVENT_LEN) as *SyscallEvent
+
+fn event(nr: i64) -> SyscallEvent
+    SyscallEvent {
+        seq: 0, tsc_in: 0, tsc_out: 0, nr: nr as u32, cpu: 0, flags: 0, args: [0, 0, 0, 0],
+        result: nr * 10, path_len: 0, path: [0; TRACE_PATH_BYTES],
+    }
+
+[[test_helper]]
+fn writer_of(memory: @&Memory) -> TraceRingWriter
+    match TraceRingWriter.new(memory.bytes(), SOURCE)
+        Some(w) => w
+        None =>
+            assert false, "the memory holds a ring"
+            unreachable("the assert ended the test")
+
+[[test_helper]]
+fn reader_of(memory: @&Memory) -> TraceRingReader
+    match TraceRingReader.open(memory.bytes())
+        Some(r) => r
+        None =>
+            assert false, "the memory is a ring"
+            unreachable("the assert ended the test")
+
+fn opens(memory: @&Memory) -> bool
+    TraceRingReader.open(memory.bytes()).is_some()
+
+[[test]]
+fn test_the_header_says_what_the_ring_is() -> i32
+    var memory: Memory
+    writer_of(@&memory)
+    let h: *TraceRingHeader = memory.header()
+    assert sizeof(TraceRingHeader) == 64, "64 bytes"
+    assert h.slots as i64 == SLOTS and h.record_size as i64 == SYSCALL_EVENT_LEN, "its shape"
+    assert h.pid == PID and h.flags == TRACE_PATHS and h.head == 0 and h.ended == 0, "its trace"
+    assert reader_of(@&memory).tsc_hz() == HZ, "its clock"
+    0
+
+[[test]]
+fn test_memory_under_one_event_is_no_ring() -> i32
+    var memory: Memory
+    let short: Span<u8> = memory.bytes().to(trace_ring_bytes_for(1) - 1)
+    assert TraceRingWriter.new(short, SOURCE).is_none(), "nothing to write"
+    assert TraceRingReader.open(short).is_none(), "nothing to read"
+    0
+
+# A reader takes no ring it does not know, or whose events are not all there.
+[[test]]
+fn test_open_refuses_what_is_not_a_whole_ring() -> i32
+    var memory: Memory
+    assert not opens(@&memory), "zeroed memory"
+    writer_of(@&memory)
+    assert opens(@&memory), "a ring"
+    let h: *TraceRingHeader = memory.header()
+    h.version += 1
+    assert not opens(@&memory), "another version"
+    h.version -= 1
+    h.record_size += 8
+    assert not opens(@&memory), "another event"
+    h.record_size -= 8
+    h.slots = SLOTS as u32 + 1
+    assert not opens(@&memory), "events past the memory"
+    h.slots = 0
+    assert not opens(@&memory), "no events"
+    0
+
+[[test]]
+fn test_events_are_read_once_in_order() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    writer.record(event(1))
+    writer.record(event(2))
+    assert writer.written() == 2, "two written"
+    var out: [SLOTS]SyscallEvent
+    let d = reader.read(@out)
+    assert d.count == 2 and d.dropped == 0, "both, none lost"
+    assert out[0].nr == 1 and out[0].seq == 0 and out[0].result == 10, "the first"
+    assert out[1].nr == 2 and out[1].seq == 1 and out[1].result == 20, "the second"
+    assert reader.read(@out).count == 0 and reader.place() == 2, "read once"
+    0
+
+# A full ring keeps the newest events; the older ones are counted once and
+# leave a gap in `seq`.
+[[test]]
+fn test_a_lapped_reader_counts_what_it_missed() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    for i in 0..SLOTS + 3
+        writer.record(event(i))
+    var out: [SLOTS + 3]SyscallEvent
+    let d = reader.read(@out)
+    assert d.count == SLOTS and d.dropped == 3, "a ring of events, three overwritten"
+    for i in 0..SLOTS
+        assert out[i].nr as i64 == i + 3 and out[i].seq as i64 == i + 3, "the newest, in order"
+    writer.record(event(99))
+    let after = reader.read(@out)
+    assert after.count == 1 and after.dropped == 0 and out[0].nr == 99, "the loss is told once"
+    0
+
+# Reading part of the ring makes no loss of the rest.
+[[test]]
+fn test_a_partial_read_leaves_the_rest() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    for i in 0..SLOTS
+        writer.record(event(i))
+    var two: [2]SyscallEvent
+    assert reader.read(@two).count == 2, "a partial read"
+    writer.record(event(100))
+    writer.record(event(101))
+    var out: [SLOTS]SyscallEvent
+    let d = reader.read(@out)
+    assert d.count == SLOTS and d.dropped == 0, "the slots already read were reused"
+    assert out[0].nr == 2 and out[1].nr == 3 and out[3].nr == 101, "in order past the end"
+    0
+
+# The oldest event's slot is being written over: the event is lost, and the
+# ones after it are not.
+[[test]]
+fn test_an_event_being_overwritten_is_lost() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    for i in 0..SLOTS
+        writer.record(event(i))
+    memory.slot(0).seq = SEQ_BUSY
+    var out: [SLOTS]SyscallEvent
+    let d = reader.read(@out)
+    assert d.count == SLOTS - 1 and d.dropped == 1, "one lost"
+    assert out[0].seq == 1, "the next one is whole"
+    0
+
+# A loss found after events were copied is not reported ahead of them.
+[[test]]
+fn test_a_loss_between_events_waits_for_the_next_read() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    for i in 0..SLOTS
+        writer.record(event(i))
+    memory.slot(1).seq = SEQ_BUSY
+    var out: [SLOTS]SyscallEvent
+    let first = reader.read(@out)
+    assert first.count == 1 and first.dropped == 0 and out[0].seq == 0, "up to the loss"
+    let second = reader.read(@out)
+    assert second.count == 2 and second.dropped == 1 and out[0].seq == 2, "then from after it"
+    0
+
+# A loss with no event after it yet is told with the next event, or at the
+# end when none comes.
+[[test]]
+fn test_a_loss_is_kept_until_there_is_something_to_tell_it_with() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    var out: [SLOTS]SyscallEvent
+    writer.record(event(0))
+    memory.slot(0).seq = SEQ_BUSY
+    let quiet = reader.read(@out)
+    assert quiet.count == 0 and quiet.dropped == 0, "nothing to say yet"
+    writer.record(event(1))
+    assert reader.read(@out).dropped == 1, "with the next event"
+    writer.record(event(2))
+    memory.slot(2).seq = SEQ_BUSY
+    writer.end()
+    let last = reader.read(@out)
+    assert last.count == 0 and last.dropped == 1, "or at the end"
+    0
+
+[[test]]
+fn test_the_end_is_seen_after_the_last_event() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    assert not reader.is_ended(), "running"
+    writer.record(event(5))
+    writer.end()
+    assert reader.is_ended(), "over"
+    var out: [SLOTS]SyscallEvent
+    assert reader.read(@out).count == 1 and reader.read(@out).count == 0, "its last event once"
+    0
+
+# A read with no room takes nothing.
+[[test]]
+fn test_an_empty_read_takes_nothing() -> i32
+    var memory: Memory
+    var writer = writer_of(@&memory)
+    var reader = reader_of(@&memory)
+    writer.record(event(1))
+    var out: [1]SyscallEvent
+    let all: Span<SyscallEvent> = @out
+    assert reader.read(all.to(0)).count == 0 and reader.place() == 0, "nothing"
+    assert reader.read(all).count == 1, "the event is still there"
+    0
