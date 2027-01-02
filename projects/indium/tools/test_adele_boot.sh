@@ -101,7 +101,7 @@ printf '%s\n' "CLAUDE_CODE_OAUTH_TOKEN=standin-steven-token" > "$WORK/account.en
 services=()
 if [ "$ADELE_SCENARIO" = live ]; then
     mkdir -p "$WORK/services"
-    cp "$PROJECTS_DIR/indium/services/netd.toml" "$SCRIPT_DIR"/adele_live/*.toml "$WORK/services/" \
+    cp "$PROJECTS_DIR"/indium/services/{netd,resolvd}.toml "$SCRIPT_DIR"/adele_live/*.toml "$WORK/services/" \
         || setup_error "the service manifests are missing"
     services=(--services "$WORK/services")
 fi

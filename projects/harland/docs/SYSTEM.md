@@ -615,7 +615,7 @@ For QEMU it is an image per mode; for EC2 it is a GPT disk
 
 | Words | What runs |
 |---|---|
-| `mode=shell` | resolvd, then `rzsh` on the console, seeded POWER |
+| `mode=shell` | `rzsh` on the console, seeded POWER |
 | `mode=prism` / `prism-session` | the v1 desktop |
 | `mode=prism-v2` | the split session: prismd, a svcd with authd, prism-session |
 | `mode=login` | a svcd with authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
@@ -625,9 +625,12 @@ For QEMU it is an image per mode; for EC2 it is a GPT disk
 
 An unknown word powers off rather than boot the wrong mode. Init restarts
 the svcds and nothing else: authd's is one of its own, on `/etc/logins`,
-from which authd is swapped with sessions open (SUPERVISOR.md §3.3). The kernel starts the first netd; svcd, beside the console modes,
-takes over from it and restarts it when it crashes. `resolvd` restarts itself
-([`SUPERVISOR.md`](SUPERVISOR.md) has the plan).
+from which authd is swapped with sessions open (SUPERVISOR.md §3.3). Beside
+every mode people work in, `mode=unlock` (the encrypted disk's `prism-v2`)
+included, runs the svcd of `/etc/services`, which starts netd, resolvd, wifid
+and, for its first client, updated, and restarts them when they crash
+([`SUPERVISOR.md`](SUPERVISOR.md) §4.2). The kernel starts the first netd, and
+svcd's takes over from it.
 
 ## 7. Prism: display and session
 

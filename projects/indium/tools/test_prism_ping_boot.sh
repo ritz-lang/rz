@@ -108,7 +108,8 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" \
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 # log-input: prism_session.py times the splash keys by the kernel's key lines.
-printf '%s\n' "log-input $PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
+# services-log=console: the session reads resolvd's lease line there.
+printf '%s\n' "log-input $PRISM_CMDLINE services-log=console" > "$WORK/esp/harland/cmdline"
 esp_disk "$WORK/esp" || exit 1
 
 vars=()

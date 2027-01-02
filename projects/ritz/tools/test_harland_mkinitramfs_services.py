@@ -49,7 +49,7 @@ def _under(entries: dict[str, bytes], prefix: str) -> dict[str, bytes]:
 @pytest.mark.integration
 def test_the_image_ships_its_services_and_a_test_may_replace_them(tmp_path):
     shipped = sorted(SHIPPED.glob("*.toml"))
-    assert [p.name for p in shipped] == ["netd.toml", "updated.toml", "wifid.toml"]
+    assert [p.name for p in shipped] == ["netd.toml", "resolvd.toml", "updated.toml", "wifid.toml"]
     # netd is homed on an AP of its own: on the BSP, a live swap's Freeze
     # waits behind everything CPU 0 runs (svcd honours the mark only here).
     assert tomllib.loads((SHIPPED / "netd.toml").read_text())["cpu"] == "service"

@@ -1,0 +1,92 @@
+# lib/netd_gap.ritz - which network resolvd answers from, and what it does without one
+#
+# netd goes when it crashes or is swapped, and is back with a lease within a
+# second or two; on a machine with no network card it never comes. A request
+# made early in such a gap is held until the next netd's lease says which
+# network this is. Later it is answered with what resolvd has: the hosts file
+# and its cache, a failure for the rest.
+
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+
+import dns.resolver { Resolver }
+import dns.serve { LeaseWatch, lease_watch_new }
+import dns.transport { Clock, DnsTransport, Random }
+
+# How long requests are held: a netd's restart, its DHCP exchange included,
+# takes less.
+pub const HOLD_MS: u64 = 3000
+
+# The pause between looks at netd, while requests are held and after.
+const HELD_RETRY_MS: u64 = 250
+const IDLE_RETRY_MS: u64 = 1000
+
+# The time from a netd's end to the next one's lease.
+pub struct NetdGap
+    since_ms: u64
+
+impl NetdGap
+    pub fn from(now_ms: u64) -> NetdGap
+        NetdGap { since_ms: now_ms }
+
+    # True when a request waits for the next netd.
+    pub fn holds_requests(self: @NetdGap, now_ms: u64) -> bool
+        now_ms < self.since_ms + HOLD_MS
+
+    # How long to wait before another look at netd.
+    pub fn retry_ms(self: @NetdGap, now_ms: u64) -> u64
+        if self.holds_requests(now_ms) then HELD_RETRY_MS else IDLE_RETRY_MS
+
+# What the running netd publishes of its lease.
+pub struct Lease
+    held: bool                  # false before its first DHCP answer, and once it gave one up
+    servers: Vec<SocketAddr>
+
+# The network resolvd is on, as far as netd has said.
+pub struct Network
+    watch: LeaseWatch
+    gap: Option<NetdGap>        # None on a known network
+    follows_lease: bool         # its servers are the default ones: the file names none
+
+impl Network
+    # Before the first netd.
+    pub fn before_netd(follows_lease: bool, now_ms: u64) -> Network
+        Network {
+            watch: lease_watch_new(), gap: Some(NetdGap.from(now_ms)), follows_lease: follows_lease,
+        }
+
+    # netd is gone: the next one may be on another network.
+    pub fn lose_netd(self: @&Network, now_ms: u64)
+        self.watch = lease_watch_new()
+        self.gap = Some(NetdGap.from(now_ms))
+
+    # True when a request waits for netd.
+    pub fn holds_requests(self: @Network, now_ms: u64) -> bool
+        match self.gap
+            Some(gap) => gap.holds_requests(now_ms)
+            None => false
+
+    # How long to wait before another look at netd; None on a known network.
+    pub fn retry_ms(self: @Network, now_ms: u64) -> Option<u64>
+        match self.gap
+            Some(gap) => Some(gap.retry_ms(now_ms))
+            None => None
+
+# Take in what netd says of its `lease`, None while there is no netd. To be
+# called before each request, so that no answer comes from a network since
+# left: other servers take the cache with them. A netd too new to have its
+# lease says nothing of the network until requests are no longer held for it.
+# The servers, when they are new.
+pub fn follow_lease<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    network: @&Network, resolver: @&Resolver<T, S, C, R>, lease: Option<Lease>, now_ms: u64
+) -> Option<Vec<SocketAddr>>
+    let said: Lease = lease?
+    if not said.held and network.holds_requests(now_ms)
+        return None
+    network.gap = None
+    if not network.follows_lease
+        return None
+    let servers: Vec<SocketAddr> = network.watch.changed(said.servers)?
+    resolver.set_lease_servers(servers.clone())
+    Some(servers)

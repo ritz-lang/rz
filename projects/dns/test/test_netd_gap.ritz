@@ -1,0 +1,159 @@
+# test/test_netd_gap.ritz - what resolvd answers while netd is away, and once it is back
+#
+# Each test takes the resolver through the looks resolvd takes at netd's
+# lease, one before each request.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import dns.netd_gap { HOLD_MS, Lease, NetdGap, Network, follow_lease }
+import dns.resolver { ResolveError, Resolver }
+import dns.types { RecordType }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, fake_transport, ip4,
+}
+import test.support.resolver_fixtures { make_resolver, one_server, unrestricted_over }
+
+const START_MS: u64 = 90_000
+const BACK_MS: u64 = START_MS + 800     # the next netd is up, within the hold
+const OLD_SERVER: StrView = "192.168.1.1:53"
+const NEW_SERVER: StrView = "10.9.9.9:53"
+
+# A resolver over `servers`' network with two answers to give, the first
+# from there.
+fn resolver_at(server: StrView) -> Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(192, 0, 2, 1), 300))
+    transport.push_step(Step.A(ip4(192, 0, 2, 2), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server(server)))
+    resolver
+
+# Fail the calling test unless the name resolves.
+[[test_helper]]
+fn assert_resolves(
+    resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>
+)
+    match await resolver.resolve("host.example", RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the name resolves"
+
+fn lease_of(server: StrView) -> Option<Lease>
+    Some(Lease { held: true, servers: one_server(server) })
+
+# What netd says from its start to its lease.
+fn no_lease() -> Option<Lease>
+    Some(Lease { held: false, servers: vec_new<SocketAddr>() })
+
+# A network resolvd is on, by a lease of `server`.
+[[test_helper]]
+fn joined(
+    resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>, server: StrView
+) -> Network
+    var network = Network.before_netd(true, START_MS)
+    let _ = follow_lease(@&network, resolver, lease_of(server), START_MS)
+    assert not network.holds_requests(START_MS), "requests are answered on a lease"
+    network
+
+[[test]]
+fn test_netd_gap_holds_requests_for_a_while() -> i32
+    let gap: NetdGap = NetdGap.from(START_MS)
+    assert gap.holds_requests(START_MS), "from its start"
+    assert gap.holds_requests(START_MS + HOLD_MS - 1), "to the last moment"
+    assert not gap.holds_requests(START_MS + HOLD_MS), "and not past it"
+    0
+
+[[test]]
+fn test_netd_gap_tries_less_often_once_it_holds_nothing() -> i32
+    let gap: NetdGap = NetdGap.from(START_MS)
+    let held: u64 = gap.retry_ms(START_MS)
+    assert 0 < held < HOLD_MS, "several tries while requests wait"
+    assert gap.retry_ms(START_MS + HOLD_MS) > held, "fewer after"
+    0
+
+# The cache holds the old network's answer when netd goes, and a request is
+# held until netd is back on another network.
+[[test]]
+fn test_network_drops_the_cache_before_the_first_held_request() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network: Network = joined(@&resolver, OLD_SERVER)
+    assert_resolves(@&resolver)
+    network.lose_netd(START_MS)
+    assert network.holds_requests(START_MS), "a request waits for the next netd"
+    let _ = follow_lease(@&network, @&resolver, lease_of(NEW_SERVER), BACK_MS)
+    assert not network.holds_requests(BACK_MS), "and is answered once its lease is known"
+    assert_resolves(@&resolver)
+    assert resolver.transport().contact_count() == 2, "by the new network, not the cache"
+    assert resolver.transport().server_at(1).equals(@one_server(NEW_SERVER)[0]), "its server"
+    0
+
+[[test]]
+fn test_network_keeps_the_cache_over_a_netd_restart() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network: Network = joined(@&resolver, OLD_SERVER)
+    assert_resolves(@&resolver)
+    network.lose_netd(START_MS)
+    let _ = follow_lease(@&network, @&resolver, lease_of(OLD_SERVER), BACK_MS)
+    assert_resolves(@&resolver)
+    assert resolver.transport().contact_count() == 1, "the same servers, the same answers"
+    0
+
+# netd takes clients before it has its lease. That says nothing yet: the
+# request waits on, and the cache is there if the lease is the same one.
+[[test]]
+fn test_network_holds_requests_until_the_next_netd_has_its_lease() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network: Network = joined(@&resolver, OLD_SERVER)
+    assert_resolves(@&resolver)
+    network.lose_netd(START_MS)
+    let _ = follow_lease(@&network, @&resolver, no_lease(), BACK_MS)
+    assert network.holds_requests(BACK_MS), "no lease yet"
+    let _ = follow_lease(@&network, @&resolver, lease_of(OLD_SERVER), BACK_MS + 1)
+    assert not network.holds_requests(BACK_MS + 1), "the lease is known"
+    assert_resolves(@&resolver)
+    assert resolver.transport().contact_count() == 1, "the cache was kept"
+    0
+
+# A netd with no lease for longer than a restart takes is on no network.
+[[test]]
+fn test_network_drops_the_cache_when_no_lease_comes() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network: Network = joined(@&resolver, OLD_SERVER)
+    assert_resolves(@&resolver)
+    network.lose_netd(START_MS)
+    let late_ms: u64 = START_MS + HOLD_MS
+    let _ = follow_lease(@&network, @&resolver, no_lease(), late_ms)
+    assert not network.holds_requests(late_ms), "nothing waits for ever"
+    assert resolver.cache_len() == 0, "the old network's answers are gone"
+    0
+
+# netd clears the lease of a network it leaves, and the next one's router has
+# the same address.
+[[test]]
+fn test_network_drops_the_cache_when_netd_gives_up_its_lease() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network: Network = joined(@&resolver, OLD_SERVER)
+    assert_resolves(@&resolver)
+    let _ = follow_lease(@&network, @&resolver, no_lease(), BACK_MS)
+    let _ = follow_lease(@&network, @&resolver, lease_of(OLD_SERVER), BACK_MS + 1)
+    assert_resolves(@&resolver)
+    assert resolver.transport().contact_count() == 2, "asked again on the new network"
+    0
+
+[[test]]
+fn test_network_leaves_the_files_own_servers_alone() -> i32
+    var resolver = resolver_at(OLD_SERVER)
+    var network = Network.before_netd(false, START_MS)
+    match follow_lease(@&network, @&resolver, lease_of(NEW_SERVER), BACK_MS)
+        Some(_) =>
+            assert false, "the lease's servers are not for use"
+        None => pass
+    assert not network.holds_requests(BACK_MS), "netd is up, with its lease"
+    assert_resolves(@&resolver)
+    assert resolver.transport().server_at(0).equals(@one_server(OLD_SERVER)[0]), "the file's"
+    0

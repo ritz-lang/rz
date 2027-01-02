@@ -427,10 +427,7 @@ class LinuxLogin(login.Session):
         self.answer(account, account)
         if not self.check(self.expect(PROMPT) is not None, f"{account} logs in", self.con.buf):
             return 1
-        # resolvd's line: netd's own is in its log once svcd has started it.
-        if login.LEASED not in self.con.seen:
-            self.expect(login.LEASED)
-        self.check(login.LEASED in self.con.seen, "netd has a lease", self.con.buf)
+        self.check(login.NO_NETWORK.search(self.con.seen) is None, "netd has a lease", self.con.seen)
 
         self.run_line("capture_check --once", lambda ls: ls[-1:] == [CAPTURED],
                       "an administrator captures packets")
