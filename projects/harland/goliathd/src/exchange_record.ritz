@@ -1,0 +1,156 @@
+# goliathd.exchange_record: a client's exchange as a record of the handover
+# snapshot (docs/STORAGE_SERVICE.md section 6.3)
+#
+# One record each, in the order the service was given them: whose it is, how
+# far its rings have come, the requests the service took and did not answer,
+# and its handle table, a row of (generation, kind, dataset, inode) a slot.
+# Empty slots travel for their generation: a client can still hold an id
+# that was closed.
+#
+# They come before the pool's records (handover_record), whose end record
+# says the snapshot is whole.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapReader, SnapRecord, SnapWriter, snap_reader }
+import ritzlib.snapshot_record { Fields, RecordSpec, leading, put_u64 }
+import ritzlib.snapshot_schema { schema_put }
+import ritzlib.strview { StrView }
+import goliath.volume { DirHandle, FileHandle }
+import storage_abi.exchange { STORE_DEPTH }
+import storage_abi.ring { StoreMarks }
+import goliathd.handles { Access, HANDLE_SLOTS, Handles, Held, Slot }
+import goliathd.record { RecordRefusal, cell, narrow, put_row, rows_in, spec_of, taken }
+
+const TAG_EXCHANGE: u16 = 0x10
+
+const F_CLIENT: i64 = 1
+const F_TAKEN: i64 = 2
+const F_ANSWERED: i64 = 3
+const F_HANDLES: i64 = 4
+const F_OWED: i64 = 5
+const EXCHANGE_FIELDS: [5]StrView = ["client", "taken", "answered", "handles", "owed"]
+
+const OWED_WIDTH: i64 = 1
+const HANDLE_WIDTH: i64 = 4
+
+# What a slot holds.
+enum SlotKind: u8
+    Empty = 0
+    Reads = 1                   # a file, read only
+    Writes = 2                  # a file, read and written
+    Dir = 3
+
+# An exchange between two services.
+pub struct HeldExchange
+    client: u32                 # its process's pid
+    marks: StoreMarks
+    owed: Vec<u64>              # requests taken and not answered, oldest first
+    handles: Handles
+
+fn exchange_spec() -> RecordSpec
+    spec_of(TAG_EXCHANGE, "exchange", @EXCHANGE_FIELDS, leading(F_HANDLES))
+
+# Describe the record to `w`, for a build that asks whether it reads it.
+pub fn exchange_schema(w: @&SnapWriter) -> Result<(), SnapError>
+    schema_put(w, exchange_spec())
+
+# Write the exchange of process `client` as the next record of `w`.
+pub fn exchange_write(
+    w: @&SnapWriter,
+    client: u32,
+    marks: StoreMarks,
+    owed: [u64],
+    handles: @Handles,
+) -> Result<(), SnapError>
+    var slots: Vec<u8> = vec_new<u8>()
+    for i in 0..HANDLE_SLOTS
+        put_slot(@&slots, handles.slot(i))
+    var seqs: Vec<u8> = vec_new<u8>()
+    for seq in owed
+        let row: [1]u64 = [seq]
+        put_row(@&seqs, @row)
+    w.begin(TAG_EXCHANGE)?
+    put_u64(w, F_CLIENT, client as u64)?
+    put_u64(w, F_TAKEN, marks.taken)?
+    put_u64(w, F_ANSWERED, marks.answered)?
+    w.put_bytes(F_HANDLES as u16, slots[0..slots.len()])?
+    w.put_bytes(F_OWED as u16, seqs[0..seqs.len()])?
+    w.end()
+
+fn put_slot(out: @&Vec<u8>, slot: Slot)
+    var row: [HANDLE_WIDTH]u64 = [slot.generation as u64, SlotKind.Empty as u64, 0, 0]
+    match slot.held
+        Some(held) =>
+            match held
+                File(file, access) =>
+                    let kind: SlotKind = if access.writes() then SlotKind.Writes else SlotKind.Reads
+                    row = [slot.generation as u64, kind as u64, file.dataset, file.ino]
+                Dir(dir) =>
+                    row = [slot.generation as u64, SlotKind.Dir as u64, dir.dataset, dir.ino]
+        None => pass
+    put_row(out, @row)
+
+# The exchanges in the snapshot `snap`, in order.
+pub fn exchanges_of(snap: [u8]) -> Result<Vec<HeldExchange>, RecordRefusal>
+    var reader: SnapReader = taken<SnapReader>(snap_reader(snap))?
+    var out: Vec<HeldExchange> = vec_new<HeldExchange>()
+    var f: Fields
+    loop
+        match taken<Option<SnapRecord>>(reader.next())?
+            Some(rec) =>
+                if rec.type_tag == TAG_EXCHANGE
+                    out.push(exchange_from(@&f, rec.body)?)
+            None => return Ok(out)
+
+fn exchange_from(f: @&Fields, body: [u8]) -> Result<HeldExchange, RecordRefusal>
+    let spec = exchange_spec()
+    taken<()>(f.load(body, @spec))?
+    let marks = StoreMarks { taken: f.num(F_TAKEN, 0), answered: f.num(F_ANSWERED, 0) }
+    Ok(HeldExchange {
+        client: narrow(f.num(F_CLIENT, 0), "client")?,
+        marks: marks,
+        owed: owed_from(f.bytes(F_OWED, body).unwrap_or(body[0..0]), marks)?,
+        handles: handles_from(f.bytes(F_HANDLES, body).unwrap_or(body[0..0]))?,
+    })
+
+# Each request taken is answered or owed, so the two counts and the list
+# must agree.
+fn owed_from(rows: [u8], marks: StoreMarks) -> Result<Vec<u64>, RecordRefusal>
+    let count: i64 = rows_in(rows, OWED_WIDTH, "owed")?
+    if count > STORE_DEPTH as i64 or marks.answered > marks.taken
+        return Err(RecordRefusal.Value("owed"))
+    if marks.taken - marks.answered != count as u64
+        return Err(RecordRefusal.Value("owed"))
+    var out: Vec<u64> = vec_new<u64>()
+    for i in 0..count
+        out.push(cell(rows, OWED_WIDTH, i, 0))
+    Ok(out)
+
+fn handles_from(rows: [u8]) -> Result<Handles, RecordRefusal>
+    var slots: Vec<Slot> = vec_new<Slot>()
+    for i in 0..rows_in(rows, HANDLE_WIDTH, "handles")?
+        slots.push(Slot {
+            generation: narrow(cell(rows, HANDLE_WIDTH, i, 0), "handles")?,
+            held: held_from(rows, i)?,
+        })
+    match Handles.resume(slots)
+        Some(table) => Ok(table)
+        None => Err(RecordRefusal.Value("handles"))
+
+fn held_from(rows: [u8], i: i64) -> Result<Option<Held>, RecordRefusal>
+    let raw: u32 = narrow(cell(rows, HANDLE_WIDTH, i, 1), "handles")?
+    if raw > SlotKind.Dir as u32
+        return Err(RecordRefusal.Value("handles"))
+    let dataset: u64 = cell(rows, HANDLE_WIDTH, i, 2)
+    let ino: u64 = cell(rows, HANDLE_WIDTH, i, 3)
+    let file = FileHandle { dataset: dataset, ino: ino }
+    match SlotKind.from(raw as u8)
+        Some(kind) =>
+            match kind
+                SlotKind.Empty => Ok(None)
+                SlotKind.Reads => Ok(Some(Held.File(file, Access.ReadOnly)))
+                SlotKind.Writes => Ok(Some(Held.File(file, Access.ReadWrite)))
+                SlotKind.Dir => Ok(Some(Held.Dir(DirHandle { dataset: dataset, ino: ino })))
+        None => Err(RecordRefusal.Value("handles"))

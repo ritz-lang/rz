@@ -1,0 +1,67 @@
+# A client's exchange through the handover snapshot: its handles under the
+# ids it knows, and the requests it is owed.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import goliath.volume { DirHandle, FileHandle }
+import storage_abi.ring { StoreMarks }
+import goliathd.exchange_record { HeldExchange, exchange_write, exchanges_of }
+import goliathd.handles { Access, Handles, Held }
+
+const SNAP_BYTES: i64 = 65536
+
+fn write_two(buf: [u8], marks: StoreMarks, owed: [u64], handles: @Handles) -> Result<i64, SnapError>
+    var w: SnapWriter = snap_writer(buf, 1)?
+    exchange_write(@&w, 77, marks, owed, handles)?
+    let fresh: Handles = Handles.new()
+    let none: [u64] = owed[0..0]
+    exchange_write(@&w, 78, StoreMarks { taken: 0, answered: 0 }, none, @fresh)?
+    w.finish()
+
+[[test]]
+fn test_an_exchange_travels_with_its_handles_and_debts() -> i32
+    var hs: Handles = Handles.new()
+    let file = FileHandle { dataset: 5, ino: 42 }
+    let reads: u32 = hs.open(Held.File(file, Access.ReadOnly)).unwrap()
+    let writes: u32 = hs.open(Held.File(file, Access.ReadWrite)).unwrap()
+    let dir: u32 = hs.open(Held.Dir(DirHandle { dataset: 5, ino: 2 })).unwrap()
+    let closed: u32 = hs.open(Held.File(file, Access.ReadOnly)).unwrap()
+    hs.close(closed)
+    var buf: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    let owed: [2]u64 = [296, 299]
+    let marks = StoreMarks { taken: 300, answered: 298 }
+    let len: i64 = write_two(buf[0..SNAP_BYTES], marks, @owed, @hs).unwrap()
+    var got: Vec<HeldExchange> = exchanges_of(buf[0..len]).unwrap()
+    assert got.len() == 2 and got[1].client == 78, "both, in order"
+    let first: @&HeldExchange = @&got[0]
+    assert first.client == 77, "whose"
+    assert first.marks.taken == 300 and first.marks.answered == 298, "how far"
+    assert first.owed.len() == 2 and first.owed[0] == 296 and first.owed[1] == 299, "owed"
+    match first.handles.get(reads).unwrap()
+        File(f, access) => assert f.ino == 42 and not access.writes(), "read only"
+        Dir(_) => assert false, "a file"
+    match first.handles.get(writes).unwrap()
+        File(f, access) => assert f.dataset == 5 and access.writes(), "writable"
+        Dir(_) => assert false, "a file"
+    match first.handles.get(dir).unwrap()
+        File(_, _) => assert false, "a directory"
+        Dir(d) => assert d.ino == 2, "its inode"
+    assert first.handles.get(closed).is_none(), "a closed id stays closed"
+    let next: u32 = first.handles.open(Held.File(file, Access.ReadOnly)).unwrap()
+    assert next != closed, "and its slot's next id is another"
+    0
+
+[[test]]
+fn test_debts_that_do_not_add_up_are_refused() -> i32
+    let hs: Handles = Handles.new()
+    var buf: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    let owed: [1]u64 = [9]
+    let short = StoreMarks { taken: 10, answered: 8 }
+    let len: i64 = write_two(buf[0..SNAP_BYTES], short, @owed, @hs).unwrap()
+    assert exchanges_of(buf[0..len]).is_err(), "one request neither answered nor owed"
+    let ahead = StoreMarks { taken: 10, answered: 11 }
+    let end: i64 = write_two(buf[0..SNAP_BYTES], ahead, @owed, @hs).unwrap()
+    assert exchanges_of(buf[0..end]).is_err(), "more answers than requests"
+    0

@@ -18,7 +18,6 @@
 # The reader refuses a snapshot whose parts do not fit each other. Whether
 # the device agrees is the adopting open's check (goliath.adopt).
 
-import ritzlib.endian { endian_push_u64_le, endian_read_u64_le }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -38,6 +37,7 @@ import goliath.snapshot_item { SnapshotId }
 import goliath.txg { DeferredFree }
 import goliath.volume { FileHandle }
 import goliath.zil_block { LogHead }
+import goliathd.record { RecordRefusal, U32_MAX, cell, narrow, put_row, rows_in, spec_of, taken }
 
 const TAG_POOL: u16 = 0x01
 const TAG_FREES: u16 = 0x02
@@ -88,7 +88,6 @@ const ROWS_OWNER: i64 = 2
 const LIST_FIELDS: [1]StrView = ["rows"]
 const OWNED_FIELDS: [2]StrView = ["rows", "owner"]
 
-const U64_BYTES: i64 = 8
 # The most one record takes of a list, in bytes: every width below divides
 # it, and it leaves room for the other fields.
 const ROWS_BYTES_MAX: i64 = 48000
@@ -99,25 +98,11 @@ const LOG_WIDTH: i64 = 1
 const SHADOW_WIDTH: i64 = 3
 const ABSENT_WIDTH: i64 = 1
 
-const U32_MAX: u64 = 0xFFFF_FFFF
-
 # A dataset's `key` field.
 enum KeyCode: u8
     Unkeyed = 0
     Locked = 1
     Loaded = 2
-
-# Why a snapshot gave no Handover. A name is the record's or field's.
-pub enum RecordRefusal
-    Snap(SnapError)
-    Absent                      # no pool record
-    Unfinished                  # no end record, or one of another count
-    Repeated(StrView)           # a second record of something there is one of
-    Value(StrView)              # a value no service writes
-    Orphan(StrView)             # a list whose owner has no record before it
-
-fn spec_of(tag: u16, name: StrView, fields: [StrView], needs: u64) -> RecordSpec
-    RecordSpec { tag: tag, name: name, fields: fields, needs: needs, required: true }
 
 fn pool_spec() -> RecordSpec
     spec_of(TAG_POOL, "pool", @POOL_FIELDS, leading(POOL_LAST_SHADOW))
@@ -229,10 +214,6 @@ fn write_files(w: @&SnapWriter, owner: u64, files: @Vec<HeldFile>) -> Result<(),
         put_row(@&rows, [files[i].ino, files[i].handles as u64])
     write_rows(w, TAG_FILES, Some(owner), @rows)
 
-fn put_row(out: @&Vec<u8>, row: [u64])
-    for v in row
-        endian_push_u64_le(out, v)
-
 # `rows` in as many records of `tag` as they take: none when it is empty.
 fn write_rows(
     w: @&SnapWriter,
@@ -279,11 +260,6 @@ pub fn handover_of(snap: [u8]) -> Result<Handover, RecordRefusal>
                     return Err(RecordRefusal.Unfinished)
                 return Ok(out)
             _ => pass
-
-fn taken<T>(r: Result<T, SnapError>) -> Result<T, RecordRefusal>
-    match r
-        Ok(v) => Ok(v)
-        Err(why) => Err(RecordRefusal.Snap(why))
 
 # The first record of a pool's; what comes before it is another part's.
 fn pool_record(reader: @&SnapReader) -> Result<Option<SnapRecord>, RecordRefusal>
@@ -472,17 +448,6 @@ fn list_rows(f: @&Fields, body: [u8], spec: RecordSpec) -> Result<[u8], RecordRe
         Some(rows) => Ok(rows)
         None => Err(RecordRefusal.Value(spec.name))
 
-# How many rows of `width` numbers `rows` holds: a whole count, or refused
-# as `name`'s.
-fn rows_in(rows: [u8], width: i64, name: StrView) -> Result<i64, RecordRefusal>
-    if rows.len % (width * U64_BYTES) != 0
-        return Err(RecordRefusal.Value(name))
-    Ok(rows.len / (width * U64_BYTES))
-
-# Number `column` of row `row`, which `rows_in` counted.
-fn cell(rows: [u8], width: i64, row: i64, column: i64) -> u64
-    endian_read_u64_le(rows, (row * width + column) * U64_BYTES)
-
 fn hash_from(
     f: @Fields,
     tag: i64,
@@ -501,8 +466,3 @@ fn entry_from(raw: Option<u64>, name: StrView) -> Result<Option<u32>, RecordRefu
     match raw
         Some(n) => Ok(Some(narrow(n, name)?))
         None => Ok(None)
-
-fn narrow(n: u64, name: StrView) -> Result<u32, RecordRefusal>
-    if n > U32_MAX
-        return Err(RecordRefusal.Value(name))
-    Ok(n as u32)

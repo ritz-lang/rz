@@ -1173,6 +1173,13 @@ what it does not know and refuses what it is told is required. It holds no
 file data, no key and no Goliath structure, and for ten thousand open
 handles it is about 400 KiB [e: 40 bytes a handle].
 
+As built (`goliathd/src/exchange_record.ritz`, `handover_record.ritz`): one
+record a client's exchange, then the pool's, closed by an end record, because
+the format itself can't tell a snapshot cut between two records from a whole
+one. An exchange's record carries all 256 handle slots (8 KiB), empty ones for
+their generation: a client can still hold an id that was closed, and the next
+service must refuse it too.
+
 ### 6.4 The blackout budget
 
 The blackout runs from `Freeze` to `ServiceActivate`. On KVM with
