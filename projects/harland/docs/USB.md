@@ -300,11 +300,14 @@ stick with either is Ready; one with neither is left alone. Each command is the 
 write's data), a read's data on the IN ring, and only once the data stage
 is done the CSW on the IN ring, whose event ends it: QEMU's usb-storage
 never answers a CSW read queued behind the data it is still producing. A
-failed bulk transfer stops the stick during bring-up. During a log save it is
-answered with Bulk-Only Reset Recovery (BOT 5.3.4): the class reset on EP0,
-Configure Endpoint dropping and adding the bulk pair at the rings' enqueue
-points (`TrbRing.abandon`), then CLEAR_FEATURE(ENDPOINT_HALT) on each. The
-write then goes on (docs/CRASH_EXPORT.md "A write the stick refuses"). Detach
+failed bulk transfer, or no CSW within 5 s (`msc_tick`), is answered with
+Bulk-Only Reset Recovery (BOT 5.3.4): the class reset on EP0, Configure
+Endpoint dropping and adding the bulk pair at the rings' enqueue points
+(`TrbRing.abandon`), then CLEAR_FEATURE(ENDPOINT_HALT) on each. A bring-up
+command is then issued again, three times in all, each loss logged (`mass
+storage, READ (10): no CSW in time; resetting the stick`); a stick that never
+answers is stopped, or left Ready if its crash file was already found. A log
+save's write goes on (docs/CRASH_EXPORT.md "A write the stick refuses"). Detach
 stops both bulk endpoints and frees its four pages as a keyboard's are.
 
 The panic path writes the crash ring over the file with `msc_crash_write`,
@@ -362,7 +365,7 @@ How it is built (#4889):
 | MSI-only and polled | `tools/test_usb_boot.sh keyboard-msi` (`make test-usb-msi`) and `keyboard-poll` (`make test-usb-poll`): the keyboard boot with `\harland\usb-no-msix` (and `qemu-xhci,msi=on`: QEMU offers MSI only when asked) or `\harland\usb-poll` | hc1's keyboard-ready line on screen names its source (`MSI`, or `polled`; MSI-X boots say `MSI-X`) and no controller runs any other way; `echo hi` types and Ctrl-C kills `spin` (`$?` = 130) |
 | `usb_abi` mass storage | host, `usb_abi/test/test_msc.ritz` | the Bulk-Only interface (and UAS or a half pair refused), the CBW of READ (10) and WRITE (10), the CDBs, the CSW (passed, failed, phase error; short, foreign signature, other tag, bad status), READ CAPACITY, sense data, the reset and clear-halt requests |
 | Writing a stick's file | host, `test/test_stick_write.ritz` | model sticks: sound, refusing or stalling above a transfer size, short-writing, dropping one command or one in three, dead after the first: the whole file written, or the write stopped where it stopped |
-| Crash file on the stick | `tools/test_crash_usb_boot.sh` (`make test-crash-usb`) | docs/CRASH_EXPORT.md "Tests": the stick found, a panic after the seat handoff, the ring read back from the image |
+| Crash file on the stick | `tools/test_crash_usb_boot.sh` (`make test-crash-usb`) | docs/CRASH_EXPORT.md "Tests": the stick found, a panic after the seat handoff, the ring read back from the image; `STICK=stalls` and `stalls-late` hold a bring-up READ (10) past its deadline, for the driver and for the panic to recover from |
 | `usb_abi` mouse tests | host, `usb_abi/test/test_hid_mouse.ritz` | signed motion, an axis that did not move, button edges and the bits past the third, the wheel byte and a 3-byte report without it, record order, a short report, release at detach |
 | Pointer queue | host, `test/test_pointer_queue.ritz` | records back in order, a packet that does not fit dropped whole, wrap, discard |
 | USB mouse | `tools/test_pointer_boot.sh` (`make test-pointer`): q35 with `i8042=off`, one `qemu-xhci` with `usb-kbd` and `usb-mouse`, and the virtio pointers, driven after it | both are driven; QMP `input-send-event` moves the mouse, clicks each button and turns the wheel, each step once the kernel has logged the one before (QEMU folds a report that changes no button into one the guest has not read), and every record reaches the kernel's pointer queue and init's typed read in order. Unplugged with the left button held, its release reaches init; `cap_input_child` is refused |

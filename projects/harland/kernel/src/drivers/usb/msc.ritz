@@ -10,12 +10,14 @@
 # then one READ (10) per sector fat_abi's locator asks for until it has
 # looked for \harland\crash.log and \harland\kernel.log on the stick's
 # FAT32 volume. A stick with either is Ready: the file's sectors are known,
-# and nothing else is read or written until a panic or a log save.
+# and nothing else is read or written until a panic or a log save. A
+# bring-up command that breaks, or has no CSW within COMMAND_US, is issued
+# again after reset recovery, COMMAND_TRIES times in all.
 #
 # A log save (drivers/usb/kernel_log.ritz) writes kernel.log's sectors on
 # events, a WRITE (10) at a time, as stick_write.ritz plans them: a refused
 # command is answered with REQUEST SENSE, a broken one (a STALL, a transfer
-# error, a bad CSW, or no CSW within SAVE_STEP_US) with Bulk-Only reset
+# error, a bad CSW, or no CSW within COMMAND_US) with Bulk-Only reset
 # recovery (BOT 5.3.4: the class reset on EP0, the bulk pair dropped and
 # added again at the rings' enqueue points, each one's halt cleared), and
 # the run is written again, smaller once it keeps failing. A save that
@@ -26,9 +28,10 @@
 # over crash.log's sectors with msc_crash_write. It cannot wait for an
 # interrupt, so it polls: each WRITE (10) is queued as BOT's three stages
 # and the controller's event ring is read until the command's CSW lands,
-# under a TSC deadline. Neither file is ever grown, moved or reallocated: the
-# FAT and the directory are not written, so neither writer can leave the
-# stick's filesystem inconsistent.
+# under a TSC deadline. A command the panic interrupted is ended first, by
+# its CSW or by reset recovery, which the panic polls through too. Neither
+# file is ever grown, moved or reallocated: the FAT and the directory are not
+# written, so neither writer can leave the stick's filesystem inconsistent.
 #
 # Each command is a CBW on the bulk OUT ring (with its data, for a write),
 # a read's data on the bulk IN ring, and then, once the data stage is done,
@@ -53,7 +56,7 @@ import drivers.usb.stick_write {
 }
 import drivers.usb.xhci {
     xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page, xhci_running,
-    xhci_next_event, xhci_events_done
+    xhci_next_event, xhci_events_done, xhci_command_done
 }
 import usb_abi.regs { UsbSpeed }
 import usb_abi.trb {
@@ -81,12 +84,15 @@ pub const STICK_FILE_MAX: i64 = 65536
 const READY_TRIES: u32 = 5
 # The command page: the CBW at its start, the CSW the device returns here.
 const CSW_OFFSET: u64 = 64
-# How long a log save's command, or a step of its reset recovery, may take
-# before the stick is taken to have dropped it.
-const SAVE_STEP_US: u64 = 5000000
+# How long a command, or a step of reset recovery, may take before the
+# stick is taken to have dropped it.
+const COMMAND_US: u64 = 5000000
+# Times a bring-up command is issued before its answer is given up.
+const COMMAND_TRIES: u32 = 3
 const DCI_EP0: u8 = 1
-# How long the panic path waits for each WRITE (10)'s CSW.
-const CRASH_WRITE_US: u64 = 2000000
+# How long the panic path waits for each command's CSW, and for each reset
+# recovery.
+const CRASH_STEP_US: u64 = 2000000
 
 # The files a stick can reserve for the kernel, on its FAT32 volume beside
 # \harland\kernel.elf, where the loader's ESP reader finds them too.
@@ -123,6 +129,12 @@ enum StickState
     Idle                    # neither file on it: not touched again
     Failed                  # stopped; waits for a disconnect
     Detached                # gone; pages wait for msc_free
+
+# What a reset recovery is for: what follows once the stick is reset.
+enum Resume
+    BringUp(StickState)     # the command of this state again
+    Save                    # the log save's next step
+    Crash                   # nothing: the panic path polls for the end
 
 # Why a write did not reach the stick.
 pub enum MscError
@@ -173,6 +185,9 @@ struct Stick
     data_trb: u64           # its data stage's TRB, 0 for none
     csw_trb: u64            # the TRB its CSW lands in, 0 until queued
     tries: u32              # TEST UNIT READY tries so far
+    fails: u32              # times the newest bring-up command got no answer
+    sector: u64             # the newest sector the locator asked for
+    resume: Resume          # what the reset recovery under way is for
     last_lba: u32           # READ CAPACITY (10)'s
     locate: FatLocate
     seeking: StickFile      # the file `locate` is after
@@ -182,7 +197,7 @@ struct Stick
     write: StickWrite       # a log save's progress
     run: FileRun            # its newest WRITE (10)
     write_sectors: i64      # the transfer size the next write starts at
-    deadline: u64           # when a save's command or recovery step is late
+    deadline: u64           # when the newest command or recovery step is late
 
 impl Stick
     fn has_file(self: @Stick) -> bool
@@ -203,13 +218,18 @@ fn slot_line(hc: u8, slot: u8) -> KlogLine
 fn stick_line(s: @Stick) -> KlogLine
     slot_line(s.hc, s.slot)
 
+# Stop the stick, saying why, except on the panic path: a crash sink logs
+# nothing.
 fn fail(s: *Stick, what: StrView)
+    s.state = StickState.Failed
+    match s.resume
+        Crash => return
+        BringUp | Save => pass
     var line: KlogLine = stick_line(s)
     line.text(": mass storage ")
     line.text(what)
     line.text("; stick stopped\n")
     klog(line.view())
-    s.state = StickState.Failed
 
 fn msc_error_name(e: MscError) -> StrView
     match e
@@ -292,7 +312,7 @@ fn submit(s: *Stick, c: ScsiCmd) -> Result<(), RingError>
     if s.out_ring.free() < 2 or s.in_ring.free() < 1
         return Err(RingError.Full)
     s.tag = s.tag +% 1
-    s.deadline = deadline_after_us(SAVE_STEP_US)
+    s.deadline = deadline_after_us(COMMAND_US)
     let cbw: [31]u8 = cbw_encode(s.tag, c)
     let at: *u8 = phys_to_virt(s.cmd_page) as *u8
     for i in 0..CBW_LEN
@@ -382,7 +402,7 @@ fn configure_bulk(s: *Stick, drop: u32, deq_in: u64, deq_out: u64, next: StickSt
     *ic.slot() = slot_ctx(s.speed, s.place, last)
     *ic.ep(s.dci_in) = ep_ctx(EpType.BulkIn, s.iface.mps_in, 0, deq_in)
     *ic.ep(s.dci_out) = ep_ctx(EpType.BulkOut, s.iface.mps_out, 0, deq_out)
-    s.deadline = deadline_after_us(SAVE_STEP_US)
+    s.deadline = deadline_after_us(COMMAND_US)
     match xhci_command(s.hc, trb_configure_endpoint(s.in_ctx, s.slot), s.dev)
         Ok(_) => s.state = next
         Err(_) => fail(s, "command ring full")
@@ -405,6 +425,7 @@ fn read_sector(s: *Stick, lba: u64)
     if lba > s.last_lba as u64
         fail(s, "locator read past the medium")
         return
+    s.sector = lba
     issue(s, scsi_read10(lba as u32, 1, FAT_SECTOR_BYTES as u32), StickState.Locating)
 
 fn seek(s: *Stick, file: StickFile)
@@ -417,6 +438,43 @@ fn seek_next(s: *Stick)
     match s.seeking
         CrashLog => seek(s, StickFile.KernelLog)
         KernelLog => s.state = if s.has_file() then StickState.Ready else StickState.Idle
+
+# The bring-up command in flight in state `at`.
+fn command_name(at: StickState) -> StrView
+    match at
+        Testing => "TEST UNIT READY"
+        Sensing => "REQUEST SENSE"
+        Sizing => "READ CAPACITY (10)"
+        Locating => "READ (10)"
+        _ => unreachable("no bring-up command in this state")
+
+# The bring-up command of `s.state` got no answer, for the reason `why`:
+# reset the stick and issue it again, or give it up. A stick whose crash
+# file is known stays Ready for a panic.
+fn command_lost(s: *Stick, why: StrView)
+    s.fails += 1
+    let again: bool = s.fails < COMMAND_TRIES
+    var line: KlogLine = stick_line(s)
+    line.text(": mass storage, ")
+    line.text(command_name(s.state))
+    line.text(": ")
+    line.text(why)
+    line.text(if again then "; resetting the stick\n" else "; given up\n")
+    klog(line.view())
+    if again
+        recover(s, Resume.BringUp(s.state))
+    else if s.has_file()
+        s.state = StickState.Ready
+    else
+        s.state = StickState.Failed
+
+# Issue the bring-up command of state `at` again.
+fn reissue(s: *Stick, at: StickState)
+    match at
+        Testing | Sensing => issue(s, scsi_test_unit_ready(), StickState.Testing)
+        Sizing => issue(s, scsi_read_capacity(), StickState.Sizing)
+        Locating => read_sector(s, s.sector)
+        _ => unreachable("no bring-up command in this state")
 
 fn missing(s: *Stick, e: FatError)
     log_missing(s, fat_error_name(e))
@@ -508,6 +566,7 @@ fn on_located(s: *Stick, c: Csw)
 
 # A CSW landed for the command `s.state` names.
 fn on_csw(s: *Stick, c: Csw)
+    s.fails = 0
     match s.state
         Testing => on_tested(s, c)
         Sensing => issue(s, scsi_test_unit_ready(), StickState.Testing)
@@ -552,6 +611,8 @@ pub fn msc_attach(a: MscAttach, config: [u8]) -> bool
     s.eps_on = false
     s.tag = 0
     s.tries = 0
+    s.fails = 0
+    s.resume = Resume.BringUp(StickState.Testing)
     s.crash_log = None
     s.kernel_log = None
     var line: KlogLine = stick_line(s)
@@ -600,12 +661,18 @@ pub fn msc_transfer(hc: u8, x: TransferEvent)
         Done(c) => on_csw(s, c)
         Broken(e) => on_broken(s, e)
 
-# The BSP's tick: a log save's command or recovery step that is late.
+# The BSP's tick: a command or recovery step that is late.
 pub fn msc_tick()
     for i in 0..STICKS_MAX
         let s: *Stick = @sticks[i]
         let late: bool = deadline_passed(s.deadline)
         match s.state
+            Configuring =>
+                if late
+                    fail(s, "Configure Endpoint timed out")
+            Testing | Sensing | Sizing | Locating =>
+                if late
+                    command_lost(s, "no CSW in time")
             Saving | SaveSensing =>
                 if late
                     save_failed(s, Landed.Broken, "no CSW in time")
@@ -705,7 +772,7 @@ fn save_step(s: *Stick)
                 Ok(_) => s.state = StickState.Saving
                 Err(e) => fail(s, msc_error_name(e))
         Sense => issue(s, scsi_request_sense(), StickState.SaveSensing)
-        Recover => control(s, setup_bot_reset(s.iface.number), StickState.Resetting)
+        Recover => recover(s, Resume.Save)
         Done =>
             save_ended(s)
             log_saved(s)
@@ -806,11 +873,28 @@ fn sense_of(s: *Stick, c: Csw) -> Option<Sense>
 fn on_broken(s: *Stick, e: MscError)
     match s.state
         Saving | SaveSensing => save_failed(s, Landed.Broken, msc_error_name(e))
+        Testing | Sensing | Sizing | Locating => command_lost(s, msc_error_name(e))
         _ => fail(s, msc_error_name(e))
 
 # ============================================================================
 # Reset recovery, on EP0 (BOT 5.3.4)
 # ============================================================================
+
+# Start reset recovery; `then_do` follows it (recovered).
+fn recover(s: *Stick, then_do: Resume)
+    s.resume = then_do
+    control(s, setup_bot_reset(s.iface.number), StickState.Resetting)
+
+fn recovered(s: *Stick)
+    match s.resume
+        BringUp(at) => reissue(s, at)
+        Save => save_step(s)
+        Crash => s.state = StickState.Ready
+
+fn recovering(s: *Stick) -> bool
+    match s.state
+        Resetting | Reconfiguring | ClearingIn | ClearingOut => true
+        _ => false
 
 # A request with no data stage on EP0: Setup, then Status (IN, the one that
 # interrupts).
@@ -820,7 +904,7 @@ fn control(s: *Stick, p: SetupPacket, next: StickState)
         return
     let _ = s.ep0.push(trb_setup_stage(p))
     let _ = s.ep0.push(trb_status_stage(true))
-    s.deadline = deadline_after_us(SAVE_STEP_US)
+    s.deadline = deadline_after_us(COMMAND_US)
     s.state = next
     xhci_doorbell(s.hc, s.slot, DCI_EP0)
 
@@ -840,25 +924,27 @@ fn on_ep0(s: *Stick, x: TransferEvent)
             let pair: u32 = add_flag(s.dci_in) | add_flag(s.dci_out)
             configure_bulk(s, pair, deq_in, deq_out, StickState.Reconfiguring)
         ClearingIn => control(s, setup_clear_halt(s.iface.bulk_out), StickState.ClearingOut)
-        ClearingOut => save_step(s)
+        ClearingOut => recovered(s)
         _ => pass
 
 # ============================================================================
 # The panic path
 # ============================================================================
 
-# A command of a log save is in flight on the bulk pair.
-fn saving(s: *Stick) -> bool
-    s.state == StickState.Saving or s.state == StickState.SaveSensing
+# A command that can be under way once the crash file is known is in flight
+# on the bulk pair.
+fn in_flight(s: *Stick) -> bool
+    match s.state
+        Locating | Saving | SaveSensing => true
+        _ => false
 
-# The stick whose crash file a panic writes. One in the middle of a log
-# save's command counts: the panic ends that command first
-# (msc_crash_write). One in reset recovery does not.
+# The stick whose crash file a panic writes. One busy with a command or a
+# reset recovery counts: the panic ends that first (settle).
 fn crash_stick() -> Option<*Stick>
     for i in 0..STICKS_MAX
         let s: *Stick = @sticks[i]
-        let settled: bool = s.state == StickState.Ready or saving(s)
-        if settled and s.crash_log.is_some() and xhci_running(s.hc)
+        let usable: bool = s.state == StickState.Ready or in_flight(s) or recovering(s)
+        if usable and s.crash_log.is_some() and xhci_running(s.hc)
             return Some(s)
     None
 
@@ -882,7 +968,7 @@ fn polled(s: *Stick, ev: Event) -> Bulk
 # interrupts off and no driver running: every other event is consumed and
 # dropped, since nothing resumes after the panic.
 fn poll_csw(s: *Stick) -> Result<Csw, MscError>
-    let deadline: u64 = deadline_after_us(CRASH_WRITE_US)
+    let deadline: u64 = deadline_after_us(CRASH_STEP_US)
     while true
         match xhci_next_event(s.hc)
             Some(ev) =>
@@ -895,6 +981,40 @@ fn poll_csw(s: *Stick) -> Result<Csw, MscError>
                 if deadline_passed(deadline)
                     return Err(MscError.Timeout)
                 cpu_pause()
+
+# Run the reset recovery under way, or a new one, to its end by polling.
+fn recover_polled(s: *Stick) -> Result<(), MscError>
+    if recovering(s)
+        s.resume = Resume.Crash
+    else
+        recover(s, Resume.Crash)
+    let deadline: u64 = deadline_after_us(CRASH_STEP_US)
+    while recovering(s)
+        match xhci_next_event(s.hc)
+            Some(ev) =>
+                xhci_events_done(s.hc)
+                recovery_event(s, ev)
+            None =>
+                if deadline_passed(deadline)
+                    return Err(MscError.Timeout)
+                cpu_pause()
+    if s.state == StickState.Ready then Ok(()) else Err(MscError.Transfer)
+
+fn recovery_event(s: *Stick, ev: Event)
+    match ev
+        Transfer(x) => msc_transfer(s.hc, x)
+        CommandDone(c) =>
+            match xhci_command_done(s.hc, c.trb)
+                Some(dev) => msc_command(s.hc, dev, c.code)
+                None => pass
+        _ => pass
+
+# End what the panic interrupted: Bulk-Only runs one command at a time.
+fn settle(s: *Stick) -> Result<(), MscError>
+    if recovering(s) or (in_flight(s) and poll_csw(s).is_err())
+        return recover_polled(s)
+    s.state = StickState.Ready
+    Ok(())
 
 # How the newest command ended, polled.
 fn poll_landed(s: *Stick) -> Landed
@@ -927,10 +1047,7 @@ pub fn msc_crash_write(ring: [u8]) -> Result<u32, MscError>
     let f: FatFile = match s.crash_log
         Some(x) => x
         None => return Err(MscError.NoStick)
-    # Bulk-Only runs one command at a time: a log save's must land first.
-    if saving(s)
-        let _ = poll_csw(s)?
-        s.state = StickState.Ready
+    settle(s)?
     var w = StickWrite.new(f, s.write_sectors)
     var written: u32 = 0
     while true
@@ -945,8 +1062,6 @@ pub fn msc_crash_write(ring: [u8]) -> Result<u32, MscError>
                 if submit(s, scsi_request_sense()).is_err()
                     return Err(MscError.RingFull)
                 let _ = poll_csw(s)?
-            # Reset recovery needs EP0 and the command ring, which the panic
-            # does not poll.
-            Recover => return Err(MscError.Transfer)
+            Recover => recover_polled(s)?
             Done => return Ok(written)
             Stopped(st) => return Err(fault_error(st.fault))
