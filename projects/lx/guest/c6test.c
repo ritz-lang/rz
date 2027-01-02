@@ -1195,6 +1195,160 @@ static void test_proc_text_ends_once(void) {
     sys2(SYS_prctl, 15, was);
 }
 
+/* Read `fd` from where it is to its end, `piece` bytes a read, onto the end
+   of `text`, which holds `n` bytes of its `cap`. The bytes it holds then. */
+static i64 read_pieces(i64 fd, char *text, i64 n, i64 cap, i64 piece) {
+    while (n + piece <= cap) {
+        i64 r = sys3(SYS_read, fd, text + n, piece);
+        if (r <= 0) {
+            break;
+        }
+        n += r;
+    }
+    return n;
+}
+
+/* A reader whose buffer is smaller than a /proc text gets one text, made at
+   its first read, through whichever descriptor it reads the rest. */
+static void test_proc_text_is_one_snapshot(void) {
+    char was[16];
+    char got[64];
+    sys2(SYS_prctl, 16, was);
+    sys2(SYS_prctl, 15, "first-name");
+    i64 fd = sys2(SYS_open, "/proc/self/comm", 0);
+    i64 n = sys3(SYS_read, fd, got, 4);
+    sys2(SYS_prctl, 15, "2nd");
+    n += sys3(SYS_read, fd, got + n, 4);
+    sys2(SYS_prctl, 15, "the-third-name");
+    n = read_pieces(fd, got, n, sizeof(got), 4);
+    check("/proc/self/comm in pieces is one name", n == 11 && has(got, n, "first-name\n"), n);
+
+    sys3(SYS_lseek, fd, 0, 0);
+    n = sys3(SYS_read, fd, got, 4);
+    sys2(SYS_prctl, 15, "fourth");
+    i64 copy = sys1(SYS_dup, fd);
+    sys1(SYS_close, fd);
+    n = read_pieces(copy, got, n, sizeof(got), 4);
+    check("a dup reads the rest of it", n == 15 && has(got, n, "the-third-name\n"), n);
+
+    sys3(SYS_lseek, copy, 0, 0);
+    n = sys3(SYS_read, copy, got, 4);
+    sys2(SYS_prctl, 15, "the-fifth-name");
+    int go[2];
+    sys1(SYS_pipe, go);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys3(SYS_read, go[0], got + 32, 1);
+        n = read_pieces(copy, got, n, 32, 4);
+        sys1(SYS_exit, n == 7 && has(got, n, "fourth\n") ? 0 : 1);
+    }
+    sys1(SYS_close, copy);
+    sys3(SYS_write, go[1], "", 1);
+    int status = -1;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("so does a forked child, its parent's closed", status == 0, status);
+    sys1(SYS_close, go[0]);
+    sys1(SYS_close, go[1]);
+
+    fd = sys2(SYS_open, "/proc/self/comm", 0);
+    n = sys3(SYS_read, fd, got, 4);
+    sys2(SYS_prctl, 15, "THE-SIXTH-NAME");
+    sys4(SYS_pread64, fd, got + 32, 4, 0);
+    n = read_pieces(fd, got, n, 32, 4);
+    check("a pread elsewhere ends the snapshot", n == 15 && has(got, n, "the-SIXTH-NAME\n"), n);
+    sys1(SYS_close, fd);
+    sys2(SYS_prctl, 15, was);
+}
+
+/* Whether each line of the `n` bytes at `text` starts with a hex address
+   above the line before's. */
+static int rows_ascend(const char *text, i64 n) {
+    u64 last = 0;
+    i64 i = 0;
+    while (i < n) {
+        u64 lo = 0;
+        i64 digits = 0;
+        for (; i < n && text[i] != '-'; i++, digits++) {
+            char c = text[i];
+            int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (digit < 0) {
+                return 0;
+            }
+            lo = lo * 16 + (u64)digit;
+        }
+        if (digits < 8 || lo <= last) {
+            return 0;
+        }
+        last = lo;
+        while (i < n && text[i] != '\n') {
+            i++;
+        }
+        i++;
+    }
+    return 1;
+}
+
+/* /proc/self/maps in pieces is whole rows: a mapping gone from above the
+   reader's place moves nothing, and one new below it is there to read. The
+   addresses are above lx's stack, which a list in order has before them. */
+static void test_proc_maps_goes_on_at_a_row(void) {
+    static char text[8192];
+    char *gone = (char *)sys6(SYS_mmap, 0x540000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *kept = (char *)sys6(SYS_mmap, 0x550000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    i64 fd = sys2(SYS_open, "/proc/self/maps", 0);
+    i64 n = 0;
+    while (n + 7 <= (i64)sizeof(text) && !has(text, n, "540000000-540001000 rw-p 00000000 00:00 0")) {
+        i64 r = sys3(SYS_read, fd, text + n, 7);
+        if (r <= 0) {
+            break;
+        }
+        n += r;
+    }
+    sys2(SYS_munmap, gone, 4096);
+    char *fresh = (char *)sys6(SYS_mmap, 0x560000000, 4096, PROT_RW, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+    check("the maps rows' own mappings",
+          (i64)gone == 0x540000000 && (i64)kept == 0x550000000 && (i64)fresh == 0x560000000, (i64)gone);
+    n = read_pieces(fd, text, n, sizeof(text), 7);
+    check("/proc/self/maps in pieces is whole rows in order", n > 0 && rows_ascend(text, n), n);
+    check("with the one mapped before it was read",
+          has(text, n, "\n550000000-550001000 rw-p 00000000 00:00 0"), n);
+    check("and one mapped since", has(text, n, "\n560000000-560001000 rw-p 00000000 00:00 0"), n);
+    sys1(SYS_close, fd);
+    sys2(SYS_munmap, kept, 4096);
+    sys2(SYS_munmap, fresh, 4096);
+}
+
+/* A thread's children, a byte a read, are those one read gives. */
+static void test_proc_children_in_pieces(void) {
+    char whole[64];
+    char got[64];
+    i64 children[2];
+    int go[2];
+    sys1(SYS_pipe, go);
+    for (int i = 0; i < 2; i++) {
+        children[i] = sys0(SYS_fork);
+        if (children[i] == 0) {
+            sys1(SYS_close, go[1]);
+            sys3(SYS_read, go[0], got, 1);
+            sys1(SYS_exit, 0);
+        }
+    }
+    i64 fd = sys2(SYS_open, "/proc/thread-self/children", 0);
+    i64 n = sys3(SYS_read, fd, whole, sizeof(whole) - 1);
+    whole[n > 0 ? n : 0] = 0;
+    sys3(SYS_lseek, fd, 0, 0);
+    i64 pieces = read_pieces(fd, got, 0, sizeof(got), 1);
+    check("children a byte at a time are those of one read",
+          n >= 4 && pieces == n && has(got, pieces, whole), pieces);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, go[1]);
+    sys1(SYS_close, go[0]);
+    int status;
+    for (int i = 0; i < 2; i++) {
+        sys4(SYS_wait4, children[i], &status, 0, 0);
+    }
+}
+
 static void test_limits(void) {
     u64 lim[2] = {0, 0};
     i64 r = sys2(SYS_getrlimit, 7, lim);
@@ -1203,6 +1357,9 @@ static void test_limits(void) {
     check("prlimit64 stack", r == 0 && lim[0] > 0, r);
     test_proc_limits();
     test_proc_text_ends_once();
+    test_proc_text_is_one_snapshot();
+    test_proc_maps_goes_on_at_a_row();
+    test_proc_children_in_pieces();
     u64 cpus = 0;
     r = sys3(SYS_sched_getaffinity, 0, 8, &cpus);
     check("sched_getaffinity", r == 8 && cpus == 1, r);
