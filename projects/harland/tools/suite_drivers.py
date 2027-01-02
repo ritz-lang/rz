@@ -292,58 +292,71 @@ def _beside_steal(stage: Stage) -> list[str | Measured]:
     return found
 
 
-# l4test's line before `ready beside a long call`'s case begins, the case's
-# first line, with the guest's clock as it was printed, and its last.
-_READY_NEAR = re.compile(rf"^{_OSC}l4: clock beside lock gap .*$", re.M)
-_READY_CLOCK = re.compile(rf"^{_OSC}l4: ready beside a long call from clock (\d+) us\r?$", re.M)
-_READY_GAP = re.compile(rf"^{_OSC}l4: ready beside a long call gap (\d+) us to clock (\d+) us,.*$", re.M)
-READY_LOOK_S = 0.005
+# l4test's line before its first case with a gap the host judges. Each case
+# first prints the guest's clock, and says later when each gap ended on it.
+_GAPS_NEAR = re.compile(rf"^{_OSC}l4: clock beside lock gap .*$", re.M)
+_FROM_CLOCK = re.compile(rf"^{_OSC}l4: [a-z ]+ from clock (\d+) us\r?$", re.M)
+_GAP = re.compile(rf"^{_OSC}l4: (ready beside a long call|alone after the sibling left) "
+                  r"gap (\d+) us to clock (\d+) us,.*$", re.M)
+_LAST_GAP = "alone after the sibling left"
+GAP_LOOK_S = 0.005
 # A wait is counted once it ends and is seen a look later, and the clock's
 # line takes time to come: what the gap's window is widened by, each way.
-READY_SLACK_S = 0.010
+GAP_SLACK_S = 0.010
 
 
-def ready_window(clock_us: int, came: tuple[float, float], gap_us: int, gap_end_us: int) -> tuple[float, float]:
+def gap_window(clock_us: int, came: tuple[float, float], gap_us: int, gap_end_us: int) -> tuple[float, float]:
     """The host seconds a gap of `gap_us` that ended at `gap_end_us` on the
-    guest's clock can have spanned, and READY_SLACK_S each way. The line
+    guest's clock can have spanned, and GAP_SLACK_S each way. The line
     that gave `clock_us` came between the two host seconds of `came`."""
     end = (gap_end_us - clock_us) / 1e6
-    return came[0] + end - gap_us / 1e6 - READY_SLACK_S, came[1] + end + READY_SLACK_S
+    return came[0] + end - gap_us / 1e6 - GAP_SLACK_S, came[1] + end + GAP_SLACK_S
 
 
-def _ready_steal(stage: Stage) -> list[str | Measured]:
-    """The host's steal at l4test's `ready beside a long call` gap, which the
-    guest cannot tell from a wait of its own (suite_checks.py ready_gap).
-    Nothing when the boot's QEMU is unknown, names no vCPU thread or the
-    case's lines were missed: the gap is then judged whole."""
-    if stage.qemu is None or stage.next_match(_READY_NEAR, 0) is None:
+def _gap_windows(text: str, clocks: list[tuple[int, tuple[float, float]]]) -> dict[str, tuple[float, float]]:
+    """The window of each gap in `text`, by its row, each placed by the last
+    of `clocks` (a clock line's us, and when it came) before the gap's end."""
+    windows = {}
+    for m in _GAP.finditer(text):
+        row, gap_us, end_us = m[1], int(m[2]), int(m[3])
+        before = [clock for clock in clocks if clock[0] <= end_us]
+        if before:
+            windows[row] = gap_window(*before[-1], gap_us, end_us)
+    return windows
+
+
+def _threads_steal(stage: Stage) -> list[str | Measured]:
+    """The host's steal at each gap of l4test that the guest cannot tell from
+    a wait of its own (suite_checks.py threads_gaps). Nothing when the
+    boot's QEMU is unknown, names no vCPU thread or a clock's line was there
+    before the first look: the gaps are then judged whole."""
+    if stage.qemu is None or stage.next_match(_GAPS_NEAR, 0) is None:
         return []
     samples: list[tuple[float, dict[str, vcpu_steal.Times]]] = []
-    clock_us = 0
-    came: tuple[float, float] | None = None
+    clocks: list[tuple[int, tuple[float, float]]] = []
     last_look: float | None = None
-    window: tuple[float, float] | None = None
-    while window is None or samples[-1][0] <= window[1]:
+    while True:
         ended = stage.over.is_set()
         look = time.monotonic()
         text = stage.text()
         seen = time.monotonic()
         samples.append((seen, vcpu_steal.vcpu_times(stage.qemu)))
-        if came is None and (m := _READY_CLOCK.search(text)) is not None:
+        for m in list(_FROM_CLOCK.finditer(text))[len(clocks):]:
             if last_look is None:
                 return []
-            clock_us, came = int(m[1]), (last_look, seen)
-        if came is not None and window is None and (m := _READY_GAP.search(text)) is not None:
-            window = ready_window(clock_us, came, int(m[1]), int(m[2]))
-        if ended:
+            clocks.append((int(m[1]), (last_look, seen)))
+        windows = _gap_windows(text, clocks)
+        if ended or (_LAST_GAP in windows and seen > windows[_LAST_GAP][1]):
             break
         last_look = look
-        stage.sleep(READY_LOOK_S)
-    most = vcpu_steal.most_waited(samples, *window) if window is not None else None
-    if window is None or most is None:
-        return []
-    thread, steal_us = most
-    return [Measured(vcpu_steal.ready_line(steal_us, thread, round((window[1] - window[0]) * 1000)))]
+        stage.sleep(GAP_LOOK_S)
+    found: list[str | Measured] = []
+    for row, window in windows.items():
+        most = vcpu_steal.most_waited(samples, *window)
+        if most is not None:
+            thread, steal_us = most
+            found.append(Measured(vcpu_steal.gap_line(row, steal_us, thread, round((window[1] - window[0]) * 1000))))
+    return found
 
 
 # --- suite prismd ----------------------------------------------------------
@@ -484,7 +497,7 @@ DRIVERS: dict[str, Driver] = {
     "lx/disk4": Driver(_beside_steal),
     "lx/faults1": Driver(_beside_steal),
     "lx/faults4": Driver(_beside_steal),
-    "lx/threads": Driver(_ready_steal),
+    "lx/threads": Driver(_threads_steal),
     "prismd/jamz-mp3": Driver(judge=lambda _log, rec: sound_problems(
         rec, AUDIO_FIXTURES / "l3_48k_320.s16", MP3_MAX_DIFF)),
     "prismd/imgview": Driver(_imgview_play),

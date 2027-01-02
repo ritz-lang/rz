@@ -484,8 +484,9 @@ _TERRAFORM_VERSION = [r"Terraform v1\.17\.3", r"on linux_amd64"]
 # waits that end by an IPI to a vCPU that runs beside the caller's: one that
 # takes turns gets none, so there l4test prints those figures unjudged.
 _VCPUS_RUN = {
-    "svm": (r"l4: vcpus run at once", r"waited out [0-2] of 6", r"fails at 3 of 6 or \d+ us", r"limit \d+%"),
-    "vmx": (r"l4: vcpus take turns", r"waited out [0-6] of 6", r"fails at \d+ us", r"no limit"),
+    "svm": (r"l4: vcpus run at once", r"waited out [0-2] of 6, [01] of 3 munmaps",
+            r"fails at 3 of 6, 2 of 3 munmaps or \d+ us", r"limit \d+%"),
+    "vmx": (r"l4: vcpus take turns", r"waited out [0-6] of 6, [0-3] of 3 munmaps", r"fails at \d+ us", r"no limit"),
 }
 
 
@@ -495,28 +496,39 @@ def _backend(name: str | None) -> str:
     return (name or os.environ.get("LX_BACKEND", "svm")).removesuffix("-kvm")
 
 
-_READY_GAP = re.compile(r"l4: ready beside a long call gap (\d+) us to clock \d+ us, .*, limit (\d+) us")
+# The gaps of l4test that the host judges, and whose each is.
+_GAPS = {"ready beside a long call": "the thread ready beside a long call",
+         "alone after the sibling left": "the thread alone after its sibling left"}
+_GAP = re.compile(rf"l4: ({'|'.join(_GAPS)}) gap (\d+) us to clock \d+ us, "
+                  r"(?:(\d+) us from a call's end, )?.*, limit (\d+) us")
+# A gap that ends this near the end of a call that held lxk's kernel lock, as
+# l4test's threads see both, ended with it: the reader waited for the call.
+CALL_END_US = 1000
 
 
-def ready_gap(log: Sequence[str]) -> list[str | Inconclusive]:
-    """l4test's thread left ready beside a long call: a gap of its limit or
-    more is a problem, unless less than that is left without the host's steal
-    at the gap (suite_drivers.py): then INCONCLUSIVE with both numbers. The
-    holder's calls excuse nothing: waiting for one is what the case looks
-    for. A log without the host's line is judged on the whole gap."""
+def threads_gaps(log: Sequence[str]) -> list[str | Inconclusive]:
+    """Each of _GAPS: a gap of its limit or more is a problem, unless less
+    than that is left without the host's steal at the gap (suite_drivers.py):
+    then INCONCLUSIVE with both numbers. The other threads' calls excuse
+    nothing: waiting for one is what the cases look for, so a gap over its
+    limit that ended as one of them did is a problem beside any steal. A gap
+    without the host's line is judged whole."""
     found: list[str | Inconclusive] = []
-    steal = vcpu_steal.read_ready(log)
-    for m in filter(None, map(_READY_GAP.fullmatch, log)):
-        gap, limit = int(m[1]), int(m[2])
+    steals = vcpu_steal.read_gaps(log)
+    for m in filter(None, map(_GAP.fullmatch, log)):
+        what, gap, limit, steal = _GAPS[m[1]], int(m[2]), int(m[4]), steals.get(m[1])
         if gap < limit:
             continue
-        if steal is None:
-            found.append(f"the thread ready beside a long call waited {gap} us, limit {limit} us")
+        if m[3] is not None and int(m[3]) < CALL_END_US:
+            found.append(f"{what} waited {gap} us, until {m[3]} us from the end of a call that holds "
+                         f"the kernel lock, limit {limit} us")
+        elif steal is None:
+            found.append(f"{what} waited {gap} us, limit {limit} us")
         elif gap - steal >= limit:
-            found.append(f"the thread ready beside a long call waited {gap} us, {gap - steal} us of it "
+            found.append(f"{what} waited {gap} us, {gap - steal} us of it "
                          f"not the host's steal, limit {limit} us")
         else:
-            found.append(Inconclusive("the thread ready beside a long call",
+            found.append(Inconclusive(what,
                                       f"waited {gap} us, over {limit} us, but the host kept a vCPU thread "
                                       f"waiting {steal} us then, so the host was too slow to judge it"))
     return found
@@ -525,8 +537,8 @@ def ready_gap(log: Sequence[str]) -> list[str | Inconclusive]:
 def lx_threads(log: list[str], backend: str | None = None) -> list[str | Inconclusive]:
     """Suite lx's threads on `backend`, suite_machine.sh's LX_BACKEND when
     not given: l4test's lines in order, its vCPUs run as that backend runs
-    them. l4test judges its own limits but ready_gap's; a log that names the
-    other way to run them was judged by the wrong ones."""
+    them. l4test judges its own limits but threads_gaps'; a log that names
+    the other way to run them was judged by the wrong ones."""
     vcpus, waited_out, fails, naps = _VCPUS_RUN[_backend(backend)]
     return _lx([
         r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
@@ -540,13 +552,15 @@ def lx_threads(log: list[str], backend: str | None = None) -> list[str | Inconcl
         r"l4: ready beside a long call from clock \d+ us",
         r"l4: ready beside a long call gap \d+ us to clock \d+ us, [1-9]\d* calls up to \d+ us, "
         r"vcpu \d+ then \d+, limit \d+ us",
-        r"l4: alone after the sibling left gap \d+ us, \d+ calls beside up to \d+ us, vcpu \d+, limit \d+ us",
+        r"l4: alone after the sibling left from clock \d+ us",
+        r"l4: alone after the sibling left gap \d+ us to clock \d+ us, \d+ us from a call's end, "
+        r"\d+ calls beside up to \d+ us, vcpu \d+, limit \d+ us",
         r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
         rf"l4: naps beside calls [1-9]\d*, [1-9]\d* without, [1-9]\d* calls, {naps}",
         *(rf"l4: ends beside threads by {how} ok" for how in ("kill", "kill in walks", "exit_group")),
         r"l4: ends beside a sharer of its memory ok",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
-        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"])(log) + ready_gap(log)
+        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"])(log) + threads_gaps(log)
 
 
 CHECKS: dict[str, Check] = {

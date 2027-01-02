@@ -18,7 +18,10 @@ call).
 One gap in a guest thread's run has a line of its own, with the longest wait
 of any one vCPU thread in a window about the gap:
 
-    ready beside a long call steal <us> us of CPU 3/TCG, in the <ms> ms about its gap
+    <row> steal <us> us of CPU 3/TCG, in the <ms> ms about its gap
+
+<row> is how l4test names the gap: `ready beside a long call` or `alone after
+the sibling left`.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ _VCPU = re.compile(r"CPU \d+/\w+")
 # what it waited for a host CPU is a few wake-ups, not the guest's.
 BUSY_SHARE = 0.10
 _LINE = re.compile(r"\[host\] beside (\w+) steal (\d+)% over .*")
-_READY = re.compile(r"\[host\] ready beside a long call steal (\d+) us of .*")
+_GAP = re.compile(r"\[host\] (.+) steal (\d+) us of .*")
 
 
 @dataclass(frozen=True)
@@ -102,11 +105,11 @@ def most_waited(samples: Sequence[tuple[float, Mapping[str, Times]]], start: flo
     return max(waited.items(), key=lambda of: of[1]) if waited else None
 
 
-def ready_line(steal_us: int, thread: str, window_ms: int) -> str:
-    """The steal line of l4test's `ready beside a long call` gap."""
-    return f"ready beside a long call steal {steal_us} us of {thread}, in the {window_ms} ms about its gap"
+def gap_line(row: str, steal_us: int, thread: str, window_ms: int) -> str:
+    """The steal line of the gap l4test names `row`."""
+    return f"{row} steal {steal_us} us of {thread}, in the {window_ms} ms about its gap"
 
 
-def read_ready(log: Iterable[str]) -> int | None:
-    """The us of the host's ready line in a test's log; None without one."""
-    return next((int(m[1]) for m in map(_READY.fullmatch, log) if m), None)
+def read_gaps(log: Iterable[str]) -> dict[str, int]:
+    """The us by row of the host's gap lines in a test's log."""
+    return {m[1]: int(m[2]) for m in map(_GAP.fullmatch, log) if m}

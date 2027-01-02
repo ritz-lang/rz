@@ -27,9 +27,10 @@ loop beside a disk call (`vcpu_steal.py`, from QEMU's threads, which
 more of it is INCONCLUSIVE, not a failure: under TCG a loaded host's turns
 on a vCPU's CPU are too short for the guest's control to see them, but
 long enough to stretch each disk call's trip to the BSP. For `lx/threads` it
-measures the longest wait of one vCPU thread at the gap `ready beside a long
-call` reports: a gap over its limit that is under it without that wait is
-INCONCLUSIVE, and any other fails.
+measures the longest wait of one vCPU thread at the gap of `ready beside a
+long call` and of `alone after the sibling left`: a gap over its limit that
+is under it without that wait is INCONCLUSIVE, and any other fails. So does
+one of `alone`'s that ends as another thread's call does: a wait for it.
 
 ## Session suites
 

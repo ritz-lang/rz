@@ -763,19 +763,24 @@ static int clock_beside_lock_holder(void) {
  * CR3 and return: the thread never waits out the call.
  *
  * The case judges each mprotect and munmap by the reader's longest stall
- * inside it, clipped to it: an op is waited out when that stall is half its
- * length or more, and 3 of the 6 waited out fail the case, as a kick taken
- * under the kernel lock does on every one. One op waited out, as by a slice
- * tick left armed on the reader's vCPU, passes. What is left of each gap
- * outside every op fails at GAP_US. A tick waiting behind an mmap's populate
- * is not judged here: that waits out the populate's own hold of the lock.
- * Where the vCPUs take turns the reader waits out every op, so only what is
- * left outside them is judged. */
+ * inside it, clipped to it: an op is waited out when that stall is two thirds
+ * of its length or more, and 2 of the 3 munmaps waited out, or 3 of the 6 ops,
+ * fail the case. A shootdown taken under the kernel lock stalls the reader for
+ * nearly all of a munmap, though for none of an mprotect, which sends its one
+ * as it ends, and often for none of the last munmap. Busy loops on the host's
+ * CPUs make stalls too, one for each of their turns on the reader's. Those
+ * are often half of an op, so that is no measure of a wait, but never failed
+ * the case in 194 rounds (#7844). One op waited out, as by a slice tick left
+ * armed on the reader's vCPU, passes. What is left of each gap outside every
+ * op fails at GAP_US. A tick waiting behind an mmap's populate is not judged
+ * here: that waits out the populate's own hold of the lock. Where the vCPUs
+ * take turns the reader waits out every op, so only what is left outside them
+ * is judged. */
 enum {
     UNMAP_BYTES = 64 << 20, UNMAPS = 3, PLACE_TRIES = 4,
     /* Each round's mmap, mprotect and munmap. */
     OP_MMAP = 0, OP_MPROTECT = 1, OP_MUNMAP = 2, OP_KINDS = 3,
-    JUDGED_OPS = UNMAPS * 2, WAITED_OUT_FAILS = 3,
+    JUDGED_OPS = UNMAPS * 2, WAITED_OUT_FAILS = 3, UNMAPS_WAITED_OUT_FAILS = 2,
     /* Gaps of 1 ms and more are kept: room for 16 s of nothing else. How many
      * there are says how often the host took the reader's CPU away, most of
      * them inside an mmap: it is no fault of the guest's. */
@@ -843,13 +848,16 @@ static long longest_op_us(int kind, unsigned long long per_us) {
 
 /* Judge the ops and the kept gaps, print the verdict, return the status. */
 static int judge_ring3(int kept, unsigned long long per_us) {
-    int waited_out = 0;
+    int waited_out = 0, unmaps_waited_out = 0;
     for (int i = 0; i < UNMAPS; i++)
         for (int kind = OP_MPROTECT; kind <= OP_MUNMAP; kind++) {
             unsigned long long stall = 0, length = ops[i][kind].to - ops[i][kind].from;
             for (int g = 0; g < kept; g++)
                 if (overlap(gaps[g], ops[i][kind]) > stall) stall = overlap(gaps[g], ops[i][kind]);
-            if (2 * stall >= length) waited_out++;
+            if (3 * stall >= 2 * length) {
+                waited_out++;
+                unmaps_waited_out += kind == OP_MUNMAP;
+            }
             printf("l4: ring 3 beside munmap round %d %s %ld us, stalled %ld us\n", i, op_name[kind],
                    (long)(length / per_us), (long)(stall / per_us));
         }
@@ -869,15 +877,17 @@ static int judge_ring3(int kept, unsigned long long per_us) {
         largest_over = by_kind[most] ? op_name[most] : "no op";
     }
     long left_us = (long)(largest_left / per_us);
-    printf("l4: ring 3 beside munmap waited out %d of %d, largest gap %ld us over %s, mmap up to %ld us, "
-           "mprotect up to %ld us, munmap up to %ld us, largest outside the ops %ld us, vcpus %u and %u, fails at ",
-           waited_out, JUDGED_OPS, (long)(largest / per_us), largest_over, longest_op_us(OP_MMAP, per_us),
-           longest_op_us(OP_MPROTECT, per_us), longest_op_us(OP_MUNMAP, per_us), left_us, reader_cpu,
-           unmapper_cpu);
-    if (!in_turn) printf("%d of %d or ", WAITED_OUT_FAILS, JUDGED_OPS);
+    printf("l4: ring 3 beside munmap waited out %d of %d, %d of %d munmaps, largest gap %ld us over %s, "
+           "mmap up to %ld us, mprotect up to %ld us, munmap up to %ld us, largest outside the ops %ld us, "
+           "vcpus %u and %u, fails at ",
+           waited_out, JUDGED_OPS, unmaps_waited_out, UNMAPS, (long)(largest / per_us), largest_over,
+           longest_op_us(OP_MMAP, per_us), longest_op_us(OP_MPROTECT, per_us), longest_op_us(OP_MUNMAP, per_us),
+           left_us, reader_cpu, unmapper_cpu);
+    if (!in_turn)
+        printf("%d of %d, %d of %d munmaps or ", WAITED_OUT_FAILS, JUDGED_OPS, UNMAPS_WAITED_OUT_FAILS, UNMAPS);
     printf("%d us\n", GAP_US);
     fflush(stdout);
-    if (!in_turn && waited_out >= WAITED_OUT_FAILS) return 65;
+    if (!in_turn && (waited_out >= WAITED_OUT_FAILS || unmaps_waited_out >= UNMAPS_WAITED_OUT_FAILS)) return 65;
     return left_us < GAP_US ? 0 : 66;
 }
 
@@ -928,6 +938,33 @@ static long pinned_longest_us[WORKERS];
 /* The vCPU each holder ran on, by the vCPU it was kept to. */
 static unsigned holder_ran_on[WORKERS];
 
+static long clock_us(const struct timespec *at) {
+    return at->tv_sec * 1000000L + at->tv_nsec / 1000;
+}
+
+/* When the holders' calls ended, on the clock: as many as fit. */
+enum { KEPT_ENDS = 4096 };
+static long call_ends[KEPT_ENDS];
+static int call_ends_used;
+
+static void call_ended(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int at = __atomic_fetch_add(&call_ends_used, 1, __ATOMIC_RELAXED);
+    if (at < KEPT_ENDS) call_ends[at] = clock_us(&now);
+}
+
+/* How far clock `at` is from the nearest end of a holder's call, once the
+ * holders have ended; -1 when they made none. */
+static long from_call_end_us(long at) {
+    long nearest = -1;
+    for (int i = 0; i < call_ends_used && i < KEPT_ENDS; i++) {
+        long off = labs(at - call_ends[i]);
+        if (nearest < 0 || off < nearest) nearest = off;
+    }
+    return nearest;
+}
+
 /* A holder kept to vCPU `arg`. Its value is non-null when every call worked. */
 static void *pinned_holder(void *arg) {
     unsigned cpu = (unsigned)(uintptr_t)arg;
@@ -940,8 +977,10 @@ static void *pinned_holder(void *arg) {
         void *held = mmap(NULL, HELD_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
         if (held == MAP_FAILED) return 0;
         long took = elapsed_us(&from);
+        call_ended();
         if (took > pinned_longest_us[cpu]) pinned_longest_us[cpu] = took;
         if (munmap(held, HELD_BYTES)) return 0;
+        call_ended();
         __atomic_add_fetch(&pinned_calls, 1, __ATOMIC_RELAXED);
     }
     return &pinned_stop;
@@ -959,10 +998,6 @@ static int holder_kept(const char *name, unsigned cpu) {
     if (holder_ran_on[cpu] == cpu) return 1;
     printf("l4: %s: the holder kept to vcpu %u ran on %u\n", name, cpu, holder_ran_on[cpu]);
     return 0;
-}
-
-static long clock_us(const struct timespec *at) {
-    return at->tv_sec * 1000000L + at->tv_nsec / 1000;
 }
 
 /* The longest gap between two clock reads in CLOCK_SPIN_US of reading, and
@@ -1015,7 +1050,9 @@ static int ready_beside_long_call(void) {
  * that keep lxk's kernel lock in long calls between them, then moves the
  * sibling to the last vCPU and spins in ring 3 alone. A slice armed while
  * the two shared the vCPU must not take the reader into lxk once it is
- * alone: there it would wait out a holder's call. */
+ * alone: there it would wait out a holder's call. The host judges the gap,
+ * as `ready beside a long call`'s, but a gap that ends as a holder's call
+ * does was a wait for that call, whatever the host took. */
 static int sibling_landed, sibling_stop, sibling_tid;
 static unsigned reader_home, sibling_ran_on;
 
@@ -1038,6 +1075,11 @@ static int alone_after_sibling_left(void) {
     holders_calling = 0;
     pinned_calls = 0;
     sibling_landed = sibling_stop = sibling_tid = 0;
+    call_ends_used = 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    printf("l4: alone after the sibling left from clock %ld us\n", clock_us(&now));
+    fflush(stdout);
     start(&sib, sibling, &sibling_stop);
     /* The sibling runs here only once this thread gives way. */
     while (!__atomic_load_n(&sibling_landed, __ATOMIC_ACQUIRE)) sched_yield();
@@ -1047,7 +1089,7 @@ static int alone_after_sibling_left(void) {
     CPU_ZERO(&away);
     CPU_SET(away_cpu, &away);
     if (sched_setaffinity(__atomic_load_n(&sibling_tid, __ATOMIC_ACQUIRE), sizeof away, &away)) return 117;
-    long gap = longest_gap().us;
+    struct gap gap = longest_gap();
     __atomic_store_n(&sibling_stop, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(sib, &left) || !left) return 118;
@@ -1065,10 +1107,11 @@ static int alone_after_sibling_left(void) {
         if (pinned_longest_us[cpu] > longest) longest = pinned_longest_us[cpu];
     }
     long limit = gap_limit_us(2, longest);
-    printf("l4: alone after the sibling left gap %ld us, %ld calls beside up to %ld us, vcpu %u, limit %ld us\n",
-           gap, pinned_calls, longest, reader_home, limit);
+    printf("l4: alone after the sibling left gap %ld us to clock %ld us, %ld us from a call's end, "
+           "%ld calls beside up to %ld us, vcpu %u, limit %ld us\n",
+           gap.us, gap.end_us, from_call_end_us(gap.end_us), pinned_calls, longest, reader_home, limit);
     fflush(stdout);
-    return gap < limit ? 0 : 120;
+    return 0;
 }
 
 /* --- calls beside path walks: a walker on one vCPU stats a deep path in a

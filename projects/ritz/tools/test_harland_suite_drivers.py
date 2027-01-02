@@ -241,33 +241,38 @@ def _a_windows_steal_is_the_one_thread_that_waited_most_inside_it():
     assert vcpu_steal.most_waited(samples, 1.11, 1.15) == ("CPU 1/TCG", 25_000)
     assert vcpu_steal.most_waited(samples, 1.17, 1.29) is None
     assert vcpu_steal.most_waited([], 0.0, 9.0) is None
-    line = vcpu_steal.ready_line(25_000, "CPU 1/TCG", 52)
+    line = vcpu_steal.gap_line("ready beside a long call", 25_000, "CPU 1/TCG", 52)
     assert line == "ready beside a long call steal 25000 us of CPU 1/TCG, in the 52 ms about its gap"
-    assert vcpu_steal.read_ready([f"[host] {line}"]) == 25_000
-    assert vcpu_steal.read_ready([line, "l4: done"]) is None, "a line the guest printed is not the host's"
+    assert vcpu_steal.read_gaps([f"[host] {line}"]) == {"ready beside a long call": 25_000}
+    assert vcpu_steal.read_gaps([line, "l4: done"]) == {}, "a line the guest printed is not the host's"
 
 
 def _the_gaps_window_is_its_span_on_the_hosts_clock():
     """The guest's clock is placed by when its `from clock` line came: after
     the last look without it and by the first look with it. The gap's window
-    runs from the earliest to the latest it can have been, and READY_SLACK_S
+    runs from the earliest to the latest it can have been, and GAP_SLACK_S
     more each way."""
-    slack = suite_drivers.READY_SLACK_S
+    slack = suite_drivers.GAP_SLACK_S
     # The line said 2 s, and came between host second 100.000 and 100.005.
-    assert suite_drivers.ready_window(2_000_000, (100.0, 100.005), 30_000, 2_400_000) == pytest.approx(
+    assert suite_drivers.gap_window(2_000_000, (100.0, 100.005), 30_000, 2_400_000) == pytest.approx(
         (100.370 - slack, 100.405 + slack))
 
 
 @pytest.mark.unit
-def test_the_threads_driver_measures_the_steal_at_the_ready_gap(tmp_path, monkeypatch):
-    """The gap ended 0.4 s after the stamped line: a stall of a vCPU thread
-    there is measured, and one half a second away is not."""
+def test_the_threads_driver_measures_the_steal_at_each_gap(tmp_path, monkeypatch):
+    """Each case prints the clock first, and says later when its gap ended: a
+    stall of a vCPU thread at a gap is measured there and at no other. The
+    driver stops at the last case's line, and measures none without a QEMU."""
     clock = [0.0]
     log = tmp_path / "log"
     lines = [(0.0, "l4: clock beside lock gap 9 us, 5 calls held up to 9 us, limit 20000 us\n"),
-             (1.0, "l4: ready beside a long call from clock 7000000 us\n"),
-             (1.6, "l4: ready beside a long call gap 31000 us to clock 7400000 us, 9 calls up to 9 us, "
-                   "vcpu 0 then 1, limit 20000 us\n")]
+             (2.0, "l4: ready beside a long call from clock 8000000 us\n"),
+             (2.6, "l4: ready beside a long call gap 31000 us to clock 8400000 us, 9 calls up to 9 us, "
+                   "vcpu 0 then 1, limit 20000 us\n"),
+             (3.0, "l4: alone after the sibling left from clock 9000000 us\n"),
+             (3.6, "l4: alone after the sibling left gap 31000 us to clock 9400000 us, 7 us from a call's end, "
+                   "9 calls beside up to 9 us, vcpu 1, limit 20000 us\n")]
+    ready, alone = "ready beside a long call", "alone after the sibling left"
 
     class Clocked(suite_drivers.Stage):
         def text(self):
@@ -282,13 +287,14 @@ def test_the_threads_driver_measures_the_steal_at_the_ready_gap(tmp_path, monkey
         clock[0] = 0.0
         monkeypatch.setattr(vcpu_steal, "vcpu_times", lambda _pid: _times(
             CPU0=(0, 30 if clock[0] >= stalled_at else 0)))
-        found = suite_drivers._ready_steal(Clocked(tmp_path, log, 0, qemu))
-        assert [vcpu_steal.read_ready([f"[host] {m.line}"]) for m in found] == want
+        found = suite_drivers._threads_steal(Clocked(tmp_path, log, 0, qemu))
+        assert vcpu_steal.read_gaps([f"[host] {m.line}" for m in found]) == want
 
     assert_rows(measured, [
-        ("a stall at the gap", (1.4, 4242, [30_000])),
-        ("a stall elsewhere", (0.9, 4242, [0])),
-        ("no QEMU to measure", (1.4, None, [])),
+        ("a stall at the ready gap", (2.4, 4242, {ready: 30_000, alone: 0})),
+        ("a stall at the last gap", (3.4, 4242, {ready: 0, alone: 30_000})),
+        ("a stall elsewhere", (1.9, 4242, {ready: 0, alone: 0})),
+        ("no QEMU to measure", (2.4, None, {})),
     ])
 
 
