@@ -1,0 +1,202 @@
+# batch_spread_test: batch work changes CPU, and nothing else does
+# (docs/SMP_SCALE.md section 4.6)
+#
+# A spawn is homed where the fewest processes can run, so children that wait
+# for a byte do not count, and the next one joins them: BATCH_PER_AP for each
+# AP that takes spawns, all homed on one or nearly, and then PINNED
+# interactive ones, on the boot CPU. A byte each starts them all computing. The
+# batch ones must end up on every one of those APs, none with more than a fair
+# share beside one AP that a service keeps to itself, and the interactive ones
+# must still be where they were.
+#
+# `batch_spread_test wait` is such a child.
+#
+# Prints "[batch_spread_test] PASS: N loops from F to M CPUs" and exits 0, or
+# a FAIL line and a code of its own. With fewer than two such APs there is
+# nowhere to go, and it passes.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.cpu { cpu_relax }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, fd_stdin, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+const THIS_PROGRAM: StrView = "/test/batch_spread_test"
+const WAIT: StrView = "wait"
+const BATCH_PER_AP: i64 = 2
+const PINNED: i64 = 2
+# The kernel's MAX_CPUS: a larger count is not a CPU count.
+const MAX_CPUS: i64 = 256
+# A host with fewer CPUs than the guest runs some of them late.
+const DEADLINE_MS: i64 = 20_000
+const POLL_MS: i64 = 10
+
+const EXIT_SETUP: i32 = 2
+const EXIT_UNEVEN: i32 = 3
+const EXIT_PINNED_MOVED: i32 = 4
+
+# The number a /sys file holds. Err(Io) when it is none.
+fn number_in(path: StrView) -> Result<i64, Errno>
+    let text: String = read_file(path)?
+    match text.as_view().trim().parse_i64()
+        Some(n) => Ok(n)
+        None => Err(Errno.Io)
+
+# The number in /sys/<dir>/<n>/<leaf>.
+fn sys_number(dir: StrView, n: i64, leaf: StrView) -> Result<i64, Errno>
+    var path: String = string_new()
+    format_into(@&path, "/sys/{dir}/{n}/{leaf}")
+    number_in(path.as_view())
+
+fn home_of(child: @Child) -> Result<i64, Errno>
+    sys_number("proc", child.pid() as i64, "home")
+
+# How many APs take spawns: started, and not isolated by the boot line.
+fn open_aps() -> Result<i64, Errno>
+    let count: i64 = number_in("/sys/cpu/count")?
+    if count > MAX_CPUS
+        return Err(Errno.Io)
+    var open: i64 = 0
+    for cpu in 1..count
+        if sys_number("cpu", cpu, "started")? != 0 and sys_number("cpu", cpu, "isolated")? == 0
+            open += 1
+    Ok(open)
+
+# Children that compute until they are killed, which the last owner does.
+struct Loops
+    children: Vec<Child>
+
+impl Drop for Loops
+    fn drop(self: @&Loops)
+        for i in 0..self.children.len()
+            self.children[i].stop()
+
+impl Loops
+    fn new() -> Loops
+        Loops { children: vec_new<Child>() }
+
+    # One more, asleep on `gate` when this returns.
+    fn add(self: @&Loops, gate: @Pipe, batch: bool) -> Result<(), Errno>
+        let argv: []StrView = [THIS_PROGRAM, WAIT]
+        var cmd: Command = command(THIS_PROGRAM, @argv)
+        cmd.stdin_from(@gate.read)
+        if batch
+            cmd.batch()
+        let child: Child = cmd.spawn()?
+        let pid: i32 = child.pid()
+        self.children.push(child)
+        until_blocked(pid)
+
+    fn homes(self: @Loops) -> Result<Vec<i64>, Errno>
+        var homes: Vec<i64> = vec_new<i64>()
+        for i in 0..self.children.len()
+            homes.push(home_of(@self.children[i])?)
+        Ok(homes)
+
+fn until_blocked(pid: i32) -> Result<(), Errno>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/state")
+    let start: Instant = Instant.now()
+    while start.elapsed().as_millis() < DEADLINE_MS
+        if read_file(path.as_view())?.as_view().trim().eq("BLOCKED")
+            return Ok(())
+        sleep_ms(1)
+    Err(Errno.TimedOut)
+
+fn count_of(homes: @Vec<i64>, cpu: i64) -> i64
+    var n: i64 = 0
+    for home in homes
+        if home == cpu
+            n += 1
+    n
+
+# How many CPUs `homes` names, and the most processes on one.
+struct Spread
+    cpus: i64
+    most: i64
+
+impl Spread
+    fn of(homes: @Vec<i64>) -> Spread
+        var spread = Spread { cpus: 0, most: 0 }
+        for cpu in 0..MAX_CPUS
+            let n: i64 = count_of(homes, cpu)
+            if n > 0
+                spread.cpus += 1
+            if n > spread.most
+                spread.most = n
+        spread
+
+    # `loops` of them are on each of `aps` CPUs, and no more on one than when
+    # one of the CPUs runs one alone and the others share the rest.
+    fn is_even(self: @Spread, loops: i64, aps: i64) -> bool
+        let others: i64 = aps - 1
+        self.cpus == aps and self.most <= (loops - 1 + others - 1) / others
+
+fn same(a: @Vec<i64>, b: @Vec<i64>) -> bool
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+# An exit code, 0 when the batch loops evened out and no other moved.
+fn run(aps: i64) -> Result<i32, Errno>
+    let gate: Pipe = pipe()?
+    var batch: Loops = Loops.new()
+    var pinned: Loops = Loops.new()
+    let loops: i64 = aps * BATCH_PER_AP
+    for _ in 0..loops
+        batch.add(@gate, true)?
+    for _ in 0..PINNED
+        pinned.add(@gate, false)?
+    let first: Spread = Spread.of(@batch.homes()?)
+    let pinned_homes: Vec<i64> = pinned.homes()?
+    for _ in 0..loops + PINNED
+        gate.write.write_all("g".as_bytes())?
+    var now: Spread = first
+    let start: Instant = Instant.now()
+    while not now.is_even(loops, aps) and start.elapsed().as_millis() < DEADLINE_MS
+        sleep_ms(POLL_MS)
+        now = Spread.of(@batch.homes()?)
+    let took: i64 = start.elapsed().as_millis()
+    if not now.is_even(loops, aps)
+        print("[batch_spread_test] FAIL: {loops} loops on {now.cpus} of {aps} CPUs, ")
+        print("{now.most} on one\n")
+        return Ok(EXIT_UNEVEN)
+    if not same(@pinned.homes()?, @pinned_homes)
+        print("[batch_spread_test] FAIL: an interactive process changed its home\n")
+        return Ok(EXIT_PINNED_MOVED)
+    print("[batch_spread_test] PASS: {loops} loops from {first.cpus} to {aps} CPUs in {took} ms\n")
+    Ok(0)
+
+# The child: wait for the byte that starts it, then compute.
+fn compute() -> i32
+    var byte: [1]u8
+    match fd_stdin().read(@byte)
+        Ok(_) => pass
+        Err(_) => return EXIT_SETUP
+    loop
+        cpu_relax()
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1 and args[1].eq(WAIT)
+        return compute()
+    let aps: i64 = match open_aps()
+        Ok(n) => n
+        Err(e) =>
+            print("[batch_spread_test] FAIL: /sys/cpu: {e.name()}\n")
+            return EXIT_SETUP
+    if aps < 2
+        print("[batch_spread_test] PASS: {aps} CPUs for batch work, nowhere to go\n")
+        return 0
+    match run(aps)
+        Ok(code) => code
+        Err(e) =>
+            print("[batch_spread_test] FAIL: {e.name()}\n")
+            EXIT_SETUP

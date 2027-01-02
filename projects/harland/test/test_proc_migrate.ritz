@@ -1,0 +1,202 @@
+# proc/table.ritz's batch work that changes CPU (docs/SMP_SCALE.md 4.6): which
+# waiting process may go, what a move changes, and what an idle CPU reads to
+# find a busy one.
+
+import ritzlib.option { Option }
+import proc.context { SchedClass }
+import proc.job { g_jobs }
+import proc.runclock { RunStamp }
+import proc.table {
+    BLOCK_WAIT, PROC_BSP_CPU, proc_ask_for_work, proc_at, proc_batch_waiting, proc_batch_waits,
+    proc_block, proc_current_slot, proc_enter_init, proc_home, proc_migrate, proc_new_child,
+    proc_next_movable,
+    proc_on, proc_pick_next, proc_repick_asked, proc_runnable_on, proc_set_at_user, proc_set_class,
+    proc_set_current, proc_set_home, proc_set_on, proc_start, proc_starts_at_user,
+    proc_table_reset, proc_take_repick, proc_wake_pid,
+}
+
+const TSC_HZ: u64 = 1000000000
+const AP: i32 = 1
+const IDLE_AP: i32 = 2
+const NOBODY: i32 = -1
+
+var g_cpu: i32 = 0
+var g_kicks: i32 = 0
+var g_kicked: i32 = -1
+
+pub fn cpu_index() -> i32
+    g_cpu
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    g_kicks += 1
+    g_kicked = cpu
+
+fn boot()
+    g_jobs.reset()
+    proc_table_reset()
+    g_cpu = PROC_BSP_CPU
+    proc_enter_init(0)
+    g_kicks = 0
+    g_kicked = -1
+
+# A child of init that has yet to run its first instruction, homed on `cpu`.
+fn started(class: SchedClass, cpu: i32) -> i32
+    g_cpu = PROC_BSP_CPU
+    let slot: i32 = proc_new_child()
+    proc_set_home(slot, cpu)
+    proc_set_class(slot, class)
+    proc_starts_at_user(slot)
+    proc_start(slot)
+    slot
+
+fn batch(cpu: i32) -> i32
+    started(SchedClass.Batch, cpu)
+
+fn run_on(cpu: i32, slot: i32)
+    g_cpu = cpu
+    proc_set_current(slot)
+
+fn pick() -> i32
+    proc_pick_next(TSC_HZ, RunStamp { tsc: 0, steal_ns: 0 })
+
+fn movable() -> i32
+    proc_next_movable(0).unwrap_or(NOBODY)
+
+[[test]]
+fn test_proc_next_movable_is_batch_work_that_waits_and_not_what_runs() -> i32
+    boot()
+    let runner: i32 = batch(AP)
+    run_on(AP, runner)
+    assert movable() == NOBODY, "the running one stays"
+    let first: i32 = batch(AP)
+    let second: i32 = batch(AP)
+    run_on(AP, runner)
+    assert movable() == first
+    assert proc_next_movable(first + 1).unwrap_or(NOBODY) == second, "the next one after it"
+    assert proc_next_movable(second + 1).is_none(), "and no more"
+    proc_set_at_user(true)
+    assert movable() == first, "nor does one still running on its way out"
+    0
+
+[[test]]
+fn test_proc_next_movable_never_names_an_interactive_process_or_a_service() -> i32
+    boot()
+    let runner: i32 = batch(AP)
+    let _ = started(SchedClass.Interactive, AP)
+    let _ = started(SchedClass.Service, AP)
+    run_on(AP, runner)
+    assert movable() == NOBODY
+    0
+
+# A process preempted in user code may go; one that waits inside a system call
+# may not, though it can run.
+[[test]]
+fn test_proc_next_movable_leaves_a_process_inside_a_system_call() -> i32
+    boot()
+    let worker: i32 = batch(AP)
+    let other: i32 = batch(AP)
+    run_on(AP, worker)
+    proc_block(BLOCK_WAIT, 0)
+    proc_set_current(other)
+    assert proc_wake_pid(proc_at(worker).pid, BLOCK_WAIT), "woken"
+    assert movable() == NOBODY, "it woke inside its call"
+    proc_set_current(worker)
+    proc_set_at_user(true)
+    proc_set_current(other)
+    assert movable() == worker, "switched out on its way to user code"
+    proc_set_current(worker)
+    proc_set_current(other)
+    assert movable() == NOBODY, "running again ended that"
+    0
+
+[[test]]
+fn test_proc_next_movable_leaves_a_process_away_from_home() -> i32
+    boot()
+    let worker: i32 = batch(AP)
+    proc_set_on(worker, PROC_BSP_CPU)
+    g_cpu = PROC_BSP_CPU
+    assert proc_runnable_on(PROC_BSP_CPU) == 2, "here for a forwarded call"
+    assert movable() == NOBODY, "its home waits for it"
+    0
+
+[[test]]
+fn test_proc_migrate_homes_the_process_on_its_new_cpu_and_kicks_it() -> i32
+    boot()
+    let runner: i32 = batch(AP)
+    let moved: i32 = batch(AP)
+    run_on(AP, runner)
+    let _ = proc_take_repick(IDLE_AP)
+    g_kicks = 0
+    proc_migrate(moved, IDLE_AP)
+    assert proc_home(moved) == IDLE_AP
+    assert proc_on(moved) == IDLE_AP
+    assert g_kicks == 1 and g_kicked == IDLE_AP, "its new CPU picks at once"
+    assert proc_take_repick(IDLE_AP), "even if it is busy by now"
+    assert proc_runnable_on(AP) == 1, "its old CPU has the runner alone"
+    assert pick() == runner
+    g_cpu = IDLE_AP
+    assert pick() == moved
+    0
+
+[[test]]
+fn test_proc_pick_says_how_much_batch_work_waits() -> i32
+    boot()
+    let _ = batch(AP)
+    let _ = batch(AP)
+    let _ = batch(AP)
+    assert proc_batch_waiting(AP) == 0, "no pick yet"
+    g_cpu = AP
+    let runner: i32 = pick()
+    assert proc_batch_waiting(AP) == 2, "all but the one it picked"
+    proc_set_current(runner)
+    proc_set_at_user(true)
+    let next: i32 = pick()
+    assert next != runner, "the next one's turn"
+    assert proc_batch_waiting(AP) == 2, "the one it takes the CPU from waits too"
+    proc_set_current(next)
+    proc_migrate(movable(), IDLE_AP)
+    assert proc_batch_waiting(AP) == 1, "a move counts at once"
+    assert proc_batch_waiting(IDLE_AP) == 1, "on both CPUs"
+    proc_migrate(movable(), IDLE_AP)
+    let _ = pick()
+    assert proc_batch_waiting(AP) == 0, "none is left"
+    g_cpu = IDLE_AP
+    let _ = pick()
+    assert proc_batch_waits()[IDLE_AP as i64] == 1, "its new CPU runs one of the two"
+    assert proc_batch_waiting(-1) == 0 and proc_batch_waiting(256) == 0, "no such CPU"
+    0
+
+# Several idle CPUs ask one busy CPU: one kick brings it to its safe point.
+[[test]]
+fn test_proc_ask_for_work_kicks_a_busy_cpu_once() -> i32
+    boot()
+    g_cpu = IDLE_AP
+    let _ = proc_take_repick(AP)
+    proc_ask_for_work(AP)
+    proc_ask_for_work(AP)
+    assert g_kicks == 1 and g_kicked == AP
+    assert proc_repick_asked(AP), "it picks at its next safe point"
+    0
+
+# What sleeps leaves the run queue, and each way to become runnable puts it
+# back.
+[[test]]
+fn test_proc_pick_finds_a_process_again_after_it_slept() -> i32
+    boot()
+    let worker: i32 = batch(AP)
+    run_on(AP, worker)
+    proc_block(BLOCK_WAIT, 0)
+    assert pick() == NOBODY, "asleep"
+    proc_set_current(NOBODY)
+    g_cpu = PROC_BSP_CPU
+    assert proc_wake_pid(proc_at(worker).pid, BLOCK_WAIT), "woken from another CPU"
+    g_cpu = AP
+    assert pick() == worker
+    proc_set_on(worker, PROC_BSP_CPU)
+    assert pick() == NOBODY, "gone for a forwarded call"
+    proc_set_on(worker, AP)
+    assert pick() == worker, "and back"
+    0

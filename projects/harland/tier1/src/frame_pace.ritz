@@ -1,0 +1,105 @@
+# frame_pace: a desktop's frames beside a build (docs/SMP_SCALE.md section
+# 4.6). An interactive process wakes 60 times a second and computes for
+# PAINT_US, as Prism does to paint, and counts how late each frame started.
+#
+# PaceWatch starts it as `selfbuild_check frames` and ends it; frame_loop is
+# what it runs.
+
+import ritzlib.command { Child, Command }
+import ritzlib.cpu { cpu_relax }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, fd_stdin, pipe }
+import ritzlib.fs { read_file }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { wait_readable }
+
+const THIS_PROGRAM: StrView = "/test/selfbuild_check"
+pub const FRAMES_MODE: StrView = "frames"
+const US_PER_MS: i64 = 1_000
+const FRAME_US: i64 = 16_667
+const PAINT_US: i64 = 2_000
+
+# How late frames started, in microseconds.
+pub struct Pace
+    frames: i64
+    total_us: i64
+    slowest_us: i64
+    missed: i64         # started after the next frame's time
+
+impl Pace
+    pub fn new() -> Pace
+        Pace { frames: 0, total_us: 0, slowest_us: 0, missed: 0 }
+
+    pub fn note(self: @&Pace, late_us: i64)
+        self.frames += 1
+        self.total_us += late_us
+        if late_us > self.slowest_us
+            self.slowest_us = late_us
+        if late_us > FRAME_US
+            self.missed += 1
+
+    pub fn mean_us(self: @Pace) -> i64
+        if self.frames == 0 then 0 else self.total_us / self.frames
+
+fn elapsed_us(since: @Instant) -> i64
+    since.elapsed().as_micros()
+
+# How long to wait, in whole milliseconds, for a time `left_us` from now: a
+# wait that ends early would start the frame before its time.
+fn wait_ms(left_us: i64) -> i32
+    if left_us <= 0
+        return 0
+    ((left_us + US_PER_MS - 1) / US_PER_MS) as i32
+
+# Paint frames until standard input has a byte, then print their pace. It
+# waits for a frame's time in a poll of that input, as Prism does.
+pub fn frame_loop() -> Result<(), Errno>
+    var pace: Pace = Pace.new()
+    let start: Instant = Instant.now()
+    var due_us: i64 = FRAME_US
+    while not wait_readable(@fd_stdin(), wait_ms(due_us - elapsed_us(@start)))?
+        let begun_us: i64 = elapsed_us(@start)
+        pace.note(begun_us - due_us)
+        while elapsed_us(@start) < begun_us + PAINT_US
+            cpu_relax()
+        # A frame whose time has passed is dropped, not caught up with.
+        due_us = (elapsed_us(@start) / FRAME_US + 1) * FRAME_US
+    print("[selfbuild] frames {pace.frames} painted, mean {pace.mean_us()} us late, ")
+    print("slowest {pace.slowest_us} us, {pace.missed} missed\n")
+    Ok(())
+
+# The painting process, from its start to its report.
+pub struct PaceWatch
+    child: Child
+    gate: Pipe
+    home: String
+
+impl PaceWatch
+    pub fn start() -> Result<PaceWatch, Errno>
+        let gate: Pipe = pipe()?
+        var cmd: Command = Command.new(THIS_PROGRAM)
+        cmd.arg(FRAMES_MODE)
+        cmd.stdin_from(@gate.read)
+        let child: Child = cmd.spawn()?
+        let home: String = home_of(child.pid())?
+        Ok(PaceWatch { child: child, gate: gate, home: home })
+
+    # End it once it has printed its pace: true when it kept its home CPU and
+    # exited 0.
+    pub fn finish(self: @&PaceWatch) -> Result<bool, Errno>
+        let home: String = home_of(self.child.pid())?
+        self.gate.write.write_all("g".as_bytes())?
+        let code: i32 = self.child.wait()?
+        let first: StrView = self.home.as_view().trim()
+        let last: StrView = home.as_view().trim()
+        print("[selfbuild] frames home {first}, at the end {last}\n")
+        Ok(first.eq(last) and code == 0)
+
+fn home_of(pid: i32) -> Result<String, Errno>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{pid}/home")
+    read_file(path.as_view())

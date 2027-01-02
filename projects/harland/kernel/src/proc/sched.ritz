@@ -42,7 +42,9 @@
 #
 # Per CPU: the counters and `running` are each CPU's own (SMP_USER.md §2
 # inventory), summed for the reports. Each CPU runs the processes on it
-# (proc/table.ritz proc_pick_next: `on == cpu`).
+# (proc/table.ritz proc_pick_next: `on == cpu`). One with nothing to run asks
+# the busiest for batch work, and one with batch work waiting gives it away
+# (sched_share_batch).
 #
 # APs (SMP_USER.md §1, §2): an AP leaves its boot idle loop for
 # its idle context here (sched_ap_enter) and from then on runs the
@@ -71,15 +73,17 @@ import mm.vmm {
 }
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
-import arch.x86_64.cpu_map { MAX_CPUS, cpus_present, cpu_map_mark_cpu_started, cpu_map_isolated }
+import arch.x86_64.cpu_map {
+    MAX_CPUS, cpus_present, cpu_map_mark_cpu_started, cpu_map_started, cpu_map_isolated
+}
 import proc.tick { ap_tick_wanted, shot_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import proc.stretch { stretch_point, stretch_point_due, stretch_switch }
 import proc.switch_point { kernel_switch_points_call }
-import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
+import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep, cpu_is_idle }
 import sync.mbox {
     MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain,
-    mbox_kick_self, mbox_settle_chases
+    mbox_kick_self, mbox_settle_chases, mbox_is_chased
 }
 import arch.x86_64.apic {
     lapic_timer_start, lapic_timer_stop, lapic_tick_advance, lapic_watchdog_expired,
@@ -96,8 +100,12 @@ import proc.table {
     proc_current_slot, proc_pick_next, proc_set_current, proc_wake,
     proc_homed_count, proc_home, proc_set_on, proc_take_repick, proc_repick_asked,
     proc_tick, proc_contended, proc_defer_pick, proc_outranked,
-    proc_run_start, proc_run_stop, proc_share_arm, proc_share_due, proc_share_fired
+    proc_run_start, proc_run_stop, proc_share_arm, proc_share_due, proc_share_fired,
+    proc_set_at_user, proc_starts_at_user, proc_next_movable, proc_migrate, proc_batch_waiting,
+    proc_batch_waits, proc_ask_for_work, proc_services_homed
 }
+import proc.place { place_is_reserved }
+import proc.share_work { Takers, busiest, pick_taker }
 import arch.x86_64.simd { simd_reset_slot }
 import proc.idlepoll { IdlePoll, HOST_BUSY_US }
 import arch.x86_64.steal { run_stamp_now, steal_ns }
@@ -159,6 +167,8 @@ struct SchedCounts
     contended: u64
     # Early tick shots that fired for a wait-set deadline between two ticks.
     deadline_shots: u64
+    # Batch processes this CPU gave to another (sched_share_batch).
+    batch_given: u64
 
 # Each CPU's own, by CPU index; the reports sum
 # them (sched_totals).
@@ -181,7 +191,8 @@ var sched_moves_out: [MAX_CPUS]u64
 # Every CPU's counters, summed (a racy sum: each is its CPU's own).
 fn sched_totals() -> SchedCounts
     var t: SchedCounts = SchedCounts {
-        ticks: 0, switches: 0, cr3_switches: 0, preemptions: 0, contended: 0, deadline_shots: 0
+        ticks: 0, switches: 0, cr3_switches: 0, preemptions: 0, contended: 0, deadline_shots: 0,
+        batch_given: 0
     }
     var c: i32 = 0
     while c < cpus_present()
@@ -191,6 +202,7 @@ fn sched_totals() -> SchedCounts
         t.preemptions = t.preemptions + sched_counts[c].preemptions
         t.contended = t.contended + sched_counts[c].contended
         t.deadline_shots = t.deadline_shots + sched_counts[c].deadline_shots
+        t.batch_given = t.batch_given + sched_counts[c].batch_given
         c = c + 1
     t
 
@@ -285,6 +297,7 @@ fn idle_window_us(cpu: i32) -> u64
 fn idle_take(cpu: i32) -> bool
     if idle_ready(cpu)
         return true
+    sched_ask_for_batch(cpu)
     # Each look runs with IF=0; between looks interrupts are open, so a
     # device interrupt aimed at this CPU is taken within one look.
     let until: u64 = deadline_after_us(idle_window_us(cpu))
@@ -319,6 +332,61 @@ fn idle_ready(cpu: i32) -> bool
         return true
     # After a drain the flag is clear: the loop announces again before it halts.
     mail or vm_runner_step(cpu)
+
+# CPU `cpu` may run batch work that was homed on another. The BSP takes none:
+# batch work leaves it to the desktop (proc/place.ritz).
+fn may_take_batch(cpu: i32) -> bool
+    cpu != PROC_BSP_CPU and cpu_map_started(cpu) != 0 and not cpu_map_isolated(cpu)
+
+# CPU `cpu`, this one, has nothing to run and its idle flag is set: the CPU
+# with the most batch work waiting gives it some at its next safe point
+# (sched_share_batch), and its kick ends the halt.
+fn sched_ask_for_batch(cpu: i32)
+    if not may_take_batch(cpu)
+        return
+    match busiest(proc_batch_waits())
+        Some(busy) => proc_ask_for_work(busy)
+        None => pass
+
+# The CPUs that could take batch work from `giver`, this one.
+struct OtherCpus
+    giver: i32
+
+impl Takers for OtherCpus
+    fn count(self: @OtherCpus) -> i32
+        cpus_present()
+
+    fn may_take(self: @OtherCpus, cpu: i32) -> bool
+        cpu != self.giver and may_take_batch(cpu)
+
+    fn is_idle(self: @OtherCpus, cpu: i32) -> bool
+        cpu_is_idle(cpu)
+
+    fn is_held(self: @OtherCpus, cpu: i32) -> bool
+        place_is_reserved(cpu) or proc_services_homed(cpu) > 0
+
+    fn waiting(self: @OtherCpus, cpu: i32) -> u32
+        proc_batch_waiting(cpu)
+
+# At a safe point of CPU `cpu`, this one: batch processes that wait here for
+# their turn in user code go to the CPUs pick_taker names. Their address
+# spaces are not loaded here: the running process's is. One an edit is chasing
+# stays (move.hold).
+fn sched_share_batch(cpu: i32)
+    let others = OtherCpus { giver: cpu }
+    var from: i32 = 0
+    loop
+        let slot: i32 = match proc_next_movable(from)
+            Some(i) => i
+            None => return
+        from = slot + 1
+        if mbox_is_chased(proc_at(slot).pid)
+            continue
+        let to: i32 = match pick_taker(@others, proc_batch_waiting(cpu))
+            Some(c) => c
+            None => return
+        proc_migrate(slot, to)
+        sched_counts[cpu].batch_given = sched_counts[cpu].batch_given + 1
 
 # On the idle context, after the process in sched_move_slot left this CPU
 # for sched_move_to: this CPU drops its address space, then publishes the
@@ -481,10 +549,13 @@ pub fn sched_user_safe_point()
     disable_interrupts()
     if mbox_has_work(cpu)
         mbox_drain()
+    sched_share_batch(cpu)
     sched_ap_tick_update(cpu)
+    proc_set_at_user(true)
     let next: i32 = sched_pick(cpu)
     if next >= 0 and next != proc_current_slot()
         sched_switch_to(next)
+    proc_set_at_user(false)
     if was
         enable_interrupts()
 
@@ -703,10 +774,13 @@ pub fn sched_tick(from_user: bool)
     if not from_user
         proc_defer_pick()
         return
+    sched_share_batch(cpu)
+    proc_set_at_user(true)
     let next: i32 = proc_pick_next(tsc_hz(), run_stamp_now())
     if next >= 0 and next != proc_current_slot()
         sched_counts[cpu].preemptions = sched_counts[cpu].preemptions + 1
         sched_switch_to(next)
+    proc_set_at_user(false)
 
 # The timer fired early on this CPU for a wait-set deadline or the share
 # shot due between two ticks (apic.ritz lapic_tick_fired): wake whoever is
@@ -783,6 +857,7 @@ pub fn sched_prepare_user(slot: i32, entry: u64, user_rsp: u64, arg0: u64, arg1:
     # The first entry XRSTORs this area: it must be the INIT state, not
     # whatever the slot's previous process left.
     simd_reset_slot(ctx.stack)
+    proc_starts_at_user(slot)
 
 # Where slot's prepared user frame (sched_prepare_user) enters the program:
 # its first instruction, until the first switch to the slot runs it.
@@ -828,3 +903,6 @@ pub fn sched_report()
     klog(" preemptions, ")
     klog_dec(t.contended as i64)
     klog(" contended ticks\n")
+    klog("[sched] ")
+    klog_dec(t.batch_given as i64)
+    klog(" batch processes moved to another CPU\n")

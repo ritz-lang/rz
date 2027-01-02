@@ -37,7 +37,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/proc/<pid>/io_read_bytes` | File | ProcIoReadBytes | file bytes it has read since it started |
 | `/sys/proc/<pid>/io_write_bytes` | File | ProcIoWriteBytes | file bytes it has written since it started |
 | `/sys/proc/<pid>/forwards` | File | ProcForwards | syscalls it made on an AP that were forwarded to the BSP |
-| `/sys/proc/<pid>/home` | File | ProcHome | the index of the CPU it is homed on, set at spawn; its user code runs only there |
+| `/sys/proc/<pid>/home` | File | ProcHome | the index of the CPU it is homed on, set at spawn; its user code runs only there. Batch work's may change |
 | `/sys/proc/<pid>/syscalls` | File | ProcSyscalls | syscalls it has made since it started; flat while it busy-polls |
 | `/sys/proc/<pid>/class` | File | ProcClass | service, interactive or batch: how soon it runs, set at spawn |
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |

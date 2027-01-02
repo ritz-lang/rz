@@ -1,7 +1,7 @@
 # selfbuild_check: the guest builds one [[bin]] of a package, reports its hash
 # and leaves the binary on its disk. projects/harland/tools/
 # test_selfbuild_boot.sh boots the dev-box image with
-# `-- run=/test/selfbuild_check PACKAGE BIN [release] [jobs=N]` and a blank
+# `-- run=/test/selfbuild_check PACKAGE BIN [release] [jobs=N] [frames]` and a blank
 # data disk, reads its lines on COM1, compares the hash with the one the
 # host's build of the same tree makes, and takes the ELF out of the disk's
 # goliath image after power-off (tools/selfbuild_copyout.py).
@@ -17,6 +17,9 @@
 #                     starts them as batch work (SPAWN_BATCH), so none may
 #                     be (on a guest with more than one CPU), and at least
 #                     one must be seen
+#   frames            with that word, an interactive process paints 60
+#                     frames a second while rz runs, and reports how late
+#                     they started; its home may not change (frame_pace.ritz)
 #   elf               the linked PACKAGE/build/<profile>/BIN's size and sha256
 #   SELFBUILD_SHA256  that sha256 again, alone on its line, for the host to
 #                     compare
@@ -36,6 +39,7 @@
 # or every load job exited 0; "[selfbuild] FAIL <why>" and exit 1 otherwise.
 
 import ritzlib.command { Command }
+import ritzlib.errno { Errno }
 import ritzlib.fd { O_WRONLY, O_CREAT, O_TRUNC }
 import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, sync, write_file_bytes }
 import ritzlib.option { Option }
@@ -53,6 +57,7 @@ import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
 import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
 import build_load { run_load }
 import build_target { Profile, Target, target_of_words }
+import frame_pace { FRAMES_MODE, PaceWatch, frame_loop }
 import build_output { Captured, CaptureError, spawn_captured }
 
 # The persistent disk, where the host reads the ELF after power-off.
@@ -89,6 +94,8 @@ enum Failure
     Build(i32)          # rz build's non-zero exit code
     OnBsp(i64)          # how many sampled build steps are homed on the BSP
     NoSteps             # no build step was seen running
+    Frames(Errno)       # the painting process did not start or end
+    FramesMoved         # it changed CPU, or failed
     NoElf(i32)          # the errno reading the linked ELF failed with
     Save(i32)           # the errno writing /var/BIN failed with
     Sync(i32)           # the errno saving /var to the disk failed with
@@ -104,6 +111,8 @@ impl Failure
             Build(code) => print("[selfbuild] FAIL rz build exited {code}\n")
             OnBsp(n) => print("[selfbuild] FAIL {n} build steps homed on the BSP\n")
             NoSteps => print("[selfbuild] FAIL no build step was seen running\n")
+            Frames(e) => print("[selfbuild] FAIL painting frames: {e.name()}\n")
+            FramesMoved => print("[selfbuild] FAIL the painting process moved or failed\n")
             NoElf(errno) =>
                 print("[selfbuild] FAIL cannot read {target.elf().as_view()}: errno {errno}\n")
             Save(errno) =>
@@ -283,6 +292,16 @@ fn build(target: @Target) -> Result<(), Failure>
             rz.output.drain()
             sleep_ms(SAMPLE_MS / DRAINS_PER_SAMPLE)
 
+# The build, with frames painted beside it from start to end.
+fn build_beside_frames(target: @Target) -> Result<(), Failure>
+    var watch: PaceWatch = match PaceWatch.start()
+        Ok(w) => w
+        Err(e) => return Err(Failure.Frames(e))
+    build(target)?
+    match watch.finish()
+        Ok(kept) => if kept then Ok(()) else Err(Failure.FramesMoved)
+        Err(e) => Err(Failure.Frames(e))
+
 # Write `elf` to /var/BIN and save /var to the disk.
 fn save(target: @Target, elf: [u8]) -> Result<(), Failure>
     match write_file_bytes(saved_path(target).as_view(), elf)
@@ -299,7 +318,10 @@ fn run(target: @Target) -> Result<(), Failure>
         Ok(_) => print("[selfbuild] /src is read-only\n")
         Err(why) => return Err(Failure.SrcWritable(why))
     let build_start: i64 = now_nanos()
-    build(target)?
+    if target.frames
+        build_beside_frames(target)?
+    else
+        build(target)?
     print("[selfbuild] build ok in {elapsed_ms(build_start)} ms\n")
     let elf: String = match read_file(target.elf().as_view())
         Ok(bytes) => bytes
@@ -313,7 +335,8 @@ fn run(target: @Target) -> Result<(), Failure>
     Ok(())
 
 fn usage() -> i32
-    print("[selfbuild] FAIL usage: selfbuild_check PACKAGE BIN [release] [jobs=N] | load JOBFILE\n")
+    print("[selfbuild] FAIL usage: selfbuild_check ")
+    print("PACKAGE BIN [release] [jobs=N] [frames] | load JOBFILE\n")
     STATUS_FAIL
 
 # Build PACKAGE's BIN and save it: 0 once the ELF is on the disk, else 1.
@@ -325,6 +348,8 @@ pub fn main(args: Span<StrView>) -> i32
             return STATUS_OK
         print("[selfbuild] FAILED\n")
         return STATUS_FAIL
+    if args.len == 2 and args[1].eq(FRAMES_MODE)
+        return if frame_loop().is_ok() then STATUS_OK else STATUS_FAIL
     let target: Target = match target_of_words(args.slice(1, args.len))
         Some(t) => t
         None => return usage()

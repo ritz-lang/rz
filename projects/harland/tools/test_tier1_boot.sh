@@ -1040,6 +1040,21 @@ spread_ok() {
     return 1
 }
 
+# batch_spread_ok NAME: pass only if indium's /test/batch_spread_test reported
+# PASS (harland docs/SMP_SCALE.md 4.6): batch loops homed together ended up on
+# every AP, and the interactive ones beside them kept their homes.
+batch_spread_ok() {
+    local line
+    line="$(grep -aoE '\[batch_spread_test\] PASS: [0-9]+ loops from [0-9]+ to [0-9]+ CPUs in [0-9]+ ms' "$WORK/$1.log" | head -1)"
+    if [ -n "$line" ]; then
+        echo "PASS ($1): $line"
+        return 0
+    fi
+    grep -a "\[batch_spread_test\]" "$WORK/$1.log" | head -5
+    echo "FAIL ($1): batch_spread_test did not report PASS"
+    return 1
+}
+
 # spawn_storm_ok NAME: pass only if indium's /test/spawn_storm_test reported
 # PASS (harland docs/SMP_USER.md §2): a spawner on every CPU at once started
 # and collected its children with no more than a fixed few of those calls
@@ -1469,6 +1484,7 @@ if [ "$MODE" = kvm ]; then
     persist_home_ok kvm || rc=1
     sys_ok kvm || rc=1
     spread_ok kvm || rc=1
+    batch_spread_ok kvm || rc=1
     spawn_storm_ok kvm || rc=1
     pty_poll_ok kvm || rc=1
     stat_ok kvm || rc=1
@@ -1482,6 +1498,7 @@ if [ "$MODE" = kvm ]; then
     persist_home_ok kvm-reboot rebooted || rc=1
     sys_ok kvm-reboot || rc=1
     spread_ok kvm-reboot || rc=1
+    batch_spread_ok kvm-reboot || rc=1
     spawn_storm_ok kvm-reboot || rc=1
     wall_clock kvm-reboot || rc=1
     stat_ok kvm-reboot || rc=1
@@ -1507,6 +1524,7 @@ if [ "$BOOT_NATIVE" = 1 ]; then
     persist_home_ok native || rc=1
     sys_ok native || rc=1
     spread_ok native || rc=1
+    batch_spread_ok native || rc=1
     spawn_storm_ok native || rc=1
     pty_poll_ok native || rc=1
     boot_tests_passed native || rc=1
@@ -1571,6 +1589,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     persist_home_ok grub || rc=1
     sys_ok grub || rc=1
     spread_ok grub || rc=1
+    batch_spread_ok grub || rc=1
     spawn_storm_ok grub || rc=1
     boot_tests_passed grub || rc=1
     entropy_source_ok grub || rc=1
@@ -1610,6 +1629,7 @@ if [ "$BOOT_GRUB" = 1 ]; then
     persist_home_ok grub-reboot rebooted || rc=1
     sys_ok grub-reboot || rc=1
     spread_ok grub-reboot || rc=1
+    batch_spread_ok grub-reboot || rc=1
     spawn_storm_ok grub-reboot || rc=1
     saved_subtree grub-reboot || rc=1
     pool_clean grub-reboot || rc=1

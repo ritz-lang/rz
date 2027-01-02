@@ -445,18 +445,63 @@ lock. Its file data moves to memory objects
 
 ### 4.6 Per-CPU run queues, work stealing and migration
 
-Pinning (SMP_USER.md decision 1) becomes a preference:
+Pinning (SMP_USER.md decision 1) is a preference for batch work and a rule for
+the rest: a batch process may change its home, an interactive one or a service
+(Prism, netd) never does.
 
-- Each CPU has its own run queue with the classes of #7037 (interactive,
-  normal, batch).
-- An idle CPU steals batch work from the busiest queue. A batch process
-  migrates by changing its home; with per-process SIMD state (#5617) and
-  no per-CPU kernel state in a parked process, that costs one atomic and a
-  cold cache.
-- Interactive and pinned processes (netd, Prism) never migrate without
-  being asked.
-- Spawn placement stays least-loaded (#5941) but counts queued batch work,
-  not only process count.
+- **A run queue per CPU** (`kernel/src/proc/runq.ritz`): one bit per process
+  slot, a superset of the processes that can run there. A slot is added after
+  its state word and `on` say it can run on that CPU and before the kick for
+  it. The pick reads the queue instead of the table, with the classes, job
+  shares and patience it had, and takes out a slot it finds not runnable:
+  remove, look again, put it back if it became runnable meanwhile.
+- **Only the CPU a process is on moves it**, at a safe point
+  (`sched_user_safe_point`) or a tick over user code, so no claim is raced
+  for. An idle CPU announces itself idle, then asks the CPU with the most
+  batch work waiting for some (`proc_ask_for_work`): a pick request and its
+  kick. Nobody takes from another CPU's queue.
+- **What may move** is a batch process that waits at home on its way to user
+  code (`ExecContext.at_user`) or has not run yet. One preempted or woken
+  inside a system call stays until it next returns to user code, since that
+  code may hold what is its CPU's. So does one an edit of its rows is chasing.
+- **Where it goes** (`proc/share_work.ritz pick_taker`): to the lowest idle
+  CPU, one a service holds only when no other is idle. With none idle, to the
+  CPU where the fewest batch processes wait, if two fewer wait there than
+  here. Never the BSP, which batch work leaves to the desktop, nor an isolated
+  CPU.
+- **The move** is a store of the new home, then of `on`, then the other CPU's
+  queue bit and its kick. SIMD state is the process's own and PCID marks are per
+  CPU, so nothing else follows it but a cold cache.
+- **Spawn placement** stays least-loaded. Its count, the runnable processes
+  homed on a CPU, has every queued batch process in it.
+
+A batch process's home is a hint to anyone but the CPU it is on:
+`/sys/proc/<pid>/home` may change between two reads.
+
+Measured on a 96-CPU host, 16 guest CPUs, `rz build -j 16` of ritz1 with an
+interactive process painting 60 frames a second on CPU 0
+(`FRAMES=1 tools/test_selfbuild_boot.sh`):
+
+| | Build, mean (range) | Idlest-busiest AP | Frames late, mean | Slowest frame | Missed |
+|---|---|---|---|---|---|
+| Pinned | 8.17 s (7.76-8.49) | 4%-64% | 957-1052 us | 20.6 ms | 6 of 5,373 |
+| Shared | 7.83 s (7.68-7.96) | 30%-51% | 969-1050 us | 20.6 ms | 4 of 5,151 |
+
+11 boots of each, in turn; the AP column is the mean over the boots. Frame pace is
+the same: the painting process stays on CPU 0, and no batch work joins it
+there. A frame counts as late from its time, and its wait is a poll in whole
+milliseconds, so up to 1 ms of each mean is rounding.
+
+Without the frames, the two kernels booted in turn, mean build time:
+
+| Guest CPUs | Pinned | Shared | Boots of each |
+|---|---|---|---|
+| 16 | 7.24 s | 6.98 s | 5 |
+| 8 | 9.19 s | 9.14 s | 5 |
+| 4 | 17.11 s | 17.06 s | 4 |
+
+Sharing helps where there are about as many CPUs as jobs and some run dry.
+With more jobs than CPUs every CPU has work anyway, and it costs nothing.
 
 ### 4.7 Bounded non-preemptible work
 
@@ -608,7 +653,7 @@ not 16 times one. The other three figures are judged on it.
 | 3 | Process lifecycle off the BSP (4.3) | spawn, exit and wait storms of a build |
 | 4 | General wait rule (4.4); ST8 rule 3 off the boot CPU | storage rounds, cap grants |
 | 5 | Storage sharding (4.5), RAM tree epochs | open, metadata and commit queues |
-| 6 | Run queues and stealing (4.6) | idle APs beside busy ones |
+| 6 (built) | Run queues and stealing (4.6) | idle APs beside busy ones |
 | 7 | Bounded work (4.7) | latency spikes (Prism's frame pace) |
 | 8 | Threads, later (4.8) | |
 

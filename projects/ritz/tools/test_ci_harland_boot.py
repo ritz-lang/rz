@@ -281,6 +281,10 @@ SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem,
 # indium's spread_test: six busy loops homed over every started CPU, each
 # killed where it ran (harland docs/SMP_USER.md §5).
 SPREAD_OK = r"[test] spread_test ... [spread_test] PASS: 6 loops on 4 CPUs\nPASS (exit=0)\n"
+# indium's batch_spread_test: batch loops homed together ended up on every AP
+# (harland docs/SMP_SCALE.md 4.6).
+BATCH_SPREAD_OK = (r"[test] batch_spread_test ... [batch_spread_test] PASS: 6 loops from 1 to 3 CPUs"
+                   r" in 20 ms\nPASS (exit=0)\n")
 # indium's spawn_storm_test: a spawner on every CPU at once, its children's
 # lives kept off the BSP (harland docs/SMP_USER.md §2).
 SPAWN_STORM_OK = (r"[test] spawn_storm_test ... [spawn_storm_test] PASS: 4 spawners, 400 children each"
@@ -399,7 +403,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + BATCH_SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -695,7 +699,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK
+              + GUARDS_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + BATCH_SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -1550,6 +1554,7 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
 WRONG_LINES = (
     # Its PASS line is missing: the boot names the test.
     ("spread_test", SPREAD_OK, "", "spread_test did not report PASS"),  # loops reached every started CPU
+    ("batch_spread_test", BATCH_SPREAD_OK, "", "batch_spread_test did not report PASS"),  # batch work moved to idle CPUs
     ("spawn_storm_test", SPAWN_STORM_OK, "", "spawn_storm_test did not report PASS"),  # spawns stayed off the BSP
     ("pty_poll_test", PTY_POLL_OK, "", "pty_poll_test did not report PASS"),  # pty B's poller slept on its home
     ("deep_stack_child", DEEP_STACK_OK, "",  # 6 MiB of stack, faulted in as used

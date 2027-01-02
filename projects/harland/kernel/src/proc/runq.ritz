@@ -1,0 +1,55 @@
+# runq: one CPU's run queue, as the set of process table slots that may run
+# there. proc/table.ritz keeps one for each CPU and reads a slot's class and
+# state from the slot itself.
+#
+# The set may hold a slot that cannot run any more, and never lacks one that
+# can. Whoever makes a slot runnable on a CPU publishes that first, then adds
+# it. Only the queue's own CPU takes slots out: it removes one it found unable
+# to run, looks at it again, and adds it back if it can run now. Both are
+# locked operations, so a slot made runnable around the removal is seen by the
+# second look or added after it (queue.add, queue.remove and queue.recheck in
+# test/test_smp_proto.ritz).
+
+import ritzlib.option { Option }
+
+# The slots a queue has room for, one for each of the table's.
+pub const RUN_QUEUE_SLOTS: i32 = 512
+const WORD_BITS: i32 = 64
+const QUEUE_WORDS: i32 = RUN_QUEUE_SLOTS / WORD_BITS
+
+pub struct RunQueue
+    words: [QUEUE_WORDS]u64     # bit s % 64 of word s / 64 is slot s; atomic only
+
+fn is_slot(slot: i32) -> bool
+    0 <= slot < RUN_QUEUE_SLOTS
+
+fn bit_of(slot: i32) -> u64
+    1 << (slot % WORD_BITS) as u64
+
+impl RunQueue
+    # Slot `slot` may run here. A slot outside the table changes nothing.
+    pub fn add(self: @&RunQueue, slot: i32)
+        if is_slot(slot)
+            atomic_fetch_or(@self.words[slot / WORD_BITS], bit_of(slot))
+
+    # Slot `slot` was found unable to run here.
+    pub fn remove(self: @&RunQueue, slot: i32)
+        if is_slot(slot)
+            atomic_fetch_and(@self.words[slot / WORD_BITS], ~bit_of(slot))
+
+    pub fn clear(self: @&RunQueue)
+        for w in 0..QUEUE_WORDS
+            atomic_store(@self.words[w], 0)
+
+    # The lowest slot in the queue from `from` (at least 0) up to `end`, which
+    # is left out; None when there is none.
+    pub fn first_from(self: @RunQueue, from: i32, end: i32) -> Option<i32>
+        let stop: i32 = if end < RUN_QUEUE_SLOTS then end else RUN_QUEUE_SLOTS
+        var at: i32 = if from < 0 then 0 else from
+        while at < stop
+            let ahead: u64 = atomic_load(@self.words[at / WORD_BITS]) >> (at % WORD_BITS) as u64
+            if ahead != 0
+                let slot: i32 = at + ahead.ctz() as i32
+                return if slot < stop then Some(slot) else None
+            at = (at / WORD_BITS + 1) * WORD_BITS
+        None

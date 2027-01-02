@@ -70,7 +70,8 @@
 # Pinning (SMP_USER.md §1, §5): every process has a home, the
 # CPU its user code runs on, and `on`, the CPU it is on right now: its home,
 # or the BSP while a forwarded syscall runs there (§2). A CPU picks only the
-# processes on it. A child is on the CPU that makes it, and the kernel
+# processes on it, from its run queue. A batch process may get another home
+# (proc_migrate), no other does. A child is on the CPU that makes it, and the kernel
 # chooses its home at spawn (proc_set_home, before proc_start): a user
 # spawn's least-loaded CPU (proc/place.ritz), or a pinned service's AP.
 # `on` is an atomic word: the CPU a process leaves publishes the move with
@@ -89,6 +90,7 @@ import proc.context { ExecContext, SchedClass }
 import proc.pid { PidSource }
 import proc.pidmap { PidMap }
 import proc.runclock { RunClock, RunStamp }
+import proc.runq { RUN_QUEUE_SLOTS, RunQueue }
 import proc.job { AtLimit, JobAccount, MAX_JOBS, g_jobs }
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 
@@ -304,6 +306,13 @@ enum WakePath
     Kick
     Wait
 
+# The slots that may run on each CPU: a slot is added once its state word and
+# `on` say it can run there, and before its CPU is kicked for it.
+var run_queues: [MAX_CPUS]RunQueue
+# The batch processes each CPU had waiting that another could take, as of its
+# last pick (atomic words): the CPU writes its own, an idle one reads all.
+var batch_waiting: [MAX_CPUS]u32
+
 # The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
 # stride share. A job is charged the TSC cycles its processes ran, less those
 # the hypervisor took the CPU away for, times SHARE_SCALE over its weight, at
@@ -435,6 +444,7 @@ fn wake_word(i: i32, w: u64) -> bool
     if atomic_cmpxchg(@proc_ctx(i).word, w, word_make(word_gen(w), PROC_RUNNING)) != w
         return false
     let cpu: i32 = proc_on(i)
+    run_queues[cpu].add(i)
     share_arrival(cpu)
     let lent: bool = proc_ctx(i).class == SchedClass.Service and cpu == cpu_index()
     if lent
@@ -560,6 +570,8 @@ pub fn proc_table_reset()
         proc_wake_paths_by_cpu[c] = WakePaths { switch: 0, kick: 0, wait: 0 }
         share_due[c] = 0
         atomic_store(@share_arrived[c], 0)
+        run_queues[c].clear()
+        atomic_store(@batch_waiting[c], 0)
         c = c + 1
     for k in 0..SHARE_SLOTS
         share_charged[k] = 0
@@ -620,19 +632,17 @@ pub fn proc_live_count() -> i32
 pub fn proc_runnable_homed(cpu: i32, skip: i32) -> i32
     var n: i32 = 0
     for i in 0..proc_slots_end()
-        if i != skip and proc_state(i) == PROC_RUNNING and proc_ctx(i).home == cpu
+        if i != skip and proc_state(i) == PROC_RUNNING and proc_home(i) == cpu
             n = n + 1
     n
 
 # Processes that can run now on CPU `cpu` (RUNNING and on it), of either
 # class, its current one included: what its vCPUs (vm/svm.ritz) give way to.
 pub fn proc_runnable_on(cpu: i32) -> i32
+    var ready: Ready = Ready.on(cpu, 0)
     var n: i32 = 0
-    var i: i32 = 0
-    while i < proc_slots_end()
-        if slot_runnable_on(i, cpu)
-            n = n + 1
-        i = i + 1
+    while ready.next().is_some()
+        n += 1
     n
 
 # Live processes (new, running or blocked: not free, not zombie) homed on
@@ -641,7 +651,7 @@ pub fn proc_homed_count(cpu: i32) -> i32
     var n: i32 = 0
     var i: i32 = 0
     while i < proc_slots_end()
-        if is_slot_used(i) and proc_ctx(i).home == cpu and proc_state(i) != PROC_ZOMBIE
+        if is_slot_used(i) and proc_home(i) == cpu and proc_state(i) != PROC_ZOMBIE
             n = n + 1
         i = i + 1
     n
@@ -653,13 +663,13 @@ pub fn proc_services_homed(cpu: i32) -> i32
     for i in 0..proc_slots_end()
         let st: u8 = proc_state(i)
         let live: bool = st != PROC_FREE and st != PROC_ZOMBIE
-        if live and proc_ctx(i).home == cpu and proc_ctx(i).class == SchedClass.Service
+        if live and proc_home(i) == cpu and proc_ctx(i).class == SchedClass.Service
             n += 1
     n
 
 # Slot `slot`'s home CPU.
 pub fn proc_home(slot: i32) -> i32
-    proc_ctx(slot).home
+    atomic_load(@proc_ctx(slot).home)
 
 # The CPU slot `slot` is on now (an atomic read: another CPU publishes it).
 pub fn proc_on(slot: i32) -> i32
@@ -669,6 +679,7 @@ pub fn proc_on(slot: i32) -> i32
 # move (proc/sched.ritz sched_move), once it is off its stack and space.
 pub fn proc_set_on(slot: i32, cpu: i32)
     atomic_store(@proc_ctx(slot).on, cpu as u32)
+    run_queues[cpu].add(slot)
     share_arrival(cpu)
 
 # A process became runnable on CPU `cpu`: its next safe point aims the share
@@ -679,11 +690,12 @@ fn share_arrival(cpu: i32)
 
 # Place NEW slot `slot` on CPU `cpu`, before proc_start: the kernel's
 # placement (SMP_USER.md §5, syscall/runtime/process.ritz
-# process_spawn_program_on). A started process never changes home: refused.
+# process_spawn_program_on). Refused for a started process, whose home only
+# proc_migrate changes.
 pub fn proc_set_home(slot: i32, cpu: i32)
     if proc_state(slot) != PROC_NEW
         return
-    proc_ctx(slot).home = cpu
+    atomic_store(@proc_ctx(slot).home, cpu)
     atomic_store(@proc_ctx(slot).on, cpu as u32)
 
 # Slot `i` may hold a process: false for a free one.
@@ -776,6 +788,7 @@ pub fn proc_enter_init(pml4: u64) -> i32
         proc_clear(slot)
         return Errno.Again as i32
     publish(slot, PROC_RUNNING)
+    run_queues[PROC_BSP_CPU].add(slot)
     proc_set_current(slot)
     0
 
@@ -809,7 +822,7 @@ pub fn proc_new_child() -> i32
     c.share = parent.share
     c.cwd = parent.cwd
     c.ctx.class = parent.ctx.class.of_child()
-    c.ctx.home = cpu_index()
+    atomic_store(@c.ctx.home, cpu_index())
     atomic_store(@c.ctx.on, cpu_index() as u32)
     if proc_by_pid.insert(c.pid, slot).is_err()
         proc_clear(slot)
@@ -854,6 +867,7 @@ fn start_locked(slot: i32) -> Option<i32>
     # Every field is written: the store publishes them (TSO keeps them
     # before it).
     set_state(slot, PROC_RUNNING)
+    run_queues[home].add(slot)
     Some(home)
 
 # A process started on CPU `home`, if one did. Another CPU is kicked even
@@ -1349,6 +1363,43 @@ pub fn proc_slot_of(pid: u64) -> Option<i32>
     let slot: i32 = proc_by_pid.slot_of(pid)?
     if proc_at(slot).pid == pid and proc_is_present(slot) then Some(slot) else None
 
+# The slots that can run on CPU `cpu`, this one, each once: its run queue
+# from a slot on, wrapping.
+struct Ready
+    cpu: i32
+    start: i32
+    at: i32             # the next slot to look at
+    wrapped: bool       # past the last slot: `start` ends the scan
+
+impl Ready
+    fn on(cpu: i32, start: i32) -> Ready
+        Ready { cpu: cpu, start: start, at: start, wrapped: false }
+
+    fn next(self: @&Ready) -> Option<i32>
+        loop
+            let end: i32 = if self.wrapped then self.start else RUN_QUEUE_SLOTS
+            match run_queues[self.cpu].first_from(self.at, end)
+                Some(i) =>
+                    self.at = i + 1
+                    if is_ready(self.cpu, i)
+                        return Some(i)
+                None =>
+                    if self.wrapped
+                        return None
+                    self.wrapped = true
+                    self.at = 0
+
+# Queued slot `i` can run on CPU `cpu`, this one. One that cannot leaves the
+# queue, unless it became runnable meanwhile (proc/runq.ritz).
+fn is_ready(cpu: i32, i: i32) -> bool
+    if slot_runnable_on(i, cpu)
+        return true
+    run_queues[cpu].remove(i)
+    if not slot_runnable_on(i, cpu)
+        return false
+    run_queues[cpu].add(i)
+    true
+
 # The first runnable slot of each class on one CPU, after the slot it last
 # switched to, wrapping, that one last (so it keeps running when nothing else
 # in its class can). -1 for none.
@@ -1356,21 +1407,21 @@ struct Runnable
     service: i32
     interactive: i32
     batch: i32
+    movable: i32        # how many of them proc_next_movable could name
     cpu: i32
 
 impl Runnable
     fn on(cpu: i32) -> Runnable
-        var found = Runnable { service: -1, interactive: -1, batch: -1, cpu: cpu }
-        let end: i32 = proc_slots_end()
-        let after: i32 = proc_last_by_cpu[cpu]
-        let start: i32 = if after < end then after else 0
-        for n in 0..end
-            let i: i32 = (start + n) % end
-            if is_slot_used(i) and slot_runnable_on(i, cpu)
-                found.note(i)
-        found
+        var found = Runnable { service: -1, interactive: -1, batch: -1, movable: 0, cpu: cpu }
+        var ready: Ready = Ready.on(cpu, proc_last_by_cpu[cpu])
+        loop
+            match ready.next()
+                Some(i) => found.note(i)
+                None => return found
 
     fn note(self: @&Runnable, i: i32)
+        if is_movable(i, self.cpu)
+            self.movable += 1
         match proc_ctx(i).class
             Service => self.service = self.sooner(self.service, i)
             Interactive => self.interactive = self.sooner(self.interactive, i)
@@ -1520,10 +1571,12 @@ fn share_crossing(cpu: i32, me: i32) -> Option<u64>
     let mine: u64 = Share.of(cpu, me).charged
     let job: i64 = share_job(me)
     var rival: Option<u64> = None
-    for i in 0..proc_slots_end()
-        if i == me or not is_slot_used(i) or proc_ctx(i).class != proc_ctx(me).class
-            continue
-        if not slot_runnable_on(i, cpu) or share_job(i) == job
+    var ready: Ready = Ready.on(cpu, 0)
+    loop
+        let i: i32 = match ready.next()
+            Some(slot) => slot
+            None => break
+        if i == me or proc_ctx(i).class != proc_ctx(me).class or share_job(i) == job
             continue
         let theirs: u64 = Share.of(cpu, i).charged
         rival = match rival
@@ -1599,7 +1652,14 @@ pub fn proc_pick_next(hz: u64, now: RunStamp) -> i32
     var ready: Runnable = Runnable.on(cpu)
     while ready.any() and announce_best(cpu, ready.best())
         ready = Runnable.on(cpu)
-    let turn: i32 = ready.choose(cpu)
+    let next: i32 = named_or(cpu, ready.choose(cpu))
+    let taken: i32 = if next >= 0 and is_movable(next, cpu) then 1 else 0
+    note_waiting(cpu, (ready.movable - taken) as u32)
+    next
+
+# The slot proc_next_by_cpu names, when it can run on `cpu` and is of the
+# class of `turn`, the slot whose turn it is; else `turn`.
+fn named_or(cpu: i32, turn: i32) -> i32
     let named: i32 = proc_next_by_cpu[cpu] - 1
     if named < 0 or turn < 0
         return turn
@@ -1611,6 +1671,72 @@ pub fn proc_pick_next(hz: u64, now: RunStamp) -> i32
         return turn
     proc_next_by_cpu[cpu] = 0
     named
+
+# ----------------------------------------------------------------------------
+# Batch work that changes CPU (docs/SMP_SCALE.md section 4.6). Only the CPU a
+# process is on moves it, at a safe point: nothing else runs, moves or edits it
+# meanwhile, so the move is its new home and its new `on`.
+
+# Slot `i`, runnable on `cpu`, this CPU, could run on another: batch work at
+# home, waiting to go on in user code. One that waits inside a system call
+# stays, since that code may hold what is this CPU's.
+fn is_movable(i: i32, cpu: i32) -> bool
+    let ctx: @ExecContext = proc_ctx(i)
+    ctx.class == SchedClass.Batch and ctx.at_user and proc_home(i) == cpu
+
+# The running process is about to be switched out on its way to user code, or
+# (false) was not after all. The switch that runs it again ends it too.
+pub fn proc_set_at_user(at_user: bool)
+    let me: i32 = cur()
+    if me >= 0
+        proc_ctx(me).at_user = at_user
+
+# NEW slot `slot` starts in user code: it has no kernel work open.
+pub fn proc_starts_at_user(slot: i32)
+    proc_ctx(slot).at_user = true
+
+# The first slot from `from` whose process waits on this CPU and could run on
+# another.
+pub fn proc_next_movable(from: i32) -> Option<i32>
+    let cpu: i32 = cpu_index()
+    let me: i32 = cur()
+    var at: i32 = from
+    loop
+        let i: i32 = run_queues[cpu].first_from(at, RUN_QUEUE_SLOTS)?
+        if i != me and is_ready(cpu, i) and is_movable(i, cpu)
+            return Some(i)
+        at = i + 1
+
+# Slot `slot`, which proc_next_movable named, is homed on CPU `to` from now
+# on, and may run there before this returns. Both CPUs' counts of waiting work
+# change with it: the other's first, since its next pick counts afresh.
+pub fn proc_migrate(slot: i32, to: i32)
+    let cpu: i32 = cpu_index()
+    atomic_fetch_add(@batch_waiting[to], 1)
+    let mine: u32 = proc_batch_waiting(cpu)
+    note_waiting(cpu, if mine > 0 then mine - 1 else 0)
+    atomic_store(@proc_ctx(slot).home, to)
+    proc_set_on(slot, to)
+    announce_start(Some(to))
+
+fn note_waiting(cpu: i32, n: u32)
+    if atomic_load(@batch_waiting[cpu]) != n
+        atomic_store(@batch_waiting[cpu], n)
+
+# The batch processes that wait on CPU `cpu` and another could take, as of its
+# last pick; 0 for a CPU outside the table.
+pub fn proc_batch_waiting(cpu: i32) -> u32
+    if 0 <= cpu < MAX_CPUS then atomic_load(@batch_waiting[cpu]) else 0
+
+# The same counts of every CPU, by index: atomic words.
+pub fn proc_batch_waits() -> [u32]
+    @batch_waiting
+
+# This CPU is idle and has said so: CPU `busy` looks for work to give it at its
+# next safe point, soon.
+pub fn proc_ask_for_work(busy: i32)
+    if not proc_repick_asked(busy)
+        ask_repick(busy)
 
 # When the running process is a service that sleeps, the process that lent it
 # this CPU is the next to run.
@@ -1684,13 +1810,14 @@ pub fn proc_outranked() -> bool
     Runnable.on(cpu_index()).best().rank() < proc_ctx(me).class.rank()
 
 fn runnable_in_class(cpu: i32, class: SchedClass) -> i32
+    var ready: Ready = Ready.on(cpu, 0)
     var n: i32 = 0
-    for i in 0..proc_slots_end()
-        if not is_slot_used(i) or proc_ctx(i).class != class
-            continue
-        if slot_runnable_on(i, cpu)
-            n += 1
-    n
+    loop
+        match ready.next()
+            Some(i) =>
+                if proc_ctx(i).class == class
+                    n += 1
+            None => return n
 
 # Slot `slot` is now this CPU's running process (the scheduler has switched
 # to it), or -1: the CPU is on its idle context.
@@ -1699,6 +1826,7 @@ pub fn proc_set_current(slot: i32)
     proc_cur_by_cpu[cpu] = slot + 1
     if slot >= 0
         proc_last_by_cpu[cpu] = (slot + 1) % MAX_PROCS
+        proc_ctx(slot).at_user = false
         atomic_store(@proc_ctx(slot).last_cpu, cpu as u32)
         if is_slot_used(slot)
             share_picked(cpu, slot)

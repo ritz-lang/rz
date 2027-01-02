@@ -91,6 +91,12 @@
 #   notify.wake; if the woken one's is better, store the CPU's repick word,
 #   fence, kick.
 #
+# - A CPU's run queue (proc/runq.ritz): queue.add (`lock or` the slot's bit,
+#   after notify.wake and before notify.kick), queue.look (load the bit, then
+#   the slot's state), and for a slot that cannot run queue.remove (`lock and`
+#   the bit off), queue.recheck (load the state again) and queue.add if it can
+#   run now. One slot, so its bit is a word and both are an `xchg`.
+
 # Each case takes a mutation selector, and the mutation tests assert that
 # the checker turns red on the broken protocol: a model that passed
 # everything would prove nothing.
@@ -254,6 +260,9 @@ enum Mut
     StiBeforeRecheck        # (f) `sti` before idle.recheck, then a plain `hlt`
     NoKickFence             # post.kick without kick.fence
     PickAnnounceStore      # plain store for pick.announce
+    QueueNoRecheck         # no queue.recheck after queue.remove
+    QueueRemoveStore       # plain store for queue.remove
+    QueueAddFirst          # queue.add before notify.wake
     NoCoalesce              # a post per move, no move.claim
     ClearAfterPick          # wake.clear after the pick instead of before it
     KeepOwnerRequests       # a wait answers flushes only and keeps the rest for after it
@@ -419,6 +428,50 @@ fn idle_prog(m: Mut)
     patch(has_proc, here())
     patch(has_msg, here())
     o_store("idle.recheck", at(PC_IDLE), imm(0))
+
+# An idle loop that looks for work in its run queue, whose one slot is the
+# LATCH word here and whose process is PSTATE. It ends when it finds the
+# process. Scratch: r1.
+fn queue_prog(m: Mut)
+    let top: i64 = o_flag(K.Cli, "idle.announce")
+    o_xchg("idle.announce", 1, at(PC_IDLE), imm(1))
+    o_load("queue.look", 1, at(LATCH))
+    let empty: i64 = o_beq("queue.look", 1, imm(0), 0)
+    o_load("queue.look", 1, at(PSTATE))
+    let found: i64 = o_beq("queue.look", 1, imm(RUNNING), 0)
+    if m == Mut.QueueRemoveStore
+        o_store("queue.remove", at(LATCH), imm(0))
+    else
+        o_xchg("queue.remove", 1, at(LATCH), imm(0))
+    var missed: i64 = -1
+    var runnable: i64 = -1
+    if m != Mut.QueueNoRecheck
+        o_load("queue.recheck", 1, at(PSTATE))
+        missed = o_bne("queue.recheck", 1, imm(RUNNING), 0)
+        o_xchg("queue.add", 1, at(LATCH), imm(1))
+        runnable = o_jmp("queue.recheck", 0)
+    patch(empty, here())
+    if missed >= 0
+        patch(missed, here())
+    o_flag(K.StiHlt, "idle.sleep")
+    o_store("idle.sleep", at(PC_IDLE), imm(0))
+    o_jmp("idle.sleep", top)
+    patch(found, here())
+    if runnable >= 0
+        patch(runnable, here())
+    o_store("idle.recheck", at(PC_IDLE), imm(0))
+
+# notify.wake on process PSTATE, queue.add on CPU 0's queue, notify.kick.
+fn queue_wake_prog(m: Mut)
+    if m == Mut.QueueAddFirst
+        o_xchg("queue.add", 1, at(LATCH), imm(1))
+    o_cas("notify.wake", 1, at(PSTATE), imm(BLOCKED), imm(RUNNING))
+    if m != Mut.QueueAddFirst
+        o_xchg("queue.add", 1, at(LATCH), imm(1))
+    o_load("notify.kick", 2, at(PC_IDLE))
+    let busy: i64 = o_bne("notify.kick", 2, imm(1), 0)
+    o_kick("notify.kick", 0)
+    patch(busy, here())
 
 # A pick that chooses a lesser class, on the CPU being written: it ends when the
 # better process PSTATE runs. PC_IDLE is 1 here while its wake may preempt, and the
@@ -1630,6 +1683,18 @@ fn case_idle_waker(m: Mut) -> Run
     wake_prog(m)
     check()
 
+# CPU 0 idles with its process BLOCKED and still in its run queue; CPU 1 makes
+# the process RUNNING, adds it to the queue and kicks.
+fn case_queue_waker(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, BLOCKED)
+    put(@g_init, LATCH, 1)
+    on_cpu(0)
+    queue_prog(m)
+    on_cpu(1)
+    queue_wake_prog(m)
+    check()
+
 # A CPU that picks batch work while its interactive process is BLOCKED;
 # CPU 1 makes that process RUNNING and kicks.
 fn case_pick_waker(m: Mut) -> Run
@@ -1985,6 +2050,11 @@ fn test_cpu_running_a_lesser_class_is_kicked_for_a_waker() -> i32
     0
 
 [[test]]
+fn test_run_queue_loses_no_process_woken_as_it_is_removed() -> i32
+    assert holds(case_queue_waker(Mut.Clean))
+    0
+
+[[test]]
 fn test_idle_cpu_wakes_for_a_post() -> i32
     if not holds(case_idle_producer(Mut.Clean))
         return 1
@@ -2153,6 +2223,16 @@ fn test_mut_idle_announce_store_is_caught() -> i32
 fn test_mut_pick_announce_store_is_caught() -> i32
     assert red(case_pick_waker(Mut.PickAnnounceStore), Verdict.Stuck)
     assert red(case_pick_waker(Mut.NoKick), Verdict.Stuck), "no kick"
+    0
+
+# Each leaves the process RUNNING and out of its CPU's queue: no second look
+# after the removal, a removal the second look can pass in the store buffer,
+# and a waker that adds the slot before it can run.
+[[test]]
+fn test_mut_run_queue_removal_is_caught() -> i32
+    assert red(case_queue_waker(Mut.QueueNoRecheck), Verdict.Stuck), "no recheck"
+    assert red(case_queue_waker(Mut.QueueRemoveStore), Verdict.Stuck), "a plain store"
+    assert red(case_queue_waker(Mut.QueueAddFirst), Verdict.Stuck), "added too soon"
     0
 
 # (b) Plain load + store for notify.bump is NOT a lost wake: notify.wake's

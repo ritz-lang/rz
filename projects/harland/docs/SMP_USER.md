@@ -23,7 +23,7 @@
 
 ### 1. First step: pinning, not per-CPU run queues
 
-**Decision: pinning.** Every process has a home CPU (`Proc.home`, a `cpu_map` index). A CPU runs only processes whose home it is. There is no load balancing and no migration: a forwarded syscall (§2) carries the process to the BSP in kernel mode and back, but its user code runs only on its home. The kernel alone chooses a process's home, at spawn (§5): a user spawn goes to the least-loaded started CPU, a pinned service to its AP. There is no user affinity syscall yet.
+**Decision: pinning.** Every process has a home CPU (`Proc.home`, a `cpu_map` index). A CPU runs only processes whose home it is. Interactive processes and services keep that home for life; batch work may be given another (SMP_SCALE.md section 4.6, built after this decision). A forwarded syscall (§2) carries the process to the BSP in kernel mode and back, but its user code runs only on its home. The kernel alone chooses a process's home, at spawn (§5): a user spawn goes to the least-loaded started CPU, a pinned service to its AP. There is no user affinity syscall yet.
 
 What each option needs:
 
@@ -39,9 +39,7 @@ What each option needs:
 | Migration | none | moving a blocked or runnable process between CPUs. That means FPU state that follows it (missing today), TLB/PCID state of the old CPU, and a home, and with it the owner of the process's rows (§2), that changes under a concurrent wake |
 | Tick | only on a CPU with two or more homed processes | on every CPU that has work |
 
-Everything pinning needs, run queues need too. Run queues add three things with their own correctness problems: a placement policy, a balancer and migration. So pinning is a strict subset, and the first step. The way out is additive. `home` stays a pinned process's CPU, and a later "floating" class (`home = ANY`) is what a balancer moves. The netd use case never wants to float.
-
-With `MAX_PROCS = 8` the table is small enough that "per-CPU queue" is a filtered scan of the one table, so pinning needs no new data structure.
+Everything pinning needs, run queues need too. Run queues add three things with their own correctness problems: a placement policy, a balancer and migration. So pinning is a strict subset, and the first step. The way out is additive, and is built (SMP_SCALE.md section 4.6): a run queue per CPU, and batch work whose home its CPU may change. `home` stays a pinned process's CPU: netd never wants to float.
 
 ### 2. Kernel concurrency: per-CPU ownership and cross-CPU messages
 
@@ -65,6 +63,8 @@ These are the globals an AP-resident process reaches through its syscalls, IRQs 
 | | `syscall/runtime/job.ritz`: which jobs exist and their state | spawn into a group, exit, reap, the job calls | none (leaf lock `jobs_lock`; the job counters are atomic). A home key held for a job is the BSP's |
 | | `mm/vmm.ritz` the free PCIDs, `cap/table.ritz` and `fs/syscall.ritz` which tables are taken | spawn, exit | none (leaf locks `pcid_lock`, `cap_tables_lock`, `fs_procs_lock`) |
 | Process table, per-process part | a slot's saved context, kernel stack, `fs_procs[pid]`, its cap table, its PML4 | that process's syscalls and faults | the CPU the process is **on**: its home, or the BSP during a forwarded syscall (below) |
+| Run queues | `proc/table.ritz run_queues`, a bit per slot and CPU (`proc/runq.ritz`) | every wake, start and move adds; the CPU's own pick removes | none: locked bit operations, added after the state word and `on` are published (SMP_SCALE.md section 4.6) |
+| Waiting batch work | `proc/table.ritz batch_waiting`, a count per CPU | the CPU's own pick, a CPU that gives it work, an idle CPU's look | none: an atomic word, and a hint: the next pick counts afresh |
 | Process state | the slot's state word | every wake, block and switch | none: an atomic word with fixed transitions (§4) |
 | Current slot, idle context | `proc_cur`, `fs_current`, and the new idle context | every switch | each CPU its own (`percpu.ritz`) |
 | Scheduler | `proc/sched.ritz` counters and `sched_running` | every switch, every tick | each CPU its own |
@@ -455,9 +455,10 @@ The other direction (an AP-side event waking a BSP process: netd notifying an ap
 - **Sleep/wake:** a sleeper (the eventcount ShmWait) and a notifier, then two notifiers. Every final state where the notifier finished must have the sleeper RUNNING, or sitting in `hlt` with a kick pending.
 - **CPU idle:** the idle handshake against a waker and a mailbox producer.
 - **Lesser-class pick:** a CPU that picks a process against a waker of one of a better class.
+- **Run queue:** a CPU whose pick takes a blocked process out of its queue against a waker that puts it back. No final state has a runnable process missing from its queue and no kick on the way.
 - **Mailbox:** two producers and the consumer on a 2-slot ring, so the ring wraps. No message is lost or duplicated, each body is read whole, and order is FIFO per producer.
 - **The wait rule** (`case_wait`, SMP_SCALE.md 4.4): two CPUs waiting on each other, three in a ring, three each waiting on both others, and one waiter with the others only serving. Each posts its requests, then waits in the rule's loop, and each handler takes a leaf lock for its edit. Every final state must have each wait over and no request unanswered or still set aside. A `cpu_pause` spin is fair, so the model writes it as a pause until the mailbox holds something, and a deadlock is a final state with a CPU still waiting. `case_levels` mixes the levels: a flush wait against an edit wait, a ring of both, and the BSP's `CALL` against edit and flush waits all finish. Two CPUs that `CALL` each other deadlock, which is why only the BSP sends `CALL`.
-- **Mutation-checked.** Each break must turn its own case red: a plain store instead of `xchg` for any announce; the producer storing `seq` before the body; the consumer freeing the slot before it copies the body; the waker not reading `pc_idle` (no kick); `sti` placed before the re-check. For the wait rule: an edit wait that sets edits aside (sound for one waiter and for mutual flushes, red for mutual edits and for the BSP's `CALL` against an edit wait), one that answers nothing, a lock held across the wait, and a handler that waits.
+- **Mutation-checked.** Each break must turn its own case red: a plain store instead of `xchg` for any announce; the producer storing `seq` before the body; the consumer freeing the slot before it copies the body; the waker not reading `pc_idle` (no kick); `sti` placed before the re-check. For the run queue: no second look after the removal, a removal that is a plain store, and an add before the state word is published. For the wait rule: an edit wait that sets edits aside (sound for one waiter and for mutual flushes, red for mutual edits and for the BSP's `CALL` against an edit wait), one that answers nothing, a lock held across the wait, and a handler that waits.
 
 The model checks the protocol, not the compiled kernel. The boot tests (§6) exercise the real code.
 
@@ -470,7 +471,7 @@ The model checks the protocol, not the compiled kernel. The boot tests (§6) exe
 
 #### User spawns: the least-loaded CPU (AGAST #5941)
 
-Every process a user spawns (`spawn`, `spawn_args`, `spawn_bg`, `spawn_io`) is homed at spawn, and stays there: placement only, no migration and no balancer.
+Every process a user spawns (`spawn`, `spawn_args`, `spawn_bg`, `spawn_io`) is homed at spawn. It stays there unless it is batch work, which its CPU may give to an idle or less busy AP (SMP_SCALE.md section 4.6).
 
 - **The policy** is `proc/place.ritz place_pick`, a pure function of one snapshot per CPU (`CpuLoad`: started, runnable, reserved, isolated, services), host-tested in `test/test_place.ritz`. It picks the started CPU with the fewest RUNNING processes homed on it. A tie goes to the lowest index, so with nothing else running a process stays on the BSP, where its syscalls are not forwarded: an interactive shell's commands cost what they did before. A reserved CPU (netd's) wins only when its count is strictly below every other started CPU's.
 - **The snapshot** is `syscall/runtime/process.ritz spawn_home`, on the CPU the spawn runs on. It counts `proc_runnable_homed(cpu, skip)` for each started CPU. The BSP is always started, whatever `cpu_map_started` says about it. A blocking spawn (`spawn`, `spawn_args`) leaves the caller out (`skip`): it sleeps until the child exits, so its CPU is the child's.
@@ -510,6 +511,8 @@ Every process a user spawns (`spawn`, `spawn_args`, `spawn_bg`, `spawn_io`) is h
 | `test/test_place.ritz` (host) | `./rz test harland` (#5941) | `place_pick`: the BSP on a tie, the least-loaded started CPU, a CPU that did not start skipped, netd's CPU only when every other carries more, and six loops on four CPUs (netd's among them) reaching all four. The process model (`ritz0/tests/test_harland_process_model.py`) holds the kicks: a start homed elsewhere kicks that CPU and leaves one `proc_repick`, and a kill of a process running elsewhere kicks its CPU. Mutation: drop the kill's kick, and that claim fails |
 | `[spawn_storm_test] PASS: N spawners, C children each in T ms, F forwards` | init's Tier-1 suite, `/test/spawn_storm_test` | A spawner per started CPU (16 at most), all at once, each running `/bin/true` C times and collecting it. The forwarded counts of Exit, the spawns and the waits (`/sys/syscall/<nr>/forwarded`) grow by at most 8 per spawner, whatever C is, and `/sys/proc` lists as many processes as before. Mutation: send every exit to the BSP, and F is at least the children the APs ran |
 | `[spread_test] PASS: N+2 loops on N CPUs` | init's Tier-1 suite, `/test/spread_test` (#5941) | Two more `/test/spin` loops than there are CPUs, through `spawn_io`, each homed at spawn. `/sys/proc/<pid>/cpu` (the APIC ID it last ran on) must cover every started CPU's APIC ID within 20 s. Then each is killed where it runs and collected with 137. `proc_ctl_test`'s kill of a running `/test/spin` now lands on an AP too |
+| `[batch_spread_test] PASS: L loops from F to M CPUs in T ms` | init's Tier-1 suite, `/test/batch_spread_test` (SMP_SCALE.md section 4.6) | Two batch loops per AP that takes spawns, homed together while they wait for a byte, then started at once. Within 20 s `/sys/proc/<pid>/home` must name every such AP, none with more than a fair share, and two interactive loops beside them must keep their home. Mutation: drop `sched_share_batch`, and all stay on one |
+| `test/test_runq.ritz`, `test_share_work.ritz`, `test_proc_migrate.ritz` (host) | `./rz test harland` | the queue's scan, who takes batch work, and which processes may move |
 | netd on an AP, its CPU index in the log, an echo answered while the BSP is busy | `tools/test_msix_boot.sh` vtd and e1000e boots (-smp 4), `\harland\netd-busy` (#4877) | `[net-ring1] /bin/netd pid P on cpu 3`, the MSI-X aimed there, `[netd] polling on cpu 3`. Then the `netd-busy` window: the BSP spins with interrupts off for 3 s and `net_latency_wire.py` gets all 10 timed echoes back. Mutations: leave the MSI-X on the BSP, or leave the BSP without an idle context for the return home (netd then stays on the BSP after its first forwarded call), and every echo is lost |
 
 "Two user processes in syscalls at once on two CPUs" now means real concurrency: the AP's `SYS_LOCAL` calls run while the BSP runs its own syscalls, and the forwarded calls prove the BSP serializes what it owns. #4192's `[smp] syscall stacks OK` line still proves raw concurrent SYSCALL entry on distinct stacks.

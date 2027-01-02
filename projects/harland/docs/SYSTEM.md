@@ -149,9 +149,10 @@ Only ring 3 is preempted. The kernel is never preempted, and a syscall leaves th
 by blocking.
 
 - **CPUs:** up to 256 (`MAX_CPUS`). A process is placed at spawn on the least-loaded CPU
-  and never migrates ([`K/proc/place.ritz`](../kernel/src/proc/place.ritz)).
-  There are no per-CPU run queues; each CPU scans the shared table for its
-  own processes.
+  ([`K/proc/place.ritz`](../kernel/src/proc/place.ritz)) and picked from that
+  CPU's run queue ([`K/proc/runq.ritz`](../kernel/src/proc/runq.ritz)). Waiting
+  batch work moves to an idle or less busy AP; interactive processes and
+  services never migrate ([SMP_SCALE.md](SMP_SCALE.md) section 4.6).
 - **Syscalls on an AP:** those not marked local are forwarded to the BSP
   ([`K/syscall/dispatch.ritz`](../kernel/src/syscall/dispatch.ritz)).
 - **Design:** [`SMP_USER.md`](SMP_USER.md).

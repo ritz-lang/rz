@@ -79,6 +79,10 @@
 #        SMP=N           the guest's CPUs (default 4); the guest's rz runs
 #                        as many build steps at once unless JOBS is set
 #        JOBS=N          rz's -j on the guest (default: the guest's CPUs)
+#        FRAMES=1        an interactive process paints 60 frames a second
+#                        beside the build: a `[selfbuild] frames` line says
+#                        how late they started, and one that changed CPU is
+#                        a FAIL
 #        GUEST_MEM=M     the guest's memory (default 2G)
 #        PEAK_BUDGET_MIB=N  the most the boot may use at once (default 640)
 #        REFERENCE=0     no host reference build and no hash check: a
@@ -125,6 +129,8 @@ esac
 GUEST_PROFILE=""
 [ "$PROFILE" = release ] && GUEST_PROFILE=" release"
 GUEST_JOBS="${JOBS:+ jobs=$JOBS}"
+GUEST_FRAMES=""
+[ "${FRAMES:-0}" = 1 ] && GUEST_FRAMES=" frames"
 
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
@@ -218,7 +224,7 @@ if [ -n "$LOAD" ]; then
     printf '%s\n' "-- run=/test/selfbuild_check load /etc/load_jobs" > "$WORK/cmdline"
     LOAD_FILES=(--file "$LOAD:/etc/load_jobs")
 else
-    printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE$GUEST_JOBS" > "$WORK/cmdline"
+    printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE$GUEST_JOBS$GUEST_FRAMES" > "$WORK/cmdline"
 fi
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     "${LOAD_FILES[@]}" \
