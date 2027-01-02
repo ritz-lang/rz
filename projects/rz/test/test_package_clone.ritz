@@ -1,0 +1,170 @@
+# test_package_clone.ritz - the facts `rz package` reads of a clone on
+# Indium. The guest asks deckard; here git answers the same commands, in a
+# repository each test makes.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, mkdir_all, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import src.build_proc { which }
+import src.package_clone { CloneError, clone_facts }
+import src.package_git { GitError }
+import src.package_record { SourceFile, TreeFacts }
+
+const TOOLCHAIN: StrView = "0123456789abcdef"
+const COMMIT_HEX_LEN: i64 = 40
+const MAIN_PATH: StrView = "src/main.ritz"
+const MAIN_TEXT: StrView = "fn main() -> i32\n    0\n"
+# Past what a pipe holds, so a reply takes several reads.
+const LARGE_PATH: StrView = "large.txt"
+const LARGE_LINES: i64 = 20000
+
+[[test_helper]]
+fn git_path() -> String
+    match which("git")
+        Some(path) => path
+        None =>
+            assert false, "git is on PATH"
+            string_new()
+
+# `git -C root args`, which must exit 0.
+[[test_helper]]
+fn git(root: StrView, args: Span<StrView>)
+    let env: []StrView = [
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com",
+        "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com",
+    ]
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for arg in args
+        full.push(arg)
+    let program: String = git_path()
+    let ran: Result<Captured, Errno> = exec_capture(program.as_view(), @full, @env, "")
+    match ran
+        Ok(c) => assert c.status.exit_code == 0, "git exits 0"
+        Err(_) => assert false, "git starts"
+
+[[test_helper]]
+fn put(root: StrView, name: StrView, text: StrView)
+    assert write_file(path_join(root, name).as_view(), text).is_ok(), "the file writes"
+
+fn large_text() -> String
+    var out: String = string_new()
+    for i in 0..LARGE_LINES
+        format_into(@&out, "line {i}\n")
+    out
+
+# A repository of two commits holding MAIN_PATH and LARGE_PATH.
+[[test_helper]]
+fn clone_of_two(suffix: StrView) -> String
+    let root: String = sandbox_path("pkgclone", suffix)
+    discard_tree(root.as_view())
+    assert mkdir_all(path_join(root.as_view(), "src").as_view()).is_ok(), "the sandbox is made"
+    let init: []StrView = ["init", "-q", "-b", "main"]
+    git(root.as_view(), @init)
+    let add: []StrView = ["add", "-A"]
+    let commit: []StrView = ["commit", "-q", "-m", "a commit"]
+    put(root.as_view(), MAIN_PATH, MAIN_TEXT)
+    git(root.as_view(), @add)
+    git(root.as_view(), @commit)
+    let large: String = large_text()
+    put(root.as_view(), LARGE_PATH, large.as_view())
+    git(root.as_view(), @add)
+    git(root.as_view(), @commit)
+    root
+
+fn input(path: StrView, text: StrView) -> SourceFile
+    SourceFile { path: string_from(path), digest: sha256_digest(text.as_bytes()) }
+
+# The facts of the clone at `root` of a build whose inputs are `inputs`.
+fn facts(root: StrView, inputs: @Vec<SourceFile>) -> Result<TreeFacts, CloneError>
+    clone_facts(git_path().as_view(), root, inputs, TOOLCHAIN)
+
+# Whether the clone at `root` calls a build of `inputs` dirty.
+[[test_helper]]
+fn is_dirty(root: StrView, inputs: @Vec<SourceFile>) -> bool
+    match facts(root, inputs)
+        Ok(read) => read.dirty
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the clone's facts are read"
+            false
+
+[[test]]
+fn test_clone_facts_are_heads_when_every_input_is_committed() -> i32
+    let root: String = clone_of_two("clean")
+    let large: String = large_text()
+    var inputs: Vec<SourceFile> = vec_new<SourceFile>()
+    inputs.push(input(LARGE_PATH, large.as_view()))
+    inputs.push(input(MAIN_PATH, MAIN_TEXT))
+    let read: Result<TreeFacts, CloneError> = facts(root.as_view(), @inputs)
+    discard_tree(root.as_view())
+    match read
+        Ok(f) =>
+            assert f.commit.len() == COMMIT_HEX_LEN, "HEAD's full commit id"
+            assert f.count == 2, "the first-parent commits"
+            assert not f.dirty, "what was built is what HEAD holds"
+            assert f.toolchain.eq(TOOLCHAIN), "the image's toolchain"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the clone's facts are read"
+    0
+
+[[test]]
+fn test_clone_facts_are_dirty_when_an_input_is_not_heads() -> i32
+    let root: String = clone_of_two("dirty")
+    var edited: Vec<SourceFile> = vec_new<SourceFile>()
+    edited.push(input(MAIN_PATH, "fn main() -> i32\n    1\n"))
+    var untracked: Vec<SourceFile> = vec_new<SourceFile>()
+    untracked.push(input(MAIN_PATH, MAIN_TEXT))
+    untracked.push(input("src/new.ritz", "# new\n"))
+    let is_edited: bool = is_dirty(root.as_view(), @edited)
+    let has_untracked: bool = is_dirty(root.as_view(), @untracked)
+    discard_tree(root.as_view())
+    assert is_edited, "an input with other bytes"
+    assert has_untracked, "an input HEAD does not hold"
+    0
+
+[[test]]
+fn test_clone_facts_refuse_a_shallow_clone() -> i32
+    let root: String = clone_of_two("shallow")
+    var url: String = string_from("file://")
+    url.push_str(root.as_view())
+    let clone: []StrView = ["clone", "-q", "--depth", "1", url.as_view(), "thin"]
+    git(root.as_view(), @clone)
+    let none: Vec<SourceFile> = vec_new<SourceFile>()
+    let thin: String = path_join(root.as_view(), "thin")
+    let read: Result<TreeFacts, CloneError> = facts(thin.as_view(), @none)
+    discard_tree(root.as_view())
+    match read
+        Ok(_) => assert false, "its commits can't be counted"
+        Err(e) =>
+            let refused: bool = match @e
+                Shallow => true
+                _ => false
+            assert refused, "named as shallow"
+            assert e.describe().as_view().contains("fetch --unshallow"), "and what to do about it"
+    0
+
+[[test]]
+fn test_clone_facts_say_why_a_repository_has_none() -> i32
+    let root: String = sandbox_path("pkgclone", "empty")
+    discard_tree(root.as_view())
+    assert mkdir_all(root.as_view()).is_ok(), "the sandbox is made"
+    let init: []StrView = ["init", "-q", "-b", "main"]
+    git(root.as_view(), @init)
+    let none: Vec<SourceFile> = vec_new<SourceFile>()
+    let read: Result<TreeFacts, CloneError> = facts(root.as_view(), @none)
+    discard_tree(root.as_view())
+    match read
+        Ok(_) => assert false, "a repository with no commit"
+        Err(e) => assert e.describe().as_view().contains("rev-list"), "the command that failed"
+    0

@@ -331,6 +331,21 @@ named by --leg:
   gone       the system is the clone the uninstall staged, with no hailcat
              (GONE), and the launcher lists neither app (UNLISTED).
 
+`develop` is one of three boots of the same root and storage disks, named by
+--leg, with a clone of the monorepo in the home:
+
+  edit       `rz package --describe` names the clone's commit, unedited
+             (CLONE). Buddhafinger changes rzsh's version (EDIT); `rz build`
+             builds it (BUILD), and the build says the new version while the
+             path's rzsh says the old one (VERIFY). `rz install rzsh` is
+             approved (INSTALL), and the path's rzsh is the new one at once
+             (LIVE). deckard commits and pushes the edit (PUSH).
+  installed  the login's shell is the new one (BOOTED). `update rollback` is
+             approved (ROLLBACK), and changes nothing until the next boot
+             (KEPT).
+  restored   the login's shell is the image's again (RESTORED), and the clone
+             still holds the edit (HOME).
+
 `trust` boots to the first prompt, then trusts a developer's root through the
 trusted prompt: STRANGER, TRUST and, across a reboot, BOOT, OTHER and LOCAL.
 
@@ -1889,6 +1904,7 @@ _TEXT_KEYS = {
     ".": "dot",
     "/": "slash",
     "?": "shift-slash",
+    "%": "shift-5",
     ";": "semicolon",
     ",": "comma",
     "=": "equal",
@@ -2138,6 +2154,15 @@ def _blank_rgb(width: int, height: int, colour: tuple[int, int, int]) -> bytearr
 # --------------------------------------------------------------------------
 
 
+def _selftest_develop() -> bool:
+    got = rzsh_versions('    return "rzsh - Ritz Shell v0.1 (linux)"\n    return "rzsh - Ritz Shell v0.1 (harland)"\n')
+    want = RzshVersions("v0.1", "rzsh - Ritz Shell v0.1 (harland)", "rzsh - Ritz Shell v0.1-mine (harland)")
+    if got != want:
+        print(f"FAIL: selftest rzsh_versions: {got}")
+        return False
+    return True
+
+
 def _selftest_rz_install() -> bool:
     boot = "[    6.1] [root] system dataset {}, on trial: the next boot falls back\n"
     clones = [
@@ -2161,7 +2186,7 @@ def _selftest_rz_install() -> bool:
 
 
 def selftest() -> int:
-    if not _selftest_rz_install():
+    if not (_selftest_develop() and _selftest_rz_install()):
         return EXIT_FAIL
     ready_cases = [
         ("log\nprismd: ready, seat seat0, pid 7\nmore\n", True),
@@ -4401,6 +4426,175 @@ def rz_install(args: argparse.Namespace) -> int:
         if not (_to_prompt_plain(state, qmp) and RZ_INSTALL_BOOTS[args.leg](state, qmp)):
             return EXIT_FAIL
         print(f"PASS: rzinstall boot `{args.leg}`")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        state.qemu.kill()
+        state.qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
+# A person's round on Indium (test_prism_boot.sh's develop stage): rzsh
+# edited, built, installed, pushed and rolled back in a clone in the home.
+DEVELOP_CLONE = "/home/harland/rz"
+RZSH_SOURCE = "projects/rzsh/src/main.ritz"
+RZSH_BUILT = "projects/rzsh/build/release"
+RZSH_VERSION = re.compile(r'"(rzsh - Ritz Shell (v[\w.]+) \(harland\))"')
+# What the edit puts after the version.
+RZSH_EDIT = "-mine"
+ROLLBACK = f"{UPDATE_SUDO} update rollback"
+
+
+@dataclass(frozen=True)
+class RzshVersions:
+    """What the image's rzsh says it is, and what the edited one says."""
+    number: str
+    shipped: str
+    edited: str
+
+
+def rzsh_versions(source: str) -> RzshVersions:
+    """The versions, by rzsh's `source`: the edit changes the number."""
+    found = RZSH_VERSION.search(source)
+    if found is None:
+        raise ValueError(f"{RZSH_SOURCE} gives no version on harland")
+    shipped, number = found.groups()
+    return RzshVersions(number, shipped, shipped.replace(number, number + RZSH_EDIT))
+
+
+def _develop_says(state: Watch, qmp: fbcon_screen.Qmp, tag: str, command: str, *wants: str) -> bool:
+    """Type `command` and wait for its end: it exits 0 and says every one of
+    `wants`."""
+    if not _type_for_status(state, qmp, command):
+        return False
+    screen = state.wait_screen(qmp, f"`{command}` to end",
+                               lambda s: exit_status(s.lines) is not None and s.prompt_ready())
+    if screen is None:
+        return False
+    if (status := exit_status(screen.lines)) != 0 or not all(screen.says(want) for want in wants):
+        print(f"FAIL: {tag} `{command}` exited {status}, and must say {' and '.join(wants)}")
+        _print_screen(state, qmp)
+        return False
+    return True
+
+
+def _edit_rzsh(state: Watch, qmp: fbcon_screen.Qmp, versions: RzshVersions, opening: str) -> bool:
+    """EDIT: Buddhafinger, in the terminal, changes the version and saves."""
+    state.send(qmp, type_keys(f"clear; bf {RZSH_SOURCE}") + " ret")
+    if state.wait_screen(qmp, f"Buddhafinger to show {RZSH_SOURCE}",
+                         lambda s: s.says(opening) and not s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(f":%s/{versions.number}/{versions.number}{RZSH_EDIT}/") + " ret")
+    state.send(qmp, type_keys(":wq") + " ret")
+    if state.wait_screen(qmp, "the prompt after Buddhafinger", lambda s: s.prompt_ready()) is None:
+        return False
+    if not _develop_says(state, qmp, "EDIT", f"deckard diff --no-pager -- {RZSH_SOURCE}", versions.edited):
+        return False
+    print(f"EDIT Buddhafinger saved {versions.edited!r} in the clone's {RZSH_SOURCE}")
+    return True
+
+
+def _develop_edit(state: Watch, qmp: fbcon_screen.Qmp, args: argparse.Namespace, versions: RzshVersions,
+                  opening: str) -> bool:
+    """CLONE, EDIT, BUILD, VERIFY, INSTALL, LIVE and PUSH."""
+    def says(tag: str, command: str, *wants: str) -> bool:
+        return _develop_says(state, qmp, tag, command, *wants)
+
+    if _run(state, qmp, f"cd {DEVELOP_CLONE}") is None:
+        return False
+    if not says("CLONE", "rz package rzsh --describe", f'commit = "{args.commit}"', "dirty = false"):
+        return False
+    print(f"CLONE rz reads the clone's commit, {args.commit[:12]}, and no edit")
+    if not _edit_rzsh(state, qmp, versions, opening):
+        return False
+    began = time.monotonic()
+    if (status := _status_of(state, qmp, "rz build rzsh --release")) != 0:
+        print(f"FAIL: BUILD `rz build rzsh --release` exited {status}")
+        _print_screen(state, qmp)
+        return False
+    print(f"BUILD the guest built the edited rzsh in {time.monotonic() - began:.0f} s")
+    if not (says("VERIFY", f"{RZSH_BUILT}/rzsh --help", versions.edited)
+            and says("VERIFY", "rzsh --help", versions.shipped)):
+        return False
+    print("VERIFY the build says the new version, and the path's rzsh the image's")
+    if _approved(state, qmp, "INSTALL", "rz install rzsh") is None:
+        return False
+    packaged = f"+g{args.commit[:12]}.dirty"
+    if state.wait_screen(qmp, f"`rz install` to name the package it wrote, {packaged}",
+                         lambda s: s.says(packaged)) is None:
+        return False
+    if not says("LIVE", "rzsh --help", versions.edited):
+        return False
+    print("LIVE the path's rzsh is the new one, with no reboot")
+    for command in (f"deckard add {RZSH_SOURCE}", 'deckard commit -m "rzsh: my version"',
+                    f"deckard push origin HEAD:refs/heads/{args.branch}"):
+        if (status := _status_of(state, qmp, command)) != 0:
+            print(f"FAIL: PUSH `{command}` exited {status}")
+            _print_screen(state, qmp)
+            return False
+    print("PUSH deckard committed the edit and pushed it to the host")
+    return True
+
+
+def _login_shell(state: Watch, qmp: fbcon_screen.Qmp, tag: str, banner: str) -> bool:
+    """The shell the login opened printed `banner`."""
+    if state.wait_screen(qmp, f"{tag} the login's shell to say {banner!r}", lambda s: s.says(banner)) is None:
+        _print_screen(state, qmp)
+        return False
+    return True
+
+
+def _develop_installed(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Namespace, versions: RzshVersions,
+                       _opening: str) -> bool:
+    """BOOTED, ROLLBACK and KEPT."""
+    if not runs_clone(_serial(state.serial_path), "rzsh"):
+        print("FAIL: BOOTED the system is not the clone rzsh's install made")
+        return False
+    if not (_login_shell(state, qmp, "BOOTED", versions.edited) and _wait_line(state, qmp, CAME_UP, 0)):
+        return False
+    print("BOOTED the next boot's shell is the rzsh built in the clone")
+    if _approved(state, qmp, "ROLLBACK", ROLLBACK) is None:
+        return False
+    if not _develop_says(state, qmp, "KEPT", "rzsh --help", versions.edited):
+        return False
+    print("KEPT the rollback leaves this boot its shell")
+    return True
+
+
+def _develop_restored(state: Watch, qmp: fbcon_screen.Qmp, _args: argparse.Namespace, versions: RzshVersions,
+                      _opening: str) -> bool:
+    """RESTORED and HOME."""
+    if runs_clone(_serial(state.serial_path), "rzsh"):
+        print("FAIL: RESTORED the system is still the clone rzsh's install made")
+        return False
+    if not (_login_shell(state, qmp, "RESTORED", versions.shipped)
+            and _develop_says(state, qmp, "RESTORED", "rzsh --help", versions.shipped)):
+        return False
+    print("RESTORED the boot after the rollback has the image's rzsh")
+    if not _develop_says(state, qmp, "HOME", f"deckard -C {DEVELOP_CLONE} show --no-pager HEAD", versions.edited):
+        return False
+    print("HOME the clone still holds the edit")
+    return True
+
+
+# The leg each boot runs once it has a prompt, in order.
+DEVELOP_BOOTS = {"edit": _develop_edit, "installed": _develop_installed, "restored": _develop_restored}
+
+
+def develop(args: argparse.Namespace) -> int:
+    source = (ROOT / RZSH_SOURCE).read_text()
+    versions, opening = rzsh_versions(source), source.split("\n", 1)[0]
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not (_to_prompt_plain(state, qmp) and DEVELOP_BOOTS[args.leg](state, qmp, args, versions, opening)):
+            return EXIT_FAIL
+        print(f"PASS: develop boot `{args.leg}`")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -7228,6 +7422,11 @@ def main(argv: list[str]) -> int:
     ri = sub.add_parser("rz-install", help="boot QEMU to a prompt for one boot of the rzinstall stage")
     ri.add_argument("--leg", required=True, choices=sorted(RZ_INSTALL_BOOTS))
     _live_args(ri)
+    dv = sub.add_parser("develop", help="boot QEMU to a prompt for one boot of the develop stage")
+    dv.add_argument("--leg", required=True, choices=sorted(DEVELOP_BOOTS))
+    dv.add_argument("--commit", required=True, help="the commit the clone in the home is of")
+    dv.add_argument("--branch", required=True, help="the branch the guest pushes its commit to")
+    _live_args(dv)
     tr = sub.add_parser("trust", help="boot QEMU to a prompt and trust a developer's root through the trusted prompt")
     _live_args(tr)
     tr.add_argument("--fingerprint", required=True, help="the root's, as `rz key show` prints it")
@@ -7263,6 +7462,8 @@ def main(argv: list[str]) -> int:
         return update(args)
     if args.cmd == "rz-install":
         return rz_install(args)
+    if args.cmd == "develop":
+        return develop(args)
     if args.cmd == "trust":
         return trust(args)
     if args.cmd == "apps":

@@ -1,0 +1,99 @@
+# test/test_rev_list_cmd.ritz - `deckard rev-list [--count] --first-parent`
+# against real git in one repository: a merged side branch, a shallow clone
+# and the requests it refuses.
+
+import ritzlib.fs { discard_tree, path_join }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq }
+
+import test.support.history { commit_file, served_long_history }
+import test.support.twin { Twin, deckard_try, git_ok, twin_with_history }
+
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+
+# True when deckard and git print the same for `args` in `root`, and exit 0.
+[[test_helper]]
+fn same_as_git(root: StrView, args: Span<StrView>) -> bool
+    let ours: Captured = deckard_try(root, args)
+    assert ours.status.exit_code == 0, "deckard exits 0"
+    let theirs: Captured = git_ok(root, args)
+    buf_eq(ours.output(), theirs.output())
+
+# What deckard counts from `rev` in `root`.
+[[test_helper]]
+fn counted(root: StrView, rev: StrView) -> String
+    let args: []StrView = ["rev-list", "--count", "--first-parent", rev]
+    let ours: Captured = deckard_try(root, @args)
+    assert ours.status.exit_code == 0, "deckard counts"
+    string_from(strview_from_bytes(ours.output()).trim())
+
+# A repository whose `main` merged `side`, a branch of two commits.
+[[test_helper]]
+fn merged_history(prefix: StrView) -> Twin
+    let twin: Twin = twin_with_history(prefix)
+    let root: StrView = twin.ours()
+    let to_side: []StrView = ["checkout", "-q", "-b", "side", "HEAD~1"]
+    git_ok(root, @to_side)
+    commit_file(root, "s.txt", "1\n", "side one")
+    commit_file(root, "s.txt", "2\n", "side two")
+    let to_main: []StrView = ["checkout", "-q", "main"]
+    git_ok(root, @to_main)
+    let merge: []StrView = ["merge", "-q", "--no-ff", "-m", "merge side", "side"]
+    git_ok(root, @merge)
+    twin
+
+[[test]]
+fn test_rev_list_first_parent_leaves_out_a_merged_branch() -> i32
+    let twin: Twin = merged_history("revlist-merge")
+    let root: StrView = twin.ours()
+    let count: String = counted(root, "HEAD")
+    let side: String = counted(root, "side")
+    let count_args: []StrView = ["rev-list", "--count", "--first-parent", "HEAD"]
+    let counts: bool = same_as_git(root, @count_args)
+    let list_args: []StrView = ["rev-list", "--first-parent", "HEAD"]
+    let lists: bool = same_as_git(root, @list_args)
+    let step_args: []StrView = ["rev-list", "--first-parent", "HEAD~1"]
+    let steps: bool = same_as_git(root, @step_args)
+    twin.remove()
+    assert count.as_view().eq("3"), "one, two and the merge"
+    assert side.as_view().eq("3"), "one and the two of side"
+    assert counts, "the count is git's"
+    assert lists, "the ids are git's, newest first"
+    assert steps, "a revision with a step is read"
+    0
+
+[[test]]
+fn test_rev_list_stops_at_a_shallow_boundary() -> i32
+    let root: String = served_long_history("revlist-shallow", 50)
+    let bare: String = path_join(root.as_view(), "repo.git")
+    var url: String = string_from("file://")
+    url.push_str(bare.as_view())
+    let clone_args: []StrView = ["clone", "-q", "--depth", "3", url.as_view(), "thin"]
+    git_ok(root.as_view(), @clone_args)
+    let thin: String = path_join(root.as_view(), "thin")
+    let count: String = counted(thin.as_view(), "HEAD")
+    discard_tree(root.as_view())
+    assert count.as_view().eq("3"), "the commits the clone holds"
+    0
+
+[[test]]
+fn test_rev_list_refuses_what_it_does_not_walk() -> i32
+    let twin: Twin = twin_with_history("revlist-refuse")
+    let root: StrView = twin.ours()
+    let unknown_args: []StrView = ["rev-list", "--count", "--first-parent", "nope"]
+    let no_such: Captured = deckard_try(root, @unknown_args)
+    let every_args: []StrView = ["rev-list", "--count", "HEAD"]
+    let every_parent: Captured = deckard_try(root, @every_args)
+    let bare_args: []StrView = ["rev-list", "--count", "--first-parent"]
+    let no_rev: Captured = deckard_try(root, @bare_args)
+    let pair_args: []StrView = ["rev-list", "--first-parent", "HEAD", "HEAD"]
+    let two_revs: Captured = deckard_try(root, @pair_args)
+    twin.remove()
+    assert no_such.status.exit_code == EXIT_FATAL, "no such revision"
+    assert every_parent.status.exit_code == EXIT_USAGE, "only first parents are walked"
+    assert no_rev.status.exit_code == EXIT_USAGE, "a revision is needed"
+    assert two_revs.status.exit_code == EXIT_USAGE, "one revision"
+    0

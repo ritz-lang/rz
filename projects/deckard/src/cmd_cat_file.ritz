@@ -170,6 +170,7 @@ fn names_nothing(e: @DbError) -> bool
         MissingRevision(_) => true
         NoSuchParent => true
         NotACommit => true
+        MissingPath(_, _) => true
         _ => false
 
 # The bytes `cat-file <mode> <name>` prints. A full ID is looked up in the
@@ -230,12 +231,9 @@ fn is_hex(text: StrView) -> bool
             return false
     true
 
-# Print one batch response for `input`; false when the object is absent or
+# Print one batch response for the object `id`; false when it is absent or
 # unreadable, in which case the caller prints the `missing` line.
-fn emit_one(store: @ObjectDb, mode: BatchMode, input: StrView, buf: @&ObjectBuf) -> bool
-    let id: ObjectId = match ObjectId.parse(input)
-        Ok(value) => value
-        Err(_) => return false
+fn emit_one(store: @ObjectDb, mode: BatchMode, id: ObjectId, buf: @&ObjectBuf) -> bool
     let obj: Object = match store.read(id, buf)
         Ok(value) => value
         Err(_) => return false
@@ -257,6 +255,28 @@ fn emit_one(store: @ObjectDb, mode: BatchMode, input: StrView, buf: @&ObjectBuf)
 fn compare_hex(order: @&i64, a: @StrView, b: @StrView) -> Ordering
     (*a).cmp(*b)
 
+# The object names a batch is asked for. A full ID needs no repository; the
+# first name that is not one opens it.
+struct BatchNames
+    repo: Option<Repo>
+
+impl BatchNames
+    # The object `name` names, or None when it names nothing.
+    fn resolve(self: @&BatchNames, name: StrView) -> Result<Option<ObjectId>, CatFileError>
+        match ObjectId.parse(name)
+            Ok(id) => return Ok(Some(id))
+            Err(_) => pass
+        if self.repo.is_none()
+            match open_repo()
+                Ok(opened) => self.repo = Some(opened)
+                Err(e) => return Err(CatFileError.Repo(e))
+        match @&self.repo
+            Some(repo) =>
+                match repo.resolve_object(name)
+                    Ok(id) => Ok(Some(id))
+                    Err(e) => if names_nothing(@e) then Ok(None) else Err(CatFileError.Repo(e))
+            None => unreachable("the repository was opened above")
+
 impl BatchMode
     # The `--batch` forms over stdin: one object name per line, each answered
     # as it is read. A line that names nothing prints `<line> missing`; it
@@ -265,6 +285,7 @@ impl BatchMode
         let git_dir: String = objects_home_here()?
         let store: ObjectDb = open_store(git_dir.as_view())?
 
+        var names: BatchNames = BatchNames { repo: None }
         var reader: LineReader = LineReader.new(fd_stdin())
         var buf: ObjectBuf = ObjectBuf.new()
         loop
@@ -274,7 +295,10 @@ impl BatchMode
             let input: StrView = match line
                 Some(value) => value
                 None => break
-            if not emit_one(@store, self, input, @&buf)
+            let answered: bool = match names.resolve(input)?
+                Some(id) => emit_one(@store, self, id, @&buf)
+                None => false
+            if not answered
                 print("{input} missing\n")
         Ok(())
 
@@ -323,6 +347,9 @@ impl BatchMode
             if i > 0 and text.eq(previous)
                 continue
             previous = text
-            if not emit_one(@store, self, text, @&buf)
+            let answered: bool = match ObjectId.parse(text)
+                Ok(id) => emit_one(@store, self, id, @&buf)
+                Err(_) => false
+            if not answered
                 print("{text} missing\n")
         Ok(())

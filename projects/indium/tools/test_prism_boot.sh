@@ -209,6 +209,17 @@
 # launcher, and uninstalls it, which takes it away at once; the fourth has
 # none of them.
 #
+# The develop stage is a person's whole round on Indium (prism_m1.py develop):
+# three boots of one root pool and one storage disk, whose home holds a git
+# clone of this commit. In the first, rzsh's version is edited in
+# Buddhafinger, built, run from the build directory, installed with
+# `rz install rzsh`, run from the path, committed and pushed to the host with
+# deckard. The second boot's shell is the new one, and `update rollback` is
+# approved there; the third boot's shell is the image's again. It is a
+# rollback and not `rz uninstall`, which removes the files a package installed
+# and brings back none it replaced: the system would have no /bin/rzsh. The
+# host then checks the pushed commit.
+#
 # The trust stage makes two developers' keys with `rz key init` and a package
 # from each (prism_m1.py trust). The machine refuses both until one root is
 # trusted through the prompt and booted into; then that one's installs.
@@ -245,7 +256,9 @@
 #                        granted, run, revoked), trust (a developer's
 #                        root through the trusted prompt), rzinstall (`rz install`
 #                        and `rz uninstall` of a service and a program,
-#                        four boots of one root disk), apps (the split session's
+#                        four boots of one root disk), develop (rzsh edited,
+#                        built, installed, pushed and rolled back in a clone
+#                        in the home, three boots of one root disk), apps (the split session's
 #                        app checks in one login, PRISM_APPS),
 #                        a11y (`iris-mcp --prism` opens calc and works it
 #                        by role and name, over ssh: prism_a11y.py),
@@ -348,7 +361,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update trust rzinstall a11y apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update trust rzinstall develop a11y apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -411,6 +424,7 @@ fi
 . "$PROJECTS_DIR/harland/tools/authd_swap_files.sh"
 . "$SCRIPT_DIR/root_volume.sh"
 . "$ROOT_DIR/projects/ritz/tools/sock_dir.sh"
+. "$PROJECTS_DIR/deckard/tools/monorepo_mirror.sh"
 os_out_build
 
 # The NIC line, exactly the Makefile's NET_DEV and test_msix_boot.sh's NIC:
@@ -444,7 +458,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone a11y apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone develop-edit develop-installed develop-restored a11y apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -490,6 +504,7 @@ cleanup() {
             cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
         fi
     fi
+    monorepo_stop
     rm -rf "$WORK" "$SOCK_DIR"
 }
 trap cleanup EXIT
@@ -1964,6 +1979,19 @@ stage_update() {
     echo "PASS: a package approved on the trusted prompt was installed and swapped in, and outlived the reboot"
 }
 
+# on_writable_volume DIR DISK: ON_VOLUME, the machine with the raw storage
+# disk DISK, on the volume DIR and its root pool, which the updater writes.
+on_writable_volume() {
+    local machine=() word
+    on_volume "$1" "${qemu_home[@]}"
+    for word in "${ON_VOLUME[@]}"; do
+        word="${word/file=$HOME_QCOW2,format=qcow2,/file=$2,format=raw,}"
+        [[ "$word" == *"id=root,readonly=on" ]] && word="${word%,readonly=on}"
+        machine+=("$word")
+    done
+    ON_VOLUME=("${machine[@]}")
+}
+
 # The storage disk of the rzinstall stage: in the account's home, a workspace
 # with hailer and hailcat in it and the key `rz key init` would have made.
 RZINSTALL_POOL_ID=727a2d696e7374616c6c2d2d2d2d2d2d
@@ -2003,21 +2031,13 @@ stage_rzinstall() {
         || { echo "FAIL: building the rzinstall stage's volume failed" >&2; return 1; }
     rm -f "$vol.tar"
     rzinstall_disk "$disk" "$WORK/rzinstall-src/src.tar" "$WORK/rzinstall-keys" || return 1
-    # The machine with a storage disk, on this stage's root pool, which the
-    # updater writes.
-    local machine=() word
-    on_volume "$vol" "${qemu_home[@]}"
-    for word in "${ON_VOLUME[@]}"; do
-        word="${word/file=$HOME_QCOW2,format=qcow2,/file=$disk,format=raw,}"
-        [[ "$word" == *"id=root,readonly=on" ]] && word="${word%,readonly=on}"
-        machine+=("$word")
-    done
+    on_writable_volume "$vol" "$disk"
     for leg in install kept uninstall gone; do
         dir="$WORK/rzinstall-$leg"
         mkdir -p "$dir"
         if ! python3 "$SCRIPT_DIR/prism_m1.py" rz-install --leg "$leg" --qmp "$SOCK_DIR/rzinstall-$leg-qmp.sock" \
                 --serial "$dir/serial.log" --shots "$dir" --timeout "$timeout" -- \
-                qemu-system-x86_64 -audio none "${machine[@]}" -display none; then
+                qemu-system-x86_64 -audio none "${ON_VOLUME[@]}" -display none; then
             echo "----- rzinstall \`$leg\` boot serial log -----" >&2
             grep -aE "hailer|updated|\[(svcd|root|init)\]|elevation" "$dir/serial.log" | tail -40 | sed 's/^/  rzinstall: /' >&2
             return 1
@@ -2026,6 +2046,92 @@ stage_rzinstall() {
     done
     rm -f "$disk" "$vol.goliath"
     echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed ran at once and after the reboot, and from the launcher, until rz uninstall removed it"
+}
+
+# The commit the develop stage's clone is of: HEAD, or in a shallow checkout,
+# which has no history to clone, a commit of HEAD's tree with no parent.
+develop_commit() {
+    if [ "$(git -C "$ROOT_DIR" rev-parse --is-shallow-repository)" = false ]; then
+        git -C "$ROOT_DIR" rev-parse HEAD
+        return
+    fi
+    git -C "$ROOT_DIR" -c user.name=indium -c user.email=indium@localhost \
+        commit-tree -m "the tree under test" "HEAD^{tree}"
+}
+
+# The storage disk of the develop stage: in the account's home, rz, a clone of
+# the repository served on the host's port PORT, and the key `rz key init`
+# would have made.
+DEVELOP_POOL_ID=646576656c6f702d2d2d2d2d2d2d2d2d
+DEVELOP_BRANCH=from-indium
+develop_disk() {
+    local disk="$1" served="$2" port="$3" keys="$4" root="$1.root"
+    local home="$root/home/$LOGIN_NAME"
+    [ -x "$ROOT_GOLIATH2" ] || { echo "FAIL: $ROOT_GOLIATH2 is not built (build_os.sh builds it)" >&2; return 1; }
+    mkdir -p "$home/.config/rz/keys" \
+        && cp "$keys/release.key" "$keys/release.cert" "$home/.config/rz/keys/" \
+        && git clone -q "$served/rz.git" "$home/rz" \
+        && git -C "$home/rz" remote set-url origin "http://10.0.2.2:$port/rz.git" \
+        && git -C "$home/rz" config user.name "Harland" \
+        && git -C "$home/rz" config user.email "harland@indium.test" \
+        && "$ROOT_GOLIATH2" pack "$disk" --size 2G --pool-id "$DEVELOP_POOL_ID" "$root" >/dev/null \
+        || { echo "FAIL: could not pack the develop storage disk" >&2; return 1; }
+    rm -rf "$root"
+}
+
+# develop_pushed GIT_DIR COMMIT: whether the guest's push put one commit on
+# COMMIT that changes rzsh's source and nothing else.
+develop_pushed() {
+    local repo="$1" commit="$2" parent changed
+    parent="$(git -C "$repo" rev-parse --verify -q "refs/heads/$DEVELOP_BRANCH^")"
+    changed="$(git -C "$repo" diff --name-only "$commit" "refs/heads/$DEVELOP_BRANCH" --)"
+    if [ "$parent" != "$commit" ] || [ "$changed" != projects/rzsh/src/main.ritz ]; then
+        echo "FAIL: the guest's push is on '$parent', not $commit, or changed: $changed" >&2
+        return 1
+    fi
+    git -C "$repo" fsck --strict --no-dangling >/dev/null 2>&1 \
+        || { echo "FAIL: git fsck refuses what the guest pushed" >&2; return 1; }
+    echo "PUSHED the host has the guest's commit on $DEVELOP_BRANCH, one edit to rzsh"
+}
+
+stage_develop() {
+    local vol="$WORK/develop" disk="$WORK/develop-home.raw" served="$WORK/develop-served"
+    local leg dir timeout commit
+    timeout=$((TIMEOUT + 600))
+    [ "$ACCEL" = kvm ] || timeout=$((TIMEOUT + 3600))
+    python3 "$SCRIPT_DIR/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/develop-src" >/dev/null \
+        || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
+    pack_image "$vol.tar" --dev-keys "$WORK/develop-keys" \
+            --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
+            --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
+            --layer "$WORK/develop-src/src.tar" \
+        && root_volume "$vol" "-- mode=prism-v2 services-log=console" "$vol.tar" base \
+        && root_volume_image "$vol" \
+        || { echo "FAIL: building the develop stage's volume failed" >&2; return 1; }
+    rm -rf "$vol.tar" "$WORK/develop-src"
+    commit="$(develop_commit)" \
+        && monorepo_mirror "$served" "$ROOT_DIR" "$commit" \
+        && monorepo_serve "$served" $((timeout * 3)) \
+        || { echo "FAIL: could not serve this commit to the guest" >&2; return 1; }
+    develop_disk "$disk" "$served" "$MIRROR_PORT" "$WORK/develop-keys" || return 1
+    on_writable_volume "$vol" "$disk"
+    for leg in edit installed restored; do
+        dir="$WORK/develop-$leg"
+        mkdir -p "$dir"
+        if ! python3 "$SCRIPT_DIR/prism_m1.py" develop --leg "$leg" --commit "$commit" \
+                --branch "$DEVELOP_BRANCH" --qmp "$SOCK_DIR/develop-$leg-qmp.sock" \
+                --serial "$dir/serial.log" --shots "$dir" --timeout "$timeout" -- \
+                qemu-system-x86_64 -audio none "${ON_VOLUME[@]}" -display none; then
+            echo "----- develop \`$leg\` boot serial log -----" >&2
+            grep -aE "updated|\[(svcd|root|init|netd)\]|elevation" "$dir/serial.log" | tail -40 | sed 's/^/  develop: /' >&2
+            return 1
+        fi
+        bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
+    done
+    develop_pushed "$served/rz.git" "$commit" || return 1
+    monorepo_stop
+    rm -rf "$disk" "$vol.goliath" "$served"
+    echo "PASS: in a clone in the home, rzsh was edited, built, installed and pushed on Indium; the next boot ran it, and the boot after a rollback ran the image's again"
 }
 
 stage_a11y() {

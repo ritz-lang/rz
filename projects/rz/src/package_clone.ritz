@@ -1,0 +1,142 @@
+# package_clone: the facts of a git clone on Indium that `rz package` records
+# (projects/indium/docs/PACKAGES.md section 2): HEAD, whether what was built
+# differs from it, and its first-parent commit count. Deckard reads the
+# repository; git answers the same commands. The toolchain is the image's,
+# whatever the clone holds, so the caller gives its key.
+#
+# Some of a build's inputs are the image's own (ritzlib, a package the clone
+# does not declare). Each input is compared with HEAD's file by its bytes, so
+# one from an image of another commit counts as an edit.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_exists, path_join }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn_env }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitPair, StrView }
+import src.build_proc { EnvUpdate, as_strings, environment }
+import src.package_git { GitError, first_parent_count, git_args }
+import src.package_record { SourceFile, TreeFacts }
+
+const HEAD: StrView = "HEAD"
+# There when a clone lacks some of its history.
+const SHALLOW_FILE: StrView = ".git/shallow"
+const MISSING: StrView = " missing"
+
+# Why a clone's facts could not be read.
+pub enum CloneError
+    Shallow                             # its commits can't all be counted
+    Git(GitError)
+    Start(Errno)                        # the program that reads objects did not start
+    Lost(String, Errno)                 # the object asked for, and why no answer came
+    Unexpected(String, String)          # the object asked for, and an answer that is not one
+
+impl CloneError
+    # One line saying why.
+    pub fn describe(self: @CloneError) -> String
+        var out: String = string_new()
+        match *self
+            Shallow =>
+                format_into(@&out, "the clone is shallow, so its commits can't be counted: ")
+                format_into(@&out, "run `deckard fetch --unshallow`")
+            Git(e) => out = e.describe()
+            Start(e) => format_into(@&out, "cannot read the clone: {e.message()}")
+            Lost(name, e) => format_into(@&out, "cannot read {name.as_view()}: {e.message()}")
+            Unexpected(name, text) =>
+                format_into(@&out, "{name.as_view()} is not `{text.as_view()}`")
+        out
+
+# The facts of the clone at `workspace`, an absolute path, for a build made
+# of `inputs` with the toolchain whose source key is `toolchain`. `git` is
+# the program that reads it: deckard, or git itself.
+pub fn clone_facts(git: StrView, workspace: StrView, inputs: @Vec<SourceFile>,
+                   toolchain: StrView) -> Result<TreeFacts, CloneError>
+    if path_exists(path_join(workspace, SHALLOW_FILE).as_view())
+        return Err(CloneError.Shallow)
+    let env: Vec<String> = environment(span_empty<EnvUpdate>())
+    let env_views: Vec<StrView> = as_strings(@env)
+    let envs: Span<StrView> = span_from_vec<StrView>(@env_views)
+    let count: i64 = match first_parent_count(git, workspace, HEAD, envs)
+        Ok(n) => n
+        Err(e) => return Err(CloneError.Git(e))
+    var objects: Objects = Objects.open(git, workspace, envs)?
+    let commit: String = match objects.ask(HEAD)?
+        Some(head) => head.id
+        None => return Err(CloneError.Unexpected(string_from(HEAD), string_from("a commit")))
+    var dirty: bool = false
+    for i in 0..inputs.len()
+        if not objects.head_has(@inputs[i])?
+            dirty = true
+            break
+    Ok(TreeFacts { commit: commit, dirty: dirty, count: count, toolchain: string_from(toolchain) })
+
+# One object of a repository.
+struct Found
+    id: String
+    content: Vec<u8>
+
+# A running `cat-file --batch`. Each object is asked for once the one before
+# it is read, so neither pipe fills while the other is waited on.
+struct Objects
+    child: Process
+
+impl Objects
+    fn open(git: StrView, workspace: StrView, env: Span<StrView>) -> Result<Objects, CloneError>
+        let batch: []StrView = ["cat-file", "--batch"]
+        let args: Vec<StrView> = git_args(workspace, @batch)
+        match spawn_env(git, span_from_vec<StrView>(@args), env)
+            Ok(child) => Ok(Objects { child: child })
+            Err(e) => Err(CloneError.Start(e))
+
+    # The object `name` names, or None when the repository has none.
+    fn ask(self: @&Objects, name: StrView) -> Result<Option<Found>, CloneError>
+        var line: String = string_from(name)
+        line.push('\n')
+        match self.child.write_all(line.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(CloneError.Lost(string_from(name), e))
+        let reply: Vec<u8> = self.child.read_line()
+        let header: StrView = reply.as_view().trim()
+        if header.ends_with(MISSING)
+            return Ok(None)
+        # `<id> <kind> <size>`, then the content and a newline.
+        let size: i64 = match size_in(header)
+            Some(n) => n
+            None => return Err(CloneError.Unexpected(string_from(name), string_from(header)))
+        let id: String = string_from(header.take(header.find_byte(' ')))
+        var content: Vec<u8> = vec_zeroed<u8>(size + 1)
+        match self.child.stdout().read_exact(span_from_vec<u8>(@content))
+            Ok(_) => pass
+            Err(e) => return Err(CloneError.Lost(string_from(name), e))
+        content.truncate(size)
+        Ok(Some(Found { id: id, content: content }))
+
+    # Whether HEAD holds `file` with the same bytes.
+    fn head_has(self: @&Objects, file: @SourceFile) -> Result<bool, CloneError>
+        var name: String = string_new()
+        format_into(@&name, "{HEAD}:{file.path.as_view()}")
+        match self.ask(name.as_view())?
+            Some(blob) =>
+                let held: [32]u8 = sha256_digest(span_from_vec<u8>(@blob.content))
+                Ok(hex_encode(@held).eq(hex_encode(@file.digest).as_view()))
+            None => Ok(false)
+
+impl Drop for Objects
+    # The child ends at the end of its input, or at a write nobody reads.
+    fn drop(self: @&Objects)
+        self.child.close_pipes()
+        match self.child.wait()
+            Ok(_) => pass
+            Err(_) => pass      # every answer that counts was read
+
+# The size that ends a reply's header; None when `header` is not one.
+fn size_in(header: StrView) -> Option<i64>
+    let after_id: SplitPair = header.split_once(' ')?
+    let after_kind: SplitPair = after_id.after.split_once(' ')?
+    let size: i64 = after_kind.after.parse_i64()?
+    if size < 0 then None else Some(size)
