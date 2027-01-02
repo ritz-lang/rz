@@ -1,0 +1,128 @@
+# When the service polls for the next request, and what it owes before that.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.shm { POLL_WINDOW_US }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import storage_abi.request { StoreKind, NO_ARGS }
+import goliathd.polling { ANSWERS_A_LOOK, Notifier, Polling, another_round, window_to }
+import goliathd.server { Round, Server }
+import test.support.peer { Peer, attached, trusted }
+import test.support.ram_disk { RamDisk }
+import test.support.served { served_now, served_pool }
+
+const CALLER: u64 = 7
+const TAG: u32 = 1
+
+# A call any client may make: the close of a handle it does not hold, which
+# is answered at once. Clients that ask again as soon as they are woken.
+struct Eager
+    peer: @&Peer
+    woken: i64
+
+impl Notifier for Eager
+    fn wake(self: @&Eager, exchange: u64)
+        self.woken += 1
+        self.peer.sent(StoreKind.Close, TAG, NO_ARGS, "")
+
+# A round of `server` that answered one call of `p`, which then sleeps.
+fn answered_asleep(server: @&Server<RamDisk>, p: @&Peer) -> Round
+    p.sent(StoreKind.Close, TAG, NO_ARGS, "")
+    p.end.park(true)
+    server.round()
+
+[[test]]
+fn test_poll_wakes_a_sleeping_caller_before_it_looks() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, CALLER)
+    var r: Round = answered_asleep(@&server, @&p)
+    assert r.notify.len() == 1, "the caller sleeps on its answer"
+    var clients = Eager { peer: @&p, woken: 0 }
+    var polling: Polling = Polling.new()
+    assert another_round(@&polling, @&server, @&r, @&clients, served_now), "what the woken caller asks is found"
+    assert clients.woken == 1, "woken once"
+    assert r.notify.is_empty(), "and owed no second wake"
+    0
+
+[[test]]
+fn test_no_poll_after_a_round_that_answered_nothing() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, CALLER)
+    var r: Round = server.round()
+    var clients = Eager { peer: @&p, woken: 0 }
+    var polling: Polling = Polling.new()
+    p.sent(StoreKind.Close, TAG, NO_ARGS, "")
+    assert not another_round(@&polling, @&server, @&r, @&clients, served_now), "an idle service does not even look"
+    0
+
+[[test]]
+fn test_no_poll_while_a_caller_on_the_services_cpu_is_active() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, CALLER)
+    var clients = Eager { peer: @&p, woken: 0 }
+    var polling: Polling = Polling.new()
+    p.end.sits_beside(true)
+    var r: Round = answered_asleep(@&server, @&p)
+    assert r.beside, "its park word says where it sleeps"
+    assert not another_round(@&polling, @&server, @&r, @&clients, served_now), "the service makes room for it"
+    assert clients.woken == 0 and r.notify.len() == 1, "the wait that follows wakes it"
+    # Another caller's rounds are not polled after either, until the first
+    # has been quiet for long enough.
+    p.end.sits_beside(false)
+    var quiet: i64 = 0
+    loop
+        p.answer()
+        var after: Round = answered_asleep(@&server, @&p)
+        p.answer()
+        if another_round(@&polling, @&server, @&after, @&clients, served_now)
+            break
+        quiet += 1
+        assert quiet < 1000, "the poll comes back"
+    assert quiet >= 32, "not at once"
+    0
+
+[[test]]
+fn test_a_steady_caller_does_not_keep_the_inbox_from_a_look() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, CALLER)
+    var clients = Eager { peer: @&p, woken: 0 }
+    var polling: Polling = Polling.new()
+    var rounds: i64 = 0
+    loop
+        var r: Round = answered_asleep(@&server, @&p)
+        p.answer()
+        rounds += 1
+        assert rounds <= ANSWERS_A_LOOK, "the inbox's turn comes"
+        if not another_round(@&polling, @&server, @&r, @&clients, served_now)
+            break
+        server.round()
+        p.answer()
+    0
+
+[[test]]
+fn test_no_poll_while_a_request_waits_for_the_disk() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, CALLER)
+    var r: Round = answered_asleep(@&server, @&p)
+    let disk: @&RamDisk = server.pool().disk()
+    disk.slow = true
+    disk.gather(true)
+    var sector: [512]u8 = [0; 512]
+    assert disk.read_at(0, @sector).is_err() and disk.reads_in_flight() == 1, "a read is queued"
+    var clients = Eager { peer: @&p, woken: 0 }
+    var polling: Polling = Polling.new()
+    assert not another_round(@&polling, @&server, @&r, @&clients, served_now), "the interrupt ends the wait"
+    0
+
+[[test]]
+fn test_window_ends_at_the_commit_deadline() -> i32
+    assert window_to(None, 5) == POLL_WINDOW_US, "no commit owed"
+    assert window_to(Some(30_000), 0) == 30, "what is left"
+    assert window_to(Some(1_000_000_000), 0) == POLL_WINDOW_US, "far off"
+    assert window_to(Some(10), 20_000) == 0, "past due"
+    0

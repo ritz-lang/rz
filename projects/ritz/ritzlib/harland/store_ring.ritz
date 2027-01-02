@@ -27,7 +27,7 @@ import ritzlib.span { Span, span_from_ptr }
 import ritzlib.harland.store_exchange {
     StoreReq, StoreDone, STORE_DEPTH, STORE_DEPTH_MASK, STORE_ARENA_SIZE, STORE_SUB_CTRL_OFF,
     STORE_DONE_CTRL_OFF, STORE_SERVICE_PARK_OFF, STORE_CLIENT_PARK_OFF, STORE_SUB_DESC_OFF,
-    STORE_DONE_DESC_OFF, STORE_ARENA_OFF, STORE_AWAKE, STORE_PARKED, STORE_WITHDRAWN,
+    STORE_DONE_DESC_OFF, STORE_ARENA_OFF, STORE_AWAKE, STORE_PARKED, STORE_PARKED_BESIDE, STORE_WITHDRAWN,
 }
 
 # One ring's indexes, each on a cache line of its own, and its wake word:
@@ -101,10 +101,10 @@ fn occupancy(write: u64, read: u64) -> Result<u64, RingBroken>
 
 fn says_parked(word: *u32) -> bool
     fence()
-    atomic_load(word) == STORE_PARKED
+    atomic_load(word) != STORE_AWAKE
 
-fn store_park(word: *u32, is_parked: bool)
-    atomic_store(word, if is_parked then STORE_PARKED else STORE_AWAKE)
+fn store_park(word: *u32, says: u32)
+    atomic_store(word, says)
     fence()
 
 # ============================================================================
@@ -115,11 +115,12 @@ pub struct StoreClient
     region: StoreRegion
     sub_write: u64                # private write_idx of the submission ring
     done_read: u64                # private read_idx of the completion ring
+    is_beside: bool               # it runs on the service's CPU
 
 impl StoreClient
     # The client end of a region the kernel has just made (zeroed).
     pub fn new(region: StoreRegion) -> StoreClient
-        StoreClient { region: region, sub_write: 0, done_read: 0 }
+        StoreClient { region: region, sub_write: 0, done_read: 0, is_beside: false }
 
     pub fn arena(self: @StoreClient) -> Span<u8>
         self.region.arena
@@ -189,7 +190,12 @@ impl StoreClient
 
     # Say whether this end is about to sleep on its completions.
     pub fn park(self: @&StoreClient, is_parked: bool)
-        store_park(self.region.client_park, is_parked)
+        let asleep: u32 = if self.is_beside then STORE_PARKED_BESIDE else STORE_PARKED
+        store_park(self.region.client_park, if is_parked then asleep else STORE_AWAKE)
+
+    # Whether this end runs on the service's CPU, which its park then says.
+    pub fn sits_beside(self: @&StoreClient, is_beside: bool)
+        self.is_beside = is_beside
 
 # ============================================================================
 # The service end
@@ -268,6 +274,10 @@ impl StoreServer
     pub fn client_parked(self: @StoreServer) -> bool
         says_parked(self.region.client_park)
 
+    # True when the client sleeps on this end's own CPU.
+    pub fn client_beside(self: @StoreServer) -> bool
+        atomic_load(self.region.client_park) == STORE_PARKED_BESIDE
+
     # Say whether the service is about to sleep.
     pub fn park(self: @&StoreServer, is_parked: bool)
-        store_park(self.region.service_park, is_parked)
+        store_park(self.region.service_park, if is_parked then STORE_PARKED else STORE_AWAKE)
