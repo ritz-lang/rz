@@ -102,7 +102,7 @@ DISPATCHED = {
     "ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow",
     "ServiceHold", "ServiceRelease", "ServiceMount", "ServiceLimit",
     "BlockKeyInstall", "BlockKeyWipe", "BlockHeaderRead", "BlockHeaderWrite", "BlockSetupFinish", "SetupAnswers", "TpmTransact", "PoolTpmStore", "ProfStart", "ProfStop", "ProfDrain",
-    "Reboot", "BootProgress", "TraceRead", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "JobSetLimits", "JobOpen", "ProcessAncestry", "HomeKeyLoad",
+    "Reboot", "BootProgress", "TraceWait", "TraceAttach", "TraceDetach", "PanicTest", "JobCreate", "JobKill", "JobList", "JobSetLimits", "JobOpen", "ProcessAncestry", "HomeKeyLoad",
     "VmCreate", "VcpuCreate", "VmMap", "VmDestroy",
     "VcpuRun", "VcpuRegs", "VcpuInject", "VmTimer", "VcpuStart", "VcpuWait", "VmIpi", "VmIdle", "VcpuIrq",
     "PagerServe", "PagerFaults", "PagerGrants", "ObjectMake", "ObjectNext", "ObjectSupply",

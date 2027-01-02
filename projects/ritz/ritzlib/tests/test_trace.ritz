@@ -1,14 +1,25 @@
 # ritzlib.trace: the Tracer's contract where a host can see it.
 #
-# The Harland path (a traced process's events, Busy, the ring freed) is
+# The Harland path (a traced process's events, Busy, the ring given back) is
 # /test/trace_test's. This file pins what a caller gets without that kernel:
-# a ring size out of range is refused before the syscall, and Linux has no
-# trace.
+# a ring size out of range is refused before the syscall, Linux has no
+# trace, and a read takes what the ring holds before it waits.
 
 import ritzlib.errno { Errno }
-import ritzlib.harland.trace_event { SyscallEvent, TRACE_RING_EVENTS_MAX }
-import ritzlib.span { span_empty }
+import ritzlib.harland.trace_event {
+    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_PATH_BYTES, TRACE_RING_EVENTS_MAX,
+}
+import ritzlib.harland.trace_ring {
+    TraceDrain, TraceRingReader, TraceRingWriter, TraceSource, TRACE_RING_HEADER_BYTES,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { Shm }
+import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.trace { Tracer }
+
+const SLOTS: i64 = 4
+const WORDS: i64 = (TRACE_RING_HEADER_BYTES + SLOTS * SYSCALL_EVENT_LEN) / 8
 
 # The errno attaching with a ring of `events` gives. Fails the calling test
 # if it attaches.
@@ -36,20 +47,62 @@ fn test_attach_is_nosys_off_harland() -> i32
             assert false, "Linux has no syscall trace"
         Err(e) =>
             assert e.code() == Errno.NoSys.code(), "NoSys"
-    0
-
-[[test]]
-fn test_read_refuses_an_empty_span() -> i32
-    var tracer = Tracer { pid: 7, tsc_hz: 1 }
-    match tracer.read(span_empty<SyscallEvent>())
+    match Tracer.with_paths(7, 1)
         Ok(_) =>
-            assert false, "an empty span holds no event"
-        Err(e) =>
-            assert e.code() == Errno.Inval.code(), "Inval before the kernel is asked"
-    var events: [4]SyscallEvent
-    match tracer.read(@events)
-        Ok(_) =>
-            assert false, "Linux has no events"
+            assert false, "nor one with paths"
         Err(e) =>
             assert e.code() == Errno.NoSys.code(), "NoSys"
+    0
+
+fn event(nr: u32) -> SyscallEvent
+    SyscallEvent {
+        seq: 0, tsc_in: 0, tsc_out: 0, nr: nr, cpu: 0, flags: 0, args: [0, 0, 0, 0], result: 0,
+        path_len: 0, path: [0; TRACE_PATH_BYTES],
+    }
+
+# A ring's memory, aligned as a page is.
+struct Memory
+    words: [WORDS]u64
+
+impl Memory
+    fn bytes(self: @&Memory) -> Span<u8>
+        span_from_ptr<u8>(@self.words[0] as *u8, WORDS * 8)
+
+[[test_helper]]
+fn ring_over(memory: Span<u8>) -> TraceRingWriter
+    match TraceRingWriter.new(memory, TraceSource { pid: 7, tsc_hz: 1, flags: 0 })
+        Some(w) => w
+        None =>
+            assert false, "the memory holds a ring"
+            unreachable("the assert ended the test")
+
+[[test_helper]]
+fn tracer_of(memory: Span<u8>) -> Tracer
+    match TraceRingReader.open(memory)
+        Some(ring) => Tracer {
+            pid: 7, tsc_hz: 1, ring: ring, object: Shm { handle: -1, size: 0 },
+        }
+        None =>
+            assert false, "the memory is a ring"
+            unreachable("the assert ended the test")
+
+# The count a read gives, or the errno it fails with.
+fn outcome(tracer: @&Tracer, out: [SyscallEvent]) -> i64
+    match tracer.read(out)
+        Ok(d) => d.count
+        Err(e) => -(e.code() as i64)
+
+# Events first, then a wait (which Linux refuses), then the end with no wait.
+[[test]]
+fn test_read_waits_only_for_an_empty_ring() -> i32
+    var memory: Memory
+    var writer = ring_over(memory.bytes())
+    var tracer = tracer_of(memory.bytes())
+    var out: [SLOTS]SyscallEvent
+    assert outcome(@&tracer, span_empty<SyscallEvent>()) == -(Errno.Inval.code() as i64), "no room"
+    writer.record(event(5))
+    assert outcome(@&tracer, @out) == 1 and out[0].nr == 5, "the event, with no wait"
+    assert outcome(@&tracer, @out) == -(Errno.NoSys.code() as i64), "nothing: it waits"
+    writer.end()
+    assert outcome(@&tracer, @out) == 0, "the end"
     0

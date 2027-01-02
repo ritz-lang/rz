@@ -1,176 +1,160 @@
-# The event ring, a trace's life and the strace report.
-# docs/TRACING.md, "Syscall trace".
+# A trace's life and the strace report. The ring is ritzlib's
+# (ritzlib/tests/test_trace_ring.ritz). docs/TRACING.md, "Syscall trace".
 import ritzlib.harland.syscall_table { SYSCALL_ARGS }
-import ritzlib.harland.trace_event { SyscallEvent, TRACE_FORWARDED, TRACE_NO_RETURN }
+import ritzlib.harland.trace_event {
+    SyscallEvent, TracePath, SYSCALL_EVENT_LEN, TRACE_FORWARDED, TRACE_NO_RETURN, TRACE_PATH_BYTES,
+}
+import ritzlib.harland.trace_ring {
+    TraceRingReader, TraceRingWriter, TraceSource, TRACE_RING_HEADER_BYTES,
+}
 import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import trace_abi.report { strace_report, syscall_label }
-import trace_abi.ring { Drain, EventRing }
-import trace_abi.trace { Trace, TraceRead }
+import trace_abi.trace { Trace, TraceRing }
 
 const TARGET: u64 = 7
 const OWNER: u64 = 4
 const OTHER: u64 = 9
+const OBJECT: u64 = 33                  # the shared object the ring is in
 const CAP: i64 = 4
 const HZ: u64 = 1000000000              # a cycle is a nanosecond
+const WORDS: i64 = (TRACE_RING_HEADER_BYTES + CAP * SYSCALL_EVENT_LEN) / 8
+
+# The ring's memory, aligned as a page is.
+struct Memory
+    words: [WORDS]u64
+
+impl Memory
+    fn bytes(self: @&Memory) -> Span<u8>
+        span_from_ptr<u8>(@self.words[0] as *u8, WORDS * 8)
+
+    # OWNER's new trace of TARGET into this memory.
+    fn trace(self: @&Memory, paths: bool) -> Trace
+        let source = TraceSource { pid: TARGET, tsc_hz: HZ, flags: 0 }
+        match TraceRingWriter.new(self.bytes(), source)
+            Some(w) =>
+                let ring = TraceRing { object: OBJECT, writer: w, paths: paths }
+                Trace.new(TARGET, OWNER, ring)
+            None => unreachable("the memory holds a ring")
+
+    fn reader(self: @&Memory) -> TraceRingReader
+        match TraceRingReader.open(self.bytes())
+            Some(r) => r
+            None => unreachable("the memory is a ring")
+
+    # Every event in the ring, copied into `out`: how many.
+    fn events(self: @&Memory, out: [SyscallEvent]) -> i64
+        var reader: TraceRingReader = self.reader()
+        reader.read(out).count
 
 fn event(nr: u32, result: i64) -> SyscallEvent
     SyscallEvent {
         seq: 0, tsc_in: 0, tsc_out: 0, nr: nr, cpu: 0, flags: 0, args: [0; SYSCALL_ARGS],
-        result: result,
+        result: result, path_len: 0, path: [0; TRACE_PATH_BYTES],
     }
 
-# The events a read took. Fails the calling test when it took none.
-[[test_helper]]
-fn drained(trace: @&Trace, out: [SyscallEvent]) -> Drain
-    match trace.read(out)
-        Events(d) => d
-        _ =>
-            assert false, "the trace has events"
-            Drain { count: 0, dropped: 0 }
-
-fn finds_nothing_yet(trace: @&Trace, out: [SyscallEvent]) -> bool
-    match trace.read(out)
-        Empty => true
-        _ => false
-
-fn is_finished(trace: @&Trace, out: [SyscallEvent]) -> bool
-    match trace.read(out)
-        Finished => true
-        _ => false
-
-# Different syscalls come back in the order they were recorded, numbered.
-[[test]]
-fn test_ring_reads_events_in_order() -> i32
-    var slots: [CAP]SyscallEvent
-    var ring = EventRing.new(@slots)
-    ring.record(event(1, 12))
-    ring.record(event(3, -1))
-    assert ring.len() == 2, "both stored"
-    var out: [CAP]SyscallEvent
-    let d = ring.read(@out)
-    assert d.count == 2 and d.dropped == 0, "both, none lost"
-    assert out[0].nr == 1 and out[0].result == 12 and out[0].seq == 0, "the first call"
-    assert out[1].nr == 3 and out[1].result == -1 and out[1].seq == 1, "the second, a failure"
-    assert ring.len() == 0, "read once"
-    0
-
-# A full ring keeps the newest events, whole; the older ones are counted
-# once and leave a gap in `seq`.
-[[test]]
-fn test_full_ring_keeps_the_newest_and_counts_the_rest() -> i32
-    var slots: [CAP]SyscallEvent
-    var ring = EventRing.new(@slots)
-    for i in 0..CAP + 3
-        ring.record(event(i as u32, i * 10))
-    var out: [CAP + 3]SyscallEvent
-    let d = ring.read(@out)
-    assert d.count == CAP, "a ring of events"
-    assert d.dropped == 3, "the three overwritten"
-    for i in 0..CAP
-        assert out[i].nr as i64 == i + 3, "the newest calls, in order"
-        assert out[i].result == (i + 3) * 10, "each with its own result"
-        assert out[i].seq as i64 == i + 3, "numbered past the lost ones"
-    ring.record(event(99, 0))
-    let after = ring.read(@out)
-    assert after.count == 1 and after.dropped == 0, "the loss is reported once"
-    assert out[0].seq as i64 == CAP + 3, "the numbering goes on"
-    0
-
-# A read of part of the ring leaves the rest, and events recorded after it
-# wrap past the end of the slots in call order.
-[[test]]
-fn test_ring_wraps_after_a_partial_read() -> i32
-    var slots: [CAP]SyscallEvent
-    var ring = EventRing.new(@slots)
-    for i in 0..CAP
-        ring.record(event(i as u32, 0))
-    var two: [2]SyscallEvent
-    assert ring.read(@two).count == 2, "a partial read"
-    ring.record(event(100, 0))
-    ring.record(event(101, 0))
-    var out: [CAP]SyscallEvent
-    let d = ring.read(@out)
-    assert d.count == CAP and d.dropped == 0, "the room the read made was used"
-    assert out[0].nr == 2 and out[1].nr == 3, "the oldest unread"
-    assert out[2].nr == 100 and out[3].nr == 101, "then the newest"
-    0
-
-# A read with no room takes nothing, the loss included.
-[[test]]
-fn test_empty_read_keeps_the_loss() -> i32
-    var slots: [1]SyscallEvent
-    var ring = EventRing.new(@slots)
-    ring.record(event(1, 0))
-    ring.record(event(2, 0))
-    var out: [1]SyscallEvent
-    let all: [SyscallEvent] = @out
-    assert ring.read(all[0..0]).dropped == 0, "nothing reported"
-    let d = ring.read(all)
-    assert d.count == 1 and d.dropped == 1 and out[0].nr == 2, "the event and the loss"
-    0
+fn a_path(byte: u8) -> TracePath
+    var path: TracePath = TracePath.none()
+    path.bytes[0] = byte
+    path.len = 1
+    path
 
 # A trace records its target's calls and no other pid's.
 [[test]]
 fn test_trace_records_only_its_target() -> i32
-    var slots: [CAP]SyscallEvent
-    var trace = Trace.new(TARGET, OWNER, @slots)
+    var memory: Memory
+    var trace = memory.trace(false)
     assert trace.is_owned_by(OWNER) and not trace.is_owned_by(OTHER), "the tracer's"
+    assert trace.records_into(OBJECT) and not trace.records_into(OBJECT + 1), "its own ring"
     trace.record(OTHER, event(1, 0))
     trace.record(TARGET, event(2, 0))
     var out: [CAP]SyscallEvent
-    assert drained(@&trace, @out).count == 1 and out[0].nr == 2, "the target's call alone"
+    assert memory.events(@out) == 1 and out[0].nr == 2, "the target's call alone"
     0
 
 # An owner that found nothing is woken by the next event, once, and one that
 # never waited is not.
 [[test]]
 fn test_trace_wakes_a_waiting_owner_once() -> i32
-    var slots: [CAP]SyscallEvent
-    var trace = Trace.new(TARGET, OWNER, @slots)
+    var memory: Memory
+    var trace = memory.trace(false)
     assert trace.record(TARGET, event(1, 0)).is_none(), "nobody waits"
-    var out: [CAP]SyscallEvent
-    assert drained(@&trace, @out).count == 1, "the event"
-    assert finds_nothing_yet(@&trace, @out), "then nothing"
+    assert trace.has_news(0), "the event"
+    assert not trace.has_news(1), "then nothing"
     assert trace.record(OTHER, event(9, 0)).is_none(), "another pid's call wakes nobody"
     assert trace.record(TARGET, event(2, 0)).unwrap_or(0) == OWNER, "the owner is woken"
     assert trace.record(TARGET, event(3, 0)).is_none(), "once"
     0
 
-# The target's exit wakes a waiting owner. Its last events are read first,
-# then the end; it records nothing more.
+# An owner that looked again and found something is owed no wake.
 [[test]]
-fn test_trace_ends_after_its_last_events() -> i32
-    var slots: [CAP]SyscallEvent
-    var trace = Trace.new(TARGET, OWNER, @slots)
-    var out: [CAP]SyscallEvent
-    assert finds_nothing_yet(@&trace, @out), "nothing yet"
-    assert trace.end(OTHER).is_none(), "another process's exit"
-    assert finds_nothing_yet(@&trace, @out), "still running"
-    assert trace.end(TARGET).unwrap_or(0) == OWNER, "the exit wakes the owner"
-    assert is_finished(@&trace, @out), "the end"
-
-    var late = Trace.new(TARGET, OWNER, @slots)
-    late.record(TARGET, event(1, 0))
-    late.end(TARGET)
-    late.record(TARGET, event(2, 0))
-    assert drained(@&late, @out).count == 1 and out[0].nr == 1, "the last event before it"
-    assert is_finished(@&late, @out), "then the end"
-    assert late.is_owned_by(OWNER), "the owner's until it lets go"
+fn test_news_ends_the_wait() -> i32
+    var memory: Memory
+    var trace = memory.trace(false)
+    assert not trace.has_news(0), "nothing yet"
+    trace.owed = true
+    trace.ring.writer.record(event(1, 0))
+    assert trace.has_news(0), "an event"
+    assert trace.record(TARGET, event(2, 0)).is_none(), "nobody waits any more"
     0
 
-# Release gives back the memory attach was given, and the trace is nobody's.
+# The target's exit wakes a waiting owner, and nothing is recorded after it.
 [[test]]
-fn test_release_returns_the_memory() -> i32
-    var slots: [CAP]SyscallEvent
-    var trace = Trace.new(TARGET, OWNER, @slots)
-    let back: [SyscallEvent] = trace.release()
-    let mine: [SyscallEvent] = @slots
-    assert back.ptr == mine.ptr and back.len == CAP, "the same memory"
+fn test_trace_ends_after_its_last_events() -> i32
+    var memory: Memory
+    var trace = memory.trace(false)
+    var reader = memory.reader()
+    assert not trace.has_news(0), "nothing yet"
+    assert trace.end(OTHER).is_none(), "another process's exit"
+    assert not trace.has_news(0) and not reader.is_ended(), "still running"
+    trace.record(TARGET, event(1, 0))
+    assert not trace.has_news(1), "one event, which was read"
+    assert trace.end(TARGET).unwrap_or(0) == OWNER, "the exit wakes the owner"
+    assert trace.has_news(1) and reader.is_ended(), "the end is news"
+    trace.record(TARGET, event(2, 0))
+    var out: [CAP]SyscallEvent
+    assert reader.read(@out).count == 1 and out[0].nr == 1, "the last event before it"
+    assert trace.is_owned_by(OWNER), "the owner's until it lets go"
+    0
+
+# Release gives back the object, and the trace is nobody's.
+[[test]]
+fn test_release_returns_the_object() -> i32
+    var memory: Memory
+    var trace = memory.trace(true)
+    assert trace.release() == OBJECT, "the ring's object"
     assert trace.is_free() and not trace.is_owned_by(OWNER), "nobody's"
+    assert not trace.records_into(OBJECT) and not trace.wants_paths(), "with no ring"
     assert trace.record(TARGET, event(1, 0)).is_none(), "and records nothing"
-    assert trace.ring.len() == 0, "into memory it gave back"
+    assert trace.ring.writer.written() == 0, "into memory it gave back"
+    0
+
+# A call's path goes with its event and no later one.
+[[test]]
+fn test_a_path_goes_with_its_own_call() -> i32
+    var memory: Memory
+    var trace = memory.trace(true)
+    assert trace.wants_paths(), "asked for"
+    trace.enter(OTHER, @a_path('x'))
+    trace.enter(TARGET, @a_path('a'))
+    trace.record(TARGET, event(1, 0))
+    trace.record(TARGET, event(2, 0))
+    var out: [CAP]SyscallEvent
+    assert memory.events(@out) == 2, "both calls"
+    assert out[0].path_text().eq("a") and out[1].path_text().is_empty(), "the first one's"
+    0
+
+# A tracer that did not ask for paths gets none.
+[[test]]
+fn test_no_path_is_kept_unasked() -> i32
+    var memory: Memory
+    var trace = memory.trace(false)
+    trace.enter(TARGET, @a_path('a'))
+    trace.record(TARGET, event(1, 0))
+    var out: [CAP]SyscallEvent
+    assert memory.events(@out) == 1 and out[0].path_len == 0, "registers only"
     0
 
 [[test_helper]]

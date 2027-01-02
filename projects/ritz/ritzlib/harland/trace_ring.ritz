@@ -1,0 +1,193 @@
+# ritzlib/harland/trace_ring.ritz - The ring a syscall trace is kept in, and its two ends.
+#
+# The kernel writes the ring and the tracer maps it read-only. The writer
+# never waits: a full ring overwrites its oldest event. The reader keeps its
+# own place, finds that the writer has lapped it, and counts what it missed.
+# Each slot is a seqlock over its event's `seq`:
+#
+#   writer: seq = BUSY, fence, the event, fence, seq = number, head = number + 1
+#   reader: number < head, copy, fence, seq == number
+#
+# An event below `head` is whole until its slot is BUSY again, so one look at
+# `seq`, after the copy, says whether the copy is.
+#
+# Heap-free: the kernel and a tracer share it.
+# projects/harland/docs/TRACING.md, "Syscall trace".
+import ritzlib.harland.trace_event { SyscallEvent, SYSCALL_EVENT_LEN }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_ptr }
+
+# The header has a page to itself; the events follow it.
+pub const TRACE_RING_HEADER_BYTES: i64 = 4096
+
+pub const TRACE_RING_MAGIC: u32 = 0x474E5254        # "TRNG"
+pub const TRACE_RING_VERSION: u16 = 1
+
+# `seq` of a slot being written: no event's number.
+const SEQ_BUSY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# What the first 64 bytes of a ring say.
+pub struct TraceRingHeader
+    magic: u32
+    version: u16
+    record_size: u16            # SYSCALL_EVENT_LEN
+    slots: u32                  # events the ring holds
+    ended: u32                  # 1 once the process has exited, after its last event; atomic
+    head: u64                   # events written so far; atomic
+    tsc_hz: u64                 # an event's TSC ticks in a second
+    pid: u64                    # the process traced
+    flags: u64                  # TraceAttach's: TRACE_PATHS
+    _rest: [2]u64
+
+# Whose events a ring holds, and how to read them.
+pub struct TraceSource
+    pid: u64
+    tsc_hz: u64
+    flags: u64                  # TraceAttach's: TRACE_PATHS
+
+# The bytes of a ring of `events` events.
+pub fn trace_ring_bytes_for(events: i64) -> i64
+    TRACE_RING_HEADER_BYTES + events * SYSCALL_EVENT_LEN
+
+fn slots_of(memory: Span<u8>, count: i64) -> Span<SyscallEvent>
+    let events: Span<u8> = memory.from(TRACE_RING_HEADER_BYTES)
+    span_from_ptr<SyscallEvent>(events.ptr as *SyscallEvent, count)
+
+# The kernel's end. It reads nothing back from the ring.
+pub struct TraceRingWriter
+    header: *TraceRingHeader
+    slots: Span<SyscallEvent>
+    head: u64                   # the next event's number
+
+impl TraceRingWriter
+    # An empty ring of `source`'s events over all of `memory`, 8-aligned,
+    # which outlives the writer. None when it does not hold one event.
+    pub fn new(memory: Span<u8>, source: TraceSource) -> Option<TraceRingWriter>
+        if memory.len < trace_ring_bytes_for(1)
+            return None
+        let count: i64 = (memory.len - TRACE_RING_HEADER_BYTES) / SYSCALL_EVENT_LEN
+        let header: *TraceRingHeader = memory.ptr as *TraceRingHeader
+        *header = TraceRingHeader {
+            magic: TRACE_RING_MAGIC, version: TRACE_RING_VERSION,
+            record_size: SYSCALL_EVENT_LEN as u16, slots: count as u32, ended: 0, head: 0,
+            tsc_hz: source.tsc_hz, pid: source.pid, flags: source.flags, _rest: [0, 0],
+        }
+        Some(TraceRingWriter { header: header, slots: slots_of(memory, count), head: 0 })
+
+    # Events written so far.
+    pub fn written(self: @TraceRingWriter) -> u64
+        self.head
+
+    # Store `event` over the oldest slot, its `seq` set to its place in the
+    # trace.
+    pub fn record(self: @&TraceRingWriter, event: SyscallEvent)
+        let at: i64 = (self.head % self.slots.len as u64) as i64
+        let slot: *SyscallEvent = self.slots.ptr + at
+        atomic_store(@slot.seq, SEQ_BUSY)
+        fence()
+        var busy: SyscallEvent = event
+        busy.seq = SEQ_BUSY
+        *slot = busy
+        fence()
+        atomic_store(@slot.seq, self.head)
+        self.head += 1
+        atomic_store(@self.header.head, self.head)
+
+    # Say that no more events will come.
+    pub fn end(self: @TraceRingWriter)
+        atomic_store(@self.header.ended, 1)
+
+# What one read took. `count` events were written to the front of the
+# caller's span. `dropped` is the events overwritten before they were read,
+# all older than those and none counted before.
+pub struct TraceDrain
+    count: i64
+    dropped: u64
+
+# The tracer's end.
+pub struct TraceRingReader
+    header: *TraceRingHeader
+    slots: Span<SyscallEvent>
+    next: u64                   # the next event's number
+    lost: u64                   # missed, and not yet reported
+
+impl TraceRingReader
+    # A reader of the ring in `memory`, 8-aligned, from its first event.
+    # None when those bytes do not hold a whole ring of this version.
+    pub fn open(memory: Span<u8>) -> Option<TraceRingReader>
+        if memory.len < trace_ring_bytes_for(1)
+            return None
+        let header: *TraceRingHeader = memory.ptr as *TraceRingHeader
+        let count: i64 = header.slots as i64
+        let known: bool = header.magic == TRACE_RING_MAGIC and
+            header.version == TRACE_RING_VERSION and
+            header.record_size as i64 == SYSCALL_EVENT_LEN
+        if not known or count == 0 or trace_ring_bytes_for(count) > memory.len
+            return None
+        Some(TraceRingReader {
+            header: header, slots: slots_of(memory, count), next: 0, lost: 0,
+        })
+
+    # An event's TSC ticks in a second.
+    pub fn tsc_hz(self: @TraceRingReader) -> u64
+        self.header.tsc_hz
+
+    # The number of the next event to read.
+    pub fn place(self: @TraceRingReader) -> u64
+        self.next
+
+    # Whether the process has exited. Every event it made is in the ring by
+    # then, so a read after this answers true finds the last of them.
+    pub fn is_ended(self: @TraceRingReader) -> bool
+        atomic_load(@self.header.ended) != 0
+
+    # Copy the oldest unread events into `out`, whole and in order, and
+    # report the loss before them. With none copied the loss is kept for the
+    # read that copies some, unless the trace is over: then it is told here.
+    pub fn read(self: @&TraceRingReader, out: Span<SyscallEvent>) -> TraceDrain
+        let ended: bool = self.is_ended()
+        var count: i64 = 0
+        while count < out.len
+            let head: u64 = atomic_load(@self.header.head)
+            let missed: u64 = self.overwritten(head)
+            # A loss after events already copied is the next read's to tell.
+            if missed > 0 and count > 0
+                break
+            self.skip(missed)
+            if self.next == head
+                break
+            match self.copy(self.next)
+                Some(event) =>
+                    out[count] = event
+                    count += 1
+                    self.next += 1
+                None =>
+                    if count > 0
+                        break
+                    self.skip(1)
+        if count == 0 and not ended
+            return TraceDrain { count: 0, dropped: 0 }
+        let dropped: u64 = self.lost
+        self.lost = 0
+        TraceDrain { count: count, dropped: dropped }
+
+    # Unread events the writer has written over, `head` written in all.
+    fn overwritten(self: @TraceRingReader, head: u64) -> u64
+        let unread: u64 = head - self.next
+        let slots: u64 = self.slots.len as u64
+        if unread > slots then unread - slots else 0
+
+    fn skip(self: @&TraceRingReader, events: u64)
+        self.next += events
+        self.lost += events
+
+    # Event `number`, or None when its slot has been, or is being, reused.
+    fn copy(self: @TraceRingReader, number: u64) -> Option<SyscallEvent>
+        let at: i64 = (number % self.slots.len as u64) as i64
+        let slot: *SyscallEvent = self.slots.ptr + at
+        var event: SyscallEvent = *slot
+        fence()
+        if atomic_load(@slot.seq) != number
+            return None
+        event.seq = number
+        Some(event)

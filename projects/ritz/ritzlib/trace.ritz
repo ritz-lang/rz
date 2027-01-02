@@ -1,61 +1,89 @@
 # ritzlib/trace.ritz - trace one process's syscalls (Harland)
 #
 # A Tracer is the caller's trace of one process: from attach until it is
-# dropped the kernel records every syscall the process starts, and `read`
-# takes the events, waiting for the next one
+# dropped the kernel records every syscall the process starts in a ring the
+# caller maps read-only. `read` copies the events out with no system call,
+# and sleeps in one only when there is none
 # (projects/harland/docs/TRACING.md). On Linux every attach is Err(NoSys).
 
-import ritzlib.cpu { black_box_bytes }
-import ritzlib.endian { endian_read_u64_le }
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.harland.trace_event {
-    SyscallEvent, SYSCALL_EVENT_LEN, TRACE_READ_EVENTS, TRACE_RING_EVENTS, TRACE_RING_EVENTS_MAX,
+    SyscallEvent, TRACE_PATHS, TRACE_RING_EVENTS, TRACE_RING_EVENTS_MAX,
 }
+import ritzlib.harland.trace_ring { TraceDrain, TraceRingReader, trace_ring_bytes_for }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.shm { Shm, SHM_PAGE_SIZE }
 import ritzlib.sys {
-    syscall1, syscall2, syscall4, SYS_TRACE_ATTACH, SYS_TRACE_DETACH, SYS_TRACE_READ,
+    syscall1, syscall2, syscall3, SYS_TRACE_ATTACH, SYS_TRACE_DETACH, SYS_TRACE_WAIT,
 }
-
-# What one read took. `count` events were written to the front of the
-# caller's span; 0 means the process has exited and every event was read.
-# `dropped` is the older events the kernel overwrote since the previous read.
-pub struct TraceDrain
-    count: i64
-    dropped: u64
 
 # A trace of one process. Dropping it, or the tracer's exit, ends it.
 pub struct Tracer
     pid: u64
     tsc_hz: u64                 # an event's TSC ticks in a second
+    ring: TraceRingReader
+    object: Shm                 # what the ring is in: revoking it ends the trace too
 
 impl Tracer
     # Trace process `pid`, keeping its last TRACE_RING_EVENTS unread events.
     # Err(Perm) without JOB_RIGHT_TRACE (ritzlib.job) on the job `pid` is in
     # or a job above it, or for no such pid; Err(Busy) when it is traced
     # already; Err(Srch) once it has exited; Err(Inval) for the caller itself;
-    # Err(NoSys) off Harland.
+    # Err(NoMem) when there is no room for the ring; Err(NoSys) off Harland.
     pub fn attach(pid: u64) -> Result<Tracer, Errno>
         Tracer.with_capacity(pid, TRACE_RING_EVENTS)
 
     # `attach`, keeping the last `events` unread events: Err(Inval) unless
     # that is 1 to TRACE_RING_EVENTS_MAX.
     pub fn with_capacity(pid: u64, events: i64) -> Result<Tracer, Errno>
+        Tracer.start(pid, events, 0)
+
+    # `with_capacity`, and each event of a call that looks up a path carries
+    # the end of it (SyscallEvent.path_text).
+    pub fn with_paths(pid: u64, events: i64) -> Result<Tracer, Errno>
+        Tracer.start(pid, events, TRACE_PATHS)
+
+    fn start(pid: u64, events: i64, flags: u64) -> Result<Tracer, Errno>
         if events < 1 or events > TRACE_RING_EVENTS_MAX
             return Err(Errno.Inval)
-        let hz: i64 = platform_trace_attach(pid, events)?
-        Ok(Tracer { pid: pid, tsc_hz: hz as u64 })
+        let handle: i64 = platform_trace_attach(pid, events, flags)?
+        let object: Shm = ring_object(handle, events)
+        match open_ring(@object)
+            Ok(ring) => Ok(Tracer { pid: pid, tsc_hz: ring.tsc_hz(), ring: ring, object: object })
+            Err(e) =>
+                platform_trace_detach(pid)
+                Err(e)
 
-    # Take the oldest events into `out`, at most TRACE_READ_EVENTS of them,
-    # sleeping until there is one or the process has exited. Err(Inval) when
-    # `out` is empty.
+    # Take the oldest events into `out`, sleeping until there is one or the
+    # process has exited: a count of 0 is the end. Err(Inval) when `out` is
+    # empty.
     pub fn read(self: @&Tracer, out: [SyscallEvent]) -> Result<TraceDrain, Errno>
         if out.len == 0
             return Err(Errno.Inval)
-        platform_trace_read(self.pid, out)
+        loop
+            # Before the read: an exit seen first leaves no event behind it.
+            let ended: bool = self.ring.is_ended()
+            let drained: TraceDrain = self.ring.read(out)
+            if drained.count > 0 or ended
+                return Ok(drained)
+            platform_trace_wait(self.pid, self.ring.place())?
 
 impl Drop for Tracer
     fn drop(self: @&Tracer)
         platform_trace_detach(self.pid)
+
+# The object behind `handle`, as large as a ring of `events` events needs.
+fn ring_object(handle: i64, events: i64) -> Shm
+    let pages: i64 = (trace_ring_bytes_for(events) + SHM_PAGE_SIZE - 1) / SHM_PAGE_SIZE
+    Shm { handle: handle, size: pages * SHM_PAGE_SIZE }
+
+# The ring in `object`, mapped until the detach. Err(Inval) when it is not
+# one this library knows.
+fn open_ring(object: @Shm) -> Result<TraceRingReader, Errno>
+    match TraceRingReader.open(object.map()?)
+        Some(ring) => Ok(ring)
+        None => Err(Errno.Inval)
 
 # A syscall's return as a Result: its value, or the errno it negated.
 [[target_os = "harland"]]
@@ -64,40 +92,23 @@ fn checked(rc: i64) -> Result<i64, Errno>
         return Err(errno_from_raw(rc as i32))
     Ok(rc)
 
+# The ring's handle.
 [[target_os = "harland"]]
-fn platform_trace_attach(pid: u64, events: i64) -> Result<i64, Errno>
-    checked(syscall2(SYS_TRACE_ATTACH, pid as i64, events))
+fn platform_trace_attach(pid: u64, events: i64, flags: u64) -> Result<i64, Errno>
+    checked(syscall3(SYS_TRACE_ATTACH, pid as i64, events, flags as i64))
 
 # The kernel refuses only a trace the caller does not hold.
 [[target_os = "harland"]]
 fn platform_trace_detach(pid: u64)
     syscall1(SYS_TRACE_DETACH, pid as i64)
 
+# Sleep until event number `seen` is in the ring or the process has exited.
 [[target_os = "harland"]]
-fn platform_trace_read(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>
-    let room: i64 = if out.len < TRACE_READ_EVENTS then out.len else TRACE_READ_EVENTS
-    var raw: [TRACE_READ_EVENTS * SYSCALL_EVENT_LEN]u8
-    let raw_all: [u8] = @raw
-    let wire: [u8] = raw_all[0..room * SYSCALL_EVENT_LEN]
-    var lost: [8]u8
-    let lost_bytes: [u8] = @lost
-    let rc: i64 = syscall4(
-        SYS_TRACE_READ, pid as i64, wire.ptr as i64, wire.len, lost_bytes.ptr as i64)
-    # The syscall writes both buffers. Reload them: the asm block names
-    # only the pointer registers.
-    black_box_bytes(wire)
-    black_box_bytes(lost_bytes)
-    let copied: i64 = checked(rc)?
-    let bytes: i64 = if copied < wire.len then copied else wire.len
-    let count: i64 = bytes / SYSCALL_EVENT_LEN
-    for i in 0..count
-        match SyscallEvent.load(wire, i * SYSCALL_EVENT_LEN)
-            Some(ev) => out[i] = ev
-            None => unreachable("count is clamped to the bytes copied")
-    Ok(TraceDrain { count: count, dropped: endian_read_u64_le(lost_bytes, 0) })
+fn platform_trace_wait(pid: u64, seen: u64) -> Result<i64, Errno>
+    checked(syscall2(SYS_TRACE_WAIT, pid as i64, seen as i64))
 
 [[target_os = "linux"]]
-fn platform_trace_attach(pid: u64, events: i64) -> Result<i64, Errno>
+fn platform_trace_attach(pid: u64, events: i64, flags: u64) -> Result<i64, Errno>
     Err(Errno.NoSys)
 
 [[target_os = "linux"]]
@@ -105,5 +116,5 @@ fn platform_trace_detach(pid: u64)
     pass
 
 [[target_os = "linux"]]
-fn platform_trace_read(pid: u64, out: [SyscallEvent]) -> Result<TraceDrain, Errno>
+fn platform_trace_wait(pid: u64, seen: u64) -> Result<i64, Errno>
     Err(Errno.NoSys)

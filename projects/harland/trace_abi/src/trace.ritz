@@ -4,35 +4,36 @@
 # attach. It is Live while the process runs, Ended from its exit until the
 # tracer lets go, and then Free again. docs/TRACING.md, "Syscall trace".
 
-import ritzlib.harland.trace_event { SyscallEvent }
+import ritzlib.harland.trace_event { SyscallEvent, TracePath }
+import ritzlib.harland.trace_ring { TraceRingWriter }
 import ritzlib.option { Option }
-import trace_abi.ring { Drain, EventRing }
 
 pub enum TraceState
     Free        # nobody's: a zeroed Trace
     Live        # recording
-    Ended       # the process has exited; its last events can still be read
+    Ended       # the process has exited; the ring holds its last events
 
-# What a read found.
-pub enum TraceRead
-    Events(Drain)
-    Empty       # nothing yet, and the reader is owed a wake
-    Finished    # the process has exited and every event was read
+# Where a trace records.
+pub struct TraceRing
+    object: u64             # the shared object the ring is in
+    writer: TraceRingWriter # over the object's memory, which outlives it
+    paths: bool             # the tracer asked for the paths calls are given
 
 pub struct Trace
     state: TraceState
     target: u64             # the pid traced
     owner: u64              # the tracer's pid
-    owed: bool              # a read found nothing: the next change wakes the owner
-    ring: EventRing
+    owed: bool              # the owner found nothing new: the next change wakes it
+    path: TracePath         # the running call's, until it is recorded
+    ring: TraceRing
 
 impl Trace
-    # `owner` starts tracing `target` into `slots`, at least one of them,
-    # which stay the trace's until `release` gives them back.
-    pub fn new(target: u64, owner: u64, slots: [SyscallEvent]) -> Trace
+    # `owner` starts tracing `target` into `ring`, whose object stays the
+    # trace's until `release` gives it back.
+    pub fn new(target: u64, owner: u64, ring: TraceRing) -> Trace
         Trace {
             state: TraceState.Live, target: target, owner: owner, owed: false,
-            ring: EventRing.new(slots),
+            path: TracePath.none(), ring: ring,
         }
 
     pub fn is_free(self: @Trace) -> bool
@@ -42,12 +43,31 @@ impl Trace
     pub fn is_owned_by(self: @Trace, owner: u64) -> bool
         not self.is_free() and self.owner == owner
 
-    # Record `ev` when `pid` is the process traced: the owner's pid when it
-    # waits for an event and is to be woken.
-    pub fn record(self: @&Trace, pid: u64, ev: SyscallEvent) -> Option<u64>
+    # Whether it is held and records into shared object `object`.
+    pub fn records_into(self: @Trace, object: u64) -> bool
+        not self.is_free() and self.ring.object == object
+
+    # Whether its tracer asked for paths.
+    pub fn wants_paths(self: @Trace) -> bool
+        self.state == TraceState.Live and self.ring.paths
+
+    # `pid` starts a call given `path`, which goes with the next event if the
+    # tracer asked for paths.
+    pub fn enter(self: @&Trace, pid: u64, path: @TracePath)
+        if self.target == pid
+            self.path = *path
+
+    # Record `event` when `pid` is the process traced: the owner's pid when
+    # it waits for one and is to be woken.
+    pub fn record(self: @&Trace, pid: u64, event: SyscallEvent) -> Option<u64>
         if self.state != TraceState.Live or self.target != pid
             return None
-        self.ring.record(ev)
+        var whole: SyscallEvent = event
+        if self.ring.paths
+            whole.set_path(@self.path)
+            self.path.len = 0
+            self.path.cut = false
+        self.ring.writer.record(whole)
         self.take_wake()
 
     # Process `pid` has exited: the owner's pid when `pid` was the process
@@ -56,22 +76,21 @@ impl Trace
         if self.state != TraceState.Live or self.target != pid
             return None
         self.state = TraceState.Ended
+        self.ring.writer.end()
         self.take_wake()
 
-    # Take the oldest events into `out`, at least one long.
-    pub fn read(self: @&Trace, out: [SyscallEvent]) -> TraceRead
-        let drained: Drain = self.ring.read(out)
-        if drained.count > 0
-            return TraceRead.Events(drained)
-        if self.state == TraceState.Ended
-            return TraceRead.Finished
-        self.owed = true
-        TraceRead.Empty
+    # Whether the owner, who has read every event before number `seen`, has
+    # something to look at: an event, or the end. When not, it is owed a wake.
+    pub fn has_news(self: @&Trace, seen: u64) -> bool
+        let news: bool = self.state == TraceState.Ended or self.ring.writer.written() > seen
+        self.owed = not news
+        news
 
-    # Let go: the trace is Free and its memory is the caller's again.
-    pub fn release(self: @&Trace) -> [SyscallEvent]
+    # Let go: the trace is Free, and the object it recorded into is the
+    # caller's again.
+    pub fn release(self: @&Trace) -> u64
         self.state = TraceState.Free
-        self.ring.slots
+        self.ring.object
 
     fn take_wake(self: @&Trace) -> Option<u64>
         let owed: bool = self.owed

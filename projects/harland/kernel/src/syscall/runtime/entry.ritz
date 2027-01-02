@@ -19,7 +19,8 @@ import proc.table { PROC_BSP_CPU, proc_note_bsp_rows }
 import proc.forwards { Caller, forwards_caller }
 import proc.stretch { Site, stretch_name }
 import proc.fwd_kinds { fwd_open_begin, fwd_kinds_note_open }
-import trace.log { CallStart, trace_lock_init, trace_start }
+import trace.log { TracedCall, is_traced, trace_lock_init, trace_start }
+import trace.path { trace_entering }
 import proc.sched { sched_forward, sched_return_home, sched_user_safe_point }
 import syscall.runtime.filefault { file_call_begin, file_call_end, frames_keep_some }
 import syscall.stack { syscall_stack_init, syscall_stack_check }
@@ -53,7 +54,8 @@ import syscall.runtime.blockkey {
 import debug.rdb { rdb_line_init }
 import syscall.runtime.prof { sys_prof_start_handler, sys_prof_stop_handler, sys_prof_drain_handler }
 import syscall.runtime.trace {
-    sys_trace_attach_handler, sys_trace_detach_handler, sys_trace_read_handler,
+    sys_trace_attach_handler, sys_trace_detach_handler, sys_trace_wait_handler,
+    trace_rings_init,
 }
 import syscall.runtime.net {
     sys_net_info_handler, sys_net_addr_handler, sys_net_attach_handler, sys_net_publish_handler,
@@ -156,6 +158,7 @@ pub fn syscall_init()
 
     # The event ring's lock, before a user program can issue a syscall.
     trace_lock_init()
+    trace_rings_init()
     # The debugger's line, before SpawnTraced can trace a program.
     rdb_line_init()
     # Handlers go in before the first user program can issue a syscall.
@@ -269,7 +272,7 @@ fn syscall_table_init()
     syscall_register(Syscall.AcpiPoweroff, sys_acpi_poweroff_handler)
     syscall_register(Syscall.Reboot, sys_reboot_handler)
     syscall_register(Syscall.BootProgress, sys_boot_progress_handler)
-    syscall_register(Syscall.TraceRead, sys_trace_read_handler)
+    syscall_register(Syscall.TraceWait, sys_trace_wait_handler)
     syscall_register(Syscall.TraceAttach, sys_trace_attach_handler)
     syscall_register(Syscall.TraceDetach, sys_trace_detach_handler)
     syscall_register(Syscall.FbInfo, sys_fb_info_handler)
@@ -481,14 +484,23 @@ fn dispatch_to_end(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
             Done(result) => return result
             Again => pass
 
-# The slot of the process making syscall `rax`, when it is an Open or an
-# Openat; None for other calls and for a call with no process.
-fn open_caller_slot(rax: u64, who: Option<Caller>) -> Option<i32>
-    if rax != (Syscall.Open as u64) and rax != (Syscall.Openat as u64)
-        return None
+fn is_open(nr: u64) -> bool
+    nr == Syscall.Open as u64 or nr == Syscall.Openat as u64
+
+# An Open or Openat by `who`. Its branch is kept in its slot's row, since it
+# may park and let another Open run (proc/fwd_kinds.ritz); refused until it
+# names one.
+fn dispatch_open(
+    who: @Option<Caller>, forwarded: bool, rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64,
+) -> i64
     match who
-        Some(c) => Some(c.slot)
-        None => None
+        Some(c) =>
+            fwd_open_begin(c.slot)
+            let result: i64 = dispatch_to_end(rax, rdi, rsi, rdx, r10)
+            if forwarded
+                fwd_kinds_note_open(cpu_index(), c.slot)
+            result
+        None => dispatch_to_end(rax, rdi, rsi, rdx, r10)
 
 # Syscall handler (called from assembly)
 # Arguments: rax=syscall#, rdi=arg1, rsi=arg2, rdx=arg3, r10=arg4
@@ -512,27 +524,24 @@ pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if syscall_leaves_bsp_rows(rax)
         proc_note_bsp_rows()
     # Before the forward is counted: a traced call's record says whether one was.
-    let start: CallStart = trace_start(who, cpu)
+    var traced: Option<TracedCall> = None
+    if is_traced(@who)
+        traced = trace_start(who, cpu)
     let forwarded: bool = callsite_is_forwarded(cpu, rax, rdi, rdx, who)
     if forwarded
         sched_forward()
         let _ = fs_settle_parked()
-    if start.is_traced()
-        start.entering(rax, [rdi, rsi, rdx, r10])
-    # An Open's branch is kept in its slot's row, since it may park and let
-    # another Open run (proc/fwd_kinds.ritz); refused until it names one.
-    let open_slot: Option<i32> = open_caller_slot(rax, who)
-    match open_slot
-        Some(slot) => fwd_open_begin(slot)
+    match @traced
+        Some(call) => trace_entering(@call, rax, [rdi, rsi, rdx, r10])
         None => pass
-    let result: i64 = dispatch_to_end(rax, rdi, rsi, rdx, r10)
-    match open_slot
-        Some(slot) =>
-            if forwarded
-                fwd_kinds_note_open(cpu_index(), slot)
+    var result: i64 = 0
+    if is_open(rax)
+        result = dispatch_open(@who, forwarded, rax, rdi, rsi, rdx, r10)
+    else
+        result = dispatch_to_end(rax, rdi, rsi, rdx, r10)
+    match @traced
+        Some(call) => call.returned(rax, [rdi, rsi, rdx, r10], result)
         None => pass
-    if start.is_traced()
-        start.returned(rax, [rdi, rsi, rdx, r10], result)
     syscall_stack_check()
     # A Ctrl-C that arrived during the syscall kills the foreground process
     # now, before it returns to ring 3. The console is the BSP's:

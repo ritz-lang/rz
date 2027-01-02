@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed (Aaron, 2026-12-16). Stages T1-T6 are AGAST cards under the tracing milestone |
+| Status | Decided (Aaron, 2026-12-16). Stages T1-T6 are AGAST cards under the tracing milestone; "What has landed" says how far they are |
 | Date | 2026-12-16 |
 | Audience | Harland kernel, netd, dash; whoever tunes Harland from inside it |
 | Builds on | SMP_USER.md §2 (a process is owned by the CPU it is on); the `/sys` forwarding counters (#6521); CAP_TYPE_JOB |
@@ -27,27 +27,27 @@ Steps 2-4 have cards already. This document is step 1. Its output is plain text 
 
 When a process is traced, the kernel writes one fixed-size record per syscall into a ring of shared memory that the tracer maps read-only.
 
-- **No lock.** SMP_USER.md §2 makes a process owned by the CPU it is on: its home, or the BSP during a forwarded call. Only one CPU runs a process's syscall at a time, so a ring has one writer, whichever CPU that is. Moving a process between CPUs already publishes its state with release ordering, so the next writer sees the last one's index.
+- **One writer.** SMP_USER.md §2 makes a process owned by the CPU it is on: its home, or the BSP during a forwarded call. Only one CPU runs a process's syscall at a time, so a ring has one writer, whichever CPU that is, and its reader takes no lock. The writer takes its trace's own, which only an attach, a detach and a wait contend for: a detach on another CPU must not free the ring under it.
 - **Off costs one branch.** `syscall_handler` (`syscall/runtime/entry.ritz`) reads a per-process `trace` byte in the process's table row. A process nobody traces pays nothing else.
 - **The record is written once, on the way out,** with both timestamps. `Exit` and a call that kills its caller never return, so they write their record on the way in, flagged `NO_RETURN`.
-- **The kernel never reads what the tracer writes.** The ring overwrites. The kernel advances its own `head` and the tracer keeps its own read index. A gap in `seq` is a drop, and the header counts drops. A tracer that falls behind loses records; it never slows or blocks the traced process.
+- **The kernel never reads what the tracer writes.** The ring overwrites. The kernel advances its own `head` and the tracer keeps its own read index. A gap in `seq` is a drop, and the tracer counts it: only the tracer knows what it had read. A tracer that falls behind loses records; it never slows or blocks the traced process.
 
 ```
-ring header (64 B): magic u32 | version u16 | record_size u16 | slots u32 | pad u32
-                    head u64 (next seq the kernel writes) | drops u64 | pid u64 | flags u64 | pad
+ring header (64 B): magic u32 | version u16 | record_size u16 | slots u32 | ended u32
+                    head u64 (next seq the kernel writes) | tsc_hz u64 | pid u64 | flags u64 | pad
 record (128 B):     seq u64 | tsc_in u64 | tsc_out u64 | nr u32 | cpu u16 | flags u16
-                    args[4] u64 | result i64 | path_len u16 | pad[6]
-                    path[56]                          (only with TRACE_PATHS; else zero)
-flags: FORWARDED | BLOCKED (the call parked at least once) | NO_RETURN | PATH_TRUNCATED
+                    args[4] u64 | result i64 | path_len u16
+                    path[54]                          (only with TRACE_PATHS; else zero)
+flags: FORWARDED | NO_RETURN | BLOCKED (the call slept at least once) | PATH_CUT
 ```
 
 The default ring holds 512 records (64 KiB plus the header page). `TraceAttach` takes a size of up to 8192 records.
 
 ### 2. Authority: a new right on the job, TRACE
 
-`TraceAttach(job_handle, pid, flags, slots) -> shm handle` requires a `CAP_TYPE_JOB` handle with the new `CAP_RIGHT_TRACE`, and `pid` must be in that job or one of its child jobs. `INSPECT` is not enough: listing a job's processes is not the same as seeing their arguments.
+`TraceAttach(pid, slots, flags) -> shm handle` requires the caller to hold a `CAP_TYPE_JOB` handle with `CAP_RIGHT_TRACE`, and `pid` must be in that job or one of its child jobs. `INSPECT` is not enough: listing a job's processes is not the same as seeing their arguments.
 
-- `TraceDetach(shm handle)` stops the trace. So does the tracer closing the handle or exiting: the kernel clears `traced` and frees the ring when the last mapping goes away.
+- `TraceDetach(pid)` stops the trace. So does the tracer closing the handle or exiting: the kernel clears `traced` and frees the ring when its mapping goes away.
 - **One tracer per process.** A second attach returns `Busy`.
 - **Who gets the right:** the session's root job carries `TRACE` for the user's own processes, and the admin session carries it for svcd's job, which holds netd and the other services. A process cannot trace a process outside every job it holds.
 - `strace -- cmd` spawns `cmd` held (`SPAWN_STOPPED`), attaches, then starts it (`SpawnStart`), so no early calls are missed. `cmd` is born in strace's own job, which strace needs `TRACE` on.
@@ -56,7 +56,7 @@ The default ring holds 512 records (64 KiB plus the header page). `TraceAttach` 
 
 The kernel records the four argument registers as raw numbers. It does not copy the memory they point to. That keeps user-memory reads off the hot path, and file contents, keys and passwords never enter a ring.
 
-The one exception is a path. With `TRACE_PATHS`, the calls that take a path (`Open`, `Stat`, `Lstat`, `Readlink`, `Mkdir`, `Unlink`, `Rename`'s first path, the program of `Spawn` and `SpawnArgs`) copy up to 56 bytes of it through the existing `uptr_check_read` check, keeping the **end** of the path, because the leaf names the probe. `PATH_TRUNCATED` marks a cut. That is the data #6526 needs: the list of paths ritz1 `Lstat`s.
+The one exception is a path. With `TRACE_PATHS`, the calls that take a path (`Open`, `Stat`, `Lstat`, `Readlink`, `Mkdir`, `Unlink`, `Rename`'s first path, the program of `Spawn` and `SpawnArgs`) copy up to 54 bytes of it through the existing `uptr_check_read` check, keeping the **end** of the path, because the leaf names the probe. `PATH_CUT` marks a cut. That is the data #6526 needs: the list of paths ritz1 `Lstat`s.
 
 Names and argument types come from one table. The `Syscall` enum in `ritzlib/harland/abi.ritz` stays the source of the numbers, and a table beside it, `ritzlib.harland.syscall_table` (name, argument kinds, which argument is a path), is shared by the kernel's `TRACE_PATHS` check and the `strace` decoder, so the two cannot drift. A test fails if a `Syscall` has no row.
 
@@ -132,16 +132,15 @@ T1 comes first. T2 and T3 need T1. T4 and T5 need nothing from T1-T3 and can run
 
 ## What has landed
 
-The syscall trace is §1's ring, less two things: the ring is the kernel's
-and is read by copy through `TraceRead`, not mapped into the tracer, and it
-records no paths (`TRACE_PATHS`, §3). Its authority is §2's: `TRACE` on the
-job. `strace` (§4, T2) has `-p` and `--`; `-c`, `--paths` and `--json` have
+T1 has landed: the syscall trace is §1's ring, with §2's authority and §3's
+paths. `strace` (§4, T2) has `-p` and `--`; `-c`, `--paths` and `--json` have
 not landed. dash's column (§5, T3) has landed. So have netd's
 capture ring (§6, T4) and `tcpdump` (§7, T5).
 
-The ring, a trace's life and strace's lines are in `trace_abi/`, the pcap
-bytes in `pcap/`; the event's 72 bytes are `ritzlib.harland.trace_event`. The
-kernel (`kernel/src/trace/log.ritz`) and `strace` use those units, and
+The ring, both its ends, is `ritzlib.harland.trace_ring`, and the event's 128
+bytes `ritzlib.harland.trace_event`. A trace's life and strace's lines are in
+`trace_abi/`, the pcap bytes in `pcap/`. The kernel
+(`kernel/src/trace/log.ritz`) and `strace` use those units, and
 `ritzlib.trace`'s `Tracer` is the three calls below for any program. dash does
 not trace: it reads two counters per process from `/sys/proc/table`.
 
@@ -149,15 +148,19 @@ not trace: it reads two counters per process from `/sys/proc/table`.
 
 | Call | Does |
 |---|---|
-| `TraceAttach(pid, events)` 0xB18 | records `pid`'s syscalls from its next one on, keeping the last `events` unread (1 to 8192; `Tracer.attach` asks for 512). Returns the TSC's rate in Hz |
-| `TraceRead(pid, buf, len, *dropped)` 0xB13 | copies the oldest whole events, at most 64, and how many were overwritten since the last read. Sleeps until there is one; 0 bytes once the process has exited and all were read |
-| `TraceDetach(pid)` 0xB19 | stops the trace and frees its ring |
+| `TraceAttach(pid, events, flags)` 0xB18 | records `pid`'s syscalls from its next one on into a new ring of `events` (1 to 8192; `Tracer.attach` asks for 512). Returns a handle to the ring, a shared object, with `READ` and nothing else: the tracer maps it with `ShmMap`, can't write to it and can't pass it on. `flags` is 0 or `TRACE_PATHS` 1 |
+| `TraceWait(pid, seen)` 0xB13 | sleeps until event number `seen` is in the ring or the process has exited, then returns 0 |
+| `TraceDetach(pid)` 0xB19 | stops the trace and takes back the ring, its mapping and its handle |
+
+Reading takes no system call: a tracer calls `TraceWait` only when it has read
+everything.
 
 **Off costs one load and a branch.** A byte in the process's table row names
 its trace. `syscall_handler` and the VM
 hypercall read it on the way in; 0 is untraced, and nothing else of the
 trace runs: no lock, no clock, no write. The ring exists only while a tracer
-holds it.
+holds it. A process that goes to sleep in the kernel adds one to a count in
+its row, traced or not; that is what `BLOCKED` is told by.
 
 **Attach** needs a JOB handle with `CAP_RIGHT_TRACE` (`JOB_RIGHT_TRACE` in
 ritzlib) on the job the process is in, or on a job above it. Any other pid,
@@ -166,17 +169,35 @@ only there: the trace is then the tracer's until it detaches. A process has
 one tracer, and a second attach is `Busy`; a process cannot trace itself
 (`Inval`); one that has exited is `Srch`.
 
-**The trace ends** when its tracer detaches or exits, however it exits, and
-the ring is freed. When the traced process exits first, its last events stay
+**The trace ends** when its tracer detaches, gives up the ring's handle or
+exits, however it exits, and the ring is freed. When the traced process exits first, its last events stay
 until the tracer has read them and let go, whether or not its parent has
 collected it.
 
-**The ring overwrites.** A full ring gives up its oldest unread event for the
-new one, so a tracer that falls behind loses the past. Each event carries
-`seq`, its place in the trace from 0: a gap is a loss, and `dropped` counts it.
-The traced process never waits. The ring is behind its trace's own lock,
-which only the traced process's CPU and the tracer's read take, and an event
-wakes the tracer only when a read is asleep.
+**The ring overwrites.** A full ring gives up its oldest event for the new
+one, read or not, so a tracer that falls behind loses the past. Each event
+carries `seq`, its place in the trace from 0: a gap is a loss, and the
+tracer's `dropped` counts it. The traced process never waits for the tracer,
+and an event wakes the tracer only when it is asleep in `TraceWait`.
+
+**The ring** is a page that begins with the header, then the events. Its
+writer fills a slot as a seqlock: `seq` all ones while it writes, then the
+event's number, then `head`. A reader copies event `n` when `n < head`, and has
+it if the slot's `seq` is still `n` after the copy; otherwise it is lost.
+
+| Offset | Header field | |
+|---:|---|---|
+| 0 | `magic` u32 | `TRNG` |
+| 4 | `version` u16 | 1 |
+| 6 | `record_size` u16 | 128 |
+| 8 | `slots` u32 | events the ring holds |
+| 12 | `ended` u32 | 1 once the process has exited, after its last event |
+| 16 | `head` u64 | events written so far |
+| 24 | `tsc_hz` u64 | the TSC's rate |
+| 32 | `pid` u64 | the process traced |
+| 40 | `flags` u64 | `TraceAttach`'s |
+
+An event, 128 bytes, 32 to a page:
 
 | Offset | Field | |
 |---:|---|---|
@@ -185,9 +206,19 @@ wakes the tracer only when a read is asleep.
 | 16 | `tsc_out` u64 | and as it left |
 | 24 | `nr` u32 | the native syscall number |
 | 28 | `cpu` u16 | the CPU the process made it on |
-| 30 | `flags` u16 | `FORWARDED` 1: some of the call ran on the BSP, by the call's own forward or its handler's. `NO_RETURN` 2: recorded on the way in |
+| 30 | `flags` u16 | `FORWARDED` 1: some of the call ran on the BSP, by the call's own forward or its handler's. `NO_RETURN` 2: recorded on the way in. `BLOCKED` 4: the process slept in the call at least once. `PATH_CUT` 8: `path` is the end of a longer one |
 | 32 | `args` 4 x u64 | the argument registers, as numbers |
 | 64 | `result` i64 | what the caller got; negative is the failure |
+| 72 | `path_len` u16 | bytes of `path` used |
+| 74 | `path` 54 bytes | with `TRACE_PATHS`, the end of the path the call was given |
+
+**Paths.** Under `TRACE_PATHS` a call whose row in
+`ritzlib.harland.syscall_table` has a `Path` argument carries its first one as
+the caller wrote it, not resolved. It is read before the call runs, from the
+checked user range and nowhere else. A path of over 54 bytes keeps its end. A
+path that cannot be read, or is over 4096 bytes, or lies in a page of a mapped
+file that is not in memory yet, is not in the event: `path_len` is 0.
+No other memory an argument points to is ever read.
 
 A call is recorded as it returns, so events are in the order calls end.
 `Exit` never returns: it is recorded on its way in, `NO_RETURN`, with no
@@ -219,7 +250,7 @@ program of a Prism session inherits the session's `TRACE` today; an app
 confined to its own capabilities is to be started without it.
 
 `/bin/strace -p PID` attaches and prints a line per call as they come, until
-PID exits (status 0) or Ctrl-C (130). It sleeps in `TraceRead` between them.
+PID exits (status 0) or Ctrl-C (130). It sleeps in `TraceWait` between them.
 
 `/bin/strace -- CMD ARGS...` runs CMD, found on `PATH` as the shell finds it,
 and prints every call from its first to its `Exit`. CMD has strace's own

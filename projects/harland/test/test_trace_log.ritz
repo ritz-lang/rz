@@ -1,23 +1,24 @@
 # Harland's syscall traces (kernel/src/trace/log.ritz) on the host: attach,
 # record, read and let go over a real process table.
 import ritzlib.harland.syscall_table { SYSCALL_ARGS }
-import ritzlib.harland.trace_event { SyscallEvent }
+import ritzlib.harland.trace_event { SyscallEvent, TracePath }
+import ritzlib.harland.trace_ring { TraceRingReader }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import proc.forwards { Caller, forwards_note }
 import test.support.proc_exit { exit_current }
+import test.support.trace_ring { RING_EVENTS, RingMemory }
 import proc.table {
-    BLOCK_TRACE, MAX_PROCS, PROC_BLOCKED, PROC_RUNNING, proc_at, proc_block, proc_enter_init,
-    proc_exit_begin, proc_exit_finish, proc_new_child, proc_set_current, proc_start, proc_state,
-    proc_table_reset, proc_trace,
+    BLOCK_TRACE, MAX_PROCS, PROC_BLOCKED, PROC_RUNNING, proc_at, proc_block, proc_count_park,
+    proc_enter_init, proc_exit_begin, proc_exit_finish, proc_new_child, proc_set_current,
+    proc_start, proc_state, proc_table_reset, proc_trace,
 }
 import sync.spin { SpinGuard, spin_lock, spin_unlock }
 import trace.log {
-    AttachError, CallStart, g_traces, trace_attach, trace_detach, trace_end, trace_read,
-    trace_start, trace_take_held,
+    AttachError, TracedCall, g_traces, is_traced, trace_attach, trace_detach, trace_end,
+    trace_has_news, trace_start, trace_take_ring,
 }
-import trace_abi.ring { Drain }
-import trace_abi.trace { TraceRead }
+import trace_abi.trace { TraceRing }
 
 # proc.table reaches the CPU through these hooks (arch/x86_64/percpu.ritz,
 # sync/idle.ritz in the kernel); nothing here runs them.
@@ -31,7 +32,7 @@ pub fn cpu_kick_if_idle(cpu: i32)
     return
 
 const INIT: u64 = 1
-const CAP: i64 = 4
+const RING: u64 = 40                     # the object a test's ring is in
 const NR_READ: u64 = 0x101
 const NR_EXIT: u64 = 0x201
 const NO_ARGS: [SYSCALL_ARGS]u64 = [0, 0, 0, 0]
@@ -40,9 +41,8 @@ const NO_ARGS: [SYSCALL_ARGS]u64 = [0, 0, 0, 0]
 [[test_helper]]
 fn one_child() -> Caller
     proc_table_reset()
-    for pid in 1..=(MAX_PROCS as u64)
-        while trace_take_held(pid).is_some()
-            pass
+    for i in 0..MAX_PROCS
+        let _ = g_traces[i].trace.release()
     assert proc_enter_init(0) == 0, "init enters the table"
     another_child()
 
@@ -53,45 +53,37 @@ fn another_child() -> Caller
     proc_start(slot)
     Caller { slot: slot, pid: proc_at(slot).pid }
 
-# `who` makes one local call returning `result`.
+# `who`, which is traced, starts a call on CPU `cpu`.
+[[test_helper]]
+fn started(who: Caller, cpu: i32) -> TracedCall
+    match trace_start(Some(who), cpu)
+        Some(call) => call
+        None =>
+            assert false, "it is traced"
+            unreachable("the assert ended the test")
+
+# `who` makes one local call returning `result`, traced or not.
 fn call(who: Caller, result: i64)
-    let start: CallStart = trace_start(Some(who), 0)
-    start.returned(NR_READ, NO_ARGS, result)
+    match trace_start(Some(who), 0)
+        Some(c) => c.returned(NR_READ, NO_ARGS, result)
+        None => pass
 
 [[test_helper]]
-fn attached(target: u64, owner: u64, slots: [SyscallEvent])
-    match trace_attach(target, owner, slots)
+fn attached(target: u64, owner: u64, ring: TraceRing)
+    match trace_attach(target, owner, ring)
         Ok(_) => pass
         Err(_) =>
             assert false, "the attach is granted"
 
-# What `owner`'s next read of `target` takes. Fails the calling test when it
-# holds no trace of it.
+# Whether `owner`, who has read `seen` events of `target`, has more to see.
+# Fails the calling test when it holds no trace of it.
 [[test_helper]]
-fn reads(target: u64, owner: u64, out: [SyscallEvent]) -> TraceRead
-    match trace_read(target, owner, out)
+fn news(target: u64, owner: u64, seen: u64) -> bool
+    match trace_has_news(target, owner, seen)
         Some(found) => found
         None =>
             assert false, "the owner's trace"
-            TraceRead.Finished
-
-[[test_helper]]
-fn drained(target: u64, owner: u64, out: [SyscallEvent]) -> Drain
-    match reads(target, owner, out)
-        Events(d) => d
-        _ =>
-            assert false, "there are events"
-            Drain { count: 0, dropped: 0 }
-
-fn is_empty(found: TraceRead) -> bool
-    match found
-        Empty => true
-        _ => false
-
-fn is_finished(found: TraceRead) -> bool
-    match found
-        Finished => true
-        _ => false
+            false
 
 # An untraced process's calls read no clock, take no lock and write no
 # trace. Every lock is held here: a call that took one would never return.
@@ -100,13 +92,13 @@ fn test_untraced_process_takes_no_lock_and_records_nothing() -> i32
     let child = one_child()
     for i in 0..MAX_PROCS
         spin_lock(@g_traces[i].lock)
-    let start: CallStart = trace_start(Some(child), 0)
-    assert not start.is_traced() and start.tsc == 0, "nothing asked of the clock"
-    start.returned(NR_READ, NO_ARGS, 0)
-    let idle: CallStart = trace_start(None, 0)
-    assert not idle.is_traced(), "nor on an idle context"
-    let astray: CallStart = trace_start(Some(Caller { slot: MAX_PROCS, pid: 9 }), 0)
-    assert not astray.is_traced(), "nor outside the table"
+    assert trace_start(Some(child), 0).is_none(), "untraced"
+    let asked: Option<Caller> = Some(child)
+    assert not is_traced(@asked), "and the question alone says so"
+    call(child, 0)
+    assert trace_start(None, 0).is_none(), "nor on an idle context"
+    let astray = Caller { slot: MAX_PROCS, pid: 9 }
+    assert trace_start(Some(astray), 0).is_none(), "nor outside the table"
     for i in 0..MAX_PROCS
         spin_unlock(@g_traces[i].lock, SpinGuard { was_on: false })
         assert g_traces[i].trace.is_free(), "no trace was made"
@@ -118,18 +110,20 @@ fn test_untraced_process_takes_no_lock_and_records_nothing() -> i32
 fn test_attach_records_the_calls_after_it() -> i32
     let child = one_child()
     let other = another_child()
-    let before: CallStart = trace_start(Some(child), 0)
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
-    before.returned(NR_READ, NO_ARGS, 1)
+    let before: Option<TracedCall> = trace_start(Some(child), 0)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
+    assert before.is_none(), "a call under way is not in the trace"
     call(other, 2)
-    let start: CallStart = trace_start(Some(child), 3)
+    let asked: Option<Caller> = Some(child)
+    assert is_traced(@asked), "traced from the attach on"
+    let start: TracedCall = started(child, 3)
     start.returned(NR_READ, [5, 6, 7, 8], 9)
-    var out: [CAP]SyscallEvent
-    assert drained(child.pid, INIT, @out).count == 1, "the one call after the attach"
+    var out: [RING_EVENTS]SyscallEvent
+    assert memory.events(@out) == 1, "the one call after the attach"
     assert out[0].nr as u64 == NR_READ and out[0].result == 9, "the call"
     assert out[0].args[0] == 5 and out[0].args[3] == 8, "its arguments"
-    assert out[0].cpu == 3 and not out[0].is_forwarded() and out[0].returned(), "where it ran"
+    assert out[0].cpu == 3 and out[0].flags == 0, "where it ran"
     assert out[0].tsc_in > 0 and out[0].tsc_out >= out[0].tsc_in, "when"
     0
 
@@ -138,30 +132,59 @@ fn test_attach_records_the_calls_after_it() -> i32
 [[test]]
 fn test_a_forwarded_call_is_flagged() -> i32
     let child = one_child()
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
-    let start: CallStart = trace_start(Some(child), 2)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
+    let start: TracedCall = started(child, 2)
     forwards_note(NR_READ, 2, Some(child), true)
     start.returned(NR_READ, NO_ARGS, 0)
     call(child, 0)
-    var out: [CAP]SyscallEvent
-    assert drained(child.pid, INIT, @out).count == 2, "both calls"
-    assert out[0].is_forwarded(), "the forwarded one"
+    var out: [RING_EVENTS]SyscallEvent
+    assert memory.events(@out) == 2, "both calls"
+    assert out[0].is_forwarded() and not out[0].is_blocked(), "the forwarded one"
     assert not out[1].is_forwarded(), "the local one"
     0
 
-# A full ring keeps the newest calls and counts the ones it overwrote.
+# A call whose process slept between its start and its end is flagged; the
+# next is not, nor is one during which another process slept.
 [[test]]
-fn test_a_full_trace_keeps_the_newest_calls() -> i32
+fn test_a_call_that_slept_is_flagged() -> i32
     let child = one_child()
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
-    for i in 0..CAP + 2
-        call(child, i)
-    var out: [CAP]SyscallEvent
-    let d = drained(child.pid, INIT, @out)
-    assert d.count == CAP and d.dropped == 2, "the ring's worth, and the loss"
-    assert out[0].result == 2 and out[CAP - 1].result == CAP + 1, "the newest"
+    let other = another_child()
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
+    let sleeps: TracedCall = started(child, 0)
+    proc_count_park(child.slot)
+    sleeps.returned(NR_READ, NO_ARGS, 0)
+    let runs: TracedCall = started(child, 0)
+    proc_count_park(other.slot)
+    runs.returned(NR_READ, NO_ARGS, 0)
+    var out: [RING_EVENTS]SyscallEvent
+    assert memory.events(@out) == 2, "both calls"
+    assert out[0].is_blocked() and not out[0].is_forwarded(), "the one that slept"
+    assert not out[1].is_blocked(), "the one that did not"
+    0
+
+# A path goes with its call, for a tracer that asked; a call entered with
+# none has none.
+[[test]]
+fn test_a_path_is_recorded_when_asked_for() -> i32
+    let child = one_child()
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, true))
+    var path: TracePath = TracePath.none()
+    path.bytes[0] = 'p'
+    path.len = 1
+    let first: TracedCall = started(child, 0)
+    assert first.wants_path(), "asked"
+    first.entering(NR_READ, NO_ARGS, @path)
+    first.returned(NR_READ, NO_ARGS, 0)
+    call(child, 0)
+    var out: [RING_EVENTS]SyscallEvent
+    assert memory.events(@out) == 2, "both calls"
+    assert out[0].path_text().eq("p") and out[1].path_text().is_empty(), "the first one's"
+    assert trace_detach(child.pid, INIT).is_some(), "the tracer lets go"
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
+    assert not started(child, 0).wants_path(), "nor asked for next time"
     0
 
 # A process has one tracer: a second attach is Busy, the same tracer's too,
@@ -170,70 +193,77 @@ fn test_a_full_trace_keeps_the_newest_calls() -> i32
 fn test_a_second_attach_is_busy() -> i32
     let child = one_child()
     let rival = another_child()
-    var first: [CAP]SyscallEvent
-    var second: [CAP]SyscallEvent
-    attached(child.pid, INIT, @first)
-    assert refusal(child.pid, rival.pid, @second) == AttachError.Busy, "a rival"
-    assert refusal(child.pid, INIT, @second) == AttachError.Busy, "its own tracer again"
-    assert refusal(9999, INIT, @second) == AttachError.NoProcess, "nobody"
-    let none: [SyscallEvent] = @second
-    assert refusal(rival.pid, INIT, none[0..0]) == AttachError.NoRoom, "nowhere to record"
+    var first: RingMemory
+    var second: RingMemory
+    let spare: TraceRing = second.ring(child.pid, RING + 1, false)
+    attached(child.pid, INIT, first.ring(child.pid, RING, false))
+    assert refusal(child.pid, rival.pid, spare) == AttachError.Busy, "a rival"
+    assert refusal(child.pid, INIT, spare) == AttachError.Busy, "its own tracer again"
+    assert refusal(9999, INIT, spare) == AttachError.NoProcess, "nobody"
     call(child, 7)
-    var out: [CAP]SyscallEvent
-    assert drained(child.pid, INIT, @out).count == 1, "the first tracer still reads"
-    assert trace_read(child.pid, rival.pid, @out).is_none(), "the rival reads nothing"
+    assert news(child.pid, INIT, 0), "the first tracer's trace goes on"
+    assert trace_has_news(child.pid, rival.pid, 0).is_none(), "the rival waits for nothing"
     assert trace_detach(child.pid, rival.pid).is_none(), "and stops nothing"
     assert trace_detach(child.pid, INIT).is_some(), "the tracer lets go"
-    attached(child.pid, rival.pid, @second)
+    attached(child.pid, rival.pid, spare)
     0
 
 [[test_helper]]
-fn refusal(target: u64, owner: u64, slots: [SyscallEvent]) -> AttachError
-    match trace_attach(target, owner, slots)
+fn refusal(target: u64, owner: u64, ring: TraceRing) -> AttachError
+    match trace_attach(target, owner, ring)
         Ok(_) =>
             assert false, "the attach is refused"
             AttachError.NoRoom
         Err(e) => e
 
-# Detach gives the ring's memory back and the process is untraced again; a
+# Detach gives the ring's object back and the process is untraced again; a
 # call that was under way records nothing.
 [[test]]
 fn test_detach_returns_the_ring_and_stops_recording() -> i32
     let child = one_child()
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
     assert proc_trace(child.slot).is_some(), "traced"
-    let under_way: CallStart = trace_start(Some(child), 0)
-    match trace_detach(child.pid, INIT)
-        Some(back) =>
-            let mine: [SyscallEvent] = @slots
-            assert back.ptr == mine.ptr and back.len == CAP, "the memory attach was given"
-        None =>
-            assert false, "the tracer held it"
+    let under_way: TracedCall = started(child, 0)
+    assert trace_detach(child.pid, INIT).unwrap_or(0) == RING, "the object attach was given"
     assert proc_trace(child.slot).is_none(), "untraced"
-    slots[0].result = 77
     under_way.returned(NR_READ, NO_ARGS, 1)
-    assert slots[0].result == 77, "nothing is written to memory given back"
+    var out: [RING_EVENTS]SyscallEvent
+    assert memory.events(@out) == 0, "nothing is written to a ring given back"
     assert trace_detach(child.pid, INIT).is_none(), "once"
     0
 
-# A tracer's exit gives back every ring it holds, of live processes and
-# exited ones, and none of another tracer's.
+# A ring whose reader has gone ends its own trace and no other.
 [[test]]
-fn test_a_tracers_exit_returns_every_ring() -> i32
+fn test_a_dropped_ring_ends_its_trace() -> i32
+    let child = one_child()
+    let other = another_child()
+    var first: RingMemory
+    var second: RingMemory
+    attached(child.pid, INIT, first.ring(child.pid, RING, false))
+    attached(other.pid, INIT, second.ring(other.pid, RING + 1, false))
+    assert trace_take_ring(RING), "its trace"
+    assert proc_trace(child.slot).is_none(), "ended"
+    assert proc_trace(other.slot).is_some(), "the other goes on"
+    assert not trace_take_ring(RING), "once"
+    0
+
+# Each ring a tracer drops ends its own trace, of a live process or an exited
+# one, and none of another tracer's.
+[[test]]
+fn test_a_tracers_rings_end_live_and_exited_traces() -> i32
     let live = one_child()
     let gone = another_child()
     let rivals = another_child()
-    var slots: [3 * CAP]SyscallEvent
-    let all: [SyscallEvent] = @slots
-    attached(live.pid, INIT, all[0..CAP])
-    attached(gone.pid, INIT, all[CAP..2 * CAP])
-    attached(rivals.pid, live.pid, all[2 * CAP..3 * CAP])
+    var memory: [3]RingMemory
+    attached(live.pid, INIT, memory[0].ring(live.pid, RING, false))
+    attached(gone.pid, INIT, memory[1].ring(gone.pid, RING + 1, false))
+    attached(rivals.pid, live.pid, memory[2].ring(rivals.pid, RING + 2, false))
     trace_end(gone)
-    var returned: i64 = 0
-    while trace_take_held(INIT).is_some()
-        returned += 1
-    assert returned == 2, "both of the tracer's rings"
+    assert trace_take_ring(RING), "the live process's"
+    assert trace_take_ring(RING + 1), "the exited one's"
+    assert trace_detach(live.pid, INIT).is_none(), "the tracer holds the first no more"
+    assert trace_detach(gone.pid, INIT).is_none(), "nor the second"
     assert proc_trace(live.slot).is_none(), "its live process is untraced"
     assert proc_trace(rivals.slot).is_some(), "the other tracer's is not"
     0
@@ -244,11 +274,12 @@ fn test_a_tracers_exit_returns_every_ring() -> i32
 [[test]]
 fn test_the_targets_exit_ends_the_trace() -> i32
     let child = one_child()
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
-    let start: CallStart = trace_start(Some(child), 0)
-    start.entering(NR_READ, NO_ARGS)
-    start.entering(NR_EXIT, [3, 0, 0, 0])
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
+    let start: TracedCall = started(child, 0)
+    let no_path: TracePath = TracePath.none()
+    start.entering(NR_READ, NO_ARGS, @no_path)
+    start.entering(NR_EXIT, [3, 0, 0, 0], @no_path)
     trace_end(child)
     assert proc_trace(child.slot).is_none(), "nothing more is recorded"
     let init: i32 = 0
@@ -259,11 +290,13 @@ fn test_the_targets_exit_ends_the_trace() -> i32
     let next = another_child()
     assert next.slot == child.slot, "the slot is reused"
     call(next, 5)
-    var out: [CAP]SyscallEvent
-    assert drained(child.pid, INIT, @out).count == 1, "Exit alone is recorded on its way in"
+    var reader: TraceRingReader = memory.reader()
+    var out: [RING_EVENTS]SyscallEvent
+    assert reader.is_ended(), "over"
+    assert reader.read(@out).count == 1, "Exit alone is recorded on its way in"
     assert out[0].nr as u64 == NR_EXIT and out[0].args[0] == 3, "Exit, with its status"
     assert not out[0].returned(), "which does not return"
-    assert is_finished(reads(child.pid, INIT, @out)), "then the end"
+    assert news(child.pid, INIT, 1), "the end is there to see"
     0
 
 # A tracer that found nothing sleeps until the target's next call, or its
@@ -272,17 +305,16 @@ fn test_the_targets_exit_ends_the_trace() -> i32
 fn test_an_event_or_the_exit_wakes_a_sleeping_tracer() -> i32
     let child = one_child()
     let init: i32 = 0
-    var slots: [CAP]SyscallEvent
-    var out: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
     proc_block(BLOCK_TRACE, 0)
-    assert is_empty(reads(child.pid, INIT, @out)), "nothing yet"
+    assert not news(child.pid, INIT, 0), "nothing yet"
     assert proc_state(init) == PROC_BLOCKED, "asleep"
     call(child, 0)
     assert proc_state(init) == PROC_RUNNING, "a call wakes it"
-    assert drained(child.pid, INIT, @out).count == 1, "with the call to read"
+    assert news(child.pid, INIT, 0), "with the call to read"
     proc_block(BLOCK_TRACE, 0)
-    assert is_empty(reads(child.pid, INIT, @out)), "nothing again"
+    assert not news(child.pid, INIT, 1), "nothing again"
     trace_end(child)
     assert proc_state(init) == PROC_RUNNING, "the exit wakes it"
     0
@@ -293,17 +325,16 @@ fn test_an_event_or_the_exit_wakes_a_sleeping_tracer() -> i32
 fn test_an_orphans_exit_wakes_its_sleeping_tracer() -> i32
     let child = one_child()
     let init: i32 = 0
-    var slots: [CAP]SyscallEvent
-    var out: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
     proc_block(BLOCK_TRACE, 0)
-    assert is_empty(reads(child.pid, INIT, @out)), "nothing yet"
+    assert not news(child.pid, INIT, 0), "nothing yet"
     proc_at(child.slot).detached = true
     proc_set_current(child.slot)
     assert proc_exit_begin(0) == 0, "it begins to exit"
     trace_end(child)
     assert proc_state(init) == PROC_RUNNING, "the tracer wakes"
-    assert is_finished(reads(child.pid, INIT, @out)), "to the end"
+    assert memory.reader().is_ended(), "to the end"
     proc_exit_finish(child.slot)
     proc_set_current(init)
     0
@@ -314,8 +345,8 @@ fn test_an_orphans_exit_wakes_its_sleeping_tracer() -> i32
 fn test_a_freed_slot_starts_untraced() -> i32
     let child = one_child()
     let init: i32 = 0
-    var slots: [CAP]SyscallEvent
-    attached(child.pid, INIT, @slots)
+    var memory: RingMemory
+    attached(child.pid, INIT, memory.ring(child.pid, RING, false))
     proc_at(child.slot).detached = true
     proc_set_current(child.slot)
     assert exit_current(0) == 0, "it exits"
@@ -330,11 +361,11 @@ fn test_a_freed_slot_starts_untraced() -> i32
 [[test]]
 fn test_attach_refuses_a_process_that_has_begun_to_exit() -> i32
     let child = one_child()
-    var slots: [CAP]SyscallEvent
+    var memory: RingMemory
     proc_set_current(child.slot)
     assert proc_exit_begin(0) == 0, "it begins to exit"
     proc_set_current(0)
-    match refusal(child.pid, INIT, @slots)
+    match refusal(child.pid, INIT, memory.ring(child.pid, RING, false))
         NoProcess => pass
         _ => assert false, "it is as good as gone"
     assert proc_trace(child.slot).is_none(), "nothing records it"

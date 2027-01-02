@@ -128,11 +128,9 @@ AREAS = {
         "sys_dataset_clone_handler", "sys_dataset_open_handler", "sys_dataset_confirm_handler",
         "sys_dataset_rollback_handler", "sys_dataset_discard_handler", "sys_dataset_ready_handler",
     ],
-    # TraceRead, TraceAttach and TraceDetach (0xB13, 0xB18, 0xB19): one
-    # process's syscall events, behind TRACE on its job. trace_process_exited
-    # is process.ritz's, for a traced or tracing process's exit.
-    "trace": ["sys_trace_read_handler", "sys_trace_attach_handler", "sys_trace_detach_handler",
-              "trace_process_exited"],
+    # TraceWait, TraceAttach and TraceDetach (0xB13, 0xB18, 0xB19): one
+    # process's syscall events, behind TRACE on its job.
+    "trace": ["sys_trace_wait_handler", "sys_trace_attach_handler", "sys_trace_detach_handler"],
     # DrvIrqWait (220)
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221), DrvDmaAlloc (222)
@@ -420,7 +418,7 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0x210, a wait on a set of children); 130 with Unlinkat and Symlinkat
     # (0x11F, 0x120); 131 with BlockHeaderRead (0xB12, the unlock client's
     # header copies); 132 with QueueGrant (0x80B, a queue pair lent to a
-    # QUEUE holder); 133 with TraceRead (0xB13, one process's syscall
+    # QUEUE holder); 133 with TraceWait (0xB13, one process's syscall
     # events); 134 with PanicTest (0xF05, the boot-suite runner's crash
     # suite); 135 with HomeKeyLoad (0xB14, a home key held for a job);
     # 136 with VfGrant (0x80C, an SR-IOV VF given to a VF holder); 137 with
