@@ -23,27 +23,41 @@
 # exchange that it is parked and looks once more, so a request published in
 # between is served, not slept on. With work already waiting the wait only
 # looks: the inbox is read every time round, however long the load lasts.
+#
+# svcd can have it replaced under load (docs/STORAGE_SERVICE.md section 6):
+# Prepare records what the next server seals under, and Freeze leaves the
+# handover snapshot in the name's kept memory and freezes the name. Then it
+# touches nothing until the next server has adopted the name, when it ends,
+# or until nobody has in THAW_AFTER_MS or svcd sends Thaw, when it serves on.
 
 import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
 import ritzlib.driver { device_assign, drv_notify_wait }
+import ritzlib.endian { endian_write_u64_le }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.harland.abi { KeptKind }
 import ritzlib.instant { Instant }
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
-import ritzlib.service { service_mount, service_serve }
+import ritzlib.service { service_freeze, service_keep, service_mount, service_serve, service_thaw }
 import ritzlib.shm { shm_map_handle, shm_notify }
-import ritzlib.span { Span, span_of_bytes }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import ritzlib.span { Span, span_from_ptr, span_of_bytes }
 import ritzlib.strview { StrView }
-import ritzlib.svc_control { CONTROL_FLAG, EXIT_DEVICE_UNFIT, Supervised, supervised }
-import ritzlib.time { now_unix_ns }
+import ritzlib.svc_control {
+    Asked, CONTROL_FLAG, ControlOp, ControlRefusal, EXIT_DEVICE_UNFIT, SCHEMA_BYTES, Supervised,
+    supervised,
+}
+import ritzlib.time { duration_ms, now_unix_ns, sleep }
 import blockdrv.arena { ARENA_RUNS_DEFAULT }
 import blockdrv.blk_bringup { blk_up }
 import blockdrv.blk_labels { BlkIo, BlkLabels, BlkTally }
 import blockdrv.blk_pci { PciDisk, PciDiskError }
+import blockdrv.blk_snapshot { blk_frozen_write }
 import blockdrv.disk { Disk }
+import blockdrv.frozen { BlkFrozen }
 import blockdrv.takeover { UpError }
 import blockdrv.virtio_blk { VirtioQueue }
 import driver_abi.boot { DriverBoot, driver_boot_at }
@@ -60,6 +74,7 @@ import goliathd.bringup { Format, PoolUpError, pool_up }
 import goliathd.grants { GrantPage, Grants }
 import goliathd.pool { Pool, PoolStats, Clocks }
 import goliathd.server { Round, Server, wait_ms }
+import goliathd.swap { LeaveError, leave, prepare, stay, swap_schema }
 import goliathd.sys_storage { PoolState, Snapshot, SYS_STORAGE_PREFIX, sys_answer }
 
 const STORAGE_NAME: StrView = "storage"
@@ -70,6 +85,17 @@ const EXIT_FAIL: i32 = 1
 # How often it looks up while it opens the pool.
 const LOOK_NS: i64 = 5_000_000
 const NS_PER_MS: i64 = 1_000_000
+
+# The name's kept record: the snapshot's length, then the snapshot. 1 MiB
+# holds the exchanges of 64 clients and some 30,000 open files.
+const RECORD_BYTES: i64 = 1048576
+const RECORD_LEN_BYTES: i64 = 8
+# How long a frozen name waits for a server to adopt it.
+const THAW_AFTER_MS: i64 = 5000
+# The longest a frozen server sleeps before it looks at its control page.
+const FROZEN_LOOK_MS: u64 = 5
+# The snapshot's producer build: a reader keys on its tags, not on this.
+const SNAPSHOT_BUILD: u64 = 0
 
 type PoolDisk = Attended<BlkLabels<VirtioQueue<PciDisk>>, Looper>
 
@@ -85,6 +111,8 @@ enum MainError
     Mount(Errno)
     Sysfs(Errno)
     Wait(Errno)
+    Replaced                         # the next server has the name: nothing is left to do
+    Unthawed                         # nobody took over, and the pool would not go on
 
 fn report(e: MainError)
     match e
@@ -107,6 +135,8 @@ fn report(e: MainError)
         Mount(errno) => print("[goliathd] FAIL: ServiceMount: {errno.name()}\n")
         Sysfs(errno) => print("[goliathd] FAIL: SysfsRegister: {errno.name()}\n")
         Wait(errno) => print("[goliathd] FAIL: the wait: {errno.name()}\n")
+        Replaced => print("[goliathd] replaced: the next server has the name\n")
+        Unthawed => print("[goliathd] FAIL: the pool would not go on after a thaw\n")
 
 fn clock_ns() -> i64
     Instant.now().nanos
@@ -178,6 +208,7 @@ struct Looper
     events: [WAIT_OUT_CAP]WaitEvent
     early: Vec<Early>
     looked_ns: i64
+    record: Option<[u8]>             # the kept memory a Freeze writes, mapped by Prepare
 
 # While the pool is opened: read the inbox and the control page. No transfer
 # is in flight between two of them, so an interrupt this wait takes is spent.
@@ -202,7 +233,7 @@ impl Looper
             irq: irq, mount: mount, svcd: svcd,
             sources: [WaitSource.of(0, 0); WAIT_SOURCE_CAP],
             events: [WaitEvent { handle: 0, bits: 0, grant: 0 }; WAIT_OUT_CAP],
-            early: vec_new<Early>(), looked_ns: clock_ns(),
+            early: vec_new<Early>(), looked_ns: clock_ns(), record: None,
         }
 
     # The pool is open: serve the clients that came before it was.
@@ -216,6 +247,121 @@ impl Looper
         match @self.svcd
             Some(page) => page.answer(clients as u64)
             None => pass
+
+    # What svcd asked on its page, if anything, done and answered.
+    fn serve_svcd(self: @&Looper, server: @&Server<PoolDisk>) -> Result<(), MainError>
+        let asked: Asked = match self.asked()
+            Some(a) => a
+            None =>
+                self.answer_svcd(server.clients())
+                return Ok(())
+        match asked.op
+            Some(op) =>
+                match op
+                    Schema => self.reply(asked.seq, schema_into(asked.buf_handle, asked.buf_bytes))
+                    Prepare => self.reply(asked.seq, self.prepare(server))
+                    Freeze =>
+                        match self.freeze(server, asked.deadline_ns)
+                            Ok(len) =>
+                                self.reply(asked.seq, Ok(len))
+                                return self.stay_frozen(server)
+                            Err(why) => self.reply(asked.seq, Err(why))
+                    # It overtook the Freeze it cancels: never frozen.
+                    Thaw => self.reply(asked.seq, Ok(0))
+                    Ping | SnapshotCopy | Adopt | Reference => self.answer_svcd(server.clients())
+                    Activate | Drain => self.answer_svcd(server.clients())
+            None => self.answer_svcd(server.clients())
+        Ok(())
+
+    fn asked(self: @Looper) -> Option<Asked>
+        match @self.svcd
+            Some(page) => page.page.next_asked()
+            None => None
+
+    fn reply(self: @Looper, seq: u32, outcome: Result<u64, ControlRefusal>)
+        match @self.svcd
+            Some(page) => page.reply(seq, outcome, 0)
+            None => pass
+
+    # Record what the next server seals under, and have the memory a Freeze
+    # writes at hand, so that it allocates nothing.
+    fn prepare(self: @&Looper, server: @&Server<PoolDisk>) -> Result<u64, ControlRefusal>
+        if self.record.is_none()
+            match kept_record()
+                Ok(room) => self.record = Some(room)
+                Err(_) => return Err(ControlRefusal.NoBuffer)
+        match prepare(server, fresh_salt)
+            Ok(_) => Ok(0)
+            Err(_) => Err(ControlRefusal.NotAdoptable)
+
+    # Stop: every change durable, the handover snapshot in the record, the
+    # disk's queue at rest and the name frozen, by `deadline_ns` (0 for no
+    # deadline). The snapshot's length. On a refusal it serves on.
+    fn freeze(
+        self: @&Looper, server: @&Server<PoolDisk>, deadline_ns: u64,
+    ) -> Result<u64, ControlRefusal>
+        let room: [u8] = match self.record
+            Some(found) => found
+            None => return Err(ControlRefusal.WrongState)
+        while server.pool().disk().reads_in_flight() > 0
+            if past(deadline_ns)
+                return Err(ControlRefusal.Late)
+            server.pool().disk().land()
+        if past(deadline_ns)
+            return Err(ControlRefusal.Late)
+        var w: SnapWriter = written<SnapWriter>(
+            snap_writer(room[RECORD_LEN_BYTES..room.len], SNAPSHOT_BUILD)
+        )?
+        match leave(server, @&w)
+            Ok(_) => pass
+            Err(why) =>
+                match why
+                    Record(e) => return Err(refusal_of(e))
+                    Pool(_) => return Err(ControlRefusal.NotAdoptable)
+        match freeze_name(server, @&w)
+            Ok(len) =>
+                endian_write_u64_le(room, 0, len)
+                Ok(len)
+            Err(why) =>
+                resume(server)?
+                Err(why)
+
+    # Frozen: touch nothing until the next server has the name, or nobody
+    # came for it. Clients that came meanwhile wait.
+    fn stay_frozen(self: @&Looper, server: @&Server<PoolDisk>) -> Result<(), MainError>
+        let none: Vec<u64> = vec_new<u64>()
+        let due: i64 = clock_ns() + THAW_AFTER_MS * NS_PER_MS
+        loop
+            let told: bool = self.told_to_thaw()
+            if told or clock_ns() >= due
+                match service_thaw(STORAGE_NAME)
+                    Ok(_) => break
+                    Err(_) => return Err(MainError.Replaced)
+            match self.wait(@none, @none, FROZEN_LOOK_MS)
+                Ok(n) =>
+                    for i in 0..n
+                        self.take_early(self.events[i])
+                # The disk, and its interrupt with it, may have moved.
+                Err(_) => sleep(duration_ms(FROZEN_LOOK_MS as i64))
+        # The thaw let the kept record go.
+        self.record = None
+        if resume(server).is_err()
+            return Err(MainError.Unthawed)
+        self.attach_early(server)
+        print("[goliathd] thawed: nobody took over, serving on\n")
+        Ok(())
+
+    # Whether svcd sent Thaw; anything else it asks of a frozen server is
+    # refused.
+    fn told_to_thaw(self: @Looper) -> bool
+        let asked: Asked = match self.asked()
+            Some(a) => a
+            None => return false
+        if asked.op.unwrap_or(ControlOp.Ping) == ControlOp.Thaw
+            self.reply(asked.seq, Ok(0))
+            return true
+        self.reply(asked.seq, Err(ControlRefusal.WrongState))
+        false
 
     fn take_early(self: @&Looper, ev: WaitEvent)
         if (ev.bits & EVENT_ATTACH) != 0
@@ -262,7 +408,7 @@ impl Looper
                     match e
                         Errno.Again => pass
                         _ => return Err(MainError.Wait(e))
-            self.answer_svcd(server.clients())
+            self.serve_svcd(server)?
 
     # One DrvNotifyWait: post the first notifies, then sleep on the
     # exchanges `ids`, the control page, the interrupt and the inbox for `ms`
@@ -303,6 +449,66 @@ impl Looper
                 serve_sys(ev.handle, @open_snapshot(server, self.mount))
             else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
                 drop_exchange(server, ev.handle)
+
+# True once CLOCK_MONOTONIC is past `deadline_ns`; never for 0, no deadline.
+fn past(deadline_ns: u64) -> bool
+    deadline_ns != 0 and clock_ns() as u64 > deadline_ns
+
+fn fresh_salt() -> Option<[16]u8>
+    var salt: [16]u8 = [0; 16]
+    match random_fill(@salt)
+        Ok(_) => Some(salt)
+        Err(_) => None
+
+# The memory the kernel keeps for the name's record, mapped.
+fn kept_record() -> Result<[u8], Errno>
+    let kept: CapHandle = service_keep(STORAGE_NAME, KeptKind.Record, RECORD_BYTES)?
+    let va: u64 = shm_map_handle(kept.packed())?
+    Ok(span_from_ptr<u8>(va as *u8, RECORD_BYTES))
+
+# After `leave`: add where the disk's queue stands, and freeze the name. The
+# snapshot's length.
+fn freeze_name(server: @&Server<PoolDisk>, w: @&SnapWriter) -> Result<u64, ControlRefusal>
+    let frozen: BlkFrozen = match server.pool().disk().device().disk().freeze()
+        Ok(f) => f
+        Err(_) => return Err(ControlRefusal.NotAdoptable)
+    written<()>(blk_frozen_write(w, @frozen))?
+    let len: i64 = written<i64>(w.finish())?
+    match service_freeze(STORAGE_NAME)
+        Ok(_) => Ok(len as u64)
+        Err(_) => Err(ControlRefusal.NotAdoptable)
+
+# The name is this process's still: the disk and the pool go on.
+fn resume(server: @&Server<PoolDisk>) -> Result<(), ControlRefusal>
+    server.pool().disk().device().disk().thaw()
+    match stay(server)
+        Ok(_) => Ok(())
+        Err(_) => Err(ControlRefusal.NotAdoptable)
+
+# What the snapshot is made of, into the buffer svcd granted: its length.
+fn schema_into(handle: u64, bytes: u64) -> Result<u64, ControlRefusal>
+    if bytes < SCHEMA_BYTES as u64
+        return Err(ControlRefusal.TooSmall)
+    let va: u64 = match shm_map_handle(handle)
+        Ok(at) => at
+        Err(_) => return Err(ControlRefusal.NoBuffer)
+    defer revoke(handle)
+    var w: SnapWriter = written<SnapWriter>(
+        snap_writer(span_from_ptr<u8>(va as *u8, SCHEMA_BYTES), SNAPSHOT_BUILD)
+    )?
+    written<()>(swap_schema(@&w))?
+    Ok(written<i64>(w.finish())? as u64)
+
+fn written<T>(r: Result<T, SnapError>) -> Result<T, ControlRefusal>
+    match r
+        Ok(v) => Ok(v)
+        Err(why) => Err(refusal_of(why))
+
+fn refusal_of(why: SnapError) -> ControlRefusal
+    match why
+        Truncated | CapExceeded => ControlRefusal.TooSmall
+        BadTag => ControlRefusal.Unwritable
+        Missing(_) => ControlRefusal.Unwritable
 
 # Post a notify to each exchange in `notify` from the `from`th on.
 fn notify_each(notify: @Vec<u64>, from: i64)
@@ -397,6 +603,7 @@ fn claim_mount(mount: StrView) -> Result<(), MainError>
 fn exit_of(e: MainError) -> i32
     match e
         Assign(errno) => if errno.code() == Errno.Io.code() then EXIT_DEVICE_UNFIT else EXIT_FAIL
+        Replaced => 0
         _ => EXIT_FAIL
 
 pub fn main(args: Span<StrView>) -> i32

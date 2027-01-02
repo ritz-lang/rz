@@ -3428,10 +3428,11 @@ fn serve(args: Span<StrView>, turns: i64)
 | `control_seed_of(args) -> Option<u32>` | the seed `--control SEED` names |
 | `Supervised.serve(clients: u64) -> Option<Order>` | an overlap-swapped service: answer a Ping as `answer` does, and hand back an Activate or Drain svcd gave, again each call until obeyed |
 | `Supervised.obey(order: Order)` / `Control.obey(order)` | `order` is carried out: answer it (a Drain's answer is Drained) |
+| `Supervised.reply(seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)` | a service that reads its requests with `Control.next_asked`: answer request `seq` and post DATA |
 | `Control.serve(clients: u64) -> Served` | `Idle`; `Answered` (a Ping, or an op it does not do refused `UnknownOp`); `Asked(Order)` |
 | `Order` | `Activate(seq)`: the standby takes over, writing state from now; `Drain(seq)`: take no new work, obey once nothing is in flight. `.seq()` |
 | `standing_by(args) -> bool` / `STANDBY_FLAG` | the service was started as an overlap swap's standby, `--standby` |
-| `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping`, `Activate`, `Drain` |
+| `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping`, `Activate`, `Drain`, `Prepare` |
 
 ### windows.nt
 
