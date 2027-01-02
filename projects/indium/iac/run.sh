@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # run.sh: one guarded harland boot on a Nitro EC2 instance.
 #
-#   account          aws sts get-caller-identity must say 412381736149, or stop
+#   account          aws sts get-caller-identity must say 412381736149, or
+#                    the account --account names, or stop
 #   build            make -C projects/indium ec2-disk (rootless)
 #   snapshot         tools/ebs_snapshot.py: the image -> an EBS snapshot, no builder
 #   init / apply     terraform in iac/boot-run (LOCAL state): AMI, SG, one
@@ -34,8 +35,8 @@
 # after apply began, and the clock stops when termination is requested. The
 # ping peer is the same t3.micro; at most these two run, and --no-peer leaves
 # it out.
-# Never run from CI: the DEFAULT profile on Aaron's host is the only
-# credential this is meant for.
+# Never run from CI. The credentials are the aws CLI's own: the DEFAULT
+# profile, or the AWS_* variables.
 #
 # Exit codes: 0 reached the login prompt (with --ami: and passed the walkthrough); 1 a step
 # failed; 2 usage; 3 wrong account; 4 no login prompt (timeout or kernel
@@ -51,8 +52,8 @@
 
 set -euo pipefail
 
-EXPECTED_ACCOUNT=412381736149
-REGION=us-west-2
+EXPECTED_ACCOUNT=412381736149  # --account
+REGION=us-west-2               # --region
 INSTANCE_TYPE=t3.micro
 PRICE_PER_HOUR=0.0104          # t3.micro on-demand, us-west-2, Linux
 CEILING=900                    # instance seconds per run (15 minutes)
@@ -86,6 +87,8 @@ Boot harland once on a $INSTANCE_TYPE in $REGION, save the serial console
 log under boot-logs/, and destroy everything the run created.
 
 Options:
+  --account ID         the only AWS account to run in (default: $EXPECTED_ACCOUNT)
+  --region REGION      where to run; it needs a default VPC (default: $REGION)
   --dry-run            print every aws/terraform call instead of running it
   --no-build           use the existing image instead of make ec2-disk
   --no-peer            do not launch the #1851 ping peer (one instance only)
@@ -108,6 +111,14 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1 ;;
         --no-build) BUILD=0 ;;
         --no-peer) PEER_PING=0 ;;
+        --account)
+            [ $# -ge 2 ] || die_usage "--account needs an account id"
+            [[ $2 =~ ^[0-9]{12}$ ]] || die_usage "--account takes a 12-digit account id, not '$2'"
+            EXPECTED_ACCOUNT=$2; shift ;;
+        --region)
+            [ $# -ge 2 ] || die_usage "--region needs a region"
+            [[ $2 =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die_usage "--region takes an AWS region, not '$2'"
+            REGION=$2; shift ;;
         --image)
             [ $# -ge 2 ] || die_usage "--image needs a path"
             IMAGE=$2; shift ;;
@@ -212,7 +223,7 @@ ssh_() {
         echo "Harland ip-172-31-0-5 ${DRY_UNAME_VERSION:-$AMI_VERSION} 3ceb9cc744e1 x86_64"
         return 0
     fi
-    timeout 30 ssh -i "$KEY_DIR/id" -o IdentitiesOnly=yes -o BatchMode=yes \
+    timeout 30 ssh -F /dev/null -i "$KEY_DIR/id" -o IdentitiesOnly=yes -o BatchMode=yes \
         -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
         -o UserKnownHostsFile="$KEY_DIR/known_hosts" "$SSH_USER@$PUBLIC_IP" "$@"
 }
@@ -428,7 +439,7 @@ fi
 TF_TOUCHED=1
 tf_vars() {
     TF_VARS=(-var "run_id=$RUN_ID" -var "snapshot_id=$1" -var "instance_type=$INSTANCE_TYPE"
-        -var "peer_ping=$PEER_TF")
+        -var "peer_ping=$PEER_TF" -var "aws_region=$REGION")
     if [ -n "$AMI_ID" ]; then
         TF_VARS+=(-var "ami_id=$AMI_ID" -var "ssh_cidr=$SSH_CIDR"
             -var "ssh_public_key=$(cat "$KEY_DIR/id.pub")")
@@ -510,7 +521,7 @@ if [ -n "$AMI_ID" ]; then
     left=$(( hard - $(date +%s) ))
     [ $left -ge 1 ] || left=1
     step walkthrough "up to ${left}s"
-    walk=("$HERE/acceptance.sh" --version "$AMI_VERSION" --timeout "$left")
+    walk=("$HERE/acceptance.sh" --region "$REGION" --version "$AMI_VERSION" --timeout "$left")
     [ $DRY = 0 ] || walk+=(--dry-run)
     walk_rc=0
     bash "${walk[@]}" "$PUBLIC_IP" "$KEY_DIR/id" | tee "$KEY_DIR/walked" || walk_rc=7

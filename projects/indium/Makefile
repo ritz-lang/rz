@@ -572,7 +572,9 @@ $(EC2_DISK): kernel $(RELEASE_TAR) $(EC2_RESPONDER_STAMP)
 
 # One guarded boot on a real Nitro t3.micro: build, snapshot, apply, poll the
 # serial console for rzsh, save the log to boot-logs/, destroy everything.
-# Needs the DEFAULT AWS profile on account 412381736149. Never from CI.
+# Needs AWS credentials (the DEFAULT profile or AWS_*) for account
+# 412381736149, or for the one EC2_BOOT_ARGS='--account <id>' names; any
+# other is refused. Never from CI.
 # EC2_BOOT_ARGS=--dry-run touches no AWS.
 ec2-boot:
 	./iac/run.sh $(EC2_BOOT_ARGS)
@@ -834,7 +836,9 @@ builder-release:
 # gp3 data volume), boots it once through iac/run.sh --ami, which walks it
 # over ssh (iac/acceptance.sh), and makes a tagged version public in
 # us-west-2. The AMI id goes to stdout and the release dir's ec2.json. EC2_AMI_ARGS adds options: --root
-# root.pub once SHA256SUMS.sig is there, --visibility, --dry-run (no AWS).
+# root.pub once SHA256SUMS.sig is there, --visibility, --dry-run (no AWS),
+# and --account and --region for another AWS account than 412381736149 or
+# another region; credentials for any other account are refused.
 RELEASE_AMI_DIR = $(firstword $(wildcard $(DIST_DIR)/indium-$(VERSION)-published) $(DIST_DIR)/indium-$(VERSION))
 EC2_AMI_ARGS ?=
 

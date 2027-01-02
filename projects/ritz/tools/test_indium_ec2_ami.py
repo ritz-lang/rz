@@ -50,6 +50,7 @@ import mkec2disk  # noqa: E402
 import pkgkeys  # noqa: E402
 
 EXPECTED_ACCOUNT = "412381736149"
+OTHER_ACCOUNT = "222222222222"
 TAGGED = "1.0.0"
 DEV = "1.0.1-dev+3ceb9cc744e1"
 COMMIT = "3ceb9cc744e1" + "0" * 28
@@ -320,6 +321,51 @@ def register_guards(env):
     ])
 
 
+def account_names_the_one_account_that_is_accepted(env):
+    """--account replaces the expected account for every command that calls
+    AWS, it does not add one: a login on the default account is then the
+    mismatch, refused before anything is created or changed."""
+    rel = make_release(env["tmp"] / "dist", DEV)
+    ec2_json = env["tmp"] / "ec2.json"
+    named = ["--account", OTHER_ACCOUNT, "--region", "us-east-2"]
+    right, wrong = {"DRY_ACCOUNT": OTHER_ACCOUNT}, {"DRY_ACCOUNT": EXPECTED_ACCOUNT}
+
+    def refused(p):
+        assert p.returncode == 3, p.stdout + p.stderr
+        assert f"'{EXPECTED_ACCOUNT}', not {OTHER_ACCOUNT}" in p.stderr
+        assert ops(p.stderr) == ["sts get-caller-identity"]
+        assert "ebs_snapshot" not in p.stderr
+
+    refused(register(env, rel, *named, extra=wrong))
+    p = register(env, rel, *named, extra=right)
+    assert p.returncode == 0, p.stdout + p.stderr
+    [record] = json.loads(ec2_json.read_text())["amis"]
+    assert record["region"] == "us-east-2"
+    for cmd in ("publish", "deregister"):
+        argv = [cmd, rel, "--dry-run", "--ec2-json", ec2_json, "--ami", DRY_AMI, *named]
+        refused(ami(env, *argv, extra=wrong))
+        p = ami(env, *argv, extra=right)
+        assert p.returncode == 0, p.stdout + p.stderr
+    for bad in (["--account", "sandbox"], ["--region", "us-east-2 x"]):
+        p = register(env, rel, *bad)
+        assert p.returncode == 2 and not aws_calls(p.stderr), p.stdout + p.stderr
+
+
+def the_region_reaches_the_aws_cli(env):
+    """Every real call and the snapshot upload go to the named region."""
+    import ec2_ami
+
+    seen = []
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(ec2_ami.subprocess, "run", lambda argv, **_: seen.append(argv)
+                  or subprocess.CompletedProcess(argv, 0, "{}", ""))
+        m.setattr(ec2_ami.ebs_snapshot, "upload", lambda _disk, region, *_: region)
+        aws = ec2_ami.Aws(False, OTHER_ACCOUNT, "us-east-2")
+        aws("ec2", "describe-images")
+        assert aws.upload(env["tmp"] / "d.img", {"Version": DEV}) == "us-east-2"
+    assert seen == [["aws", "--region", "us-east-2", "--output", "json", "ec2", "describe-images"]]
+
+
 @pytest.mark.integration
 def test_register(tmp_path):
     each_in_its_own_env(tmp_path, [
@@ -329,6 +375,8 @@ def test_register(tmp_path):
         a_release_that_does_not_match_its_sums_is_refused_before_any_upload,
         the_signature_is_checked_when_the_release_has_one,
         register_guards,
+        account_names_the_one_account_that_is_accepted,
+        the_region_reaches_the_aws_cli,
     ])
 
 
@@ -369,6 +417,28 @@ def release_checks_the_launch_then_publishes_a_tagged_version(env):
         ("launch-fails", ("launch-fails", TAGGED, [], {"DRY_FAIL": "apply"}, 4, False)),
         ("walk-fails", ("walk-fails", TAGGED, [], {"DRY_FAIL": "home-lost"}, 4, False)),
     ])
+
+
+def release_checks_the_launch_in_the_account_and_region_it_registered_in(env):
+    """The launch check gets both, and so does the walkthrough it runs; the
+    command a failed one prints to remove the AMI names them too."""
+    named = f"--account {OTHER_ACCOUNT} --region us-east-2"
+    rel = make_release(env["tmp"] / "dist", DEV)
+
+    def go(**extra):
+        return ami(env, "release", rel, "--dry-run", "--cmdline", EC2_CMDLINE, *named.split(),
+                   "--launch-arg=--log-dir", f"--launch-arg={env['logs']}",
+                   extra={"DRY_AMI_VERSION": DEV, "DRY_ACCOUNT": OTHER_ACCOUNT, **extra})
+
+    p = go()
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert f"run.sh --ami {DRY_AMI} --dry-run {named}" in p.stderr
+    assert f"account {OTHER_ACCOUNT}" in p.stdout.splitlines()
+    assert "-var aws_region=us-east-2" in p.stderr
+    assert "DRY aws --region us-east-2 ec2 reboot-instances" in p.stderr
+    p = go(DRY_FAIL="apply")
+    assert p.returncode == 4, p.stdout + p.stderr
+    assert f"deregister {rel} --ami {DRY_AMI} {named}" in p.stderr
 
 
 # --- run.sh --ami ------------------------------------------------------------------------
@@ -422,7 +492,7 @@ def run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
                          ["destroy", "verify-state", "summary"], "DRY terraform destroy")),
     ])
     p = run_sh(env, "--ami", DRY_AMI, "--ssh-timeout", "1", extra={"DRY_AMI_VERSION": TAGGED})
-    assert "DRY aws ec2 reboot-instances --instance-ids i-" in p.stderr
+    assert "DRY aws --region us-west-2 ec2 reboot-instances --instance-ids i-" in p.stderr
     assert "os-release" not in p.stderr, "the walkthrough is told the AMI's version"
     log = next(env["logs"].iterdir()).read_text()
     assert log.startswith("# harland boot on EC2 Nitro (AGAST #1849)")
@@ -498,5 +568,6 @@ def make_release_ami_runs_the_tool_with_the_ec2_command_line(env):
 def test_release(tmp_path):
     each_in_its_own_env(tmp_path, [
         release_checks_the_launch_then_publishes_a_tagged_version,
+        release_checks_the_launch_in_the_account_and_region_it_registered_in,
         make_release_ami_runs_the_tool_with_the_ec2_command_line,
     ])

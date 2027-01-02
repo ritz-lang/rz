@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # acceptance.sh: the v1 walkthrough on a running EC2 instance, over ssh.
 #
-#   acceptance.sh [--version VER] [--timeout SECS] [--dry-run] IP KEY
+#   acceptance.sh [--version VER] [--region REGION] [--timeout SECS] [--dry-run] IP KEY
 #
 # Logs in as `indium` with KEY, the private half of the key pair the instance
 # was launched with, and prints one PASS, FAIL or SKIP line a step:
@@ -24,10 +24,11 @@
 #
 # Exit codes: 0 every step passed or was skipped; 1 a step failed; 2 usage.
 #
-# The instance is looked up by its public IP in us-west-2, with the default
-# AWS profile. It is rebooted, never stopped or terminated. EC2 waits some
-# minutes for the guest to shut itself down before it resets the machine, and
-# Indium does not hear that request, so the reboot takes most of the run.
+# The instance is looked up by its public IP in us-west-2, or in --region,
+# with the aws CLI's own credentials. It is rebooted, never stopped or
+# terminated. EC2 waits some minutes for the guest to shut itself down before
+# it resets the machine, and Indium does not hear that request, so the reboot
+# takes most of the run.
 # iac/run.sh --ami runs this on the instance it launched.
 #
 # --dry-run touches neither AWS nor the instance: each ssh and aws call is
@@ -38,7 +39,7 @@
 
 set -uo pipefail
 
-REGION=us-west-2
+REGION=us-west-2               # --region
 SSH_USER=indium
 DEFAULT_TIMEOUT=600
 MAX_TIMEOUT=3600
@@ -62,6 +63,7 @@ $SSH_USER@IP with the private key KEY. The instance is rebooted once.
 Options:
   --version VER    the release \`uname -a\` must name (default: the one the
                    image's /etc/os-release names)
+  --region REGION  the instance's AWS region (default $REGION)
   --timeout SECS   how long the whole run may take (1-$MAX_TIMEOUT, default $DEFAULT_TIMEOUT)
   --dry-run        print every ssh and aws call instead of making it
   -h, --help       this text
@@ -80,6 +82,10 @@ while [ $# -gt 0 ]; do
         --version)
             [ $# -ge 2 ] && [ -n "$2" ] || die_usage "--version needs a version"
             VERSION=$2; shift ;;
+        --region)
+            [ $# -ge 2 ] || die_usage "--region needs a region"
+            [[ $2 =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die_usage "--region takes an AWS region, not '$2'"
+            REGION=$2; shift ;;
         --timeout)
             [ $# -ge 2 ] || die_usage "--timeout needs seconds"
             [[ $2 =~ ^[0-9]{1,4}$ ]] && [ "$((10#$2))" -ge 1 ] && [ "$((10#$2))" -le $MAX_TIMEOUT ] \
@@ -167,7 +173,7 @@ guest() {
 
 aws_() {
     if [ $DRY = 1 ]; then
-        echo "DRY aws $*" >&3
+        echo "DRY aws --region $REGION $*" >&3
         [ "${DRY_FAIL:-}" = api ] && { echo "An error occurred (UnauthorizedOperation)"; return 254; }
         case "$*" in "ec2 describe-instances"*) echo i-0123456789abcdef0 ;; esac
         return 0

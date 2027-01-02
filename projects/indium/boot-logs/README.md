@@ -29,3 +29,14 @@ The header's `# commit:` names the tree that built the image. A later squash
 rewrites that commit, so the `# image:` sha256 line — the bytes that actually
 booted — is the durable identifier. Both console captures come from the same
 run; the peer is gone once the run's trap terminates it.
+
+`2027-01-02-504396b5f2ba.txt`: the first boot of a release AMI
+(`run.sh --ami`, t3.micro, us-west-2), which failed its launch check. It
+reaches `login:`, but ssh never answers, for two reasons the log shows:
+
+- the ring-1 probe refused this ENA, which has no BAR2 (`[nic-dma] ring-1
+  owner refused`), so netd had no NIC and sshd kept exiting with `no network
+  service`;
+- the kernel did not use the encrypted data volume, which did not read as
+  blank (`kfs: block device 1 holds data that is not a goliath image`), so
+  nothing would have persisted (`sshd: no storage device`).

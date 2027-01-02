@@ -25,12 +25,14 @@ indium-<ver>-x86_64 and tagged with the version, commit and both sha256s.
 Each AMI made is appended to DIR/ec2.json.
 
 `release` then boots it once with `iac/run.sh --ami` (which walks it through
-iac/acceptance.sh and never removes the AMI) and, when that passes, makes it public in us-west-2: by default for
+iac/acceptance.sh and never removes the AMI) and, when that passes, makes it public in that region: by default for
 a tagged version only, a dev build staying private. A failed launch check
 publishes nothing.
 
-Only the `aws` CLI is used, on the DEFAULT profile, account 412381736149,
-us-west-2. Never from CI. --dry-run makes no AWS call: each is printed as
+Only the `aws` CLI is used, with its own credentials (the DEFAULT profile or
+the AWS_* variables), in account 412381736149 and us-west-2 unless --account
+and --region name others; credentials for any other account are refused.
+Never from CI. --dry-run makes no AWS call: each is printed as
 `DRY aws <argv as JSON>` on stderr and answered from canned output, steered
 by DRY_ACCOUNT, DRY_EXISTING (an AMI of that name already there) and
 DRY_AMI_FAIL (snapshot|register|publish); a dry run writes ec2.json only
@@ -215,16 +217,18 @@ def ami_disk(release: Release, cmdline: str, work: Path) -> Path:
 # --- AWS ---------------------------------------------------------------------------------
 
 class Aws:
-    """The aws CLI in REGION, or its dry-run stand-in."""
+    """The aws CLI in one region and one account, or its dry-run stand-in."""
 
-    def __init__(self, dry: bool):
+    def __init__(self, dry: bool, account: str, region: str):
         self.dry = dry
+        self.account = account
+        self.region = region
 
     def __call__(self, *args: str) -> dict:
         if self.dry:
             print("DRY aws " + json.dumps(list(args)), file=sys.stderr)
             return self._canned(args)
-        p = subprocess.run(["aws", "--region", REGION, "--output", "json", *args],
+        p = subprocess.run(["aws", "--region", self.region, "--output", "json", *args],
                            check=False, capture_output=True, text=True)
         if p.returncode != 0:
             raise AmiError(f"aws {' '.join(args[:2])} failed ({p.returncode}): {p.stderr.strip()}")
@@ -237,7 +241,7 @@ class Aws:
                           ("ec2 modify-image-attribute", "publish")):
             raise AmiError(f"aws {op} failed (dry)")
         if op == "sts get-caller-identity":
-            return {"Account": os.environ.get("DRY_ACCOUNT", EXPECTED_ACCOUNT)}
+            return {"Account": os.environ.get("DRY_ACCOUNT", self.account)}
         if op == "ec2 describe-images":
             existing = os.environ.get("DRY_EXISTING")
             return {"Images": [{"ImageId": existing}] if existing else []}
@@ -251,8 +255,8 @@ class Aws:
 
     def check_account(self) -> None:
         account = self("sts", "get-caller-identity")["Account"]
-        if account != EXPECTED_ACCOUNT:
-            raise AmiError(f"AWS account is '{account}', not {EXPECTED_ACCOUNT}: "
+        if account != self.account:
+            raise AmiError(f"AWS account is '{account}', not {self.account}: "
                            f"stopping before anything is created", EXIT_ACCOUNT)
 
     def upload(self, disk: Path, tags: dict[str, str]) -> str:
@@ -268,7 +272,8 @@ class Aws:
                 if os.environ.get("DRY_AMI_FAIL") == "snapshot":
                     raise AmiError("ebs_snapshot.py upload failed (dry)")
                 return DRY_SNAPSHOT
-            return ebs_snapshot.upload(disk, REGION, tag_args, f"Indium {tags['Version']} AMI root")
+            return ebs_snapshot.upload(disk, self.region, tag_args,
+                                       f"Indium {tags['Version']} AMI root")
         except (AmiError, RuntimeError, subprocess.CalledProcessError) as e:
             found = self("ec2", "describe-snapshots", "--owner-ids", "self",
                          "--filters", f"Name=tag:UploadId,Values={upload_id}")
@@ -363,7 +368,7 @@ def register(a: argparse.Namespace, aws: Aws) -> tuple[str, str]:
             aws.delete_snapshot(snapshot)
             raise
     records = read_records(a.ec2_json) if a.ec2_json else []
-    records.append({"region": REGION, "ami_id": ami, "snapshot_id": snapshot, "name": name,
+    records.append({"region": aws.region, "ami_id": ami, "snapshot_id": snapshot, "name": name,
                     "version": release.version, "commit": release.commit,
                     "image_sha256": release.image_sha256, "disk_sha256": disk_sha,
                     "cmdline": a.cmdline, "signed": release.signed, "public": False,
@@ -382,12 +387,17 @@ def publish(a: argparse.Namespace, aws: Aws, ami: str) -> None:
     aws("ec2", "modify-image-attribute", "--image-id", ami,
         "--launch-permission", json.dumps({"Add": [{"Group": "all"}]}))
     update_record(a.ec2_json, ami, public=True)
-    print(f"ec2_ami: {ami} is public in {REGION}", file=sys.stderr)
+    print(f"ec2_ami: {ami} is public in {aws.region}", file=sys.stderr)
+
+
+def where(a: argparse.Namespace) -> list[str]:
+    """The options that send another command to `a`'s account and region."""
+    return ["--account", a.account, "--region", a.region]
 
 
 def launch_check(a: argparse.Namespace, ami: str) -> int:
     argv = ["bash", str(RUN_SH), "--ami", ami, *(["--dry-run"] if a.dry_run else []),
-            *a.launch_arg]
+            *where(a), *a.launch_arg]
     print("ec2_ami: launch check: run.sh " + " ".join(argv[2:]), file=sys.stderr, flush=True)
     return subprocess.run(argv, check=False).returncode
 
@@ -402,7 +412,8 @@ def cmd_release(a: argparse.Namespace, aws: Aws) -> int:
     update_record(a.ec2_json, ami, launch_check="passed" if rc == 0 else "failed")
     if rc != 0:
         print(f"ec2_ami: the launch check failed (run.sh exit {rc}): {ami} stays private. "
-              f"To remove it: ec2_ami.py deregister {a.dir} --ami {ami}", file=sys.stderr)
+              f"To remove it: ec2_ami.py deregister {a.dir} --ami {ami} "
+              f"{' '.join(where(a))}", file=sys.stderr)
         print(ami)
         return EXIT_LAUNCH
     if wants_public(a.visibility, version):
@@ -422,6 +433,18 @@ def cmd_deregister(a: argparse.Namespace, aws: Aws) -> int:
     return 0
 
 
+def account_id(text: str) -> str:
+    if not re.fullmatch(r"[0-9]{12}", text):
+        raise argparse.ArgumentTypeError(f"'{text}' is not a 12-digit account id")
+    return text
+
+
+def region_name(text: str) -> str:
+    if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-[0-9]", text):
+        raise argparse.ArgumentTypeError(f"'{text}' is not an AWS region")
+    return text
+
+
 def parse(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -432,6 +455,11 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         p.add_argument("--dry-run", action="store_true", help="make no AWS call")
         p.add_argument("--ec2-json", type=Path,
                        help="the AMI record (default DIR/ec2.json; none on a dry run)")
+        if name != "verify":
+            p.add_argument("--account", type=account_id, default=EXPECTED_ACCOUNT,
+                           help="the only AWS account to run in (default %(default)s)")
+            p.add_argument("--region", type=region_name, default=REGION,
+                           help="where the AMI is or goes (default %(default)s)")
         if name in ("verify", "register", "release"):
             p.add_argument("--root", type=Path, action="append", default=[],
                            help="a root public key SHA256SUMS.sig may chain to")
@@ -455,7 +483,6 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     a = parse(argv)
-    aws = Aws(a.dry_run)
     try:
         if a.cmd == "verify":
             with tempfile.TemporaryDirectory(prefix="ec2-ami-") as tmp:
@@ -463,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{r.dir}: version {r.version}, disk sha256 {r.image_sha256}, "
                   f"{'signed' if r.signed else 'unsigned'}")
             return 0
+        aws = Aws(a.dry_run, a.account, a.region)
         if a.cmd == "register":
             print(register(a, aws)[0])
             return 0
