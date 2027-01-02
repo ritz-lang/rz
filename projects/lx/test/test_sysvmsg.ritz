@@ -1,0 +1,337 @@
+# System V message queues: which message a msgrcv takes, and how a waiting
+# receiver or sender is served.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.creds { Creds }
+import lib.ipcabi {
+    read_msq_set, write_msginfo, write_msqid_ds, MSGINFO_BYTES, MSQID_DS_BYTES,
+}
+import lib.ipcperm { IpcError, IpcOwner, IPC_CREAT, IPC_PRIVATE }
+import lib.msgstore { STORE_PAGE }
+import lib.sysvmsg {
+    MsgAnswer, MsgCensus, MsgSetting, MsgTable, Receipt, Want, MSG_EXCEPT, MSG_MAX, MSG_QUEUES,
+    MSG_QUEUE_BYTES,
+}
+
+const OWNER: u32 = 1000
+const GROUP: u32 = 100
+const STRANGER: u32 = 2000
+const NOW: u64 = 1700000000
+const A: i64 = 41
+const B: i64 = 42
+# Memory for the messages of one test.
+const PAGES: i64 = 16
+const WORDS: i64 = PAGES * STORE_PAGE / 8
+const I64_MIN: i64 = -9223372036854775807 - 1
+
+fn me() -> Creds
+    Creds.of(OWNER, GROUP)
+
+fn any(room: i64) -> Receipt
+    Receipt { want: Want.First, room: room, cuts: false }
+
+fn like(want: Want) -> Receipt
+    Receipt { want: want, room: MSG_MAX, cuts: false }
+
+fn holding(owner: IpcOwner, limit: u64) -> MsgSetting
+    MsgSetting { owner: owner, limit: limit }
+
+# A table with `memory` lent to its messages, and the id of its one queue.
+[[test_helper]]
+fn open_queue(table: @&MsgTable, memory: [u64]) -> i64
+    for i in 0..PAGES
+        table.store.add_page((memory.ptr as u64) + (i * STORE_PAGE) as u64)
+    match table.get(IPC_PRIVATE, 0x180, @me(), NOW)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "the queue is made"
+            -1
+
+[[test_helper]]
+fn slot_of(table: @MsgTable, id: i64) -> i64
+    match table.find(id)
+        Ok(slot) => slot
+        Err(_) =>
+            assert false, "the id names a queue"
+            0
+
+# `sender` sends a message of `kind` and `size`.
+fn post(table: @&MsgTable, slot: i64, kind: i64, size: i64, sender: i64)
+    let message: i64 = table.store.take(kind, size)
+    table.send(slot, message, sender, NOW)
+
+# The type of the message `receipt` takes from `id`: 0 for none, or the
+# errno.
+fn taken(table: @&MsgTable, id: i64, receipt: Receipt) -> i64
+    match table.receive(id, @receipt, B, @me(), NOW)
+        Ok(found) =>
+            match found
+                Some(message) =>
+                    let kind: i64 = table.store.kind(message)
+                    table.store.give_up(message)
+                    kind
+                None => 0
+        Err(e) => e.errno()
+
+# The type of the message handed to `task`: 0 for none, -1 for the room a
+# sender waited for, or the errno.
+fn answer(table: @&MsgTable, task: i64) -> i64
+    match table.take_answer(task)
+        Some(had) =>
+            match had
+                Got(message) =>
+                    let kind: i64 = table.store.kind(message)
+                    table.store.give_up(message)
+                    kind
+                Sent => -1
+                Refused(e) => e.errno()
+        None => 0
+
+# No message holds a block any more.
+fn store_is_empty(table: @&MsgTable) -> bool
+    table.store.spare_page().is_some()
+
+[[test]]
+fn test_want_reads_the_type_argument() -> i32
+    match Want.of(0, MSG_EXCEPT)
+        First => pass
+        _ =>
+            assert false, "0 is the first, MSG_EXCEPT or not"
+    match Want.of(-4, MSG_EXCEPT)
+        UpTo(most) =>
+            assert most == 4
+        _ =>
+            assert false, "a negative type goes before MSG_EXCEPT"
+    match Want.of(I64_MIN, 0)
+        UpTo(most) =>
+            assert most == 9223372036854775807
+        _ =>
+            assert false, "the lowest type has no negative"
+    0
+
+[[test]]
+fn test_msgget_makes_and_finds_queues() -> i32
+    var table: MsgTable = MsgTable.new()
+    let who: Creds = me()
+    assert table.get(7, 0x180, @who, NOW).is_err(), "no such key"
+    let id: i64 = table.get(7, IPC_CREAT | 0x180, @who, NOW).unwrap_or(-1)
+    assert id >= 0 and table.get(7, 0, @who, NOW).unwrap_or(-1) == id
+    assert table.remove(id, @who).is_ok() and table.get(7, 0, @who, NOW).is_err()
+    assert table.find(id).is_err()
+    for _ in 0..MSG_QUEUES
+        assert table.get(IPC_PRIVATE, 0x180, @who, NOW).is_ok()
+    match table.get(IPC_PRIVATE, 0x180, @who, NOW)
+        Ok(_) =>
+            assert false, "no slot is left"
+        Err(e) =>
+            assert e == IpcError.NoSpace
+    0
+
+[[test]]
+fn test_receive_takes_the_message_it_wants() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    for kind in [5, 3, 9, 3, 7]
+        post(@&table, slot, kind, 10 * kind, A)
+    assert table.at(slot).bytes == 270 and table.at(slot).count == 5
+    assert taken(@&table, id, like(Want.UpTo(2))) == 0, "none that low"
+    assert taken(@&table, id, like(Want.UpTo(6))) == 3, "the lowest"
+    assert taken(@&table, id, like(Want.Kind(7))) == 7, "the last one goes"
+    post(@&table, slot, 8, 1, A)
+    assert taken(@&table, id, like(Want.Other(5))) == 9
+    assert taken(@&table, id, any(MSG_MAX)) == 5
+    assert taken(@&table, id, any(MSG_MAX)) == 3
+    assert taken(@&table, id, any(MSG_MAX)) == 8, "sent behind a last that was taken"
+    assert taken(@&table, id, any(MSG_MAX)) == 0
+    assert table.at(slot).bytes == 0 and table.at(slot).count == 0
+    assert table.at(slot).sender == A and table.at(slot).receiver == B
+    assert store_is_empty(@&table)
+    0
+
+[[test]]
+fn test_a_long_message_needs_room_or_msg_noerror() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    post(@&table, slot, 1, 20, A)
+    assert taken(@&table, id, any(19)) == IpcError.TooBig.errno()
+    assert table.at(slot).count == 1, "it stays"
+    assert table.peek(id, 0, @any(19), @me()).is_err()
+    assert table.peek(id, 0, @any(20), @me()).is_ok() and table.at(slot).count == 1
+    match table.peek(id, 1, @any(20), @me())
+        Ok(_) =>
+            assert false, "there is one message"
+        Err(e) =>
+            assert e == IpcError.NoMessage
+    assert taken(@&table, id, Receipt { want: Want.First, room: 2, cuts: true }) == 1
+    0
+
+[[test]]
+fn test_the_mode_refuses_each_side() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let other: Creds = Creds.of(STRANGER, STRANGER)
+    assert table.writable(id, @me()).is_ok() and table.writable(id, @other).is_err()
+    assert table.receive(id, @any(1), B, @other, NOW).is_err()
+    assert table.peek(id, 0, @any(1), @other).is_err()
+    assert table.remove(id, @other).is_err()
+    0
+
+[[test]]
+fn test_a_message_goes_to_the_first_receiver_that_wants_it() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    table.wait_to_receive(3, id, like(Want.Kind(9)), A)
+    table.wait_to_receive(4, id, any(5), A)
+    table.wait_to_receive(5, id, any(50), B)
+    table.wait_to_receive(6, id, any(50), A)
+    post(@&table, slot, 2, 50, A)
+    assert table.first_answered().unwrap_or(-1) == 4 and table.next_answered(4).unwrap_or(-1) == 5
+    assert table.at(slot).count == 0, "it was never queued"
+    assert table.at(slot).receiver == B
+    assert answer(@&table, 3) == 0, "another type"
+    assert answer(@&table, 4) == IpcError.TooBig.errno(), "too long for it"
+    assert answer(@&table, 5) == 2
+    assert answer(@&table, 6) == 0, "behind the one that took it"
+    assert table.is_waiting(6) and not table.is_waiting(5)
+    assert table.first_answered().is_none()
+    0
+
+[[test]]
+fn test_senders_are_let_in_as_room_comes() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    post(@&table, slot, 1, MSG_MAX, A)
+    post(@&table, slot, 1, MSG_MAX - 10, A)
+    assert table.has_room(slot, 10) and not table.has_room(slot, 11)
+    table.wait_to_send(3, slot, table.store.take(5, 100), A)
+    table.wait_to_send(4, slot, table.store.take(6, MSG_MAX), B)
+    table.wait_to_send(5, slot, table.store.take(7, 20), A)
+    assert taken(@&table, id, any(MSG_MAX)) == 1
+    assert answer(@&table, 3) == -1 and answer(@&table, 5) == -1
+    assert answer(@&table, 4) == 0, "there is not room for all of it"
+    assert taken(@&table, id, any(MSG_MAX)) == 1
+    assert answer(@&table, 4) == -1
+    assert taken(@&table, id, any(MSG_MAX)) == 5
+    assert taken(@&table, id, any(MSG_MAX)) == 7
+    assert taken(@&table, id, any(MSG_MAX)) == 6
+    0
+
+[[test]]
+fn test_empty_messages_are_held_to_a_count() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    let to: IpcOwner = IpcOwner { uid: OWNER, gid: GROUP, mode: 0x180 }
+    assert table.set(id, @me(), holding(to, 2), NOW).is_ok()
+    post(@&table, slot, 1, 0, A)
+    assert table.has_room(slot, 0)
+    post(@&table, slot, 1, 0, A)
+    assert not table.has_room(slot, 0)
+    0
+
+[[test]]
+fn test_removal_ends_every_wait_and_frees_every_message() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    post(@&table, slot, 1, 3000, A)
+    table.wait_to_send(3, slot, table.store.take(5, 100), A)
+    table.wait_to_receive(4, id, like(Want.Kind(9)), B)
+    assert table.remove(id, @me()).is_ok()
+    assert answer(@&table, 3) == IpcError.Removed.errno()
+    assert answer(@&table, 4) == IpcError.Removed.errno()
+    assert store_is_empty(@&table)
+    0
+
+[[test]]
+fn test_a_call_that_ends_early_keeps_nothing() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    table.wait_to_receive(4, id, any(9), B)
+    table.wait_to_receive(5, id, any(9), B)
+    post(@&table, slot, 1, 9, A)
+    table.leave(4)
+    table.leave(5)
+    table.leave(5)
+    table.wait_to_send(3, slot, table.store.take(5, 100), A)
+    table.leave(3)
+    assert table.first_answered().is_none()
+    assert store_is_empty(@&table), "the message handed over and the one unsent"
+    post(@&table, slot, 1, 9, A)
+    assert table.at(slot).count == 1, "nobody waits"
+    0
+
+[[test]]
+fn test_ipc_set_bounds_the_queue() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    let to: IpcOwner = IpcOwner { uid: OWNER, gid: 9, mode: 0x1B6 }
+    let most: u64 = MSG_QUEUE_BYTES as u64
+    assert table.set(id, @me(), holding(to, most + 1), NOW).is_err(), "needs CAP_SYS_RESOURCE"
+    assert table.set(id, @Creds.of(STRANGER, STRANGER), holding(to, 1), NOW).is_err()
+    assert table.set(id, @me(), holding(to, 50), NOW).is_ok()
+    table.wait_to_send(3, slot, table.store.take(5, 100), A)
+    assert table.set(id, @Creds.of(0, 0), holding(to, most + 1), NOW + 1).is_ok()
+    assert answer(@&table, 3) == -1, "a higher limit lets a sender in"
+    var raw: [MSQID_DS_BYTES]u8 = [0xAA; MSQID_DS_BYTES]
+    let out: [u8] = @raw
+    write_msqid_ds(out, @table.at(slot))
+    assert out[8] == 9 and out[20] == 0xB6 and out[21] == 1, "gid, mode"
+    assert out[48] == (NOW & 0xFF) as u8 or out[48] == ((NOW + 1) & 0xFF) as u8, "stime"
+    assert out[64] == ((NOW + 1) & 0xFF) as u8, "ctime"
+    assert out[72] == 100 and out[80] == 1, "bytes, count"
+    assert out[88] == 1 and out[89] == 0x40, "qbytes 16385"
+    assert out[96] == A as u8 and out[119] == 0, "lspid"
+    let back: MsgSetting = read_msq_set(out)
+    assert back.owner.gid == 9 and back.limit == most + 1
+    0
+
+[[test]]
+fn test_msginfo_matches_x86_64() -> i32
+    var memory: [WORDS]u64 = [0; WORDS]
+    var table: MsgTable = MsgTable.new()
+    let id: i64 = open_queue(@&table, @memory)
+    let slot: i64 = slot_of(@table, id)
+    post(@&table, slot, 1, 7, A)
+    post(@&table, slot, 1, 5, A)
+    let all: MsgCensus = table.census()
+    assert all.queues == 1 and all.messages == 2 and all.bytes == 12 and all.highest == slot
+    var raw: [MSGINFO_BYTES]u8 = [0xAA; MSGINFO_BYTES]
+    let out: [u8] = @raw
+    write_msginfo(out, table.limits, Some(all))
+    assert out[0] == 1 and out[4] == 2 and out[24] == 12, "what there is"
+    write_msginfo(out, table.limits, None)
+    assert out[1] == 0x10 and out[5] == 0x40 and out[25] == 0x40, "the limits"
+    assert out[9] == 0x20 and out[13] == 0x40 and out[17] == 1, "msgmax, msgmnb, msgmni"
+    assert out[20] == 16 and out[28] == 0xFF and out[30] == 0
+    assert table.at_index(slot).is_ok() and table.at_index(slot + 1).is_err()
+    assert table.check_read(slot, @me()).is_ok()
+    0
+
+[[test]]
+fn test_lowered_limits_refuse_a_new_queue_and_shape_it() -> i32
+    var table: MsgTable = MsgTable.new()
+    table.limits.queues = 1
+    table.limits.queue = 100
+    assert table.get(IPC_PRIVATE, 0x180, @me(), NOW).is_ok()
+    assert table.at(0).limit == 100, "msgmnb"
+    match table.get(IPC_PRIVATE, 0x180, @me(), NOW)
+        Ok(_) => assert false, "msgmni"
+        Err(e) => assert e == IpcError.NoSpace
+    0

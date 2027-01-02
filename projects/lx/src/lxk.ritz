@@ -115,11 +115,26 @@ import lib.caps { Cap, CapError, CapSets }
 import lib.creds {
     host_open_of, open_wants, CredError, Creds, HostOpen, Ids, NameRefusal, Target, F_OK, ID_KEEP,
     NGROUPS_CAP, O_ACCMODE,
-    O_TRUNC, R_OK, W_OK, X_OK,
+    OPEN_TRUNCATE, R_OK, W_OK, X_OK,
+}
+import lib.ipcabi {
+    read_msq_set, write_msginfo, write_msqid_ds, write_semid_ds, write_seminfo, MSGINFO_BYTES,
+    MSQID_DS_BYTES, SEMID_DS_BYTES, SEMINFO_BYTES,
+}
+import lib.ipclimit { read_limits, LIMIT_TEXT_MAX }
+import lib.ipcperm { read_ipc_owner, IpcError, IPC_NOWAIT, IPC_PERM_BYTES }
+import lib.ipcproc { write_msg_list, write_sem_list, write_shm_list }
+import lib.sysvmsg {
+    MsgAnswer, MsgCensus, MsgTable, Receipt, Want, MSG_COPY, MSG_EXCEPT, MSG_LIMITS, MSG_NOERROR,
+}
+import lib.sysvsem {
+    Block, SemCensus, SemLimits, SemTable, Until, SEM_LIMITS, SEM_OPS_MAX, SEM_OP_BYTES,
+    SEM_VALUE_MAX, SET_SIZE_MAX,
 }
 import lib.shm {
-    read_shm_set, write_shmid_ds, Attached, Backing, MapTable, Mapping, SegTable, ShmSegment,
-    SHMID_DS_BYTES, SHM_EXEC, SHM_RDONLY, SHM_RND,
+    write_shmid_ds, write_shminfo, write_shm_usage, Attached, Backing, MapTable, Mapping, SegTable,
+    ShmSegment, SEG_CAP, SHMINFO_BYTES, SHM_USAGE_BYTES, SHMID_DS_BYTES, SHM_EXEC, SHM_RDONLY,
+    SHM_RND, SHM_LIMITS,
 }
 import lib.prctl { Persona, PrctlArgs, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 import lib.owners {
@@ -146,7 +161,7 @@ import lib.layout {
     LINUX_CHROOT,
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
-    ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX,
+    ENOMSG, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX,
     FIONCLEX, F_GETPIPE_SZ, F_SETPIPE_SZ, EXDEV, O_DIRECT,
     F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK,
     LINUX_CLOSE, LINUX_CLOSE_RANGE,
@@ -2842,7 +2857,7 @@ fn save_owners()
     let path: PathBuf = match owner_file_host(OWNERS_GUEST_PATH)
         Ok(hp) => hp
         Err(_) => return
-    let create: i64 = (O_WRONLY | O_CREAT | O_TRUNC) as i64
+    let create: i64 = (O_WRONLY | O_CREAT | OPEN_TRUNCATE) as i64
     let fd: i64 = hypercall(NATIVE_OPEN, @temp.bytes[0] as i64, temp.len, create, OWNERS_FILE_PERM)
     if fd < 0
         log_text("lxk: the island's owner table could not be written\n")
@@ -2935,7 +2950,7 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
         EtcGroup => group_bytes().len as u64
         _ => 0
     var raw: [144]u8 = [0; 144]
-    if not write_linux_stat(@raw, stat_class_of(node.class()), None, node.ino(), size, 0, 0)
+    if not write_linux_stat(@raw, stat_class_of(node.class()), node.perm(), node.ino(), size, 0, 0)
         return EFAULT
     match node.file_system()
         Some(fs) =>
@@ -3512,7 +3527,7 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
 fn opens_for_write(flags: u64) -> bool
     match access_of_flags(flags)
         FdAccess.Write | FdAccess.ReadWrite => true
-        FdAccess.Read | FdAccess.Neither => (flags & O_TRUNC) != 0
+        FdAccess.Read | FdAccess.Neither => (flags & OPEN_TRUNCATE) != 0
         FdAccess.PathOnly => false
 
 # Whether a running program's image reads the file at g_path[0..n].
@@ -3535,7 +3550,7 @@ fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
     match access_of_flags(asked)
         FdAccess.Write | FdAccess.ReadWrite => g_cache.opened_to_write(file)
         FdAccess.Neither | FdAccess.Read | FdAccess.PathOnly => pass
-    if (asked & O_TRUNC) != 0
+    if (asked & OPEN_TRUNCATE) != 0
         bus_past_end(ino, 0)
     ra_opened(file, ino)
 
@@ -5914,7 +5929,8 @@ fn access_copied(n: i64, mode: u64, flags: u64) -> i64
         SynthHit.Found(node) =>
             let class: StatClass = stat_class_of(node.class())
             let directory: bool = class == StatClass.Dir
-            permits(synth_owner(), class_perm(class), target_of(directory), mode, flags)
+            let perm: u32 = node.perm().unwrap_or(class_perm(class))
+            permits(synth_owner(), perm, target_of(directory), mode, flags)
         SynthHit.FdInfo(_) => permits(synth_owner(), FDINFO_PERM, Target.File, mode, flags)
         SynthHit.Pts(number) =>
             permits(pts_owner(number), g_ptys[number].perm, Target.File, mode, flags)
@@ -7293,12 +7309,14 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
     # EINTR. A socket call the host still holds runs again to take the
     # host's answer.
     let _dropped: bool = forget_wait(slot)
+    take_ipc_answer(slot)
     let call: u64 = g_tasks[slot].regs.rax
     let interrupted: bool = not stage_posted(slot) and not restarts(call, action.flags)
     if g_tasks[slot].retry and interrupted and still_blocks(slot)
         g_tasks[slot].regs.rax = EINTR as u64
         g_tasks[slot].retry = false
         g_tasks[slot].mq_receiver = None
+        drop_ipc_wait(slot)
     if not stage_posted(slot)
         end_loan(slot)
     yield_opening(slot)
@@ -7575,6 +7593,7 @@ fn exit_process(slot: i64, code: u64) -> i64
         settle_process(slot)
         close_all()
         g_reclocks.drop_owner(g_tasks[slot].tgid)
+        give_back_semaphores(g_tasks[slot].tgid)
         g_tasks[slot].status = status_exited((code as i64) & 255)
         set_kind(slot, RunKind.Zombie)
         g_tasks[slot].retry = false
@@ -9967,6 +9986,7 @@ fn kill_task(slot: i64, sig: i64)
     g_run[slot].sleep_until = 0
     if not g_tasks[slot].thread
         g_reclocks.drop_owner(g_tasks[slot].tgid)
+        give_back_semaphores(g_tasks[slot].tgid)
     let core: bool = core_by_default(sig) and g_tasks[slot].limits.dumps_core()
     g_tasks[slot].status = status_signaled(sig, core)
     set_kind(slot, RunKind.Zombie)
@@ -9999,6 +10019,7 @@ fn stop_task(slot: i64, sig: i64)
     else if not g_tasks[slot].stopped
         g_tasks[slot].held = HeldWait { retry: false, sleep_until: 0 }
     g_tasks[slot].stopped = true
+    g_sems.interrupt(slot)
     set_kind(slot, RunKind.Waiting)
     g_tasks[slot].retry = false
     g_run[slot].sleep_until = 0
@@ -10792,9 +10813,11 @@ fn futex_waiting(task: i64) -> bool
             return true
     false
 
-# Task `task` waits on no futex word any more, nor holds a wake.
+# Task `task` waits on no futex word and in no System V IPC call any more,
+# nor holds a wake.
 fn drop_waiter(task: i64)
     let _woken: Option<i64> = take_woken(g_fwait, task)
+    drop_ipc_wait(task)
 
 fn free_thread(slot: i64)
     if not task_ok(slot)
@@ -19339,7 +19362,23 @@ fn render(node: Node, subject: Subject) -> i64
                     format_into(@&out, "{slack}\n")
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
                 ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
+                ProcSysvMsg => write_msg_list(@&out, g_msgs)
+                ProcSysvSem => write_sem_list(@&out, g_sems)
+                ProcSysvShm =>
+                    var resident: [SEG_CAP]u64 = [0; SEG_CAP]
+                    for i in 0..SEG_CAP
+                        resident[i] = memory_pages(g_segs.at(i).file.root)
+                    write_shm_list(@&out, @g_segs, @resident)
+                ProcMsgMax => format_into(@&out, "{g_msgs.limits.message}\n")
+                ProcMsgMnb => format_into(@&out, "{g_msgs.limits.queue}\n")
+                ProcMsgMni => format_into(@&out, "{g_msgs.limits.queues}\n")
+                ProcSem =>
+                    let now: SemLimits = g_sems.limits
+                    format_into(@&out, "{now.set_size}\t{now.semaphores}\t{now.operations}\t{now.sets}\n")
+                ProcShmMax => format_into(@&out, "{g_segs.limits.size}\n")
+                ProcShmAll => format_into(@&out, "{g_segs.limits.pages}\n")
+                ProcShmMni => format_into(@&out, "{g_segs.limits.segments}\n")
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -19477,27 +19516,31 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
         ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack | ProcLimits => read_rendered(fd, node, va, count)
+        ProcSysvMsg | ProcSysvSem | ProcSysvShm | ProcMsgMax | ProcMsgMnb | ProcMsgMni | ProcSem | ProcShmMax | ProcShmAll | ProcShmMni => read_rendered(fd, node, va, count)
         ProcPagemap => read_pagemap(fd, va, count)
         ProcMem => move_mem(fd, va, count, MemWay.Read)
         ProcAuxv => read_auxv(fd, va, count)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
 # A write of the caller's `count` bytes at `va` to a synthesized file:
-# /proc/<pid>/mem takes them as move_mem does, the rest as write_synth.
+# /proc/<pid>/mem takes them as move_mem does, a limit as write_limit, the
+# rest as write_synth.
 fn write_synth_from(fd: i64, va: u64, count: u64) -> i64
     match g_fds.node_of(fd)
         Some(node) =>
             if node == Node.ProcMem
                 return move_mem(fd, va, count, MemWay.Write)
+            if node.perm().is_some() and g_fds.access_of(fd).writes()
+                return write_limit(node, va, count)
             write_synth(fd, count)
         None => EBADF
 
 # A write to a synthesized file: the sinks take every byte, /dev/full has
-# no room, and the rest are read-only. /proc/<pid>/mem takes only the
-# caller's own bytes, through write_synth_from.
+# no room, and the rest are read-only. /proc/<pid>/mem and the limits take
+# only the caller's own bytes, through write_synth_from.
 fn write_synth(fd: i64, count: u64) -> i64
     match g_fds.node_of(fd)
         Some(node) =>
@@ -19507,11 +19550,50 @@ fn write_synth(fd: i64, count: u64) -> i64
                 ProcMem => EINVAL
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack | ProcLimits => EBADF
+                ProcSysvMsg | ProcSysvSem | ProcSysvShm | ProcMsgMax | ProcMsgMnb | ProcMsgMni | ProcSem | ProcShmMax | ProcShmAll | ProcShmMni => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
+
+# A write of the caller's `count` bytes at `va` to `node`, a limit of System
+# V IPC under /proc/sys/kernel.
+fn write_limit(node: Node, va: u64, count: u64) -> i64
+    if count == 0
+        return 0
+    if count > LIMIT_TEXT_MAX as u64
+        return EINVAL
+    var raw: [LIMIT_TEXT_MAX]u8 = [0; LIMIT_TEXT_MAX]
+    if copy_from_user(va, @raw, count as i64) < 0
+        return EFAULT
+    match set_limit(node, bytes_view(@raw, count as i64))
+        Ok(_) => count as i64
+        Err(e) => e.errno()
+
+fn set_limit(node: Node, text: StrView) -> Result<(), IpcError>
+    match node
+        ProcMsgMax => g_msgs.limits.message = one_limit(text, MSG_LIMITS.message)?
+        ProcMsgMnb => g_msgs.limits.queue = one_limit(text, MSG_LIMITS.queue)?
+        ProcMsgMni => g_msgs.limits.queues = one_limit(text, MSG_LIMITS.queues)?
+        ProcShmMax => g_segs.limits.size = one_limit(text, SHM_LIMITS.size as i64)? as u64
+        ProcShmAll => g_segs.limits.pages = one_limit(text, SHM_LIMITS.pages as i64)? as u64
+        ProcShmMni => g_segs.limits.segments = one_limit(text, SHM_LIMITS.segments)?
+        ProcSem =>
+            let most: SemLimits = SEM_LIMITS
+            let held: SemLimits = g_sems.limits
+            var four: [4]i64 = [held.set_size, held.semaphores, held.operations, held.sets]
+            read_limits(text, [most.set_size, most.semaphores, most.operations, most.sets], @four)?
+            g_sems.limits = SemLimits {
+                set_size: four[0], semaphores: four[1], operations: four[2], sets: four[3],
+            }
+        _ => unreachable("not a limit")
+    Ok(())
+
+fn one_limit(text: StrView, most: i64) -> Result<i64, IpcError>
+    var held: [1]i64 = [0]
+    read_limits(text, [most], @held)?
+    Ok(held[0])
 
 fn seek_synth(fd: i64, offset: u64, whence: u64) -> i64
     let base: i64 = if whence == SEEK_SET as u64 then 0 else if whence == SEEK_CUR as u64 then g_fds.pos_of(fd) else -1
@@ -19552,8 +19634,13 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
         ProcMem | ProcAuxv | ProcMaps => open_inspecting(node, n, flags)
         ProcStatus | ProcStat | ProcStatm | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n, flags)
         ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack | ProcLimits => install_node(node, n, flags)
+        ProcSysvMsg | ProcSysvSem | ProcSysvShm => install_node(node, n, flags)
+        ProcMsgMax | ProcMsgMnb | ProcMsgMni | ProcSem | ProcShmMax | ProcShmAll | ProcShmMni =>
+            if access_of_flags(flags).writes() and access_copied(n, W_OK, AT_EACCESS) < 0
+                return EACCES
+            install_node(node, n, flags)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n, flags)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet | ProcSysvipc => install_node(node, n, flags)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n, flags)
 
@@ -19916,9 +20003,13 @@ const LINUX_SHMDT: u64 = 67
 const IPC_RMID: u64 = 0
 const IPC_SET: u64 = 1
 const IPC_STAT: u64 = 2
+const IPC_INFO: u64 = 3
 const SHM_LOCK: u64 = 11
 const SHM_UNLOCK: u64 = 12
-# shmctl's version flag, which x86-64 never needs.
+const SHM_STAT: u64 = 13
+const SHM_INFO: u64 = 14
+const SHM_STAT_ANY: u64 = 15
+# The ctl calls' version flag, which x86-64 never needs.
 const IPC_64: u64 = 0x100
 const SHM_REMAP: u64 = 0x4000
 
@@ -20003,39 +20094,76 @@ fn linux_shmdt(addr: u64) -> i64
     0
 
 fn linux_shmctl(id_arg: u64, cmd_arg: u64, buf: u64) -> i64
-    let id: i64 = c_int(id_arg)
-    let cmd: u64 = cmd_arg & ~IPC_64
+    match shm_control(c_int(id_arg), cmd_arg & ~IPC_64, buf)
+        Ok(result) => result
+        Err(e) => e
+
+fn shm_control(id: i64, cmd: u64, buf: u64) -> Result<i64, i64>
+    if id < 0
+        return Err(EINVAL)
     let who: Creds = caller_creds()
-    if cmd == IPC_RMID
-        let freed: Option<MemoryFile> = match g_segs.remove(id, @who, wall_seconds())
-            Ok(found) => found
-            Err(e) => return e.errno()
-        match freed
-            Some(file) => release_memory(file)
-            None => pass
-        return 0
+    match cmd
+        IPC_RMID =>
+            match ipc_result(g_segs.remove(id, @who, wall_seconds()))?
+                Some(file) => release_memory(file)
+                None => pass
+            Ok(0)
+        IPC_SET =>
+            var raw: [IPC_PERM_BYTES]u8 = [0; IPC_PERM_BYTES]
+            from_user(buf, @raw)?
+            ipc_result(g_segs.set(id, @who, read_ipc_owner(@raw), wall_seconds()))?
+            Ok(0)
+        IPC_STAT =>
+            show_segment(ipc_result(g_segs.find(id))?, Some(who), buf)?
+            Ok(0)
+        SHM_STAT => show_segment(ipc_result(g_segs.at_index(id))?, Some(who), buf)
+        SHM_STAT_ANY => show_segment(ipc_result(g_segs.at_index(id))?, None, buf)
+        IPC_INFO =>
+            var raw: [SHMINFO_BYTES]u8 = [0; SHMINFO_BYTES]
+            write_shminfo(@raw, g_segs.limits)
+            to_user(buf, @raw)?
+            Ok(g_segs.highest())
+        SHM_INFO =>
+            var raw: [SHM_USAGE_BYTES]u8 = [0; SHM_USAGE_BYTES]
+            write_shm_usage(@raw, g_segs.usage(), resident_segments())
+            to_user(buf, @raw)?
+            Ok(g_segs.highest())
+        SHM_LOCK | SHM_UNLOCK =>
+            ipc_result(g_segs.lock(id, @who, cmd == SHM_LOCK))?
+            Ok(0)
+        _ => Err(EINVAL)
+
+# The segment in `slot` for a stat by `who`, None when its mode is not
+# asked. Its id.
+fn show_segment(slot: i64, who: Option<Creds>, buf: u64) -> Result<i64, i64>
+    match who
+        Some(reader) => ipc_result(g_segs.check_read(slot, @reader))?
+        None => pass
+    let seg: ShmSegment = g_segs.at(slot)
     var raw: [SHMID_DS_BYTES]u8 = [0; SHMID_DS_BYTES]
-    let ds: [u8] = @raw
-    if cmd == IPC_STAT
-        let seg: ShmSegment = match g_segs.stat(id, @who)
-            Ok(found) => found
-            Err(e) => return e.errno()
-        write_shmid_ds(ds, @seg)
-        if copy_to_user_at(buf, ds, 0, ds.len) < 0
-            return EFAULT
+    write_shmid_ds(@raw, @seg)
+    to_user(buf, @raw)?
+    Ok(seg.perm.id(slot))
+
+# The pages all segments have.
+fn resident_segments() -> u64
+    var pages: u64 = 0
+    for slot in 0..SEG_CAP
+        pages += memory_pages(g_segs.at(slot).file.root)
+    pages
+
+# The pages the file indexed at `root` has.
+fn memory_pages(root: u64) -> u64
+    if root == 0
         return 0
-    if cmd == IPC_SET
-        if copy_from_user(buf, ds, ds.len) < 0
-            return EFAULT
-        let asked: (u32, u32, u32) = read_shm_set(ds)
-        return match g_segs.set(id, @who, asked.0, asked.1, asked.2, wall_seconds())
-            Ok(_) => 0
-            Err(e) => e.errno()
-    if cmd == SHM_LOCK or cmd == SHM_UNLOCK
-        return match g_segs.find(id)
-            Ok(_) => 0
-            Err(e) => e.errno()
-    EINVAL
+    var pages: u64 = 0
+    for top in 0..512
+        let table: u64 = pte_load(root, top)
+        if table != 0
+            for slot in 0..512
+                if pte_load(table, slot) != 0
+                    pages += 1
+    pages
 
 # A fork's copies of `parent`'s shared-memory mappings, for `child`: each
 # segment counts one more attachment. A full table records no more.
@@ -20065,6 +20193,441 @@ fn drop_mappings(space: u64, pid: i64)
             Backing.Segment(slot) => detach_segment(slot, pid)
             Backing.Memory(_, _) => pass
 
+# `got`, its refusal as the errno a call returns.
+fn ipc_result<T>(got: Result<T, IpcError>) -> Result<T, i64>
+    match got
+        Ok(v) => Ok(v)
+        Err(e) => Err(e.errno())
+
+# All of `dest` from the caller's `va`, and all of `src` to it.
+fn from_user(va: u64, dest: [u8]) -> Result<(), i64>
+    if copy_from_user(va, dest, dest.len) < 0 then Err(EFAULT) else Ok(())
+
+fn to_user(va: u64, src: [u8]) -> Result<(), i64>
+    if copy_to_user_at(va, src, 0, src.len) < 0 then Err(EFAULT) else Ok(())
+
+# System V semaphores and message queues (lib.sysvsem, lib.sysvmsg). A call
+# that waits is in a line of its table; whatever answers it is done there, and
+# the call runs again only to return the answer.
+const LINUX_SEMGET: u64 = 64
+const LINUX_SEMOP: u64 = 65
+const LINUX_SEMCTL: u64 = 66
+const LINUX_MSGGET: u64 = 68
+const LINUX_MSGSND: u64 = 69
+const LINUX_MSGRCV: u64 = 70
+const LINUX_MSGCTL: u64 = 71
+const LINUX_SEMTIMEDOP: u64 = 220
+const GETPID: u64 = 11
+const GETVAL: u64 = 12
+const GETALL: u64 = 13
+const GETNCNT: u64 = 14
+const GETZCNT: u64 = 15
+const SETVAL: u64 = 16
+const SETALL: u64 = 17
+const SEM_STAT: u64 = 18
+const SEM_INFO: u64 = 19
+const SEM_STAT_ANY: u64 = 20
+const MSG_STAT: u64 = 11
+const MSG_INFO: u64 = 12
+const MSG_STAT_ANY: u64 = 13
+# struct msgbuf: the type, then the bytes.
+const MSG_TEXT_AT: u64 = 8
+
+# The current call waits until its answer comes, or its deadline. False when
+# that is past.
+fn wait_for_answer() -> bool
+    g_awaits.news_only()
+    match g_tasks[g_cur].wait_deadline
+        Some(end) =>
+            let now: u64 = now_ns(CLOCK_MONOTONIC)
+            if now >= end
+                return false
+            sleep_then_rerun(end - now)
+        None => g_yield = true
+    true
+
+# Run each task whose IPC call has its answer.
+fn wake_answered()
+    var sem: Option<i64> = g_sems.first_answered()
+    loop
+        match sem
+            Some(task) =>
+                run_again(task)
+                sem = g_sems.next_answered(task)
+            None => break
+    var msg: Option<i64> = g_msgs.first_answered()
+    loop
+        match msg
+            Some(task) =>
+                run_again(task)
+                msg = g_msgs.next_answered(task)
+            None => return
+
+# Task `task` is in no IPC call any more, whatever its answer was.
+fn drop_ipc_wait(task: i64)
+    drop_sem_wait(task)
+    g_msgs.leave(task)
+    trim_messages()
+
+fn drop_sem_wait(task: i64)
+    match g_sems.leave(task)
+        Some(ops) => free_cow(ops.ptr as u64)
+        None => pass
+
+# A signal's handler is to run in task `slot`, whose page tables are loaded.
+# An IPC call of its that already has its answer returns it first: the
+# handler may make such calls itself.
+fn take_ipc_answer(slot: i64)
+    let regs: TaskRegs = g_tasks[slot].regs
+    let result: i64 = match g_sems.answer(slot)
+        Some(answer) =>
+            drop_sem_wait(slot)
+            sem_result(answer)
+        None =>
+            match g_msgs.take_answer(slot)
+                Some(answer) => end_msg_wait(answer, regs.rsi, regs.rdx)
+                None => return
+    g_tasks[slot].regs.rax = result as u64
+    g_tasks[slot].retry = false
+
+fn sem_result(answer: Result<(), IpcError>) -> i64
+    match answer
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+# Process `owner` has ended.
+fn give_back_semaphores(owner: i64)
+    g_sems.end_process(owner, wall_seconds())
+    wake_answered()
+
+fn linux_semget(key: u64, count: u64, flags: u64) -> i64
+    match g_sems.get(c_int(key) as i32, c_int(count), flags, @caller_creds(), wall_seconds())
+        Ok(id) => id
+        Err(e) => e.errno()
+
+# semop, and semtimedop with a timeout at `timeout`.
+fn linux_semtimedop(id_arg: u64, ops_va: u64, count: u64, timeout: u64) -> i64
+    match g_sems.answer(g_cur)
+        Some(answer) =>
+            drop_sem_wait(g_cur)
+            return sem_result(answer)
+        None => pass
+    if not g_sems.is_waiting(g_cur)
+        match begin_semop(c_int(id_arg), ops_va, count & U32_MAX, timeout)
+            Ok(waits) =>
+                if not waits
+                    wake_answered()
+                    return 0
+            Err(e) => return e
+    if not wait_for_answer()
+        drop_sem_wait(g_cur)
+        return EAGAIN
+    0
+
+# The first run of a semop: whether it waits.
+fn begin_semop(id: i64, ops_va: u64, count: u64, timeout: u64) -> Result<bool, i64>
+    var ts: [16]u8 = [0; 16]
+    if timeout != 0
+        from_user(timeout, @ts)?
+    if count > g_sems.limits.operations as u64
+        return Err(E2BIG)
+    if count == 0
+        return Err(EINVAL)
+    var raw: [SEM_OPS_MAX * SEM_OP_BYTES]u8
+    let room: [u8] = @raw
+    let ops: [u8] = room[0..(count as i64) * SEM_OP_BYTES]
+    from_user(ops_va, ops)?
+    if u64_at(@ts, 8) >= NS_PER_SEC or (u64_at(@ts, 0) as i64) < 0
+        return Err(EINVAL)
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    let span: u64 = timespec_ns(@ts, 0).unwrap_or(U64_MAX)
+    g_tasks[g_cur].wait_deadline = if timeout == 0 then None else Some(checked_add(now, span).unwrap_or(U64_MAX))
+    let owner: i64 = self_tgid()
+    match ipc_result(g_sems.operate(id, ops, owner, @caller_creds(), wall_seconds()))?
+        Done => Ok(false)
+        Blocked(block) =>
+            let page: u64 = alloc_cow()
+            if page == 0
+                return Err(ENOMEM)
+            let kept: [u8] = span_at(page, ops.len)
+            kept.copy_from(ops)
+            g_sems.wait(g_cur, id, kept, owner, block)
+            Ok(true)
+
+fn linux_semctl(id: u64, num: u64, cmd: u64, arg: u64) -> i64
+    match sem_control(c_int(id), c_int(num), cmd & ~IPC_64, arg)
+        Ok(result) =>
+            wake_answered()
+            result
+        Err(e) => e
+
+fn sem_control(id: i64, num: i64, cmd: u64, arg: u64) -> Result<i64, i64>
+    if id < 0
+        return Err(EINVAL)
+    let who: Creds = caller_creds()
+    match cmd
+        IPC_INFO | SEM_INFO =>
+            let now: SemCensus = g_sems.census()
+            var raw: [SEMINFO_BYTES]u8 = [0; SEMINFO_BYTES]
+            write_seminfo(@raw, g_sems.limits, if cmd == SEM_INFO then Some(now) else None)
+            to_user(arg, @raw)?
+            Ok(now.highest)
+        IPC_STAT =>
+            show_set(ipc_result(g_sems.find(id))?, Some(who), arg)?
+            Ok(0)
+        SEM_STAT => show_set(ipc_result(g_sems.at_index(id))?, Some(who), arg)
+        SEM_STAT_ANY => show_set(ipc_result(g_sems.at_index(id))?, None, arg)
+        IPC_SET =>
+            var raw: [IPC_PERM_BYTES]u8 = [0; IPC_PERM_BYTES]
+            from_user(arg, @raw)?
+            ipc_result(g_sems.set_owner(id, @who, read_ipc_owner(@raw), wall_seconds()))?
+            Ok(0)
+        IPC_RMID =>
+            ipc_result(g_sems.remove(id, @who))?
+            Ok(0)
+        SETVAL | SETALL => change_set(id, num, cmd, arg, @who)
+        GETVAL | GETPID | GETNCNT | GETZCNT | GETALL => read_set(id, num, cmd, arg, @who)
+        _ => Err(EINVAL)
+
+# SETVAL or SETALL.
+fn change_set(id: i64, num: i64, cmd: u64, arg: u64, who: @Creds) -> Result<i64, i64>
+    let value: i64 = c_int(arg)
+    if cmd == SETVAL and not (0 <= value <= SEM_VALUE_MAX as i64)
+        return Err(ERANGE)
+    let slot: i64 = ipc_result(g_sems.find(id))?
+    ipc_result(g_sems.check_write(slot, who))?
+    if cmd == SETVAL
+        ipc_result(g_sems.set_value(slot, num, value as i32, self_tgid(), wall_seconds()))?
+        return Ok(0)
+    var raw: [SET_SIZE_MAX * 2]u8
+    let room: [u8] = @raw
+    let values: [u8] = room[0..g_sems.at(slot).count * 2]
+    from_user(arg, values)?
+    # The set may have gone while the caller's page was read in.
+    if ipc_result(g_sems.find(id))? == slot
+        ipc_result(g_sems.set_values(slot, values, self_tgid(), wall_seconds()))?
+    Ok(0)
+
+# The semctl commands that read semaphores.
+fn read_set(id: i64, num: i64, cmd: u64, arg: u64, who: @Creds) -> Result<i64, i64>
+    let slot: i64 = ipc_result(g_sems.find(id))?
+    ipc_result(g_sems.check_read(slot, who))?
+    match cmd
+        GETVAL => ipc_result(g_sems.value(slot, num))
+        GETPID => ipc_result(g_sems.last_pid(slot, num))
+        GETNCNT => ipc_result(g_sems.waiters(slot, num, Until.Grows))
+        GETZCNT => ipc_result(g_sems.waiters(slot, num, Until.IsZero))
+        _ =>
+            var raw: [SET_SIZE_MAX * 2]u8
+            let room: [u8] = @raw
+            let values: [u8] = room[0..g_sems.at(slot).count * 2]
+            g_sems.read_values(slot, values)
+            to_user(arg, values)?
+            Ok(0)
+
+# The set in `slot`, as show_segment shows a segment.
+fn show_set(slot: i64, who: Option<Creds>, buf: u64) -> Result<i64, i64>
+    match who
+        Some(reader) => ipc_result(g_sems.check_read(slot, @reader))?
+        None => pass
+    let set = g_sems.at(slot)
+    var raw: [SEMID_DS_BYTES]u8 = [0; SEMID_DS_BYTES]
+    write_semid_ds(@raw, @set)
+    to_user(buf, @raw)?
+    Ok(set.perm.id(slot))
+
+fn linux_msgget(key: u64, flags: u64) -> i64
+    match g_msgs.get(c_int(key) as i32, flags, @caller_creds(), wall_seconds())
+        Ok(id) => id
+        Err(e) => e.errno()
+
+# What a msgsnd or msgrcv that waited returns. A message goes to the buffer
+# at `va`, which holds `room` bytes of it.
+fn end_msg_wait(answer: MsgAnswer, va: u64, room: u64) -> i64
+    match answer
+        Sent => 0
+        Got(message) => hand_out(message, va, room)
+        Refused(e) => e.errno()
+
+# A new message of `kind` and `size` bytes, not yet written.
+fn new_message(kind: i64, size: i64) -> Result<i64, i64>
+    while g_msgs.store.is_short(size)
+        let page: u64 = alloc_cow()
+        if page == 0
+            return Err(ENOMEM)
+        if not g_msgs.store.add_page(page)
+            free_cow(page)
+            return Err(ENOMEM)
+    Ok(g_msgs.store.take(kind, size))
+
+fn drop_message(message: i64)
+    g_msgs.store.give_up(message)
+    trim_messages()
+
+# Free the pages the message store can spare.
+fn trim_messages()
+    loop
+        match g_msgs.store.spare_page()
+            Some(page) => free_cow(page)
+            None => return
+
+# Write `message` to the msgbuf at `va`, at most `room` bytes of it, and give
+# it up: as on Linux it is lost when the buffer faults. The bytes written.
+fn hand_out(message: i64, va: u64, room: u64) -> i64
+    let size: u64 = g_msgs.store.size(message) as u64
+    let count: u64 = if room < size then room else size
+    var result: i64 = count as i64
+    if store_user_u64(va, g_msgs.store.kind(message) as u64) < 0
+        result = EFAULT
+    var done: u64 = 0
+    var at: Option<i64> = Some(message)
+    while done < count and result >= 0
+        let block: i64 = at.unwrap_or(message)
+        let bytes: [u8] = g_msgs.store.data(block)
+        let part: i64 = if count - done < bytes.len as u64 then (count - done) as i64 else bytes.len
+        if copy_to_user_at(va + MSG_TEXT_AT + done, bytes, 0, part) < 0
+            result = EFAULT
+        done += part as u64
+        at = g_msgs.store.after(block)
+    drop_message(message)
+    result
+
+# Fill `message` from the caller's `va`.
+fn take_in(message: i64, va: u64) -> Result<(), i64>
+    let size: i64 = g_msgs.store.size(message)
+    var done: i64 = 0
+    var at: Option<i64> = Some(message)
+    while done < size
+        let block: i64 = at.unwrap_or(message)
+        let bytes: [u8] = g_msgs.store.data(block)
+        let part: i64 = if size - done < bytes.len then size - done else bytes.len
+        from_user(va + done as u64, bytes[0..part])?
+        done += part
+        at = g_msgs.store.after(block)
+    Ok(())
+
+fn linux_msgsnd(id: u64, va: u64, size: u64, flags: u64) -> i64
+    match g_msgs.take_answer(g_cur)
+        Some(answer) => return end_msg_wait(answer, 0, 0)
+        None => pass
+    if g_msgs.is_waiting(g_cur)
+        wait_for_answer()
+        return 0
+    match begin_send(c_int(id), va, size, flags)
+        Ok(_) => 0
+        Err(e) => e
+
+fn begin_send(id: i64, va: u64, size: u64, flags: u64) -> Result<(), i64>
+    let kind: i64 = load_user_u64(va)? as i64
+    if size > g_msgs.limits.message as u64 or id < 0 or kind < 1
+        return Err(EINVAL)
+    let message: i64 = new_message(kind, size as i64)?
+    match queue_or_wait(id, message, va + MSG_TEXT_AT, flags)
+        Ok(_) => Ok(())
+        Err(e) =>
+            drop_message(message)
+            Err(e)
+
+fn queue_or_wait(id: i64, message: i64, va: u64, flags: u64) -> Result<(), i64>
+    take_in(message, va)?
+    let slot: i64 = ipc_result(g_msgs.writable(id, @caller_creds()))?
+    if g_msgs.has_room(slot, g_msgs.store.size(message))
+        g_msgs.send(slot, message, self_tgid(), wall_seconds())
+        wake_answered()
+        return Ok(())
+    if (flags & IPC_NOWAIT) != 0
+        return Err(EAGAIN)
+    g_msgs.wait_to_send(g_cur, slot, message, self_tgid())
+    g_tasks[g_cur].wait_deadline = None
+    wait_for_answer()
+    Ok(())
+
+fn linux_msgrcv(id: u64, va: u64, size: u64, kind: u64, flags: u64) -> i64
+    match g_msgs.take_answer(g_cur)
+        Some(answer) => return end_msg_wait(answer, va, size)
+        None => pass
+    if g_msgs.is_waiting(g_cur)
+        wait_for_answer()
+        return 0
+    match begin_receive(c_int(id), va, size, kind as i64, flags)
+        Ok(result) => result
+        Err(e) => e
+
+fn begin_receive(id: i64, va: u64, size: u64, kind: i64, flags: u64) -> Result<i64, i64>
+    if id < 0 or (size as i64) < 0
+        return Err(EINVAL)
+    let receipt: Receipt = Receipt {
+        want: Want.of(kind, flags), room: size as i64, cuts: (flags & MSG_NOERROR) != 0
+    }
+    if (flags & MSG_COPY) != 0
+        if (flags & IPC_NOWAIT) == 0 or (flags & MSG_EXCEPT) != 0
+            return Err(EINVAL)
+        return Ok(hand_out(copy_of_message(id, kind, @receipt)?, va, size))
+    let now: u64 = wall_seconds()
+    match ipc_result(g_msgs.receive(id, @receipt, self_tgid(), @caller_creds(), now))?
+        Some(message) =>
+            wake_answered()
+            return Ok(hand_out(message, va, size))
+        None => pass
+    if (flags & IPC_NOWAIT) != 0
+        return Err(ENOMSG)
+    g_msgs.wait_to_receive(g_cur, id, receipt, self_tgid())
+    g_tasks[g_cur].wait_deadline = None
+    wait_for_answer()
+    Ok(0)
+
+# A copy of message number `place` of queue `id`.
+fn copy_of_message(id: i64, place: i64, receipt: @Receipt) -> Result<i64, i64>
+    let found: i64 = ipc_result(g_msgs.peek(id, place, receipt, @caller_creds()))?
+    let copy: i64 = new_message(g_msgs.store.kind(found), g_msgs.store.size(found))?
+    g_msgs.store.copy_bytes(found, copy)
+    Ok(copy)
+
+fn linux_msgctl(id: u64, cmd: u64, buf: u64) -> i64
+    match msg_control(c_int(id), cmd & ~IPC_64, buf)
+        Ok(result) =>
+            trim_messages()
+            wake_answered()
+            result
+        Err(e) => e
+
+fn msg_control(id: i64, cmd: u64, buf: u64) -> Result<i64, i64>
+    if id < 0
+        return Err(EINVAL)
+    let who: Creds = caller_creds()
+    match cmd
+        IPC_INFO | MSG_INFO =>
+            let now: MsgCensus = g_msgs.census()
+            var raw: [MSGINFO_BYTES]u8 = [0; MSGINFO_BYTES]
+            write_msginfo(@raw, g_msgs.limits, if cmd == MSG_INFO then Some(now) else None)
+            to_user(buf, @raw)?
+            Ok(now.highest)
+        IPC_STAT =>
+            show_queue(ipc_result(g_msgs.find(id))?, Some(who), buf)?
+            Ok(0)
+        MSG_STAT => show_queue(ipc_result(g_msgs.at_index(id))?, Some(who), buf)
+        MSG_STAT_ANY => show_queue(ipc_result(g_msgs.at_index(id))?, None, buf)
+        IPC_SET =>
+            var raw: [MSQID_DS_BYTES]u8 = [0; MSQID_DS_BYTES]
+            from_user(buf, @raw)?
+            ipc_result(g_msgs.set(id, @who, read_msq_set(@raw), wall_seconds()))?
+            Ok(0)
+        IPC_RMID =>
+            ipc_result(g_msgs.remove(id, @who))?
+            Ok(0)
+        _ => Err(EINVAL)
+
+# The queue in `slot`, as show_segment shows a segment.
+fn show_queue(slot: i64, who: Option<Creds>, buf: u64) -> Result<i64, i64>
+    match who
+        Some(reader) => ipc_result(g_msgs.check_read(slot, @reader))?
+        None => pass
+    let queue = g_msgs.at(slot)
+    var raw: [MSQID_DS_BYTES]u8 = [0; MSQID_DS_BYTES]
+    write_msqid_ds(@raw, @queue)
+    to_user(buf, @raw)?
+    Ok(queue.perm.id(slot))
+
 # Linux x86-64 message queue ABI. An open description holds one queue
 # reference, shared by dup and fork. Unlink drops only the name.
 const MQ_OPEN: u64 = 240
@@ -20076,6 +20639,8 @@ const MQ_GETSETATTR: u64 = 245
 const MQ_EXIST: i64 = -17
 const MQ_BUSY: i64 = -16
 var g_queues: *Queue
+var g_sems: *SemTable
+var g_msgs: *MsgTable
 
 fn release_message(msg: Message)
     if msg.first != 0
@@ -23120,7 +23685,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_WRITE
         return linux_write(a1, a2, a3)
     if nr == LINUX_CREAT
-        return open_user(a1, O_CREAT | O_WRONLY | O_TRUNC, a2)
+        return open_user(a1, O_CREAT | O_WRONLY | OPEN_TRUNCATE, a2)
     if nr == LINUX_OPEN
         return open_user(a1, a2, a3)
     if nr == LINUX_CLOSE
@@ -23171,6 +23736,22 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_shmdt(a1)
     if nr == LINUX_SHMCTL
         return linux_shmctl(a1, a2, a3)
+    if nr == LINUX_SEMGET
+        return linux_semget(a1, a2, a3)
+    if nr == LINUX_SEMOP
+        return linux_semtimedop(a1, a2, a3, 0)
+    if nr == LINUX_SEMTIMEDOP
+        return linux_semtimedop(a1, a2, a3, a4)
+    if nr == LINUX_SEMCTL
+        return linux_semctl(a1, a2, a3, a4)
+    if nr == LINUX_MSGGET
+        return linux_msgget(a1, a2)
+    if nr == LINUX_MSGSND
+        return linux_msgsnd(a1, a2, a3, a4)
+    if nr == LINUX_MSGRCV
+        return linux_msgrcv(a1, a2, a3, a4, a5)
+    if nr == LINUX_MSGCTL
+        return linux_msgctl(a1, a2, a3)
     if nr == LINUX_FTRUNCATE
         match g_fds.object_of(fd_slot(a1))
             Some(id) => return truncate_memory(id, a2)
@@ -23993,12 +24574,17 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_tasks = plan.task_gpa as *Task
     g_pipes = plan.pipes_gpa as *PipeBuf
     g_queues = plan.queues_gpa as *Queue
+    g_sems = plan.sems_gpa as *SemTable
+    g_msgs = plan.msgs_gpa as *MsgTable
     g_ptys = span_from_ptr<Pty>(plan.ptys_gpa as *Pty, PTY_CAP)
     # Empty, as the image's zeroed globals were.
     var page: u64 = plan.pipes_gpa
     while page < plan.refs_gpa
         zero_page(page)
         page += PAGE
+    g_sems.limits = SEM_LIMITS
+    g_msgs.limits = MSG_LIMITS
+    g_segs.limits = SHM_LIMITS
     g_refs = plan.refs_gpa as *i64
     g_clocks = plan.clock_gpa as *ClockPage
     g_arena_used = plan.arena_map_gpa as *u8

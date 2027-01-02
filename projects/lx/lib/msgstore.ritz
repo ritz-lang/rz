@@ -1,0 +1,147 @@
+# msgstore: the bytes of queued System V messages.
+#
+# A message is a chain of blocks; the first also holds its type, its length
+# and its link in a queue. Blocks are cut from pages the caller lends as they
+# are needed (add_page) and takes back once no message is left (spare_page).
+# A block's number in a link is one more, so that 0 ends a chain and all
+# zeros is an empty store.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+pub const STORE_PAGE: i64 = 4096
+# The most pages the store holds: 16 MiB.
+pub const STORE_PAGES: i64 = 4096
+const BLOCK_BYTES: i64 = 256
+const BLOCKS_PER_PAGE: i64 = STORE_PAGE / BLOCK_BYTES
+# Pages kept with no message, so that a queue that fills and empties does
+# not give back and take a page for each one.
+const PAGES_KEPT: i64 = 4
+# The bytes of a message in each of its blocks.
+pub const BLOCK_ROOM: i64 = 232
+
+struct Block
+    after: i32              # the rest of the chain, or the next free block
+    next: i32               # first block only: the next message of the queue
+    kind: i64               # first block only: mtype
+    size: i64               # first block only
+    data: [BLOCK_ROOM]u8
+
+pub struct MsgStore
+    pages: [STORE_PAGES]u64
+    page_count: i64
+    free: i32
+    free_count: i64
+
+fn blocks_for(size: i64) -> i64
+    if size <= BLOCK_ROOM then 1 else (size + BLOCK_ROOM - 1) / BLOCK_ROOM
+
+impl MsgStore
+    # A store with no page.
+    pub fn new() -> MsgStore
+        MsgStore { pages: [0; STORE_PAGES], page_count: 0, free: 0, free_count: 0 }
+
+    # Whether a message of `size` bytes needs another page lent first.
+    pub fn is_short(self: @MsgStore, size: i64) -> bool
+        self.free_count < blocks_for(size)
+
+    # Take the page at address `at`. False when the store holds STORE_PAGES.
+    pub fn add_page(self: @&MsgStore, at: u64) -> bool
+        if self.page_count == STORE_PAGES
+            return false
+        let first: i64 = self.page_count * BLOCKS_PER_PAGE
+        self.pages[self.page_count] = at
+        self.page_count += 1
+        for i in 0..BLOCKS_PER_PAGE
+            self.free_block(first + i)
+        true
+
+    # A page to give back, once no message is left and more than a few are
+    # held. Call it until None.
+    pub fn spare_page(self: @&MsgStore) -> Option<u64>
+        if self.page_count <= PAGES_KEPT or self.free_count != self.page_count * BLOCKS_PER_PAGE
+            return None
+        self.page_count -= 1
+        let page: u64 = self.pages[self.page_count]
+        # Every block is free, so the free list starts again without the page's.
+        self.free = 0
+        self.free_count = 0
+        for block in 0..self.page_count * BLOCKS_PER_PAGE
+            self.free_block(block)
+        Some(page)
+
+    # Block `at`, in a page the caller lent and has not had back: numbers
+    # come only from the free list and the chains, which hold no others.
+    fn block(self: @MsgStore, at: i64) -> *Block
+        (self.pages[at / BLOCKS_PER_PAGE] + ((at % BLOCKS_PER_PAGE) * BLOCK_BYTES) as u64) as *Block
+
+    fn free_block(self: @&MsgStore, at: i64)
+        self.block(at).after = self.free
+        self.free = (at + 1) as i32
+        self.free_count += 1
+
+    fn take_block(self: @&MsgStore) -> i64
+        let at: i64 = (self.free as i64) - 1
+        self.free = self.block(at).after
+        self.free_count -= 1
+        at
+
+    # A message of `size` bytes, its bytes still to be written. Ask is_short
+    # first.
+    pub fn take(self: @&MsgStore, kind: i64, size: i64) -> i64
+        let head: i64 = self.take_block()
+        var last: i64 = head
+        for _ in 1..blocks_for(size)
+            let more: i64 = self.take_block()
+            self.block(last).after = (more + 1) as i32
+            last = more
+        self.block(last).after = 0
+        let first: *Block = self.block(head)
+        first.next = 0
+        first.kind = kind
+        first.size = size
+        head
+
+    # Message `head` is done with.
+    pub fn give_up(self: @&MsgStore, head: i64)
+        var at: Option<i64> = Some(head)
+        loop
+            match at
+                Some(block) =>
+                    at = self.after(block)
+                    self.free_block(block)
+                None => return
+
+    # Message `to`, which is as long as `from`, gets its bytes.
+    pub fn copy_bytes(self: @&MsgStore, from: i64, to: i64)
+        var source: Option<i64> = Some(from)
+        var into: i64 = to
+        loop
+            let block: i64 = match source
+                Some(b) => b
+                None => return
+            self.data(into).copy_from(self.data(block))
+            source = self.after(block)
+            into = self.after(into).unwrap_or(into)
+
+    pub fn kind(self: @MsgStore, head: i64) -> i64
+        self.block(head).kind
+
+    pub fn size(self: @MsgStore, head: i64) -> i64
+        self.block(head).size
+
+    # The message behind `head` in its queue.
+    pub fn next(self: @MsgStore, head: i64) -> Option<i64>
+        let link: i32 = self.block(head).next
+        if link == 0 then None else Some((link as i64) - 1)
+
+    pub fn set_next(self: @&MsgStore, head: i64, next: Option<i64>)
+        self.block(head).next = (next.unwrap_or(-1) + 1) as i32
+
+    # The bytes in one block of a message, and the block after it.
+    pub fn data(self: @MsgStore, at: i64) -> [u8]
+        Span<u8> { ptr: self.block(at) as *u8 + (BLOCK_BYTES - BLOCK_ROOM), len: BLOCK_ROOM }
+
+    pub fn after(self: @MsgStore, at: i64) -> Option<i64>
+        let link: i32 = self.block(at).after
+        if link == 0 then None else Some((link as i64) - 1)

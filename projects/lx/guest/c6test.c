@@ -8337,6 +8337,8 @@ static void test_trace_needs_the_targets_capabilities(void) {
           bare * 1000 + kept);
 }
 
+static void test_ipc_limits(void);
+
 static int root_checks(void) {
     root_only_rows();
     test_long_paths();
@@ -8352,6 +8354,7 @@ static int root_checks(void) {
     test_more_shared_mappings_than_descriptors();
     test_capability_checks();
     test_trace_needs_the_targets_capabilities();
+    test_ipc_limits();
     return tally("root ");
 }
 
@@ -11466,6 +11469,514 @@ static void test_execveat(void) {
     sys1(SYS_rmdir, "c6e-d");
 }
 
+/* System V semaphores and message queues. Every set and queue here is
+   private, so the rows hold on a host that has others. */
+#define SYS_semget 64
+#define SYS_semop 65
+#define SYS_semctl 66
+#define SYS_msgget 68
+#define SYS_msgsnd 69
+#define SYS_msgrcv 70
+#define SYS_msgctl 71
+#define SYS_semtimedop 220
+#define IPC_SET 1
+#define IPC_INFO 3
+#define IPC_NOWAIT 04000
+#define SEM_UNDO 0x1000
+#define GETPID 11
+#define GETVAL 12
+#define GETALL 13
+#define GETNCNT 14
+#define GETZCNT 15
+#define SETVAL 16
+#define SETALL 17
+#define SEM_STAT_ANY 20
+#define MSG_STAT_ANY 13
+#define SHM_LOCK 11
+#define SHM_INFO 14
+#define SHM_STAT_ANY 15
+#define MSG_NOERROR 010000
+#define MSG_EXCEPT 020000
+#define MSG_COPY 040000
+#define ENOMSG 42
+#define EIDRM 43
+
+struct sem_op {
+    unsigned short num;
+    short op;
+    short flags;
+};
+
+struct note {
+    i64 kind;
+    char text[8192];
+};
+
+static i64 sem_add(i64 id, int num, int op, int flags) {
+    struct sem_op one = {(unsigned short)num, (short)op, (short)flags};
+    return sys3(SYS_semop, id, &one, 1);
+}
+
+static i64 sem_value(i64 id, int num) {
+    return sys3(SYS_semctl, id, num, GETVAL);
+}
+
+static i64 sem_drop(i64 id) {
+    return sys3(SYS_semctl, id, 0, IPC_RMID);
+}
+
+/* Whether `want` tasks come to wait on a semaphore within a second, by
+   GETNCNT or GETZCNT. */
+static int sem_waiters(i64 id, int num, int which, i64 want) {
+    for (int i = 0; i < 200; i++) {
+        if (sys3(SYS_semctl, id, num, which) == want) {
+            return 1;
+        }
+        sleep_ms(5);
+    }
+    return 0;
+}
+
+/* A child that does one semop and exits with 0, or with its errno. */
+static i64 sem_child(i64 id, int num, int op, int flags) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, -sem_add(id, num, op, flags));
+    }
+    return child;
+}
+
+static void test_sem_values(void) {
+    i64 id = sys3(SYS_semget, IPC_PRIVATE, 3, 0600);
+    check("semget makes a set", id >= 0, id);
+    struct sem_op three[3] = {{0, 5, 0}, {1, 2, 0}, {0, -1, 0}};
+    i64 r = sys3(SYS_semop, id, three, 3);
+    check("semop does its operations in order", r == 0 && sem_value(id, 0) == 4 && sem_value(id, 1) == 2, r);
+    struct sem_op torn[2] = {{0, 1, 0}, {2, -1, IPC_NOWAIT}};
+    r = sys3(SYS_semop, id, torn, 2);
+    check("or none of them", r == -EAGAIN && sem_value(id, 0) == 4, r);
+    check("GETPID names the last to change one", sys3(SYS_semctl, id, 0, GETPID) == sys0(SYS_getpid),
+          sys3(SYS_semctl, id, 0, GETPID));
+    unsigned short all[3] = {7, 8, 9};
+    sys4(SYS_semctl, id, 0, SETALL, all);
+    unsigned short now[3] = {0, 0, 0};
+    sys4(SYS_semctl, id, 0, GETALL, now);
+    check("SETALL and GETALL", now[0] == 7 && now[1] == 8 && now[2] == 9, now[0]);
+    u64 ds[13];
+    r = sys4(SYS_semctl, id, 0, IPC_STAT, ds);
+    check("IPC_STAT of a set", r == 0 && ds[10] == 3 && (ds[2] >> 32) == 0600 && ds[6] != 0 && ds[8] != 0, r);
+
+    struct timespec64 brief = {0, 20000000};
+    struct timespec64 bad = {0, 1000000000};
+    struct sem_op take = {0, -100, 0};
+    static struct sem_op many[501];
+    i64 got[12] = {
+        sem_add(id, 3, 1, 0), sem_add(id, 0, 32767, 0), sem_add(id, 0, 0, IPC_NOWAIT),
+        sys3(SYS_semop, id, &take, 0), sys3(SYS_semop, id, many, 501), sys3(SYS_semop, id, 8, 1),
+        sys4(SYS_semtimedop, id, &take, 1, &brief), sys4(SYS_semtimedop, id, &take, 1, &bad),
+        sys4(SYS_semtimedop, id, &take, 1, 8), sys4(SYS_semctl, id, 0, SETVAL, 32768),
+        sys4(SYS_semctl, id, 3, SETVAL, 1), sys3(SYS_semget, IPC_PRIVATE, 0, 0600),
+    };
+    const i64 want[12] = {
+        -EFBIG, -ERANGE, -EAGAIN, -EINVAL, -E2BIG, -EFAULT, -EAGAIN, -EINVAL, -EFAULT, -ERANGE,
+        -EINVAL, -EINVAL,
+    };
+    int wrong = first_wrong("semop", got, want, 12);
+    check("semaphore calls refuse what Linux refuses", wrong == 0, wrong);
+    r = sem_drop(id);
+    check("IPC_RMID of a set", r == 0 && sem_add(id, 0, 1, 0) == -EINVAL, r);
+}
+
+static void test_sem_waits(void) {
+    i64 id = sys3(SYS_semget, IPC_PRIVATE, 2, 0600);
+    i64 child = sem_child(id, 0, -2, 0);
+    int seen = sem_waiters(id, 0, GETNCNT, 1);
+    i64 r = sem_add(id, 0, 1, 0);
+    i64 half = sem_value(id, 0);
+    check("a semop waits for the whole amount", seen && r == 0 && half == 1, half);
+    r = sem_add(id, 0, 1, 0);
+    i64 left = sem_value(id, 0);
+    check("and has it as the last of it comes", r == 0 && left == 0, left);
+    check("GETPID then names the waiter", sys3(SYS_semctl, id, 0, GETPID) == child, child);
+    int code = exit_of(child);
+    check("its semop returns 0", code == 0, code);
+
+    sem_add(id, 1, 1, 0);
+    child = sem_child(id, 1, 0, 0);
+    seen = sem_waiters(id, 1, GETZCNT, 1);
+    struct sem_op dip[2] = {{1, -1, 0}, {1, 1, 0}};
+    sys3(SYS_semop, id, dip, 2);
+    i64 after = sys3(SYS_semctl, id, 1, GETZCNT);
+    check("a wait for zero does not see one inside a semop", seen && after == 1, after);
+    sem_add(id, 1, -1, 0);
+    code = exit_of(child);
+    check("and ends at a zero", code == 0, code);
+
+    i64 first = sem_child(id, 0, -1, 0);
+    sem_waiters(id, 0, GETNCNT, 1);
+    i64 second = sem_child(id, 0, -1, 0);
+    sem_waiters(id, 0, GETNCNT, 2);
+    sem_add(id, 0, 1, 0);
+    code = exit_of(first);
+    check("the first to wait is the first served", code == 0 && sys3(SYS_semctl, id, 0, GETNCNT) == 1, code);
+    sys2(SYS_kill, second, 9);
+    status_of(second);
+    check("a killed waiter waits no more", sys3(SYS_semctl, id, 0, GETNCNT) == 0, sys3(SYS_semctl, id, 0, GETNCNT));
+
+    child = sem_child(id, 0, -1, 0);
+    sem_waiters(id, 0, GETNCNT, 1);
+    sys4(SYS_semctl, id, 0, SETVAL, 1);
+    code = exit_of(child);
+    check("SETVAL serves a waiter", code == 0 && sem_value(id, 0) == 0, code);
+
+    child = sem_child(id, 0, -1, 0);
+    sem_waiters(id, 0, GETNCNT, 1);
+    sem_drop(id);
+    code = exit_of(child);
+    check("a set removed under a waiter is EIDRM", code == EIDRM, code);
+}
+
+/* A signal under a semop: EINTR, SA_RESTART or not, and no count taken. */
+static void test_sem_signals(void) {
+    i64 id = sys3(SYS_semget, IPC_PRIVATE, 1, 0600);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        set_handler(10, (u64)on_usr1, SA_RESTART);
+        sys1(SYS_exit, -sem_add(id, 0, -1, 0));
+    }
+    int seen = sem_waiters(id, 0, GETNCNT, 1);
+    sys2(SYS_kill, child, 10);
+    int code = exit_of(child);
+    sem_add(id, 0, 1, 0);
+    check("a handler ends a semop with EINTR, SA_RESTART or not", seen && code == EINTR && sem_value(id, 0) == 1, code);
+
+    sys4(SYS_semctl, id, 0, SETVAL, 0);
+    child = sem_child(id, 0, -1, 0);
+    sem_waiters(id, 0, GETNCNT, 1);
+    sys2(SYS_kill, child, 19);
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 2, 0);
+    sem_add(id, 0, 1, 0);
+    i64 left = sem_value(id, 0);
+    sys2(SYS_kill, child, 18);
+    code = exit_of(child);
+    check("a stop ends a semop with EINTR too", left == 1 && code == EINTR, left * 100 + code);
+    sem_drop(id);
+}
+
+static void test_sem_undo(void) {
+    i64 id = sys3(SYS_semget, IPC_PRIVATE, 2, 0600);
+    sys4(SYS_semctl, id, 0, SETVAL, 3);
+    i64 child = sem_child(id, 0, -2, SEM_UNDO);
+    int code = exit_of(child);
+    i64 back = sem_value(id, 0);
+    check("SEM_UNDO gives back at exit", code == 0 && back == 3, back);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sem_add(id, 0, -3, SEM_UNDO);
+        sem_add(id, 1, 1, 0);
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    sem_add(id, 1, -1, 0);
+    i64 held = sem_value(id, 0);
+    i64 waiter = sem_child(id, 0, -3, 0);
+    sem_waiters(id, 0, GETNCNT, 1);
+    sys2(SYS_kill, child, 9);
+    status_of(child);
+    code = exit_of(waiter);
+    check("and when killed, which serves a waiter", held == 0 && code == 0 && sem_value(id, 0) == 0, code);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sem_add(id, 0, 5, SEM_UNDO);
+        sys4(SYS_semctl, id, 0, SETVAL, 2);
+        sys1(SYS_exit, 0);
+    }
+    status_of(child);
+    check("SETVAL forgets what was to undo", sem_value(id, 0) == 2, sem_value(id, 0));
+    sem_drop(id);
+}
+
+static i64 put_note(i64 id, i64 kind, const char *text, i64 size, int flags) {
+    static struct note out_note;
+    out_note.kind = kind;
+    for (i64 i = 0; i < size && i < 8192; i++) {
+        out_note.text[i] = text != 0 ? text[i] : (char)(i * 7 + kind);
+    }
+    return sys4(SYS_msgsnd, id, &out_note, size, flags);
+}
+
+static struct note in_note;
+
+static i64 get_note(i64 id, i64 size, i64 kind, int flags) {
+    in_note.kind = 0;
+    in_note.text[0] = 0;
+    return sys5(SYS_msgrcv, id, &in_note, size, kind, flags);
+}
+
+/* struct msqid_ds as words: the count of messages is word 10. */
+static i64 notes_in(i64 id) {
+    u64 ds[15];
+    i64 r = sys3(SYS_msgctl, id, IPC_STAT, ds);
+    return r < 0 ? r : (i64)ds[10];
+}
+
+static void test_msg_choice(void) {
+    i64 id = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    check("msgget makes a queue", id >= 0, id);
+    put_note(id, 5, "five", 4, 0);
+    put_note(id, 3, "three", 5, 0);
+    put_note(id, 3, "again", 5, 0);
+    put_note(id, 9, "nine", 4, 0);
+    i64 r = get_note(id, 8192, 1, MSG_COPY | IPC_NOWAIT);
+    check("MSG_COPY copies by place", r == 5 && in_note.kind == 3 && notes_in(id) == 4, r);
+    r = get_note(id, 8192, -4, 0);
+    check("a negative type takes the lowest", r == 5 && in_note.kind == 3 && in_note.text[0] == 't', r);
+    r = get_note(id, 8192, 5, MSG_EXCEPT);
+    check("MSG_EXCEPT takes another type", r == 5 && in_note.text[0] == 'a', r);
+    r = get_note(id, 8192, 9, 0);
+    check("a type takes its first", r == 4 && in_note.text[0] == 'n', r);
+    r = get_note(id, 2, 0, 0);
+    check("a message too long is E2BIG, and stays", r == -E2BIG && notes_in(id) == 1, r);
+    r = get_note(id, 2, 0, MSG_NOERROR);
+    check("MSG_NOERROR cuts it", r == 2 && in_note.kind == 5 && in_note.text[1] == 'i' && notes_in(id) == 0, r);
+    put_note(id, 5, "lost", 4, 0);
+    r = sys5(SYS_msgrcv, id, 8, 4, 0, 0);
+    check("a receive into a bad buffer is EFAULT, and loses the message", r == -EFAULT && notes_in(id) == 0, r);
+    r = put_note(id, 4, 0, 8192, 0);
+    i64 n = get_note(id, 8192, 0, 0);
+    int same = 1;
+    for (int i = 0; i < 8192; i++) {
+        same &= in_note.text[i] == (char)(i * 7 + 4);
+    }
+    check("the longest message comes back whole", r == 0 && n == 8192 && same, n);
+    i64 got[9] = {
+        put_note(id, 0, "x", 1, 0), put_note(id, 1, "x", 8193, 0), sys4(SYS_msgsnd, id, 8, 1, 0),
+        get_note(id, 1, 0, IPC_NOWAIT), get_note(id, -1, 0, 0), get_note(id, 1, 0, MSG_COPY),
+        sys3(SYS_msgctl, id, -1, 0), sys3(SYS_msgctl, id, IPC_STAT, 8), sys2(SYS_msgget, 0x6c783132, 0),
+    };
+    const i64 want[9] = {
+        -EINVAL, -EINVAL, -EFAULT, -ENOMSG, -EINVAL, -EINVAL, -EINVAL, -EFAULT, -ENOENT,
+    };
+    int wrong = first_wrong("msg", got, want, 9);
+    check("message calls refuse what Linux refuses", wrong == 0, wrong);
+    r = sys3(SYS_msgctl, id, IPC_RMID, 0);
+    check("IPC_RMID of a queue", r == 0 && notes_in(id) == -EINVAL, r);
+}
+
+/* A child that receives once and exits with 0, or with its errno. */
+static i64 msg_child(i64 id, i64 size, i64 kind, int flags) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 r = get_note(id, size, kind, flags);
+        sys1(SYS_exit, r < 0 ? -r : (in_note.text[0] == 'y' ? 0 : 99));
+    }
+    sleep_ms(60);
+    return child;
+}
+
+static void test_msg_waits(void) {
+    i64 id = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    i64 child = msg_child(id, 100, 7, 0);
+    put_note(id, 1, "no", 2, 0);
+    i64 r = put_note(id, 7, "yes", 3, 0);
+    i64 left = notes_in(id);
+    check("a waiting receiver has its message at once", r == 0 && left == 1, left);
+    int code = exit_of(child);
+    check("and only one of its type", code == 0, code);
+    get_note(id, 100, 1, 0);
+
+    child = msg_child(id, 1, 0, 0);
+    put_note(id, 1, "long", 4, 0);
+    code = exit_of(child);
+    check("one too long for a waiter is its E2BIG, and stays", code == E2BIG && notes_in(id) == 1, code);
+    get_note(id, 100, 0, 0);
+
+    put_note(id, 1, 0, 8192, 0);
+    put_note(id, 1, 0, 8192, 0);
+    r = put_note(id, 2, "y", 1, IPC_NOWAIT);
+    check("a full queue is EAGAIN", r == -EAGAIN, r);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, -put_note(id, 2, "y", 1, 0));
+    }
+    sleep_ms(60);
+    i64 before = notes_in(id);
+    get_note(id, 8192, 0, 0);
+    code = exit_of(child);
+    check("a sender waits for room", before == 2 && code == 0 && notes_in(id) == 2, code);
+
+    child = msg_child(id, 1, 5, 0);
+    sys3(SYS_msgctl, id, IPC_RMID, 0);
+    code = exit_of(child);
+    check("a queue removed under a receiver is EIDRM", code == EIDRM, code);
+
+    id = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        set_handler(10, (u64)on_usr1, SA_RESTART);
+        sys1(SYS_exit, -get_note(id, 1, 0, 0));
+    }
+    sleep_ms(60);
+    sys2(SYS_kill, child, 10);
+    code = exit_of(child);
+    check("a handler ends a msgrcv with EINTR, SA_RESTART or not", code == EINTR, code);
+    sys3(SYS_msgctl, id, IPC_RMID, 0);
+}
+
+/* A message handed to a waiter that a signal reaches too: the handler makes
+   calls of its own, and the message is still the msgrcv's. */
+static i64 side_queue;
+
+static void on_usr1_msg(int sig) {
+    (void)sig;
+    static struct note aside;
+    sys5(SYS_msgrcv, side_queue, &aside, 1, 0, IPC_NOWAIT);
+    usr1_count++;
+}
+
+static void test_msg_and_signal(void) {
+    i64 id = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    side_queue = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    int whole = 0;
+    for (int round = 0; round < 20; round++) {
+        i64 child = sys0(SYS_fork);
+        if (child == 0) {
+            set_handler(10, (u64)on_usr1_msg, 0);
+            i64 r = get_note(id, 8, 0, 0);
+            sys1(SYS_exit, r == -EINTR ? 1 : r == 3 && in_note.text[0] == 'y' ? 0 : 99);
+        }
+        sleep_ms(10);
+        put_note(id, 1, "yes", 3, 0);
+        sys2(SYS_kill, child, 10);
+        int code = exit_of(child);
+        i64 rest = notes_in(id);
+        whole += (code == 0 && rest == 0) || (code == 1 && rest == 1);
+        get_note(id, 8, 0, IPC_NOWAIT);
+    }
+    check("a message is never lost to a signal", whole == 20, whole);
+    sys3(SYS_msgctl, id, IPC_RMID, 0);
+    sys3(SYS_msgctl, side_queue, IPC_RMID, 0);
+}
+
+static void test_ipc_lists(void) {
+    i64 set = sys3(SYS_semget, IPC_PRIVATE, 2, 0600);
+    i64 queue = sys2(SYS_msgget, IPC_PRIVATE, 0600);
+    i64 seg = sys3(SYS_shmget, IPC_PRIVATE, 4096, 0600);
+    u64 ds[16];
+    check("SEM_STAT_ANY by index gives the id", sys4(SYS_semctl, set & 0x7fff, 0, SEM_STAT_ANY, ds) == set, set);
+    check("MSG_STAT_ANY too", sys3(SYS_msgctl, queue & 0x7fff, MSG_STAT_ANY, ds) == queue, queue);
+    check("and SHM_STAT_ANY", sys3(SYS_shmctl, seg & 0x7fff, SHM_STAT_ANY, ds) == seg, seg);
+    int info[20];
+    i64 top = sys3(SYS_shmctl, 0, SHM_INFO, info);
+    check("SHM_INFO gives the highest index", top >= (seg & 0x7fff) && info[0] >= 1, top);
+    int limits[10];
+    sys4(SYS_semctl, 0, 0, IPC_INFO, limits);
+    check("IPC_INFO of semaphores", limits[5] == 500 && limits[8] == 32767, limits[5]);
+    sys3(SYS_shmctl, seg, SHM_LOCK, 0);
+    sys3(SYS_shmctl, seg, IPC_STAT, ds);
+    check("SHM_LOCK shows in the mode", (ds[2] >> 32) == (02000 | 0600), (i64)(ds[2] >> 32));
+    i64 n = slurp("/proc/sysvipc/sem");
+    check("/proc/sysvipc/sem", n > 80 && has(buf, n, "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n"), n);
+    n = slurp("/proc/sysvipc/msg");
+    check("/proc/sysvipc/msg", n > 120 && has(buf, n, "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"), n);
+    n = slurp("/proc/sysvipc/shm");
+    check("/proc/sysvipc/shm", n > 180 && has(buf, n, "cgid      atime      dtime      ctime                   rss                  swap\n"), n);
+    n = slurp("/proc/sys/kernel/msgmax");
+    check("/proc/sys/kernel/msgmax", n == 5 && has(buf, n, "8192\n"), n);
+    sem_drop(set);
+    sys3(SYS_msgctl, queue, IPC_RMID, 0);
+    sys3(SYS_shmctl, seg, IPC_RMID, 0);
+}
+
+static void test_sysv_ipc(void) {
+    test_sem_values();
+    test_sem_waits();
+    test_sem_signals();
+    test_sem_undo();
+    test_msg_choice();
+    test_msg_waits();
+    test_msg_and_signal();
+    test_ipc_lists();
+}
+
+/* `text` written to `path` in one call: the call's result, or the open's. */
+static i64 write_text(const char *path, const char *text) {
+    i64 fd = sys2(SYS_open, path, 1);
+    if (fd < 0) {
+        return fd;
+    }
+    i64 r = sys3(SYS_write, fd, text, len(text));
+    sys1(SYS_close, fd);
+    return r;
+}
+
+/* Root lowers a System V IPC limit under /proc/sys/kernel, and the calls
+   are held to it. Each is put back to what it read at the start. */
+static void test_ipc_limits(void) {
+    static const char *const paths[] = {
+        "/proc/sys/kernel/msgmni", "/proc/sys/kernel/msgmax", "/proc/sys/kernel/msgmnb",
+        "/proc/sys/kernel/sem", "/proc/sys/kernel/shmmax", "/proc/sys/kernel/shmmni",
+    };
+    static char was[6][128];
+    for (int i = 0; i < 6; i++) {
+        i64 n = slurp(paths[i]);
+        for (i64 at = 0; at < n && at < 127; at++) {
+            was[i][at] = buf[at];
+        }
+    }
+    i64 r = write_text(paths[0], "1\n");
+    i64 queue = sys2(SYS_msgget, 0, 0600);
+    i64 second = sys2(SYS_msgget, 0, 0600);
+    check("msgmni lowered: a queue more is ENOSPC", r == 2 && queue >= 0 && second == -28, second);
+    struct { i64 type; char text[16]; } message = { 1, "0123456789" };
+    r = write_text(paths[1], "10");
+    i64 longer = sys4(SYS_msgsnd, queue, &message, 11, IPC_NOWAIT);
+    i64 fits = sys4(SYS_msgsnd, queue, &message, 10, IPC_NOWAIT);
+    check("msgmax lowered: a longer message is EINVAL", r == 2 && longer == -EINVAL && fits == 0, longer);
+    sys3(SYS_msgctl, queue, IPC_RMID, 0);
+    r = write_text(paths[2], "15");
+    queue = sys2(SYS_msgget, 0, 0600);
+    fits = sys4(SYS_msgsnd, queue, &message, 10, IPC_NOWAIT);
+    i64 full = sys4(SYS_msgsnd, queue, &message, 10, IPC_NOWAIT);
+    check("msgmnb lowered: a new queue holds less", r == 2 && fits == 0 && full == -EAGAIN, full);
+    sys3(SYS_msgctl, queue, IPC_RMID, 0);
+
+    r = write_text(paths[3], "4 8 2 1\n");
+    check("sem takes four limits", r == 8 && reads_as(paths[3], "4\t8\t2\t1\n"), r);
+    i64 wide = sys3(SYS_semget, 0, 5, 0600);
+    i64 set = sys3(SYS_semget, 0, 4, 0600);
+    i64 more = sys3(SYS_semget, 0, 1, 0600);
+    struct { unsigned short num; short op; short flags; } ops[3] = { { 0, 1, 0 }, { 1, 1, 0 }, { 2, 1, 0 } };
+    i64 three = sys3(SYS_semop, set, ops, 3);
+    i64 two = sys3(SYS_semop, set, ops, 2);
+    check("semmsl, semmni and semopm lowered", wide == -EINVAL && more == -28 && three == -7 && two == 0, three);
+    sys3(SYS_semctl, set, 0, IPC_RMID);
+
+    r = write_text(paths[4], "4096");
+    i64 large = sys3(SYS_shmget, 0, 4097, 0600);
+    i64 segment = sys3(SYS_shmget, 0, 4096, 0600);
+    write_text(paths[5], "1");
+    i64 another = sys3(SYS_shmget, 0, 4096, 0600);
+    check("shmmax and shmmni lowered", r == 4 && large == -EINVAL && segment >= 0 && another == -28, large);
+    sys3(SYS_shmctl, segment, IPC_RMID, 0);
+
+    r = write_text(paths[0], "-1");
+    check("a limit below zero is EINVAL", r == -EINVAL && reads_as(paths[0], "1\n"), r);
+    for (int i = 0; i < 6; i++) {
+        r = write_text(paths[i], was[i]);
+        check("a limit goes back to what it was", r > 0 && reads_as(paths[i], was[i]), i);
+    }
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys3(SYS_setresuid_K, 65534, 65534, 65534);
+        sys1(SYS_exit, -write_text(paths[0], "5"));
+    }
+    int code = exit_of(child);
+    check("nobody else may write a limit", code == EACCES, code);
+}
+
 static void test_file_arguments(void) {
     test_flag_words();
     test_renameat2();
@@ -11592,6 +12103,7 @@ int main(void) {
     test_job_control();
     test_no_exec();
     test_file_arguments();
+    test_sysv_ipc();
     return tally("");
 }
 
@@ -11681,6 +12193,14 @@ void start_c(u64 *sp) {
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "file-args")) {
         test_file_arguments();
         sys1(SYS_exit, tally("file-args "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "sysv-ipc")) {
+        test_sysv_ipc();
+        sys1(SYS_exit, tally("sysv-ipc "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "ipc-limits")) {
+        test_ipc_limits();
+        sys1(SYS_exit, tally("ipc-limits "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
         sys1(SYS_exit, exec_smp_checks(sp));

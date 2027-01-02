@@ -8,9 +8,11 @@ import lib.caps { Cap }
 import lib.creds { Creds }
 import lib.fdobj { MemoryFile }
 import lib.layout { EACCES, EEXIST, EINVAL, ENOENT, ENOSPC, EPERM }
+import lib.ipcperm { read_ipc_owner, IpcError, IpcOwner, IPC_CREAT, IPC_EXCL, IPC_PRIVATE }
 import lib.shm {
-    read_shm_set, write_shmid_ds, Backing, MapTable, Mapping, SegTable, ShmSegment, ShmError,
-    IPC_CREAT, IPC_EXCL, IPC_PRIVATE, SEG_CAP, SHMID_DS_BYTES, SHM_SIZE_MAX
+    write_shminfo, write_shmid_ds, write_shm_usage, Backing, MapTable, Mapping, SegTable,
+    ShmSegment, ShmUsage, SEG_CAP, SHMID_DS_BYTES, SHMINFO_BYTES, SHM_LIMITS, SHM_SIZE_MAX,
+    SHM_USAGE_BYTES,
 }
 
 const OWNER: u32 = 1000
@@ -34,11 +36,11 @@ fn created(table: @&SegTable, key: i32, size: u64, flags: u64) -> i64
             -1
 
 [[test_helper]]
-fn refused(got: Result<i64, ShmError>) -> ShmError
+fn refused(got: Result<i64, IpcError>) -> IpcError
     match got
         Ok(_) =>
             assert false, "the call is refused"
-            ShmError.Invalid
+            IpcError.Invalid
         Err(e) => e
 
 [[test_helper]]
@@ -79,25 +81,25 @@ fn test_shmget_exclusive_create_of_an_existing_key_is_eexist() -> i32
     var table: SegTable = SegTable.new()
     created(@&table, 5, 64, IPC_CREAT | 0x180)
     let flags: u64 = IPC_CREAT | IPC_EXCL | 0x180
-    let e: ShmError = refused(table.get(5, 64, flags, @Creds.of(OWNER, GROUP), PID, NOW))
-    assert e == ShmError.Exists
+    let e: IpcError = refused(table.get(5, 64, flags, @Creds.of(OWNER, GROUP), PID, NOW))
+    assert e == IpcError.Exists
     0
 
 [[test]]
 fn test_shmget_absent_key_without_create_is_enoent() -> i32
     var table: SegTable = SegTable.new()
-    let e: ShmError = refused(table.get(9, 64, 0, @Creds.of(OWNER, GROUP), PID, NOW))
-    assert e == ShmError.NotFound
+    let e: IpcError = refused(table.get(9, 64, 0, @Creds.of(OWNER, GROUP), PID, NOW))
+    assert e == IpcError.NotFound
     0
 
 [[test]]
 fn test_shmget_size_out_of_range_is_einval() -> i32
     var table: SegTable = SegTable.new()
     let who: Creds = Creds.of(OWNER, GROUP)
-    assert refused(table.get(1, 0, IPC_CREAT, @who, PID, NOW)) == ShmError.Invalid
-    assert refused(table.get(1, SHM_SIZE_MAX + 1, IPC_CREAT, @who, PID, NOW)) == ShmError.Invalid
+    assert refused(table.get(1, 0, IPC_CREAT, @who, PID, NOW)) == IpcError.Invalid
+    assert refused(table.get(1, SHM_SIZE_MAX + 1, IPC_CREAT, @who, PID, NOW)) == IpcError.Invalid
     created(@&table, 2, 100, IPC_CREAT | 0x180)
-    assert refused(table.get(2, 101, 0, @who, PID, NOW)) == ShmError.Invalid
+    assert refused(table.get(2, 101, 0, @who, PID, NOW)) == IpcError.Invalid
     0
 
 [[test]]
@@ -105,8 +107,8 @@ fn test_shmget_full_table_is_enospc() -> i32
     var table: SegTable = SegTable.new()
     for i in 0..SEG_CAP
         created(@&table, IPC_PRIVATE, 8, 0x180)
-    let e: ShmError = refused(table.get(IPC_PRIVATE, 8, 0x180, @Creds.of(OWNER, GROUP), PID, NOW))
-    assert e == ShmError.NoSpace
+    let e: IpcError = refused(table.get(IPC_PRIVATE, 8, 0x180, @Creds.of(OWNER, GROUP), PID, NOW))
+    assert e == IpcError.NoSpace
     0
 
 [[test]]
@@ -117,8 +119,8 @@ fn test_shmget_checks_the_mode_against_the_callers_ids() -> i32
     let peer: Creds = Creds.of(STRANGER, GROUP)
     let stranger: Creds = Creds.of(STRANGER, STRANGER)
     assert table.get(3, 64, 0x100, @peer, PID, NOW).is_ok()
-    assert refused(table.get(3, 64, 0x180, @peer, PID, NOW)) == ShmError.Denied
-    assert refused(table.get(3, 64, 0x100, @stranger, PID, NOW)) == ShmError.Denied
+    assert refused(table.get(3, 64, 0x180, @peer, PID, NOW)) == IpcError.Denied
+    assert refused(table.get(3, 64, 0x100, @stranger, PID, NOW)) == IpcError.Denied
     assert table.get(3, 64, 0x180, @Creds.of(0, 0), PID, NOW).is_ok()
     0
 
@@ -131,7 +133,7 @@ fn test_attach_needs_write_permission_unless_read_only() -> i32
         Ok(_) =>
             assert false, "others may not write"
         Err(e) =>
-            assert e == ShmError.Denied
+            assert e == IpcError.Denied
     match table.attach(id, @reader, true, PID, NOW)
         Ok(slot) =>
             assert table.at(slot).nattch == 1
@@ -162,7 +164,7 @@ fn test_rmid_with_attachments_waits_for_the_last_detach() -> i32
         Ok(_) =>
             assert false, "a freed segment's id is stale"
         Err(e) =>
-            assert e == ShmError.Invalid
+            assert e == IpcError.Invalid
     0
 
 [[test]]
@@ -187,12 +189,12 @@ fn test_rmid_and_set_by_another_user_are_eperm() -> i32
         Ok(_) =>
             assert false, "only the owner removes"
         Err(e) =>
-            assert e == ShmError.NotPermitted
-    match table.set(id, @other, STRANGER, STRANGER, 0x1FF, NOW)
+            assert e == IpcError.NotPermitted
+    match table.set(id, @other, IpcOwner { uid: STRANGER, gid: STRANGER, mode: 0x1FF }, NOW)
         Ok(_) =>
             assert false, "only the owner sets"
         Err(e) =>
-            assert e == ShmError.NotPermitted
+            assert e == IpcError.NotPermitted
     0
 
 [[test]]
@@ -200,14 +202,14 @@ fn test_ipc_set_changes_owner_and_mode_bits_only() -> i32
     var table: SegTable = SegTable.new()
     let owner: Creds = Creds.of(OWNER, GROUP)
     let id: i64 = created(@&table, 14, 64, IPC_CREAT | 0x180)
-    match table.set(id, @owner, STRANGER, STRANGER, 0xFFFF, NOW + 5)
+    match table.set(id, @owner, IpcOwner { uid: STRANGER, gid: STRANGER, mode: 0xFFFF }, NOW + 5)
         Ok(_) => pass
         Err(_) =>
             assert false, "the owner sets"
     let seg: ShmSegment = table.at(slot_of(@table, id))
-    assert seg.uid == STRANGER
-    assert seg.cuid == OWNER, "the creator stays"
-    assert seg.mode == 0x1FF
+    assert seg.perm.uid == STRANGER
+    assert seg.perm.cuid == OWNER, "the creator stays"
+    assert seg.perm.mode == 0x1FF
     assert seg.ctime == NOW + 5
     0
 
@@ -239,10 +241,10 @@ fn test_shmid_ds_layout_matches_x86_64() -> i32
     assert out[88] == 1, "nattch"
     assert out[111] == 0, "the tail is cleared"
     # IPC_SET reads the same perm fields back.
-    let asked = read_shm_set(out)
-    assert asked.0 == OWNER
-    assert asked.1 == GROUP
-    assert asked.2 == 0x180
+    let asked: IpcOwner = read_ipc_owner(out)
+    assert asked.uid == OWNER
+    assert asked.gid == GROUP
+    assert asked.mode == 0x180
     0
 
 [[test]]
@@ -342,8 +344,8 @@ fn test_a_removed_segment_shows_a_private_key_and_shm_dest() -> i32
         Err(_) => return 1
     assert table.remove(id, @owner, NOW).is_ok()
     let seg: ShmSegment = table.at(slot)
-    assert seg.key == IPC_PRIVATE
-    assert seg.shown_mode() == 0x380, "SHM_DEST beside the mode bits"
+    assert seg.perm.key == IPC_PRIVATE
+    assert seg.marks() == 0x200, "SHM_DEST beside the mode bits"
     0
 
 [[test]]
@@ -360,17 +362,52 @@ fn test_an_old_id_does_not_name_the_next_segment_in_its_slot() -> i32
         Ok(_) =>
             assert false, "the old id is stale"
         Err(e) =>
-            assert e == ShmError.Invalid
+            assert e == IpcError.Invalid
     0
 
 [[test]]
-fn test_each_error_has_its_linux_errno() -> i32
-    assert ShmError.NotFound.errno() == ENOENT
-    assert ShmError.Exists.errno() == EEXIST
-    assert ShmError.Invalid.errno() == EINVAL
-    assert ShmError.Denied.errno() == EACCES
-    assert ShmError.NotPermitted.errno() == EPERM
-    assert ShmError.NoSpace.errno() == ENOSPC
+fn test_shm_lock_is_the_owners_and_shows_in_the_mode() -> i32
+    var table: SegTable = SegTable.new()
+    let owner: Creds = Creds.of(OWNER, GROUP)
+    let id: i64 = created(@&table, 22, 64, IPC_CREAT | 0x1B6)
+    match table.lock(id, @Creds.of(STRANGER, GROUP), true)
+        Ok(_) =>
+            assert false, "another user may not, whatever the mode"
+        Err(e) =>
+            assert e == IpcError.NotPermitted
+    assert table.lock(id, @owner, true).is_ok()
+    assert table.at(slot_of(@table, id)).marks() == 0x400, "SHM_LOCKED"
+    assert table.lock(id, @Creds.of(0, 0), false).is_ok(), "CAP_IPC_LOCK may too"
+    assert table.at(slot_of(@table, id)).marks() == 0
+    0
+
+[[test]]
+fn test_a_segment_is_found_by_index_whatever_its_sequence() -> i32
+    var table: SegTable = SegTable.new()
+    assert table.highest() == 0, "no segment"
+    let _first: i64 = created(@&table, IPC_PRIVATE, 64, 0x180)
+    let id: i64 = created(@&table, IPC_PRIVATE, 64, 0)
+    let slot: i64 = slot_of(@table, id)
+    assert table.highest() == slot
+    assert table.at_index(slot).unwrap_or(-1) == slot, "by index"
+    assert table.at_index(id).unwrap_or(-1) == slot, "an id works as one"
+    assert table.at_index(slot + 1).is_err() and table.at_index(-1).is_err(), "an empty slot"
+    assert table.check_read(slot, @Creds.of(OWNER, GROUP)).is_err(), "mode 0"
+    0
+
+[[test]]
+fn test_shm_info_layouts_match_x86_64() -> i32
+    var raw: [SHMINFO_BYTES]u8 = [0xAA; SHMINFO_BYTES]
+    let out: [u8] = @raw
+    write_shminfo(out, SHM_LIMITS)
+    assert out[3] == 0x40 and out[8] == 1, "shmmax 1 GiB, shmmin 1"
+    assert out[16] == SEG_CAP as u8 and out[24] == SEG_CAP as u8, "shmmni, shmseg"
+    assert out[34] == 0 and out[35] == 1, "shmall: 64 GiB of pages"
+    assert out[71] == 0, "the tail is cleared"
+    var used: [SHM_USAGE_BYTES]u8 = [0xAA; SHM_USAGE_BYTES]
+    let now: [u8] = @used
+    write_shm_usage(now, ShmUsage { segments: 2, pages: 5 }, 3)
+    assert now[0] == 2 and now[8] == 5 and now[16] == 3 and now[24] == 0
     0
 
 [[test]]
@@ -399,8 +436,9 @@ fn stranger_with(cap: Cap) -> Creds
 fn test_cap_ipc_owner_reads_a_private_segment() -> i32
     var table: SegTable = SegTable.new()
     let id: i64 = created(@&table, 77, 4096, 0x180 | IPC_CREAT)
-    assert table.stat(id, @root_without(Cap.IpcOwner)).is_err(), "root without CAP_IPC_OWNER"
-    assert table.stat(id, @stranger_with(Cap.IpcOwner)).is_ok(), "a stranger with it"
+    let slot: i64 = slot_of(@table, id)
+    assert table.check_read(slot, @root_without(Cap.IpcOwner)).is_err(), "root without it"
+    assert table.check_read(slot, @stranger_with(Cap.IpcOwner)).is_ok(), "a stranger with it"
     0
 
 [[test]]
@@ -409,4 +447,22 @@ fn test_cap_sys_admin_removes_anothers_segment() -> i32
     let id: i64 = created(@&table, 78, 4096, 0x1B6 | IPC_CREAT)
     assert table.remove(id, @root_without(Cap.SysAdmin), NOW).is_err(), "root without CAP_SYS_ADMIN"
     assert table.remove(id, @stranger_with(Cap.SysAdmin), NOW).is_ok(), "a stranger with it"
+    0
+
+[[test]]
+fn test_lowered_limits_refuse_a_new_segment() -> i32
+    var table: SegTable = SegTable.new()
+    table.limits.size = 8192
+    assert table.get(IPC_PRIVATE, 8193, 0x180, @Creds.of(OWNER, GROUP), 1, NOW).is_err(), "shmmax"
+    let _first: i64 = created(@&table, IPC_PRIVATE, 8192, 0x180)
+    table.limits.pages = 3
+    match table.get(IPC_PRIVATE, 4097, 0x180, @Creds.of(OWNER, GROUP), 1, NOW)
+        Ok(_) => assert false, "shmall"
+        Err(e) => assert e == IpcError.NoSpace
+    let _second: i64 = created(@&table, IPC_PRIVATE, 4096, 0x180)
+    table.limits = SHM_LIMITS
+    table.limits.segments = 2
+    match table.get(IPC_PRIVATE, 64, 0x180, @Creds.of(OWNER, GROUP), 1, NOW)
+        Ok(_) => assert false, "shmmni"
+        Err(e) => assert e == IpcError.NoSpace
     0

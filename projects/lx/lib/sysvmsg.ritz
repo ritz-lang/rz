@@ -1,0 +1,467 @@
+# sysvmsg: System V message queues.
+#
+# As on Linux a message goes straight to a receiver that waits for one like
+# it, and a sender that waits for room has its message queued as soon as
+# there is some, each in the order they came. A waiter only has to run to
+# take its answer. The bytes are in lib.msgstore.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.caps { Cap }
+import lib.creds { Creds }
+import lib.ipcline { LineLinks, WaitLine }
+import lib.ipcperm {
+    ipc_slot, Fit, IpcError, IpcOwner, IpcPerm, IPC_CREAT, IPC_PRIVATE, READ_BIT, WRITE_BIT,
+}
+import lib.layout { I64_MAX }
+import lib.memplan { TASK_CAP }
+import lib.msgstore { MsgStore }
+
+# Queues that exist at once.
+pub const MSG_QUEUES: i64 = 256
+# The longest message, and the bytes a queue holds unless IPC_SET says
+# otherwise, as on Linux.
+pub const MSG_MAX: i64 = 8192
+pub const MSG_QUEUE_BYTES: i64 = 16384
+# msgrcv's flags: cut a long message, take any other type, copy by place.
+pub const MSG_NOERROR: u64 = 0x1000
+pub const MSG_EXCEPT: u64 = 0x2000
+pub const MSG_COPY: u64 = 0x4000
+
+# One queue. `bytes` and `count` are of the messages in it, which a store's
+# links chain from `first`.
+pub struct MsgQueue
+    used: bool
+    perm: IpcPerm
+    first: Option<i64>
+    last: Option<i64>
+    bytes: i64
+    count: i64
+    limit: i64
+    stime: u64
+    rtime: u64
+    ctime: u64
+    sender: i64             # the process that sent last, and received last
+    receiver: i64
+    senders: WaitLine
+    receivers: WaitLine
+
+# The messages a msgrcv takes.
+pub enum Want
+    First
+    Kind(i64)
+    Other(i64)              # any type but this
+    UpTo(i64)               # the lowest type, this at most
+
+impl Want
+    # msgrcv's choice for its type argument and flags.
+    pub fn of(kind: i64, flags: u64) -> Want
+        if kind == 0
+            return Want.First
+        if kind < 0
+            return Want.UpTo(if kind < -I64_MAX then I64_MAX else -kind)
+        if (flags & MSG_EXCEPT) != 0 then Want.Other(kind) else Want.Kind(kind)
+
+    fn takes(self: Want, kind: i64) -> bool
+        match self
+            First => true
+            Kind(asked) => kind == asked
+            Other(barred) => kind != barred
+            UpTo(most) => kind <= most
+
+    # Whether the first message it takes is the one, with no lower type to
+    # look for behind it.
+    fn is_first_match(self: Want) -> bool
+        match self
+            UpTo(_) => false
+            First => true
+            Kind(_) => true
+            Other(_) => true
+
+# One msgrcv: what it takes, and the bytes its buffer holds.
+pub struct Receipt
+    want: Want
+    room: i64
+    cuts: bool              # MSG_NOERROR
+
+impl Receipt
+    fn holds(self: @Receipt, size: i64) -> bool
+        self.cuts or size <= self.room
+
+# What a call that waited has.
+pub enum MsgAnswer
+    Sent
+    Got(i64)                # a message, now the receiver's: it gives it up
+    Refused(IpcError)
+
+enum WaitState: u8
+    Idle = 0
+    Sending = 1
+    Receiving = 2
+    Answered = 3
+
+struct MsgWait
+    state: WaitState
+    slot: i64
+    process: i64
+    message: i64            # the one a sender waits to queue
+    receipt: Receipt
+    answer: MsgAnswer
+
+# A message in its queue's list, and the one in front of it.
+struct Place
+    message: i64
+    before: Option<i64>
+
+# What the table takes, as /proc/sys/kernel sets it: the longest message,
+# the bytes a new queue holds, and the queues.
+pub struct MsgLimits
+    message: i64
+    queue: i64
+    queues: i64
+
+pub const MSG_LIMITS: MsgLimits =
+    MsgLimits { message: MSG_MAX, queue: MSG_QUEUE_BYTES, queues: MSG_QUEUES }
+
+pub struct MsgTable
+    limits: MsgLimits
+    queues: [MSG_QUEUES]MsgQueue
+    waits: [TASK_CAP]MsgWait
+    links: LineLinks
+    answered: WaitLine      # tasks whose call is over and who have yet to run
+    store: MsgStore
+
+impl MsgTable
+    # A table with no queue. All zeros but for the limits is one too, as
+    # lxk's zeroed pool starts.
+    pub fn new() -> MsgTable
+        let perm: IpcPerm = IpcPerm { key: 0, uid: 0, gid: 0, cuid: 0, cgid: 0, mode: 0, seq: 0 }
+        let queue: MsgQueue = MsgQueue {
+            used: false, perm: perm, first: None, last: None, bytes: 0, count: 0, limit: 0,
+            stime: 0, rtime: 0, ctime: 0, sender: 0, receiver: 0, senders: WaitLine.empty(),
+            receivers: WaitLine.empty(),
+        }
+        let idle: MsgWait = MsgWait {
+            state: WaitState.Idle, slot: 0, process: 0, message: 0,
+            receipt: Receipt { want: Want.First, room: 0, cuts: false }, answer: MsgAnswer.Sent,
+        }
+        MsgTable {
+            limits: MSG_LIMITS, queues: [queue; MSG_QUEUES], waits: [idle; TASK_CAP],
+            links: LineLinks.new(), answered: WaitLine.empty(), store: MsgStore.new(),
+        }
+
+    # msgget: the id of the queue with `key`, made when IPC_CREAT asks and
+    # none has it, or always for IPC_PRIVATE.
+    pub fn get(
+        self: @&MsgTable, key: i32, flags: u64, who: @Creds, now: u64
+    ) -> Result<i64, IpcError>
+        if key != IPC_PRIVATE
+            for slot in 0..MSG_QUEUES
+                let queue: @MsgQueue = @self.queues[slot]
+                if queue.used and queue.perm.key == key
+                    queue.perm.reuse(flags, who, Fit.LargeEnough)?
+                    return Ok(queue.perm.id(slot))
+            if (flags & IPC_CREAT) == 0
+                return Err(IpcError.NotFound)
+        if self.census().queues >= self.limits.queues
+            return Err(IpcError.NoSpace)
+        for slot in 0..MSG_QUEUES
+            if not self.queues[slot].used
+                let perm: IpcPerm = IpcPerm.new(key, flags, who, self.queues[slot].perm.seq)
+                self.queues[slot] = MsgQueue {
+                    used: true, perm: perm, first: None, last: None, bytes: 0, count: 0,
+                    limit: self.limits.queue, stime: 0, rtime: 0, ctime: now, sender: 0,
+                    receiver: 0, senders: WaitLine.empty(),
+                    receivers: WaitLine.empty(),
+                }
+                return Ok(perm.id(slot))
+        Err(IpcError.NoSpace)
+
+    # The slot of the queue `id` names.
+    pub fn find(self: @MsgTable, id: i64) -> Result<i64, IpcError>
+        match ipc_slot(id, MSG_QUEUES)
+            Some(slot) =>
+                if self.queues[slot].used and self.queues[slot].perm.is_named(id)
+                    return Ok(slot)
+            None => pass
+        Err(IpcError.Invalid)
+
+    # The slot MSG_STAT's `index` names: an id's sequence number is not
+    # looked at.
+    pub fn at_index(self: @MsgTable, index: i64) -> Result<i64, IpcError>
+        match ipc_slot(index, MSG_QUEUES)
+            Some(slot) => if self.queues[slot].used then Ok(slot) else Err(IpcError.Invalid)
+            None => Err(IpcError.Invalid)
+
+    # The queue in `slot`, as it is now.
+    pub fn at(self: @MsgTable, slot: i64) -> MsgQueue
+        self.queues[slot]
+
+    # Err(Denied) unless `who` may read the queue in `slot`.
+    pub fn check_read(self: @MsgTable, slot: i64, who: @Creds) -> Result<(), IpcError>
+        if self.queues[slot].perm.permits(who, READ_BIT) then Ok(()) else Err(IpcError.Denied)
+
+    # The slot of queue `id`, which `who` must be able to send to.
+    pub fn writable(self: @MsgTable, id: i64, who: @Creds) -> Result<i64, IpcError>
+        let slot: i64 = self.find(id)?
+        if self.queues[slot].perm.permits(who, WRITE_BIT) then Ok(slot) else Err(IpcError.Denied)
+
+    # ---- messages ----
+
+    # Whether a message of `size` bytes goes into the queue in `slot` now.
+    # Empty ones are held to as many as the queue's bytes.
+    pub fn has_room(self: @MsgTable, slot: i64, size: i64) -> bool
+        let queue: @MsgQueue = @self.queues[slot]
+        queue.bytes + size <= queue.limit and queue.count < queue.limit
+
+    # Process `sender` sends `message`, which has room: to the first receiver
+    # that waits for one like it, else to the end of the queue.
+    pub fn send(self: @&MsgTable, slot: i64, message: i64, sender: i64, now: u64)
+        self.queues[slot].sender = sender
+        self.queues[slot].stime = now
+        if self.hand_over(slot, message, now)
+            return
+        self.store.set_next(message, None)
+        match self.queues[slot].last
+            Some(last) => self.store.set_next(last, Some(message))
+            None => self.queues[slot].first = Some(message)
+        self.queues[slot].last = Some(message)
+        self.queues[slot].bytes += self.store.size(message)
+        self.queues[slot].count += 1
+
+    # Give `message` to a waiting receiver. One whose buffer is too small for
+    # it is refused, and the next is asked. False when none took it.
+    fn hand_over(self: @&MsgTable, slot: i64, message: i64, now: u64) -> bool
+        let size: i64 = self.store.size(message)
+        var at: Option<i64> = self.queues[slot].receivers.front()
+        loop
+            let task: i64 = match at
+                Some(t) => t
+                None => return false
+            at = self.links.after(task)
+            let wait: MsgWait = self.waits[task]
+            if not wait.receipt.want.takes(self.store.kind(message))
+                continue
+            if wait.receipt.holds(size)
+                self.queues[slot].receiver = wait.process
+                self.queues[slot].rtime = now
+                self.finish(task, MsgAnswer.Got(message))
+                return true
+            self.finish(task, MsgAnswer.Refused(IpcError.TooBig))
+
+    # The first message of the queue in `slot` that `want` takes, and the one
+    # in front of it.
+    fn pick(self: @MsgTable, slot: i64, want: Want) -> Option<Place>
+        var best: Option<Place> = None
+        var lowest: i64 = I64_MAX
+        var before: Option<i64> = None
+        var at: Option<i64> = self.queues[slot].first
+        loop
+            let message: i64 = match at
+                Some(m) => m
+                None => return best
+            let kind: i64 = self.store.kind(message)
+            if want.takes(kind) and (best.is_none() or kind < lowest)
+                best = Some(Place { message: message, before: before })
+                lowest = kind
+                if want.is_first_match()
+                    return best
+            before = at
+            at = self.store.next(message)
+
+    # Process `receiver` takes a message off queue `id`, for `who`: it is
+    # then the caller's to give up. None when there is none it takes.
+    pub fn receive(
+        self: @&MsgTable, id: i64, receipt: @Receipt, receiver: i64, who: @Creds, now: u64
+    ) -> Result<Option<i64>, IpcError>
+        let slot: i64 = self.find(id)?
+        self.check_read(slot, who)?
+        let found: Place = match self.pick(slot, receipt.want)
+            Some(f) => f
+            None => return Ok(None)
+        let message: i64 = found.message
+        let size: i64 = self.store.size(message)
+        if not receipt.holds(size)
+            return Err(IpcError.TooBig)
+        let next: Option<i64> = self.store.next(message)
+        match found.before
+            Some(before) => self.store.set_next(before, next)
+            None => self.queues[slot].first = next
+        if next.is_none()
+            self.queues[slot].last = found.before
+        self.queues[slot].bytes -= size
+        self.queues[slot].count -= 1
+        self.queues[slot].receiver = receiver
+        self.queues[slot].rtime = now
+        self.admit(slot, now)
+        Ok(Some(message))
+
+    # MSG_COPY: message number `place` of queue `id`, which stays in it.
+    pub fn peek(
+        self: @MsgTable, id: i64, place: i64, receipt: @Receipt, who: @Creds
+    ) -> Result<i64, IpcError>
+        let slot: i64 = self.find(id)?
+        self.check_read(slot, who)?
+        var at: Option<i64> = self.queues[slot].first
+        var passed: i64 = 0
+        loop
+            match at
+                Some(message) =>
+                    if passed == place and not receipt.holds(self.store.size(message))
+                        return Err(IpcError.TooBig)
+                    if passed == place
+                        return Ok(message)
+                    at = self.store.next(message)
+                    passed += 1
+                None => return Err(IpcError.NoMessage)
+
+    # Queue the messages of the senders waiting on `slot` that now have room.
+    fn admit(self: @&MsgTable, slot: i64, now: u64)
+        var at: Option<i64> = self.queues[slot].senders.front()
+        loop
+            let task: i64 = match at
+                Some(t) => t
+                None => return
+            at = self.links.after(task)
+            let wait: MsgWait = self.waits[task]
+            if self.has_room(slot, self.store.size(wait.message))
+                self.send(slot, wait.message, wait.process, now)
+                self.finish(task, MsgAnswer.Sent)
+
+    # ---- waiting ----
+
+    # `task` of `process` waits for `message` to have room in `slot`.
+    pub fn wait_to_send(self: @&MsgTable, task: i64, slot: i64, message: i64, process: i64)
+        self.waits[task] = MsgWait {
+            state: WaitState.Sending, slot: slot, process: process, message: message,
+            receipt: Receipt { want: Want.First, room: 0, cuts: false }, answer: MsgAnswer.Sent,
+        }
+        self.links.join(@&self.queues[slot].senders, task)
+
+    # `task` of `process` waits on queue `id` for a message `receipt` takes.
+    pub fn wait_to_receive(self: @&MsgTable, task: i64, id: i64, receipt: Receipt, process: i64)
+        let slot: i64 = match self.find(id)
+            Ok(found) => found
+            Err(_) => unreachable("receive found the queue")
+        self.waits[task] = MsgWait {
+            state: WaitState.Receiving, slot: slot, process: process, message: 0, receipt: receipt,
+            answer: MsgAnswer.Sent,
+        }
+        self.links.join(@&self.queues[slot].receivers, task)
+
+    # Whether `task` is in a call that began to wait.
+    pub fn is_waiting(self: @MsgTable, task: i64) -> bool
+        self.waits[task].state != WaitState.Idle
+
+    # The answer `task`'s call came to wait for, which ends its wait; a
+    # message in it is the caller's to give up. None while it must wait on.
+    pub fn take_answer(self: @&MsgTable, task: i64) -> Option<MsgAnswer>
+        match self.waits[task].state
+            Answered => pass
+            Idle | Sending | Receiving => return None
+        self.links.leave(@&self.answered, task)
+        self.waits[task].state = WaitState.Idle
+        Some(self.waits[task].answer)
+
+    # `task` waits no more, and wants no answer.
+    pub fn leave(self: @&MsgTable, task: i64)
+        let wait: MsgWait = self.waits[task]
+        match wait.state
+            Idle => return
+            Sending =>
+                self.links.leave(@&self.queues[wait.slot].senders, task)
+                self.store.give_up(wait.message)
+            Receiving => self.links.leave(@&self.queues[wait.slot].receivers, task)
+            Answered =>
+                self.links.leave(@&self.answered, task)
+                match wait.answer
+                    Got(message) => self.store.give_up(message)
+                    Sent => pass
+                    Refused(_) => pass
+        self.waits[task].state = WaitState.Idle
+
+    # The tasks whose call is over, from the first: each stays in the line
+    # until it takes its answer or leaves.
+    pub fn first_answered(self: @MsgTable) -> Option<i64>
+        self.answered.front()
+
+    pub fn next_answered(self: @MsgTable, task: i64) -> Option<i64>
+        self.links.after(task)
+
+    fn finish(self: @&MsgTable, task: i64, answer: MsgAnswer)
+        let slot: i64 = self.waits[task].slot
+        match self.waits[task].state
+            Sending => self.links.leave(@&self.queues[slot].senders, task)
+            Receiving => self.links.leave(@&self.queues[slot].receivers, task)
+            Idle | Answered => unreachable("only a waiter is answered")
+        self.waits[task].state = WaitState.Answered
+        self.waits[task].answer = answer
+        self.links.join(@&self.answered, task)
+
+    # ---- msgctl ----
+
+    # IPC_SET: the owner, and the bytes the queue holds: more than a
+    # new queue's only with CAP_SYS_RESOURCE.
+    pub fn set(
+        self: @&MsgTable, id: i64, who: @Creds, to: MsgSetting, now: u64
+    ) -> Result<(), IpcError>
+        let slot: i64 = self.find(id)?
+        if not self.queues[slot].perm.controlled_by(who)
+            return Err(IpcError.NotPermitted)
+        if to.limit > self.limits.queue as u64 and not who.capable(Cap.SysResource)
+            return Err(IpcError.NotPermitted)
+        self.queues[slot].perm.set(to.owner)
+        self.queues[slot].limit = if to.limit > I64_MAX as u64 then I64_MAX else to.limit as i64
+        self.queues[slot].ctime = now
+        self.admit(slot, now)
+        Ok(())
+
+    # IPC_RMID: the queue and its messages are gone, and each call waiting on
+    # it is EIDRM.
+    pub fn remove(self: @&MsgTable, id: i64, who: @Creds) -> Result<(), IpcError>
+        let slot: i64 = self.find(id)?
+        if not self.queues[slot].perm.controlled_by(who)
+            return Err(IpcError.NotPermitted)
+        loop
+            match self.queues[slot].receivers.front()
+                Some(task) => self.finish(task, MsgAnswer.Refused(IpcError.Removed))
+                None => break
+        loop
+            match self.queues[slot].senders.front()
+                Some(task) =>
+                    self.store.give_up(self.waits[task].message)
+                    self.finish(task, MsgAnswer.Refused(IpcError.Removed))
+                None => break
+        loop
+            match self.queues[slot].first
+                Some(message) =>
+                    self.queues[slot].first = self.store.next(message)
+                    self.store.give_up(message)
+                None => break
+        self.queues[slot].used = false
+        self.queues[slot].perm.key = IPC_PRIVATE
+        Ok(())
+
+    # What there is of each: the queues, their messages and bytes, and the
+    # highest slot in use, 0 with none.
+    pub fn census(self: @MsgTable) -> MsgCensus
+        var all: MsgCensus = MsgCensus { queues: 0, messages: 0, bytes: 0, highest: 0 }
+        for slot in 0..MSG_QUEUES
+            if self.queues[slot].used
+                all.queues += 1
+                all.messages += self.queues[slot].count
+                all.bytes += self.queues[slot].bytes
+                all.highest = slot
+        all
+
+# What IPC_SET changes: the owner, and the bytes the queue holds.
+pub struct MsgSetting
+    owner: IpcOwner
+    limit: u64
+
+pub struct MsgCensus
+    queues: i64
+    messages: i64
+    bytes: i64
+    highest: i64

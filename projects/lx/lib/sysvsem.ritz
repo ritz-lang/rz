@@ -1,0 +1,515 @@
+# sysvsem: System V semaphore sets.
+#
+# A semop takes effect whole or waits. What a change to a set lets through is
+# worked out at the change, in the order the waiters came, as Linux does: a
+# waiter's operations are done for it then, and it only has to run to learn
+# the answer. So a task that posts can't take its own post back from one that
+# was waiting for it.
+#
+# An operation with SEM_UNDO is recorded against its process and given back
+# when the process ends.
+
+import ritzlib.endian { endian_read_u16_le, endian_write_u16_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.creds { Creds }
+import lib.ipcline { LineLinks, WaitLine }
+import lib.ipcperm {
+    ipc_slot, Fit, IpcError, IpcOwner, IpcPerm, ID_STRIDE, IPC_CREAT, IPC_NOWAIT, IPC_PRIVATE,
+    READ_BIT, WRITE_BIT,
+}
+import lib.memplan { TASK_CAP }
+import lib.semundo { Undo, UndoLedger }
+
+# Sets that exist at once (SEMMNI), the semaphores of all of them (SEMMNS),
+# and the most of one (SEMMSL).
+pub const SET_CAP: i64 = 256
+pub const SEM_CAP: i64 = 8192
+pub const SET_SIZE_MAX: i64 = 2048
+# The most operations of one semop, as on Linux.
+pub const SEM_OPS_MAX: i64 = 500
+# The largest value of a semaphore.
+pub const SEM_VALUE_MAX: i32 = 32767
+# sem_flg: give the operation back when the process ends.
+pub const SEM_UNDO: u64 = 0x1000
+# struct sembuf: sem_num, sem_op and sem_flg, 16 bits each.
+pub const SEM_OP_BYTES: i64 = 6
+
+struct Sem
+    value: i32
+    pid: i32                # the process that last changed it
+
+# One set. Its semaphores are `count` rows of the table's from `first`.
+pub struct SemSet
+    used: bool
+    perm: IpcPerm
+    first: i64
+    count: i64
+    otime: u64
+    ctime: u64
+    line: WaitLine
+
+# One operation of a semop.
+struct SemOp
+    num: i64
+    change: i32
+    flags: u64
+
+impl SemOp
+    fn is_undone(self: @SemOp) -> bool
+        (self.flags & SEM_UNDO) != 0
+
+fn read_op(ops: [u8], i: i64) -> SemOp
+    let at: i64 = i * SEM_OP_BYTES
+    SemOp {
+        num: endian_read_u16_le(ops, at) as i64,
+        change: (endian_read_u16_le(ops, at + 2) as i16) as i32,
+        flags: endian_read_u16_le(ops, at + 4) as u64,
+    }
+
+fn op_count(ops: [u8]) -> i64
+    ops.len / SEM_OP_BYTES
+
+# Whether any of `ops` changes a value: the rest only wait for zero.
+fn changes_any(ops: [u8]) -> bool
+    for i in 0..op_count(ops)
+        if read_op(ops, i).change != 0
+            return true
+    false
+
+# What a semop waits for a value to do.
+pub enum Until
+    Grows
+    IsZero
+
+# The operation a semop waits at.
+pub struct Block
+    num: i64
+    until: Until
+
+# What a semop did.
+pub enum SemStep
+    Done
+    Blocked(Block)          # nothing yet: the caller waits
+
+enum WaitState: u8
+    Idle = 0
+    Asleep = 1
+    Answered = 2
+
+# The semop a task waits in.
+struct SemWait
+    state: WaitState
+    slot: i64
+    owner: i64              # its process
+    ops: [u8]               # the struct sembufs, in memory lent until leave
+    changes: bool
+    block: Block
+    answer: Result<(), IpcError>
+
+# What the table takes, as /proc/sys/kernel/sem sets it: the semaphores of
+# one set and of all, the operations of one semop, and the sets.
+pub struct SemLimits
+    set_size: i64
+    semaphores: i64
+    operations: i64
+    sets: i64
+
+pub const SEM_LIMITS: SemLimits = SemLimits {
+    set_size: SET_SIZE_MAX, semaphores: SEM_CAP, operations: SEM_OPS_MAX, sets: SET_CAP,
+}
+
+pub struct SemTable
+    limits: SemLimits
+    sets: [SET_CAP]SemSet
+    sems: [SEM_CAP]Sem
+    sems_used: i64          # the sets' rows are packed below this
+    undos: UndoLedger
+    waits: [TASK_CAP]SemWait
+    links: LineLinks
+    answered: WaitLine      # tasks whose semop is over and who have yet to run
+
+impl SemTable
+    # A table with no set. All zeros but for the limits is one too, as
+    # lxk's zeroed pool starts.
+    pub fn new() -> SemTable
+        let perm: IpcPerm = IpcPerm { key: 0, uid: 0, gid: 0, cuid: 0, cgid: 0, mode: 0, seq: 0 }
+        let set: SemSet = SemSet {
+            used: false, perm: perm, first: 0, count: 0, otime: 0, ctime: 0, line: WaitLine.empty()
+        }
+        let no_ops: [u8] = []
+        let idle: SemWait = SemWait {
+            state: WaitState.Idle, slot: 0, owner: 0, ops: no_ops, changes: false,
+            block: Block { num: 0, until: Until.Grows }, answer: Ok(()),
+        }
+        SemTable {
+            limits: SEM_LIMITS, sets: [set; SET_CAP], sems: [Sem { value: 0, pid: 0 }; SEM_CAP],
+            sems_used: 0, undos: UndoLedger.new(),
+            waits: [idle; TASK_CAP], links: LineLinks.new(), answered: WaitLine.empty(),
+        }
+
+    # semget: the id of the set with `key`, made with `count` semaphores of
+    # value 0 when IPC_CREAT asks and none has it, or always for IPC_PRIVATE.
+    pub fn get(
+        self: @&SemTable, key: i32, count: i64, flags: u64, who: @Creds, now: u64
+    ) -> Result<i64, IpcError>
+        if count < 0 or count > self.limits.set_size
+            return Err(IpcError.Invalid)
+        match self.keyed(key)
+            Some(slot) =>
+                let set: @SemSet = @self.sets[slot]
+                let fit: Fit = if count <= set.count then Fit.LargeEnough else Fit.TooSmall
+                set.perm.reuse(flags, who, fit)?
+                return Ok(set.perm.id(slot))
+            None => pass
+        if key != IPC_PRIVATE and (flags & IPC_CREAT) == 0
+            return Err(IpcError.NotFound)
+        if count == 0
+            return Err(IpcError.Invalid)
+        if count > self.limits.semaphores - self.sems_used or self.census().sets >= self.limits.sets
+            return Err(IpcError.NoSpace)
+        for slot in 0..SET_CAP
+            if not self.sets[slot].used
+                let perm: IpcPerm = IpcPerm.new(key, flags, who, self.sets[slot].perm.seq)
+                self.sets[slot] = SemSet {
+                    used: true, perm: perm, first: self.sems_used, count: count, otime: 0,
+                    ctime: now, line: WaitLine.empty(),
+                }
+                for i in self.sems_used..self.sems_used + count
+                    self.sems[i] = Sem { value: 0, pid: 0 }
+                self.sems_used += count
+                return Ok(perm.id(slot))
+        Err(IpcError.NoSpace)
+
+    fn keyed(self: @SemTable, key: i32) -> Option<i64>
+        if key == IPC_PRIVATE
+            return None
+        for slot in 0..SET_CAP
+            if self.sets[slot].used and self.sets[slot].perm.key == key
+                return Some(slot)
+        None
+
+    # The slot of the set `id` names.
+    pub fn find(self: @SemTable, id: i64) -> Result<i64, IpcError>
+        match ipc_slot(id, SET_CAP)
+            Some(slot) =>
+                if self.sets[slot].used and self.sets[slot].perm.is_named(id)
+                    return Ok(slot)
+            None => pass
+        Err(IpcError.Invalid)
+
+    # The slot SEM_STAT's `index` names: an id's sequence number is not
+    # looked at.
+    pub fn at_index(self: @SemTable, index: i64) -> Result<i64, IpcError>
+        match ipc_slot(index, SET_CAP)
+            Some(slot) => if self.sets[slot].used then Ok(slot) else Err(IpcError.Invalid)
+            None => Err(IpcError.Invalid)
+
+    # The set in `slot`, as it is now.
+    pub fn at(self: @SemTable, slot: i64) -> SemSet
+        self.sets[slot]
+
+    # Err(Denied) unless `who` may read the set in `slot`.
+    pub fn check_read(self: @SemTable, slot: i64, who: @Creds) -> Result<(), IpcError>
+        if self.sets[slot].perm.permits(who, READ_BIT) then Ok(()) else Err(IpcError.Denied)
+
+    # Err(Denied) unless `who` may change the set in `slot`.
+    pub fn check_write(self: @SemTable, slot: i64, who: @Creds) -> Result<(), IpcError>
+        if self.sets[slot].perm.permits(who, WRITE_BIT) then Ok(()) else Err(IpcError.Denied)
+
+    # The table row of semaphore `num` of the set in `slot`.
+    fn row_of(self: @SemTable, slot: i64, num: i64) -> Result<i64, IpcError>
+        if not (0 <= num < self.sets[slot].count)
+            return Err(IpcError.Invalid)
+        Ok(self.sets[slot].first + num)
+
+    # ---- semop ----
+
+    # semop: `ops`, struct sembufs, on set `id` by process `owner`. All take
+    # effect, or none: then the error, or where the call waits.
+    pub fn operate(
+        self: @&SemTable, id: i64, ops: [u8], owner: i64, who: @Creds, now: u64
+    ) -> Result<SemStep, IpcError>
+        let slot: i64 = self.find(id)?
+        for i in 0..op_count(ops)
+            if read_op(ops, i).num >= self.sets[slot].count
+                return Err(IpcError.BadNumber)
+        let changes: bool = changes_any(ops)
+        if changes
+            self.check_write(slot, who)?
+        else
+            self.check_read(slot, who)?
+        for i in 0..op_count(ops)
+            let op: SemOp = read_op(ops, i)
+            if op.is_undone()
+                self.undos.reserve(slot, op.num, owner)?
+        let step: SemStep = self.attempt(slot, ops, owner)?
+        match step
+            Done =>
+                self.sets[slot].otime = now
+                if changes
+                    self.serve(slot, now)
+            Blocked(_) => pass
+        Ok(step)
+
+    # Do `ops` whole or not at all.
+    fn attempt(self: @&SemTable, slot: i64, ops: [u8], owner: i64) -> Result<SemStep, IpcError>
+        let first: i64 = self.sets[slot].first
+        for i in 0..op_count(ops)
+            let op: SemOp = read_op(ops, i)
+            let value: i32 = self.sems[first + op.num].value
+            if (op.change == 0 and value != 0) or value + op.change < 0
+                self.take_back(slot, ops, i, owner)
+                if (op.flags & IPC_NOWAIT) != 0
+                    return Err(IpcError.WouldWait)
+                let until: Until = if op.change == 0 then Until.IsZero else Until.Grows
+                return Ok(SemStep.Blocked(Block { num: op.num, until: until }))
+            let fits: bool = value + op.change <= SEM_VALUE_MAX
+            if not fits or self.note_undo(slot, op, owner, op.change).is_err()
+                self.take_back(slot, ops, i, owner)
+                return Err(IpcError.Range)
+            self.sems[first + op.num].value = value + op.change
+        for i in 0..op_count(ops)
+            self.sems[first + read_op(ops, i).num].pid = owner as i32
+        Ok(SemStep.Done)
+
+    # Undo the first `done` operations of an attempt that can't be whole.
+    fn take_back(self: @&SemTable, slot: i64, ops: [u8], done: i64, owner: i64)
+        let first: i64 = self.sets[slot].first
+        for i in 0..done
+            let op: SemOp = read_op(ops, i)
+            self.sems[first + op.num].value -= op.change
+            match self.note_undo(slot, op, owner, -op.change)
+                Ok(_) => pass
+                Err(_) => unreachable("the change was in range before the operation")
+
+    # `owner` changes what `op` names by `change`, and has it to undo when
+    # `op` says so.
+    fn note_undo(
+        self: @&SemTable, slot: i64, op: SemOp, owner: i64, change: i32
+    ) -> Result<(), IpcError>
+        if op.is_undone() then self.undos.note(slot, op.num, owner, change) else Ok(())
+
+    # Process `owner` has ended: what it has to undo is given back, each
+    # value kept in its range.
+    pub fn end_process(self: @&SemTable, owner: i64, now: u64)
+        loop
+            match self.undos.take(owner)
+                Some(undo) => self.give_back(undo, now)
+                None => return
+
+    fn give_back(self: @&SemTable, undo: Undo, now: u64)
+        if undo.change == 0
+            return
+        let slot: i64 = undo.slot as i64
+        let sem: @&Sem = @&self.sems[self.sets[slot].first + undo.num as i64]
+        sem.value = clamped(sem.value + undo.change)
+        sem.pid = undo.owner
+        self.sets[slot].otime = now
+        self.serve(slot, now)
+
+    # ---- waiting ----
+
+    # `task`, whose semop on set `id` is Blocked, waits. `ops` are the same
+    # operations in memory lent until `leave`.
+    pub fn wait(self: @&SemTable, task: i64, id: i64, ops: [u8], owner: i64, block: Block)
+        let slot: i64 = id % ID_STRIDE
+        self.waits[task] = SemWait {
+            state: WaitState.Asleep, slot: slot, owner: owner, ops: ops, changes: changes_any(ops),
+            block: block, answer: Ok(()),
+        }
+        self.links.join(@&self.sets[slot].line, task)
+
+    # Whether `task` is in a semop that began to wait.
+    pub fn is_waiting(self: @SemTable, task: i64) -> bool
+        self.waits[task].state != WaitState.Idle
+
+    # How `task`'s semop ended, once it has.
+    pub fn answer(self: @SemTable, task: i64) -> Option<Result<(), IpcError>>
+        match self.waits[task].state
+            Answered => Some(self.waits[task].answer)
+            Idle | Asleep => None
+
+    # `task` waits no more. The operations it lent, for the caller to free;
+    # None when it was not waiting.
+    pub fn leave(self: @&SemTable, task: i64) -> Option<[u8]>
+        match self.waits[task].state
+            Idle => return None
+            Asleep => self.links.leave(@&self.sets[self.waits[task].slot].line, task)
+            Answered => self.links.leave(@&self.answered, task)
+        self.waits[task].state = WaitState.Idle
+        Some(self.waits[task].ops)
+
+    # A stop ends `task`'s wait as a signal does.
+    pub fn interrupt(self: @&SemTable, task: i64)
+        if self.waits[task].state == WaitState.Asleep
+            self.finish(task, Err(IpcError.Interrupted))
+
+    # The tasks whose semop is over, from the first: each stays in the line
+    # until it leaves.
+    pub fn first_answered(self: @SemTable) -> Option<i64>
+        self.answered.front()
+
+    pub fn next_answered(self: @SemTable, task: i64) -> Option<i64>
+        self.links.after(task)
+
+    fn finish(self: @&SemTable, task: i64, answer: Result<(), IpcError>)
+        self.links.leave(@&self.sets[self.waits[task].slot].line, task)
+        self.waits[task].state = WaitState.Answered
+        self.waits[task].answer = answer
+        self.links.join(@&self.answered, task)
+
+    # The values of the set in `slot` have changed: do the operations of each
+    # waiter they now allow. Those that only wait for zero go first, as they
+    # take nothing from the others.
+    fn serve(self: @&SemTable, slot: i64, now: u64)
+        loop
+            self.serve_pass(slot, false, now)
+            if not self.serve_pass(slot, true, now)
+                return
+
+    # One pass over the waiters that change values, or over those that do
+    # not. True as soon as one has changed a value.
+    fn serve_pass(self: @&SemTable, slot: i64, changes: bool, now: u64) -> bool
+        var at: Option<i64> = self.sets[slot].line.front()
+        loop
+            let task: i64 = match at
+                Some(t) => t
+                None => return false
+            at = self.links.after(task)
+            if self.waits[task].changes == changes and self.retry(slot, task, now) and changes
+                return true
+
+    # Try the semop `task` waits in again: whether it is done.
+    fn retry(self: @&SemTable, slot: i64, task: i64, now: u64) -> bool
+        let wait: SemWait = self.waits[task]
+        let step: SemStep = match self.attempt(slot, wait.ops, wait.owner)
+            Ok(s) => s
+            Err(e) =>
+                self.finish(task, Err(e))
+                return false
+        match step
+            Done =>
+                self.sets[slot].otime = now
+                self.finish(task, Ok(()))
+                true
+            Blocked(block) =>
+                self.waits[task].block = block
+                false
+
+    # ---- semctl ----
+
+    # GETVAL.
+    pub fn value(self: @SemTable, slot: i64, num: i64) -> Result<i64, IpcError>
+        Ok(self.sems[self.row_of(slot, num)?].value as i64)
+
+    # GETPID: the process that last changed the semaphore.
+    pub fn last_pid(self: @SemTable, slot: i64, num: i64) -> Result<i64, IpcError>
+        Ok(self.sems[self.row_of(slot, num)?].pid as i64)
+
+    # GETNCNT and GETZCNT: the tasks waiting at the semaphore for `until`.
+    pub fn waiters(self: @SemTable, slot: i64, num: i64, until: Until) -> Result<i64, IpcError>
+        let _row: i64 = self.row_of(slot, num)?
+        var count: i64 = 0
+        var at: Option<i64> = self.sets[slot].line.front()
+        loop
+            match at
+                Some(task) =>
+                    let block: Block = self.waits[task].block
+                    if block.num == num and block.until == until
+                        count += 1
+                    at = self.links.after(task)
+                None => return Ok(count)
+
+    # GETALL: each value as 16 bits, into `out`, which holds the set's.
+    pub fn read_values(self: @SemTable, slot: i64, out: [u8])
+        for i in 0..self.sets[slot].count
+            endian_write_u16_le(out, i * 2, self.sems[self.sets[slot].first + i].value as u16)
+
+    # SETVAL by process `owner`.
+    pub fn set_value(
+        self: @&SemTable, slot: i64, num: i64, value: i32, owner: i64, now: u64
+    ) -> Result<(), IpcError>
+        let row: i64 = self.row_of(slot, num)?
+        self.undos.forget(slot, Some(num))
+        self.sems[row] = Sem { value: value, pid: owner as i32 }
+        self.sets[slot].ctime = now
+        self.serve(slot, now)
+        Ok(())
+
+    # SETALL: the values, 16 bits each, in `raw`. Err(Range) for one past
+    # SEM_VALUE_MAX, and none is set.
+    pub fn set_values(
+        self: @&SemTable, slot: i64, raw: [u8], owner: i64, now: u64
+    ) -> Result<(), IpcError>
+        for i in 0..self.sets[slot].count
+            if endian_read_u16_le(raw, i * 2) as i32 > SEM_VALUE_MAX
+                return Err(IpcError.Range)
+        self.undos.forget(slot, None)
+        for i in 0..self.sets[slot].count
+            self.sems[self.sets[slot].first + i] = Sem {
+                value: endian_read_u16_le(raw, i * 2) as i32, pid: owner as i32
+            }
+        self.sets[slot].ctime = now
+        self.serve(slot, now)
+        Ok(())
+
+    # IPC_SET.
+    pub fn set_owner(
+        self: @&SemTable, id: i64, who: @Creds, to: IpcOwner, now: u64
+    ) -> Result<(), IpcError>
+        let slot: i64 = self.find(id)?
+        if not self.sets[slot].perm.controlled_by(who)
+            return Err(IpcError.NotPermitted)
+        self.sets[slot].perm.set(to)
+        self.sets[slot].ctime = now
+        Ok(())
+
+    # IPC_RMID: the set is gone, and each semop waiting for it is EIDRM.
+    pub fn remove(self: @&SemTable, id: i64, who: @Creds) -> Result<(), IpcError>
+        let slot: i64 = self.find(id)?
+        if not self.sets[slot].perm.controlled_by(who)
+            return Err(IpcError.NotPermitted)
+        loop
+            match self.sets[slot].line.front()
+                Some(task) => self.finish(task, Err(IpcError.Removed))
+                None => break
+        self.undos.remove_set(slot)
+        self.close_gap(slot)
+        self.sets[slot].used = false
+        self.sets[slot].perm.key = IPC_PRIVATE
+        Ok(())
+
+    # The semaphores of the sets made after the one in `slot` move down over
+    # its own.
+    fn close_gap(self: @&SemTable, slot: i64)
+        let first: i64 = self.sets[slot].first
+        let count: i64 = self.sets[slot].count
+        self.sems_used -= count
+        for i in first..self.sems_used
+            self.sems[i] = self.sems[i + count]
+        for other in 0..SET_CAP
+            if self.sets[other].used and self.sets[other].first > first
+                self.sets[other].first -= count
+
+    pub fn census(self: @SemTable) -> SemCensus
+        var all: SemCensus = SemCensus { sets: 0, semaphores: self.sems_used, highest: 0 }
+        for slot in 0..SET_CAP
+            if self.sets[slot].used
+                all.sets += 1
+                all.highest = slot
+        all
+
+# What there is: the sets, their semaphores, and the highest slot in use, 0
+# with none.
+pub struct SemCensus
+    sets: i64
+    semaphores: i64
+    highest: i64
+
+# `value` in a semaphore's range, as an undo leaves it.
+fn clamped(value: i32) -> i32
+    if value < 0
+        return 0
+    if value > SEM_VALUE_MAX then SEM_VALUE_MAX else value
