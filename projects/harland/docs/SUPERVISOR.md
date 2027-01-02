@@ -251,8 +251,8 @@ authd for that by the session's job (`EndSession`).
   for each svcd it starts and ends it with that svcd, which can't adopt what
   the last one ran (§3.2). It lends svcd CREATE, INSPECT and SPAWN on it, to
   make each account's job and start services there, and svcd lends authd the
-  same, which has the kernel hold an account's home key for its job
-  (`SERVICES_JOB_RIGHTS`).
+  same, with DERIVE and GRANT, which has the kernel hold an account's home key
+  for its job through `/bin/home_opener` (`SERVICES_JOB_RIGHTS`).
 - **`remote`**, under root: the jobs of logins over ssh, one each, made by
   sshd once the user has authenticated. init makes and holds it in every mode
   someone logs in to, whether or not sshd runs yet, also those no authd does.

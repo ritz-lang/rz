@@ -65,10 +65,10 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control { Supervised }
 
-import lib.account { Account, HomeKind }
+import lib.account { Account }
 import lib.authd { Host, JobId, Started }
 import lib.grants { Bundle, GRANTS }
-import lib.home_opener { Pulse, look_ahead, open_home }
+import lib.home_opener { Pulse, SessionHome, look_ahead, open_home }
 import lib.job_ids { listed_job_ids }
 import lib.keys { UserKeys }
 import lib.login_env { home_of, login_environment }
@@ -552,15 +552,14 @@ impl SessionHost
         self.say_ended(running.id.value)
         self.sessions.remove_at(i)
 
-    # Tell svcd that the session `job` is `account`'s, and have the home key
-    # held for the job its user services run in. `home` is the session's home
-    # mount. Whatever fails is logged: the session starts without.
-    fn share_home(self: @SessionHost, job: @Job, account: @Account, home: @CapHandle,
-                  keys: @UserKeys)
+    # Tell svcd that the session of `home` is `account`'s, and have the home
+    # key held for the job its user services run in. Whatever fails is logged:
+    # the session starts without.
+    fn share_home(self: @&SessionHost, home: @SessionHome, account: @Account, keys: @UserKeys)
         let services: Job = match self.user_services
             Some(s) => s.jobs
             None => return
-        match try_share_home(@services, job, account, home, keys)
+        match try_share_home(@services, home, account, keys, self)
             Ok(_) => pass
             Err(e) =>
                 let name: StrView = account.name.as_view()
@@ -613,10 +612,15 @@ impl SessionHost
                     Narrow(errno) => return Err(errno)
         for i in 0..view.len()
             grants.seeds.push(view[i])
-        open_own_home(job, account, mounted.as_view(), @view[HOME_MOUNT], keys, self)?
+        let opened = SessionHome { session: *job, path: mounted.as_view(), mount: view[HOME_MOUNT] }
+        match open_own_home(@opened, account, keys, self)
+            Ok(_) => pass
+            Err(e) =>
+                eprint("authd: {mounted.as_view()} did not open: {e.message()}\n")
+                return Err(e)
         let record: CapHandle = owner_mount(@self.whole, account.owner())?
         grants.seeds.push(record)
-        self.share_home(job, account, @view[HOME_MOUNT], keys)
+        self.share_home(@opened, account, keys)
         self.beat()         # svcd had up to PATIENCE_MS for each notice
         let own: Job = job.narrow(SESSION_RIGHTS)?
         grants.seeds.push(own.handle())
@@ -737,38 +741,32 @@ impl SessionHost
         }
         seat.tell(SeatMessage.SessionStarted(started))
 
-# Open `account`'s home, `home`, made at `path`, for `job`, a session about to
-# start, beating `pulse` meanwhile. A plain home is open as it is.
-fn open_own_home<P: Pulse>(job: @Job, account: @Account, path: StrView, home: @CapHandle,
-                           keys: @UserKeys, pulse: @&P) -> Result<(), Errno>
-    if account.home_kind == HomeKind.Plain
-        return Ok(())
-    match open_home(job, path, home, keys.home().bytes(), pulse)
-        Ok(_) => Ok(())
-        Err(e) =>
-            eprint("authd: {path} did not open: {e.message()}\n")
-            Err(e)
+# Open `home`, `account`'s, for its session, beating `pulse` meanwhile.
+fn open_own_home<P: Pulse>(home: @SessionHome, account: @Account, keys: @UserKeys,
+                           pulse: @&P) -> Result<(), Errno>
+    home.make_parent()?
+    hold_home(home, @home.session, account, keys, pulse)
 
-# Have the kernel hold `keys`' home key for `job`, which opens `home`, the
-# mount of `account`'s. Nothing for a plain home: a key would move it into an
-# encrypted dataset, which nobody could read between logins.
-pub fn hold_home(job: @Job, account: @Account, home: @CapHandle,
-                 keys: @UserKeys) -> Result<(), Errno>
+# Have the kernel hold `keys`' home key for `job`, which opens `home`,
+# `account`'s, beating `pulse` meanwhile. Nothing for a plain home: a key would
+# move it into an encrypted dataset, which nobody could read between logins.
+pub fn hold_home<P: Pulse>(home: @SessionHome, job: @Job, account: @Account, keys: @UserKeys,
+                           pulse: @&P) -> Result<(), Errno>
     match account.home_kind
-        Encrypted => job.hold_home_key(home, keys.home().bytes())
+        Encrypted => open_home(home, job, keys.home().bytes(), pulse)
         Plain => Ok(())
 
 # Tell svcd, which runs each account's services in a job under `services`,
-# that the session `job` is `account`'s, and have the home key held for the job
-# of the account's.
-fn try_share_home(
-    services: @Job, job: @Job, account: @Account, home: @CapHandle, keys: @UserKeys,
+# that the session of `home` is `account`'s, and have the home key held for the
+# job of the account's, beating `pulse` meanwhile.
+fn try_share_home<P: Pulse>(
+    services: @Job, home: @SessionHome, account: @Account, keys: @UserKeys, pulse: @&P,
 ) -> Result<(), SvcdError>
-    let session: u64 = match job.id()
+    let session: u64 = match home.session.id()
         Ok(id) => id
         Err(e) => return Err(SvcdError.Unreached(e))
     let theirs: Job = announce_session(services, session, account)?
-    let held: Result<(), Errno> = hold_home(@theirs, account, home, keys)
+    let held: Result<(), Errno> = hold_home(home, @theirs, account, keys, pulse)
     let _ = theirs.handle().close()
     match held
         Ok(_) => pass

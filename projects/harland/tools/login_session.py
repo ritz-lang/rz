@@ -5,7 +5,8 @@
                      [--home new|kept] [--node NAME] [--second NAME]
                      [--homeless NAME] [--swap] -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
-    login_session.py LOG TIMEOUT BOOT --stall DRIVE -- QEMU_ARGV...
+    login_session.py LOG TIMEOUT BOOT --stall DRIVE [--stall-at password|key]
+                     -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --starve -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
@@ -97,7 +98,11 @@ DRIVE, answers nothing: the first login makes the home's dataset (with
 --home kept, opens it) and the second opens it, so each waits on the disk.
 The disk is let go STALL_HOLD_S after the kernel says a request has waited
 DISK_WAITS's 2 s, which is past the 3 s of unanswered Pings svcd calls a hang.
-Both logins get their shell, and svcd never says authd hung.
+Both logins get their shell, and svcd never says authd hung. With --stall-at
+key the disk stalls later, once the kernel holds the home's key for the session
+and before it holds it for the account's services. Something in the guest has
+to be writing to the disk, or nothing waits. An authd that svcd ended fails the
+login, whatever the console shows of svcd's log.
 
 With --starve, a wrong password is timed at full speed, and then the machine
 gets so little of the host's CPU that the same refusal's one Argon2id hash
@@ -243,6 +248,8 @@ OPENED = "unlocked"
 # What the kernel says of a disk request that waits, and how long --stall
 # holds the disk after it.
 DISK_WAITS = b"request still pending after 2 s"
+# What it says once it holds a home's key for a job.
+KEY_HELD = b": key held for job "
 STALL_HOLD_S = 3.0
 LOGIN_FAILED = b"login: authd could not complete the request"
 # Bytes a second: one request, then nothing for minutes.
@@ -884,13 +891,17 @@ class Session:
                           "does not list while locked")
         return 1 if self.failed else 0
 
-    def run_stalled(self, qmp: Qmp, drive: str) -> int:
-        """USER in and out twice, the disk stalled under each login."""
+    def run_stalled(self, qmp: Qmp, drive: str, at: str) -> int:
+        """USER in and out twice, the disk stalled under each login, from
+        the password or, with `at` "key", from the session's home key."""
         out = self.expect(LOGIN_PROMPT)
         if not self.check(out is not None, "`login: ` on the serial console", self.con.buf):
             return 1
         for state in (MADE if self.new_home else OPENED, OPENED):
-            job = self.log_in_stalled(qmp, drive, state)
+            if at == "key":
+                job = self.log_in_stalled_at_key(qmp, drive)
+            else:
+                job = self.log_in_stalled(qmp, drive, state)
             if job is None or not self.log_out(job):
                 return 1
         return 1 if self.failed else 0
@@ -926,6 +937,37 @@ class Session:
         moved = MOVED_MS.search(said)
         if moved is not None:
             print(f"the home's dataset took {moved.group(1).decode()} ms")
+        return started.group(1).decode()
+
+    def log_in_stalled_at_key(self, qmp: Qmp, drive: str) -> str | None:
+        """Log USER in, `drive` answering nothing from when the kernel holds
+        the home's key for the session: the session's job, or None when no
+        shell came or the key was held for the services' job all the same."""
+        since = len(self.con.seen)
+        if not self.check(self.answer(self.user, self.password) is not None,
+                          "login asks for the password", self.con.buf):
+            return None
+        held = b"/home/" + self.user.encode() + KEY_HELD
+        if not self.check(self.expect(held) is not None,
+                          "the home's key is held for the session", self.con.buf):
+            return None
+        set_disk_bps(qmp, drive, STALLED_BPS)
+        try:
+            first = self.con.expect_first([DISK_WAITS, LOGIN_FAILED], self.timeout)
+            waited = first[1] if first is not None and first[0] == 0 else None
+            stalled = (waited or b"") + self.con.drain(STALL_HOLD_S)
+        finally:
+            set_disk_bps(qmp, drive, 0)
+        if not self.check(waited is not None and held not in stalled,
+                          "the stalled disk holds up the key of the services' job", stalled):
+            return None
+        out = self.until_logged_in()
+        said = self.con.seen[since:]
+        started = LOGGED_IN.search(said)
+        if not self.check(out is not None and started is not None,
+                          "the login outlasts the stall and reaches an rzsh prompt", said):
+            return None
+        self.check(said.count(held) == 2, "the key is held for the services too", said)
         return started.group(1).decode()
 
     def refusal(self) -> float | None:
@@ -1050,6 +1092,8 @@ def main(argv: list[str]) -> int:
                         help="swap authd while USER is logged in (tools/authd_swap_files.sh)")
     parser.add_argument("--stall", metavar="DRIVE",
                         help="stall the QEMU drive DRIVE, the storage disk, under each login")
+    parser.add_argument("--stall-at", choices=("password", "key"), default="password",
+                        help="stall it as the password goes in, or once the session has its home's key")
     parser.add_argument("--starve", action="store_true",
                         help="starve the machine of CPU under a refusal and a login")
     parser.add_argument("--elevate", metavar="SERVICE",
@@ -1088,7 +1132,7 @@ def main(argv: list[str]) -> int:
 
         def drive_stalled(con: Console) -> int:
             qmp = Qmp(qmp_path, time.monotonic() + opts.timeout)
-            return session(con).run_stalled(qmp, opts.stall)
+            return session(con).run_stalled(qmp, opts.stall, opts.stall_at)
 
         return with_console(opts.log, [*qemu, "-qmp", f"unix:{qmp_path},server=on,wait=off"],
                             drive_stalled)

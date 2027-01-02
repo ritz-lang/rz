@@ -11,16 +11,20 @@
 # the home's mount, and its end of a channel with one message in it, the key.
 # It makes the home's directory if there is none, has the kernel hold the
 # key, and exits with what came of it. The kernel holds the key for the job,
-# not for the process that handed it over. The opener runs in that same job,
-# before anything else does. When authd dies under it, the next authd ends
-# the job once the opener has left it (lib/session_host.ritz), and the key
-# goes with the job.
+# not for the process that handed it over. The opener runs in the session's
+# job, before anything else does, also when the key is for the job of the
+# account's services: those may be running already, and none of them is to
+# share a job with a process that has the key. When authd dies under it, the
+# next authd ends the session's job once the opener has left it
+# (lib/session_host.ritz), and a key held for that job goes with it.
 #
 # Making the session's view waits for the disk too, before there is a home to
 # open: the kernel follows the links of each mount's path, and while a write
 # waits on the disk no lookup gets past it. So authd first has the same program
 # look at those paths (look_ahead), and waits for it, beating. The kernel keeps
-# what a path named, and answers authd's own lookups from that.
+# what a path named, and answers authd's own lookups from that, until a home
+# opens: then it forgets them all, and authd may look at no path of the
+# storage until the session runs.
 
 import ritzlib.cap { CAP_RIGHT_GRANT, CAP_RIGHT_LIST, CAP_RIGHT_READ }
 import ritzlib.cap { CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CapHandle, ChannelPair }
@@ -111,30 +115,41 @@ pub fn opener_outcome(code: i32) -> Result<(), Errno>
         return Err(Errno.Io)
     Err(errno_from_raw(code))
 
-# Make the directory `path`, the home `home` is rooted at, and those above it
-# where there are none, and have the kernel hold `key` for it while `job` lives, as
-# Job.hold_home_key does, beating `pulse` until that is done. Its Errs are
+# The home of a session about to start.
+pub struct SessionHome
+    session: Job                # the session's job, which the opener runs in
+    path: StrView               # the caller's text
+    mount: CapHandle            # rooted at `path`
+
+impl SessionHome
+    # Make the directories above the home where there are none: the opener
+    # reaches the home alone, and with no storage disk nothing else makes
+    # /home. It looks at the storage, so it is for before the home opens.
+    pub fn make_parent(self: @SessionHome) -> Result<(), Errno>
+        mkdir_all(path_dirname(self.path))
+
+# Make the directory `home` is at if there is none (make_parent makes those
+# above it), and have the kernel hold `key` for it while `job` lives, as
+# Job.hold_home_key does, beating `pulse` until that is done. `job` takes
+# SPAWN, and DERIVE and GRANT to lend the opener that. Its Errs are
 # mkdir_all's, a spawn's and hold_home_key's; Err(Io) when the opener was
 # killed. The caller wipes `key`.
-pub fn open_home<P: Pulse>(job: @Job, path: StrView, home: @CapHandle, key: [u8],
+pub fn open_home<P: Pulse>(home: @SessionHome, job: @Job, key: [u8],
                            pulse: @&P) -> Result<(), Errno>
     if key.len != HOME_KEY_BYTES
         return Err(Errno.Inval)
-    # The opener reaches the home and nothing above it, and with no storage
-    # disk nothing else makes /home
-    mkdir_all(path_dirname(path))?
     let line: ChannelPair = channel_create()?
     defer close_line(@line)
     send_key(@line.endpoint_a, key)?
     let asks: Job = job.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)?
     defer close_job(@asks)
-    let args: [StrView] = ["home_opener", path]
+    let args: [StrView] = ["home_opener", home.path]
     var cmd: Command = command(HOME_OPENER, args)
-    cmd.in_job(job)
+    cmd.in_job(@home.session)
     cmd.exact_caps()
     cmd.seed_cap(@line.endpoint_b)?
     cmd.seed_cap(@asks.handle())?
-    cmd.seed_cap(home)?
+    cmd.seed_cap(@home.mount)?
     var child: Child = cmd.spawn()?
     opener_outcome(wait_beating(@&child, pulse)?)
 

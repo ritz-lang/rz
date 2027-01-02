@@ -81,6 +81,10 @@
 #   - boot 8, `mode=login` on the disk of the first five boots, stalls it as
 #     boot 6 does. Services write to a disk they have used before, so a login
 #     finds one of them waiting on it, and no lookup of the storage gets by;
+#   - boot 9, `mode=login` on a blank disk of its own, has a service that saves
+#     to it without end, and stalls it once the kernel holds the home's key for
+#     the session: the key for the account's services then waits behind that
+#     save, and both logins get their shell;
 #   - the disk holds neither the kept file's name nor its text in the clear,
 #     and `goliath2 check` finds nothing wrong with it without the keys.
 #
@@ -182,13 +186,17 @@ if [ "$src_rc" -ne 0 ]; then
     exit 1
 fi
 authd_swap_files "$WORK/swap" || { echo "FAIL: signing the authd builds failed"; exit 1; }
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --services "$WORK/services" --dir "$WORK/authd:/etc/authd" "${AUTHD_SWAP_ARGS[@]}" \
+# initramfs ARG...: the image's initramfs, with the accounts and $WORK/services.
+initramfs() {
+    python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+        --services "$WORK/services" --dir "$WORK/authd:/etc/authd" "$@" \
+        --output "$WORK/initramfs.tar" >/dev/null \
+        || { echo "FAIL: mkinitramfs failed"; exit 1; }
+}
+initramfs "${AUTHD_SWAP_ARGS[@]}" \
     --file "$START_OBJECT:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
-    --layer "$WORK/src/src.tar" \
-    --output "$WORK/initramfs.tar" >/dev/null \
-    || { echo "FAIL: mkinitramfs failed"; exit 1; }
+    --layer "$WORK/src/src.tar"
 printf '%s\n' "-- mode=login" > "$WORK/cmdline"
 python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
     --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
@@ -310,6 +318,28 @@ login "$LOGS/login7.log" 1 --starve
 echo "=== Boot 8: mode=login, the disk of the first five boots stalled under each login"
 QEMU=("${QEMU[@]/"file=$STARVED,"/"file=$STORAGE,"}")
 login "$LOGS/login8.log" 6 --home kept --stall storage
+
+echo "=== Boot 9: mode=login, a busy disk stalled as the services' key is due"
+# What the writer says goes to its log, or nothing else could be read.
+LOGIN_WORDS=""
+cat > "$WORK/services/disk_writer.toml" <<'TOML'
+name = "disk_writer"
+exec = "/test/powercut"
+args = ["run", "0"]
+restart = "always"
+
+[[cap]]
+kind = "namespace"
+path = "/"
+rights = ["read", "write", "create", "delete", "list"]
+TOML
+initramfs
+python3 "$HARLAND_DIR/inventory/esp_image.py" put "$WORK/esp.img" harland/initramfs.tar "$WORK/initramfs.tar" \
+    >/dev/null || { echo "FAIL: writing boot 9's initramfs to the ESP failed"; exit 1; }
+BUSY="$WORK/busy.img"
+truncate -s 512M "$BUSY"
+QEMU=("${QEMU[@]/"file=$STORAGE,"/"file=$BUSY,"}")
+login "$LOGS/login9.log" 1 --stall storage --stall-at key
 
 echo "=== The storage disk, without the keys"
 "$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }
