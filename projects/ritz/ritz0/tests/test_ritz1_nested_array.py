@@ -1156,6 +1156,45 @@ pub fn main() -> i32
         return 1
     return read(p) + 4
 """,
+    # ... a reference to a `**[N][M]T`, `(***r)[i][j]`: a local, a param, a
+    # result, a field and an untyped `let` of each ...
+    "pointee_ref_ptr_ptr": """\
+struct Held
+    r: @&**[2][3]i32
+    b:& **[2][3]i32
+
+fn bump(r: @&**[2][3]i32)
+    (***r)[0][1] += 1
+
+fn read(r: @**[2][3]i32) -> i32
+    (**r)[0][1] + (***r)[1][2]
+
+fn same(r: @&**[2][3]i32) -> @&**[2][3]i32
+    r
+
+pub fn main() -> i32
+    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]
+    var h: [2][3]i32 = [ [0; 3]; 2 ]
+    var p: *[2][3]i32 = @&g
+    var q: *[2][3]i32 = @&h
+    var pp: **[2][3]i32 = @&p
+    var also: **[2][3]i32 = @&p
+    let r: @&**[2][3]i32 = @&pp
+    bump(r)
+    (***r)[1][2] = 20
+    let s = same(r)
+    let held = Held { r: s, b: @&also }
+    (***held.r)[1][1] = (***same(s))[0][1] + 1
+    let f = held.b
+    if g[1][1] != 4 or (***f)[1][1] != 4 or (***held.b)[1][0] != 4
+        return 1
+    let row: [3]i32 = (***s)[1]
+    let copy: **[2][3]i32 = *s
+    let total: i32 = read(@also) + row[0] + (**copy)[0][2] + (**held.r)[1][2]
+    **r = q
+    (***s)[0][0] = total
+    h[0][0] - 8
+""",
     # ... an array of them, `a[k][i][j]` element (i, j) of the k-th plane ...
     "pointee_array_elem": """\
 pub fn main() -> i32
