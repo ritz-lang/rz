@@ -46,6 +46,10 @@ pub trait Sleeper
     # sleep as `sleep` does.
     fn wake_and_sleep(self: @&Self, client: @StoreClient) -> Result<(), StoreError>
 
+    # Whether the service runs on this caller's CPU, where a poll would only
+    # keep it from answering: as the last sleep found it, for either may move.
+    fn is_beside(self: @Self) -> bool
+
 # One request, and where the bytes of its answer go, as many as fit.
 pub struct Ask
     call: Call
@@ -68,10 +72,10 @@ pub struct StoreCaller<S>
 
 impl<S: Sleeper> StoreCaller<S>
     # The caller of a new exchange, which polls for `window_us` before it
-    # sleeps (ritzlib.shm poll_window_us): 0 on the service's own CPU.
+    # sleeps, and not at all while it runs on the service's CPU.
     pub fn new(client: StoreClient, sleeper: S, window_us: i64) -> StoreCaller<S>
         var end: StoreClient = client
-        end.sits_beside(window_us <= 0)
+        end.sits_beside(sleeper.is_beside())
         StoreCaller { client: end, sleeper: sleeper, window_us: window_us, tag: 0, over: false }
 
     pub fn sleeper(self: @&StoreCaller<S>) -> @&S
@@ -151,9 +155,7 @@ impl<S: Sleeper> StoreCaller<S>
     fn collect(self: @&StoreCaller<S>, first: u32, asks: [Ask], answers: [Answered]) -> Result<(), StoreError>
         if self.client.service_parked()
             self.client.park(true)
-            let slept: Result<(), StoreError> = self.sleeper.wake_and_sleep(@self.client)
-            self.client.park(false)
-            slept?
+            self.woken(self.sleeper.wake_and_sleep(@self.client))?
         var is_in: [STORE_BATCH_MAX]bool = [false; STORE_BATCH_MAX]
         for _ in 0..asks.len
             let d: StoreDone = self.next_answer()?
@@ -176,18 +178,23 @@ impl<S: Sleeper> StoreCaller<S>
     # sleep; awake again whatever the sleep did.
     fn next_answer(self: @&StoreCaller<S>) -> Result<StoreDone, StoreError>
         loop
-            if not poll_before_park(@Answers { client: @self.client }, self.window_us)
+            let window_us: i64 = if self.sleeper.is_beside() then 0 else self.window_us
+            if not poll_before_park(@Answers { client: @self.client }, window_us)
                 self.client.park(true)
                 let slept: Result<(), StoreError> =
                     if self.client.answered() then Ok(()) else self.sleeper.sleep(@self.client)
-                self.client.park(false)
-                slept?
+                self.woken(slept)?
             match self.client.reap()
                 Ok(d) =>
                     match d
                         Some(found) => return Ok(found)
                         None => pass
                 Err(_) => return Err(StoreError.Broken)
+
+    # Awake again after a sleep that came to `slept`, where it now runs.
+    fn woken(self: @&StoreCaller<S>, slept: Result<(), StoreError>) -> Result<(), StoreError>
+        self.client.sits_beside(self.sleeper.is_beside())
+        slept
 
     fn broke(self: @&StoreCaller<S>) -> StoreError
         self.over = true

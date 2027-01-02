@@ -33,8 +33,8 @@ import ritzlib.harland.store_ring { StoreClient }
 const RING_WAKE: i64 = 1
 const RING_SLEEP: i64 = 2
 
-# StoreRing's answer is a page's address with this bit: the service runs on
-# this process's CPU, where a poll would only keep it from answering.
+# In what StoreRing and StoreRingWait answer: the service runs on this
+# process's CPU, where a poll would only keep it from answering.
 const RING_SHARES_CPU: i64 = 1
 
 # File calls made before the ring is mapped, and before it is tried again
@@ -46,6 +46,7 @@ const NANOS_PER_SEC: i64 = 1_000_000_000
 # The kernel as what wakes the service and sleeps.
 struct Kernel
     ring: i64
+    shares_cpu: bool
 
 # What the process does about its ring.
 enum RingUse
@@ -60,16 +61,25 @@ var g_files: StoreFiles<Kernel>
 
 impl Sleeper for Kernel
     fn sleep(self: @&Kernel, client: @StoreClient) -> Result<(), StoreError>
-        ring_wait(self.ring, RING_SLEEP)
+        self.wait(RING_SLEEP)
 
     fn wake_and_sleep(self: @&Kernel, client: @StoreClient) -> Result<(), StoreError>
-        ring_wait(self.ring, RING_WAKE | RING_SLEEP)
+        self.wait(RING_WAKE | RING_SLEEP)
 
+    fn is_beside(self: @Kernel) -> bool
+        self.shares_cpu
+
+impl Kernel
+    fn wait(self: @&Kernel, flags: i64) -> Result<(), StoreError>
+        self.shares_cpu = ring_wait(self.ring, flags)?
+        Ok(())
+
+# One StoreRingWait: whether the service then ran on this process's CPU.
 [[target_os = "harland"]]
-fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+fn ring_wait(ring: i64, flags: i64) -> Result<bool, StoreError>
     let rc: i64 = syscall2(SYS_STORE_RING_WAIT, ring, flags)
-    if rc == 0
-        return Ok(())
+    if rc >= 0
+        return Ok((rc & RING_SHARES_CPU) != 0)
     match errno_from_raw(rc as i32)
         Restarted => Err(StoreError.Restarted)
         TimedOut => Err(StoreError.TimedOut)
@@ -77,11 +87,11 @@ fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
 
 # No other kernel maps a ring.
 [[target_os = "linux"]]
-fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+fn ring_wait(ring: i64, flags: i64) -> Result<bool, StoreError>
     Err(StoreError.Gone)
 
 [[target_os = "windows"]]
-fn ring_wait(ring: i64, flags: i64) -> Result<(), StoreError>
+fn ring_wait(ring: i64, flags: i64) -> Result<bool, StoreError>
     Err(StoreError.Gone)
 
 # The files of the mapped ring, or None while there is none.
@@ -107,9 +117,8 @@ fn ring() -> Option<@&StoreFiles<Kernel>>
             g_calls_next = g_calls_next * 2
         g_calls_left = g_calls_next
         return None
-    let window: i64 = if (at & RING_SHARES_CPU) != 0 then 0 else POLL_WINDOW_US
     let base: i64 = at & ~RING_SHARES_CPU
-    g_files = StoreFiles.new(base as u64, Kernel { ring: base }, window)
+    g_files = StoreFiles.new(base as u64, Kernel { ring: base, shares_cpu: (at & RING_SHARES_CPU) != 0 }, POLL_WINDOW_US)
     g_use = RingUse.Mapped
     Some(@&g_files)
 
