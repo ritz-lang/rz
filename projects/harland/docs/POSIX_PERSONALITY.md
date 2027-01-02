@@ -372,6 +372,8 @@ File (group 1), 37 calls:
 | ReadNow | — | 35 | 0x123 |
 | FileStart | — | 36 | 0x124 |
 | FirstLink | — | 37 | 0x125 |
+| StoreRing | — | 38 | 0x126 |
+| StoreRingWait | — | 39 | 0x127 |
 
 `WriteNow(fd, buf, len)` is `Write` that never waits for room: a pipe or a
 pty with none is `-EAGAIN`, one with too little takes what fits, and any
