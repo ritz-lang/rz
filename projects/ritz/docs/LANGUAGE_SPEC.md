@@ -9999,6 +9999,7 @@ The attributes are a closed set:
 | `[[noinline]]` | `fn` | never inline |
 | `[[callconv = "<cc>"]]` | `fn`, `extern fn`, fn-type `type` | calling convention ([§17.7](#177-calling-conventions)) |
 | `[[must_use]]` | `fn` | a call's result may not be discarded ([§17.8](#178-must-use-functions)) |
+| `[[export]]` | `fn`, `var` | the bare name is the link symbol ([§17.9](#179-exported-symbols)) |
 
 Any other attribute, a known attribute on an item kind it does not apply to,
 a value given to an attribute that takes none, or a missing value is a
@@ -10019,8 +10020,8 @@ fn checksum() -> u8
 
 A method in an `impl` takes a `fn`'s attributes, written before it at the
 method's indentation, except `[[test]]`, `[[bench]]` and `[[fuzz]]` (the
-test tables list free fns) and `[[naked]]` and `[[callconv]]` (a method's
-calling convention is the compiler's):
+test tables list free fns) and `[[naked]]`, `[[callconv]]` and `[[export]]` (a
+method's calling convention and symbol are the compiler's):
 
 ```ritz
 struct Meter
@@ -10534,6 +10535,62 @@ could not fail. Its integer helpers are now plain `assert`, and the string
 checks it keeps (`assert_str_eq_sv`, `assert_contains_sv`, ..., which take
 `StrView`s) are void `[[test_helper]]` fns that `assert`
 ([§17.1](#171-test-attribute)), so a bare call is the intended use.
+
+### 17.9 Exported Symbols
+
+The name of a fn or `var` in the linker's symbol table is the compiler's
+business: a private one's carries its file, so that two files' `helper`s are
+two symbols. `[[export]]` fixes it: the fn or `var` keeps its bare name as
+its link symbol, whether or not it is `pub`.
+
+Write it on every fn and `var` that something reaches by that name rather
+than through an import: an `asm` block, a linker script, another object's
+`extern fn` or `extern var` ([§5.3](#53-external-functions)), or a hook that an
+image defines in place of the default (`ritz_platform_fatal`). `main` needs no
+attribute.
+
+```ritz
+[[export]]
+var boot_ticks: u64 = 0
+
+[[export]]
+fn image_main()
+    boot_ticks += 1
+
+# The linker script's ENTRY(image_entry).
+[[export]]
+[[naked]]
+fn image_entry()
+    asm x86_64:
+        call image_main
+        1:
+        hlt
+        jmp 1b
+```
+
+`[[export]]` says nothing about who may call the fn from Ritz: that is `pub`
+([§15.2](#152-visibility)). A private exported fn is still private.
+
+An exported name is one per program. Two exported definitions of it are an
+error in the compile that sees both, located at the later one, and otherwise a
+duplicate symbol at link. Target variants
+([§17.2](#172-target-attribute)) are one definition, each carrying its own
+`[[export]]`.
+
+A generic fn has a symbol per instance, and an `async fn` only makes a future
+that Ritz code drives, so neither can be exported:
+
+```ritz expect-error="generic fn 'largest' cannot be [[export]]"
+[[export]]
+fn largest<T>(a: T, b: T) -> T
+    if a > b then a else b
+```
+
+```ritz expect-error="async fn 'fetch' cannot be [[export]]"
+[[export]]
+async fn fetch() -> i32
+    0
+```
 
 ---
 

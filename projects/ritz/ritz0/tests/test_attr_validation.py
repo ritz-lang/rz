@@ -204,11 +204,15 @@ ERRORS = {
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("case", sorted(ERRORS))
-def test_bad_attribute_is_a_located_error(request, tmp_path, compiler, case):
+def test_bad_attribute_is_a_located_error(request, tmp_path, compiler):
     _need(compiler, request)
-    src, line, col, needles = ERRORS[case]
-    _assert_located_error(compiler, tmp_path, src, line, col, *needles)
+    failures = []
+    for case, (src, line, col, needles) in ERRORS.items():
+        try:
+            _assert_located_error(compiler, tmp_path, src, line, col, *needles)
+        except AssertionError as error:
+            failures.append(f"{case}: {error}")
+    assert not failures, "\n\n".join(failures)
 
 
 # The set every compiler-built source in the repo uses must keep compiling.

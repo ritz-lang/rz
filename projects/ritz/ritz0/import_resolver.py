@@ -401,6 +401,22 @@ class ImportError(Exception):
             super().__init__(message)
 
 
+def keeps_name(item: rast.Item) -> bool:
+    """Is the link symbol of `item`, a fn or `var`, its bare name: a `pub`
+    one's, or an `[[export]]` one's (LANGUAGE_SPEC §17.9)?"""
+    return item.is_pub or item.has_attr("export")
+
+
+def _export_conflict(earlier: rast.Item, later: rast.Item) -> ImportError:
+    """Two `[[export]]` definitions of one name, not both fns."""
+    if earlier.source_file == later.source_file:
+        where = f"defined twice, first at line {earlier.span.line}"
+    else:
+        where = f"defined in both {earlier.source_file} and {later.source_file}"
+    return ImportError(f"Conflicting exported definition for '{later.name}': {where}",
+                       later.source_file, later.span)
+
+
 def _fn_conflict(name: str, earlier: rast.Item, later: rast.Item) -> ImportError:
     """Two definitions of fn `name`, located at the later one."""
     if earlier.source_file == later.source_file:
@@ -1541,6 +1557,13 @@ class ImportResolver:
         return self._main_source is not None and (
             os.path.realpath(source_file) == self._main_source)
 
+    @staticmethod
+    def _check_export(item: rast.Item, earlier: Optional[rast.Item]) -> None:
+        """Refuse `[[export]] item` beside `earlier`, a registered
+        `[[export]]` definition of its name of another kind, or a second `var`."""
+        if (earlier is not None and earlier.has_attr("export") and item.has_attr("export")):
+            raise _export_conflict(earlier, item)
+
     def _fns_coexist(self, a: rast.FnDef, b: rast.FnDef) -> bool:
         """Can two fns of one name both exist on one target (AGAST #1858)?
 
@@ -1548,11 +1571,12 @@ class ImportResolver:
         §15.3), so it clashes with a fn of its own file, and with a `pub` fn
         its file imports. Two `pub` fns always clash: each is in the
         namespace of every file that imports it, and both are external
-        symbols of one name.
+        symbols of one name.  So do two whose symbol is the name for any
+        reason (keeps_name).
         """
         if a.source_file == b.source_file:
             return False
-        if a.is_pub and b.is_pub:
+        if keeps_name(a) and keeps_name(b):
             return False
         if not a.is_pub and not b.is_pub:
             return True
@@ -1570,7 +1594,7 @@ class ImportResolver:
         its file's uses rewritten (_rename_private_fn):
 
         - the compiled file's own private fn, when another file has a `pub`
-          one it coexists with (AGAST #5627).  The `pub` one keeps the name,
+          or `[[export]]` one it coexists with (AGAST #5627).  That one keeps the name,
           because imported generic bodies emitted here call it by it
           (§15.1); otherwise the private fn captured an imported generic's
           call (session's `start` shadowed transport's).
@@ -1589,11 +1613,11 @@ class ImportResolver:
             if len(units) < 2:
                 continue
             own = units.get(source_path, [])
-            public = [fn for fn in fns if fn.is_pub and fn.source_file != source_path]
+            public = [fn for fn in fns if keeps_name(fn) and fn.source_file != source_path]
             private = [f for f, unit in units.items() if f != source_path
-                       and not any(fn.is_pub for fn in unit)]
+                       and not any(keeps_name(fn) for fn in unit)]
             moved = []
-            if (own and public and not any(fn.is_pub for fn in own)
+            if (own and public and not any(keeps_name(fn) for fn in own)
                     and all(self._fns_coexist(o, p) for o in own for p in public)):
                 moved = [self._rename_private_fn(name, fn) for fn in own]
                 own = []
@@ -2126,6 +2150,7 @@ class ImportResolver:
                     return
                 if not self._fns_coexist(existing, item):
                     raise _fn_conflict(item.name, existing, item)
+            self._check_export(item, self.variables.get(item.name))
             fns.append(item)
 
         elif isinstance(item, rast.ExternFn):
@@ -2148,6 +2173,8 @@ class ImportResolver:
             self._register_const_definition(item)
 
         elif isinstance(item, rast.VarDef):
+            for earlier in [self.variables.get(item.name), *self.functions.get(item.name, [])]:
+                self._check_export(item, earlier)
             if item.name in self.variables:
                 raise ImportError(
                     f"Duplicate module-level variable '{item.name}': "
