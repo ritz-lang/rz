@@ -3,6 +3,7 @@
 # counts the names, an unlink drops one, and a rename keeps the file.
 
 import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.result
 import ritzlib.option
@@ -12,7 +13,9 @@ import goliath.alloc { allocator_alloc, allocator_free }
 import goliath.blob_id { BlobId, blob_id_eq }
 import goliath.dir_entry { NsEntry, dir_entry_file }
 import goliath.blob_store {
-    MemoryBlobStore, memory_store_count, memory_store_free, memory_store_new_in, memory_store_put
+    MemoryBlobStore, memory_store_capacity, memory_store_count, memory_store_free,
+    memory_store_new_in, memory_store_put, memory_store_slot_data, memory_store_slot_id,
+    memory_store_slot_size, memory_store_slot_used
 }
 import goliath.hosted { hosted_allocator, memory_store_new }
 import goliath.namespace {
@@ -20,7 +23,8 @@ import goliath.namespace {
     namespace_mkdir, namespace_chmod, namespace_link, namespace_copy_entry, namespace_delete,
     namespace_stat, namespace_name_of, NameOfError, namespace_fork, namespace_adopt,
     namespace_symlink, namespace_drop, namespace_exists, namespace_put_dir, namespace_replace_root,
-    namespace_unhold, namespace_seal, namespace_root, MAX_LINKS
+    namespace_unhold, namespace_seal, namespace_root, namespace_move_dir, namespace_open_whole,
+    namespace_hold, namespace_resolve, MAX_LINKS
 }
 import goliath.error { ErrorCode }
 
@@ -525,5 +529,183 @@ fn test_a_refused_first_link_gives_no_identity() -> i32
     assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
     assert namespace_link(@ns, "/a", "/gone/b").is_err()
     assert stat_of(@ns, "/a").file == 0
+    memory_store_free(@store)
+    0
+
+# ============================================================================
+# Where a walk for a file's names goes
+# ============================================================================
+
+const PLAIN_DIRS: i64 = 20
+const PLAIN_FILES: i64 = 20
+# More than the entries of the few directories a linked name is below.
+const FEW_ENTRIES: i64 = 50
+
+# A tree with PLAIN_DIRS directories of PLAIN_FILES files no link reaches.
+[[test_helper]]
+fn wide_tree(store: @&MemoryBlobStore) -> Namespace
+    var ns: Namespace = namespace_new(store)
+    assert namespace_mkdir(@ns, "/plain") == ErrorCode.Ok
+    for d in 0..PLAIN_DIRS
+        assert namespace_mkdir(@ns, numbered("/plain/d", d).as_view()) == ErrorCode.Ok
+        for f in 0..PLAIN_FILES
+            var path: String = numbered("/plain/d", d)
+            path.push_str("/f")
+            path.push_i64(f)
+            assert write(@ns, path.as_view(), "plain", 1) == ErrorCode.Ok
+    ns
+
+fn numbered(name: StrView, n: i64) -> String
+    var out: String = string_from(name)
+    out.push_i64(n)
+    out
+
+[[test]]
+fn test_a_linked_change_reads_no_directory_without_linked_files() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = wide_tree(@&store)
+    assert namespace_mkdir(@ns, "/linked") == ErrorCode.Ok
+    assert write(@ns, "/linked/a", "one", 10) == ErrorCode.Ok
+    let before: i64 = ns.entries_walked()
+    linked(@ns, "/linked/a", "/linked/b")
+    assert ns.entries_walked() - before < FEW_ENTRIES, "the link"
+    let at_write: i64 = ns.entries_walked()
+    assert write(@ns, "/linked/a", "two", 20) == ErrorCode.Ok
+    assert ns.entries_walked() - at_write < FEW_ENTRIES, "the write"
+    let at_delete: i64 = ns.entries_walked()
+    assert namespace_delete(@ns, "/linked/a") == ErrorCode.Ok
+    assert ns.entries_walked() - at_delete < FEW_ENTRIES, "the unlink"
+    assert stat_of(@ns, "/linked/b").links == 1, "and it still counts the name left"
+    assert reads(@ns, "/linked/b", "two")
+    memory_store_free(@store)
+    0
+
+# The new name's directory is changed where it lies, and nothing above it is
+# stored again.
+[[test]]
+fn test_a_change_reaches_a_name_linked_deep_in_the_tree() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q/r") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/p/q/r/b")
+    assert write(@ns, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/p/q/r/b", "two")
+    assert namespace_delete(@ns, "/a") == ErrorCode.Ok
+    assert stat_of(@ns, "/p/q/r/b").links == 1
+    memory_store_free(@store)
+    0
+
+# The fork makes the change copy the upper directories of the name's path
+# and edit none of them where they lie.
+[[test]]
+fn test_a_change_reaches_a_deep_name_linked_beside_a_fork() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    var fork: Namespace = namespace_fork(@ns)
+    linked(@ns, "/a", "/p/q/b")
+    assert write(@ns, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/p/q/b", "two")
+    assert reads(@fork, "/a", "one"), "the fork is untouched"
+    namespace_drop(@fork)
+    memory_store_free(@store)
+    0
+
+# Only the last directory is shared, so the one above is edited where it lies.
+[[test]]
+fn test_a_change_reaches_a_name_linked_in_a_held_directory() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q/r") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    var held: BlobId = namespace_resolve(@ns, "/p/q/r")
+    assert namespace_hold(@ns, @held)
+    linked(@ns, "/a", "/p/q/r/b")
+    assert write(@ns, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/p/q/r/b", "two")
+    namespace_unhold(@ns, @held)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_change_reaches_a_name_in_a_directory_that_moved() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/from") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/q") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/from/b")
+    assert namespace_move_dir(@ns, "/from", "/p/q/to").is_ok()
+    assert write(@ns, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/p/q/to/b", "two")
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_change_reaches_every_name_of_a_sealed_tree() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    linked(@ns, "/a", "/p/b")
+    assert namespace_seal(@&ns) == ErrorCode.Ok
+    assert write(@ns, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@ns, "/p/b", "two")
+    memory_store_free(@store)
+    0
+
+# A new store holding the bytes of every blob in `store`, as a loader fills one.
+[[test_helper]]
+fn reloaded(store: *MemoryBlobStore) -> MemoryBlobStore
+    var loaded: MemoryBlobStore = memory_store_new()
+    for slot in 0..memory_store_capacity(store)
+        if memory_store_slot_used(store, slot)
+            let id: BlobId = memory_store_put(
+                @&loaded, memory_store_slot_data(store, slot), memory_store_slot_size(store, slot)
+            )
+            assert blob_id_eq(@id, @memory_store_slot_id(store, slot)), "named by its content"
+    loaded
+
+[[test]]
+fn test_a_reopened_tree_keeps_its_files_apart_and_their_names_together() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert write(@ns, "/a", "one", 10) == ErrorCode.Ok
+    assert write(@ns, "/x", "x", 10) == ErrorCode.Ok
+    let file: u64 = linked(@ns, "/a", "/p/b")
+    assert namespace_seal(@&ns) == ErrorCode.Ok
+    var root: BlobId = namespace_root(@ns)
+    var loaded: MemoryBlobStore = reloaded(@&store)
+    var back: Namespace = namespace_new(@&loaded)
+    assert namespace_open_whole(@&loaded, @root, @back)
+    assert linked(@back, "/x", "/y") != file, "a new file's identity is its own"
+    assert write(@back, "/a", "two", 20) == ErrorCode.Ok
+    assert reads(@back, "/p/b", "two"), "one file"
+    memory_store_free(@&loaded)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_an_identity_a_stored_directory_brought_is_not_given_again() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var blob: BlobId = memory_store_put(@store, "one".ptr, 3)
+    var entry: NsEntry = dir_entry_file("a", @blob, 3)
+    entry.metadata.file = 1
+    entry.metadata.links = 1
+    let root: BlobId = namespace_put_dir(@&ns, [entry])
+    namespace_replace_root(@&ns, root)
+    namespace_unhold(@ns, @blob)
+    assert write(@ns, "/x", "x", 10) == ErrorCode.Ok
+    assert linked(@ns, "/x", "/y") != 1, "1 is /a's"
     memory_store_free(@store)
     0

@@ -580,8 +580,27 @@ under 0.1% in the self-builds:
 | its longest Write since boot | 5.4, 5.8 ms | 0.75, 0.78 ms |
 | the first job done after | 34.1, 34.4 s | 35.2, 36.2 s |
 
-Two boots do not say whether the six jobs end later. Unlink (call 272) still
-holds CPU 0 for 2.4 ms in that load, before and after; its cause is not known.
+Two boots do not say whether the six jobs end later.
+
+Unlink, Link, Unlinkat and Openat each held CPU 0 for 1.4-3.3 ms in that load,
+once a boot. A change to a hard-linked file in the RAM tree read every entry
+of the tree twice, 18,133 of them, to count the file's names and then to edit
+them, and the first file identity given out read every stored directory. The
+RAM tree has no gate, so a switch point there would let another change in
+halfway. Instead each directory records whether a linked file may be in it or
+below it, the walk passes over the rest, and the store keeps the largest
+identity it has held (`goliath/src/namespace.ritz`). Three boots each way in
+turn, at a load average of 27-40:
+
+| CPU 0, six `rz` jobs | before | after |
+|---|---|---|
+| its longest Unlink | 2.5-2.7 ms | 0.20-0.23 ms |
+| its longest Link | 2.9-3.3 ms | at most 0.11 ms |
+| stretches of 0.8 ms or more, first window | 4-5 | 0 |
+| the first job done after | 35.2-36.5 s | 34.5-36.0 s |
+
+After the first window, Ftruncate (call 267) holds CPU 0 for 25-37 ms in this
+load, before and after; its cause is not known.
 
 ### 4.8 Threads: later, and ready for them
 
