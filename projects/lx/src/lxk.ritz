@@ -97,8 +97,9 @@ import lib.iovec { IovSegment, IovSource, VectorForm, check_iovecs, vector_offse
 import lib.pathfd { OpenedFds, opened_fds }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
 import lib.uring {
-    IoRing, PendingRead, ring_entries, write_probe, ENTRIES_OFFSET, RING_HEADER,
-    SQE_BYTES, CQE_BYTES, PROBE_BYTES_MAX, PROBE_OPS_MAX,
+    enter_wait, EnterError, EnterWait, IoRing, PendingRead, ring_entries, wait_limit_at,
+    write_probe, ENTRIES_OFFSET, RING_FEATURES, RING_HEADER, SQE_BYTES, CQE_BYTES,
+    PROBE_BYTES_MAX, PROBE_OPS_MAX, WaitArg, WAIT_ARG_BYTES,
 }
 import lib.fifo { FifoFile, FifoOpen, FifoTable, OpenStep, OpenWait, Opening, end_of_flags }
 import lib.nodefile { NODE_FILE_BYTES, NodeAsk, NodeFile, node_asked, parse_node_file }
@@ -306,8 +307,8 @@ import lib.netcall {
     Inet4, InetAddr, NetVerb, Release,
     SockError, SockFamily, SockKind, SockTable, StageHead,
     inet4_parse, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, stage_load, stage_store,
-    EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, EPROTOTYPE, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT,
-    LINUX_ACCEPT4,
+    EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, EPROTOTYPE, ENOTSOCK, EOPNOTSUPP, ETIME,
+    LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMMSG, LINUX_RECVMSG, LINUX_SENDMMSG, LINUX_SENDMSG, LINUX_SENDTO,
     LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
@@ -4645,6 +4646,7 @@ fn setup_ring(request: u64, params: u64) -> i64
     out.fill(0)
     put_i32(out, 0, count as i64)
     put_i32(out, 4, count as i64)
+    put_i32(out, 20, RING_FEATURES)
     for i in 0..5
         put_i32(out, 40 + i * 4, i * 4)
         put_i32(out, 80 + i * 4, i * 4)
@@ -4876,9 +4878,55 @@ fn register_ring(fd: u64, opcode: u64, arg: u64, ops: u64) -> i64
         return EFAULT
     0
 
-fn enter_ring(fd: u64, submit: u64, minimum: u64, flags: u64, mask: u64) -> i64
-    if flags > 1 or mask != 0
-        return EOPNOTSUPP
+fn enter_errno(e: EnterError) -> i64
+    match e
+        Unsupported => EOPNOTSUPP
+        Invalid => EINVAL
+
+# How long `wait` lets an io_uring_enter wait, in whole ms rounded up: -1
+# for no limit, None for one that only submits.
+fn ring_wait_ms(wait: EnterWait) -> Result<Option<i64>, i64>
+    let arg: WaitArg = match wait
+        Never => return Ok(None)
+        Unlimited => return Ok(Some(-1))
+        Within(given) => given
+    if arg.size != WAIT_ARG_BYTES as u64
+        return Err(EINVAL)
+    var raw: [WAIT_ARG_BYTES]u8 = [0; WAIT_ARG_BYTES]
+    if copy_from_user(arg.at, @raw, WAIT_ARG_BYTES) < 0
+        return Err(EFAULT)
+    match wait_limit_at(@raw)
+        Ok(timespec) => Ok(Some(timespec_ms(timespec)?))
+        Err(e) => Err(enter_errno(e))
+
+# io_uring_enter found too few completions and has submitted `done` entries
+# over its runs. It runs again when something changes, unless its wait of
+# `ms` (ring_wait_ms) is over: then `done`, or ETIME when that is 0.
+fn wait_on_ring(ms: i64, done: u64) -> i64
+    # An entry run above may have named what it alone waited for.
+    g_awaits.anything()
+    if ms < 0
+        g_yield = true
+    else
+        let now: u64 = now_ns(CLOCK_MONOTONIC)
+        let end: u64 = wait_end(now, ms)
+        if now >= end
+            return if done > 0 then done as i64 else ETIME
+        sleep_then_rerun(end - now)
+    g_tasks[g_cur].write_done = done
+    done as i64
+
+# io_uring_enter(2). A call that waits runs again until it has its
+# completions: what its runs have submitted is kept in write_done. What is
+# wrong with how it asks to wait is its result only when it submits nothing.
+fn enter_ring(
+    fd: u64, submit: u64, minimum: u64, flags: u64, arg: u64, arg_size: u64
+) -> i64
+    let wait: EnterWait = match enter_wait(flags, arg, arg_size)
+        Ok(asked) => asked
+        Err(e) => return enter_errno(e)
+    let before: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
     let opened = match ring_description(fd)
         Some(pair) => pair
         None => return EBADF
@@ -4905,18 +4953,20 @@ fn enter_ring(fd: u64, submit: u64, minimum: u64, flags: u64, mask: u64) -> i64
         return progress
     var completed: u64 = progress as u64
     var done: u64 = 0
-    while done < submit and done < pending and ready + completed < ring.capacity
+    while before + done < submit and done < pending and ready + completed < ring.capacity
         let rc: i64 = complete_one(id, ring, head +% (done as u32), tail +% (completed as u32))
         if rc < 0
-            return if done == 0 then rc else done as i64
+            return if before + done == 0 then rc else (before + done) as i64
         if rc == 0
             completed += 1
         done += 1
-    if flags == 1 and ready + completed < minimum
-        # An entry run above may have named what it alone waited for.
-        g_awaits.anything()
-        g_yield = true
-    done as i64
+    let total: u64 = before + done
+    let limit: Option<i64> = match ring_wait_ms(wait)
+        Ok(ms) => ms
+        Err(errno) => return if total > 0 then total as i64 else errno
+    match limit
+        Some(ms) => if ready + completed < minimum then wait_on_ring(ms, total) else total as i64
+        None => total as i64
 
 fn ring_has_completion(ring: IoRing) -> bool
     if not ring.ready()
@@ -23121,7 +23171,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_IO_URING_SETUP
         return setup_ring(a1, a2)
     if nr == LINUX_RING_ENTER
-        return enter_ring(a1, a2, a3, a4, a5)
+        return enter_ring(a1, a2, a3, a4, a5, a6)
     if nr == LINUX_RING_REGISTER
         return register_ring(a1, a2, a3, a4)
     if nr >= MQ_OPEN and nr <= MQ_GETSETATTR
