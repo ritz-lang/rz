@@ -1145,6 +1145,7 @@ The ELF loader's failures are not errnos: `loader/image.ritz` returns an
 | 17 | CAP_VM | A virtual machine (V1). CREATE makes a vCPU, WRITE maps the owner's memory, DELETE ends it. The VmCreate syscall inserts it; it is not seeded into init. Its object id carries the VM's generation, so it dies with the VM |
 | 18 | CAP_VCPU | One virtual CPU. EXECUTE runs it, READ reads and sets registers, SEND injects an interrupt. Dies with its VM, as CAP_VM does |
 | 19 | CAP_HYPERVISOR | Make a VM (CREATE). Seeded into init with CREATE and GRANT and inherited like RESOLVER; a kernel-spawned process and an exact-caps child not seeded with it have none |
+| 29 | CAP_NETWORK | Attach to the network service (CONNECT). Seeded into init with CONNECT, GRANT and DERIVE and inherited like RESOLVER; an exact-caps child not seeded with it has none |
 
 ### Capability Gate Policy
 
@@ -1170,6 +1171,7 @@ refused with `-EPERM`; the operation never reaches the subsystem.
 | SYS_READDIR | CAP_NAMESPACE | LIST |
 | SYS_MKDIR | CAP_NAMESPACE | CREATE |
 | SYS_SYNC | CAP_NAMESPACE | WRITE |
+| NetAttach | CAP_NETWORK | CONNECT |
 | VmCreate | CAP_HYPERVISOR | CREATE; the new CAP_VM handle has CREATE, WRITE and DELETE. At most two VMs per process (`-EAGAIN` beyond); a process's exit frees its VMs |
 | VcpuCreate | CAP_VM | CREATE |
 | VmMap | CAP_VM | WRITE |
@@ -1201,17 +1203,18 @@ NAMESPACE entry carries the right: the fd was checked when it was opened.
 `path` (resolved against the cwd) with the rights the source holds of
 `rights`. The source must be a NAMESPACE entry with DERIVE (BadF for
 another type, Perm without DERIVE) that reaches `path` (Perm otherwise); a
-root is at most 128 bytes (NameTooLong) and the kernel keeps 64 distinct
+root is at most 128 bytes (NameTooLong) and the kernel keeps 256 distinct
 roots (NoMem). A root narrowed from the whole tree is a mount: an entry
 rooted above it does not reach into it, so a read-only `/etc` does not reach
 `/etc/authd`. Only the whole tree reaches every mount.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
 CHANNEL, NAMESPACE, RESOLVER, CLOCK and SERVICE on netd with CAP_RIGHT_ALL,
-HYPERVISOR with CREATE, GRANT, INHERIT and DERIVE, and INPUT with READ and
+HYPERVISOR with CREATE, GRANT, INHERIT and DERIVE, NETWORK with CONNECT,
+GRANT and DERIVE, and INPUT with READ and
 GRANT. A spawned child starts with an empty table: the spawn's `SpawnCaps`
-list is seeded first, then the child inherits CHANNEL, NAMESPACE and RESOLVER
-with its parent's rights and object id, never widened (`cap_inherit_ambient`),
+list is seeded first, then the child inherits CHANNEL, NAMESPACE, RESOLVER, HYPERVISOR
+and NETWORK with its parent's rights and object id, never widened (`cap_inherit_ambient`),
 then one JOB handle on its own job with whichever of SPAWN and GRANT its
 parent holds there, and last each GPU, AUDIO, WIFI, SERVICE, POWER, CLOCK and
 channel endpoint of its parent's that holds CAP_RIGHT_INHERIT and not
