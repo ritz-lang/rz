@@ -4,9 +4,17 @@
 #
 # Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)
 
+import ritzlib.datetime { CivilDate, civil_from_days }
+import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
 import ritzlib.string { String, string_with_cap }
 import ritzlib.fmt.digits { fmt_i64_into }
 import ritzlib.timer { CLOCK_REALTIME, clock_gettime }
+
+const I64_MAX: i64 = 9223372036854775807
+const I64_MIN: i64 = -I64_MAX - 1
+const MILLIS_PER_SECOND: i64 = 1000
+const SECONDS_PER_DAY: i64 = 86400
+const DAYS_PER_400_YEARS: i64 = 146097
 
 # Timestamp stored as Unix epoch seconds + nanoseconds
 pub struct Timestamp
@@ -52,9 +60,14 @@ pub fn timestamp_from_millis(millis: i64) -> Timestamp
 pub fn timestamp_unix(ts: *Timestamp) -> i64
     return ts.seconds
 
-# Get Unix milliseconds
+# `v`, or the i64 furthest in the direction the overflow went
+fn or_furthest(v: Option<i64>, below_zero: bool) -> i64
+    v.unwrap_or(if below_zero then I64_MIN else I64_MAX)
+
+# Get Unix milliseconds. Times too far out for them give the furthest i64.
 pub fn timestamp_millis(ts: *Timestamp) -> i64
-    return ts.seconds * 1000 + (ts.nanos / 1000000) as i64
+    let whole: i64 = or_furthest(checked_mul(ts.seconds, MILLIS_PER_SECOND), ts.seconds < 0)
+    or_furthest(checked_add(whole, (ts.nanos / 1000000) as i64), whole < 0)
 
 # Compare timestamps
 pub fn timestamp_eq(a: *Timestamp, b: *Timestamp) -> i32
@@ -90,73 +103,57 @@ pub fn timestamp_gte(a: *Timestamp, b: *Timestamp) -> i32
         return 0
     return 1
 
-# Add duration (seconds)
+# Add duration (seconds). Stops at the last, or first, second an i64 holds.
 pub fn timestamp_add_seconds(ts: *Timestamp, seconds: i64) -> Timestamp
     var result: Timestamp
-    result.seconds = ts.seconds + seconds
+    result.seconds = or_furthest(checked_add(ts.seconds, seconds), seconds < 0)
     result.nanos = ts.nanos
     return result
 
-# Add duration (days)
+# Add duration (days). Stops where timestamp_add_seconds does.
 pub fn timestamp_add_days(ts: *Timestamp, days: i64) -> Timestamp
-    return timestamp_add_seconds(ts, days * 86400)
+    return timestamp_add_seconds(ts, or_furthest(checked_mul(days, SECONDS_PER_DAY), days < 0))
 
-# Difference in seconds
+# Difference in seconds, or the furthest i64 when they are further apart
 pub fn timestamp_diff_seconds(a: *Timestamp, b: *Timestamp) -> i64
-    return a.seconds - b.seconds
+    return or_furthest(checked_sub(a.seconds, b.seconds), a.seconds < b.seconds)
+
+# The date `days` from 1970-01-01, for any day an i64 of seconds reaches. The
+# calendar repeats every 400 years, and ritzlib's takes a day in range.
+fn date_of(days: i64) -> CivilDate
+    var cycles: i64 = days / DAYS_PER_400_YEARS
+    var rest: i64 = days % DAYS_PER_400_YEARS
+    if rest < 0
+        rest += DAYS_PER_400_YEARS
+        cycles -= 1
+    match civil_from_days(rest)
+        Ok(d) => CivilDate { year: d.year + 400 * cycles, month: d.month, day: d.day }
+        Err(_) => unreachable("a day of one 400-year cycle is in range")
 
 # Format as ISO 8601 (YYYY-MM-DDTHH:MM:SSZ)
 pub fn timestamp_to_iso8601(ts: *Timestamp) -> String
-    # Calculate date/time components
-    var secs: i64 = ts.seconds
-
-    # Days since epoch, floored so day_secs stays in 0..86399 before 1970
-    var days: i64 = secs / 86400
-    var day_secs: i64 = secs % 86400
+    # Floored, so day_secs stays in 0..86399 before 1970
+    var days: i64 = ts.seconds / SECONDS_PER_DAY
+    var day_secs: i64 = ts.seconds % SECONDS_PER_DAY
     if day_secs < 0
-        day_secs += 86400
+        day_secs += SECONDS_PER_DAY
         days -= 1
+    let date: CivilDate = date_of(days)
 
-    # Time components
-    let hours: i64 = day_secs / 3600
-    let minutes: i64 = (day_secs % 3600) / 60
-    let seconds: i64 = day_secs % 60
-
-    # Date components (simplified - doesn't handle all edge cases)
-    var year: i64 = 1970
-    var month: i64 = 1
-    var day: i64 = 1
-
-    # Count years (backwards first for dates before the epoch)
-    while days < 0
-        year -= 1
-        days += days_in_year(year)
-    while days >= days_in_year(year)
-        days -= days_in_year(year)
-        year += 1
-
-    # Count months
-    while days >= days_in_month(year, month)
-        days -= days_in_month(year, month)
-        month += 1
-
-    day = days + 1
-
-    # Format string
     var s: String = string_with_cap(24)
-    push_padded(@&s, year, 4)
-    s.push(45)  # '-'
-    push_padded(@&s, month, 2)
-    s.push(45)  # '-'
-    push_padded(@&s, day, 2)
-    s.push(84)  # 'T'
-    push_padded(@&s, hours, 2)
-    s.push(58)  # ':'
-    push_padded(@&s, minutes, 2)
-    s.push(58)  # ':'
-    push_padded(@&s, seconds, 2)
-    s.push(90)  # 'Z'
-    return s
+    push_padded(@&s, date.year, 4)
+    s.push('-')
+    push_padded(@&s, date.month, 2)
+    s.push('-')
+    push_padded(@&s, date.day, 2)
+    s.push('T')
+    push_padded(@&s, day_secs / 3600, 2)
+    s.push(':')
+    push_padded(@&s, (day_secs % 3600) / 60, 2)
+    s.push(':')
+    push_padded(@&s, day_secs % 60, 2)
+    s.push('Z')
+    s
 
 # Helper: push n in decimal, zero-padded to at least `width` digits (a year
 # past 9999 keeps all its digits). A negative n gets its '-' before the zeros.
@@ -172,42 +169,3 @@ fn push_padded(s:& String, n: i64, width: i64)
         s.push(48)  # '0'
         pad -= 1
     s.push_str(digits.slice(start, digits.len))
-
-fn is_leap_year(year: i64) -> i32
-    if (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
-        return 1
-    return 0
-
-fn days_in_year(year: i64) -> i64
-    if is_leap_year(year) == 1
-        return 366
-    return 365
-
-fn days_in_month(year: i64, month: i64) -> i64
-    if month == 1
-        return 31
-    if month == 2
-        if is_leap_year(year) == 1
-            return 29
-        return 28
-    if month == 3
-        return 31
-    if month == 4
-        return 30
-    if month == 5
-        return 31
-    if month == 6
-        return 30
-    if month == 7
-        return 31
-    if month == 8
-        return 31
-    if month == 9
-        return 30
-    if month == 10
-        return 31
-    if month == 11
-        return 30
-    if month == 12
-        return 31
-    return 30
