@@ -14,8 +14,9 @@ import ritzlib.option
 import klog { klog, klog_dec, klog_hex }
 import io { outw, disable_interrupts }
 import fs.key_end { MachineEnd, keys_wipe_at_end }
-import ritzlib.span { span_from_ptr }
+import ritzlib.span { Span, span_from_ptr }
 import power.reset { ResetRegister, fadt_reset_register }
+import power.poweroff { SleepTypes, PoweroffHw, dsdt_s5_types, pm1_sleep, power_off }
 import arch.x86_64.tsc { delay_us }
 import mm.vmm { vmm_ensure_mapped }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_add_madt_entry, cpu_map_refused_any, cpu_map_reset }
@@ -174,13 +175,6 @@ struct AcpiFadt
     x_pm1b_cnt_blk: [12]u8  # Extended PM1b Control Block
 
 # ============================================================================
-# ACPI PM1 Control Register Bits
-# ============================================================================
-
-const ACPI_SLP_TYP_S5: u16 = 0x1C00  # Sleep type for S5 (shutdown) - varies by system
-const ACPI_SLP_EN: u16 = 0x2000     # Sleep enable bit
-
-# ============================================================================
 # Global ACPI State
 # ============================================================================
 
@@ -204,6 +198,11 @@ const FADT_DSDT_OFF: u64 = 40
 const FADT_CENTURY_OFF: u64 = 108
 const FADT_IAPC_BOOT_ARCH_OFF: u64 = 109
 const FADT_X_DSDT_OFF: u64 = 140
+# Every ACPI table starts with a 36-byte header; its length is at offset 4.
+const ACPI_HEADER_LEN: u32 = 36
+const ACPI_HEADER_LENGTH_OFF: u64 = 4
+# A DSDT larger than this is a corrupt length, not one to map and scan.
+const ACPI_DSDT_MAX_LEN: u32 = 0x100000
 var g_acpi_boot_arch: u16 = 0
 var g_acpi_dsdt_phys: u64 = 0
 # The first I/O APIC's first GSI (MADT type 1): a GSI is a pin on it at
@@ -244,8 +243,18 @@ pub fn acpi_fadt_reset_register() -> Option<ResetRegister>
     let length: i64 = acpi_load_u32(acpi_fadt_addr + 4) as i64
     fadt_reset_register(span_from_ptr<u8>(acpi_fadt_addr as *u8, length))
 
-pub fn acpi_dsdt_phys() -> u64
-    g_acpi_dsdt_phys
+# The DSDT, mapped, or None when the FADT names none, its length is not
+# believable or it cannot be mapped. Firmware's memory: it is never freed.
+pub fn acpi_dsdt() -> Option<Span<u8>>
+    let phys: u64 = g_acpi_dsdt_phys
+    if phys == 0 or vmm_ensure_mapped(phys, ACPI_HEADER_LEN as u64) != 0
+        return None
+    let len: u32 = acpi_load_u32(phys + ACPI_HEADER_LENGTH_OFF)
+    if len < ACPI_HEADER_LEN or len > ACPI_DSDT_MAX_LEN
+        return None
+    if vmm_ensure_mapped(phys, len as u64) != 0
+        return None
+    Some(span_from_ptr<u8>(phys as *u8, len as i64))
 
 pub fn acpi_ioapic_gsi_base() -> u32
     g_ioapic_gsi_base
@@ -261,8 +270,9 @@ pub fn acpi_isa_override(irq: u8) -> Option<IsaOverride>
 # ACPI power management state (from FADT)
 var acpi_pm1a_cnt_blk: u32 = 0  # PM1a Control Block I/O port
 var acpi_pm1b_cnt_blk: u32 = 0  # PM1b Control Block I/O port (optional)
-var acpi_slp_typa: u16 = 0      # Sleep type value for S5 (from \_S5 DSDT object)
-var acpi_slp_typb: u16 = 0      # Sleep type value for S5 PM1b (from \_S5 DSDT object)
+# The DSDT's S5 sleep types, read at boot: a power-off runs on a process's
+# page tables, which need not map the DSDT.
+var g_s5_types: Option<SleepTypes> = None
 
 # ============================================================================
 # RSDP Discovery
@@ -573,6 +583,20 @@ fn acpi_note_ioapic(entry: [u8])
             klog("\n")
         None => klog("      I/O APIC entry too short; ignored\n")
 
+# Keep the sleep types a power-off asks for.
+fn acpi_note_s5()
+    g_s5_types = match acpi_dsdt()
+        Some(dsdt) => dsdt_s5_types(dsdt)
+        None => None
+    match g_s5_types
+        Some(types) =>
+            klog("      S5 sleep types: ")
+            klog_dec(types.pm1a as i64)
+            klog(", ")
+            klog_dec(types.pm1b as i64)
+            klog("\n")
+        None => klog("      WARNING: the DSDT names no S5; a power-off will guess\n")
+
 # Parse FADT to get PM1 control block addresses
 fn acpi_parse_fadt(fadt_addr: u64) -> i32
     let fadt: *AcpiFadt = fadt_addr as *AcpiFadt
@@ -598,14 +622,7 @@ fn acpi_parse_fadt(fadt_addr: u64) -> i32
         klog_hex(acpi_pm1b_cnt_blk as u64)
         klog("\n")
 
-    # For QEMU, we need to determine SLP_TYP for S5 state
-    # The proper way is to parse DSDT's \_S5 object, but that requires AML parsing
-    # QEMU typically uses SLP_TYP = 0 for S5, but we'll try common values
-    # QEMU default: SLP_TYP_S5 = 0 (bits 10-12 = 0)
-    # Some systems: SLP_TYP_S5 = 5 (bits 10-12 = 5, so 0x1400)
-    # We'll use QEMU's default (SLP_TYP = 0)
-    acpi_slp_typa = 0  # SLP_TYP for PM1a (QEMU default)
-    acpi_slp_typb = 0  # SLP_TYP for PM1b
+    acpi_note_s5()
 
     return 0
 
@@ -686,43 +703,40 @@ fn acpi_parse_madt(madt_addr: u64) -> i32
 # Power Management
 # ============================================================================
 
-# Perform ACPI S5 (shutdown) power off. The cipher keys are wiped first,
-# whether or not the power goes.
-pub fn acpi_poweroff() -> i32
+# How long the power gets to go off: well past a chipset's, or a busy
+# host's QEMU.
+const POWEROFF_SETTLE_US: u64 = 5000000
+
+# The PM1 control registers the FADT names.
+struct Pm1Control
+    a_port: u16
+    b_port: Option<u16>
+
+impl PoweroffHw for Pm1Control
+    fn request_sleep(self: @&Pm1Control, types: SleepTypes)
+        outw(self.a_port, pm1_sleep(types.pm1a))
+        match self.b_port
+            Some(port) => outw(port, pm1_sleep(types.pm1b))
+            None => pass
+
+    fn settle(self: @&Pm1Control)
+        delay_us(POWEROFF_SETTLE_US)
+
+# Power the machine off (ACPI S5). The cipher keys are wiped first, whether
+# or not the power goes. Returns only if it did not, with interrupts off.
+pub fn acpi_poweroff()
     if acpi_pm1a_cnt_blk == 0
         klog("[ACPI] ERROR: PM1a control block not found!\n")
-        return -1
+        return
 
     keys_wipe_at_end(MachineEnd.Poweroff)
     klog("[ACPI] Initiating S5 shutdown...\n")
-
-    # Disable interrupts before shutdown
     disable_interrupts()
-
-    # Write SLP_TYP + SLP_EN to PM1a_CNT
-    # SLP_EN is bit 13 (0x2000)
-    # SLP_TYP is bits 10-12
-    let pm1a_value: u16 = (acpi_slp_typa << 10) | ACPI_SLP_EN
-    outw(acpi_pm1a_cnt_blk as u16, pm1a_value)
-
-    # If PM1b exists, write to it too
+    var pm1 = Pm1Control { a_port: acpi_pm1a_cnt_blk as u16, b_port: None }
     if acpi_pm1b_cnt_blk != 0
-        let pm1b_value: u16 = (acpi_slp_typb << 10) | ACPI_SLP_EN
-        outw(acpi_pm1b_cnt_blk as u16, pm1b_value)
-
-    # If we get here, shutdown didn't work
-    # Try alternative SLP_TYP values (some systems need different values)
-    var slp_typ: u16 = 1
-    while slp_typ < 8
-        let pm1a_try: u16 = (slp_typ << 10) | ACPI_SLP_EN
-        outw(acpi_pm1a_cnt_blk as u16, pm1a_try)
-
-        delay_us(1000)
-
-        slp_typ = slp_typ + 1
-
+        pm1.b_port = Some(acpi_pm1b_cnt_blk as u16)
+    power_off(@&pm1, g_s5_types)
     klog("[ACPI] ERROR: Shutdown failed!\n")
-    return -1
 
 # ============================================================================
 # Initialization Entry Points

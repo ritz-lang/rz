@@ -1,0 +1,259 @@
+# The DSDT's \_S5 decoding, on tables captured from real machines, and the
+# sleep types a power-off asks for (kernel/src/power/poweroff.ritz).
+
+import ritzlib.mapping { MappedMemory, PageAccess, mmap_anon, protect_pages }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.testlib { expect_read }
+import power.poweroff { SleepTypes, PoweroffHw, dsdt_s5_types, pm1_sleep, power_off }
+
+const ACER_DSDT: StrView = "docs/hardware/acer-aspire-a315-24pt/hwinv/acpi/DSDT"
+const X99M_DSDT: StrView = "docs/hardware/asrock-x99m-extreme4/hwinv/acpi/DSDT"
+const THINKPAD_DSDT: StrView = "docs/hardware/thinkpad-p16-gen2/hwinv/acpi/DSDT"
+
+# Name (\_S5, Package (4) { 0, 0, 0, 0 }), as QEMU's tables have it.
+const QEMU_S5: [13]u8 = [0x08, 0x5C, '_', 'S', '5', '_', 0x12, 0x06, 0x04, 0, 0, 0, 0]
+# Where QEMU_S5 holds its PkgLength, its NumElements and its first element.
+const QEMU_PKG_LENGTH: i64 = 7
+const QEMU_NUM_ELEMENTS: i64 = 8
+const QEMU_FIRST_TYPE: i64 = 9
+
+# One whose PkgLength takes four bytes and whose types are a word and a
+# dword: Name (_S5, Package (2) { 5, 7 }).
+const WIDE_S5: [19]u8 = [
+    0x08, '_', 'S', '5', '_', 0x12, 0xCD, 0x00, 0x00, 0x00, 0x02,
+    0x0B, 0x05, 0x00, 0x0C, 0x07, 0x00, 0x00, 0x00]
+
+const PAGE: i64 = 4096
+
+# A page with one that faults on any access after it, so that reading past a
+# table put at its end kills the test. Indexing a slice is not checked.
+struct TableEnd
+    pages: MappedMemory
+
+impl TableEnd
+    [[test_helper]]
+    fn new() -> TableEnd
+        let pages: MappedMemory = mmap_anon(2 * PAGE).unwrap()
+        let guard: i64 = pages.bytes().ptr as i64 + PAGE
+        assert protect_pages(guard, PAGE, PageAccess.NoAccess).is_ok(), "the guard page"
+        TableEnd { pages: pages }
+
+    # The S5 types of `table` cut to its first `len` bytes, read from where
+    # the page ends.
+    fn s5_cut(self: @TableEnd, table: [u8], len: i64) -> Option<SleepTypes>
+        var placed: Span<u8> = self.pages.bytes().slice(PAGE - len, PAGE)
+        for i in 0..len
+            placed[i] = table[i]
+        dsdt_s5_types(placed)
+
+# The S5 sleep types `dsdt` names. Fails the calling test when it names none.
+[[test_helper]]
+fn s5_of(dsdt: [u8]) -> SleepTypes
+    match dsdt_s5_types(dsdt)
+        Some(types) => types
+        None =>
+            assert false, "the DSDT names its S5 sleep types"
+            SleepTypes { pm1a: 0, pm1b: 0 }
+
+[[test_helper]]
+fn captured_s5(path: StrView) -> SleepTypes
+    let dsdt: String = expect_read(path)
+    s5_of(dsdt.as_view().as_bytes())
+
+[[test]]
+fn test_s5_types_of_the_captured_machines() -> i32
+    let acer: SleepTypes = captured_s5(ACER_DSDT)
+    assert acer.pm1a == 5, "the Acer's PM1a type"
+    assert acer.pm1b == 5, "the Acer's PM1b type"
+    let x99m: SleepTypes = captured_s5(X99M_DSDT)
+    assert x99m.pm1a == 7, "the X99M's PM1a type"
+    assert x99m.pm1b == 0, "the X99M's PM1b type"
+    let thinkpad: SleepTypes = captured_s5(THINKPAD_DSDT)
+    assert thinkpad.pm1a == 7, "the ThinkPad's PM1a type"
+    assert thinkpad.pm1b == 7, "the ThinkPad's PM1b type"
+    0
+
+[[test]]
+fn test_s5_types_of_qemu_are_zero() -> i32
+    let qemu: [13]u8 = QEMU_S5
+    let types: SleepTypes = s5_of(@qemu)
+    assert types.pm1a == 0, "PM1a"
+    assert types.pm1b == 0, "PM1b"
+    0
+
+[[test]]
+fn test_s5_types_read_every_integer_encoding_and_a_long_package_length() -> i32
+    # A two-byte PkgLength of 12, then OneOp and a WordPrefix 6.
+    let mixed: [18]u8 = [
+        0x08, '_', 'S', '5', '_', 0x12, 0x4C, 0x00, 0x04, 0x01, 0x0B, 0x06, 0x00, 0, 0, 0, 0, 0]
+    let types: SleepTypes = s5_of(@mixed)
+    assert types.pm1a == 1, "OneOp"
+    assert types.pm1b == 6, "a word"
+    # A DWordPrefix 5, then a BytePrefix 7.
+    let wide: [17]u8 = [
+        0x08, '_', 'S', '5', '_', 0x12, 0x0B, 0x04, 0x0C, 0x05, 0x00, 0x00, 0x00, 0x0A, 0x07, 0, 0]
+    let wide_types: SleepTypes = s5_of(@wide)
+    assert wide_types.pm1a == 5, "a dword"
+    assert wide_types.pm1b == 7, "a byte"
+    0
+
+[[test]]
+fn test_s5_types_skip_a_mention_that_is_no_definition() -> i32
+    # A reference to \_S5_ before its definition.
+    var table: [18]u8 = [0; 18]
+    let mention: [5]u8 = [0x5C, '_', 'S', '5', '_']
+    for i in 0..5
+        table[i] = mention[i]
+    for i in 0..13
+        table[5 + i] = QEMU_S5[i]
+    table[5 + QEMU_FIRST_TYPE] = 0x01
+    assert s5_of(@table).pm1a == 1, "the definition's"
+    0
+
+[[test]]
+fn test_no_s5_types_in_a_table_that_ends_inside_the_package() -> i32
+    let end = TableEnd.new()
+    let qemu: [13]u8 = QEMU_S5
+    let wide: [19]u8 = WIDE_S5
+    let tables: [2][u8] = [@qemu, @wide]
+    for table in tables
+        assert end.s5_cut(table, table.len).is_some(), "the whole table"
+        for len in 0..table.len
+            assert end.s5_cut(table, len).is_none(), "a cut table"
+    0
+
+[[test]]
+fn test_no_byte_of_the_package_sends_the_reader_past_the_table() -> i32
+    let end = TableEnd.new()
+    var qemu: [13]u8 = QEMU_S5
+    var wide: [19]u8 = WIDE_S5
+    for value in 0..256
+        for at in 0..qemu.len
+            qemu[at] = value as u8
+            for len in at..(qemu.len + 1)
+                let _types: Option<SleepTypes> = end.s5_cut(@qemu, len)
+            qemu[at] = QEMU_S5[at]
+        for at in 0..wide.len
+            wide[at] = value as u8
+            for len in at..(wide.len + 1)
+                let _types: Option<SleepTypes> = end.s5_cut(@wide, len)
+            wide[at] = WIDE_S5[at]
+    0
+
+[[test]]
+fn test_no_s5_types_in_a_package_too_short_for_both() -> i32
+    var table: [13]u8 = QEMU_S5
+    for length in 0..4
+        table[QEMU_PKG_LENGTH] = length as u8
+        assert dsdt_s5_types(@table).is_none(), "the package ends before its second type"
+    table[QEMU_PKG_LENGTH] = 4
+    assert dsdt_s5_types(@table).is_some(), "one byte more holds both"
+    0
+
+[[test]]
+fn test_no_s5_types_past_the_three_bits_pm1_holds() -> i32
+    # BytePrefix 8, then zero.
+    let big: [13]u8 = [0x08, 0x5C, '_', 'S', '5', '_', 0x12, 0x06, 0x04, 0x0A, 0x08, 0, 0]
+    assert dsdt_s5_types(@big).is_none(), "type 8"
+    0
+
+[[test]]
+fn test_no_s5_types_from_an_element_that_is_no_integer() -> i32
+    var table: [13]u8 = QEMU_S5
+    table[QEMU_FIRST_TYPE] = 0x0D           # StringPrefix
+    assert dsdt_s5_types(@table).is_none(), "a string"
+    0
+
+[[test]]
+fn test_no_s5_types_when_the_package_declares_fewer_than_two_elements() -> i32
+    var table: [13]u8 = QEMU_S5
+    for count in 0..2
+        table[QEMU_NUM_ELEMENTS] = count as u8
+        assert dsdt_s5_types(@table).is_none(), "the second type is not an element"
+    table[QEMU_NUM_ELEMENTS] = 2
+    assert dsdt_s5_types(@table).is_some(), "two are enough"
+    0
+
+[[test]]
+fn test_no_s5_types_from_an_integer_the_package_cuts_short() -> i32
+    # Each package ends inside its second type, and the table with it.
+    let end = TableEnd.new()
+    let byte: [10]u8 = [0x08, '_', 'S', '5', '_', 0x12, 0x04, 0x02, 0x00, 0x0A]
+    assert end.s5_cut(@byte, byte.len).is_none(), "a byte's prefix alone"
+    let word: [11]u8 = [0x08, '_', 'S', '5', '_', 0x12, 0x05, 0x02, 0x00, 0x0B, 0x05]
+    assert end.s5_cut(@word, word.len).is_none(), "a word with one byte"
+    let dword: [13]u8 = [0x08, '_', 'S', '5', '_', 0x12, 0x07, 0x02, 0x00, 0x0C, 0x05, 0x00, 0x00]
+    assert end.s5_cut(@dword, dword.len).is_none(), "a dword with three bytes"
+    0
+
+[[test]]
+fn test_no_s5_types_from_a_package_length_that_leaves_the_table() -> i32
+    # The lead byte promises three more bytes, and the table ends first.
+    let cut: [8]u8 = [0x08, '_', 'S', '5', '_', 0x12, 0xC6, 0x00]
+    assert dsdt_s5_types(@cut).is_none(), "the length itself is cut"
+    # The largest length four bytes can give.
+    let huge: [14]u8 = [0x08, '_', 'S', '5', '_', 0x12, 0xCF, 0xFF, 0xFF, 0xFF, 0x04, 0, 0, 0]
+    assert dsdt_s5_types(@huge).is_none(), "the package ends far past the table"
+    0
+
+[[test]]
+fn test_pm1_sleep_puts_the_type_in_bits_10_to_12_and_enables_it() -> i32
+    assert pm1_sleep(0) == 0x2000, "SLP_EN alone"
+    assert pm1_sleep(5) == 0x3400, "type 5"
+    assert pm1_sleep(7) == 0x3C00, "type 7"
+    0
+
+# A machine that never powers off, and the PM1a type of each sleep it was
+# asked for. `unsettled` counts the requests made before the last had its time.
+struct StuckMachine
+    asked: [8]u8
+    count: i64
+    settled: bool
+    unsettled: i64
+
+impl StuckMachine
+    fn new() -> StuckMachine
+        StuckMachine { asked: [0; 8], count: 0, settled: true, unsettled: 0 }
+
+impl PoweroffHw for StuckMachine
+    fn request_sleep(self: @&StuckMachine, types: SleepTypes)
+        if not self.settled
+            self.unsettled += 1
+        self.asked[self.count] = types.pm1a
+        self.count += 1
+        self.settled = false
+
+    fn settle(self: @&StuckMachine)
+        self.settled = true
+
+[[test]]
+fn test_power_off_asks_only_for_the_s5_the_dsdt_names() -> i32
+    var hw = StuckMachine.new()
+    power_off(@&hw, Some(SleepTypes { pm1a: 0, pm1b: 0 }))
+    assert hw.count == 1, "one request: any other type is another sleep state"
+    assert hw.asked[0] == 0, "the type the DSDT names"
+    assert hw.settled, "it gets its time before the power-off is called failed"
+    0
+
+[[test]]
+fn test_power_off_with_no_s5_waits_between_guesses_and_never_asks_for_a_suspend() -> i32
+    var hw = StuckMachine.new()
+    power_off(@&hw, None)
+    assert hw.count == 3, "three guesses"
+    assert hw.asked[0] == 0, "QEMU's S5; S0 on a PC"
+    assert hw.asked[1] == 7, "Intel's S5, before the 5 that is its S3"
+    assert hw.asked[2] == 5, "AMD's S5"
+    assert hw.unsettled == 0, "each guess gets its time first"
+    assert hw.settled, "the last one too"
+    0
+
+[[test]]
+fn test_power_off_guesses_when_the_s5_package_is_malformed() -> i32
+    var table: [13]u8 = QEMU_S5
+    table[QEMU_PKG_LENGTH] = 0x3F           # past the end of the table
+    var hw = StuckMachine.new()
+    power_off(@&hw, dsdt_s5_types(@table))
+    assert hw.count == 3, "the guesses, not what the bad package holds"
+    0
