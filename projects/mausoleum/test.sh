@@ -1,16 +1,15 @@
 #!/bin/bash
 # Integer arguments through the real binaries.
 #
-# `mausoleum shell --port N` echoes N through src/main.ritz's print_i32
-# before it tries to connect; a digit loop that negates with `v = -v` wraps
-# for i32's minimum, so -2147483648 would print as a bare "-".
-# Nothing listens on 127.0.0.1 port 0 or below, so the connect fails at
-# once; timeout guards the case where it doesn't.
+# `mausoleum shell --port N` prints the port it parsed before it tries to
+# connect, so a port that is refused never prints "Connecting".  Nothing is
+# expected on ports 0 and 65535; timeout guards the case where something is.
 #
 # The integer arguments of mausoleum, wiki-seed and concurrent_bench go
 # through cliarg_parse_i32.  Out-of-range or non-numeric values must be
 # refused before connecting: a loop that skips non-digits and wraps would
 # connect "--port 2147483648" to port -2147483648 and "12x" to 12.
+# mausoleum also refuses what is not a port (test/test_command_line.ritz).
 set -u
 cd "$(dirname "$0")"
 B=$PWD/build/debug
@@ -21,13 +20,12 @@ fails=0
 fail() { echo "FAIL: $*"; fails=$((fails+1)); }
 
 # Accepted: the shell echoes the port it parsed.
-for case in "0 0" "2147483647 2147483647" "-2147483648 -2147483648"; do
-    set -- $case
-    out=$(timeout 10 "$B/mausoleum" shell --host 127.0.0.1 --port "$1" 2>&1 </dev/null)
-    if grep -qF -- "Connecting to 127.0.0.1:$2," <<<"$out"; then
-        echo "ok: port $1 prints $2"
+for port in 0 65535; do
+    out=$(timeout 10 "$B/mausoleum" shell --host 127.0.0.1 --port "$port" 2>&1 </dev/null)
+    if grep -qF -- "Connecting to 127.0.0.1:$port," <<<"$out"; then
+        echo "ok: port $port"
     else
-        fail "port $1 should print $2: $out"
+        fail "port $port should be accepted: $out"
     fi
 done
 
@@ -50,6 +48,10 @@ for v in 2147483648 -2147483649 9223372036854775808 12x abc; do
     refused --port "$B/mausoleum" serve --port "$v"
     refused --port "$B/wiki-seed" --port "$v" --verify
     refused --port "$B/concurrent_bench" --port "$v" --ping-loop 1
+done
+for v in 65536 2147483647 -1 -2147483648; do
+    refused --port "$B/mausoleum" shell --host 127.0.0.1 --port "$v"
+    refused --port "$B/mausoleum" serve --port "$v"
 done
 refused --bulk-insert "$B/concurrent_bench" --port 1 --bulk-insert 2147483648
 refused --ping-loop "$B/concurrent_bench" --port 1 --ping-loop 9223372036854775808

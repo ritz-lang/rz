@@ -11,13 +11,13 @@
 # - Full SQL support (planned)
 #
 # Usage:
-#   mausoleum serve [--port PORT]     Start the encrypted database server
-#   mausoleum shell [--host HOST] [--port PORT] [--collection NAME] [--no-encryption]
-#                                     Shell: put/get/delete/list documents
+#   mausoleum serve [OPTIONS]         Start the encrypted database server
+#   mausoleum shell [OPTIONS]         Shell: put/get/delete/list documents
 #   mausoleum version                 Print version information
 #   mausoleum help                    Print help
 
-import ritzlib.io { stdout_line_buffered }
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.io { stdout_line_buffered, eprints }
 import ritzlib.sys
 import ritzlib.fd
 import ritzlib.process { signalfd_create_for_shutdown, signalfd_read }
@@ -57,155 +57,90 @@ import mausoleum.cliarg
 # ============================================================================
 
 const VERSION: i32 = 1
-const DEFAULT_PORT: i32 = 7777
+const DEFAULT_PORT: StrView = "7777"
+const MAX_PORT: i32 = 65535
 const BUFFER_POOL_FRAMES: i32 = 1024    # 1024 pages = 4MB buffer pool
-
-# Default host as StrView (idiomatic Ritz)
-fn default_host() -> StrView
-    return "127.0.0.1"
-
-# The shell's collection when no --collection is given: the store's default
-# collection, where a v1 (single-collection) store's documents land, so
-# `list` keeps showing them.  Not "shell": that is a collection of its own.
-fn default_collection() -> StrView
-    return "default"
+const EXIT_USAGE: i32 = 2
 
 # ============================================================================
 # Argument Parsing
 # ============================================================================
 
-struct Args
-    command: i32        # 0=help, 1=version, 2=serve, 3=shell
-    port: i32
-    host: StrView       # Host as StrView (idiomatic Ritz)
-    collection: StrView # shell: collection to CONNECT to (--collection)
-    data_dir: StrView   # Data directory for persistence (empty = in-memory)
-    no_encryption: i32  # 1 = disable encryption (for development)
-    serial_mode: i32    # 1 = use legacy serial serve loop (--serial, phase 7
-                        #     bisect escape hatch; default = io_uring async)
-    # `--encrypted` is the affirmative form of "encryption ON".  It's
-    # redundant with the default (encryption is on unless --no-encryption
-    # is passed), but the explicit flag makes encrypted invocations
-    # self-documenting in scripts and test commands.
-    explicit_encrypted: i32
+fn serve_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("mausoleum serve", "Run the database server.")
+    spec.option('p', "port", "PORT", "Listen port", Some(DEFAULT_PORT))
+    spec.option('d', "data-dir", "PATH", "Keep the data in PATH (without it: in memory)", None)
+    spec.switch(0, "no-encryption", "Disable encryption (development only!)")
+    spec.switch(0, "encrypted", "Encrypt, as the server does by default")
+    spec.switch(0, "serial", "Use the legacy serial loop, to bisect the async one")
+    spec.switch(0, "async", "Use the io_uring loop, as the server does by default")
+    spec.switch('h', "help", "Print this help")
+    spec
 
-const CMD_HELP: i32 = 0
-const CMD_VERSION: i32 = 1
-const CMD_SERVE: i32 = 2
-const CMD_SHELL: i32 = 3
-const CMD_BAD_ARGS: i32 = 4   # parse_args printed why; exit 2
+# `-h` is the host here, so the help has no short form.
+fn shell_spec() -> ArgSpec
+    let about: StrView = "Put, get, delete and list documents. Exits 1 if any command failed."
+    var spec: ArgSpec = argspec_new("mausoleum shell", about)
+    spec.option('h', "host", "HOST", "Server host", Some("127.0.0.1"))
+    spec.option('p', "port", "PORT", "Server port", Some(DEFAULT_PORT))
+    spec.option('c', "collection", "NAME", "Collection to work in", Some("default"))
+    spec.switch(0, "no-encryption", "For a `serve --no-encryption` server")
+    spec.switch(0, "help", "Print this help")
+    spec
 
-fn parse_args(args: Span<StrView>, out: *Args)
-    out.command = CMD_HELP
-    out.port = DEFAULT_PORT
-    out.host = default_host()
-    out.collection = default_collection()
-    out.data_dir = ""
-    out.no_encryption = 0
-    out.serial_mode = 0
-    out.explicit_encrypted = 0
+# What `args` give for `spec`. Err is the exit status of a command line that
+# ends here: a usage error, reported, or a request for the help, printed.
+fn options(spec: @ArgSpec, args: [StrView]) -> Result<ParsedArgs, i32>
+    let given: ParsedArgs = match spec.parse(args)
+        Ok(parsed) => parsed
+        Err(e) =>
+            spec.error_print(@e)
+            return Err(EXIT_USAGE)
+    if given.switch("help")
+        spec.print_help()
+        return Err(0)
+    Ok(given)
 
-    if args.len < 2
-        return
+# The port `args` names, or None once stderr says why it is not one.
+fn port_arg(args: @ParsedArgs) -> Option<i32>
+    let text: StrView = args.value("port").unwrap_or(DEFAULT_PORT)
+    var port: i32 = 0
+    if cliarg_parse_i32(text, @port) == 1 and 0 <= port <= MAX_PORT
+        return Some(port)
+    eprint("ERROR: invalid --port value: {text}\n")
+    None
 
-    let cmd: StrView = args[1]
+# `mausoleum serve <args>`; gives the exit status.
+fn serve_command(args: [StrView]) -> i32
+    let spec: ArgSpec = serve_spec()
+    let given: ParsedArgs = match options(@spec, args)
+        Ok(parsed) => parsed
+        Err(status) => return status
+    let port: i32 = match port_arg(@given)
+        Some(n) => n
+        None => return EXIT_USAGE
+    let data_dir: StrView = given.value("data-dir").unwrap_or("")
+    if given.is_set("data-dir") and data_dir.is_empty()
+        eprints("ERROR: --data-dir is empty\n")
+        return EXIT_USAGE
+    let plain: bool = given.switch("no-encryption")
+    if plain and given.switch("encrypted")
+        eprints("ERROR: --encrypted and --no-encryption contradict each other\n")
+        return EXIT_USAGE
+    cmd_serve(port, data_dir, plain as i32, given.switch("serial") as i32)
 
-    if cmd.eq("help") or cmd.eq("--help") or cmd.eq("-h")
-        out.command = CMD_HELP
-        return
-
-    if cmd.eq("version") or cmd.eq("--version") or cmd.eq("-v")
-        out.command = CMD_VERSION
-        return
-
-    if cmd.eq("serve")
-        out.command = CMD_SERVE
-        # Parse --port and --data-dir
-        var i: i64 = 2
-        while i < args.len
-            let arg: StrView = args[i]
-            if arg.eq("--port") or arg.eq("-p")
-                if i + 1 < args.len
-                    if port_arg(args[i + 1], out) == 0
-                        return
-                    i += 2
-                else
-                    i += 1
-            else if arg.eq("--data-dir") or arg.eq("-d")
-                if i + 1 < args.len
-                    out.data_dir = args[i + 1]
-                    i += 2
-                else
-                    i += 1
-            else if arg.eq("--no-encryption")
-                out.no_encryption = 1
-                i += 1
-            else if arg.eq("--encrypted")
-                out.explicit_encrypted = 1
-                out.no_encryption = 0
-                i += 1
-            else if arg.eq("--serial")
-                # Phase 7: async is now the default.  --serial opts back
-                # in to the legacy serve_loop / serve_loop_plain path,
-                # kept as a bisect escape hatch.
-                out.serial_mode = 1
-                i += 1
-            else if arg.eq("--async")
-                # Phase 7: --async is now a no-op (the default).  Accept
-                # it silently so existing scripts and the few callers
-                # still passing it (concurrent_test.sh, etc.) keep
-                # working through the transition.
-                i += 1
-            else
-                i += 1
-        return
-
-    if cmd.eq("shell")
-        out.command = CMD_SHELL
-        # Parse --host, --port and --collection
-        var i: i64 = 2
-        while i < args.len
-            let arg: StrView = args[i]
-            if arg.eq("--port") or arg.eq("-p")
-                if i + 1 < args.len
-                    if port_arg(args[i + 1], out) == 0
-                        return
-                    i += 2
-                else
-                    i += 1
-            else if arg.eq("--host") or arg.eq("-h")
-                if i + 1 < args.len
-                    out.host = args[i + 1]
-                    i += 2
-                else
-                    i += 1
-            else if arg.eq("--collection") or arg.eq("-c")
-                if i + 1 < args.len
-                    out.collection = args[i + 1]
-                    i += 2
-                else
-                    i += 1
-            else if arg.eq("--no-encryption")
-                out.no_encryption = 1
-                i += 1
-            else
-                i += 1
-        return
-
-    # Unknown command - show help
-    out.command = CMD_HELP
-
-# --port's value, range-checked by cliarg_parse_i64_in, so non-digits and
-# values past i32 are refused.  0 = refused: prints why and sets
-# CMD_BAD_ARGS.
-fn port_arg(s: StrView, out: *Args) -> i32
-    var v: i64 = 0
-    if cliarg_parse_i64_in(s, -2147483648, 2147483647, @v) == 1
-        out.port = v as i32
-        return 1
-    print("ERROR: invalid --port value: {s}\n")
-    out.command = CMD_BAD_ARGS
-    return 0
+# `mausoleum shell <args>`; gives the exit status.
+fn shell_command(args: [StrView]) -> i32
+    let spec: ArgSpec = shell_spec()
+    let given: ParsedArgs = match options(@spec, args)
+        Ok(parsed) => parsed
+        Err(status) => return status
+    let port: i32 = match port_arg(@given)
+        Some(n) => n
+        None => return EXIT_USAGE
+    let host: StrView = given.value("host").unwrap_or("")
+    let collection: StrView = given.value("collection").unwrap_or("")
+    cmd_shell(host, port, collection, given.switch("no-encryption") as i32)
 
 # ============================================================================
 # Print Helpers
@@ -219,31 +154,15 @@ fn print_banner()
 fn print_help()
     print("Mausoleum - An encrypted document database\n")
     print("\n")
-    print("Usage:\n")
+    print("Commands:\n")
     print("  mausoleum serve [OPTIONS]               Start the server\n")
-    print("  mausoleum shell [--host H] [--port P] [--collection NAME] [--no-encryption]\n")
-    print("                                          Connect to a server: put/get/delete/list\n")
-    print("                                          (exits 1 if any command failed)\n")
+    print("  mausoleum shell [OPTIONS]               Connect to a server: put/get/delete/list\n")
     print("  mausoleum version                       Print version information\n")
     print("  mausoleum help                          Print this help\n")
     print("\n")
-    print("Server options:\n")
-    print("  --port, -p PORT                         Listen port (default: 7777)\n")
-    print("  --data-dir, -d PATH                     Data directory for persistence\n")
-    print("                                          (default: in-memory)\n")
-    print("  --no-encryption                         Disable encryption (development only!)\n")
-    print("  --encrypted                             Force encryption ON (default; explicit\n")
-    print("                                          form for self-documenting scripts)\n")
-    print("  --serial                                Use the legacy serial serve loop\n")
-    print("                                          (bisect escape hatch; default loop is\n")
-    print("                                          io_uring async since phase 7)\n")
+    serve_spec().print_help()
     print("\n")
-    print("Shell options:\n")
-    print("  --host, -h HOST                         Server host (default: 127.0.0.1)\n")
-    print("  --port, -p PORT                         Server port (default: 7777)\n")
-    print("  --collection, -c NAME                   Collection to work in (default: the\n")
-    print("                                          default collection, named `default`)\n")
-    print("  --no-encryption                         For a `serve --no-encryption` server\n")
+    shell_spec().print_help()
     print("\n")
     print("Security:\n")
     print("  By default, connections use X25519 key exchange + ChaCha20-Poly1305.\n")
@@ -1246,24 +1165,19 @@ fn cmd_shell(host: StrView, port: i32, collection: StrView, no_encryption: i32) 
 # ============================================================================
 
 pub fn main(args: Span<StrView>) -> i32
-    var parsed: Args
-    parse_args(args, @parsed)
-
-    if parsed.command == CMD_BAD_ARGS
-        return 2
-
-    if parsed.command == CMD_HELP
+    if args.len < 2
         print_help()
         return 0
-
-    if parsed.command == CMD_VERSION
-        print_version()
-        return 0
-
-    if parsed.command == CMD_SERVE
-        return cmd_serve(parsed.port, parsed.data_dir, parsed.no_encryption, parsed.serial_mode)
-
-    if parsed.command == CMD_SHELL
-        return cmd_shell(parsed.host, parsed.port, parsed.collection, parsed.no_encryption)
-
-    return 0
+    match args[1]
+        "serve" => return serve_command(args.from(2))
+        "shell" => return shell_command(args.from(2))
+        "help" => print_help()
+        "--help" => print_help()
+        "-h" => print_help()
+        "version" => print_version()
+        "--version" => print_version()
+        "-v" => print_version()
+        _ =>
+            eprint("mausoleum: unknown command '{args[1]}' (`mausoleum help` lists them)\n")
+            return EXIT_USAGE
+    0

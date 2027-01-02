@@ -102,6 +102,11 @@ opens with its documents in the default collection
 `wiki_pages`. Nexus moves the wiki pages an upgraded store holds in `default`
 into `nexus_pages` by itself (#3681, see nexus's README).
 
+`serve` and `shell` start only with the settings they were given: an unknown
+option or command, a stray argument, an option without its value, an empty
+`--data-dir` or a port outside 0-65535 is an error, with exit status 2.
+`--data-dir DIR` and `--data-dir=DIR` are the same.
+
 `mausoleum shell` and `wiki-seed` speak the encrypted protocol by default, like
 the server; pass `--no-encryption` to both for a `serve --no-encryption` server.
 The shell takes `put key=value ...`, `get <id>`, `delete <id>`, `list`, `ping`
