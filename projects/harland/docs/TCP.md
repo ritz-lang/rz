@@ -74,25 +74,9 @@ connection's slot and its `Actions`, because a reply's payload is a view
 into that connection's send ring. A segment for no connection gets the
 RFC 9293 RST from the same call and needs no slot.
 
-Two inputs the core cannot invent are passed in through traits, and the
-trait has two implementations: netd's and a test's fake, which is how the
-state machine is tested on the host.
-
-```ritz
-# Monotonic milliseconds. netd reads CLOCK_MONOTONIC; a test advances it.
-pub trait Clock
-    fn now_ms(self: @Self) -> u64
-
-# A 32-bit random value. netd reads GetRandom (#5121); a test seeds a
-# deterministic sequence.
-pub trait Rng
-    fn next_u32(self: @&Self) -> u32
-```
-
-The traits are thread-like objects (`Rng.next_u32()` changes its own
-state), so the table's active open takes `@&Rng`, which supplies the ISN;
-the ephemeral port comes from the table's own keyed walk (section 5). The
-clock is read-only, and the entry points take `now_ms` directly.
+The core has no clock and no entropy of its own. Every entry point takes
+`now_ms`, and a connection's ISN and timestamp offset come from
+`ConnTable.opening` (section 5), so a host test fixes both.
 
 ## 2. App ABI
 
@@ -374,23 +358,31 @@ returns is sent before the next sleep, so a timer never waits for traffic.
 
 ## 5. ISNs and ephemeral ports
 
-Sequence numbers come from `Rng`, which netd seeds from GetRandom (#5121; a
-syscall whose bytes are the kernel's CSPRNG). Ports come from a keyed hash
-whose 64-bit key is a GetRandom draw of its own. The core never reads
-GetRandom directly, so a host test fixes both.
+Both come from keyed hashes, each under a 64-bit GetRandom draw of its own
+(`netstack.secrets`, drawn by `system.entropy`). The core never reads
+GetRandom, so a host test fixes the keys.
 
-**Initial sequence numbers** are drawn from `Rng` in this milestone. The
-RFC 6528 shape below lands with the service loop, which owns the per-boot
-secret key and the 4-microsecond timer:
+**Initial sequence numbers** follow RFC 6528:
 
 ```text
-ISN = M + F(local_ip, local_port, remote_ip, remote_port, secret)
+F        = SipHash-1-3(isn_key, local_ip, remote_ip, remote_port, local_port)
+ISN      = high 32 bits of F + now_ns / 4000
+TSoffset = low 32 bits of F
 ```
 
-`M` is the clock's `now_ms * 250` (one tick per 4 µs), truncated to 32
-bits. `F` is a small keyed hash over the five words; it only has to make
-the ISN unpredictable to an off-path attacker, not be cryptographic.
-GetRandom supplies the key once at startup.
+- A peer learns where its own tuples start and nothing of anybody else's.
+- A tuple used again starts ahead of its last ISN, for the 2.4 hours until
+  the clock has gone half way round.
+- The timestamp offset (RFC 7323 section 7.1) has no clock added. A TSval is
+  `now_ms + TSoffset`, so it climbs across connections on one tuple, and TSval
+  less ISN is not the uptime.
+- The clock makes 250,000 sequence numbers a second. A connection that sent
+  more than that on average ends past the next ISN on its tuple. The timestamp
+  is still ahead, which is what a peer in TIME_WAIT checks when both sides use
+  them (RFC 6191).
+- A netd live swap hands over `isn_key`, and both netds read one clock, so all
+  of this holds across it. A predecessor too old to send the key leaves the
+  successor on its own: a tuple used again may then start anywhere, once.
 
 **Ephemeral ports** follow RFC 6056 Algorithm 3 (simple hash-based):
 
@@ -399,9 +391,9 @@ port = 49152 + (F(local_ip, remote_ip, remote_port, key) + next_ephemeral) % 163
 ```
 
 `F` is SipHash-1-3 under netd's port key (`ConnTable.key_ports`), and
-`next_ephemeral` steps once per port probed. The key is never the `Rng`
-seed: peers see what the seed produces and can work it back. UDP's port-0
-binds (`AppPorts`) use the same key over a count of their draws. The scan skips a port
+`next_ephemeral` steps once per port probed. The key
+makes nothing but ports. UDP's port-0 binds (`AppPorts`) use the same key
+over a count of their draws. The scan skips a port
 whose 4-tuple is not free (a live connection, a listener, our own
 TIME_WAIT for that peer, a NIC-steered class) and wraps once; a full range
 fails the connect with `EV_ERROR` `-110`. Successive connects to one peer

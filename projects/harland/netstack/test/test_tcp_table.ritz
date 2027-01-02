@@ -1,16 +1,16 @@
 # Harland netstack: TCP connection table (docs/TCP.md section 1). A
 # segment is routed by its 4-tuple; one that matches no connection is
 # answered with the RFC 9293 RST; an active open takes its ephemeral port
-# and ISN from the caller's Rng.
+# and its ISN from keyed hashes of the tuple.
 
 import ritzlib.net_addr { IpAddr, Ipv6Addr }
 import netstack.ipv4 { ip_from_v4 }
 import netstack.tcp.segment { Segment, TCP_SYN, TCP_RST, TCP_ACK }
 import netstack.tcp.conn {
-    Conn, TcpState, AppCommand, Rng, SEND_SLOTS,
+    Conn, TcpState, AppCommand, SEND_SLOTS,
 }
 import netstack.tcp.table {
-    ConnTable, OpenError, table_open_active,
+    ConnTable, OpenError, Opening, table_open_active,
     EPHEMERAL_MIN, EPHEMERAL_MAX, MAX_CONN,
 }
 import test.support.pool { map_send_pool }
@@ -33,18 +33,6 @@ fn client_ip6() -> IpAddr
 
 fn server_ip6() -> IpAddr
     IpAddr.V6(Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2]))
-
-struct SeededRng
-    s: u32
-
-impl Rng for SeededRng
-    fn next_u32(self: @&SeededRng) -> u32
-        var x = self.s
-        x = x ^ (x << 13)
-        x = x ^ (x >> 17)
-        x = x ^ (x << 5)
-        self.s = x
-        x
 
 fn ours(handle: u32) -> Conn
     map_send_pool()
@@ -108,15 +96,6 @@ fn test_half_open_count_tracks_only_the_syn_received_entries() -> i32
     assert g_table.half_open_count() == 0, "a removed slot is not counted"
     0
 
-# An Rng whose draws are all zero: every ISN is 0, and the ports an active
-# open probes are the table's own walk.
-struct ZeroRng
-    draw: u32
-
-impl Rng for ZeroRng
-    fn next_u32(self: @&ZeroRng) -> u32
-        0
-
 # The ephemeral port after `port`, wrapping at the top of the range.
 fn after(port: u16) -> u16
     if port == EPHEMERAL_MAX then EPHEMERAL_MIN else port + 1
@@ -134,9 +113,8 @@ fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
     let i = match g_table.insert(stale)
         Some(i) => i
         None => return 1
-    var rng = ZeroRng { draw: 0 }
-    let opened = match table_open_active<ZeroRng>(
-        @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng
+    let opened = match table_open_active(
+        @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, 0
     )
         Ok(s) => s
         Err(_) => return 2
@@ -201,13 +179,12 @@ fn test_no_connection_gets_the_rfc_rst() -> i32
     0
 
 [[test]]
-fn test_active_open_takes_a_port_and_isn_from_the_rng() -> i32
+fn test_active_open_takes_a_port_and_starts_at_its_isn() -> i32
     g_table.init()
-    var rng = SeededRng { s: 0x0BADC0DE }
-    let first = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng)
+    let first = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 1, 0)
         Ok(i) => i
         Err(_) => return 1
-    let second = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng)
+    let second = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 2, 0)
         Ok(i) => i
         Err(_) => return 2
     assert first != second, "two slots"
@@ -216,7 +193,7 @@ fn test_active_open_takes_a_port_and_isn_from_the_rng() -> i32
     assert g_table.conn(first).state == TcpState.Closed, "it opens on the app's Connect"
     let iss = g_table.conn(first).iss
     let a = g_table.conn(first).on_app(AppCommand.Connect, 0)
-    assert a.replies[0].seq == iss, "the ISN the table took from the Rng"
+    assert a.replies[0].seq == iss, "the SYN carries its ISN"
     assert g_table.conn(second).local_port != port1, "the ports differ"
     0
 
@@ -295,8 +272,7 @@ fn test_v6_active_open_keeps_its_addresses() -> i32
     let cl6 = client_ip6()
     let sv6 = server_ip6()
     g_table.init()
-    var rng = SeededRng { s: 0x0BADC0DE }
-    let i = match table_open_active(@&g_table, client_ip6(), server_ip6(), SERVER_PORT, 1, @&rng)
+    let i = match table_open_active(@&g_table, client_ip6(), server_ip6(), SERVER_PORT, 1, 0)
         Ok(i) => i
         Err(_) => return 1
     let c = g_table.conn(i)
@@ -311,11 +287,10 @@ fn test_the_table_holds_256_connections_each_with_its_own_send_slot() -> i32
     assert SEND_SLOTS == MAX_CONN, "one send slot per connection"
     map_send_pool()
     g_table.init()
-    var rng = SeededRng { s: 0x0BADC0DE }
     let one: [1]u8 = [0x5A]
     for n in 0..MAX_CONN
         let handle: u32 = n as u32 + 1
-        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, @&rng)
+        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, 0)
             Ok(i) =>
                 g_table.conn(i).state = TcpState.Established
             Err(_) =>
@@ -335,13 +310,12 @@ fn test_the_table_holds_256_connections_each_with_its_own_send_slot() -> i32
 [[test]]
 fn test_an_active_open_past_the_cap_is_table_full() -> i32
     g_table.init()
-    var rng = SeededRng { s: 0x0BADC0DE }
     for n in 0..MAX_CONN
         let handle: u32 = n as u32 + 1
-        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, @&rng)
+        match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, handle, 0)
             Ok(_) => pass
             Err(_) => return 1
-    match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 9999, @&rng)
+    match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 9999, 0)
         Ok(_) =>
             assert false, "the table is full"
         Err(e) =>
@@ -359,9 +333,8 @@ fn test_active_open_skips_a_steered_class() -> i32
     g_table.init()
     let first: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
     g_table.avoid_class(first, 128)
-    var rng = ZeroRng { draw: 0 }
-    let opened = match table_open_active<ZeroRng>(
-        @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng
+    let opened = match table_open_active(
+        @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, 0
     )
         Ok(s) => s
         Err(_) => return 1
@@ -371,15 +344,14 @@ fn test_active_open_skips_a_steered_class() -> i32
 # A peer may still hold a closed connection's tuple (slirp keeps TIME-WAIT
 # 10 s and drops a SYN below its old sequence), so successive opens to one
 # peer walk the range (RFC 6056 Algorithm 3) and come back to a port only
-# after a whole lap. The Rng draws zero every time: the walk is the table's.
+# after a whole lap.
 [[test]]
 fn test_successive_opens_to_one_peer_take_successive_ports() -> i32
     g_table.init()
-    var rng = ZeroRng { draw: 0 }
     var last: u16 = 0
     for n in 0..1000
-        let opened = match table_open_active<ZeroRng>(
-            @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng
+        let opened = match table_open_active(
+            @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, 0
         )
             Ok(s) => s
             Err(_) => return 1
@@ -401,12 +373,76 @@ fn test_the_port_key_moves_the_walk() -> i32
     g_table.key_ports(0x5EED)
     let keyed: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
     assert keyed != unkeyed, "another start"
-    var rng = ZeroRng { draw: 0 }
-    let opened = match table_open_active<ZeroRng>(
-        @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng
+    let opened = match table_open_active(
+        @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, 0
     )
         Ok(s) => s
         Err(_) => return 1
     assert g_table.conn(opened).local_port == keyed, "the open takes the keyed start"
     assert g_table.first_probe(@cl, @sv, SERVER_PORT) == after(keyed), "then walks on"
+    0
+
+# ---------------------------------------------------------------------------
+# Where a connection's counters start (RFC 6528)
+# ---------------------------------------------------------------------------
+
+const ISN_KEY: u64 = 0x0123456789ABCDEF
+const MS: u64 = 1000000
+
+[[test_helper]]
+fn opening_at(key: u64, peer_port: u16, now_ns: u64) -> Opening
+    let sv = server_ip()
+    let cl = client_ip()
+    g_table.init()
+    g_table.key_openings(key)
+    g_table.opening(@sv, SERVER_PORT, @cl, peer_port, now_ns)
+
+[[test]]
+fn test_one_tuples_isn_climbs_with_the_clock_and_its_timestamp_offset_stays() -> i32
+    let first: Opening = opening_at(ISN_KEY, CLIENT_PORT, 5 * MS)
+    let later: Opening = opening_at(ISN_KEY, CLIENT_PORT, 6 * MS)
+    assert later.iss -% first.iss == 250, "one every 4 microseconds"
+    assert later.ts_offset == first.ts_offset, "the timestamp is a clock already"
+    0
+
+[[test]]
+fn test_every_part_of_the_tuple_and_the_key_moves_the_opening() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
+    let cl6 = client_ip6()
+    let base: Opening = opening_at(ISN_KEY, CLIENT_PORT, 0)
+    let others: [6]Opening = [
+        g_table.opening(@cl, SERVER_PORT, @cl, CLIENT_PORT, 0),
+        g_table.opening(@sv, SERVER_PORT + 1, @cl, CLIENT_PORT, 0),
+        g_table.opening(@sv, SERVER_PORT, @cl6, CLIENT_PORT, 0),
+        g_table.opening(@sv, SERVER_PORT, @cl, CLIENT_PORT + 1, 0),
+        opening_at(ISN_KEY ^ 1, CLIENT_PORT, 0),
+        opening_at(ISN_KEY ^ (1 << 63), CLIENT_PORT, 0),
+    ]
+    for other in others
+        assert other.iss != base.iss, "another sequence space"
+        assert other.ts_offset != base.ts_offset, "another timestamp offset"
+    0
+
+[[test]]
+fn test_the_timestamp_offset_is_not_the_isns_hash() -> i32
+    let start: Opening = opening_at(ISN_KEY, CLIENT_PORT, 0)
+    assert start.iss != start.ts_offset, "one does not give the other"
+    0
+
+[[test]]
+fn test_an_active_open_starts_where_its_tuple_does() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
+    g_table.init()
+    g_table.key_openings(ISN_KEY)
+    let slot = match table_open_active(@&g_table, client_ip(), server_ip(), SERVER_PORT, 1, 7 * MS)
+        Ok(i) => i
+        Err(_) =>
+            assert false, "it opens"
+            return 1
+    let port: u16 = g_table.conn(slot).local_port
+    let want: Opening = g_table.opening(@cl, port, @sv, SERVER_PORT, 7 * MS)
+    assert g_table.conn(slot).iss == want.iss, "its ISN"
+    assert g_table.conn(slot).ts_offset == want.ts_offset, "its timestamps"
     0

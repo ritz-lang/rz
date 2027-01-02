@@ -27,10 +27,11 @@ import netstack.icmpv6 {
     icmpv6_checksum_valid,
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write, ip_from_v4 }
-import netstack.nat { NatProto }
+import netstack.secrets { StackSecrets, known_secrets }
+import netstack.nat { NatProto, Endpoint, PortInUse, NAT_PORT_MIN, NAT_PORT_MAX, nat_outbound }
 import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH, TCP_FIN,
-    seq_add, seq_diff, seq_ge, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
+    seq_add, seq_diff, seq_ge, seq_lt, parse, parse_v6, tcp_frame_write, tcp6_frame_write,
 }
 import netstack.tcp.conn {
     DELAYED_ACK_MS, DELAYED_ACK_SEGS, TIME_WAIT_MS, APP_ECONNRESET, APP_ECONNREFUSED, MAX_REPLIES,
@@ -46,6 +47,7 @@ import netstack.ndp {
 import netstack.neighbor { NaFlags, ns_write, na_write }
 import netstack.mcast { ALL_NODES, ALL_ROUTERS, solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
+import netstack.slaac { Slaac, SlaacConfig, SlaacRng, slaac_start }
 import netstack.arp { ARP_ENTRY_TTL_MS, ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import netstack.testlan { GUEST_MAC, PEER_MAC }
@@ -73,8 +75,7 @@ import ritzlib.strview { StrView }
 const SERVER_IP: u32 = 0x0A000202      # 10.0.2.2, also the router
 const OUR_IP: u32 = 0x0A00020F         # 10.0.2.15
 const PEER_IP: u32 = 0x0A000203        # 10.0.2.3, on-link
-const SVC_SEED: u32 = 0x1234            # the entropy every test's service starts from
-const SVC_PORT_KEY: u64 = 0x5EED        # and the key its ports are picked under
+const SVC_KEYS: u64 = 0x5EED            # every test's service has known_secrets(SVC_KEYS)
 const NETMASK: u32 = 0xFFFFFF00
 const DNS_IP: u32 = 0x0A000203
 # The loopback NIC's TX buffers: one virtio posted pool.
@@ -121,7 +122,8 @@ fn fresh_tx(tx_limit: u32) -> @&TestSvc
         Err(_) =>
             assert false, "the holds map"
     host_reset(@&g_svc)
-    g_svc.init(page(), SVC_SEED, SVC_PORT_KEY)
+    let secrets: StackSecrets = known_secrets(SVC_KEYS)
+    g_svc.init(page(), @secrets)
     @&g_svc
 
 # ready + link up at `now`: one discover on the TX ring.
@@ -3867,7 +3869,7 @@ fn test_tcp_connect_ports_are_keyed_by_the_port_key() -> i32
     let keyed: u16 = g_tcp.first_probe(@ours, @peer, 80)
     g_tcp.key_ports(0)
     let unkeyed: u16 = g_tcp.first_probe(@ours, @peer, 80)
-    g_tcp.key_ports(SVC_PORT_KEY)
+    g_tcp.key_ports(SVC_KEYS)
     assert keyed != unkeyed, "the key moves the walk"
     assert app_connect(1, PEER_IP, 80), "the CONNECT is published"
     at(svc, 10).service()
@@ -3880,12 +3882,12 @@ fn test_tcp_connect_ports_are_keyed_by_the_port_key() -> i32
             assert false, "a SYN"
     0
 
-# The local ports a service started on `seed` and `port_key` picks first: a
-# port-0 bind's, and a connect's to PEER_IP.
+# The local ports a service with `secrets` picks first: a port-0 bind's, and
+# a connect's to PEER_IP.
 [[test_helper]]
-fn first_ports(seed: u32, port_key: u64) -> (u16, u16)
+fn first_ports(secrets: @StackSecrets) -> (u16, u16)
     let svc = fresh()
-    svc.init(page(), seed, port_key)
+    svc.init(page(), secrets)
     svc.ports.attach(0)
     let ours = ip_from_v4(OUR_IP)
     let peer = ip_from_v4(PEER_IP)
@@ -3895,15 +3897,20 @@ fn first_ports(seed: u32, port_key: u64) -> (u16, u16)
             assert false, "port 0 binds"
             (0, 0)
 
-# Peers see values drawn from the seed and can work it back, so no port may
-# follow from it.
+# Peers see values made under the other secrets, so no port may follow from
+# one of those.
 [[test]]
-fn test_local_ports_follow_the_port_key_and_not_the_seed() -> i32
-    let (udp, tcp) = first_ports(SVC_SEED, SVC_PORT_KEY)
-    let (udp_reseeded, tcp_reseeded) = first_ports(SVC_SEED + 1, SVC_PORT_KEY)
-    assert udp_reseeded == udp, "the seed leaves the bind alone"
-    assert tcp_reseeded == tcp, "the seed leaves the connect alone"
-    let (udp_rekeyed, tcp_rekeyed) = first_ports(SVC_SEED, SVC_PORT_KEY + 1)
+fn test_local_ports_follow_the_port_key_alone() -> i32
+    let base: StackSecrets = known_secrets(SVC_KEYS)
+    let (udp, tcp) = first_ports(@base)
+    var others: StackSecrets = known_secrets(SVC_KEYS + 100)
+    others.port_key = base.port_key
+    let (udp_same, tcp_same) = first_ports(@others)
+    assert udp_same == udp, "the other secrets leave the bind alone"
+    assert tcp_same == tcp, "the other secrets leave the connect alone"
+    var rekeyed: StackSecrets = known_secrets(SVC_KEYS)
+    rekeyed.port_key += 100
+    let (udp_rekeyed, tcp_rekeyed) = first_ports(@rekeyed)
     assert udp_rekeyed != udp, "the key moves the bind"
     assert tcp_rekeyed != tcp, "the key moves the connect"
     0
@@ -6415,4 +6422,204 @@ fn test_a_kept_end_of_stream_survives_the_connection() -> i32
             ended = true
     assert ended, "the end of the stream is delivered"
     assert svc.tcp_live_connections() == 0, "and the slot is free"
+    0
+
+# ---------------------------------------------------------------------------
+# What a peer sees says nothing about what it has not seen
+# ---------------------------------------------------------------------------
+
+# How far the attacker below walks a generator from a value it has seen.
+const WALK: i64 = 16
+
+const ARP_FRAME: i64 = 14 + 28
+
+# One step of a 32-bit xorshift (13, 17, 5).
+fn xorshift(state: u32) -> u32
+    var x: u32 = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x ^ (x << 5)
+
+# The state xorshift stepped from to reach `state`. A shift by `s` is undone
+# 32 / s times over, each pass settling `s` more bits.
+fn xorshift_back(state: u32) -> u32
+    var x: u32 = state
+    for _ in 0..6
+        x = state ^ (x << 5)
+    let middle: u32 = x ^ (x >> 17)
+    x = middle
+    for _ in 0..2
+        x = middle ^ (x << 13)
+    x
+
+# `seen` and `wanted` are within WALK steps of each other on one xorshift.
+fn on_one_walk(seen: u32, wanted: u32) -> bool
+    var ahead: u32 = seen
+    var behind: u32 = seen
+    for _ in 0..WALK
+        if ahead == wanted or behind == wanted
+            return true
+        ahead = xorshift(ahead)
+        behind = xorshift_back(behind)
+    false
+
+# The ISN and the timestamp a listener on port 8081 answers a new client at
+# `client_port` with, `now` ms on the clock. An ARP request in the answer's
+# way is answered.
+[[test_helper]]
+fn greeted(svc: @&TestSvc, client_port: u16, now: u64) -> (u32, u32)
+    assert drv_syn_with_window_scale(client_port, 8081, 0x7000, 0), "a SYN"
+    at(svc, now).service()
+    var sent: i64 = drv_take()
+    if sent == ARP_FRAME
+        drv_arp(2, GUEST_MAC, PEER_IP, PEER_MAC, OUR_IP)
+        at(svc, now).service()
+        sent = drv_take()
+    match got_tcp(sent)
+        Some(answer) =>
+            match answer.timestamps()
+                Some(t) => (answer.seq, t.val)
+                None =>
+                    assert false, "the SYN-ACK carries a timestamp"
+                    (0, 0)
+        None =>
+            assert false, "a SYN-ACK"
+            (0, 0)
+
+# A service bound at 10 ms with a listener on port 8081.
+[[test_helper]]
+fn greeting() -> @&TestSvc
+    let svc = bound(10)
+    app_attach(svc)
+    bound_listener(svc, 1, 8081)
+    svc
+
+[[test]]
+fn test_xorshift_back_undoes_a_step() -> i32
+    for state in [1, 0x1234, 0x80000000, 0xFFFFFFFF]
+        assert xorshift_back(xorshift(state)) == state, "the attacker's own arithmetic"
+    0
+
+[[test]]
+fn test_tcp_refuses_to_reveal_the_next_isn() -> i32
+    let svc = greeting()
+    let (mine, _) = greeted(svc, 40000, 11)
+    let (victims, _) = greeted(svc, 40002, 12)
+    assert not on_one_walk(mine, victims), "one ISN does not give away the next"
+    0
+
+# DHCP counts its transaction id up once per discover, so the draw it began
+# from is at most this far below the id on the wire.
+const XID_STEPS: u32 = 2
+
+[[test]]
+fn test_a_dhcp_id_refuses_to_reveal_an_isn() -> i32
+    let svc = greeting()
+    let xid: u32 = svc.dhcp.xid
+    let (isn, _) = greeted(svc, 40000, 11)
+    for steps in 0..=XID_STEPS
+        assert not on_one_walk(xid - steps, isn), "what a LAN neighbour hears gives no ISN"
+    0
+
+[[test]]
+fn test_a_dhcp_id_refuses_to_reveal_an_sntp_nonce() -> i32
+    let svc = fresh()
+    assert sntp_ready(svc, None), "a query leaves"
+    let nonce: u32 = (got_sntp_transmit() & 0xFFFF) as u32
+    for steps in 0..=XID_STEPS
+        var state: u32 = svc.dhcp.xid - steps
+        for _ in 0..WALK
+            state = xorshift(state)
+            assert ((state | 1) & 0xFFFF) != nonce, "the id does not give away the nonce"
+    0
+
+struct NothingBound
+
+impl PortInUse for NothingBound
+    fn in_use(self: @NothingBound, proto: NatProto, port: u16) -> bool
+        false
+
+[[test]]
+fn test_a_dhcp_id_refuses_to_reveal_a_masquerade_port() -> i32
+    let svc = bound(10)
+    let inside = Endpoint { addr: 0x0A580002, port: 5000 }
+    let none = NothingBound {}
+    let given: u32 = match nat_outbound(@&svc.nat, NatProto.Udp, inside, 10, @none)
+        Ok(port) => port as u32
+        Err(_) =>
+            assert false, "a mapping"
+            0
+    let span: u32 = (NAT_PORT_MAX - NAT_PORT_MIN) as u32 + 1
+    for steps in 0..=XID_STEPS
+        var state: u32 = svc.dhcp.xid - steps
+        for _ in 0..WALK
+            state = xorshift_back(state)
+            let guess: u32 = NAT_PORT_MIN as u32 + xorshift(state ^ 0x5A5A5A5A) % span
+            assert guess != given, "the id does not give away the port"
+    0
+
+# The link-local address RFC 7217 gives this NIC under the secret that the
+# four generator states from `state` on spell.
+[[test_helper]]
+fn address_from(state: u32) -> Ipv6Addr
+    var secret: [16]u8 = [0; 16]
+    let bytes: [u8] = @secret
+    var x: u32 = state
+    for i in 0..4
+        # The low half of each 64-bit word has its lowest bit set.
+        endian_write_u32_be(bytes, i * 4, x | (i & 1) as u32)
+        x = xorshift(x)
+    var table = Slaac.new(SlaacConfig.new(link_info(1).mac, secret, 0))
+    var rng = NoDelay {}
+    assert slaac_start(@&table, 0, @&rng).is_ok(), "an address forms"
+    first_address(@table)
+
+struct NoDelay
+
+impl SlaacRng for NoDelay
+    fn next_u32(self: @&NoDelay) -> u32
+        0
+
+[[test_helper]]
+fn first_address(table: @Slaac) -> Ipv6Addr
+    match table.get(0)
+        Some(a) => a.addr
+        None =>
+            assert false, "a link-local address"
+            router_v6()
+
+[[test]]
+fn test_a_dhcp_id_refuses_to_reveal_the_ipv6_secret() -> i32
+    let svc = configured_v6(false)
+    let ours: Ipv6Addr = first_address(@svc.slaac)
+    for steps in 0..=XID_STEPS
+        var state: u32 = svc.dhcp.xid - steps
+        for _ in 0..WALK
+            state = xorshift(state)
+            assert not address_from(state).equals(@ours), "the id does not give away the secret"
+    0
+
+[[test]]
+fn test_a_syn_ack_refuses_to_reveal_the_uptime() -> i32
+    let svc = greeting()
+    for now in [5000, 90000]
+        let (isn, stamp) = greeted(svc, (40000 + now / 1000) as u16, now as u64)
+        assert stamp != now as u32, "the timestamp is not the clock"
+        assert stamp -% isn != now as u32, "the timestamp less the ISN is not the clock"
+    0
+
+# A reset frees the tuple at once; the next client on it is a new one.
+[[test]]
+fn test_tcp_a_reused_tuple_gets_an_isn_and_a_timestamp_ahead() -> i32
+    let svc = greeting()
+    let none: [0]u8 = []
+    var last: (u32, u32) = greeted(svc, 40000, 11)
+    for now in [12, 100, 30000, 240000]
+        assert drv_tcp(40000, 8081, 0x7001, 0, TCP_RST, 0, @none), "the client resets"
+        at(svc, now as u64).service()
+        assert svc.tcp_live_connections() == 0, "the tuple is free"
+        let next: (u32, u32) = greeted(svc, 40000, now as u64)
+        assert seq_lt(last.0, next.0), "its ISN is ahead of the last one"
+        assert seq_lt(last.1, next.1), "and so is its timestamp"
+        last = next
     0

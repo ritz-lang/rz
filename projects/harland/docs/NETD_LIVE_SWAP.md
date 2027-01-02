@@ -61,7 +61,9 @@ What survives a swap:
   The code: `netstack/src/snap.ritz` (shared pieces), `tcp/snapshot.ritz` and
   `tcp/table_snapshot.ritz` (connections, buffers, listeners), `netsnap.ritz`
   (ARP, ports, DHCP, neighbours, SLAAC) and `system/src/netsvc_snapshot.ritz`
-  (the attachment map, ring indices, owed replies, holds). Packets queued
+  (the attachment map, ring indices, owed replies, holds, the key TCP's
+  sequence numbers start from and the IPv6 address secret). The successor
+  draws every other secret itself. Packets queued
   behind an unresolved neighbour, reassembly state and counters are not
   carried; bridge ports will add records under their own tags.
 

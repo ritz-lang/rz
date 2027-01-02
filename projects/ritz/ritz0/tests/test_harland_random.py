@@ -36,6 +36,7 @@ TIER1 = RITZ_ROOT.parent / "harland" / "tools" / "test_tier1_boot.sh"
 APP = RITZ_ROOT.parent / "harland" / "netstack" / "src" / "app.ritz"
 NETSVC = RITZ_ROOT.parent / "harland" / "system" / "src" / "netsvc.ritz"
 NETD = RITZ_ROOT.parent / "harland" / "system" / "src" / "netd.ritz"
+DRAWS = RITZ_ROOT.parent / "harland" / "netstack" / "src" / "draws.ritz"
 ENTROPY = RITZ_ROOT.parent / "harland" / "system" / "src" / "entropy.ritz"
 RITZLIB_RANDOM = RITZ_ROOT / "ritzlib" / "random.ritz"
 CRYPTOSEC = RITZ_ROOT.parent / "cryptosec"
@@ -396,35 +397,38 @@ def test_boot_reports_the_entropy_source():
 
 
 @pytest.mark.unit
-def test_netd_keys_its_ports_from_getrandom():
+def test_netd_draws_its_secrets_from_getrandom():
     netd = _code(NETD)
-    # netd draws its seed and port key through system.entropy, which reads
-    # the kernel CSPRNG through ritzlib.random and nothing else.
+    # netd draws its secrets through system.entropy, which reads the kernel
+    # CSPRNG through ritzlib.random and nothing else. A CPU without
+    # RDSEED/RDRAND must fail the operation, not seed from a timestamp: the
+    # TSC is attacker-predictable, so it is not a fallback.
     assert re.search(r"import system\.entropy \{[^}]*draw_entropy", netd), \
         "netd's entropy must come from system.entropy"
-    rand = _code(RITZLIB_RANDOM)
-    draw = _body(rand, "random_nonzero_u32")
-    assert "random_fill(" in draw and "rdtsc" not in draw, "the seed is a CSPRNG draw"
-    fill = _body(rand, "random_fill")
-    assert "getrandom(" in fill and "rdtsc" not in fill, "netd's seed must come from the kernel CSPRNG"
-    assert not re.search(r"svc\.init\([^)]*rdtsc\(\)", netd), \
-        "the app source ports must not be seeded from the TSC"
-    app = _code(APP)
-    assert re.search(r"port_key:\s*u64", app), "AppPorts keeps a 64-bit key"
-    assert "siphash13_seeded(self.port_key" in _body(app, "next_draw"), \
-        "each draw is a keyed hash"
-    ephem = _body(app, "ephemeral")
-    assert "next_draw" in ephem, "the ephemeral allocator starts from a keyed draw"
-    assert "cursor" not in ephem, "a sequential cursor makes source ports predictable"
+    fill = _body(_code(RITZLIB_RANDOM), "random_fill")
+    assert "getrandom(" in fill and "rdtsc" not in fill, \
+        "netd's secrets must come from the kernel CSPRNG"
+    entropy = _code(ENTROPY)
+    assert "random_fill(" in _body(entropy, "draw_entropy"), "every secret is a CSPRNG draw"
+    assert re.search(r"fn draw_entropy\(\)\s*->\s*Result<StackSecrets, Errno>", entropy), \
+        "no entropy is reported as an error"
+    inits = re.findall(r"svc\.init\(([^)]*)\)", netd)
+    assert inits and all(args.endswith("secrets") for args in inits), \
+        "the service starts on the drawn secrets"
+    # Each secret reaches the one thing it is for.
     netsvc = _code(NETSVC)
-    assert "ports.init(port_key)" in netsvc, "netd's key reaches AppPorts"
-    entropy = _body(_code(ENTROPY), "draw_entropy")
-    assert "random_fill(" in entropy and "random_nonzero_u32()" in entropy, \
-        "the port key and the seed are separate CSPRNG draws"
-    # A CPU without RDSEED/RDRAND must fail the operation, not seed from a
-    # timestamp: the TSC is attacker-predictable, so it is not a fallback.
-    assert re.search(r"fn random_nonzero_u32\(\)\s*->\s*Result<u32, Errno>", rand), \
-        "the seed reports the absence as an error"
+    for use in (
+        "ports.init(secrets.port_key)", "key_ports(secrets.port_key)",
+        "key_openings(secrets.isn_key)", "NatTable.new(secrets.nat_key)",
+        "KeyedDraws.new(secrets.draw_key)", "secrets.iid_secret",
+    ):
+        assert use in netsvc, f"netsvc has no `{use}`"
+    draws = _code(DRAWS)
+    assert re.search(r"\bkey:\s*u64", draws), "a 64-bit key"
+    assert "siphash13_seeded(self.key" in _body(draws, "next_u64"), "each draw is a keyed hash"
+    ephem = _body(_code(APP), "ephemeral")
+    assert "picks.below(" in ephem, "the ephemeral allocator starts from a keyed draw"
+    assert "cursor" not in ephem, "a sequential cursor makes source ports predictable"
     # run is generic, its signature over several lines: up to the next fn.
     start = netd.index("\nfn run<")
     run = netd[start:netd.index("\nfn ", start + 1)]

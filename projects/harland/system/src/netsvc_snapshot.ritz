@@ -65,11 +65,15 @@ const HOLD_CHUNK: i64 = 32768
 
 const V_UP: i64 = 1
 const V_IPV6: i64 = 2
-const V_RAND: i64 = 3
+# 3 is "rand", a generator state older builds write: read by nothing.
 const V_APP_SERIAL: i64 = 4
 const V_PING_IDENT: i64 = 5
 const V_GENERATION: i64 = 6
-const SVC_FIELDS: [6]StrView = ["up", "ipv6", "rand", "app_serial", "ping_ident", "generation"]
+const V_ISN_KEY: i64 = 7
+const V_IID_SECRET: i64 = 8
+const SVC_FIELDS: [8]StrView = [
+    "up", "ipv6", "rand", "app_serial", "ping_ident", "generation", "isn_key", "iid_secret",
+]
 
 const A_ATT: i64 = 1
 const A_HANDLE: i64 = 2
@@ -275,10 +279,12 @@ pub fn svc_records<N: Queue + NicControl, C: NetClock, W: AppWake>(
     w.begin(TAG_SVC)?
     put_flag(w, V_UP, svc.up)?
     put_flag(w, V_IPV6, svc.ipv6)?
-    put_u64(w, V_RAND, svc.rand as u64)?
     put_u64(w, V_APP_SERIAL, svc.app_serial as u64)?
     put_u64(w, V_PING_IDENT, svc.ping_ident as u64)?
     put_u64(w, V_GENERATION, svc.generation)?
+    put_u64(w, V_ISN_KEY, g_tcp.isn_key)?
+    let secret: [u8] = @svc.slaac.config.secret
+    w.put_bytes(V_IID_SECRET as u16, secret)?
     w.end()?
     for a in 0..APP_ATTACH_CAP
         if svc.apps[a].live
@@ -431,7 +437,11 @@ fn svc_reset<N: Queue + NicControl, C: NetClock, W: AppWake>(
     pend: @&Pending
 )
     table_rollback(@&g_tcp, pend)
+    let port_key: u64 = g_tcp.port_key
+    let isn_key: u64 = g_tcp.isn_key
     g_tcp.init()
+    g_tcp.key_ports(port_key)
+    g_tcp.key_openings(isn_key)
     for a in 0..APP_ATTACH_CAP
         svc.apps[a].live = false
     for i in 0..MAX_LISTENERS
@@ -443,7 +453,7 @@ fn svc_reset<N: Queue + NicControl, C: NetClock, W: AppWake>(
         svc.tcp_slots[i].recv_until = 0
         g_hold_len[i] = 0
         g_hold_off[i] = 0
-    svc.ports.init(svc.ports.port_key)
+    svc.ports.init(svc.ports.picks.key)
     svc.arp.init()
     for i in 0..NEIGHBOR_CACHE_CAP
         svc.neighbors.entries[i].live = false
@@ -460,10 +470,17 @@ fn svc_scalar_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
     load(@&f, body, @spec)?
     svc.up = f.num(V_UP, 0) != 0
     svc.ipv6 = f.num(V_IPV6, 0) != 0
-    svc.rand = f.num(V_RAND, svc.rand as u64) as u32
     svc.app_serial = f.num(V_APP_SERIAL, 0) as u32
     svc.ping_ident = f.num(V_PING_IDENT, 0) as u16
     svc.generation = f.num(V_GENERATION, svc.generation)
+    g_tcp.key_openings(f.num(V_ISN_KEY, g_tcp.isn_key))
+    match f.bytes(V_IID_SECRET, body)
+        Some(raw) =>
+            if raw.len != svc.slaac.config.secret.len
+                return Err(RestoreError.BufferBounds)
+            for i in 0..raw.len
+                svc.slaac.config.secret[i] = raw[i]
+        None => pass
     Ok(())
 
 fn svc_attach_restore<N: Queue + NicControl, C: NetClock, W: AppWake>(
@@ -761,7 +778,8 @@ pub struct Adoption
 struct Own
     up: bool
     ipv6: bool
-    rand: u32
+    isn_key: u64
+    iid_secret: [16]u8
     app_serial: u32
     ping_ident: u16
     generation: u64
@@ -769,14 +787,16 @@ struct Own
 
 fn own_of<N: Queue + NicControl, C: NetClock, W: AppWake>(svc: @NetSvc<N, C, W>) -> Own
     Own {
-        up: svc.up, ipv6: svc.ipv6, rand: svc.rand, app_serial: svc.app_serial,
+        up: svc.up, ipv6: svc.ipv6, isn_key: g_tcp.isn_key,
+        iid_secret: svc.slaac.config.secret, app_serial: svc.app_serial,
         ping_ident: svc.ping_ident, generation: svc.generation, dhcp: svc.dhcp,
     }
 
 fn own_put<N: Queue + NicControl, C: NetClock, W: AppWake>(svc: @&NetSvc<N, C, W>, own: @Own)
     svc.up = own.up
     svc.ipv6 = own.ipv6
-    svc.rand = own.rand
+    g_tcp.key_openings(own.isn_key)
+    svc.slaac.config.secret = own.iid_secret
     svc.app_serial = own.app_serial
     svc.ping_ident = own.ping_ident
     svc.generation = own.generation

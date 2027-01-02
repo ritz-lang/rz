@@ -9,13 +9,17 @@ import netstack.dhcp { DhcpState }
 import netstack.ipv4 { ip_from_v4 }
 import netstack.nat { NatProto }
 import netstack.tcp.conn { Conn, TcpState }
+import netstack.tcp.table { Opening }
 import net_abi.app { APP_EV_SLOT, APP_REGION_SIZE, APP_REQ_ARENA_OFF }
 import test.support.svc { TestSvc, CountWake, at, host_reset }
+import netstack.secrets { StackSecrets, known_secrets }
 import system.netsvc {
     HandedApp, Adopted, PingState, tcp_prefault, Posted, TCP_HOLD,
     g_tcp, g_tcp_posted, g_hold_buf, g_hold_off, g_hold_len, tcp_buffers_map,
 }
-import system.netsvc_snapshot { svc_snapshot, svc_records, svc_restore, svc_dry_run, svc_schema }
+import system.netsvc_snapshot {
+    TAG_SVC, svc_snapshot, svc_records, svc_restore, svc_dry_run, svc_schema,
+}
 import ritzlib.snapshot { SnapReader, SnapRecord, SnapWriter, snap_reader, snap_writer }
 import ritzlib.strview { StrView }
 import netstack.schema { TAG_SCHEMA }
@@ -54,7 +58,8 @@ fn fresh() -> @&TestSvc
         Err(_) =>
             assert false, "the holds map"
     host_reset(@&g_svc)
-    g_svc.init(@g_page as u64, 0x1234, 0x5EED)
+    let secrets: StackSecrets = known_secrets(0x5EED)
+    g_svc.init(@g_page as u64, @secrets)
     @&g_svc
 
 fn zero_app(r: u64)
@@ -215,13 +220,91 @@ fn test_restore_refuses_a_listener_for_an_unknown_attachment() -> i32
     assert not svc.listeners[2].live, "no listener is kept"
     0
 
+# Where a connection from PEER's port 40000 to our port 22 starts, `now` ms
+# on the clock.
+fn opening(now: u64) -> Opening
+    let ours = ip_from_v4(LOCAL)
+    let peer = ip_from_v4(PEER)
+    g_tcp.opening(@ours, 22, @peer, 40000, now * 1000000)
+
+# A service with other secrets than `fresh`'s, as a successor draws them.
+[[test_helper]]
+fn successor() -> @&TestSvc
+    let svc = fresh()
+    let secrets: StackSecrets = known_secrets(0xD1FF)
+    svc.init(@g_page as u64, @secrets)
+    svc
+
+[[test]]
+fn test_a_tuple_used_again_after_a_swap_starts_ahead() -> i32
+    let before = populated()
+    let old: Opening = opening(SNAP_NOW)
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = successor()
+    let unrelated: Opening = opening(SNAP_NOW)
+    assert unrelated.ts_offset != old.ts_offset, "the successor drew another key"
+    assert svc_restore(svc, snap[0..n], RESTORE_NOW).is_ok(), "the snapshot restores"
+    let next: Opening = opening(SNAP_NOW + 1)
+    assert next.iss -% old.iss == 250, "the ISN climbs as if there had been no swap"
+    assert next.ts_offset == old.ts_offset, "and so does the timestamp"
+    0
+
+[[test]]
+fn test_restore_keeps_the_address_secret_and_no_other() -> i32
+    let before = populated()
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = successor()
+    let own: StackSecrets = known_secrets(0xD1FF)
+    let theirs: StackSecrets = known_secrets(0x5EED)
+    assert svc_restore(svc, snap[0..n], RESTORE_NOW).is_ok(), "the snapshot restores"
+    for i in 0..16
+        assert svc.slaac.config.secret[i] == theirs.iid_secret[i], "the address secret"
+    assert svc.ports.picks.key == own.port_key, "ports under its own key"
+    assert g_tcp.port_key == own.port_key, "TCP's too"
+    assert svc.nat.picks.key == own.nat_key, "masquerade ports under its own"
+    assert svc.draws.key == own.draw_key, "and what peers see"
+    0
+
+# An older build's record has neither key: the successor keeps what it drew.
+[[test]]
+fn test_restore_of_a_record_without_the_keys_keeps_the_successors() -> i32
+    let svc = successor()
+    var w: SnapWriter = match snap_writer(@g_snap, BUILD)
+        Ok(writer) => writer
+        Err(_) =>
+            assert false, "a writer"
+            return 1
+    assert w.begin(TAG_SVC).is_ok() and w.end().is_ok(), "a service record"
+    let n: i64 = w.finish().unwrap_or(0)
+    let snap: [u8] = @g_snap
+    assert svc_restore(svc, snap[0..n], RESTORE_NOW).is_ok(), "the snapshot restores"
+    let own: StackSecrets = known_secrets(0xD1FF)
+    assert g_tcp.isn_key == own.isn_key, "its sequence number key"
+    assert svc.slaac.config.secret[0] == own.iid_secret[0], "its address secret"
+    0
+
+[[test]]
+fn test_a_refused_restore_leaves_no_secret_unset() -> i32
+    let before = populated()
+    before.tcp_slots[0].att = 5
+    let n = freeze(before)
+    let snap: [u8] = @g_snap
+    let svc = successor()
+    assert svc_restore(svc, snap[0..n], RESTORE_NOW).is_err(), "refused"
+    assert g_tcp.isn_key != 0, "sequence numbers stay keyed"
+    assert g_tcp.port_key == known_secrets(0xD1FF).port_key, "and so do ports"
+    0
+
 [[test]]
 fn test_dry_run_reports_what_it_would_adopt_and_keeps_nothing() -> i32
     let before = populated()
     let n = freeze(before)
     let snap: [u8] = @g_snap
     let svc = fresh()
-    svc.rand = 0x5151
+    g_tcp.key_openings(0x5151)
+    svc.slaac.config.secret[0] = 0x51
     match svc_dry_run(svc, snap[0..n], RESTORE_NOW)
         Ok(found) =>
             assert found.attachments == 1, "one attachment"
@@ -237,7 +320,8 @@ fn test_dry_run_reports_what_it_would_adopt_and_keeps_nothing() -> i32
     assert g_tcp.count() == 0, "no connection is kept"
     assert g_hold_len[0] == 0, "no held bytes are kept"
     assert svc.ports.owner(5353, NatProto.Udp).is_none(), "no endpoint is kept"
-    assert svc.rand == 0x5151, "the service's own seed is kept"
+    assert g_tcp.isn_key == 0x5151, "the service's own sequence number key is kept"
+    assert svc.slaac.config.secret[0] == 0x51, "and its own address secret"
     0
 
 [[test]]
