@@ -1,0 +1,118 @@
+# shared_data: KUSER_SHARED_DATA, the page every program reads the time and
+# the version of Windows from without a syscall.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.strview { StrView }
+
+import ntk.version { BUILD, MAJOR, MINOR }
+import ntk.wide { write_wide }
+
+const TICK_COUNT_LOW: i64 = 0x000
+const TICK_COUNT_MULTIPLIER: i64 = 0x004
+const INTERRUPT_TIME: i64 = 0x008
+const SYSTEM_TIME: i64 = 0x014
+const IMAGE_NUMBER_LOW: i64 = 0x02C
+const IMAGE_NUMBER_HIGH: i64 = 0x02E
+const SYSTEM_ROOT: i64 = 0x030
+const SYSTEM_ROOT_BYTES: i64 = 520
+const LARGE_PAGE_MINIMUM: i64 = 0x244
+const NT_BUILD_NUMBER: i64 = 0x260
+const NT_PRODUCT_TYPE: i64 = 0x264
+const PRODUCT_TYPE_IS_VALID: i64 = 0x268
+const NATIVE_ARCHITECTURE: i64 = 0x26A
+const NT_MAJOR_VERSION: i64 = 0x26C
+const NT_MINOR_VERSION: i64 = 0x270
+const PROCESSOR_FEATURES: i64 = 0x274
+const NX_SUPPORT_POLICY: i64 = 0x2D5
+const ACTIVE_CONSOLE_ID: i64 = 0x2D8
+const PHYSICAL_PAGES: i64 = 0x2E8
+const QPC_FREQUENCY: i64 = 0x300
+const TICK_COUNT: i64 = 0x320
+const PROCESSOR_COUNT: i64 = 0x3C0
+const PROCESSOR_GROUPS: i64 = 0x3C4
+
+const MACHINE_AMD64: u16 = 0x8664
+const ARCHITECTURE_AMD64: u16 = 9
+const PRODUCT_WORKSTATION: u32 = 1
+const NX_OPT_IN: u8 = 2
+const LARGE_PAGE_BYTES: u32 = 0x20_0000
+const QPC_HZ: u64 = 10_000_000
+
+# What IsProcessorFeaturePresent says of every CPU ntk runs on: harland needs
+# x86-64-v2. XSAVE is not among them, since ntk leaves CR4.OSXSAVE clear.
+const FEATURES: [12]i64 = [
+    2,                          # CMPXCHG8B
+    3,                          # MMX
+    6,                          # SSE
+    8,                          # RDTSC
+    9,                          # PAE
+    10,                         # SSE2
+    12,                         # NX
+    13,                         # SSE3
+    14,                         # CMPXCHG16B
+    36,                         # SSSE3
+    37,                         # SSE4.1
+    38                          # SSE4.2
+]
+
+# Windows counts time in 100 ns units, its wall clock from 1601.
+const NS_PER_UNIT: u64 = 100
+const UNIX_EPOCH: u64 = 116_444_736_000_000_000
+
+# A tick is 15.625 ms, and the multiplier is its milliseconds << 24:
+# GetTickCount is (ticks * multiplier) >> 24.
+const UNITS_PER_TICK: u64 = 156_250
+const TICK_MULTIPLIER: u32 = 0x0FA0_0000
+
+# The page, as ntk writes it.
+pub struct SharedData
+    page: [u8]
+
+impl SharedData
+    # Fill `page`, a zeroed one, with what never changes, on a machine of
+    # `physical_pages` and one CPU. SystemCall, at 0x308, stays 0: a thunk
+    # then uses `syscall` and not `int $0x2e`.
+    pub fn new(page: [u8], physical_pages: u32) -> SharedData
+        endian_write_u32_le(page, TICK_COUNT_MULTIPLIER, TICK_MULTIPLIER)
+        endian_write_u16_le(page, IMAGE_NUMBER_LOW, MACHINE_AMD64)
+        endian_write_u16_le(page, IMAGE_NUMBER_HIGH, MACHINE_AMD64)
+        let root: [u8] = page[SYSTEM_ROOT..(SYSTEM_ROOT + SYSTEM_ROOT_BYTES)]
+        if write_wide(root, "C:\\windows").is_none()
+            unreachable("the root fits 260 units")
+        endian_write_u32_le(page, LARGE_PAGE_MINIMUM, LARGE_PAGE_BYTES)
+        endian_write_u32_le(page, NT_BUILD_NUMBER, BUILD as u32)
+        endian_write_u32_le(page, NT_PRODUCT_TYPE, PRODUCT_WORKSTATION)
+        page[PRODUCT_TYPE_IS_VALID] = 1
+        endian_write_u16_le(page, NATIVE_ARCHITECTURE, ARCHITECTURE_AMD64)
+        endian_write_u32_le(page, NT_MAJOR_VERSION, MAJOR)
+        endian_write_u32_le(page, NT_MINOR_VERSION, MINOR)
+        for feature in FEATURES
+            page[PROCESSOR_FEATURES + feature] = 1
+        page[NX_SUPPORT_POLICY] = NX_OPT_IN
+        endian_write_u32_le(page, ACTIVE_CONSOLE_ID, 1)
+        endian_write_u32_le(page, PHYSICAL_PAGES, physical_pages)
+        endian_write_u64_le(page, QPC_FREQUENCY, QPC_HZ)
+        endian_write_u32_le(page, PROCESSOR_COUNT, 1)
+        endian_write_u16_le(page, PROCESSOR_GROUPS, 1)
+        SharedData { page: page }
+
+    fn put(self: @SharedData, at: i64, value: u32)
+        volatile_store(@self.page[at] as *u32, value)
+
+    # Store a KSYSTEM_TIME: the low word and the high word twice. A program
+    # reads the first high word, the low one and the second, and starts again
+    # when the two differ, so they are written in the opposite order.
+    fn put_time(self: @SharedData, at: i64, value: u64)
+        let high: u32 = (value >> 32) as u32
+        self.put(at + 8, high)
+        self.put(at, value as u32)
+        self.put(at + 4, high)
+
+    # Bring the clocks up to `since_boot` and `since_1970`, in nanoseconds.
+    pub fn set_time(self: @SharedData, since_boot: u64, since_1970: u64)
+        let interrupt_time: u64 = since_boot / NS_PER_UNIT
+        let ticks: u64 = interrupt_time / UNITS_PER_TICK
+        self.put_time(INTERRUPT_TIME, interrupt_time)
+        self.put_time(SYSTEM_TIME, since_1970 / NS_PER_UNIT + UNIX_EPOCH)
+        self.put_time(TICK_COUNT, ticks)
+        self.put(TICK_COUNT_LOW, ticks as u32)

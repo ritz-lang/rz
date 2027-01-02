@@ -1,0 +1,217 @@
+# process: what a program finds in memory when it starts: its PEB with the
+# process parameters and the loader's module lists, and a thread's TEB.
+#
+# Offsets are 64-bit Windows 10's, as Wine's winternl.h declares them.
+
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import ntk.block { Block, WideText }
+import ntk.image { Image }
+import ntk.layout { PEB_ADDRESS }
+import ntk.pe { Subsystem }
+import ntk.version { BUILD, MAJOR, MINOR }
+
+# RTL_USER_PROCESS_PARAMETERS. Normalized: its strings hold addresses, not
+# offsets.
+const PARAMETERS_LEN: i64 = 0x410
+const PARAMETERS_MAXIMUM: i64 = 0x000
+const PARAMETERS_LENGTH: i64 = 0x004
+const PARAMETERS_FLAGS: i64 = 0x008
+const PARAMETERS_DIRECTORY: i64 = 0x038
+const PARAMETERS_IMAGE_PATH: i64 = 0x060
+const PARAMETERS_COMMAND_LINE: i64 = 0x070
+const PARAMETERS_ENVIRONMENT: i64 = 0x080
+const PARAMETERS_TITLE: i64 = 0x0B0
+const PARAMETERS_DESKTOP: i64 = 0x0C0
+const PARAMETERS_ENVIRONMENT_SIZE: i64 = 0x3F0
+const FLAG_NORMALIZED: u32 = 1
+
+const DIRECTORY: StrView = "Z:\\"
+const DESKTOP: StrView = "WinSta0\\Default"
+# Each variable ends in a NUL; the text's own ends the block.
+const ENVIRONMENT: StrView =
+    "PATH=C:\\windows\\system32;C:\\windows\0SystemDrive=C:\0SystemRoot=C:\\windows\0windir=C:\\windows\0"
+
+# PEB_LDR_DATA.
+const LOADER_LEN: i64 = 0x58
+const LOADER_LENGTH: i64 = 0x00
+const LOADER_INITIALIZED: i64 = 0x04
+const LOADER_LOAD_ORDER: i64 = 0x10
+const LOADER_MEMORY_ORDER: i64 = 0x20
+const LOADER_INIT_ORDER: i64 = 0x30
+
+# LDR_DATA_TABLE_ENTRY.
+const ENTRY_LEN: i64 = 0x118
+const ENTRY_LOAD_ORDER: i64 = 0x00
+const ENTRY_MEMORY_ORDER: i64 = 0x10
+const ENTRY_INIT_ORDER: i64 = 0x20
+const ENTRY_BASE: i64 = 0x30
+const ENTRY_POINT: i64 = 0x38
+const ENTRY_SIZE: i64 = 0x40
+const ENTRY_FULL_NAME: i64 = 0x48
+const ENTRY_BASE_NAME: i64 = 0x58
+const ENTRY_LOAD_COUNT: i64 = 0x6C
+const ENTRY_HASH_LINKS: i64 = 0x70
+const LOAD_COUNT_PINNED: u16 = 0xFFFF
+
+# PEB.
+const PEB_IMAGE_BASE: i64 = 0x010
+const PEB_LOADER: i64 = 0x018
+const PEB_PARAMETERS: i64 = 0x020
+const PEB_PROCESSORS: i64 = 0x0B8
+const PEB_SECTION_TIMEOUT: i64 = 0x0C0
+const PEB_HEAP_RESERVE: i64 = 0x0C8
+const PEB_HEAP_COMMIT: i64 = 0x0D0
+const PEB_HEAP_DECOMMIT_TOTAL: i64 = 0x0D8
+const PEB_HEAP_DECOMMIT_BLOCK: i64 = 0x0E0
+const PEB_MAXIMUM_HEAPS: i64 = 0x0EC
+const PEB_HEAPS: i64 = 0x0F0
+const PEB_OS_MAJOR: i64 = 0x118
+const PEB_OS_MINOR: i64 = 0x11C
+const PEB_OS_BUILD: i64 = 0x120
+const PEB_OS_PLATFORM: i64 = 0x124
+const PEB_SUBSYSTEM: i64 = 0x128
+const PEB_SUBSYSTEM_MAJOR: i64 = 0x12C
+const PEB_SUBSYSTEM_MINOR: i64 = 0x130
+const PEB_AFFINITY: i64 = 0x138
+const PEB_SESSION: i64 = 0x2C0
+const PEB_LEN: i64 = 0x7C8
+
+const PLATFORM_NT: u32 = 2
+const SECTION_TIMEOUT: i64 = -25_920_000_000_000        # 30 days, relative
+const HEAP_RESERVE: u64 = 0x10_0000
+const HEAP_COMMIT: u64 = 0x2000
+const HEAP_DECOMMIT_TOTAL: u64 = 0x1_0000
+const HEAP_DECOMMIT_BLOCK: u64 = 0x1000
+
+# TEB.
+const TEB_STACK_BASE: i64 = 0x0008
+const TEB_STACK_LIMIT: i64 = 0x0010
+const TEB_SELF: i64 = 0x0030
+const TEB_PROCESS_ID: i64 = 0x0040
+const TEB_THREAD_ID: i64 = 0x0048
+const TEB_PEB: i64 = 0x0060
+const TEB_CONTEXT_FRAMES: i64 = 0x0298
+const TEB_CONTEXT_STACK: i64 = 0x0290
+const TEB_CONTEXT_STACK_POINTER: i64 = 0x02C8
+const TEB_REAL_PROCESS_ID: i64 = 0x07D8
+const TEB_REAL_THREAD_ID: i64 = 0x07E0
+const TEB_STATIC_STRING_MAXIMUM: i64 = 0x125A
+const TEB_STATIC_STRING_BUFFER: i64 = 0x1260
+const TEB_STATIC_BUFFER: i64 = 0x1268
+const TEB_STATIC_BUFFER_LEN: u16 = 522
+const TEB_DEALLOCATION_STACK: i64 = 0x1478
+
+# Everything ntk keeps in a TEB, and the two pages it is mapped as.
+pub const TEB_BYTES: i64 = 0x2000
+
+# An image of the process, and its path as Windows spells it.
+pub struct Loaded
+    path: StrView
+    image: Image
+
+impl Loaded
+    fn name(self: @Loaded) -> StrView
+        self.path.skip(self.path.rfind("\\") + 1)
+
+# One thread, as its TEB describes it.
+pub struct Thread
+    teb: u64                    # where the program sees its TEB
+    process_id: u64
+    thread_id: u64
+    stack_base: u64             # one past its highest byte
+    stack_limit: u64            # its lowest
+
+# The process parameters, in `block`: where they are.
+fn write_parameters(block: @&Block, program: @Loaded, command_line: StrView) -> Option<u64>
+    let at: i64 = block.take(PARAMETERS_LEN)?
+    let image_path: WideText = block.take_text(program.path)?
+    block.put_string(at + PARAMETERS_IMAGE_PATH, image_path)
+    block.put_string(at + PARAMETERS_TITLE, image_path)
+    block.put_string(at + PARAMETERS_COMMAND_LINE, block.take_text(command_line)?)
+    block.put_string(at + PARAMETERS_DIRECTORY, block.take_text(DIRECTORY)?)
+    block.put_string(at + PARAMETERS_DESKTOP, block.take_text(DESKTOP)?)
+    let environment: WideText = block.take_text(ENVIRONMENT)?
+    block.put_u64(at + PARAMETERS_ENVIRONMENT, environment.address)
+    block.put_u64(at + PARAMETERS_ENVIRONMENT_SIZE, (environment.bytes + 2) as u64)
+    block.put_u32(at + PARAMETERS_MAXIMUM, (block.used - at) as u32)
+    block.put_u32(at + PARAMETERS_LENGTH, (block.used - at) as u32)
+    block.put_u32(at + PARAMETERS_FLAGS, FLAG_NORMALIZED)
+    Some(block.address_of(at))
+
+# The loader's entry for `module`, in no list yet: its offset.
+fn write_entry(block: @&Block, module: @Loaded) -> Option<i64>
+    let at: i64 = block.take(ENTRY_LEN)?
+    block.put_u64(at + ENTRY_BASE, module.image.base)
+    match module.image.entry()
+        Some(address) => block.put_u64(at + ENTRY_POINT, address)
+        None => pass
+    block.put_u32(at + ENTRY_SIZE, module.image.pe.size as u32)
+    block.put_string(at + ENTRY_FULL_NAME, block.take_text(module.path)?)
+    block.put_string(at + ENTRY_BASE_NAME, block.take_text(module.name())?)
+    block.put_u16(at + ENTRY_LOAD_COUNT, LOAD_COUNT_PINNED)
+    block.link([at + ENTRY_HASH_LINKS])
+    Some(at)
+
+# The loader's lists of `program` and `ntdll`, in `block`: where they are. The
+# program is not in the list of DLLs to initialize.
+fn write_loader(block: @&Block, program: @Loaded, ntdll: @Loaded) -> Option<u64>
+    let at: i64 = block.take(LOADER_LEN)?
+    let first: i64 = write_entry(block, program)?
+    let second: i64 = write_entry(block, ntdll)?
+    block.put_u32(at + LOADER_LENGTH, LOADER_LEN as u32)
+    block.put_u32(at + LOADER_INITIALIZED, 1)
+    block.link([at + LOADER_LOAD_ORDER, first + ENTRY_LOAD_ORDER, second + ENTRY_LOAD_ORDER])
+    block.link([at + LOADER_MEMORY_ORDER, first + ENTRY_MEMORY_ORDER, second + ENTRY_MEMORY_ORDER])
+    block.link([at + LOADER_INIT_ORDER, second + ENTRY_INIT_ORDER])
+    Some(block.address_of(at))
+
+# Fill `peb`, a zeroed page the program sees at PEB_ADDRESS, and `block` with
+# what it points at. None when the block is too small for the paths and the
+# command line.
+pub fn write_process(
+    peb: [u8], block: @&Block, program: @Loaded, ntdll: @Loaded, command_line: StrView
+) -> Option<()>
+    let parameters: u64 = write_parameters(block, program, command_line)?
+    let loader: u64 = write_loader(block, program, ntdll)?
+    endian_write_u64_le(peb, PEB_IMAGE_BASE, program.image.base)
+    endian_write_u64_le(peb, PEB_LOADER, loader)
+    endian_write_u64_le(peb, PEB_PARAMETERS, parameters)
+    endian_write_u32_le(peb, PEB_PROCESSORS, 1)
+    endian_write_u64_le(peb, PEB_AFFINITY, 1)
+    endian_write_u64_le(peb, PEB_SECTION_TIMEOUT, SECTION_TIMEOUT as u64)
+    endian_write_u64_le(peb, PEB_HEAP_RESERVE, HEAP_RESERVE)
+    endian_write_u64_le(peb, PEB_HEAP_COMMIT, HEAP_COMMIT)
+    endian_write_u64_le(peb, PEB_HEAP_DECOMMIT_TOTAL, HEAP_DECOMMIT_TOTAL)
+    endian_write_u64_le(peb, PEB_HEAP_DECOMMIT_BLOCK, HEAP_DECOMMIT_BLOCK)
+    endian_write_u32_le(peb, PEB_MAXIMUM_HEAPS, ((peb.len - PEB_LEN) / 8) as u32)
+    endian_write_u64_le(peb, PEB_HEAPS, PEB_ADDRESS + (PEB_LEN as u64))
+    endian_write_u32_le(peb, PEB_OS_MAJOR, MAJOR)
+    endian_write_u32_le(peb, PEB_OS_MINOR, MINOR)
+    endian_write_u32_le(peb, PEB_OS_BUILD, BUILD as u32)
+    endian_write_u32_le(peb, PEB_OS_PLATFORM, PLATFORM_NT)
+    let subsystem: Subsystem = program.image.pe.subsystem()
+    endian_write_u32_le(peb, PEB_SUBSYSTEM, subsystem.kind as u32)
+    endian_write_u32_le(peb, PEB_SUBSYSTEM_MAJOR, subsystem.major as u32)
+    endian_write_u32_le(peb, PEB_SUBSYSTEM_MINOR, subsystem.minor as u32)
+    endian_write_u32_le(peb, PEB_SESSION, 1)
+    Some(())
+
+# Fill `teb`, TEB_BYTES of zero that the program sees at `thread.teb`.
+pub fn write_teb(teb: [u8], thread: @Thread)
+    let block: Block = Block.new(teb, thread.teb)
+    block.put_u64(TEB_STACK_BASE, thread.stack_base)
+    block.put_u64(TEB_STACK_LIMIT, thread.stack_limit)
+    block.put_u64(TEB_DEALLOCATION_STACK, thread.stack_limit)
+    block.put_u64(TEB_SELF, thread.teb)
+    block.put_u64(TEB_PEB, PEB_ADDRESS)
+    block.put_u64(TEB_PROCESS_ID, thread.process_id)
+    block.put_u64(TEB_THREAD_ID, thread.thread_id)
+    block.put_u64(TEB_REAL_PROCESS_ID, thread.process_id)
+    block.put_u64(TEB_REAL_THREAD_ID, thread.thread_id)
+    block.put_u64(TEB_CONTEXT_STACK_POINTER, block.address_of(TEB_CONTEXT_STACK))
+    block.link([TEB_CONTEXT_FRAMES])
+    block.put_u16(TEB_STATIC_STRING_MAXIMUM, TEB_STATIC_BUFFER_LEN)
+    block.put_u64(TEB_STATIC_STRING_BUFFER, block.address_of(TEB_STATIC_BUFFER))

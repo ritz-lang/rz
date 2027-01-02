@@ -1,31 +1,235 @@
 # ntk: the Windows personality's guest kernel. It runs at guest ring 0 on
 # the state libvm.boot leaves: long mode, the boot tables, no IDT.
 
+import ritzlib.fmt.digits { fmt_u64_hex_into }
+import ritzlib.fmt.fill { Fill, fill_into }
+import ritzlib.harland.abi { ClockId }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_bytes }
 import ritzlib.strview { StrView }
 
-import libvm.machine { EXIT_GPA, EXIT_MAGIC }
+import libvm.machine {
+    EXIT_GPA, EXIT_MAGIC, MAIL_GPA, MAIL_LEN, PAGE, PC_TSS, PERCPU_GPA, PT_GPA, PT_PAGES, STOP_GPA,
+    TSS_BYTES
+}
+import libvm.memory { memory_end }
+import libvm.pt { Tables, tables_at }
+import libvm.stop { StopCause }
+import libvm.stub { Mail, mail_read }
 
-import ntk.hypercall { HOST_STDOUT, HostFile }
+import lib.launch { Launch }
+import lib.nt_calls { NtCall }
+
+import ntk.calls { Call, Refused, Status, refuse }
+import ntk.frame { Frame }
+import ntk.frames { Frames }
+import ntk.hypercall { HOST_STDERR, HostFile, arm_timer, host_clock }
+import ntk.image { Image, Memory }
+import ntk.layout { DIRECT_MAP, FIRST_FRAME }
+import ntk.modules { Module, Modules }
 import ntk.output { put_all }
+import ntk.pe { Pe }
 import ntk.platform { halt }
+import ntk.shared_data { SharedData }
+import ntk.space { UserSpace, map_kernel }
+import ntk.start { StartError, Started, start }
+import ntk.traps {
+    VECTOR_INVALID_OPCODE, VECTOR_PAGE_FAULT, VECTOR_PROTECTION, VECTOR_TIMER, arm_cpu,
+    enter_frame, fault_address, load_tables
+}
 
 const BANNER: StrView = "ntk: running at guest ring 0\n"
 
-const EXIT_OK: u64 = 0
 const EXIT_NO_CONSOLE: u64 = 74         # EX_IOERR: the host did not take the banner
+const EXIT_NOT_STARTED: u64 = 126       # as a shell says of a program it cannot run
 
-# End the guest with `code` as wx's exit code.
+# How often the clocks a program reads are brought up to date, in cycles of
+# the time stamp counter: within Windows' own 15.6 ms from 2 GHz up.
+const TICK_CYCLES: u64 = 30_000_000
+
+const TASK_STATE: i64 = (PERCPU_GPA + PC_TSS) as i64     # vCPU 0's
+
+const LINE_LEN: i64 = 512
+const HEX_LEN: i64 = 16
+const MAX_MODULES: i64 = 2              # the program and ntdll.dll
+
+# NtTerminateProcess' first argument: 0 ends the other threads alone, and -1
+# is the calling process.
+const OTHER_THREADS: u64 = 0
+const THIS_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# What a syscall or a tick needs. The first of them runs over ntk_main's stack.
+var g_space: UserSpace
+var g_shared: SharedData
+var g_refused: Refused
+
+fn say(text: StrView)
+    var console = HostFile { fd: HOST_STDERR }
+    match put_all(@&console, text)
+        Ok(_) => pass
+        Err(_) => pass                  # the program runs on without the line
+
+# End the guest with `code`, at most 255, as wx's exit code.
 fn end_guest(code: u64)
     volatile_store((EXIT_GPA + 8) as *u64, code)
     volatile_store(EXIT_GPA as *u64, EXIT_MAGIC)
     halt()
 
+# End the process with the exit status `status`. wx exits with its low byte,
+# or with 1 when that alone would read as success.
+fn end_process(status: u32)
+    let code: u64 = (status & 0xFF) as u64
+    end_guest(if status != 0 and code == 0 then 1 else code)
+
+# Bring the time in KUSER_SHARED_DATA up to the host's. It stands still while
+# the host refuses.
+fn show_time()
+    match host_clock(ClockId.Monotonic)
+        Some(since_boot) =>
+            match host_clock(ClockId.Realtime)
+                Some(since_1970) => g_shared.set_time(since_boot, since_1970)
+                None => pass
+        None => pass
+
+fn start_tick()
+    if not arm_timer(VECTOR_TIMER as u8, TICK_CYCLES)
+        say("ntk: the host refuses a timer; the program's clocks stand still\n")
+
+fn terminate_process(frame: @Frame) -> Option<Status>
+    let handle: u64 = frame.argument(@&g_space, 0)?
+    let status: u32 = frame.argument(@&g_space, 1)? as u32
+    if handle == OTHER_THREADS
+        return Some(Status.Success)
+    if handle != THIS_PROCESS
+        return Some(Status.InvalidHandle)
+    end_process(status)
+    Some(Status.Success)
+
+fn refuse_call(number: u32) -> Status
+    var console = HostFile { fd: HOST_STDERR }
+    refuse(@&console, @&g_refused, number)
+
+# What call `number` returns, or None when its arguments are on a stack the
+# program may not read.
+fn serve(frame: @Frame, number: u32) -> Option<Status>
+    match Call.of(number)
+        Nt(call) =>
+            match call
+                NtTerminateProcess => terminate_process(frame)
+                _ => Some(refuse_call(number))
+        Win32k | Nameless => Some(refuse_call(number))
+
+# A program's `syscall`, from traps.ritz. Its number is eax.
+pub fn on_syscall(frame: @&Frame)
+    let number: u32 = frame.rax as u32
+    let status: Status = match serve(frame, number)
+        Some(answer) => answer
+        None => Status.AccessViolation
+    frame.rax = (status as u32) as u64
+
+# Say what stopped the program, and end it as Windows ends one whose
+# exception nobody handles.
+fn end_faulted(frame: @Frame)
+    var buffer: [LINE_LEN]u8 = [0; LINE_LEN]
+    var line: Fill = fill_into(@buffer)
+    var digits: [HEX_LEN]u8 = [0; HEX_LEN]
+    let at: StrView = fmt_u64_hex_into(@digits, frame.rip)
+    format_into(@&line, "ntk: the program stopped on exception {frame.vector} at 0x{at}")
+    if frame.vector == VECTOR_PAGE_FAULT
+        var more: [HEX_LEN]u8 = [0; HEX_LEN]
+        let address: StrView = fmt_u64_hex_into(@more, fault_address())
+        format_into(@&line, ", on address 0x{address}")
+    format_into(@&line, "\n")
+    say(line.view())
+    end_process(Status.AccessViolation as u32)
+
+# Leave the host the reason ntk itself cannot go on, and stop.
+fn stop_kernel(frame: @Frame)
+    let cause: StopCause = match frame.vector
+        VECTOR_PAGE_FAULT => StopCause.KernelFault
+        VECTOR_PROTECTION => StopCause.KernelGp
+        VECTOR_INVALID_OPCODE => StopCause.KernelUd
+        _ => StopCause.KernelTrap
+    volatile_store((STOP_GPA + 8) as *u64, frame.rip)
+    volatile_store(STOP_GPA as *u64, cause as u64)
+    halt()
+
+# An interrupt or a fault, from traps.ritz.
+pub fn on_trap(frame: @&Frame)
+    if not frame.is_user()
+        stop_kernel(frame)
+    if frame.vector == VECTOR_TIMER
+        show_time()
+        start_tick()
+        return
+    end_faulted(frame)
+
+fn no_module() -> Module
+    Module { name: "", image: Image { pe: Pe { size: 0 }, base: 0, memory: Memory { bytes: "" } } }
+
+# The `len` bytes at ntk's own `address`. ntk makes two such views: the mail's
+# page, which the boot tables map, and then all of guest memory, which
+# map_memory has just mapped. Everything else is a checked slice of that one.
+fn view_of(address: u64, len: i64) -> [u8]
+    span_from_bytes(address as *u8, len)
+
+# What the host left at MAIL_GPA. libvm wrote it, and the kernel trusts its
+# host.
+fn read_mail() -> Mail
+    match mail_read(view_of(MAIL_GPA, MAIL_LEN))
+        Ok(mail) => mail
+        Err(_) => unreachable("MAIL_LEN holds the mail")
+
+# Map guest memory, of which the last byte is below `ram_end`, for ntk.
+fn map_memory(mail: @Mail, ram_end: u64) -> bool
+    var boot: Tables = tables_at(PT_GPA, PT_GPA, PT_PAGES, mail.pt_next as i64)
+    match map_kernel(@&boot, ram_end)
+        Ok(_) => true
+        Err(_) => false
+
+# Start the program the host names and run it. An Err leaves the boot tables
+# loaded.
+fn run_program() -> Result<(), StartError>
+    let mail: Mail = read_mail()
+    let ram_end: u64 = memory_end(mail.guest_bytes)
+    if not map_memory(@mail, ram_end)
+        return Err(StartError.NoMemory)
+    let memory: [u8] = view_of(DIRECT_MAP, ram_end as i64)
+    let block: [u8] = memory[(mail.elf_gpa as i64)..((mail.elf_gpa + mail.elf_len) as i64)]
+    let launch: Launch = match Launch.read(block)
+        Some(found) => found
+        None => unreachable("wx writes a launch before it boots ntk")
+    let frames = Frames { next: FIRST_FRAME, end: ram_end, memory: memory }
+    g_space = match UserSpace.new(frames, ram_end)
+        Some(made) => made
+        None => return Err(StartError.NoMemory)
+    var storage: [MAX_MODULES]Module = [no_module(); MAX_MODULES]
+    var modules: Modules = Modules.new(@storage)
+    let started: Started = start(@&g_space, @&modules, @launch)?
+    g_shared = SharedData.new(started.shared_page, (ram_end / PAGE) as u32)
+    load_tables(g_space.root())
+    arm_cpu(memory[TASK_STATE..(TASK_STATE + TSS_BYTES as i64)], started.teb)
+    show_time()
+    start_tick()
+    enter_frame(started.frame)
+    Ok(())
+
 pub fn ntk_main()
-    var console = HostFile { fd: HOST_STDOUT }
+    var console = HostFile { fd: HOST_STDERR }
     match put_all(@&console, BANNER)
-        Ok(_) => end_guest(EXIT_OK)
+        Ok(_) => pass
         Err(_) => end_guest(EXIT_NO_CONSOLE)
+    match run_program()
+        Ok(_) => unreachable("a program's thread does not return here")
+        Err(e) =>
+            var buffer: [LINE_LEN]u8 = [0; LINE_LEN]
+            var line: Fill = fill_into(@buffer)
+            format_into(@&line, "ntk: ")
+            e.describe(@&line)
+            say(line.view())
+            say("\n")
+            end_guest(EXIT_NOT_STARTED)
 
 # vCPU 0 enters here with no stack. Its stack ends 16 bytes below
 # libvm.machine's KSTACK_END, 16-byte aligned before the call.

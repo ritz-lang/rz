@@ -11,7 +11,9 @@ lowers it and passes (lower the pin when you do).  A new raw call fails.
 
 A commit that newly exempts a ritzlib fn makes its existing callers count
 for the first time: that commit raises the pins it moves, naming the API
-in its message.  That is the only reason to raise one.
+in its message.  One other case raises a pin: a new kernel's single
+function that turns an address into a slice, from 0 to 1, named beside the
+pin.  Nothing else does.
 
 The second pin (#4673) is the count of `c"..."` literals per project
 (`standard_report.py --c-literals`).  STANDARD.md S-TEXT-1: a NUL-terminated
@@ -128,6 +130,10 @@ PINS = {
     # the response ring is full; sleep(Duration) is time's API, exempt only
     # for being a free fn.
     "zeus": 1,
+    # wx: span_from_bytes x1, ntk/ntk.ritz's view_of. ntk is a guest kernel,
+    # and view_of is its one place where an address becomes a [u8]: the mail's
+    # page and the direct map. Everything else slices those.
+    "wx": 1,
 }
 
 

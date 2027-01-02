@@ -1,0 +1,141 @@
+# space: one process's page tables, and the memory behind them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import libvm.machine { KSTACK_END, PAGE, WINDOW_GPA }
+import libvm.pt { LEAF_USER, MapError, PTE_ADDR, PTE_NX, PTE_P, Tables, tables_new }
+
+import ntk.frames { Frames, Run }
+import ntk.layout { DIRECT_MAP, MOVED_IMAGES, USER_END, USER_START }
+import ntk.loader { AddressSpace, Room }
+import ntk.pe { Protection }
+
+const PAGE_BYTES: i64 = PAGE as i64
+const IMAGE_ALIGNMENT: u64 = 0x1_0000
+const WORD_BYTES: i64 = 8
+
+# Enough for the kernel's map and a gibibyte of images.
+const TABLE_PAGES: i64 = 544
+
+const LEAF_WRITABLE: u64 = 2
+const LEAF_USER_BIT: u64 = 4
+
+# Map what ntk runs on into `tables`: the fixed layout at its own addresses,
+# and guest memory up to `ram_end`, whole large pages, at DIRECT_MAP.
+pub fn map_kernel(tables: @&Tables, ram_end: u64) -> Result<(), MapError>
+    tables.map_span(WINDOW_GPA, KSTACK_END - WINDOW_GPA, false)?
+    tables.map_large(DIRECT_MAP, 0, ram_end)
+
+# The leaf of a user page at `gpa` that allows `protection`.
+fn user_leaf(gpa: u64, protection: Protection) -> u64
+    let read_write: u64 = gpa | LEAF_USER
+    match protection
+        NoAccess => read_write & ~LEAF_USER_BIT
+        Read => read_write & ~LEAF_WRITABLE
+        ReadWrite => read_write
+        Execute => read_write & ~(LEAF_WRITABLE | PTE_NX)
+        ExecuteWrite => read_write & ~PTE_NX
+
+# One process's addresses.
+pub struct UserSpace
+    tables: Tables
+    frames: Frames
+    moved: u64                  # where the next image that must move is tried
+
+impl UserSpace
+    # An address space with only ntk in it, over `frames`, its tables among
+    # them. None when they cannot hold it.
+    pub fn new(memory: Frames, ram_end: u64) -> Option<UserSpace>
+        var frames: Frames = memory
+        let pool: Run = frames.take(TABLE_PAGES * PAGE_BYTES)?
+        var tables: Tables = tables_new(pool.bytes.ptr as u64, pool.gpa, TABLE_PAGES)
+        match map_kernel(@&tables, ram_end)
+            Ok(_) => pass
+            Err(_) => return None
+        Some(UserSpace { tables: tables, frames: frames, moved: MOVED_IMAGES })
+
+    # The guest-physical address CR3 takes.
+    pub fn root(self: @UserSpace) -> u64
+        self.tables.phys
+
+    # True when ring 3 could have `size` bytes at `base`, and nothing is there.
+    fn is_free(self: @&UserSpace, base: u64, size: i64) -> bool
+        if base < USER_START or base >= USER_END or (size as u64) > USER_END - base
+            return false
+        var off: u64 = 0
+        while off < (size as u64)
+            if self.tables.leaf(base + off) != 0
+                return false
+            off += PAGE
+        true
+
+    fn unmap(self: @&UserSpace, base: u64, size: i64)
+        var off: u64 = 0
+        while off < (size as u64)
+            # A page that was never mapped has no leaf to clear.
+            let _cleared: bool = self.tables.set_leaf(base + off, 0)
+            off += PAGE
+
+    # Zeroed memory for `size` bytes at `base`, a page's address, as ntk
+    # writes it. None, with nothing mapped, when the place is taken or there
+    # is no memory.
+    pub fn map(
+        self: @&UserSpace, base: u64, size: i64, protection: Protection
+    ) -> Option<[u8]>
+        if size <= 0 or (base & (PAGE - 1)) != 0 or not self.is_free(base, size)
+            return None
+        let run: Run = self.frames.take(size)?
+        var off: u64 = 0
+        while off < (run.bytes.len as u64)
+            match self.tables.map4k(base + off, run.gpa + off, true)
+                Ok(_) => pass
+                Err(_) =>
+                    self.unmap(base, off as i64)
+                    self.frames.give_back(run)
+                    return None
+            off += PAGE
+        if not self.protect(base, size, protection)
+            unreachable("the pages were just mapped")
+        Some(run.bytes)
+
+    # The 64-bit word ring 3 reads at `address`, or None when it may not read
+    # all of it.
+    pub fn read_u64(self: @&UserSpace, address: u64) -> Option<u64>
+        if address >= USER_END
+            return None
+        var word: u64 = 0
+        for i in 0..WORD_BYTES
+            let gpa: u64 = self.tables.translate_user(address + (i as u64), 1)?
+            if gpa >= self.frames.memory.len as u64
+                return None
+            word = word | ((self.frames.memory[gpa as i64] as u64) << ((i * 8) as u64))
+        Some(word)
+
+impl AddressSpace for UserSpace
+    fn reserve(self: @&UserSpace, want: u64, size: i64) -> Option<Room>
+        match self.map(want, size, Protection.ReadWrite)
+            Some(bytes) => return Some(Room { base: want, bytes: bytes[0..size] })
+            None => pass
+        let base: u64 = self.moved
+        let bytes: [u8] = self.map(base, size, Protection.ReadWrite)?
+        self.moved = (base + (size as u64) + IMAGE_ALIGNMENT - 1) & ~(IMAGE_ALIGNMENT - 1)
+        Some(Room { base: base, bytes: bytes[0..size] })
+
+    fn release(self: @&UserSpace, room: Room)
+        self.unmap(room.base, room.bytes.len)
+        self.frames.give_back(Run {
+            gpa: (room.bytes.ptr as u64) - (self.frames.memory.ptr as u64), bytes: room.bytes
+        })
+
+    fn protect(self: @&UserSpace, base: u64, size: i64, protection: Protection) -> bool
+        var off: u64 = 0
+        while off < (size as u64)
+            let leaf: u64 = self.tables.leaf(base + off)
+            if (leaf & PTE_P) == 0
+                return false
+            let entry: u64 = user_leaf(leaf & PTE_ADDR, protection)
+            if not self.tables.set_leaf(base + off, entry)
+                return false
+            off += PAGE
+        true

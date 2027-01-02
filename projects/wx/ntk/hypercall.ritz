@@ -1,13 +1,21 @@
 # hypercall: ntk's calls to its host. A hypercall is a native syscall of the
 # wx process that owns the VM, bounded by that process's capabilities.
 
-import ritzlib.harland.abi { Syscall }
+import ritzlib.harland.abi { ClockId, Syscall, Timespec }
+import ritzlib.harland.stat { Stat }
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
+import ntk.layout { guest_physical }
 import ntk.output { Output }
 
-pub const HOST_STDOUT: i64 = 1
+# The longest buffer the host takes in one call (HYPER_BYTES_MAX in
+# harland/kernel/src/vm/svm.ritz).
+const CALL_BYTES: i64 = 262144
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+
 pub const HOST_STDERR: i64 = 2
 
 # Make native call `nr`: its result, a negative errno when it failed. An
@@ -36,13 +44,62 @@ fn hypercall(nr: i64, a1: i64, a2: i64, a3: i64) -> i64
         popq %rbx
         retq
 
+# Where the host finds ntk's own `address`: it takes guest-physical ones.
+fn for_host(address: u64) -> i64
+    guest_physical(address) as i64
+
+# Why the host refused a call. ritzlib's Errno needs an OS under it.
+pub struct HostError
+    errno: i64                  # Linux's number for it, above 0
+
+# A native call's `result`, or why it failed.
+fn checked(result: i64) -> Result<i64, HostError>
+    if result < 0 then Err(HostError { errno: 0 -% result }) else Ok(result)
+
 # An open file of the wx process, by its descriptor there.
 pub struct HostFile
     fd: i64
 
+impl HostFile
+    # Open `path` to read it. The caller closes it.
+    pub fn open(path: StrView) -> Result<HostFile, HostError>
+        let opened: i64 = hypercall(Syscall.Open as i64, for_host(path.ptr as u64), path.len, 0)
+        Ok(HostFile { fd: checked(opened)? })
+
+    # Its length in bytes.
+    pub fn len(self: @HostFile) -> Result<u64, HostError>
+        var stat = Stat { size: 0 }
+        checked(hypercall(Syscall.Fstat as i64, self.fd, for_host(@stat as u64), 0))?
+        Ok(volatile_load(@stat.size))
+
+    # Read from where the last read ended to the start of `into`: how many
+    # bytes, 0 at the end of the file. One read may fill only part of it.
+    pub fn read(self: @HostFile, into: [u8]) -> Result<i64, HostError>
+        let part: [u8] = into.slice(0, CALL_BYTES)
+        checked(hypercall(Syscall.Read as i64, self.fd, for_host(part.ptr as u64), part.len))
+
+    pub fn close(self: HostFile)
+        let _closed: i64 = hypercall(Syscall.Close as i64, self.fd, 0, 0)
+
 impl Output for HostFile
-    # The host reads `text` by guest-physical address, which is its address
-    # here: ntk's image and stacks are identity-mapped.
     fn take(self: @&HostFile, text: StrView) -> Option<i64>
-        let wrote: i64 = hypercall(Syscall.Write as i64, self.fd, text.ptr as i64, text.len)
+        let wrote: i64 = hypercall(
+            Syscall.Write as i64, self.fd, for_host(text.ptr as u64), text.len
+        )
         if wrote < 0 then None else Some(wrote)
+
+# The host's `clock` in nanoseconds, or None when it refuses or the time is
+# before the clock's start.
+pub fn host_clock(clock: ClockId) -> Option<u64>
+    var time = Timespec { tv_sec: 0, tv_nsec: 0 }
+    if hypercall(Syscall.ClockGettime as i64, clock as i64, for_host(@time as u64), 0) < 0
+        return None
+    let seconds: i64 = volatile_load(@time.tv_sec)
+    if seconds < 0
+        return None
+    Some((seconds as u64) * NS_PER_SECOND + (volatile_load(@time.tv_nsec) as u64))
+
+# Raise `vector` in ring 3 once, `cycles` of the time stamp counter from now.
+# False when the host refuses.
+pub fn arm_timer(vector: u8, cycles: u64) -> bool
+    hypercall(Syscall.VmTimer as i64, vector as i64, cycles as i64, 0) >= 0

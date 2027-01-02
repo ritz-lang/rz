@@ -134,17 +134,43 @@ impl Tables
     # Identity-map `[start, start + bytes)` for the supervisor in 2 MiB
     # pages. Err(Align) when either is not a multiple of 2 MiB.
     pub fn map_large_span(self: @&Tables, start: u64, bytes: u64) -> Result<(), MapError>
-        if (start & (LARGE_PAGE - 1)) != 0 or (bytes & (LARGE_PAGE - 1)) != 0
+        self.map_large(start, start, bytes)
+
+    # Map `bytes` at `va` to guest-physical `gpa` for the supervisor in 2 MiB
+    # pages. Err(Align) when one of the three is not a multiple of 2 MiB.
+    # Err(Overflow) when either range wraps.
+    pub fn map_large(self: @&Tables, va: u64, gpa: u64, bytes: u64) -> Result<(), MapError>
+        if ((va | gpa | bytes) & (LARGE_PAGE - 1)) != 0
             return Err(MapError.Align)
-        if bytes > 0 and start > U64_MAX - bytes
+        if bytes > 0 and (va > U64_MAX - bytes or gpa > U64_MAX - bytes)
             return Err(MapError.Overflow)
-        var p: u64 = start
-        while p < start + bytes
-            let pdpt: i64 = self.ensure(0, ((p >> 39) & 511) as i64)?
-            let pd: i64 = self.ensure(pdpt, ((p >> 30) & 511) as i64)?
-            self.set_word(pd, ((p >> 21) & 511) as i64, p | LEAF_SUP | PTE_PS)
-            p += LARGE_PAGE
+        var off: u64 = 0
+        while off < bytes
+            let at: u64 = va + off
+            let pdpt: i64 = self.ensure(0, ((at >> 39) & 511) as i64)?
+            let pd: i64 = self.ensure(pdpt, ((at >> 30) & 511) as i64)?
+            self.set_word(pd, ((at >> 21) & 511) as i64, (gpa + off) | LEAF_SUP | PTE_PS)
+            off += LARGE_PAGE
         Ok(())
+
+    # Replace the 4 KiB leaf of `va` with `entry`; 0 unmaps it. False, with
+    # nothing written, when no leaf is there. The caller flushes the TLB of a
+    # vCPU that may have used the old one.
+    pub fn set_leaf(self: @&Tables, va: u64, entry: u64) -> bool
+        let shifts: [3]i64 = [39, 30, 21]
+        var page: i64 = 0
+        for shift in shifts
+            let above: u64 = self.word(page, ((va >> (shift as u64)) & 511) as i64)
+            if (above & PTE_P) == 0 or (above & PTE_PS) != 0
+                return false
+            page = self.page_index(above & PTE_ADDR)
+            if page < 0
+                return false
+        let slot: i64 = ((va >> 12) & 511) as i64
+        if (self.word(page, slot) & PTE_P) == 0
+            return false
+        self.set_word(page, slot, entry)
+        true
 
     # The leaf entry for `va`, or 0 when a level is absent. Inside a 2 MiB
     # page it is the 4 KiB leaf that page would hold.

@@ -1,0 +1,69 @@
+# frame: a system call's arguments, and the layout traps.ritz's entries push.
+import ritzlib.option { Option }
+import ritzlib.endian { endian_write_u64_le }
+
+import ntk.frame { Frame }
+import ntk.pe { Protection }
+import ntk.space { UserSpace }
+
+import test.support.guest { FakeGuest, fake_guest, space_in }
+
+const STACK: u64 = 0x7FE0_0000
+const PAGE_BYTES: u64 = 4096
+
+[[test]]
+fn test_arguments_are_in_r10_rdx_r8_r9_and_then_the_stack() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    var frame: Frame = Frame.entering(0x1000, STACK + 0x100, 0, 0)
+    frame.r10 = 10
+    frame.rdx = 11
+    frame.r8 = 12
+    frame.r9 = 13
+    match space.map(STACK, 1, Protection.ReadWrite)
+        Some(bytes) =>
+            # [rsp] is the return address, and four words of home space follow.
+            endian_write_u64_le(bytes, 0x100 + 0x28, 14)
+            endian_write_u64_le(bytes, 0x100 + 0x30, 15)
+        None =>
+            assert false, "the stack maps"
+    for i in 0..6
+        assert frame.argument(@&space, i).unwrap_or(0) == (10 + i) as u64, "in order"
+    0
+
+[[test]]
+fn test_a_stack_ring_3_cannot_read_has_no_arguments() -> i32
+    let guest: FakeGuest = fake_guest()
+    var space: UserSpace = space_in(@guest)
+    var frame: Frame = Frame.entering(0x1000, STACK, 7, 8)
+    assert frame.argument(@&space, 4).is_none(), "no stack"
+    assert frame.argument(@&space, 1).unwrap_or(0) == 8, "a register still has one"
+    frame.rsp = 0xFFFF_FFFF_FFFF_FFF0
+    assert frame.argument(@&space, 4).is_none(), "an rsp that wraps"
+    0
+
+[[test]]
+fn test_a_new_thread_enters_ring_3_with_interrupts_on() -> i32
+    let frame: Frame = Frame.entering(0x1000, STACK, 7, 8)
+    assert frame.is_user(), "ring 3"
+    assert frame.cs == 0x33, "its code segment"
+    assert frame.ss == 0x2B, "its stack segment"
+    assert frame.rflags == 0x202, "interrupts on"
+    assert frame.rcx == 7, "the first argument"
+    assert frame.rdx == 8, "the second"
+    assert frame.simd[0] == 0x7F, "the x87 control word"
+    assert frame.simd[1] == 0x02, "its high byte"
+    assert frame.simd[24] == 0x80, "MXCSR"
+    assert frame.simd[25] == 0x1F, "its second byte"
+    0
+
+[[test]]
+fn test_a_frame_is_laid_out_as_the_entries_push_it() -> i32
+    let frame: Frame = Frame.entering(0, 0, 0, 0)
+    let start: u64 = @frame as u64
+    assert (@frame.r15 as u64) - start == 512, "the last push, above the FXSAVE image"
+    assert (@frame.rax as u64) - start == 512 + 14 * 8, "the first push"
+    assert (@frame.vector as u64) - start == 512 + 15 * 8, "the entry's two words"
+    assert (@frame.rip as u64) - start == 512 + 17 * 8, "the processor's five"
+    assert sizeof(Frame) == 512 + 22 * 8, "and no more"
+    0
