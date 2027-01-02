@@ -261,8 +261,9 @@ fingerprint and says that every package this key signs will be trusted on
 this machine (SUPERVISOR.md S-D6, #6029, decided local keys go through the
 prompt). A DEV root is refused. `update untrust <fingerprint>`, asked the same
 way, removes it; `rz key show` prints the fingerprint. What the key's packages
-installed stays and still runs, since the signature was checked when they were
-installed: uninstall them to remove it. A service of `svc install`, whose
+installed stays and still runs, services too, since the signature was checked
+when they were installed: the prompt lists those packages (as many as it has
+room for, and how many more), and uninstalling them removes it. A service of `svc install`, whose
 signature is checked at each start, no longer starts; that does not count
 against the new system's trial boot (SUPERVISOR.md 9.3).
 
@@ -277,6 +278,10 @@ against the new system's trial boot (SUPERVISOR.md 9.3).
 | an image that follows `main` | the same, plus the repository root |
 | a developer image (`make shell`, `make prism`, IB1's builder image) | the same, plus the dev root in `/etc/keys/dev/` (a DEV chain allowed) |
 | any machine, later | plus each local root added with `update trust` |
+
+The repository root's record is `/etc/keys/root/repository-root.pub`, the name
+it has in `projects/indium/keys/`. That name is how a prompt tells "main
+channel" from "Indium release", which is any other root there.
 
 A local root can sign any package name, `authd` included: that is what
 trusting it means, and why adding one is a prompt. A machine that never
@@ -470,7 +475,9 @@ the channel's (a local build) is **held**: `update apply` skips it and
 `update list` says so. `sudo update install steven` returns it to the
 channel's build; that is a downgrade by sequence when the local build was
 newer, so the prompt says so. Without this, the next `apply` would undo
-Aaron's own steven.
+Aaron's own steven. The installed record names the root each package was
+installed under, and `Installed.takes_update`
+(`harland/svc/src/pkg_installed.ritz`) decides it.
 
 ### 5.3 From a local build: replacing `/bin/steven`
 
@@ -557,8 +564,8 @@ included, is assembled from packages at image-assembly time**, on the host:
 2. The assembler takes those sets' `.rzpkg` files, from a local `rz
    package` run or from a channel, verifies each against the image's own
    roots, writes their files into the tree `root_pool.py` packs, and writes
-   `/etc/packages/installed.toml` (every package, its sequence and files,
-   the cert sequence per root) and `/etc/packages/repo.toml` (the base URL
+   `/etc/packages/installed.toml` (every package, its sequence, root key and
+   files, the cert sequence per root) and `/etc/packages/repo.toml` (the base URL
    and channel).
 3. `/etc`, zoneinfo and the source layer are the image's own, as today.
 

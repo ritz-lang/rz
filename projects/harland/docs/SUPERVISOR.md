@@ -816,8 +816,12 @@ once, and a failure of any discards the clone. When none changes anything,
 nothing is staged.
 
 **The installed record** is `/etc/packages/installed.toml`: each package's
-name, version, sequence and files, and for each root key the highest cert
-sequence a package was installed under. It is in the system dataset, so it is always
+name, version, sequence, files and the root key it was installed under, and for
+each root key the highest cert sequence a package was installed under. The
+package's root key says who signed it: a release is installed already only when
+that is the same too, and an update from a channel leaves another signer's
+package alone ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.2,
+"Held"). It is in the system dataset, so it is always
 the record of what that dataset holds, and a rollback takes it back with the
 files. A record that can't be read refuses every package.
 
@@ -990,7 +994,9 @@ There is no root, so no user is an updater by default:
 2. prism-session, before it prompts, sends that line to `updated` on
    `updated.approve`, a name only it can reach. `updated` checks each package's
    signature and answers with the facts for the prompt: the packages, their
-   releases and signers, whether older software would return, each capability
+   releases and signers ("Indium release", "main channel", "development key",
+   or "local key" and the start of its root's fingerprint), whether older
+   software would return, each capability
    a manifest adds ("authd will also hold: connecting to net"), and by path
    every file with no record that is replaced and every other file changed
    under `/etc`, such as a login key or the app registry. The manifests

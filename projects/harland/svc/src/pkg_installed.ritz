@@ -5,6 +5,7 @@
 #     name = "authd"
 #     version = "0.4.0"
 #     sequence = 1742
+#     root = "<the root key it was installed under, 64 lowercase hex digits>"
 #     files = ["/bin/authd", "/etc/services/authd.toml"]
 #
 #     [[root]]
@@ -22,6 +23,9 @@
 # package's, so an old package could otherwise put back a file that a newer
 # one had replaced.
 #
+# A package's root key says who signed it, so that an update from a channel
+# leaves a local build alone.
+#
 # An uninstalled package keeps its entry, with no files: its sequence still
 # refuses an older release.
 #
@@ -38,7 +42,7 @@ import ritzlib.strview { StrView }
 import ritzlib.toml {
     TomlDocument, TomlEntry, TomlError, TomlValue, TomlWriteError, toml_parse, toml_write,
 }
-import pkg_chain { ReleaseCert }
+import pkg_chain { ReleaseCert, key_fingerprint, same_key }
 import pkg_index { PackageIndex, check_path, digest_from, is_package_name, toml_entry }
 
 pub const INSTALLED_PATH: StrView = "/etc/packages/installed.toml"
@@ -76,7 +80,13 @@ struct InstalledPackage
     name: String
     version: String
     sequence: i64
+    root_key: [32]u8            # of the root its release was signed under
     files: Vec<String>          # the paths of every file it ever installed
+
+impl InstalledPackage
+    # False once it was uninstalled: its entry stays, with no files.
+    fn is_installed(self: @InstalledPackage) -> bool
+        not self.files.is_empty()
 
 # A package whose files the record gave up.
 pub struct Uninstalled
@@ -115,7 +125,7 @@ pub fn parse_installed(text: StrView) -> Result<Installed, InstalledError>
 fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError>
     let tables: [TomlValue] = items_of(value, "package")?
     for i in 0..tables.len
-        if tables[i].table_len() != 4
+        if tables[i].table_len() != 5
             return Err(InstalledError.Malformed("package"))
         let name: StrView = text_field(@tables[i], "name")?
         if not is_package_name(name) or out.package(name).is_some()
@@ -124,6 +134,7 @@ fn read_packages(out: @&Installed, value: @TomlValue) -> Result<(), InstalledErr
             name: string_from(name),
             version: string_from(text_field(@tables[i], "version")?),
             sequence: sequence_field(@tables[i], "sequence")?,
+            root_key: key_field(@tables[i], "root")?,
             files: files_field(@tables[i])?,
         })
     if out.owners().len() != out.file_count()
@@ -150,9 +161,7 @@ fn read_floors(out: @&Installed, value: @TomlValue) -> Result<(), InstalledError
     for i in 0..tables.len
         if tables[i].table_len() != 2
             return Err(InstalledError.Malformed("root"))
-        let key: [32]u8 = match digest_from(text_field(@tables[i], "key")?)
-            Some(k) => k
-            None => return Err(InstalledError.Malformed("key"))
+        let key: [32]u8 = key_field(@tables[i], "key")?
         if out.floor_index(@key).is_some()
             return Err(InstalledError.Malformed("key"))
         let sequence: i64 = sequence_field(@tables[i], "cert_sequence")?
@@ -169,6 +178,11 @@ fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, InstalledError
         Some(text) => Ok(text)
         None => Err(InstalledError.Malformed(key))
 
+fn key_field(table: @TomlValue, key: StrView) -> Result<[32]u8, InstalledError>
+    match digest_from(text_field(table, key)?)
+        Some(found) => Ok(found)
+        None => Err(InstalledError.Malformed(key))
+
 fn sequence_field(table: @TomlValue, key: StrView) -> Result<i64, InstalledError>
     match table.get_field(key)
         Some(v) =>
@@ -183,6 +197,37 @@ impl Installed
         match self.package_index(name)
             Some(i) => Some(self.packages[i].sequence)
             None => None
+
+    # Whether the package `name` was last installed under the root `root_key`.
+    pub fn is_under(self: @Installed, name: StrView, root_key: @[32]u8) -> bool
+        match self.package_index(name)
+            Some(i) => same_key(@self.packages[i].root_key, root_key)
+            None => false
+
+    # Whether an update of every installed package takes release `sequence` of
+    # `name` from the channel whose root is `channel_root`: a newer one of a
+    # package that is installed and was signed under that root. Any other
+    # signer's, a local build's too, is held.
+    pub fn takes_update(
+        self: @Installed, name: StrView, sequence: i64, channel_root: @[32]u8,
+    ) -> bool
+        match self.package_index(name)
+            Some(i) =>
+                let there: @InstalledPackage = @self.packages[i]
+                if not there.is_installed() or sequence <= there.sequence
+                    return false
+                same_key(@there.root_key, channel_root)
+            None => false
+
+    # The names of the installed packages signed under the root with this
+    # `fingerprint`: views of this record.
+    pub fn packages_under(self: @Installed, fingerprint: StrView) -> Vec<StrView>
+        var names: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.packages.len()
+            let package: @InstalledPackage = @self.packages[i]
+            if package.is_installed() and key_fingerprint(@package.root_key).eq(fingerprint)
+                names.push(package.name.as_view())
+        names
 
     # Each package's recorded files below the directory `dir`, in the order
     # they were installed: views of this record.
@@ -265,11 +310,12 @@ impl Installed
             Some(i) =>
                 self.packages[i].version = index.version.clone()
                 self.packages[i].sequence = index.sequence
+                self.packages[i].root_key = cert.root_key
                 for j in 0..fresh.len()
                     self.packages[i].files.push(fresh[j].clone())
             None => self.packages.push(InstalledPackage {
                 name: index.name.clone(), version: index.version.clone(),
-                sequence: index.sequence, files: fresh,
+                sequence: index.sequence, root_key: cert.root_key, files: fresh,
             })
         Ok(())
 
@@ -277,7 +323,7 @@ impl Installed
     # Its entry stays, with its sequence. None when it has no files here.
     pub fn forget_files(self: @&Installed, name: StrView) -> Option<Uninstalled>
         let i: i64 = self.package_index(name)?
-        if self.packages[i].files.len() == 0
+        if not self.packages[i].is_installed()
             return None
         Some(Uninstalled {
             version: self.packages[i].version.clone(), sequence: self.packages[i].sequence,
@@ -293,6 +339,8 @@ impl Installed
             fields.push(toml_entry("name", TomlValue.Text(self.packages[i].name.clone())))
             fields.push(toml_entry("version", TomlValue.Text(self.packages[i].version.clone())))
             fields.push(toml_entry("sequence", TomlValue.Integer(self.packages[i].sequence)))
+            let root: String = hex_encode(@self.packages[i].root_key)
+            fields.push(toml_entry("root", TomlValue.Text(root)))
             var files: Vec<TomlValue> = vec_new<TomlValue>()
             for j in 0..self.packages[i].files.len()
                 files.push(TomlValue.Text(self.packages[i].files[j].clone()))
