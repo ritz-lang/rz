@@ -1,0 +1,387 @@
+# operator_call.ritz - `a + b` on a struct as the call it means (LANGUAGE_SPEC
+# §7.13)
+#
+# A struct opts into `+`, `-`, `*` and unary `-` with `impl Add`, `Sub`, `Mul`
+# and `Neg` (operator_trait.ritz).  The left operand picks the impl, both are
+# lent and the result is owned, so `a + b` is `a.add(@b)`.  Sema's walk rewrites
+# each one in place as it reaches the statement, with its locals in scope, and
+# every later check and the emitter read an ordinary method call.
+#
+# The call keeps the operator in Expr.op (operator_was): what it lends may be a
+# temporary, as its result is owned, and a discarded one has no effect.
+#
+# An operator that fits no impl stays as written, and struct_operand.ritz asks
+# operator_refused why.  The words are ritz0's (operator_rules.py).
+
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_empty }
+
+import ast
+import diag { diag_eprint_lent, diag_error_at }
+import operator_trait
+import sema
+import sema_type         # sema_expr_ty
+import source_name { type_source_name }
+import struct_index { si_built_in, si_new_expr }
+import types             # ty_is_float, ty_is_int
+import view_type         # vl_class, VL_VIEW
+import written_type      # struct_value, sema_expr_tref and the spellings
+
+# The operator the method call `e` was written as; None for any other.
+pub fn operator_was(e: *Expr) -> Option<OpKind>
+    if e.kind == ExprKind.Method and e.op != OpKind.Unset then Some(e.op) else None
+
+# True when `impl` is the struct `name`'s own, or its generic's.
+fn is_impl_of(ib: *ImplBlock, name: StrView) -> bool
+    if ib.type_params == null
+        return ib.type_name.eq(name)
+    let head: StrView = name.take(name.find_byte('$'))
+    head.len < name.len and ib.type_name.eq(head)
+
+fn implements(sm: @&Sema, name: StrView, trait_name: StrView) -> bool
+    var ib: *ImplBlock = sm.module.impls
+    while ib != null
+        if ib.trait_name.eq(trait_name) and is_impl_of(ib, name)
+            return true
+        ib = ib.next
+    false
+
+# The struct `x` is a value of and its method for `op`.
+struct Callee
+    owner: StrView
+    method: *FnDef
+
+fn callee_of(sm: @&Sema, x: *Expr, op: @OperatorTrait) -> Option<Callee>
+    let owner: StrView = if x.kind == ExprKind.If then if_struct(sm, x)? else struct_value(sm, x)?
+    if not implements(sm, owner, op.name)
+        return None
+    Some(Callee { owner: owner, method: sema_method_fn(sm, owner, op.method)? })
+
+fn is_number(kind: TypeKind) -> bool
+    ty_is_int(kind) or ty_is_float(kind)
+
+# The type `method` takes its right operand as.
+fn right_slot(method: *FnDef) -> Option<*TypeRef>
+    param_tref(nonnull(nonnull(method.params)?.next)?)
+
+# The type of the operand `x`.  Its flat type comes first: in a generic's
+# instance that is the argument's, where the written one is the template's `T`.
+fn operand_type(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    match struct_value(sm, x)
+        Some(name) => return Some(named_tref(TypeKind.Struct, name))
+        None => pass
+    let kind: TypeKind = sema_expr_type(sm, x)
+    if is_number(kind)
+        return Some(named_tref(kind, strview_empty()))
+    let written: *TypeRef = sema_expr_tref(sm, x)?
+    if is_spelled(sm, written) then Some(written) else None
+
+# True when `right` is what the slot `want` takes: nothing converts but a
+# number's own width.  One Sema can't type is judged as the call's argument.
+fn fits(sm: @&Sema, right: *Expr, want: *TypeRef) -> bool
+    let got: *TypeRef = match operand_type(sm, right)
+        Some(tr) => tr
+        None => return true
+    if want.kind != TypeKind.Ref
+        return is_number(got.kind)
+    got.kind == TypeKind.Struct and got.name.eq(want.pointee.name)
+
+# Turns the operator `e` into the call of `op`'s method.
+fn make_call(e: *Expr, op: @OperatorTrait, right_is_lent: bool)
+    let right: *Expr = e.right
+    e.left = operator_owner(e)
+    e.operand = null
+    e.right = null
+    e.kind = ExprKind.Method
+    e.ident = op.method
+    e.args = right
+    if right_is_lent
+        let lent: *Expr = si_new_expr(ExprKind.Unary, right.span.line, right.span.col)
+        lent.op = OpKind.Addr
+        lent.operand = right
+        e.args = lent
+
+# The struct an `if` is, its first arm's that says: its own node names none until
+# the walk has been through the arms.
+fn if_struct(sm: @&Sema, x: *Expr) -> Option<StrView>
+    var arm: *MatchArm = x.args as *MatchArm
+    while arm != null
+        if arm.body != null and struct_value(sm, arm.body).is_some()
+            return struct_value(sm, arm.body)
+        arm = arm.next
+    None
+
+# An `if` has no place to lend (operator_refused).
+fn lower(sm: @&Sema, e: *Expr)
+    let op: OperatorTrait = match operator_trait(e)
+        Some(found) => found
+        None => return
+    if operator_owner(e).kind == ExprKind.If
+        return
+    let callee: Callee = match callee_of(sm, operator_owner(e), @op)
+        Some(found) => found
+        None => return
+    if e.kind == ExprKind.Unary
+        make_call(e, @op, false)
+        return
+    match right_slot(callee.method)
+        Some(want) =>
+            if fits(sm, e.right, want)
+                make_call(e, @op, want.kind == TypeKind.Ref)
+        None => pass
+
+fn operator_call_list(sm: @&Sema, first: *Expr)
+    var e: *Expr = first
+    while e != null
+        operator_call_expr(sm, e)
+        e = e.next
+
+# Each operator on a struct in `e`, innermost first: `a + b * c` needs `b * c`'s
+# type.  An `if`'s values are in scope already; a `match`'s wait for their own
+# arm's bindings.
+pub fn operator_call_expr(sm: @&Sema, e: *Expr)
+    if e == null
+        return
+    match e.kind
+        ExprKind.If =>
+            operator_call_expr(sm, e.left)
+            var arm: *MatchArm = e.args as *MatchArm
+            while arm != null
+                operator_call_expr(sm, arm.body)
+                arm = arm.next
+        ExprKind.Match =>
+            operator_call_expr(sm, e.left)
+        ExprKind.Call | ExprKind.Method | ExprKind.ArrayLit =>
+            operator_call_expr(sm, e.left)
+            operator_call_list(sm, e.args)
+        ExprKind.StructLit =>
+            var init: *FieldInit = e.args as *FieldInit
+            while init != null
+                operator_call_expr(sm, init.value)
+                init = init.next
+        ExprKind.Unary =>
+            operator_call_expr(sm, e.operand)
+            lower(sm, e)
+        _ =>
+            operator_call_expr(sm, e.left)
+            operator_call_expr(sm, e.right)
+            lower(sm, e)
+
+# Every expression `st` itself holds; its nested blocks are the walk's.
+pub fn operator_call_stmt(sm: @&Sema, st: *Stmt)
+    operator_call_expr(sm, st.var_init)
+    operator_call_expr(sm, st.for_start)
+    operator_call_expr(sm, st.for_end)
+    operator_call_expr(sm, st.if_cond)
+    operator_call_expr(sm, st.while_cond)
+    operator_call_expr(sm, st.return_value)
+    operator_call_expr(sm, st.expr)
+    operator_call_expr(sm, st.assign_value)
+
+# --- Refusals ---------------------------------------------------------------------
+
+fn type_text(sm: @&Sema, tr: *TypeRef) -> String
+    if tr.kind == TypeKind.Struct
+        return type_source_name(sm.pctx, sm.module, tr.name)
+    written_type_text(sm, tr).unwrap_or(string_from("?"))
+
+# `v + 1`: what the impl takes on the right, and what it was given.
+fn refuse_right(sm: @&Sema, e: *Expr, callee: @Callee)
+    let want: *TypeRef = match right_slot(callee.method)
+        Some(slot) => if slot.kind == TypeKind.Ref then slot.pointee else slot
+        None => return
+    let given: *TypeRef = match operand_type(sm, e.right)
+        Some(tr) => tr
+        None => return
+    let owner: String = type_source_name(sm.pctx, sm.module, callee.owner)
+    let takes: String = type_text(sm, want)
+    let got: String = type_text(sm, given)
+    sema_error_at(sm, e.right.span.line, e.right.span.col)
+    eprint("`{op_spelling(e.op)}` on struct `{owner.as_view()}` takes ")
+    eprint("`{takes.as_view()}` on its right, not `{got.as_view()}`\n")
+
+# `2.0 * v`, `1 + v` and `r + v` with `r` a reference, which is read as `*r`: the
+# impl is the right operand's.
+fn refuse_left(sm: @&Sema, e: *Expr, left: TypeKind, owner_name: StrView)
+    let owner: String = type_source_name(sm.pctx, sm.module, owner_name)
+    sema_error_at(sm, e.left.span.line, e.left.span.col)
+    if e.op == OpKind.Mul and is_number(left)
+        eprint("the `Mul` of `{owner.as_view()}` takes it on the left: write `")
+        diag_eprint_lent(e.right)
+        eprints(" * ")
+        diag_eprint_lent(e.left)
+        eprints("`\n")
+        return
+    eprint("`{op_spelling(e.op)}` on struct `{owner.as_view()}` takes ")
+    eprint("`{owner.as_view()}` on its left too\n")
+
+# True when `e` is an operator one of its operands has an impl for, which
+# didn't take the other: reported here.
+pub fn operator_refused(sm: @&Sema, e: *Expr) -> bool
+    let op: OperatorTrait = match operator_trait(e)
+        Some(found) => found
+        None => return false
+    let owner: *Expr = operator_owner(e)
+    match callee_of(sm, owner, @op)
+        Some(callee) =>
+            if owner.kind == ExprKind.If
+                sema_error_at(sm, owner.span.line, owner.span.col)
+                eprints("cannot take the address of a value with no place: ")
+                eprints("bind it to a local first\n")
+            else
+                refuse_right(sm, e, @callee)
+            return true
+        None => pass
+    if e.kind == ExprKind.Unary
+        return false
+    let left: TypeKind = match operand_type(sm, e.left)
+        Some(tr) => tr.kind
+        None => return false
+    if not is_number(left) and not sema_is_ptr_kind(left)
+        return false
+    match callee_of(sm, e.right, @op)
+        Some(callee) =>
+            refuse_left(sm, e, left, callee.owner)
+            true
+        None => false
+
+# A type the language gives its own meaning, which implements no operator.
+fn is_language_type(name: StrView) -> bool
+    si_built_in(name) or name.eq("StrView")
+
+# The trait to implement for `e` on the struct `name`; None when there is none,
+# or `name` is the language's own.
+pub fn operator_missing(e: *Expr, name: StrView) -> Option<StrView>
+    let op: OperatorTrait = operator_trait(e)?
+    if is_language_type(name)
+        return None
+    Some(op.name)
+
+# --- The impls --------------------------------------------------------------------
+
+# `S`, or `Pair$T$U` of `impl<T, U> Add for Pair<T, U>`, as the impl's own
+# methods name it.
+fn impl_type(ib: *ImplBlock) -> String
+    var name: String = string_from(ib.type_name)
+    var tp: *TypeParam = ib.type_params
+    while tp != null
+        name.push('$')
+        name.push_str(tp.name)
+        tp = tp.next
+    name
+
+fn has_type_param(ib: *ImplBlock, name: StrView) -> bool
+    var tp: *TypeParam = ib.type_params
+    while tp != null
+        if tp.name.eq(name)
+            return true
+        tp = tp.next
+    false
+
+# `p: @S`, S a struct: `target` when it is given.
+fn is_lent(p: *Param, target: Option<StrView>) -> bool
+    if p.is_borrow or p.is_self_borrow or p.param_type != TypeKind.Ref
+        return false
+    if p.param_pointee_type != TypeKind.Struct
+        return false
+    match target
+        Some(name) => p.param_type_name.eq(name)
+        None => true
+
+# A number by value, or a type parameter an instance makes one.
+fn is_number_param(ib: *ImplBlock, p: *Param) -> bool
+    if p.is_borrow
+        return false
+    if p.param_type == TypeKind.Struct
+        return has_type_param(ib, p.param_type_name)
+    is_number(p.param_type)
+
+fn has_shape(ib: *ImplBlock, op: @OperatorTrait, target: StrView) -> bool
+    let f: *FnDef = ib.methods
+    if f == null or f.next != null or not f.name.eq(op.method) or f.is_async
+        return false
+    if f.return_type == TypeKind.Void or f.params == null or not is_lent(f.params, Some(target))
+        return false
+    let other: *Param = f.params.next
+    if op.name.eq("Mul")
+        if other == null or other.next != null
+            return false
+        return is_lent(other, None) or is_number_param(ib, other)
+    if f.return_type != TypeKind.Struct or not f.return_type_name.eq(target)
+        return false
+    if op.name.eq("Neg")
+        return other == null
+    other != null and other.next == null and is_lent(other, Some(target))
+
+fn is_owned_result(sm: @&Sema, f: *FnDef) -> bool
+    match f.return_type
+        TypeKind.Ptr | TypeKind.PtrPtr | TypeKind.Ref | TypeKind.MutRef => return false
+        _ => pass
+    let name: StrView = f.return_type_name
+    let may_be_absent: bool = name.starts_with("Option$") or name.starts_with("Result$")
+    if f.return_type == TypeKind.Struct and may_be_absent
+        return false
+    var t: SemaTy
+    sema_fn_ret_ty(f, @t)
+    (vl_class(sm, @t) & VL_VIEW) == 0
+
+fn eprint_impl_type(ib: *ImplBlock)
+    eprints(ib.type_name)
+    if ib.type_params == null
+        return
+    var open: StrView = "<"
+    var tp: *TypeParam = ib.type_params
+    while tp != null
+        eprint("{open}{tp.name}")
+        open = ", "
+        tp = tp.next
+    eprints(">")
+
+fn refuse_shape(ib: *ImplBlock, op: @OperatorTrait)
+    eprint("`impl {op.name} for ")
+    eprint_impl_type(ib)
+    eprint("` needs one method, `fn {op.method}(self: @")
+    eprint_impl_type(ib)
+    if op.name.eq("Mul")
+        eprints(", other: K) -> R`, `K` a number or an `@` of a struct (§7.13)\n")
+        return
+    if not op.name.eq("Neg")
+        eprints(", other: @")
+        eprint_impl_type(ib)
+    eprints(") -> ")
+    eprint_impl_type(ib)
+    eprints("` (§7.13)\n")
+
+fn impl_error(sm: @&Sema, ib: *ImplBlock)
+    let file: StrView = if ib.def_file.is_empty() then sm.file else ib.def_file
+    diag_error_at(sm.pctx, file, ib.trait_span)
+    sm.error_count += 1
+
+fn check_impl(sm: @&Sema, ib: *ImplBlock, op: @OperatorTrait)
+    if sema_find_struct(sm, ib.type_name).is_none() or is_language_type(ib.type_name)
+        impl_error(sm, ib)
+        eprints("`")
+        eprint_impl_type(ib)
+        eprint("` can't implement `{op.name}`: only a struct of your own can (§7.13)\n")
+        return
+    let target: String = impl_type(ib)
+    if not has_shape(ib, op, target.as_view())
+        impl_error(sm, ib)
+        refuse_shape(ib, op)
+        return
+    if not is_owned_result(sm, ib.methods)
+        impl_error(sm, ib)
+        eprint("the result of `{op.name}` is owned: it can't be a reference, a view, ")
+        eprints("an `Option` or a `Result` (§7.13)\n")
+
+# Each operator impl, at its trait's name.  An instance's is judged as its template.
+pub fn operator_impls_check(sm: @&Sema)
+    var ib: *ImplBlock = sm.module.impls
+    while ib != null
+        if ib.type_name.find_byte('$') == ib.type_name.len
+            match operator_trait_named(ib.trait_name)
+                Some(op) => check_impl(sm, ib, @op)
+                None => pass
+        ib = ib.next

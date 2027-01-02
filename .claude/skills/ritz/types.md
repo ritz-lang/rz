@@ -183,6 +183,10 @@ fn test_write_line_adds_one_newline() -> i32
 `projects/buddhafinger/src/platform/save.ritz` (`SaveIo`) and
 `projects/harland/nic/src/e1000e.ritz` (`Regs`) are this pattern at full size.
 
+- `+`, `-`, `*` and unary `-` work on a struct with `impl Add`, `Sub`, `Mul` or
+  `Neg` (§7.13): `fn add(self: @V, other: @V) -> V`. The left operand picks the
+  impl, so it is `v * 2.0`, never `2.0 * v`. For vectors, matrices, money and big
+  numbers, where the operator means what it means on a number.
 - A bound is written `<T: Sink>` or `<K: Hash + Eq, V>`. There is no `where`.
 - A trait with one implementation and no fake is speculation: write the
   struct, and add the trait when the second implementation exists.

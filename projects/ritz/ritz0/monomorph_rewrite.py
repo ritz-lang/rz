@@ -332,7 +332,7 @@ class MonoRewriteMixin:
                                    recv,
                                    expr.method,
                                    [self._rewrite_expr(arg) for arg in expr.args],
-                                   expr.name_span, expr.bare_carrier)
+                                   expr.name_span, expr.bare_carrier, expr.operator)
         elif isinstance(expr, rast.If):
             return rast.If(expr.span,
                           self._rewrite_expr(expr.cond),

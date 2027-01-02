@@ -189,6 +189,31 @@ def method_and_field(method: str, type_name: str, call: str) -> str:
             f"write `{call}` for the field")
 
 
+def render_lent(expr: rast.Expr) -> str:
+    """`expr` as written, in an error that quotes an operand or a lent argument
+    (`@make(5)`). Names, numbers, calls, fields, elements and `@` / `@&` print as
+    themselves, anything else as `..`. ritz1's diag_eprint_lent agrees."""
+    if isinstance(expr, rast.Ident):
+        return expr.name
+    if isinstance(expr, (rast.IntLit, rast.FloatLit)):
+        return str(expr.value)
+    if isinstance(expr, rast.UnaryOp) and expr.op in ('@', '@&', '&', '&mut'):
+        op = {'&': '@', '&mut': '@&'}.get(expr.op, expr.op)
+        return op + render_lent(expr.operand)
+    if isinstance(expr, rast.Call):
+        return f"{render_lent(expr.func)}({', '.join(render_lent(a) for a in expr.args)})"
+    if isinstance(expr, rast.MethodCall):
+        args = ', '.join(render_lent(a) for a in expr.args)
+        return f"{render_lent(expr.expr)}.{expr.method}({args})"
+    if isinstance(expr, rast.Field):
+        return f"{render_lent(expr.expr)}.{expr.field}"
+    if isinstance(expr, rast.Index):
+        return f"{render_lent(expr.expr)}[{render_lent(expr.index)}]"
+    if isinstance(expr, rast.StructLit):
+        return f"{expr.name} {{ .. }}"
+    return ".."
+
+
 # A call whose result is or holds a reference can't take a lent temporary:
 # the temporary drops as the call returns, so the result would point at a
 # dropped value. `arg` is the argument as

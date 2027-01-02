@@ -206,6 +206,8 @@ SOURCES = \
 	addr_deref \
 	array_compare \
 	struct_operand \
+	operator_trait \
+	operator_call \
 	tail_value \
 	trait_bound \
 	wrapping \

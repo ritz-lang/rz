@@ -21,6 +21,7 @@ import deref_rules
 from emitter_llvmlite import EmitError, emits_definition
 from monomorph import GenericInferError, monomorphize
 from move_checker import MoveChecker
+from operator_calls import lower_operators
 from typed import type_module
 
 
@@ -87,7 +88,10 @@ def check_instances(module: rast.Module, module_names: Optional[Set[str]] = None
     Returns the errors, slot errors first."""
     def emits_body(item):
         return emits_definition(item, source_file)
-    errors = list(type_module(module, module_names, emits_body).slot_errors)
+    typed = type_module(module, module_names, emits_body)
+    if lower_operators(module):     # a generic body's, at its instance (§7.13)
+        typed = type_module(module, module_names, emits_body)
+    errors = list(typed.slot_errors)
     return errors + MoveChecker().check_instances(module)
 
 

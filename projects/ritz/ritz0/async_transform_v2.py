@@ -75,6 +75,7 @@ import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from typing import Iterator, List, Dict, Set, Optional, Tuple, Union
+import operator_rules
 import ritz_ast as rast
 from const_eval import fold_literal_i64
 from monomorph_core import mangle_generic_name
@@ -610,6 +611,9 @@ class AsyncAnalyzer:
                 return held[1].ret_type
             typed = poll_source_type(inner, self.current_locals, self.fn_sigs)
             return typed[1] if typed is not None else None
+        operator = self._operator_result(expr)
+        if operator is not None:
+            return operator
         if isinstance(expr, rast.MethodCall):
             # A bare call of an async method is the method's future.
             method = async_method_of(expr, self.current_locals, self.fn_sigs)
@@ -648,6 +652,24 @@ class AsyncAnalyzer:
                 return rast.NamedType(span, future_type_name(fn.name))
             return fn.ret_type
         return None
+
+    def _operator_result(self, expr: rast.Expr) -> Optional[rast.Type]:
+        """`a * b`'s type when `a` is a struct (§7.13): what its `mul` returns. An
+        imported body keeps the operator, this module's own has the call it means."""
+        if isinstance(expr, rast.BinOp) and expr.op in operator_rules.BINARY and not expr.wrapping:
+            operand, method = expr.left, operator_rules.BINARY[expr.op][1]
+        elif isinstance(expr, rast.UnaryOp) and expr.op == '-':
+            operand, method = expr.operand, operator_rules.NEG[1]
+        elif isinstance(expr, rast.MethodCall) and expr.operator is not None:
+            operand, method = expr.expr, expr.method
+        else:
+            return None
+        ty = self._infer_type(operand) or receiver_type(operand, self.current_locals, self.fn_sigs)
+        if not isinstance(ty, rast.NamedType):
+            return None
+        owner = _receiver_type_name(ty, getattr(self.fn_sigs, 'aliases', {}))
+        found = getattr(self.fn_sigs, 'methods', {}).get((owner, method))
+        return found.ret_type if found is not None else None
 
     def analyze(self, fn_def: rast.FnDef) -> AsyncFnAnalysis:
         """Analyze an async function."""
