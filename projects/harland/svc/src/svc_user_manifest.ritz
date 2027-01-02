@@ -36,10 +36,11 @@ import svc_abi.svc_admin { RightWord, is_manifest_name }
 import svc_manifest {
     CHANNEL_RIGHTS, CapGrant, CpuShare, DRAIN_MS_DEFAULT, DRAIN_MS_MAX, Managed, Manifest,
     ManifestError, NAMESPACE_RIGHTS, NameGrant, RESOLVER_RIGHTS, ServiceKind, StartMode, SwapMode,
-    bit_named, flag_of, health_ms_of, integer_in, limits_of, names_of, only_keys, required_text,
-    restart_of, right_words, text_field, toml_text, texts_of,
+    bit_named, env_of, env_value, flag_of, health_ms_of, integer_in, limits_of, names_of, only_keys,
+    required_text, restart_of, right_words, text_field, toml_text, texts_of,
 }
 import svc_mover { LOG_KIB_DEFAULT }
+import svc_template { Template, is_plain_path }
 
 # When an enabled user service starts.
 pub enum UserStart
@@ -83,6 +84,7 @@ pub enum UserManifestError
     NotForUser(StrView)         # a key only a system manifest may have
     KindNotForUser(String)      # a cap kind no user service may hold
     BadCapPath(String)          # a namespace path that is not absolute and plain
+    PathNotForUser              # PATH in [env], which is its login's
 
 impl UserManifestError
     # One line saying what is wrong.
@@ -95,16 +97,18 @@ impl UserManifestError
                 format_into(@&out, "a user service holds no `{kind.as_view()}` capability")
             BadCapPath(path) =>
                 format_into(@&out, "namespace `{path.as_view()}` is not a plain absolute path")
+            PathNotForUser => out.push_str("a user service's [env] has no `PATH`")
         out
 
 const USER_KEYS: []StrView = [
     "name", "exec", "args", "after", "wants", "requires", "restart", "control", "health_ms",
     "drain_ms", "memory_mib", "cpu_weight", "procs_max", "start", "enabled", "cap",
+    "env",
 ]
 # The keys of a system manifest that give what only svcd or the image may.
 const SYSTEM_KEYS: []StrView = [
     "managed", "spawns", "logins", "swap", "cpu", "serves", "modes", "idle_ms", "root_critical",
-    "kind", "timer", "log_kib",
+    "kind", "timer", "log_kib", "instance",
 ]
 const NAMESPACE_KEYS: []StrView = ["kind", "path", "rights"]
 const PLAIN_CAP_KEYS: []StrView = ["kind", "rights"]
@@ -158,9 +162,19 @@ pub fn parse_user_manifest(text: StrView) -> Result<UserManifest, UserManifestEr
         limits: shared(limits_of(@doc))?,
         start: StartMode.Boot,
         idle_ms: 0,
+        env: user_env(@doc)?,
+        template: None,
     }
     let caps: Vec<UserCap> = caps_of(@doc, control)?
     Ok(UserManifest { service: service, start: start, caps: caps })
+
+# The [env] table, added to what the service's login gives it.
+fn user_env(doc: @TomlDocument) -> Result<Vec<String>, UserManifestError>
+    let no_template: Option<Template> = None
+    let env: Vec<String> = shared(env_of(doc, @no_template))?
+    if env_value(@env, "PATH").is_some()
+        return Err(UserManifestError.PathNotForUser)
+    Ok(env)
 
 fn keys_ok(doc: @TomlDocument) -> Result<(), UserManifestError>
     let entries: Span<TomlEntry> = doc.entries()
@@ -243,21 +257,3 @@ fn rights_in(
     if rights == 0
         return Err(UserManifestError.Shared(ManifestError.NoRights(kind)))
     Ok(rights)
-
-# Whether `path` is absolute, and names its file the one way there is: no
-# ".", ".." or empty component, so a comparison with a mount's root by
-# prefix is a comparison of directories. "/" alone is plain.
-pub fn is_plain_path(path: StrView) -> bool
-    if path.eq("/")
-        return true
-    if not path.starts_with("/")
-        return false
-    var rest: StrView = path.skip(1)
-    loop
-        let end: i64 = rest.find_byte('/')
-        let part: StrView = rest.take(end)
-        if part.len == 0 or part.eq(".") or part.eq("..") or part.find_byte('\0') < part.len
-            return false
-        if end >= rest.len
-            return true
-        rest = rest.skip(end + 1)

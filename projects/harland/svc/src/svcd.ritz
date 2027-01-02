@@ -121,6 +121,12 @@
 # (src/svc_install.ritz), and is then written to the pool and supervised
 # (21.5); its files' signature is checked again at each of its starts.
 #
+# A manifest whose name ends in `@` is a template (docs/SUPERVISOR.md section
+# 26). A caller with the `instances` right on it has svcd make services of it
+# while the machine runs (src/svc_instantiate.ritz), each recorded on the pool
+# (src/svc_instances.ritz) and supervised as any other, now and at the next
+# boot. Each start of one reads its template again.
+#
 # Once every service has been up for a while (src/svc_ready.ritz) a svcd
 # holding DATASET tells the kernel that this boot came up, so the next one
 # keeps the system it runs from (ritzlib.dataset).
@@ -171,11 +177,13 @@ import ritzlib.tz { TimeZone }
 import pkg_install { Trust }
 import pkg_installed { Installed }
 import svc_abi.svc_admin {
-    ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, admin_service, allows, missing_right,
+    ADMIN_INSTALL, ADMIN_SESSIONS, DEFAULT_SERVICES_DIR, admin_service, allows, grant_word,
+    missing_right,
 }
+import svc_abi.svc_instance { InstanceSpec, instance_parts, template_name }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
-    ServiceKind, StartMode, SwapMode, parse_manifest, services_dir,
+    ServiceKind, StartMode, SwapMode, env_value, parse_manifest, services_dir,
 }
 import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
 import svc_health { Beat, Health, health_new, health_ready }
@@ -189,17 +197,19 @@ import svc_program { program_file }
 import svc_ready { Origin, Readiness, has_started }
 import svc_schedule { Schedule }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
-import svc_state { Effect, Event, Reason, State, Step }
+import svc_state { Effect, Event, Reason, State, Step, place_after }
 import svc_swap { Asker, SwapOutcome, WATCH_MS, WatchWindow, swap_record, watch_none }
 import svc_status {
     ExitReason, KILLED_STATUS, LastExit, LiveRun, StatusFacts, Why, exit_reason, list_line,
     status_body,
 }
-import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
+import svc_change { StartProgress, StopPlan, StopStep, move_up, start_progress, stop_plan }
 import svc_abi.svc_mint { APPROVAL_RIGHTS, ELEVATED_RIGHTS }
 import svc_enabled { Enabled }
 import svc_install { Installs, Package, Proposer, installs_new }
 import svc_installed { InstalledFiles, Supervising }
+import svc_instances { InstanceRecord, InstanceStore }
+import svc_instantiate { instantiate }
 import svcd_propose { Reader, read_package }
 import svc_timer { Clocks, Run }
 import svc_packaged { Packaged, packaged }
@@ -224,7 +234,7 @@ import svc_user_check {
 }
 import svc_user_files { Kept, LogFile, UserFileError, UserFiles }
 import svc_user_manifest { Subtree, UserCap, UserManifest, UserStart, parse_user_manifest }
-import svcd_manifests { Manifests, load_manifests, root_critical_manifests }
+import svcd_manifests { Manifests, load_manifests, read_template, root_critical_manifests }
 import svcd_binary {
     BinaryCopy, BinaryError, InstalledBuild, checked_copy, drop_copy, image_copy, installed_build,
     installed_package, make_binary_dir, rehearsal_copy, room_for_copy, user_copy, verified_copy,
@@ -236,7 +246,8 @@ import lib.session_grants {
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin {
-    AdminRequest, Ask, Callers, answer, answer_quietly, callers_new, refusal_of, send_body,
+    AdminRequest, Ask, Callers, Subject, answer, answer_quietly, callers_new, refusal_of,
+    send_body,
 }
 import svc_numbers { Numbers, numbers_new }
 import svc_store {
@@ -244,7 +255,7 @@ import svc_store {
 }
 import svcd_mint { Wanted, describe_for, describe_install_for, mint_for }
 import svcd_runs { JobRuns, job_runs_new }
-import svcd_timers { clocks_at }
+import svcd_timers { TIMERS_DIR, clocks_at, forget_record }
 import svc_abi.svc_logs { OWN_LOG, own_log }
 import svcd_logs { Logs, RunOutput, logs_new, logs_none, run_into }
 import svclog_args { SVCLOG_PATH, lines_to }
@@ -345,6 +356,7 @@ impl SeedKind
 enum StartError
     NotHeld(SeedKind)           # svcd holds no capability of this kind
     NoNames                     # svcd holds no SERVICE capability to name one from
+    NoTemplate(String)          # a right on its instances is asked for, and it has no number
     NarrowName(String, Errno)   # the kernel made no capability for this service name
     Narrow(SeedKind, Errno)     # the kernel would not narrow svcd's handle
     Seed(Errno)                 # the spawn's seed list is full
@@ -362,6 +374,7 @@ impl StartError
         match *self
             NotHeld(_) => true
             NoNames => true
+            NoTemplate(_) => true
             NarrowName(_, _) => false
             Narrow(_, _) => false
             Seed(_) => false
@@ -378,6 +391,8 @@ impl StartError
         match *self
             NotHeld(k) => format_into(@&out, "svcd holds no {k.word()} capability to grant")
             NoNames => format_into(@&out, "svcd holds no service capability to grant")
+            NoTemplate(t) =>
+                format_into(@&out, "svcd has no template {t.as_view()} to grant instances of")
             NarrowName(name, e) =>
                 format_into(@&out, "no capability for the name {name.as_view()}: {e.name()}")
             Narrow(k, e) =>
@@ -463,6 +478,7 @@ struct Service
     watch: WatchWindow          # after a swap: a failure rolls back
     runs: JobRuns               # a one-shot's, and its timer
     user: Option<UserRun>       # an account's own; None for the system's
+    instance: Option<InstanceSpec>  # what one made from a template varies; None for any other
     collectors: Vec<Child>      # of a user's: what still writes its runs' logs
     seats: Vec<u32>             # the names this run has a seat on, by the kernel's id
     delay_ms: i64               # what the crashes of this start have added to it
@@ -570,6 +586,20 @@ impl Service
     # None when there is none.
     fn take_previous(self: @&Service) -> Option<Build>
         replace_value<Option<Build>>(@&self.previous, None)
+
+    # Drop svcd's copies of its builds, once nothing will run them.
+    fn discard(self: @&Service)
+        self.drop_staged()
+        self.forget_previous()
+        self.current.discard()
+
+    # Service `gone`, which this does not wait for, has left its place, and
+    # those after it have moved up.
+    fn close_gap(self: @&Service, gone: i64)
+        self.state = self.state.without(gone)
+        match self.held_by
+            Some(on) => self.held_by = Some(place_after(on, gone))
+            None => pass
 
     # Keep no earlier build: after a rollback there is none to go back to.
     fn forget_previous(self: @&Service)
@@ -720,9 +750,10 @@ impl Service
         self.running
 
     # Whether the service has done its part of the system's start. A timer's
-    # runs are no part of it.
+    # runs are no part of it, nor are the instances made while it ran: what
+    # one does is no word on the system.
     fn is_up(self: @Service) -> bool
-        if self.manifest().timer.is_some()
+        if self.manifest().timer.is_some() or self.instance.is_some()
             return true
         let origin: Origin = if self.current.installed then Origin.Installed else Origin.System
         has_started(self.state, origin)
@@ -795,11 +826,11 @@ impl Service
     # Start the service's own program: a user's once its files have been
     # read and checked again, from the manifest they hold now.
     fn start_first(
-        self: @&Service, holdings: @Holdings, logs: @&Logs,
+        self: @&Service, holdings: @Holdings, numbers: @Numbers, logs: @&Logs,
     ) -> Result<Running, StartError>
         let launch: UserLaunch = match @self.user
             Some(user) => user.prepare(self.name())?
-            None => return self.start_system(holdings, logs)
+            None => return self.start_system(holdings, numbers, logs)
         self.current.manifest = launch.manifest.clone()
         let copy: String = launch.program.clone()
         var lines: Pipe = match pipe()
@@ -816,7 +847,7 @@ impl Service
                 return Err(e)
         let program: StrView = copy.as_view()
         let started = start_service(
-            holdings, self.manifest(), program, Role.First, @output, Some(@launch),
+            holdings, numbers, self.manifest(), program, Role.First, @output, Some(@launch),
         )
         drop_copy(copy.as_view())
         output.close()
@@ -824,19 +855,40 @@ impl Service
 
     # Start the service's program: a root-critical one's from its copy in
     # RAM, an installed one's from its files once their signature is checked
-    # again, with the manifest it signs.
+    # again, with the manifest it signs; an instance's under what its template
+    # says now.
     fn start_system(
-        self: @&Service, holdings: @Holdings, logs: @&Logs,
+        self: @&Service, holdings: @Holdings, numbers: @Numbers, logs: @&Logs,
     ) -> Result<Running, StartError>
         self.keep_in_ram()?
+        self.fill_in_again()?
         if not self.current.installed or self.current.binary.is_some()
-            return start_logged(holdings, logs, self.manifest(), self.program(), Role.First)
+            return start_logged(
+                holdings, numbers, logs, self.manifest(), self.program(), Role.First,
+            )
         let build: InstalledBuild = self.checked_install()?
         self.current.manifest = build.manifest.clone()
         let copy: StrView = build.copy.path.as_view()
-        let started = start_logged(holdings, logs, self.manifest(), copy, Role.First)
+        let started = start_logged(holdings, numbers, logs, self.manifest(), copy, Role.First)
         drop_copy(copy)
         started
+
+    # Make an instance's manifest from its template as the image has it now.
+    # One that was swapped runs under its swap's.
+    fn fill_in_again(self: @&Service) -> Result<(), StartError>
+        let spec: @InstanceSpec = match @self.instance
+            Some(s) => @s
+            None => return Ok(())
+        if self.current.binary.is_some()
+            return Ok(())
+        let template: Manifest = match read_template(DEFAULT_SERVICES_DIR, spec.template.as_view())
+            Ok(t) => t
+            Err(why) => return Err(StartError.NotAllowed(why))
+        match instantiate(@template, spec)
+            Ok(manifest) =>
+                self.current.manifest = manifest
+                Ok(())
+            Err(e) => Err(StartError.NotAllowed(e.describe()))
 
     fn checked_install(self: @Service) -> Result<InstalledBuild, StartError>
         let files = InstalledFiles.system()
@@ -847,7 +899,9 @@ impl Service
     # Start the program. A service with a control page is ready once it
     # says so there, one without that serves names once it has its seats,
     # and any other once it runs. A one-shot is never ready.
-    fn launch(self: @&Service, holdings: @Holdings, logs: @&Logs, now_ms: i64)
+    fn launch(
+        self: @&Service, holdings: @Holdings, numbers: @Numbers, logs: @&Logs, now_ms: i64,
+    )
         self.step(Event.Launch, now_ms)
         self.take_staged()
         self.seats.clear()
@@ -855,7 +909,7 @@ impl Service
         if self.is_one_shot()
             self.runs.begin(self.name(), now_ms)
         self.tried_ms = Some(now_ms)
-        match self.start_first(holdings, logs)
+        match self.start_first(holdings, numbers, logs)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
@@ -1177,8 +1231,13 @@ struct Seed
     kind: SeedKind
     source: CapHandle
     rights: u32
+    path: Option<StrView>       # a namespace's subtree, when it is not the whole tree
 
 impl Seed
+    # A seed of all its source reaches.
+    fn whole(kind: SeedKind, source: CapHandle, rights: u32) -> Seed
+        Seed { kind: kind, source: source, rights: rights, path: None }
+
     # A new handle with the seed's rights and, for a device, on the
     # grant's devices only. It carries GRANT besides: the kernel copies no
     # seed without it.
@@ -1188,7 +1247,11 @@ impl Seed
             Service(kind) =>
                 match kind
                     Device(scope) => self.source.narrow_device(scope, rights)
-                    Namespace | Channel | Resolver | Queue | Vf | Wifi => self.source.narrow(rights)
+                    Namespace =>
+                        match self.path
+                            Some(path) => cut_down(@self.source, path, rights)
+                            None => self.source.narrow(rights)
+                    Channel | Resolver | Queue | Vf | Wifi => self.source.narrow(rights)
                     Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
             Device(_) => self.source.narrow(rights)
@@ -1203,10 +1266,14 @@ impl Seed
 fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
     var seeds: Vec<Seed> = vec_new<Seed>()
     for i in 0..manifest.caps.len()
-        let grant: CapGrant = manifest.caps.get(i)
+        let grant: @CapGrant = @manifest.caps[i]
         let kind: SeedKind = SeedKind.Service(grant.kind)
+        let path: Option<StrView> = match @grant.path
+            Some(p) => Some(p.as_view())
+            None => None
         match holdings.of(grant.kind)
-            Some(source) => seeds.push(Seed { kind: kind, source: source, rights: grant.rights })
+            Some(source) =>
+                seeds.push(Seed { kind: kind, source: source, rights: grant.rights, path: path })
             None => return Err(StartError.NotHeld(kind))
     let service: LoginService = match manifest.logins
         Some(s) => s
@@ -1217,56 +1284,57 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
         match cap.source()
             Some(source) =>
                 let rights: u32 = source_rights(grant)
-                seeds.push(Seed { kind: kind, source: source, rights: rights })
+                seeds.push(Seed.whole(kind, source, rights))
             None => return Err(StartError.NotHeld(kind))
     if service.lends_session_devices()
         for device in SESSION_DEVICES
             let kind: SeedKind = SeedKind.Device(device)
             match holdings.of_device(device)
                 Some(source) =>
-                    seeds.push(Seed { kind: kind, source: source, rights: device.source_rights() })
+                    seeds.push(Seed.whole(kind, source, device.source_rights()))
                 None => return Err(StartError.NotHeld(kind))
     if service.lends_users()
         match holdings.users
             Some(source) =>
-                seeds.push(Seed { kind: SeedKind.Users, source: source, rights: USERS_RIGHTS })
+                seeds.push(Seed.whole(SeedKind.Users, source, USERS_RIGHTS))
             None => return Err(StartError.NotHeld(SeedKind.Users))
     if service.lends_remote()
         match holdings.remote
             Some(source) =>
-                seeds.push(Seed { kind: SeedKind.Remote, source: source, rights: REMOTE_RIGHTS })
+                seeds.push(Seed.whole(SeedKind.Remote, source, REMOTE_RIGHTS))
             None => return Err(StartError.NotHeld(SeedKind.Remote))
     if service.lends_seat_job()
         match holdings.seat
             Some(source) =>
-                seeds.push(Seed { kind: SeedKind.Seat, source: source, rights: SEAT_JOB_RIGHTS })
+                seeds.push(Seed.whole(SeedKind.Seat, source, SEAT_JOB_RIGHTS))
             None => pass
     if service.lends_console()
         match holdings.console
             Some(source) =>
-                seeds.push(Seed { kind: SeedKind.Console, source: source, rights: CONSOLE_RIGHTS })
+                seeds.push(Seed.whole(SeedKind.Console, source, CONSOLE_RIGHTS))
             None => pass
     if service.lends_services_job()
         match holdings.services
             Some(source) =>
                 let rights: u32 = SERVICES_JOB_RIGHTS
-                seeds.push(Seed { kind: SeedKind.ServicesJob, source: source, rights: rights })
+                seeds.push(Seed.whole(SeedKind.ServicesJob, source, rights))
             None => pass
     if service.lends_user_services()
         match holdings.user_services
             Some(source) =>
                 let rights: u32 = USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE
-                seeds.push(Seed { kind: SeedKind.UserServices, source: source, rights: rights })
+                seeds.push(Seed.whole(SeedKind.UserServices, source, rights))
             None => pass
     Ok(seeds)
 
 # Start a system service as start_service does, writing to a log of its own,
 # whose collector ends once the last program holding it has.
 fn start_logged(
-    holdings: @Holdings, logs: @&Logs, manifest: @Manifest, program: StrView, role: Role,
+    holdings: @Holdings, numbers: @Numbers, logs: @&Logs, manifest: @Manifest, program: StrView,
+    role: Role,
 ) -> Result<Running, StartError>
     var output: RunOutput = logs.begin_run(manifest.name.as_view(), manifest.log_kib)
-    let started = start_service(holdings, manifest, program, role, @output, None)
+    let started = start_service(holdings, numbers, manifest, program, role, @output, None)
     output.close()
     started
 
@@ -1274,8 +1342,8 @@ fn start_logged(
 # new job under `system` with exactly the capabilities the manifest lists:
 # for a user service, those `user` was cut. It writes to `output`.
 fn start_service(
-    holdings: @Holdings, manifest: @Manifest, program: StrView, role: Role, output: @RunOutput,
-    user: Option<@UserLaunch>,
+    holdings: @Holdings, numbers: @Numbers, manifest: @Manifest, program: StrView, role: Role,
+    output: @RunOutput, user: Option<@UserLaunch>,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     if manifest.names.len() > 0 and holdings.service.is_none()
@@ -1298,7 +1366,7 @@ fn start_service(
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
     let made = match user
         Some(launch) => launch.caps_into(holdings, @&narrowed)
-        None => names_into(holdings, manifest, @&narrowed)
+        None => system_caps_into(holdings, numbers, manifest, @&narrowed)
     let spawned = match made
         Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, output, @&narrowed, user)
         Err(e) => Err(e)
@@ -1316,10 +1384,24 @@ fn start_service(
                 None => pass
             Err(e)
 
+# names_into, for a system service whose seeds are to be narrowed next: one
+# that holds a part of the tree holds nothing that no view shows.
+fn system_caps_into(
+    holdings: @Holdings, numbers: @Numbers, manifest: @Manifest, narrowed: @&Vec<CapHandle>,
+) -> Result<(), StartError>
+    match holdings.namespace
+        Some(whole) =>
+            if manifest.holds_a_subtree()
+                match hide_shipped(@whole)
+                    Ok(_) => pass
+                    Err(e) => return Err(StartError.Narrow(SeedKind.Service(CapKind.Namespace), e))
+        None => pass
+    names_into(holdings, numbers, manifest, narrowed)
+
 # One SERVICE capability for each of the manifest's names, added to
 # `narrowed`.
 fn names_into(
-    holdings: @Holdings, manifest: @Manifest, narrowed: @&Vec<CapHandle>
+    holdings: @Holdings, numbers: @Numbers, manifest: @Manifest, narrowed: @&Vec<CapHandle>,
 ) -> Result<(), StartError>
     let any: CapHandle = match holdings.service
         Some(h) => h
@@ -1327,10 +1409,45 @@ fn names_into(
     for i in 0..manifest.names.len()
         let wanted: @NameGrant = @manifest.names[i]
         let name: StrView = wanted.name.as_view()
-        match service_narrow(@any, name, wanted.rights, wanted.grant)
+        match service_narrow(@any, name, wanted.rights, grant_of(wanted, numbers)?)
             Ok(h) => narrowed.push(h)
             Err(e) => return Err(StartError.NarrowName(string_from(name), e))
     Ok(())
+
+# The grant word of `wanted`, for the template it names alone when it names
+# one.
+fn grant_of(wanted: @NameGrant, numbers: @Numbers) -> Result<u32, StartError>
+    let template: StrView = match @wanted.template
+        Some(t) => t.as_view()
+        None => return Ok(wanted.grant)
+    let name: String = template_name(template)
+    let number: Option<u16> = numbers.service_number(name.as_view())
+    if number.is_none()
+        return Err(StartError.NoTemplate(string_from(template)))
+    Ok(grant_word(wanted.grant, number))
+
+# `path` with `rights`, cut from `whole` one directory at a time. The kernel
+# follows the links in a path and holds what they lead to to the capability
+# it is cut from, so a link that someone who may write in one of the
+# directories put there leads nowhere outside that directory.
+fn cut_down(whole: @CapHandle, path: StrView, rights: u32) -> Result<CapHandle, Errno>
+    var end: i64 = component_end(path, 0)
+    var cut: CapHandle = whole.narrow_namespace(path.take(end), rights_down_to(path, end, rights))?
+    while end < path.len
+        end = component_end(path, end)
+        let next = cut.narrow_namespace(path.take(end), rights_down_to(path, end, rights))
+        let _ = cut.close()
+        cut = next?
+    Ok(cut)
+
+# The rights the part of `path` up to `end` is cut with: those to cut the rest
+# from it too, unless it is the whole path.
+fn rights_down_to(path: StrView, end: i64, rights: u32) -> u32
+    if end < path.len then rights | CAP_RIGHT_DERIVE else rights
+
+# Where the component of `path` after the `/` at `slash` ends.
+fn component_end(path: StrView, slash: i64) -> i64
+    slash + 1 + path.skip(slash + 1).find_byte('/')
 
 # Spawn the program into `job` with exact capabilities: the names already in
 # `narrowed`, then each seed narrowed to its grant's rights, the narrowed
@@ -1369,10 +1486,15 @@ fn spawn_into(
     match user
         Some(launch) =>
             for i in 0..launch.env.len()
-                env.push(launch.env[i].as_view())
-            cmd.environment(span_from_vec<StrView>(@env))
+                let entry: StrView = launch.env[i].as_view()
+                if env_value(@manifest.env, entry.take(entry.find_byte('='))).is_none()
+                    env.push(entry)
             cmd.current_dir(launch.dir.as_view())
         None => pass
+    for i in 0..manifest.env.len()
+        env.push(manifest.env[i].as_view())
+    if env.len() > 0
+        cmd.environment(span_from_vec<StrView>(@env))
     # A swap's successor is marked, so the kernel homes it off the BSP, on
     # the CPU it keeps for the device the successor takes when there is one:
     # on the BSP, the next swap's Freeze would wait behind everything CPU 0
@@ -1418,6 +1540,9 @@ fn spawn_into(
 # The services together
 # ============================================================================
 
+# The most services there are for an instance to be made beside.
+const SERVICES_MAX: i64 = 256
+
 # What a start under way was asked as.
 enum StartKind
     Start
@@ -1436,7 +1561,43 @@ struct StopUnderway
     caller: CapHandle           # owed the verdict
     service: i64
     plan: StopPlan
-    done: String                # what the request did already, for the verdict
+    kind: StopKind
+
+# What a stop under way was asked as.
+enum StopKind
+    Stop(String)                # with what the request did already, for the verdict
+    Remove                      # the service, an instance, goes once it has ended
+
+# An instance that has ended and is to go, once nothing under way names it.
+struct Leaving
+    caller: CapHandle           # owed the verdict
+    service: String
+
+impl StopUnderway
+    fn done_already(self: @StopUnderway) -> String
+        match @self.kind
+            Stop(done) => done.clone()
+            Remove => string_new()
+
+impl StartUnderway
+    # Whether it is a start of `service`, or set it going.
+    fn names(self: @StartUnderway, service: i64) -> bool
+        for i in 0..self.others.len()
+            if self.others[i] == service
+                return true
+        self.service == service
+
+# A service made from a template, before it is supervised.
+struct Instance
+    manifest: Manifest
+    spec: InstanceSpec
+
+# How the deletion of an instance's record went.
+struct Forgotten
+    outcome: Outcome
+    said: String
+
+const NO_INSTANCES: StrView = "this svcd makes no instances, or storage has not settled"
 
 # The services svcd supervises, how they depend on each other, and what it
 # can give them. A service has the same place in `services` and `graph`.
@@ -1447,11 +1608,14 @@ struct Supervisor
     logs: Logs
     graph: Graph
     kernel: Vec<Manifest>       # of the services the kernel runs
+    templates: Vec<Manifest>
+    instances: InstanceStore
     services: Vec<Service>
     numbers: Numbers            # what a grant word for one service names it by
     enables: Records            # which start without being asked
     starts: Vec<StartUnderway>
     stops: Vec<StopUnderway>
+    leaving: Vec<Leaving>
     zone: TimeZone              # the machine's, as svcd starts: a calendar's times are in it
     catching_up: Option<i64>    # the service whose missed run was started last
     names: Names                # what the services serve, and how the kernel answers for it
@@ -1463,15 +1627,19 @@ fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
     let none: Vec<Manifest> = vec_new<Manifest>()
     var sup = Supervisor {
         dir: string_from(dir), awaits_storage: first.len() > 0, holdings: holdings, logs: logs,
-        graph: graph_new(@none, @none), kernel: vec_new<Manifest>(), services: vec_new<Service>(),
+        graph: graph_new(@none, @none), kernel: vec_new<Manifest>(),
+        templates: vec_new<Manifest>(), instances: InstanceStore.system(),
+        services: vec_new<Service>(),
         numbers: numbers_new(), enables: Records.Etc(EnableStore.system(dir)),
-        starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(), zone: TimeZone.utc(),
+        starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
+        leaving: vec_new<Leaving>(), zone: TimeZone.utc(),
         catching_up: None, names: names_new(),
     }
     if sup.awaits_storage
         print("[svcd] {first.len()} root-critical service(s) first, ")
         print("the rest once storage has settled\n")
-        sup.supervise(Manifests { supervised: first, kernel: none }, 0)
+        let templates: Vec<Manifest> = vec_new<Manifest>()
+        sup.supervise(Manifests { supervised: first, kernel: none, templates: templates }, 0)
     else
         sup.supervise_rest(0)
     sup
@@ -1485,15 +1653,36 @@ fn local_zone() -> TimeZone
             TimeZone.utc()
 
 impl Supervisor
+    # What the service a request names is numbered by.
+    fn subject_of(self: @Supervisor, service: Option<StrView>) -> Subject
+        let name: StrView = match service
+            Some(n) => n
+            None => return Subject { service: None, template: None }
+        let template: Option<u16> = match instance_parts(name)
+            Some(parts) => self.numbers.service_number(template_name(parts.template).as_view())
+            None => None
+        Subject { service: self.numbers.service_number(name), template: template }
+
+    # Delete what is kept of the instance `name`, which svcd does not
+    # supervise: how that went, for the verdict.
+    fn forget_instance(self: @&Supervisor, name: StrView) -> Forgotten
+        var said: String = string_new()
+        self.logs.forget_crash(name)
+        match forget_kept(@self.instances, name)
+            Ok(_) =>
+                format_into(@&said, "{name} is removed")
+                Forgotten { outcome: Outcome.Passed, said: said }
+            Err(e) =>
+                format_into(@&said, "{name} has ended; not all kept of it is deleted: {e.name()}")
+                Forgotten { outcome: Outcome.Failed, said: said }
+
     # Supervise the services of `found` beside those already here, which keep
     # their places: the enabled are waiting to start, listening when started on
     # demand, or waiting for their timer, and those that never can are failed
     # and named on the console.
     fn supervise(self: @&Supervisor, found: Manifests, now_ms: i64)
         let here: i64 = self.services.len()
-        var all: Vec<Manifest> = vec_new<Manifest>()
-        for i in 0..here
-            all.push(self.services[i].manifest().clone())
+        var all: Vec<Manifest> = self.manifests()
         while found.supervised.len() > 0
             all.push(found.supervised.remove(0))
         self.kernel = found.kernel
@@ -1528,8 +1717,10 @@ impl Supervisor
     fn supervise_rest(self: @&Supervisor, now_ms: i64)
         self.zone = local_zone()
         var found: Manifests = load_manifests(self.dir.as_view())
-        var rest = Manifests { supervised: vec_new<Manifest>(), kernel: vec_new<Manifest>() }
-        rest.kernel = found.kernel
+        var rest = Manifests {
+            supervised: vec_new<Manifest>(), kernel: found.kernel, templates: vec_new<Manifest>(),
+        }
+        self.templates = found.templates
         while found.supervised.len() > 0
             let manifest: Manifest = found.supervised.remove(0)
             let name: StrView = manifest.name.as_view()
@@ -1539,6 +1730,73 @@ impl Supervisor
                 print("[svcd] refused a manifest of {name}: ")
                 print("{name} is root-critical, and the image's\n")
         self.supervise(rest, now_ms)
+        if self.makes_instances()
+            self.take_up_instances(now_ms)
+
+    # Whether svcd makes instances: the svcd of the system's services does, and
+    # once the pool their records are on is here.
+    fn makes_instances(self: @Supervisor) -> bool
+        self.dir.eq(DEFAULT_SERVICES_DIR) and not self.awaits_storage
+
+    # Supervise the instances there is a record of, and start the enabled. What
+    # a record asks for is checked as its request was.
+    fn take_up_instances(self: @&Supervisor, now_ms: i64)
+        var made: Vec<Instance> = vec_new<Instance>()
+        var all: Vec<Manifest> = self.manifests()
+        let names: Vec<String> = match self.instances.services()
+            Ok(found) => found
+            Err(e) =>
+                print("[svcd] the instances' records are unreadable: {e.name()}\n")
+                return
+        for i in 0..names.len()
+            let name: StrView = names[i].as_view()
+            if all.len() >= SERVICES_MAX
+                print("[svcd] {name} not started: svcd supervises {SERVICES_MAX} already\n")
+                continue
+            match self.recorded_instance(name)
+                Ok(instance) =>
+                    all.push(instance.manifest.clone())
+                    made.push(instance)
+                Err(why) => print("[svcd] {name} not started: {why.as_view()}\n")
+        let first: i64 = self.services.len()
+        let graph: Graph = self.graph_of(@all)
+        while made.len() > 0
+            self.push_instance(made.remove(0))
+        self.take_graph(graph)
+        for at in first..self.services.len()
+            self.begin_instance(at, now_ms)
+        self.start_wanted(now_ms)
+
+    fn recorded_instance(self: @Supervisor, name: StrView) -> Result<Instance, String>
+        match self.instances.read(name)
+            Ok(record) => self.instance_of(record.spec)
+            Err(e) => Err(e.describe())
+
+    # The service `spec` makes of its template, or why it makes none.
+    fn instance_of(self: @Supervisor, spec: InstanceSpec) -> Result<Instance, String>
+        let full: String = template_name(spec.template.as_view())
+        let at: i64 = match service_named(@self.templates, full.as_view())
+            Some(i) => i
+            None =>
+                var why: String = string_new()
+                format_into(@&why, "the image has no template {spec.template.as_view()}")
+                return Err(why)
+        match instantiate(@self.templates[at], @spec)
+            Ok(manifest) => Ok(Instance { manifest: manifest, spec: spec })
+            Err(e) => Err(e.describe())
+
+    # Start instance `at`, as the boot finds it, if it is enabled.
+    fn begin_instance(self: @&Supervisor, at: i64, now_ms: i64)
+        let service: @&Service = @&self.services[at]
+        match self.graph.fault(at)
+            Some(fault) =>
+                let why: String = fault.describe()
+                print("[svcd] {service.name()} not started: {why.as_view()}\n")
+            None =>
+                if service.enabled.on and service.manifest().timer.is_none()
+                    service.begin(now_ms)
+                else if not service.enabled.on
+                    print("[svcd] {service.name()} is disabled\n")
 
     # Storage is as it will be this boot: start what waited for that. False
     # when nothing did.
@@ -1571,6 +1829,8 @@ impl Supervisor
                 return
         for i in 0..self.services.len()
             let _ = self.numbers.assign(self.services[i].name())
+        for i in 0..self.templates.len()
+            let _ = self.numbers.assign(self.templates[i].name.as_view())
         self.keep_numbers()
 
     fn keep_numbers(self: @Supervisor)
@@ -1579,15 +1839,28 @@ impl Supervisor
             Ok(_) => pass
             Err(e) => print("[svcd] could not keep {path.as_view()}: {e.name()}\n")
 
-    # The graph with service `manifest` too, once it can start in it and no
-    # service that runs is stopped by it. Why not, otherwise.
-    fn graph_with(self: @Supervisor, manifest: @Manifest) -> Result<Graph, String>
+    # The graph with service `manifest` too, its last.
+    fn graph_beside(self: @Supervisor, manifest: @Manifest) -> Graph
+        var all: Vec<Manifest> = self.manifests()
+        all.push(manifest.clone())
+        self.graph_of(@all)
+
+    fn manifests(self: @Supervisor) -> Vec<Manifest>
         var all: Vec<Manifest> = vec_new<Manifest>()
         for i in 0..self.services.len()
             all.push(self.services[i].manifest().clone())
-        all.push(manifest.clone())
-        let graph: Graph = graph_new(@all, @self.kernel)
-        match graph.fault(all.len() - 1)
+        all
+
+    fn graph_of(self: @Supervisor, all: @Vec<Manifest>) -> Graph
+        var graph: Graph = graph_new(all, @self.kernel)
+        graph.keep_finished(@self.graph)
+        graph
+
+    # The graph with service `manifest` too, once it can start in it and no
+    # service that runs is stopped by it. Why not, otherwise.
+    fn graph_with(self: @Supervisor, manifest: @Manifest) -> Result<Graph, String>
+        let graph: Graph = self.graph_beside(manifest)
+        match graph.fault(self.services.len())
             Some(fault) => return Err(fault.describe())
             None => pass
         for i in 0..self.services.len()
@@ -1605,7 +1878,24 @@ impl Supervisor
     fn take_in(self: @&Supervisor, manifest: Manifest, graph: Graph)
         var service: Service = service_new(manifest, @self.enables)
         service.current.installed = true
+        if not service.enabled.on
+            service.turn_timer_off()
         self.services.push(service)
+        self.take_graph(graph)
+
+    # Supervise the instance `made`, enabled as its record says. Its place in
+    # the graph is the caller's to give it.
+    fn push_instance(self: @&Supervisor, made: Instance)
+        let enabled: Enabled = self.instances.enabled(made.manifest.name.as_view())
+        var service: Service = service_with(made.manifest, enabled)
+        service.instance = Some(made.spec)
+        if not service.enabled.on
+            service.turn_timer_off()
+        self.services.push(service)
+
+    # Have `graph`, made for the services there are now, in place of the one
+    # before it.
+    fn take_graph(self: @&Supervisor, graph: Graph)
         self.graph = graph
         for i in 0..self.services.len()
             self.services[i].settle_fault(self.graph.fault(i).is_some())
@@ -1842,7 +2132,7 @@ impl Supervisor
                 for f in 0..failed.len()
                     let wanted: StrView = self.graph.name(failed[f])
                     print("[svcd] {self.graph.name(i)} starts without {wanted}, which failed\n")
-                self.services[i].launch(@self.holdings, @&self.logs, now_ms)
+                self.services[i].launch(@self.holdings, @self.numbers, @&self.logs, now_ms)
             Held(on) => self.services[i].wait_for(on, self.graph.name(on))
             Unstarted(on) =>
                 let _ = self.start_inactive(on, now_ms)
@@ -1899,6 +2189,8 @@ impl Supervisor
         for i in 0..self.services.len()
             if self.is_changing(i)
                 names.push(string_from(self.graph.name(i)))
+        for i in 0..self.leaving.len()
+            names.push(self.leaving[i].service.clone())
         names
 
     # A one-shot's start is answered at its exit, which only a stop may bring:
@@ -1929,9 +2221,18 @@ impl Supervisor
     # Stop service `at`, after every active service that requires it, and
     # answer `caller` once its job has ended. `done` opens the verdict.
     fn stop(self: @&Supervisor, at: i64, caller: CapHandle, done: String)
+        self.begin_stop(at, caller, StopKind.Stop(done))
+
+    fn begin_stop(self: @&Supervisor, at: i64, caller: CapHandle, kind: StopKind)
         let states: Vec<State> = self.states()
         let plan: StopPlan = stop_plan(self.graph.stop_order(at, @states))
-        self.stops.push(StopUnderway { caller: caller, service: at, plan: plan, done: done })
+        self.stops.push(StopUnderway { caller: caller, service: at, plan: plan, kind: kind })
+
+    # Stop instance `at` for good, and answer `caller` once nothing is left of
+    # it.
+    fn remove(self: @&Supervisor, at: i64, caller: CapHandle)
+        self.services[at].turn_timer_off()
+        self.begin_stop(at, caller, StopKind.Remove)
 
     # Move the starts and stops under way on, and answer those that are done.
     fn carry_on(self: @&Supervisor, now_ms: i64)
@@ -1947,6 +2248,47 @@ impl Supervisor
                 let _ = self.starts.remove(s)
             else
                 s += 1
+        s = 0
+        while s < self.leaving.len()
+            if self.let_go(self.leaving[s].service.as_view())
+                let gone: Leaving = self.leaving.remove(s)
+                self.answer_removed(@gone)
+            else
+                s += 1
+
+    # Supervise the instance `name`, which has ended, no longer. False while a
+    # start or a stop under way names it by its place.
+    fn let_go(self: @&Supervisor, name: StrView) -> bool
+        let at: i64 = match self.find(name)
+            Some(i) => i
+            None => return true
+        for i in 0..self.starts.len()
+            if self.starts[i].names(at)
+                return false
+        for i in 0..self.stops.len()
+            if self.stops[i].plan.names(at)
+                return false
+        var gone: Service = self.services.remove(at)
+        gone.discard()
+        for i in 0..self.services.len()
+            self.services[i].close_gap(at)
+        for i in 0..self.starts.len()
+            self.starts[i].service = place_after(self.starts[i].service, at)
+            move_up(@&self.starts[i].others, at)
+        for i in 0..self.stops.len()
+            self.stops[i].service = place_after(self.stops[i].service, at)
+            self.stops[i].plan.close_gap(at)
+        self.catching_up = match self.catching_up
+            Some(i) => if i == at then None else Some(place_after(i, at))
+            None => None
+        self.graph.close_gap(at)
+        true
+
+    # Delete what is kept of an instance that is gone, and say so.
+    fn answer_removed(self: @&Supervisor, gone: @Leaving)
+        let name: StrView = gone.service.as_view()
+        let end: Forgotten = self.forget_instance(name)
+        answer(@gone.caller, end.outcome, end.said.as_view())
 
     # Take the stop `s` as far as it goes now: true once it is over and
     # answered.
@@ -1959,12 +2301,17 @@ impl Supervisor
                     self.services[i].watch.close()
                     self.services[i].wind_down(Event.Stop, now_ms)
                 Unended(i) =>
-                    var why: String = self.stops[s].done.clone()
+                    var why: String = self.stops[s].done_already()
                     format_into(@&why, "{self.graph.name(i)} did not stop: its job would not end")
                     answer(@self.stops[s].caller, Outcome.Failed, why.as_view())
                     return true
                 Done =>
-                    self.answer_stopped(@self.stops[s])
+                    match self.stops[s].kind
+                        Stop(_) => self.answer_stopped(@self.stops[s])
+                        Remove =>
+                            let caller: CapHandle = self.stops[s].caller
+                            let name: String = string_from(self.graph.name(self.stops[s].service))
+                            self.leaving.push(Leaving { caller: caller, service: name })
                     return true
 
     # Answer a stop that is done, after a line for each other service that
@@ -1981,7 +2328,7 @@ impl Supervisor
                 format_into(@&others, "stopped {self.graph.name(service)}\n")
         # A caller that has left misses its body as it does its verdict.
         let _ = send_body(@stop.caller, others.as_view())
-        var detail: String = stop.done.clone()
+        var detail: String = stop.done_already()
         if ran
             format_into(@&detail, "stopped {name}")
         else
@@ -2099,9 +2446,14 @@ impl Supervisor
         self: @&Supervisor, at: i64, on: bool, lasting: Lasting,
     ) -> Result<String, NoRecord>
         let name: StrView = self.graph.name(at)
-        self.enables.record(name, on, lasting)?
-        let by_default: bool = self.services[at].manifest().enabled
-        self.services[at].enabled = self.enables.read(name, by_default)
+        if self.services[at].instance.is_some()
+            match self.instances.record_enabled(name, on, lasting)
+                Ok(_) => self.services[at].enabled = self.instances.enabled(name)
+                Err(e) => return Err(NoRecord.Etc(RecordError.Write(e)))
+        else
+            self.enables.record(name, on, lasting)?
+            let by_default: bool = self.services[at].manifest().enabled
+            self.services[at].enabled = self.enables.read(name, by_default)
         let lasts: bool = match lasting
             UntilReboot => false
             Always => var_is_kept()
@@ -2185,10 +2537,7 @@ fn serve(desk: @&Desk, sup: @&Supervisor, users: @&Users, asked: AdminRequest, n
         Hear(notice) =>
             users.hear(notice, grant, caller, now_ms)
             return
-    let number: Option<u16> = match req.service_name()
-        Some(n) => sup.numbers.service_number(n)
-        None => None
-    match refusal_of(@req, grant, number)
+    match refusal_of(@req, grant, sup.subject_of(req.service_name()))
         Some(why) =>
             answer(@caller, Outcome.Refused, why.as_view())
             return
@@ -2201,6 +2550,14 @@ fn serve(desk: @&Desk, sup: @&Supervisor, users: @&Users, asked: AdminRequest, n
             let whole: bool = allows(grant, ADMIN_INSTALL, None)
             let by = Asking { pid: asker_pid, may_install: whole }
             propose(desk, sup, users, @req, caller, by, now_ms)
+            return
+        Instance(op) =>
+            match @req.instance
+                Some(spec) =>
+                    match op
+                        Create => make_instance(sup, @spec, maker_of(sup, users, asker_pid), caller)
+                        Remove => remove_instance(sup, @spec, caller)
+                None => unreachable("a request about an instance names one")
             return
         _ => pass
     match req.service_name()
@@ -2310,6 +2667,112 @@ fn serve_named(
             }
             mint_for(caller, sup.holdings.service, pid, @wanted)
         Handover | List | Install | Approve | StorageSettled => pass
+        Instance(_) => pass
+
+# Who process `pid` is, for an instance's record: a service's, or an
+# account's session's, or a process of init's.
+fn maker_of(sup: @Supervisor, users: @Users, pid: u32) -> String
+    var who: String = string_new()
+    match users.account_of(pid)
+        Some(at) =>
+            format_into(@&who, "account {users.who(at).name.as_view()}")
+            return who
+        None => pass
+    match job_of(pid as i32)
+        Ok(job) =>
+            for i in 0..sup.services.len()
+                match sup.services[i].running
+                    Some(running) =>
+                        if running.job.id().unwrap_or(0) == job
+                            format_into(@&who, "service {sup.services[i].name()}")
+                            return who
+                    None => pass
+        Err(_) => pass
+    string_from("system")
+
+# `svc instance create`: record the instance `spec` says and supervise it,
+# neither running nor enabled.
+fn make_instance(sup: @&Supervisor, spec: @InstanceSpec, by: String, caller: CapHandle)
+    let name: String = spec.service()
+    var said: String = string_new()
+    match made_instance(sup, spec, by)
+        Ok(_) =>
+            format_into(@&said, "{name.as_view()} is made: inactive, disabled")
+            answer(@caller, Outcome.Passed, said.as_view())
+        Err(why) =>
+            format_into(@&said, "no instance {name.as_view()}: {why.as_view()}")
+            answer(@caller, Outcome.Refused, said.as_view())
+
+fn made_instance(sup: @&Supervisor, spec: @InstanceSpec, by: String) -> Result<(), String>
+    let service: String = spec.service()
+    let name: StrView = service.as_view()
+    if not sup.makes_instances()
+        return Err(string_from(NO_INSTANCES))
+    if sup.find(name).is_some() or sup.instances.has(name)
+        return Err(string_from("Exist: there is one already"))
+    if sup.services.len() >= SERVICES_MAX
+        return Err(string_from("svcd supervises as many services as it can"))
+    let made: Instance = sup.instance_of(spec.clone())?
+    let graph: Graph = sup.graph_with(@made.manifest)?
+    match kept(@sup.instances, @InstanceRecord { spec: spec.clone(), by: by })
+        Ok(_) => pass
+        Err(e) =>
+            let _ = sup.instances.delete(name)
+            var why: String = string_new()
+            format_into(@&why, "the record was not written: {e.name()}")
+            return Err(why)
+    if sup.numbers.assign(name).is_some()
+        sup.keep_numbers()
+    sup.push_instance(made)
+    sup.take_graph(graph)
+    Ok(())
+
+# Write `record`, so that a reboot, or a power cut, after the answer finds it.
+fn kept(instances: @InstanceStore, record: @InstanceRecord) -> Result<(), Errno>
+    instances.write(record)?
+    if var_is_kept()
+        sync()?
+    Ok(())
+
+# Delete what is kept of the instance `name`, so that a power cut after the
+# answer finds none of it.
+fn forget_kept(instances: @InstanceStore, name: StrView) -> Result<(), Errno>
+    instances.delete(name)?
+    forget_record(TIMERS_DIR, name)?
+    if var_is_kept()
+        sync()?
+    Ok(())
+
+# `svc instance remove`: stop the instance `spec` names, end its job and
+# delete its record, which may be of one svcd could not supervise.
+fn remove_instance(sup: @&Supervisor, spec: @InstanceSpec, caller: CapHandle)
+    let service: String = spec.service()
+    let name: StrView = service.as_view()
+    if not sup.makes_instances()
+        answer(@caller, Outcome.Refused, NO_INSTANCES)
+        return
+    let at: i64 = match sup.find(name)
+        Some(i) => i
+        None =>
+            if sup.instances.has(name)
+                let end: Forgotten = sup.forget_instance(name)
+                answer(@caller, end.outcome, end.said.as_view())
+                return
+            var none: String = string_new()
+            format_into(@&none, "there is no instance {name}")
+            answer(@caller, Outcome.Refused, none.as_view())
+            return
+    # Said first: one whose job would not end stays, and does not start again.
+    # On a pool with no room for that it is said for this boot, as the
+    # instance may be what filled it.
+    if sup.record_enabled(at, false, Lasting.Always).is_err()
+        match sup.record_enabled(at, false, Lasting.UntilReboot)
+            Ok(_) => pass
+            Err(e) =>
+                let why: String = e.describe()
+                answer(@caller, Outcome.Failed, why.as_view())
+                return
+    sup.remove(at, caller)
 
 # Who asks for an install.
 struct Asking
@@ -2885,7 +3348,9 @@ fn swap_live(
     sup: @&Supervisor, at: i64, running: Running, next: Build, freeze_ms: i64, now_ms: i64,
 ) -> Result<String, FailedSwap>
     let service: @&Service = @&sup.services[at]
-    match live_swap(service, @sup.holdings, @&sup.logs, running, @next, freeze_ms, now_ms)
+    match live_swap(
+        service, @sup.holdings, @sup.numbers, @&sup.logs, running, @next, freeze_ms, now_ms,
+    )
         Ok(took) =>
             service.install(next, now_ms)
             var done: String = string_new()
@@ -3036,8 +3501,8 @@ impl SwapError
 # live service running, thawed if it froze; after, the service is
 # restarted afresh from what it ran before.
 fn live_swap(
-    service: @&Service, holdings: @Holdings, logs: @&Logs, running: Running, build: @Build,
-    freeze_ms: i64, now_ms: i64,
+    service: @&Service, holdings: @Holdings, numbers: @Numbers, logs: @&Logs, running: Running,
+    build: @Build, freeze_ms: i64, now_ms: i64,
 ) -> Result<SwapTook, SwapError>
     let name: StrView = service.name()
     let program: StrView = build.program()
@@ -3047,7 +3512,7 @@ fn live_swap(
         Ok(_) => pass
         Err(e) => return Err(SwapError.NotReadable(e))
     let started: Result<Running, StartError> = start_logged(
-        holdings, logs, @build.manifest, program, Role.Successor,
+        holdings, numbers, logs, @build.manifest, program, Role.Successor,
     )
     let next: Running = match started
         Ok(r) => r
@@ -3140,7 +3605,7 @@ fn swap_overlap(
     let service: @&Service = @&sup.services[at]
     let name: StrView = service.name()
     let started: Result<Running, StartError> = start_logged(
-        holdings, @&sup.logs, @next.manifest, next.program(), Role.Standby,
+        holdings, @sup.numbers, @&sup.logs, @next.manifest, next.program(), Role.Standby,
     )
     let standby: Running = match started
         Ok(r) => r
@@ -3386,6 +3851,10 @@ fn service_new(manifest: Manifest, enables: @Records) -> Service
     var enabled: Enabled = Enabled.by_default(true)
     if not manifest.root_critical
         enabled = enables.read(manifest.name.as_view(), manifest.enabled)
+    service_with(manifest, enabled)
+
+# A service that does not run.
+fn service_with(manifest: Manifest, enabled: Enabled) -> Service
     match enabled.fault()
         Some(fault) =>
             print("[svcd] {manifest.name.as_view()}'s enable record is refused: {fault}\n")
@@ -3415,7 +3884,7 @@ fn service_new(manifest: Manifest, enables: @Records) -> Service
         ping_seq: 0,
         watch: watch_none(),
         runs: job_runs_new(),
-        user: None, collectors: vec_new<Child>(),
+        user: None, instance: None, collectors: vec_new<Child>(),
         seats: vec_new<u32>(),
         delay_ms: 0,
         idle: idle_clock(0, 0),

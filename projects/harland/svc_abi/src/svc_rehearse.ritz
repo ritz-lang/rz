@@ -23,6 +23,10 @@
 # An install names its `manifest` and `binary` and no service, which the
 # manifest names; an approve names the service.
 #
+# An instance makes or removes an instance of a template (docs/SUPERVISOR.md
+# 26.3). It has an `op`, "create" or "remove", and names the instance as
+# src/svc_instance.ritz says; a remove has no limits and no parameters.
+#
 # takes_key says which action has which key; any other is refused by name.
 #
 # A swap to what a signed package holds for the service names the package
@@ -74,12 +78,15 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import svc_abi.svc_logs { LINES_DEFAULT, LINES_LIMIT, LOGS_DEFAULT, LogsAsk }
 import svc_abi.svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_MINT, ADMIN_STORAGE, ADMIN_SWAP,
-    ADMIN_USER, ADMIN_VIEW, is_manifest_name, rights_named, rights_text,
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_INSTALL, ADMIN_INSTANCES, ADMIN_MINT, ADMIN_STORAGE,
+    ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, rights_named, rights_text,
+}
+import svc_abi.svc_instance {
+    InstanceSpec, Param, SpecError, instance_parts, is_supervised_name, spec_in,
 }
 
 # The actions `svc` has, for a refusal.
-const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback or install"
+const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover, rollback, instance or install"
 
 # Any one right will do. Only an approval lets an install take effect.
 const EVERY_RIGHT: u32 = 0xffff ^ ADMIN_STORAGE
@@ -91,6 +98,23 @@ pub const FREEZE_MS_MAX: i64 = 60000
 pub struct EnableAsk
     now: bool                   # and started, or stopped
     until_reboot: bool          # recorded for this boot alone
+
+# What becomes of an instance.
+pub enum InstanceOp
+    Create                      # recorded, neither running nor enabled
+    Remove                      # stopped, and its record gone
+
+impl InstanceOp
+    pub fn word(self: InstanceOp) -> StrView
+        match self
+            Create => "create"
+            Remove => "remove"
+
+    pub fn named(word: StrView) -> Option<InstanceOp>
+        match word
+            "create" => Some(InstanceOp.Create)
+            "remove" => Some(InstanceOp.Remove)
+            _ => None
 
 # What a request asks.
 pub enum Action
@@ -111,6 +135,7 @@ pub enum Action
     Install                     # a signed service, pending until it is approved
     Approve                     # the pending install, and so installed
     StorageSettled              # the services that waited for storage may start
+    Instance(InstanceOp)        # an instance of a template is made or removed
 
 impl Action
     # The action's word in a request and on svc's command line.
@@ -133,6 +158,7 @@ impl Action
             Install => "install"
             Approve => "approve"
             StorageSettled => "storage-settled"
+            Instance(_) => "instance"
 
     # Whether it changes what its service runs or whether it is enabled: two
     # such requests about one service are carried out one after the other.
@@ -141,6 +167,7 @@ impl Action
             Swap(_) => true
             Enable(_) => true
             Disable(_) => true
+            Instance(_) => true
             Restart | Start | Stop | Rollback => true
             Rehearse(_) => false
             Logs(_) => false
@@ -171,6 +198,7 @@ impl Action
             Install => EVERY_RIGHT
             Approve => ADMIN_INSTALL
             StorageSettled => ADMIN_STORAGE
+            Instance(_) => ADMIN_INSTANCES
 
 # A signed package on disk: its directory, and the SHA-256 of the signed index
 # the asker read there.
@@ -187,6 +215,7 @@ pub struct Request
     freeze_ms: Option<i64>      # a swap's freeze limit; None for svcd's own
     manifest: Option<String>    # a swap's new manifest; None to keep the one it runs under
     user: bool                  # of the caller's own services, not the system's
+    instance: Option<InstanceSpec>  # an instance's, which `service` names too
 
 # A request for `action` on `service` that names nothing else.
 pub fn request_new(action: Action, service: Option<StrView>) -> Request
@@ -195,8 +224,15 @@ pub fn request_new(action: Action, service: Option<StrView>) -> Request
         None => None
     Request {
         action: action, service: name, binary: None, package: None, stop_start: false,
-        freeze_ms: None, manifest: None, user: false,
+        freeze_ms: None, manifest: None, user: false, instance: None,
     }
+
+# The request to make or remove the instance `spec` names.
+pub fn instance_request(op: InstanceOp, spec: InstanceSpec) -> Request
+    let service: String = spec.service()
+    var asked: Request = request_new(Action.Instance(op), Some(service.as_view()))
+    asked.instance = Some(spec)
+    asked
 
 # The swap of `service` to what the package `package` holds for it, for one
 # who has checked the package: svcd asks for no rehearsal.
@@ -219,6 +255,9 @@ pub enum RequestError
     BadRights(String)                   # `rights` with a word that is no right
     NotDigest                           # an index that is not 64 hex digits
     BesidePackage(StrView)              # a key a swap to a package can't take
+    BadOp(String)                       # an instance's `op` that is none
+    BadInstance(SpecError)
+    NotForRemove(StrView)               # a key only the making of an instance has
 
 impl RequestError
     pub fn describe(self: @RequestError) -> String
@@ -239,6 +278,9 @@ impl RequestError
             BadRights(r) => format_into(@&out, "`{r.as_view()}` is not a list of rights")
             NotDigest => format_into(@&out, "`index` is not the hex of a SHA-256")
             BesidePackage(k) => format_into(@&out, "`{k}` is not a key beside `package`")
+            BadOp(op) => format_into(@&out, "`{op.as_view()}` is not create or remove")
+            BadInstance(e) => out = e.describe()
+            NotForRemove(k) => format_into(@&out, "`{k}` is not a key of an instance's remove")
         out
 
 # The request `text` holds, or why it is refused.
@@ -258,6 +300,9 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
     for key in REQUEST_KEYS
         if doc.get(key).is_some() and not takes_key(named.word(), key)
             return Err(RequestError.NotFor(key, named.word()))
+    match named
+        Instance(_) => return instance_asked(@doc)
+        _ => pass
     let service: Option<StrView> = service_of(@doc, named)?
     var request: Request = request_new(flags_of(@doc, named)?, service)
     request.package = package_of(@doc)?
@@ -278,13 +323,29 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
     request.user = flag(@doc, "user")?
     Ok(request)
 
+# The request about an instance `doc` holds.
+fn instance_asked(doc: @TomlDocument) -> Result<Request, RequestError>
+    let word: StrView = required_text(doc, "op")?
+    let op: InstanceOp = match InstanceOp.named(word)
+        Some(o) => o
+        None => return Err(RequestError.BadOp(string_from(word)))
+    match op
+        Create => pass
+        Remove =>
+            for key in MAKING_KEYS
+                if doc.get(key).is_some()
+                    return Err(RequestError.NotForRemove(key))
+    match spec_in(doc)
+        Ok(spec) => Ok(instance_request(op, spec))
+        Err(e) => Err(RequestError.BadInstance(e))
+
 # The service a request for `action` names, which a list and a
 # storage-settled leave out, and an install, whose manifest names it.
 fn service_of(doc: @TomlDocument, action: Action) -> Result<Option<StrView>, RequestError>
     if not takes_key(action.word(), "service")
         return Ok(None)
     let service: StrView = required_text(doc, "service")?
-    if not is_manifest_name(service)
+    if not is_supervised_name(service)
         return Err(RequestError.BadName(string_from(service)))
     Ok(Some(service))
 
@@ -299,6 +360,7 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Mint(_) => Ok(Action.Mint(rights_in(doc)?))
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
         Install | Approve | StorageSettled => Ok(action)
+        Instance(_) => Ok(action)
 
 fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
     let words: StrView = required_text(doc, "rights")?
@@ -363,10 +425,13 @@ fn optional_path(doc: @TomlDocument, key: StrView) -> Result<Option<String>, Req
         None => Ok(None)
 
 # The keys of a request beside its action.
-const REQUEST_KEYS: [16]StrView = [
+const REQUEST_KEYS: []StrView = [
     "service", "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
     "package", "index", "now", "until_reboot", "user", "lines", "follow", "boot", "rights",
+    "template", "op", "instance", "memory_mib", "cpu_weight", "procs_max", "params",
 ]
+# What a template is filled in with to make an instance.
+const MAKING_KEYS: []StrView = ["memory_mib", "cpu_weight", "procs_max", "params"]
 # What a package says itself.
 const PACKAGED_KEYS: [2]StrView = ["binary", "manifest"]
 
@@ -383,7 +448,8 @@ fn is_request_key(key: StrView) -> bool
 fn takes_key(word: StrView, key: StrView) -> bool
     match key
         "service" =>
-            not word.eq("list") and not word.eq("install") and not word.eq("storage-settled")
+            not word.eq("list") and not word.eq("install") and
+                not word.eq("storage-settled") and not word.eq("instance")
         "binary" =>
             word.eq("rehearse") or word.eq("swap") or word.eq("restart") or word.eq("install")
         "state" => word.eq("rehearse")
@@ -401,8 +467,16 @@ fn takes_key(word: StrView, key: StrView) -> bool
         "user" =>
             not word.eq("rehearse") and not word.eq("swap") and not word.eq("handover") and
                 not word.eq("rollback") and not is_for_services(word) and
-                not word.eq("install") and not word.eq("approve") and not word.eq("logs")
+                not word.eq("install") and not word.eq("approve") and not word.eq("logs") and
+                not word.eq("instance")
         "rights" => word.eq("mint")
+        "template" => word.eq("instance")
+        "op" => word.eq("instance")
+        "instance" => word.eq("instance")
+        "memory_mib" => word.eq("instance")
+        "cpu_weight" => word.eq("instance")
+        "procs_max" => word.eq("instance")
+        "params" => word.eq("instance")
         _ => false
 
 impl Request
@@ -410,6 +484,14 @@ impl Request
     pub fn text(self: @Request) -> String
         var out: String = string_new()
         format_into(@&out, "action = \"{self.action.word()}\"\n")
+        match self.action
+            Instance(op) =>
+                format_into(@&out, "op = \"{op.word()}\"\n")
+                match @self.instance
+                    Some(spec) => spec.lines_into(@&out)
+                    None => unreachable("instance_request gives it one")
+                return out
+            _ => pass
         text_line(@&out, "service", self.service_name())
         text_line(@&out, "binary", self.binary_path())
         match @self.package
@@ -432,6 +514,7 @@ impl Request
                 format_into(@&out, "rights = \"{words.as_view()}\"\n")
             Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
             Install | Approve | StorageSettled => pass
+            Instance(_) => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -615,6 +698,9 @@ pub enum UsageError
     NotANumber(StrView)         # a flag that takes a number, given other text
     NotFor(StrView, StrView)    # a flag the action has no use for: flag, action
     Unknown(StrView)
+    NoOp                        # an instance's, neither create nor remove
+    NotAnInstance(StrView)
+    NotAParam(StrView)          # a --param with no `=`
 
 impl UsageError
     pub fn describe(self: @UsageError) -> String
@@ -630,6 +716,9 @@ impl UsageError
             NotANumber(f) => format_into(@&out, "{f} takes a number")
             NotFor(f, a) => format_into(@&out, "{f} is not a flag of {a}")
             Unknown(a) => format_into(@&out, "unknown argument `{a}`")
+            NoOp => out.push_str("neither create nor remove")
+            NotAnInstance(s) => format_into(@&out, "`{s}` is not TEMPLATE@NAME")
+            NotAParam(p) => format_into(@&out, "`{p}` is not KEY=VALUE")
         out
 
 pub const USAGE_REHEARSE: StrView = "usage: svc rehearse SERVICE --binary PATH [--state] [--dir DIR]"
@@ -642,6 +731,7 @@ pub const USAGE_ENABLE: StrView = "       svc [--user] enable|disable [--now] [-
 pub const USAGE_HANDOVER: StrView = "       svc handover NAME [--dir DIR]"
 pub const USAGE_ROLLBACK: StrView = "       svc rollback SERVICE [--dir DIR]"
 pub const USAGE_INSTALL: StrView = "       svc install MANIFEST --binary PATH | install --approve SERVICE"
+pub const USAGE_INSTANCE: StrView = "       svc instance create TEMPLATE@NAME [--param KEY=VALUE]... [--memory-mib N] [--cpu-weight N] [--procs-max N] [--dir DIR] | instance remove TEMPLATE@NAME [--dir DIR]"
 
 # The action `word` names, its flags not yet read; None for no action.
 fn action_named(word: StrView) -> Option<Action>
@@ -663,6 +753,7 @@ fn action_named(word: StrView) -> Option<Action>
         "install" => Some(Action.Install)
         "approve" => Some(Action.Approve)
         "storage-settled" => Some(Action.StorageSettled)
+        "instance" => Some(Action.Instance(InstanceOp.Create))
         _ => None
 
 # Whether the action `word` is one a service or init asks for and `svc` does
@@ -721,6 +812,9 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         return Err(UsageError.BadAction(word))
     if user_first and not takes_flag(word, "--user")
         return Err(UsageError.NotFor("--user", word))
+    match named
+        Instance(_) => return instance_invocation(args, default_dir)
+        _ => pass
     var request: Request = request_new(named, None)
     request.user = user_first
     var dir: StrView = default_dir
@@ -791,6 +885,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         Mint(_) => pass
         Approve | StorageSettled => pass
+        Instance(_) => pass
         Install =>
             if not request.action.is_an_approval()
                 if request.manifest.is_none()
@@ -800,3 +895,58 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             else if request.manifest.is_some() or request.binary.is_some()
                 return Err(UsageError.NotFor("--approve", "a proposal"))
     Ok(Invocation { request: request, dir: dir })
+
+# `svc instance create|remove TEMPLATE@NAME [flags]`, the flags before or
+# after the name.
+fn instance_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Invocation, UsageError>
+    let op: InstanceOp = match InstanceOp.named(if args.len > 2 then args[2] else "")
+        Some(o) => o
+        None => return Err(UsageError.NoOp)
+    var dir: StrView = default_dir
+    var named: Option<InstanceSpec> = None
+    var asked: InstanceSpec = InstanceSpec.new("", "")
+    var i: i64 = 3
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.starts_with("-")
+            if arg.eq("--dir")
+                dir = value_after(args, i)?
+            else if op == InstanceOp.Remove
+                return Err(UsageError.NotFor(arg, "instance remove"))
+            else
+                spec_flag(@&asked, args, i)?
+            i += 2
+            continue
+        if named.is_some()
+            return Err(UsageError.Unknown(arg))
+        match instance_parts(arg)
+            Some(parts) => named = Some(InstanceSpec.new(parts.template, parts.name))
+            None => return Err(UsageError.NotAnInstance(arg))
+        i += 1
+    var spec: InstanceSpec = match named
+        Some(s) => s
+        None => return Err(UsageError.NoService)
+    spec.params = asked.params
+    spec.limits = asked.limits
+    Ok(Invocation { request: instance_request(op, spec), dir: dir })
+
+# Take the flag at `args[i]` and the value after it into `spec`.
+fn spec_flag(spec: @&InstanceSpec, args: Span<StrView>, i: i64) -> Result<(), UsageError>
+    match args[i]
+        "--param" =>
+            let given: StrView = value_after(args, i)?
+            let equals: i64 = given.find_byte('=')
+            if equals >= given.len
+                return Err(UsageError.NotAParam(given))
+            let value: String = string_from(given.skip(equals + 1))
+            spec.params.push(Param { key: string_from(given.take(equals)), value: value })
+        "--memory-mib" => spec.limits.memory_mib = Some(number_after(args, i)?)
+        "--cpu-weight" => spec.limits.cpu_weight = Some(number_after(args, i)?)
+        "--procs-max" => spec.limits.procs_max = Some(number_after(args, i)?)
+        _ => return Err(UsageError.Unknown(args[i]))
+    Ok(())
+
+fn number_after(args: Span<StrView>, i: i64) -> Result<i64, UsageError>
+    match value_after(args, i)?.parse_i64()
+        Some(n) => Ok(n)
+        None => Err(UsageError.NotANumber(args[i]))
