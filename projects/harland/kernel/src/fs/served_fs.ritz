@@ -30,7 +30,9 @@ import fs.served_form {
 }
 import fs.space { KfsSpace }
 import fs.store_proxy { ProxyEnd, OpenAs, EntriesRead, Written, PROXY_PIECE_MAX }
-import fs.link_rows { LinkWait, StoreLinkError }
+import fs.link_rows { LinkWait, StoreLinkError, link_until, link_wait_mount }
+import ipc.service { service_server }
+import proc.table { proc_current_pid, proc_reap_current }
 import fs.store_link { store_link_of, store_link_share, store_link_current }
 
 # proc/sched imports fs/syscall, which imports this module: the scheduler
@@ -51,8 +53,9 @@ pub struct ServedPath
     served: ServedBy
     path: StrView           # the whole path, as the caller resolved it
 
-# An fd's file or directory in a service: the service that gave the handle,
-# so a call after it left is Io, not a call on another's handle. A spawn
+# An fd's file or directory in a service: the process that gave the handle,
+# so a call after it exited is Restarted, not a call on another's handle. A
+# spawn
 # shares it (served_give): each holder's exchange then has the handle under
 # this one id, and each process's calls take its own exchange.
 pub struct ServedFile
@@ -72,30 +75,59 @@ pub fn served_path(path: StrView) -> Option<ServedPath>
         Some(s) => Some(ServedPath { served: s, path: path })
         None => None
 
-# The caller's exchange with `sp`'s service, made now if it has none. On an
-# AP the making moves the caller to the BSP and back.
+# The caller's exchange with `sp`'s service, made now if it has none. While
+# the service has no server the caller waits for the next one; if that is
+# the caller itself, which has yet to mount, it is Busy.
 fn path_end(sp: @ServedPath) -> Result<@&ProxyEnd<LinkWait>, Errno>
-    let mount: StrView = sp.path.take(sp.served.mount_len)
-    match store_link_of(@sp.served, mount)
-        Ok(_) => pass
+    let until: u64 = link_until()
+    loop
+        let at: ServedBy = match served_table().at(sp.path)
+            Some(found) => found
+            None => return Err(Errno.Io)
+        if at.pid == 0
+            if service_server(at.service).unwrap_or(0) as u64 == proc_current_pid()
+                return Err(Errno.Busy)
+            match link_wait_mount(at.service, until)
+                Ok(_) => continue
+                Err(why) => return Err(why.errno())
+        match link_made(at.pid, sp.path.take(at.mount_len), until)
+            Ok(_) =>
+                match store_link_current(at.pid)
+                    Some(end) => return Ok(end)
+                    None => pass
+            Err(why) =>
+                if why != StoreLinkError.NoService or proc_reap_current() != 0
+                    return Err(why.errno())
+        # Nothing to call: its server left meanwhile, or let the exchange go
+        # at once and serves on.
+        if served_table().mount_of(at.pid).is_some()
+            return Err(Errno.Io)
+
+# The caller has an exchange with process `service`, which serves `mount`.
+# On an AP the making moves the caller to the BSP and back.
+fn link_made(service: u32, mount: StrView, until: u64) -> Result<(), StoreLinkError>
+    match store_link_of(service, mount, until)
+        Ok(_) => return Ok(())
         Err(why) =>
             if why != StoreLinkError.Forward
-                return Err(why.errno())
-            sched_forward()
-            let made: Result<@&ProxyEnd<LinkWait>, StoreLinkError> = store_link_of(@sp.served, mount)
-            sched_return_home()
-            match made
-                Ok(_) => pass
-                Err(e) => return Err(e.errno())
-    match store_link_current(sp.served.pid)
-        Some(end) => Ok(end)
-        None => Err(Errno.Io)
+                return Err(why)
+    sched_forward()
+    let made: Result<@&ProxyEnd<LinkWait>, StoreLinkError> = store_link_of(service, mount, until)
+    sched_return_home()
+    match made
+        Ok(_) => Ok(())
+        Err(why) => Err(why)
 
-# The exchange an fd's handle belongs to: Io once its service has left.
+# The exchange an fd's handle belongs to. Restarted once the process that
+# gave the handle has exited; Io when it let the exchange go and serves on.
 fn file_end(f: @ServedFile) -> Result<@&ProxyEnd<LinkWait>, Errno>
     match store_link_current(f.service)
         Some(end) => Ok(end)
-        None => Err(Errno.Io)
+        None => Err(if is_stale(f) then Errno.Restarted else Errno.Io)
+
+# Whether the process that gave `f`'s handle has exited.
+fn is_stale(f: @ServedFile) -> bool
+    served_table().mount_of(f.service).is_none()
 
 fn stat_from(r: Result<StatRecord, Errno>) -> Result<Stat, Errno>
     let rec: StatRecord = r?
@@ -110,17 +142,20 @@ pub fn served_open(sp: @ServedPath, flags: i32, mode: u32) -> Result<ServedFile,
     else
         let how: OpenAs = open_as(flags, mode)
         end.open(sp.path, @how)?
-    Ok(ServedFile { service: sp.served.pid, handle: handle })
+    Ok(ServedFile { service: end.waiter().server(), handle: handle })
 
 # A spawn gives the child in slot `child_slot` the file `f` its parent,
 # process `giver`, holds (STORE_SHARE): the child's exchange, made now if
 # it has none, gets `f`'s handle under the same id. The parent waits for
-# the service. The BSP's.
+# the service. The BSP's. A handle of a server that has exited goes as it
+# is: the child is told Restarted at its first call on it.
 pub fn served_give(f: @ServedFile, child_slot: i32, giver: u32) -> Result<(), Errno>
     let mount: StrView = match served_table().mount_of(f.service)
         Some(m) => m
-        None => return Err(Errno.Io)
-    store_link_share(child_slot, f.service, mount, f.handle, giver)
+        None => return Ok(())
+    match store_link_share(child_slot, f.service, mount, f.handle, giver)
+        Ok(_) => Ok(())
+        Err(e) => if is_stale(f) then Ok(()) else Err(e)
 
 pub fn served_close(f: @ServedFile) -> Result<(), Errno>
     let end: @&ProxyEnd<LinkWait> = file_end(f)?
@@ -230,7 +265,8 @@ pub fn served_sync(caller: u32) -> ServedSyncs
     sync_mounts(served_table(), caller, served_sync_one)
 
 fn served_sync_one(m: @ServedMount) -> Result<(), Errno>
-    let sp = ServedPath { served: ServedBy { pid: m.pid, mount_len: m.prefix.len }, path: m.prefix }
+    let by = ServedBy { service: m.service, pid: m.pid, mount_len: m.prefix.len }
+    let sp = ServedPath { served: by, path: m.prefix }
     let end: @&ProxyEnd<LinkWait> = path_end(@sp)?
     end.sync()
 
@@ -249,13 +285,13 @@ pub fn served_rmdir(sp: @ServedPath) -> Result<(), Errno>
 # A rename or a link stays within one service: Xdev across two, as across
 # two pools.
 pub fn served_rename(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
-    if from.served.pid != to.served.pid
+    if from.served.service != to.served.service
         return Err(Errno.Xdev)
     let end: @&ProxyEnd<LinkWait> = path_end(from)?
     end.rename(from.path, to.path)
 
 pub fn served_link(from: @ServedPath, to: @ServedPath) -> Result<(), Errno>
-    if from.served.pid != to.served.pid
+    if from.served.service != to.served.service
         return Err(Errno.Xdev)
     let end: @&ProxyEnd<LinkWait> = path_end(from)?
     end.link(from.path, to.path)

@@ -10,8 +10,12 @@
 # The service is a process, so nothing it writes is trusted: an answer's
 # count is checked against what was asked before a byte is copied, a stat
 # or a space record is copied out of the arena whole, and a ring the
-# service broke ends the exchange (`gone`) with Io for this and every
-# later call.
+# service broke ends the exchange with Io for this and every later call,
+# and one whose service exited with Restarted.
+#
+# A call that reaches the waiter's limit is TimedOut, and the exchange goes
+# on. The service still owes its answer, which the next call waits for
+# first; a handle that answer opens is nobody's, so it is closed.
 #
 # Pure over the Waiter: test/test_store_proxy.ritz runs every call against
 # a scripted service on a host region.
@@ -27,7 +31,8 @@ import storage_abi.exchange {
 }
 import storage_abi.request { StoreKind, ReqArgs, NO_ARGS }
 import storage_abi.ring { StoreClient }
-import storage_abi.client { Waiter, Call, Answered, CallError, store_call }
+import storage_abi.exchange { StoreDone }
+import storage_abi.client { Waiter, Call, Answered, CallError, store_answer, store_call }
 
 # The most bytes one Read or Write request moves: the arena less room for
 # nothing else, since neither carries a path.
@@ -58,17 +63,23 @@ pub struct LinkAt
     end: i64
     len: i64
 
-# One process's end of its exchange: the ring, how it waits, the next tag,
-# and whether the exchange is over.
+# The answer a call left behind when it timed out.
+struct Owed
+    tag: u32
+    opens: bool             # it may bring a handle
+
+# One process's end of its exchange: the ring, how it waits, the last tag,
+# the answer the service owes, and why the exchange is over once it is.
 pub struct ProxyEnd<W>
     client: StoreClient
     waiter: W
     tag: u32
-    gone: bool
+    owed: Option<Owed>
+    over: Option<Errno>
 
 impl<W: Waiter> ProxyEnd<W>
     pub fn new(client: StoreClient, waiter: W) -> ProxyEnd<W>
-        ProxyEnd { client: client, waiter: waiter, tag: 0, gone: false }
+        ProxyEnd { client: client, waiter: waiter, tag: 0, owed: None, over: None }
 
     pub fn waiter(self: @&ProxyEnd<W>) -> @&W
         @&self.waiter
@@ -287,13 +298,43 @@ impl<W: Waiter> ProxyEnd<W>
         Ok((n, a.aux))
 
     # One request and its answer: Ok when the service did it, its errno
-    # when it refused, Io when the exchange is over.
+    # when it refused, TimedOut when the answer did not come in time, and
+    # Io or Restarted when the exchange is over.
     fn ask(
         self: @&ProxyEnd<W>, kind: StoreKind, args: ReqArgs, path: StrView, path2: StrView,
         data: i64, put: Span<u8>,
     ) -> Result<Answered, Errno>
-        if self.gone
-            return Err(Errno.Io)
+        self.waiter.starts()
+        self.take_owed()?
+        self.send(kind, args, path, path2, data, put)
+
+    # The answer a timed-out call left, taken, and the handle it opened
+    # closed: the exchange is free for the next call.
+    fn take_owed(self: @&ProxyEnd<W>) -> Result<(), Errno>
+        let owed: Owed = match self.owed
+            Some(o) => o
+            None => return Ok(())
+        let answer: Result<StoreDone, CallError> =
+            store_answer<W>(@&self.client, @&self.waiter, owed.tag)
+        let done: StoreDone = match answer
+            Ok(d) => d
+            Err(why) => return Err(self.failed(why))
+        self.owed = None
+        if not owed.opens or done.status != 0
+            return Ok(())
+        let handle: u32 = handle_in(done.value)?
+        match self.send(StoreKind.Close, handle_args(handle), "", "", 0, span_empty<u8>())
+            Ok(_) => Ok(())
+            Err(e) => if self.owed.is_some() or self.over.is_some() then Err(e) else Ok(())
+
+    # Send one request with nothing owed, and wait for its answer.
+    fn send(
+        self: @&ProxyEnd<W>, kind: StoreKind, args: ReqArgs, path: StrView, path2: StrView,
+        data: i64, put: Span<u8>,
+    ) -> Result<Answered, Errno>
+        match self.over
+            Some(why) => return Err(why)
+            None => pass
         self.tag = self.tag +% 1
         let call: Call = Call { kind: kind, args: args, path: path, path2: path2, data: data, put: put }
         let answered: Result<Answered, CallError> = store_call<W>(@&self.client, @&self.waiter, self.tag, @call)
@@ -307,13 +348,27 @@ impl<W: Waiter> ProxyEnd<W>
                     Some(e) => Err(e)
                     None => Err(Errno.Io)
             Err(why) =>
-                match why
-                    TooBig => Err(Errno.NameTooLong)
-                    Busy => Err(self.broke())
-                    Broken(_) => Err(self.broke())
-                    Stray(_) => Err(self.broke())
-                    Gone => Err(self.broke())
-                    Fault => Err(Errno.Fault)
+                let e: Errno = self.failed(why)
+                if e == Errno.TimedOut
+                    self.owed = Some(Owed {
+                        tag: self.tag, opens: kind == StoreKind.Open or kind == StoreKind.OpenDir,
+                    })
+                Err(e)
+
+    # The errno of a call with no answer; the exchange is over but where the
+    # request never went out or is only late.
+    fn failed(self: @&ProxyEnd<W>, why: CallError) -> Errno
+        match why
+            TooBig => Errno.NameTooLong
+            Fault => Errno.Fault
+            TimedOut => Errno.TimedOut
+            Restarted =>
+                self.over = Some(Errno.Restarted)
+                Errno.Restarted
+            Busy => self.broke()
+            Broken(_) => self.broke()
+            Stray(_) => self.broke()
+            Gone => self.broke()
 
     # The answer's first bytes into `out`, which the caller may have lost
     # while it was parked. The exchange is whole either way.
@@ -326,7 +381,7 @@ impl<W: Waiter> ProxyEnd<W>
 
     # The exchange is over: the service broke it or left.
     fn broke(self: @&ProxyEnd<W>) -> Errno
-        self.gone = true
+        self.over = Some(Errno.Io)
         Errno.Io
 
 
@@ -378,6 +433,9 @@ fn open_flags(how: @OpenAs) -> u16
 
 # A handle id from an answer: never 0, which no handle is.
 fn handle_of(a: Answered) -> Result<u32, Errno>
-    if a.value == 0 or a.value > 0xFFFF_FFFF
+    handle_in(a.value)
+
+fn handle_in(value: u64) -> Result<u32, Errno>
+    if value == 0 or value > 0xFFFF_FFFF
         return Err(Errno.Io)
-    Ok(a.value as u32)
+    Ok(value as u32)

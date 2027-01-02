@@ -5,10 +5,12 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import storage_abi.exchange { StoreReq, StoreDone, STORE_REGION_SIZE, STORE_ARENA_SIZE }
+import storage_abi.exchange {
+    StoreReq, StoreDone, STORE_REGION_SIZE, STORE_ARENA_SIZE, STORE_WITHDRAWN,
+}
 import storage_abi.request { StoreKind, NO_ARGS }
 import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
-import storage_abi.client { Call, Answered, CallError, Waiter, store_call }
+import storage_abi.client { Call, Answered, CallError, Waiter, store_answer, store_call }
 
 # A service run inside the client's wait: it answers the request it finds
 # with `status`, echoing the tag (or `forge_tag` when set), and counts
@@ -18,18 +20,24 @@ struct Script
     status: i32
     forge_tag: u32
     silent: bool                  # never answers
+    times_out: bool               # each wait ends at its limit
     notifies: i64
     waits: i64
     no_buffer: bool               # the caller's data is not there to copy
     seen: StoreReq
 
 impl Waiter for Script
+    fn starts(self: @&Script)
+        pass
+
     fn notify(self: @&Script) -> Result<(), CallError>
         self.notifies += 1
         Ok(())
 
     fn wait(self: @&Script, client: @StoreClient) -> Result<(), CallError>
         self.waits += 1
+        if self.times_out
+            return Err(CallError.TimedOut)
         if self.waits > 3
             return Err(CallError.Gone)
         if self.silent
@@ -55,7 +63,7 @@ impl Waiter for Script
 fn script(mem: @Vec<u8>) -> Script
     Script {
         server: StoreServer.new(store_region(mem.as_ptr() as u64)), status: 0, forge_tag: 0,
-        silent: false, notifies: 0, waits: 0, no_buffer: false,
+        silent: false, times_out: false, notifies: 0, waits: 0, no_buffer: false,
         seen: StoreReq {
             kind: 0, flags: 0, tag: 0, handle: 0, _pad: 0, offset: 0, arg: 0, path_off: 0, path_len: 0,
             path2_off: 0, path2_len: 0, data_off: 0, data_len: 0, _rsv: 0,
@@ -169,4 +177,56 @@ fn test_store_call_gives_up_when_the_wait_does() -> i32
                 _ => assert false, "Gone"
     assert s.waits == 4, "it waited until the wait gave up"
     assert mem.get(0x204) == 0, "the client is awake again"
+    0
+
+# Whether `r` failed with TimedOut.
+fn timed_out(r: @Result<Answered, CallError>) -> bool
+    match r
+        Ok(_) => false
+        Err(why) =>
+            match why
+                TimedOut => true
+                _ => false
+
+[[test]]
+fn test_store_call_that_times_out_withdraws_its_request() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.times_out = true
+    let r: Result<Answered, CallError> = store_call<Script>(@&client, @&s, 9, @stat_call("/a"))
+    assert timed_out(@r), "the limit ends it"
+    match s.server.take()
+        Ok(t) =>
+            match t
+                Request(seq, req) =>
+                    assert req.kind == STORE_WITHDRAWN, "the service finds nothing to do"
+                    assert req.tag == 9 and req.flags == 0, "under the same tag"
+                    let done = StoreDone { tag: req.tag, status: -22, value: 0, aux: 0, _pad: 0 }
+                    s.server.answer(seq, done).unwrap()
+                Empty | Stalled => assert false, "its slot is still the service's to answer"
+        Err(_) => assert false, "a whole ring"
+    match store_answer<Script>(@&client, @&s, 9)
+        Ok(done) => assert done.status == -22, "the answer that was owed"
+        Err(_) => assert false, "answered"
+    s.times_out = false
+    assert store_call<Script>(@&client, @&s, 10, @stat_call("/b")).is_ok(), "and the exchange goes on"
+    0
+
+[[test]]
+fn test_store_call_leaves_a_close_that_times_out_to_be_done() -> i32
+    let mem: Vec<u8> = vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+    var client: StoreClient = StoreClient.new(store_region(mem.as_ptr() as u64))
+    var s: Script = script(@mem)
+    s.times_out = true
+    let none: [0]u8 = []
+    let call = Call { kind: StoreKind.Close, args: NO_ARGS, path: "", path2: "", data: 0, put: @none }
+    let r: Result<Answered, CallError> = store_call<Script>(@&client, @&s, 3, @call)
+    assert timed_out(@r)
+    match s.server.take()
+        Ok(t) =>
+            match t
+                Request(_, req) => assert req.kind == StoreKind.Close as u16, "nobody closes it again"
+                Empty | Stalled => assert false, "sent"
+        Err(_) => assert false, "a whole ring"
     0
