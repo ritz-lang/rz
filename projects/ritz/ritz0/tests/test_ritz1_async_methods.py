@@ -1591,6 +1591,22 @@ HELD_ROWS = {
         "async fn keep(r: @&**[3]i32) -> @&**[3]i32\n    let t: i32 = await tick()\n    r\n\n"
         "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
         "    let r: @&**[3]i32 = await keep(@&pp)\n    (***r)[2]\n", 3, 0),
+    "references_to_a_pointer_to_a_pointer_to_an_nd_array": (
+        "enum Got\n    At(**[2][3]i32, i32)\n    Nothing\n\n"
+        "async fn keep(r: @&**[2][3]i32) -> @&**[2][3]i32\n    let t: i32 = await tick()\n    (***r)[0][0] = t + 1\n    r\n\n"
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
+        "    var pp: **[2][3]i32 = @&p\n    let r: @&**[2][3]i32 = @&pp\n    let s = await keep(r)\n"
+        "    (***r)[1][1] = 50\n    var h: Got = Got.At(@&p, 100)\n"
+        "    match @&h\n        At(q, n) =>\n            let t: i32 = await tick()\n"
+        "            (***q)[1][0] = (***s)[0][0]\n            g[1][0] + (***q)[1][1] + (***r)[1][2] + t + *n\n"
+        "        Nothing => 0\n", 166, 0),
+    "references_to_a_pointer_to_a_pointer_to_a_fn": (
+        "enum Got\n    At(**fn(i32) -> i32, i32)\n    Nothing\n\n"
+        "async fn keep(r: @&**fn(i32) -> i32) -> @&**fn(i32) -> i32\n    let t: i32 = await tick()\n    r\n\n"
+        "async fn go() -> i32\n    var f: fn(i32) -> i32 = dbl\n    var p: *fn(i32) -> i32 = @&f\n"
+        "    var pp: **fn(i32) -> i32 = @&p\n    let s = await keep(@&pp)\n    var h: Got = Got.At(@&p, 3)\n"
+        "    match @&h\n        At(q, n) =>\n            let t: i32 = await tick()\n"
+        "            (***q)(*n) + (***s)(10) + t\n        Nothing => 0\n", 32, 0),
     "local_reference_to_a_pointer_to_an_nd_array": (
         "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
         "    let r: @*[2][3]i32 = @p\n    let t: i32 = await tick()\n    (*r)[1][2] + t\n", 9, 0),
@@ -2391,15 +2407,6 @@ MOVE_REFUSALS = {
         "    match some2()\n        Some(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
         "        None => 0\n",
         "use of moved value: `xs` (moved at ", "xs) + a"),
-    # open #7578: no field keeps a reference to a `**[N][M]T`, which ritz0 runs.
-    "lent_pointer_to_a_pointer_to_an_nd_array_across_an_await": (
-        "enum Got\n    At(**[2][3]i32, i32)\n    Nothing\n\n"
-        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
-        "    var h: Got = Got.At(@&p, 2)\n"
-        "    match @&h\n        At(q, n) =>\n            let t: i32 = await tick()\n            t + *n\n"
-        "        Nothing => 0\n",
-        "ritz1 can't yet keep `q`, a pointer to a pointer to an N-D array this arm lends out of the place its `match @&` matches, across the arm's states",
-        "q, n)"),
     # A held future's result is moved out by the await of it.
     "held_future_awaited_twice": (
         "async fn makes(n: i32) -> Loud\n    let t: i32 = await tick()\n    Loud { id: n }\n\n"
