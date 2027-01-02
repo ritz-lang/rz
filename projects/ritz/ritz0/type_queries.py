@@ -766,14 +766,25 @@ class TypeQueriesMixin:
         return None
 
     def _get_iterator_element_type(self, iter_type: rast.Type) -> rast.Type:
-        """Get element type from an iterator type."""
+        """What `for x in` a value of `iter_type` binds (§6.3): a range's integer,
+        or the element of an array, Vec, Span or StrView, held by value or behind
+        a reference."""
         if isinstance(iter_type, rast.NamedType):
             if iter_type.name == 'Range':
                 return rast.NamedType(iter_type.span, 'i64', [])
-        resolved = self._resolve_alias(iter_type)
-        if isinstance(resolved, rast.ArrayType):
-            return resolved.inner
-        return rast.NamedType(None, 'unknown', [])
+        held = self._resolve_alias(iter_type)
+        while isinstance(held, (rast.PtrType, rast.RefType)):
+            held = self._resolve_alias(held.inner)
+        if isinstance(held, rast.ArrayType):
+            return held.inner
+        element = None
+        if isinstance(held, rast.NamedType):
+            if held.name == 'StrView':
+                return rast.NamedType(held.span, 'u8', [])
+            if held.name in ('Vec', 'Span') and len(held.args) == 1:
+                return held.args[0]
+            element = self._mangled_buffer_element(held.name)
+        return element if element is not None else rast.NamedType(None, 'unknown', [])
 
     def _get_type_name(self, ty: rast.Type) -> str:
         """Get the base type name for method lookup."""
