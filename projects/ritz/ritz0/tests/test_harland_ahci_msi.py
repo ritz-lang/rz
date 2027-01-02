@@ -84,7 +84,7 @@ def _check_ahci_request_does_not_hold_irqs_off():
     # could ever wait on the vector.
     body = _body(_code(AHCI), "ahci_disk_rw")
     assert "spin_lock(" not in body
-    assert "ahci_disk_take(disk)" in body and "ahci_disk_give(disk)" in body
+    assert body.index("disk.turn.take()") < body.index("ahci_rw_locked(") < body.index("disk.turn.give()")
 
 
 def _check_ahci_msi_comes_up_with_postinit_and_vector_last():

@@ -1,0 +1,49 @@
+# Whose request an AHCI disk is serving: one at a time, each for as long as
+# its commands take. A request from another process or another CPU waits its
+# turn, asleep on the interrupt wait queue when its CPU has a process to park.
+
+import io { cpu_pause }
+import proc.table { BLOCK_IRQ, proc_block }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock }
+
+# The kernel's interrupt wait queue (proc/waitq.ritz) and scheduler. Declared,
+# not imported, as drivers/irq_wait.ritz does: proc/sched reaches the block
+# drivers, so importing it here would close an import cycle.
+extern fn waitq_can_park() -> bool
+extern fn waitq_wake_irq()
+extern fn sched_block()
+
+pub struct DiskTurn
+    taken: bool
+    lock: SpinLock              # guards `taken` only, never a request
+
+impl DiskTurn
+    # Nobody's turn.
+    pub fn new() -> DiskTurn
+        DiskTurn { taken: false, lock: spin_new() }
+
+    # Wait until no other request has the disk, and have it until give().
+    # Interrupts are as the caller had them meanwhile.
+    pub fn take(self: @&DiskTurn)
+        loop
+            let held: SpinGuard = spin_lock(@self.lock)
+            if not self.taken
+                self.taken = true
+                spin_unlock(@self.lock, held)
+                return
+            # BLOCKED before the lock goes: a give() from here on wakes it.
+            let parks: bool = waitq_can_park()
+            if parks
+                proc_block(BLOCK_IRQ, 0)
+            spin_unlock(@self.lock, held)
+            if parks
+                sched_block()
+            else
+                cpu_pause()
+
+    # Give the disk up and wake the processes waiting for it.
+    pub fn give(self: @&DiskTurn)
+        let held: SpinGuard = spin_lock(@self.lock)
+        self.taken = false
+        spin_unlock(@self.lock, held)
+        waitq_wake_irq()

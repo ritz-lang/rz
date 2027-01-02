@@ -1,0 +1,120 @@
+# drivers/ahci/turn.ritz: a process that waits for a disk is never left asleep
+# once the disk is free, whenever the other CPU gives it up. A hosted test has
+# one thread, so the other CPU runs from inside the waiter's own steps: each
+# look at which CPU this is (the lock, the process table) is a place for it.
+
+import drivers.ahci.turn { DiskTurn }
+import proc.table {
+    BLOCK_IRQ, PROC_BSP_CPU, PROC_RUNNING, proc_current_slot, proc_enter_init,
+    proc_state, proc_table_reset, proc_unblock_current, proc_wake,
+}
+import sync.spin { spin_is_held, spin_set_irqsave }
+
+const OWNER_CPU: i32 = 1
+# More looks than one wait makes.
+const LOOKS: i64 = 64
+
+var g_cpu: i32 = PROC_BSP_CPU
+var g_turn: DiskTurn
+# The owner gives the disk up at the waiter's look number g_gives_at, or at
+# the first one after it with the lock free.
+var g_gives_at: i64 = 0
+var g_looks: i64 = 0
+var g_gave: bool = true
+var g_can_park: bool = true
+var g_sleeps: i64 = 0
+# The waiter slept with the disk free and nobody left to wake it.
+var g_stranded: bool = false
+
+fn owner_gives()
+    g_gave = true
+    let waiter_cpu: i32 = g_cpu
+    g_cpu = OWNER_CPU
+    g_turn.give()
+    g_cpu = waiter_cpu
+
+pub fn cpu_index() -> i32
+    let here: i32 = g_cpu
+    if not g_gave
+        g_looks += 1
+        if g_looks > g_gives_at and not spin_is_held(@g_turn.lock)
+            owner_gives()
+    here
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+# With no process to park, the waiter is awake and every look it makes is
+# under the lock. The owner is then next for it: its release lands before the
+# waiter looks at the disk again.
+pub fn waitq_can_park() -> bool
+    if not g_can_park and not g_gave
+        g_gave = true
+        g_turn.taken = false
+    g_can_park
+
+pub fn waitq_wake_irq()
+    proc_wake(BLOCK_IRQ)
+
+# The waiter is off its CPU until something wakes it. An owner that still has
+# the disk finishes meanwhile.
+pub fn sched_block()
+    let me: i32 = proc_current_slot()
+    if proc_state(me) != PROC_RUNNING
+        g_sleeps += 1
+        if not g_gave
+            owner_gives()
+    if proc_state(me) != PROC_RUNNING
+        g_stranded = true
+        proc_unblock_current()
+
+# The disk is the other CPU's, which gives it up at look `gives_at` of the
+# wait this CPU's process is about to begin.
+[[test_helper]]
+fn disk_taken_until(gives_at: i64)
+    g_gave = true
+    g_cpu = PROC_BSP_CPU
+    proc_table_reset()
+    assert proc_enter_init(0) == 0, "the waiter enters the table"
+    g_turn = DiskTurn.new()
+    # A hosted test runs in ring 3, where cli faults.
+    spin_set_irqsave(@g_turn.lock, false)
+    g_turn.take()
+    g_sleeps = 0
+    g_stranded = false
+    g_looks = 0
+    g_gives_at = gives_at
+    g_gave = false
+
+[[test]]
+fn test_disk_turn_wait_never_sleeps_through_the_release() -> i32
+    g_can_park = true
+    for at in 0..LOOKS
+        disk_taken_until(at)
+        g_turn.take()
+        assert g_gave, "it waits for the owner"
+        assert g_turn.taken, "then the disk is its own"
+        assert not g_stranded, "a release it raced with wakes it"
+    0
+
+[[test]]
+fn test_disk_turn_wait_sleeps_while_the_disk_is_taken() -> i32
+    g_can_park = true
+    disk_taken_until(LOOKS)
+    g_turn.take()
+    assert g_sleeps == 1, "one sleep, until the release"
+    0
+
+# Boot, and an idle context: no process to put to sleep.
+[[test]]
+fn test_disk_turn_wait_without_a_process_stays_awake() -> i32
+    g_can_park = false
+    disk_taken_until(LOOKS)
+    g_turn.take()
+    assert g_turn.taken, "the disk is its own"
+    assert g_sleeps == 0, "it did not sleep"
+    assert proc_state(proc_current_slot()) == PROC_RUNNING, "nor say it would"
+    0

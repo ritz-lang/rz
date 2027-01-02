@@ -194,9 +194,9 @@ from the HBA reset, so six empty q35 ports cost one wait, not six):
 
 ### Commands
 
-One command in flight per port, in slot 0, owned by a per-port `busy` flag
-as NVMe's queues are; a second caller waits on the kernel wait queue. NCQ is
-not used.
+One command in flight per port, in slot 0. A request has the disk to itself
+until it ends (`turn.ritz`); a second caller waits on the kernel wait queue.
+NCQ is not used.
 
 - **Read**: READ DMA EXT (0x25). **Write**: WRITE DMA EXT (0x35). Both
   48-bit LBA in a Register H2D FIS (type 0x27, C bit set, device 0x40), at
