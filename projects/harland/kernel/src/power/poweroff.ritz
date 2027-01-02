@@ -1,0 +1,162 @@
+# Harland - the sleep types that power the machine off
+#
+# Writing a sleep type and SLP_EN to the PM1 control registers enters a sleep
+# state. Which type is S5 (off) differs by machine, and the others suspend
+# it: type 5 is S5 on the Acer A315-24PT and S3 on the ThinkPad P16. The
+# DSDT's \_S5 package says. Nothing here touches hardware:
+# drivers/acpi/tables.ritz does, through PoweroffHw, and
+# test/test_poweroff.ritz checks this on captured DSDTs and a fake.
+
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+
+# PM1 control register fields, ACPI 6.5 table 4.13.
+const PM1_SLP_TYP_SHIFT: u16 = 10
+const PM1_SLP_TYP_MAX: u32 = 7
+const PM1_SLP_EN: u16 = 0x2000
+
+# The AML that \_S5's definition uses (ACPI 6.5 section 20.2): NameOp, the
+# name with or without its root prefix, PackageOp, PkgLength, NumElements,
+# then the elements, of which the first two are the PM1a and PM1b types.
+const AML_ZERO_OP: u8 = 0x00
+const AML_ONE_OP: u8 = 0x01
+const AML_NAME_OP: u8 = 0x08
+const AML_BYTE_PREFIX: u8 = 0x0A
+const AML_WORD_PREFIX: u8 = 0x0B
+const AML_DWORD_PREFIX: u8 = 0x0C
+const AML_PACKAGE_OP: u8 = 0x12
+const AML_ROOT_PREFIX: u8 = 0x5C
+const S5_NAME: [4]u8 = ['_', 'S', '5', '_']
+const S5_NAME_LEN: i64 = 4
+# The elements that hold the two types.
+const S5_TYPES_MIN: u8 = 2
+
+# PkgLength: the lead byte's top two bits count the bytes that follow it.
+# With none, its low six bits are the length; otherwise its low four are the
+# length's lowest, and each byte after adds eight more.
+const PKG_FOLLOW_SHIFT: u8 = 6
+const PKG_SHORT_MASK: u8 = 0x3F
+const PKG_LONG_MASK: u8 = 0x0F
+const PKG_LONG_BITS: i64 = 4
+
+# The SLP_TYP values of one sleep state, for PM1a and PM1b.
+pub struct SleepTypes
+    pm1a: u8
+    pm1b: u8
+
+# What to ask for when the DSDT names no S5, in this order: 0 is S5 on QEMU
+# and S0, which changes nothing, on a PC; 7 is S5 on Intel; 5 is S5 on AMD,
+# and comes last because it is S3 on Intel.
+const S5_GUESSES: [3]u8 = [0, 7, 5]
+
+# An AML integer, and where the term after it starts.
+struct AmlInt
+    value: u32
+    next: i64
+
+# The AML integer at `at`, or None for another term or one cut short.
+fn aml_int(aml: [u8], at: i64) -> Option<AmlInt>
+    if at >= aml.len
+        return None
+    let left: i64 = aml.len - at - 1
+    match aml[at]
+        AML_ZERO_OP => Some(AmlInt { value: 0, next: at + 1 })
+        AML_ONE_OP => Some(AmlInt { value: 1, next: at + 1 })
+        AML_BYTE_PREFIX =>
+            if left < 1
+                return None
+            Some(AmlInt { value: aml[at + 1] as u32, next: at + 2 })
+        AML_WORD_PREFIX =>
+            if left < 2
+                return None
+            Some(AmlInt { value: endian_read_u16_le(aml, at + 1) as u32, next: at + 3 })
+        AML_DWORD_PREFIX =>
+            if left < 4
+                return None
+            Some(AmlInt { value: endian_read_u32_le(aml, at + 1), next: at + 5 })
+        _ => None
+
+# What a package whose PkgLength is at `at` holds: NumElements and the
+# elements. None when it does not lie inside `aml`.
+fn package_body(aml: [u8], at: i64) -> Option<[u8]>
+    if at >= aml.len
+        return None
+    let lead: u8 = aml[at]
+    let follow: i64 = (lead >> PKG_FOLLOW_SHIFT) as i64
+    if follow > aml.len - at - 1
+        return None
+    var length: i64 = (lead & PKG_SHORT_MASK) as i64
+    if follow > 0
+        length = (lead & PKG_LONG_MASK) as i64
+        for i in 0..follow
+            length += (aml[at + 1 + i] as i64) << (PKG_LONG_BITS + i * 8)
+    # The length counts its own bytes.
+    if length < follow + 1 or length > aml.len - at
+        return None
+    Some(aml[(at + follow + 1)..(at + length)])
+
+# The two sleep types at the start of a \_Sx package's elements.
+fn package_types(body: [u8]) -> Option<SleepTypes>
+    if body.len < 1 or body[0] < S5_TYPES_MIN
+        return None
+    let a: AmlInt = aml_int(body, 1)?       # past NumElements
+    let b: AmlInt = aml_int(body, a.next)?
+    if a.value > PM1_SLP_TYP_MAX or b.value > PM1_SLP_TYP_MAX
+        return None
+    Some(SleepTypes { pm1a: a.value as u8, pm1b: b.value as u8 })
+
+fn s5_name_at(aml: [u8], at: i64) -> bool
+    if S5_NAME_LEN > aml.len - at
+        return false
+    for i in 0..S5_NAME_LEN
+        if aml[at + i] != S5_NAME[i]
+            return false
+    true
+
+# The sleep types of the \_S5 whose NameOp is at `at`, or None when that is
+# not what is there.
+fn s5_defined_at(aml: [u8], at: i64) -> Option<SleepTypes>
+    if aml[at] != AML_NAME_OP
+        return None
+    var name: i64 = at + 1
+    if name < aml.len and aml[name] == AML_ROOT_PREFIX
+        name += 1
+    if not s5_name_at(aml, name)
+        return None
+    let package: i64 = name + S5_NAME_LEN
+    if package >= aml.len or aml[package] != AML_PACKAGE_OP
+        return None
+    package_types(package_body(aml, package + 1)?)
+
+# The sleep types \_S5 gives in the DSDT `dsdt`, or None when it defines no
+# \_S5 with two types PM1 can hold.
+pub fn dsdt_s5_types(dsdt: [u8]) -> Option<SleepTypes>
+    for at in 0..dsdt.len
+        match s5_defined_at(dsdt, at)
+            Some(types) => return Some(types)
+            None => pass
+    None
+
+# The PM1 control value that enters the sleep state of `sleep_type`.
+pub fn pm1_sleep(sleep_type: u8) -> u16
+    ((sleep_type as u16) << PM1_SLP_TYP_SHIFT) | PM1_SLP_EN
+
+# The PM1 control registers. Both calls return only if the power is still on.
+pub trait PoweroffHw
+    # Ask for the sleep state of `types`.
+    fn request_sleep(self: @&Self, types: SleepTypes)
+    # Wait longer than a power-off takes.
+    fn settle(self: @&Self)
+
+# Ask for S5 by the types the DSDT names and by no others, or by guesses
+# when it names none (`s5` is None). Returns only if the power stays on.
+pub fn power_off<H: PoweroffHw>(hw: @&H, s5: Option<SleepTypes>)
+    match s5
+        Some(types) =>
+            hw.request_sleep(types)
+            hw.settle()
+        None =>
+            for guess in S5_GUESSES
+                hw.request_sleep(SleepTypes { pm1a: guess, pm1b: guess })
+                hw.settle()
