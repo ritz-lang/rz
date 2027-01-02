@@ -29,7 +29,8 @@ offline only.
 `run.sh` (or `make -C projects/indium ec2-boot`) is the way to boot harland
 on Nitro and keep the evidence:
 
-1. checks `aws sts get-caller-identity` is account 412381736149, else exits 3;
+1. checks `aws sts get-caller-identity` is account 412381736149, or the
+   one `--account ID` names, else exits 3;
 2. `make ec2-disk`: rootless (`tools/mkec2disk.py`), with `-- mode=login
    sshd=on setup=ec2` on its command line, so the instance ends at a login prompt on
    the serial console;
@@ -50,6 +51,10 @@ Polling ends at most 840 s after apply began, so apply-to-termination stays
 under the 15-minute ceiling. Billing stops at `shutting-down`, which is why
 termination is requested before `terraform destroy`: a halted guest took
 4m23s to finish terminating in the first live run.
+
+`--region` runs it somewhere other than us-west-2; the region needs a default
+VPC, which `boot-run/` looks up. The credentials are the `aws` CLI's own: the
+default profile, or the `AWS_*` variables.
 
 `run.sh --dry-run` touches no AWS and is what the tests drive
 (`projects/ritz/ritz0/test_indium_ec2_run.py`).
@@ -83,10 +88,16 @@ termination is requested before `terraform destroy`: a halted guest took
    (exit 7 when a step fails) and puts its lines at the head of the boot log.
    Everything but the AMI and its snapshot is destroyed, and the 15-minute
    ceiling holds;
-5. when that passes, makes the AMI public in us-west-2: by default for a
+5. when that passes, makes the AMI public in its region: by default for a
    tagged version only (`EC2_AMI_ARGS=--visibility public|private` overrides).
    A failed launch check leaves the AMI private and prints `ec2_ami.py
    deregister <dir> --ami <id>`, which removes it and its snapshot.
+
+To run it in another account or region, name them:
+`EC2_AMI_ARGS='--account <id> --region <region>'`. Both reach every step,
+`run.sh` and the walkthrough included, and credentials for any other account
+than the named one are refused (exit 3). `--visibility private` keeps a tagged
+version's AMI private there.
 
 `EC2_AMI_ARGS=--dry-run` makes no AWS call; `projects/ritz/tools/test_indium_ec2_ami.py`
 drives it.

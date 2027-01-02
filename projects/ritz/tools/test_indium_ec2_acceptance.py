@@ -36,7 +36,7 @@ IP = "198.51.100.20"
 INSTANCE = "i-0123456789abcdef0"
 STEPS = ["uname", "ping", "ssh-out", "lx", "home", "reboot", "home-kept", "var-kept"]
 
-LOOKUP = (f"aws ec2 describe-instances --filters Name=ip-address,Values={IP} "
+LOOKUP = (f"aws --region us-west-2 ec2 describe-instances --filters Name=ip-address,Values={IP} "
           "Name=instance-state-name,Values=running "
           "--query Reservations[].Instances[].InstanceId --output text")
 ENTRY = "cat /sys/boot/entry_ns"
@@ -53,7 +53,7 @@ def walk(*lx: str) -> list[str]:
              "cat /sys/vm/backend", *lx, "mkdir -p acceptance && echo TOKEN > acceptance/kept"]
     ssh = f"ssh indium@{IP} "
     return [*(ssh + line for line in guest), LOOKUP,
-            f"aws ec2 reboot-instances --instance-ids {INSTANCE}",
+            f"aws --region us-west-2 ec2 reboot-instances --instance-ids {INSTANCE}",
             ssh + ENTRY, ssh + "cat acceptance/kept"]
 
 

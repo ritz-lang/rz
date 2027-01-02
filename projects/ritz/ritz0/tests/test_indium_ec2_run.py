@@ -39,6 +39,7 @@ BOOT_RUN = INDIUM / "iac" / "boot-run"
 TOOLS = INDIUM / "tools"
 
 EXPECTED_ACCOUNT = "412381736149"
+OTHER_ACCOUNT = "222222222222"
 
 
 # --- harness -------------------------------------------------------------------
@@ -170,19 +171,26 @@ def test_help(env):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("args", [
-    ["--bogus"],
-    ["--poll-timeout"],
-    ["--poll-timeout", "0"],
-    ["--poll-timeout", "abc"],
-    ["--poll-timeout", "721"],
-    ["--image"],
-    ["stray"],
-])
-def test_bad_arguments_exit_2_before_anything_runs(env, args):
-    p = run(env, "--dry-run", *args)
-    assert p.returncode == 2, p.stdout + p.stderr
-    assert steps(p.stdout) == []
+def test_bad_arguments_exit_2_before_anything_runs(env):
+    """One test for every row: the suite's collected count is capped."""
+    failed = []
+    for args, want in [
+        (["--bogus"], "unknown argument"),
+        (["--poll-timeout"], "needs seconds"),
+        (["--poll-timeout", "0"], "must be 1-720"),
+        (["--poll-timeout", "abc"], "must be 1-720"),
+        (["--poll-timeout", "721"], "must be 1-720"),
+        (["--image"], "needs a path"),
+        (["--account"], "needs an account id"),
+        (["--account", "sandbox"], "12-digit account id"),
+        (["--region"], "needs a region"),
+        (["--region", "us-west-2 --profile x"], "takes an AWS region"),
+        (["stray"], "unknown argument"),
+    ]:
+        p = run(env, "--dry-run", *args)
+        if p.returncode != 2 or steps(p.stdout) != [] or want not in p.stderr:
+            failed.append(f"{args}: exit {p.returncode}: {p.stdout}{p.stderr}")
+    assert not failed, "\n".join(failed)
 
 
 @pytest.mark.integration
@@ -256,6 +264,46 @@ def test_wrong_account_stops_before_anything_is_created(env):
     assert steps(p.stdout) == ["account", "summary"]
     assert "terraform apply" not in p.stdout + p.stderr
     assert not env["logs"].exists() or not list(env["logs"].iterdir())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("logged_in, rc", [(OTHER_ACCOUNT, 0), (EXPECTED_ACCOUNT, 3)])
+def test_account_names_the_one_account_that_is_accepted(env, logged_in, rc):
+    """--account replaces the expected account, it does not add one: a login
+    on the default account is then the mismatch."""
+    p = dry(env, "--account", OTHER_ACCOUNT, extra={"DRY_ACCOUNT": logged_in})
+    assert p.returncode == rc, p.stdout + p.stderr
+    if rc:
+        assert f"'{EXPECTED_ACCOUNT}', not {OTHER_ACCOUNT}" in p.stderr
+        assert steps(p.stdout) == ["account", "summary"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("args, region", [([], "us-west-2"), (["--region", "us-east-2"], "us-east-2")])
+def test_region_reaches_terraform_and_the_log(env, args, region):
+    p = dry(env, *args)
+    assert p.returncode == 0, p.stdout + p.stderr
+    for call in ("apply", "destroy"):
+        line = next(x for x in p.stderr.splitlines() if x.startswith(f"DRY terraform {call}"))
+        assert f"-var aws_region={region}" in line
+    assert f"t3.micro {region}, run" in next(env["logs"].iterdir()).read_text()
+
+
+@pytest.mark.integration
+def test_the_login_ignores_the_hosts_ssh_config(tmp_path):
+    """run.sh's own ssh_, run against an ssh that records its arguments: a
+    host's ssh config can refuse, or redirect, a login that reads it."""
+    source = RUN_SH.read_text()
+    login = re.search(r"^ssh_\(\) \{\n.*?^\}\n", source, re.M | re.S).group()
+    ssh = tmp_path / "ssh"
+    ssh.write_text("#!/bin/sh\necho \"$*\"\n")
+    ssh.chmod(0o755)
+    e = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", DRY="0", KEY_DIR="/keys",
+             SSH_USER="indium", PUBLIC_IP="203.0.113.9")
+    p = subprocess.run(["bash", "-c", login + "ssh_ uname -a"], env=e, text=True,
+                       capture_output=True, timeout=30, check=True)
+    assert p.stdout.startswith("-F /dev/null "), p.stdout
+    assert p.stdout.rstrip().endswith("indium@203.0.113.9 uname -a")
 
 
 @pytest.mark.integration
