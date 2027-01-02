@@ -42,7 +42,10 @@ SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 # symlink ritzlib.confined wraps as Result<(), ConfineError> for checkout.
 # sys_input_axis is the raw 0-or--errno input_axis(2), wrapped as
 # Result<AxisRange, Errno> by ritzlib.input.input_axis_range.
-PINS = {"out-param": (0, 10), "status-return": (0, 75)}  # pty/winsize syscall wrappers
+# The Windows target defines sys_open, sys_getcwd and sys_chdir as Linux and
+# Harland do, for the callers that name them on every target (ritzlib.os.env,
+# ritzlib.path, ritzlib.fs): three more raw results.
+PINS = {"out-param": (0, 10), "status-return": (0, 77)}  # pty/winsize syscall wrappers
 
 
 def test_sys_c_shapes_only_go_down():

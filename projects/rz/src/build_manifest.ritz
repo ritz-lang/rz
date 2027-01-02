@@ -19,11 +19,12 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import src.build_ctx { BuildContext, json_string, uppercase }
-import src.free_target { FreeTarget }
+import src.free_target { FreeTarget, Image }
 import src.build_prov { FreeProv, Prov }
 import src.build_step { HOSTED_OPT_LEVEL, HostedObjects, stays_on_clang }
 import src.program_record { manifest_path }
 import src.source_snapshot { SourceSnapshot }
+import src.windows_imports { windows_def, windows_dlls }
 
 # A binary's manifest as it was written, and the digest of the binary on
 # disk now.
@@ -211,7 +212,13 @@ pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @Fre
     field_string(@&out, "binary_sha256", binary_sha)
     field_string(@&out, "compiler", ctx.compiler_name)
     field_string(@&out, "compiler_hash", prov.base.compiler_hash.as_view())
-    if not target.uefi
+    match target.image
+        Windows => import_records(@&out, ctx, bin)
+        Uefi | Elf => pass
+    let uefi: bool = match target.image
+        Uefi => true
+        Windows | Elf => false
+    if not target.image.is_pe()
         out.push_str(" \"linker\": {\n")
         if prov.base.linker_is_ld
             out.push_str("  \"ld\": \"system\"\n")
@@ -236,22 +243,26 @@ pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @Fre
     out.push('\n')
     out.push_str(" },\n")
     out.push_str(" \"runtime\": ")
-    if target.link_runtime and not target.uefi
+    if target.link_runtime and target.image.takes_runtime()
         var ll: String = string_from(ctx.root.as_view())
         ll.push_str("/runtime/")
-        if target.target_os.eq("harland")
-            ll.push_str("ritz_start.harland.x86_64.ll")
-        else
-            ll.push_str("ritz_start.x86_64.ll")
+        ll.push_str(target.runtime_shim())
+        ll.push_str(".ll")
         pair_array(@&out, ll.as_view())
     else
         out.push_str("[]")
     out.push_str(",\n")
+    match target.image
+        Windows => field_string(@&out, "screensaver", bin.screensaver().unwrap_or(""))
+        Uefi | Elf => pass
     out.push_str(" \"sources\": ")
     out.push_str(sources.pairs_json().as_view())
     out.push_str(",\n")
+    match target.image
+        Windows => field_string(@&out, "subsystem", bin.subsystem().unwrap_or(""))
+        Uefi | Elf => pass
     out.push_str(" \"target\": {\n")
-    if target.uefi
+    if uefi
         out.push_str("  \"entry\": ")
         json_string(target.entry_fn.as_view(), @&out)
         out.push_str(",\n")
@@ -272,11 +283,25 @@ pub fn render_free_manifest(ctx: @BuildContext, bin: @BinaryTarget, target: @Fre
     out.push_str("  \"pic\": ")
     out.push_str(if target.pic then "true" else "false")
     out.push_str(",\n  \"uefi\": ")
-    out.push_str(if target.uefi then "true" else "false")
+    out.push_str(if uefi then "true" else "false")
     out.push_str("\n },\n")
     out.push_str(" \"version\": 1\n")
     out.push_str("}\n")
     out
+
+# The `imports` member of a Windows program's manifest: each DLL it imports
+# from with its `.def` and that file's sha, so a name added to one relinks.
+fn import_records(out: @&String, ctx: @BuildContext, bin: @BinaryTarget)
+    let dlls: Vec<StrView> = windows_dlls(bin)
+    out.push_str(" \"imports\": [")
+    for i in 0..dlls.len
+        if i > 0
+            out.push(',')
+        out.push_str("\n  ")
+        match windows_def(ctx.pkg_dir.as_view(), ctx.root.as_view(), dlls[i])
+            Some(def) => file_record(out, def.as_view())
+            None => json_string(dlls[i], out)
+    out.push_str("\n ],\n")
 
 # `["a", "b"]` for the target's clang flags, one per line as json.dumps
 # writes an indented array.

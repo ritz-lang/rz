@@ -289,7 +289,10 @@ PACKAGE_SCHEMA = Table(
                                     "the host.", (f"{MANIFEST_PY}::plan_binaries",),
                                     default='""'),
                     "target_os": Value(STRING, "Target OS for platform-specific "
-                                       "modules (e.g. `harland`, `uefi`).",
+                                       "modules (e.g. `harland`, `uefi`, "
+                                       "`windows`). `windows` links a PE "
+                                       "image, `<name>.exe`, and needs "
+                                       "`freestanding` and `link_runtime`.",
                                        (f"{MANIFEST_PY}::plan_binaries",),
                                        default='""'),
                     "link_runtime": Value(BOOL, "Link the Ritz runtime's _start.",
@@ -309,8 +312,27 @@ PACKAGE_SCHEMA = Table(
                                           "`vulkan`). `rld --hosted` records "
                                           "no DT_NEEDED, so a non-empty list "
                                           "links this binary with the system "
-                                          "compiler instead.",
+                                          "compiler instead. For a `windows` "
+                                          "binary, DLLs to import from beside "
+                                          "the ones the runtime needs: each "
+                                          "`<name>` is described by the "
+                                          "package's `windows/<name>.def`.",
                                           (f"{MANIFEST_PY}::plan_binaries",)),
+                            "subsystem": Value(STRING, "For a `windows` "
+                                               "binary, how Windows starts "
+                                               "it: `console` gives it a "
+                                               "console when it is started "
+                                               "without one, `gui` gives it "
+                                               "none.",
+                                               (f"{RZ_MANIFEST}::nested_linker_subsystem",),
+                                               default='"console"'),
+                            "screensaver": Value(STRING, "For a `windows` "
+                                                 "binary, a name its image "
+                                                 "is written under as well: "
+                                                 "`<name>.scr` beside the "
+                                                 "`.exe`, the file Windows "
+                                                 "installs as a screensaver.",
+                                                 (f"{RZ_MANIFEST}::nested_linker_screensaver",)),
                         }, read_by=(f"{MANIFEST_PY}::plan_binaries",)),
                         "asm": Table("Assembly.", {
                             "files": Value(STRING_LIST, "Assembly files to "

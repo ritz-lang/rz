@@ -1,0 +1,479 @@
+# ritzlib/windows/nt.ritz - Files, clocks, pages and the process's end on Windows, over kernel32.
+#
+# The layer between ritzlib.sys's Windows backend and the Win32 ABI: each
+# function makes one kernel32 call (or the few one operation takes) and
+# answers a Result whose Err carries the call's GetLastError. A path is UTF-8
+# text; it reaches kernel32 as UTF-16. An open file is a Win32Handle, which
+# ritzlib.sys turns into the fd numbers ritzlib.fd owns.
+#
+# Every name here starts win32_, Win32 or WIN32_, and there is no enum:
+# ritzlib.sys imports this module on every target, and imports share one
+# namespace.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.strview { StrView }
+import ritzlib.windows.abi
+
+# Why a kernel32 call failed: GetLastError's code, one of WIN32_ERROR_* or a
+# code this module has no name for.
+[[target_os = "windows"]]
+pub struct Win32Error
+    code: u32
+
+pub const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2
+pub const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3
+pub const WIN32_ERROR_ACCESS_DENIED: u32 = 5
+pub const WIN32_ERROR_INVALID_HANDLE: u32 = 6
+pub const WIN32_ERROR_NOT_ENOUGH_MEMORY: u32 = 8
+pub const WIN32_ERROR_OUTOFMEMORY: u32 = 14
+pub const WIN32_ERROR_INVALID_DRIVE: u32 = 15
+pub const WIN32_ERROR_SHARING_VIOLATION: u32 = 32
+pub const WIN32_ERROR_LOCK_VIOLATION: u32 = 33
+pub const WIN32_ERROR_HANDLE_EOF: u32 = 38
+pub const WIN32_ERROR_FILE_EXISTS: u32 = 80
+pub const WIN32_ERROR_INVALID_PARAMETER: u32 = 87
+pub const WIN32_ERROR_BROKEN_PIPE: u32 = 109
+pub const WIN32_ERROR_DISK_FULL: u32 = 112
+pub const WIN32_ERROR_INSUFFICIENT_BUFFER: u32 = 122
+pub const WIN32_ERROR_INVALID_NAME: u32 = 123
+pub const WIN32_ERROR_DIR_NOT_EMPTY: u32 = 145
+pub const WIN32_ERROR_ALREADY_EXISTS: u32 = 183
+pub const WIN32_ERROR_FILENAME_EXCED_RANGE: u32 = 206
+pub const WIN32_ERROR_NO_DATA: u32 = 232
+pub const WIN32_ERROR_NO_UNICODE_TRANSLATION: u32 = 1113
+
+[[target_os = "windows"]]
+fn win32_last_error() -> Win32Error
+    Win32Error { code: GetLastError() }
+
+# ============================================================================
+# Handles
+# ============================================================================
+
+# GetStdHandle's ids, (DWORD)-10, -11 and -12: win32_std_handle's argument.
+pub const WIN32_STD_INPUT: u32 = 0xFFFFFFF6
+pub const WIN32_STD_OUTPUT: u32 = 0xFFFFFFF5
+pub const WIN32_STD_ERROR: u32 = 0xFFFFFFF4
+
+# An open file, directory, console or pipe: kernel32's HANDLE. It is a
+# number to copy, not an owner: whoever opened it closes it, once.
+[[target_os = "windows"]]
+pub struct Win32Handle
+    raw: *u8
+
+# The handle of the standard stream `id`. A GUI program has one only when
+# what started it passed one: without it the handle `is_absent`, and every
+# call on it fails with INVALID_HANDLE.
+[[target_os = "windows"]]
+pub fn win32_std_handle(id: u32) -> Win32Handle
+    Win32Handle { raw: GetStdHandle(id) }
+
+# ============================================================================
+# Paths
+# ============================================================================
+
+# The UTF-16 units a path may take, its NUL included.
+pub const WIN32_PATH_UNITS: i64 = 4096
+
+const WIN32_CP_UTF8: u32 = 65001
+const WIN32_MB_ERR_INVALID_CHARS: u32 = 8
+
+# `path` as NUL-terminated UTF-16 in the WIN32_PATH_UNITS units at `wide`.
+# Windows takes `/` as a separator, so the text goes over as it is. Err
+# PATH_NOT_FOUND for an empty path, FILENAME_EXCED_RANGE for one that does
+# not fit, NO_UNICODE_TRANSLATION for one that is not UTF-8.
+[[target_os = "windows"]]
+fn win32_wide_path(path: StrView, wide: *u16) -> Result<(), Win32Error>
+    if path.len == 0
+        return Err(Win32Error { code: WIN32_ERROR_PATH_NOT_FOUND })
+    if path.len >= WIN32_PATH_UNITS
+        return Err(Win32Error { code: WIN32_ERROR_FILENAME_EXCED_RANGE })
+    let units: i32 = MultiByteToWideChar(WIN32_CP_UTF8, WIN32_MB_ERR_INVALID_CHARS, path.ptr,
+                                         path.len as i32, wide, (WIN32_PATH_UNITS - 1) as i32)
+    if units == 0
+        return Err(win32_last_error())
+    *(wide + units as i64) = 0
+    Ok(())
+
+# Turn each `\` of `path`'s bytes into `/`, in place. A path from Windows
+# leaves this module written as every other ritzlib path is, and Windows
+# takes it back that way. No byte of a longer UTF-8 sequence is a `\`.
+pub fn win32_forward_slashes(path: [u8])
+    let first: *u8 = path.as_ptr()
+    for i in 0..path.len()
+        if *(first + i) == '\\'
+            *(first + i) = '/'
+
+# The `units` UTF-16 units at `wide`, a path from Windows, as UTF-8 with `/`
+# between its names in `into`: the bytes written, no NUL among them. Err
+# INSUFFICIENT_BUFFER when `into` is too short.
+[[target_os = "windows"]]
+fn win32_narrow_path(wide: *u16, units: u32, into: [u8]) -> Result<i64, Win32Error>
+    let bytes: i32 = WideCharToMultiByte(WIN32_CP_UTF8, 0, wide, units as i32, into.as_ptr(),
+                                         into.len() as i32, null, null)
+    if bytes == 0
+        return Err(win32_last_error())
+    win32_forward_slashes(into.to(bytes as i64))
+    Ok(bytes as i64)
+
+# The working directory's path as UTF-8 in `into`, with `/` between its
+# names (`C:/Users/me`): the bytes written, no NUL among them. Err
+# INSUFFICIENT_BUFFER when `into` is too short.
+[[target_os = "windows"]]
+pub fn win32_current_dir(into: [u8]) -> Result<i64, Win32Error>
+    var wide: [4096]u16
+    let units: u32 = GetCurrentDirectoryW(WIN32_PATH_UNITS as u32, @wide[0])
+    if units == 0
+        return Err(win32_last_error())
+    if units as i64 >= WIN32_PATH_UNITS
+        return Err(Win32Error { code: WIN32_ERROR_FILENAME_EXCED_RANGE })
+    win32_narrow_path(@wide[0], units, into)
+
+# Make `path` the working directory.
+[[target_os = "windows"]]
+pub fn win32_set_current_dir(path: StrView) -> Result<(), Win32Error>
+    var wide: [4096]u16
+    win32_wide_path(path, @wide[0])?
+    if SetCurrentDirectoryW(@wide[0]) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+# ============================================================================
+# Files
+# ============================================================================
+
+# win32_open's `access`: what the open may do with the file.
+pub const WIN32_GENERIC_READ: u32 = 0x80000000
+pub const WIN32_GENERIC_WRITE: u32 = 0x40000000
+pub const WIN32_FILE_APPEND_DATA: u32 = 4           # every write lands at the end
+pub const WIN32_FILE_READ_ATTRIBUTES: u32 = 0x80    # enough to ask what the file is
+
+# win32_open's `disposition`: what it does about a file that is or is not
+# already there.
+pub const WIN32_CREATE_NEW: u32 = 1             # fail when present
+pub const WIN32_CREATE_ALWAYS: u32 = 2          # make it, or empty the one there
+pub const WIN32_OPEN_EXISTING: u32 = 3          # fail when absent
+pub const WIN32_OPEN_ALWAYS: u32 = 4            # open it, or make it
+pub const WIN32_TRUNCATE_EXISTING: u32 = 5      # empty the one there; fail when absent
+
+# Other opens may read, write and delete the file, as on Unix.
+const WIN32_FILE_SHARE_ALL: u32 = 7
+
+const WIN32_FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+# Lets CreateFileW open a directory.
+const WIN32_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000
+
+# CreateFileW's failure value: (HANDLE)-1.
+const WIN32_INVALID_HANDLE_VALUE: i64 = -1
+
+# Open the file or directory at `path`. The handle is the caller's to
+# close.
+[[target_os = "windows"]]
+pub fn win32_open(path: StrView, access: u32, disposition: u32) -> Result<Win32Handle, Win32Error>
+    var wide: [4096]u16
+    win32_wide_path(path, @wide[0])?
+    let handle: *u8 = CreateFileW(@wide[0], access, WIN32_FILE_SHARE_ALL, null, disposition,
+                                  WIN32_FILE_ATTRIBUTE_NORMAL | WIN32_FILE_FLAG_BACKUP_SEMANTICS,
+                                  null)
+    if handle as i64 == WIN32_INVALID_HANDLE_VALUE
+        return Err(win32_last_error())
+    Ok(Win32Handle { raw: handle })
+
+# Win32FileInfo.file_type: GetFileType's answers.
+pub const WIN32_FILE_TYPE_UNKNOWN: u32 = 0
+pub const WIN32_FILE_TYPE_DISK: u32 = 1     # a file or a directory
+pub const WIN32_FILE_TYPE_CHAR: u32 = 2     # a console or another character device
+pub const WIN32_FILE_TYPE_PIPE: u32 = 3
+
+# Win32FileInfo.attributes' bits.
+pub const WIN32_FILE_ATTRIBUTE_READONLY: u32 = 1
+pub const WIN32_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+
+# What Windows records about an open file. Times are FILETIME ticks: 100 ns
+# since 1601-01-01 UTC. Anything but a disk file has its file_type, one
+# link and zeroes.
+[[target_os = "windows"]]
+pub struct Win32FileInfo
+    file_type: u32
+    attributes: u32
+    size: i64
+    created: i64
+    accessed: i64
+    written: i64
+    volume: u32         # the volume's serial number
+    index: u64          # the file's number on its volume
+    links: u32
+
+# BY_HANDLE_FILE_INFORMATION, 52 bytes.
+[[target_os = "windows"]]
+struct Win32ByHandleFileInformation
+    attributes: u32
+    created_low: u32
+    created_high: u32
+    accessed_low: u32
+    accessed_high: u32
+    written_low: u32
+    written_high: u32
+    volume: u32
+    size_high: u32
+    size_low: u32
+    links: u32
+    index_high: u32
+    index_low: u32
+
+fn win32_wide_pair(high: u32, low: u32) -> i64
+    ((high as u64) << 32 | low as u64) as i64
+
+# The most bytes one ReadFile or WriteFile moves: its count is a DWORD.
+const WIN32_IO_BYTES_MAX: i64 = 0x7FFFF000
+
+# win32 seek's `from`, which are lseek(2)'s whence values.
+pub const WIN32_FILE_BEGIN: u32 = 0
+pub const WIN32_FILE_CURRENT: u32 = 1
+pub const WIN32_FILE_END: u32 = 2
+
+[[target_os = "windows"]]
+impl Win32Handle
+    # True for the handle of a standard stream the process was started
+    # without.
+    pub fn is_absent(self: Win32Handle) -> bool
+        self.raw == null
+
+    # True for a console, which GetConsoleMode answers for and nothing else
+    # does.
+    pub fn is_console(self: Win32Handle) -> bool
+        var mode: u32 = 0
+        GetConsoleMode(self.raw, @mode) != 0
+
+    # Close it. No copy of the handle is good afterwards.
+    pub fn close(self: Win32Handle) -> Result<(), Win32Error>
+        if CloseHandle(self.raw) == 0
+            return Err(win32_last_error())
+        Ok(())
+
+    # Read into `into`: the bytes read, 0 at the end of the file or of a pipe
+    # whose writer has closed.
+    pub fn read(self: Win32Handle, into: [u8]) -> Result<i64, Win32Error>
+        let want: i64 = if into.len() > WIN32_IO_BYTES_MAX then WIN32_IO_BYTES_MAX else into.len()
+        var done: u32 = 0
+        if ReadFile(self.raw, into.as_ptr(), want as u32, @done, null) == 0
+            let failure: Win32Error = win32_last_error()
+            if failure.code == WIN32_ERROR_BROKEN_PIPE or failure.code == WIN32_ERROR_HANDLE_EOF
+                return Ok(0)
+            return Err(failure)
+        Ok(done as i64)
+
+    # Write `bytes`: how many of them were written.
+    pub fn write(self: Win32Handle, bytes: [u8]) -> Result<i64, Win32Error>
+        let want: i64 = if bytes.len() > WIN32_IO_BYTES_MAX then WIN32_IO_BYTES_MAX else bytes.len()
+        var done: u32 = 0
+        if WriteFile(self.raw, bytes.as_ptr(), want as u32, @done, null) == 0
+            return Err(win32_last_error())
+        Ok(done as i64)
+
+    # Have Windows write what it holds of the file to the disk.
+    pub fn sync(self: Win32Handle) -> Result<(), Win32Error>
+        if FlushFileBuffers(self.raw) == 0
+            return Err(win32_last_error())
+        Ok(())
+
+    # Move the file's position by `offset` from `from`: the new position.
+    pub fn seek(self: Win32Handle, offset: i64, from: u32) -> Result<i64, Win32Error>
+        var position: i64 = 0
+        if SetFilePointerEx(self.raw, offset, @position, from) == 0
+            return Err(win32_last_error())
+        Ok(position)
+
+    # Make the file `len` bytes long, zero-filled when that grows it. The
+    # position is where it was.
+    pub fn set_len(self: Win32Handle, len: i64) -> Result<(), Win32Error>
+        let position: i64 = self.seek(0, WIN32_FILE_CURRENT)?
+        self.seek(len, WIN32_FILE_BEGIN)?
+        let cut: i32 = SetEndOfFile(self.raw)
+        let failure: Win32Error = win32_last_error()
+        self.seek(position, WIN32_FILE_BEGIN)?
+        if cut == 0
+            return Err(failure)
+        Ok(())
+
+    # What the handle is open on.
+    pub fn info(self: Win32Handle) -> Result<Win32FileInfo, Win32Error>
+        let file_type: u32 = GetFileType(self.raw)
+        if file_type != WIN32_FILE_TYPE_DISK
+            return Ok(Win32FileInfo {
+                file_type: file_type,
+                attributes: 0,
+                size: 0,
+                created: 0,
+                accessed: 0,
+                written: 0,
+                volume: 0,
+                index: 0,
+                links: 1,
+            })
+        var raw: Win32ByHandleFileInformation
+        if GetFileInformationByHandle(self.raw, @raw as *u8) == 0
+            return Err(win32_last_error())
+        Ok(Win32FileInfo {
+            file_type: file_type,
+            attributes: raw.attributes,
+            size: win32_wide_pair(raw.size_high, raw.size_low),
+            created: win32_wide_pair(raw.created_high, raw.created_low),
+            accessed: win32_wide_pair(raw.accessed_high, raw.accessed_low),
+            written: win32_wide_pair(raw.written_high, raw.written_low),
+            volume: raw.volume,
+            index: win32_wide_pair(raw.index_high, raw.index_low) as u64,
+            links: raw.links,
+        })
+
+# What the file or directory at `path` is.
+[[target_os = "windows"]]
+pub fn win32_path_info(path: StrView) -> Result<Win32FileInfo, Win32Error>
+    let handle: Win32Handle = win32_open(path, WIN32_FILE_READ_ATTRIBUTES, WIN32_OPEN_EXISTING)?
+    let info: Result<Win32FileInfo, Win32Error> = handle.info()
+    let _ = handle.close()
+    info
+
+# Make the directory `path`. Err ALREADY_EXISTS when something has the name.
+[[target_os = "windows"]]
+pub fn win32_dir_create(path: StrView) -> Result<(), Win32Error>
+    var wide: [4096]u16
+    win32_wide_path(path, @wide[0])?
+    if CreateDirectoryW(@wide[0], null) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+# Remove the empty directory `path`.
+[[target_os = "windows"]]
+pub fn win32_dir_remove(path: StrView) -> Result<(), Win32Error>
+    var wide: [4096]u16
+    win32_wide_path(path, @wide[0])?
+    if RemoveDirectoryW(@wide[0]) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+# Remove the file `path`.
+[[target_os = "windows"]]
+pub fn win32_file_delete(path: StrView) -> Result<(), Win32Error>
+    var wide: [4096]u16
+    win32_wide_path(path, @wide[0])?
+    if DeleteFileW(@wide[0]) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+const WIN32_MOVEFILE_REPLACE_EXISTING: u32 = 1
+
+# Give `from` the name `to`, replacing a file already there.
+[[target_os = "windows"]]
+pub fn win32_rename(from: StrView, to: StrView) -> Result<(), Win32Error>
+    var wide_from: [4096]u16
+    var wide_to: [4096]u16
+    win32_wide_path(from, @wide_from[0])?
+    win32_wide_path(to, @wide_to[0])?
+    if MoveFileExW(@wide_from[0], @wide_to[0], WIN32_MOVEFILE_REPLACE_EXISTING) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+# ============================================================================
+# Clocks
+# ============================================================================
+
+const WIN32_NANOS_PER_SEC: i64 = 1000000000
+const WIN32_NANOS_PER_TICK: i64 = 100
+
+# FILETIME ticks from 1601-01-01 to the Unix epoch.
+const WIN32_UNIX_EPOCH_TICKS: i64 = 116444736000000000
+
+# The most ticks either side of the Unix epoch an i64 of nanoseconds holds:
+# the years 1677 to 2262.
+const WIN32_TICKS_EITHER_SIDE: i64 = 92233720368547758
+
+# FILETIME `ticks` as nanoseconds since the Unix epoch, held to the first
+# and the last moment an i64 of them names.
+pub fn win32_filetime_unix_ns(ticks: i64) -> i64
+    let first: i64 = WIN32_UNIX_EPOCH_TICKS - WIN32_TICKS_EITHER_SIDE
+    let last: i64 = WIN32_UNIX_EPOCH_TICKS + WIN32_TICKS_EITHER_SIDE
+    var within: i64 = ticks
+    if within < first
+        within = first
+    if within > last
+        within = last
+    (within - WIN32_UNIX_EPOCH_TICKS) * WIN32_NANOS_PER_TICK
+
+# A file's clock of FILETIME `ticks` as nanoseconds since the Unix epoch. A
+# FILETIME of 0 is a clock the file does not keep (a console's, a pipe's):
+# it reads as the epoch, as a Unix kernel's unset clock does.
+pub fn win32_file_clock_unix_ns(ticks: i64) -> i64
+    if ticks == 0
+        return 0
+    win32_filetime_unix_ns(ticks)
+
+# The wall clock: nanoseconds since the Unix epoch.
+[[target_os = "windows"]]
+pub fn win32_wall_clock_ns() -> i64
+    var ticks: i64 = 0
+    GetSystemTimePreciseAsFileTime(@ticks)
+    win32_filetime_unix_ns(ticks)
+
+# `ticks` of a counter that runs at `per_sec`, as nanoseconds: whole seconds
+# and the remainder apart, so neither product overflows.
+pub fn win32_ticks_to_ns(ticks: i64, per_sec: i64) -> i64
+    (ticks / per_sec) * WIN32_NANOS_PER_SEC + (ticks % per_sec) * WIN32_NANOS_PER_SEC / per_sec
+
+# A clock that only moves forward, in nanoseconds since the system started:
+# the performance counter.
+[[target_os = "windows"]]
+pub fn win32_monotonic_ns() -> i64
+    var ticks: i64 = 0
+    var per_sec: i64 = 1
+    QueryPerformanceCounter(@ticks)
+    QueryPerformanceFrequency(@per_sec)
+    win32_ticks_to_ns(ticks, per_sec)
+
+# Sleep's longest finite wait; 0xFFFFFFFF means forever.
+const WIN32_SLEEP_MS_MAX: i64 = 0xFFFFFFFE
+
+# Sleep at least `ms` milliseconds; 0 gives up the rest of the time slice.
+[[target_os = "windows"]]
+pub fn win32_sleep_ms(ms: i64)
+    var left: i64 = ms
+    while left > WIN32_SLEEP_MS_MAX
+        Sleep(WIN32_SLEEP_MS_MAX as u32)
+        left -= WIN32_SLEEP_MS_MAX
+    Sleep(left as u32)
+
+# ============================================================================
+# Pages, random bytes, the end
+# ============================================================================
+
+const WIN32_MEM_COMMIT_RESERVE: u32 = 0x3000
+const WIN32_MEM_RELEASE: u32 = 0x8000
+const WIN32_PAGE_READWRITE: u32 = 4
+
+# `len` bytes of zeroed read-write memory, the caller's to win32_pages_unmap.
+# Err NOT_ENOUGH_MEMORY when Windows has none to give.
+[[target_os = "windows"]]
+pub fn win32_pages_map(len: i64) -> Result<[u8], Win32Error>
+    let pages: *u8 = VirtualAlloc(null, len, WIN32_MEM_COMMIT_RESERVE, WIN32_PAGE_READWRITE)
+    if pages == null
+        return Err(win32_last_error())
+    Ok(span_from_ptr<u8>(pages, len))
+
+# Give back the whole of a mapping win32_pages_map made: `pages` starts
+# where it starts. Windows frees no part of one.
+[[target_os = "windows"]]
+pub fn win32_pages_unmap(pages: [u8]) -> Result<(), Win32Error>
+    if VirtualFree(pages.as_ptr(), 0, WIN32_MEM_RELEASE) == 0
+        return Err(win32_last_error())
+    Ok(())
+
+# Fill `into` from the system's CSPRNG, which does not fail.
+[[target_os = "windows"]]
+pub fn win32_random_fill(into: [u8])
+    ProcessPrng(into.as_ptr(), into.len())
+
+# End the process with `status`. Does not return.
+[[target_os = "windows"]]
+pub fn win32_exit(status: i32)
+    ExitProcess(status as u32)
