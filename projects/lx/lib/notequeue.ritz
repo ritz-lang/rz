@@ -1,0 +1,182 @@
+# notequeue: the events an inotify instance has not yet given to a read.
+#
+# Each is kept as the struct inotify_event a read returns, its name with it,
+# whole in one of the pages the caller lends (add_page) and takes back once
+# they are read. The newest page always has room for IN_Q_OVERFLOW, so events
+# that find the queue full, or no page, are never lost without a word.
+
+import ritzlib.endian { endian_read_u32_le, endian_write_u32_le }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { strview_from_bytes, StrView }
+
+pub const IN_Q_OVERFLOW: u32 = 0x4000
+pub const IN_IGNORED: u32 = 0x8000
+
+pub const QUEUE_PAGE: i64 = 4096
+# Events a queue takes before it says it lost some: Linux's default
+# /proc/sys/fs/inotify/max_queued_events.
+pub const QUEUE_MAX: i64 = 16384
+# struct inotify_event without its name, and what its name is padded to.
+pub const EVENT_BYTES: i64 = 16
+const NAME_ALIGN: i64 = 16
+const EVENT_MASK: i64 = 4
+const EVENT_COOKIE: i64 = 8
+const EVENT_LEN: i64 = 12
+
+pub struct Event
+    watch: i32
+    mask: u32
+    cookie: u32
+    name: StrView           # empty: about the watched file itself
+
+# What a page starts with.
+struct PageHead
+    next: u64               # the page after it, or 0
+    used: i64               # its bytes in use, these too
+
+const PAGE_HEAD: i64 = 16
+
+pub struct NoteQueue
+    first: u64              # the page read from
+    last: u64               # the page written to
+    read: i64               # where in `first` the oldest event is
+    newest: i64             # where in `last` the newest one is
+    count: i64
+    bytes: i64
+    lossy: bool             # IN_Q_OVERFLOW is queued
+
+const LOST: Event = Event { watch: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: "" }
+
+fn head_of(page: u64) -> *PageHead
+    page as *PageHead
+
+fn bytes_at(page: u64, at: i64, len: i64) -> [u8]
+    Span<u8> { ptr: (page + at as u64) as *u8, len: len }
+
+# The event that starts at `at` in `page`, all of it.
+fn event_at(page: u64, at: i64) -> [u8]
+    let name_len: u32 = endian_read_u32_le(bytes_at(page, at, EVENT_BYTES), EVENT_LEN)
+    bytes_at(page, at, EVENT_BYTES + name_len as i64)
+
+# The bytes `name` takes in an event: with its NUL, padded.
+fn name_room(name: StrView) -> i64
+    if name.len == 0
+        return 0
+    (name.len + NAME_ALIGN) / NAME_ALIGN * NAME_ALIGN
+
+fn size_of(event: @Event) -> i64
+    EVENT_BYTES + name_room(event.name)
+
+fn write_event(out: [u8], event: @Event)
+    out.zero()
+    endian_write_u32_le(out, 0, event.watch as u32)
+    endian_write_u32_le(out, EVENT_MASK, event.mask)
+    endian_write_u32_le(out, EVENT_COOKIE, event.cookie)
+    endian_write_u32_le(out, EVENT_LEN, name_room(event.name) as u32)
+    out[EVENT_BYTES..out.len].copy_from(event.name.as_bytes())
+
+impl NoteQueue
+    # An empty queue, lent its first page.
+    pub fn new(page: u64) -> NoteQueue
+        var queue: NoteQueue = NoteQueue { first: page, last: page, read: PAGE_HEAD }
+        queue.start_page(page)
+        queue
+
+    fn start_page(self: @&NoteQueue, page: u64)
+        let head: *PageHead = head_of(page)
+        head.next = 0
+        head.used = PAGE_HEAD
+
+    # Whether `event` says what the newest event not yet read does. Linux
+    # queues no such event; cookies are not compared.
+    fn repeats(self: @NoteQueue, event: @Event) -> bool
+        if self.count == 0 or event.mask == IN_IGNORED
+            return false
+        let held: [u8] = event_at(self.last, self.newest)
+        if endian_read_u32_le(held, 0) != event.watch as u32
+            return false
+        if endian_read_u32_le(held, EVENT_MASK) != event.mask
+            return false
+        if held.len != size_of(event)
+            return false
+        if event.name.len == 0
+            return true
+        # A name has no NUL, and its padding has one.
+        let name: StrView = strview_from_bytes(held[EVENT_BYTES..held.len])
+        name.take(event.name.len).eq(event.name) and name.get(event.name.len) == 0
+
+    # Whether `event` needs another page lent before it is pushed.
+    pub fn needs_page(self: @NoteQueue, event: @Event) -> bool
+        if self.count >= QUEUE_MAX or self.repeats(event)
+            return false
+        not self.fits(event)
+
+    fn fits(self: @NoteQueue, event: @Event) -> bool
+        head_of(self.last).used + size_of(event) + EVENT_BYTES <= QUEUE_PAGE
+
+    pub fn add_page(self: @&NoteQueue, page: u64)
+        self.start_page(page)
+        head_of(self.last).next = page
+        self.last = page
+
+    # Queue `event`, or IN_Q_OVERFLOW in its place when there is no room and
+    # none is queued yet. Whether there is a new event to read.
+    pub fn push(self: @&NoteQueue, event: @Event) -> bool
+        if self.repeats(event)
+            return false
+        if self.count < QUEUE_MAX and self.fits(event)
+            self.append(event)
+            return true
+        if self.lossy
+            return false
+        self.lossy = true
+        self.append(@LOST)
+        true
+
+    fn append(self: @&NoteQueue, event: @Event)
+        let head: *PageHead = head_of(self.last)
+        let size: i64 = size_of(event)
+        write_event(bytes_at(self.last, head.used, size), event)
+        self.newest = head.used
+        head.used += size
+        self.count += 1
+        self.bytes += size
+
+    # The oldest event as a read returns it, or None. A view of its page,
+    # good until it is dropped.
+    pub fn front(self: @NoteQueue) -> Option<[u8]>
+        if self.count == 0
+            return None
+        Some(event_at(self.first, self.read))
+
+    # The oldest event is read. The page it was the last of, to take back.
+    pub fn drop_front(self: @&NoteQueue) -> Option<u64>
+        let size: i64 = match self.front()
+            Some(event) =>
+                if endian_read_u32_le(event, EVENT_MASK) == IN_Q_OVERFLOW
+                    self.lossy = false
+                event.len
+            None => return None
+        self.read += size
+        self.count -= 1
+        self.bytes -= size
+        let head: *PageHead = head_of(self.first)
+        if self.read < head.used
+            return None
+        self.read = PAGE_HEAD
+        if head.next == 0
+            head.used = PAGE_HEAD
+            return None
+        let done: u64 = self.first
+        self.first = head.next
+        Some(done)
+
+    # A page of a queue nobody reads any more, to take back. Call it until
+    # None; the queue is then of no use.
+    pub fn give_page(self: @&NoteQueue) -> Option<u64>
+        if self.first == 0
+            return None
+        let page: u64 = self.first
+        self.first = head_of(page).next
+        Some(page)

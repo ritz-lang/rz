@@ -1,0 +1,158 @@
+# Which watches an event on a file reaches, and how they are numbered, asked
+# for and kept with their file.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.inotify {
+    watch_ask, Added, MaskRule, FileWatch, WatchAsk, WatchError, WatchTable, INSTANCE_CAP, IN_ATTRIB,
+    IN_ISDIR, IN_MODIFY, IN_OPEN, WATCH_CAP,
+}
+import lib.notequeue { QUEUE_PAGE }
+
+const WORDS: i64 = QUEUE_PAGE / 8
+const ADD: u32 = 0x2000_0000
+const CREATE: u32 = 0x1000_0000
+const ONESHOT: u32 = 0x8000_0000
+const EXCL_UNLINK: u32 = 0x0400_0000
+
+var g_table: WatchTable
+var g_page: [WORDS]u64
+
+# An empty table with `instances` open.
+[[test_helper]]
+fn fresh(instances: i64) -> @&WatchTable
+    g_table = WatchTable {}
+    for id in 0..instances
+        assert g_table.open(@g_page as *u64 as u64).unwrap() == id
+    @&g_table
+
+[[test_helper]]
+fn added(table: @&WatchTable, id: i64, file: u64, mask: u32) -> Added
+    match table.add(id, file, watch_ask(mask).unwrap())
+        Ok(made) => made
+        Err(_) =>
+            assert false, "the watch is added"
+            Added {}
+
+# The watches on `file`.
+fn watching(table: @WatchTable, file: u64) -> i64
+    var n: i64 = 0
+    var at: Option<i64> = table.first_on(file)
+    loop
+        match at
+            Some(slot) =>
+                n += 1
+                at = table.next_on(slot)
+            None => return n
+
+[[test]]
+fn test_a_mask_says_how_to_watch() -> i32
+    assert watch_ask(0).is_none() and watch_ask(0x1000).is_none(), "no bit inotify knows"
+    assert watch_ask(ADD | CREATE | IN_OPEN).is_none()
+    let plain: WatchAsk = watch_ask(IN_OPEN | ONESHOT | IN_ISDIR).unwrap()
+    assert plain.mask == (IN_OPEN | ONESHOT) and plain.follows and not plain.only_dir
+    assert plain.rule == MaskRule.Replace
+    let held: WatchAsk = watch_ask(0x0300_0000 | EXCL_UNLINK).unwrap()
+    assert held.only_dir and not held.follows and held.mask == EXCL_UNLINK
+    assert watch_ask(ADD | IN_OPEN).unwrap().rule == MaskRule.Add
+    assert watch_ask(CREATE | IN_OPEN).unwrap().rule == MaskRule.Refuse
+    0
+
+[[test]]
+fn test_an_instance_has_one_watch_on_a_file() -> i32
+    let table: @&WatchTable = fresh(2)
+    assert table.is_idle()
+    let first: Added = added(table, 0, 100, IN_OPEN)
+    assert first.number == 1 and first.fresh and not table.is_idle()
+    assert added(table, 0, 200, IN_OPEN).number == 2
+    assert added(table, 1, 100, IN_OPEN).number == 1, "each instance counts its own"
+    let again: Added = added(table, 0, 100, IN_ATTRIB)
+    assert again.number == 1 and not again.fresh and table.at(again.at).mask == IN_ATTRIB
+    let both: Added = added(table, 0, 100, IN_MODIFY | ADD)
+    assert table.at(both.at).mask == (IN_ATTRIB | IN_MODIFY)
+    match table.add(0, 100, watch_ask(IN_OPEN | CREATE).unwrap())
+        Ok(_) => assert false, "IN_MASK_CREATE of a watched file"
+        Err(e) => assert e.errno() == -17
+    assert watching(table, 100) == 2 and watching(table, 200) == 1 and watching(table, 300) == 0
+    let _: FileWatch = table.remove(first.at)
+    assert watching(table, 100) == 1 and table.numbered(0, 1).is_err()
+    assert added(table, 0, 100, IN_OPEN).number == 3, "a number is given once"
+    assert table.numbered(0, 3).is_ok() and table.numbered(1, 3).is_err()
+    0
+
+[[test]]
+fn test_a_watch_follows_its_file() -> i32
+    let table: @&WatchTable = fresh(2)
+    for file in 1..3000
+        let _: Added = added(table, 0, file as u64, IN_OPEN)
+    let _: Added = added(table, 1, 7, IN_OPEN)
+    table.renamed(7, 9000)
+    table.renamed(8, 8)
+    assert watching(table, 7) == 0 and watching(table, 9000) == 2
+    for file in 1..3000
+        if file != 7
+            assert watching(table, file as u64) == 1, "the others stay"
+    0
+
+[[test]]
+fn test_what_a_watch_wants() -> i32
+    let table: @&WatchTable = fresh(1)
+    let w: FileWatch = table.at(added(table, 0, 1, IN_OPEN | EXCL_UNLINK).at)
+    assert w.wants(IN_OPEN, false) and w.wants(IN_OPEN | IN_ISDIR, false)
+    assert not w.wants(IN_ATTRIB | IN_ISDIR, false) and not w.wants(IN_OPEN, true)
+    assert not w.is_oneshot()
+    let once: FileWatch = table.at(added(table, 0, 2, IN_OPEN | ONESHOT).at)
+    assert once.wants(IN_OPEN, true) and once.is_oneshot()
+    0
+
+[[test]]
+fn test_the_table_has_room_for_so_many() -> i32
+    let table: @&WatchTable = fresh(INSTANCE_CAP)
+    assert table.open(@g_page as *u64 as u64).is_none(), "every instance is open"
+    table.close(5)
+    assert table.open(@g_page as *u64 as u64).unwrap() == 5
+    for file in 1..WATCH_CAP + 1
+        let _: Added = added(table, file % INSTANCE_CAP, file as u64, IN_OPEN)
+    match table.add(0, 99999, watch_ask(IN_OPEN).unwrap())
+        Ok(_) => assert false, "every watch is in use"
+        Err(e) => assert e.errno() == -28
+    let at: i64 = table.next_of(3, 0).unwrap()
+    assert table.at(at).instance == 3 and table.next_of(3, at + 1).is_some()
+    while table.may_follow()
+        table.follow(at)
+    assert table.followed > 0 and table.followed < WATCH_CAP
+    let _: FileWatch = table.remove(at)
+    assert table.may_follow(), "a watch that goes makes room"
+    let first: u32 = table.new_cookie()
+    assert first != 0 and table.new_cookie() != first
+    0
+
+[[test]]
+fn test_an_instance_out_of_numbers_takes_no_watch() -> i32
+    let table: @&WatchTable = fresh(1)
+    table.instances[0].last_number = 0x7FFF_FFFE
+    assert added(table, 0, 100, IN_OPEN).number == 0x7FFF_FFFF, "the last number"
+    match table.add(0, 200, watch_ask(IN_OPEN).unwrap())
+        Ok(_) => assert false, "no number is left"
+        Err(e) => assert e.errno() == -28
+    assert not added(table, 0, 100, IN_MODIFY).fresh, "its watches can still be changed"
+    0
+
+[[test]]
+fn test_a_slot_between_two_watches_on_a_file_can_go_and_be_used_again() -> i32
+    let table: @&WatchTable = fresh(3)
+    let _: Added = added(table, 0, 100, IN_OPEN)
+    let middle: Added = added(table, 1, 100, IN_OPEN)
+    let _: Added = added(table, 2, 100, IN_OPEN)
+    let _: FileWatch = table.remove(middle.at)
+    assert watching(table, 100) == 2
+    assert added(table, 1, 200, IN_OPEN).at == middle.at, "the free slot"
+    assert watching(table, 100) == 2 and watching(table, 200) == 1
+    0
+
+[[test]]
+fn test_no_move_has_cookie_0() -> i32
+    let table: @&WatchTable = fresh(0)
+    table.last_cookie = 0xFFFF_FFFE
+    assert table.new_cookie() == 0xFFFF_FFFF and table.new_cookie() == 1
+    0

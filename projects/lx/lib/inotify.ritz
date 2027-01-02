@@ -1,0 +1,301 @@
+# inotify: the guest's inotify instances and what each watches.
+#
+# A watch is on a file, by the key lxk knows the file by (lib.fcache), so it
+# is on all the file's names, and follows it when they change (renamed). What
+# happens to a file is told to the watches on it and to those on its
+# directory, which lxk finds here by key.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.fcache { KNOWN_CAP }
+import lib.notequeue { NoteQueue, IN_IGNORED, IN_Q_OVERFLOW }
+
+pub const LINUX_INOTIFY_INIT: u64 = 253
+pub const LINUX_INOTIFY_ADD_WATCH: u64 = 254
+pub const LINUX_INOTIFY_RM_WATCH: u64 = 255
+pub const LINUX_INOTIFY_INIT1: u64 = 294
+
+pub const IN_ACCESS: u32 = 0x1
+pub const IN_MODIFY: u32 = 0x2
+pub const IN_ATTRIB: u32 = 0x4
+pub const IN_CLOSE_WRITE: u32 = 0x8
+pub const IN_CLOSE_NOWRITE: u32 = 0x10
+pub const IN_OPEN: u32 = 0x20
+pub const IN_MOVED_FROM: u32 = 0x40
+pub const IN_MOVED_TO: u32 = 0x80
+pub const IN_CREATE: u32 = 0x100
+pub const IN_DELETE: u32 = 0x200
+pub const IN_DELETE_SELF: u32 = 0x400
+pub const IN_MOVE_SELF: u32 = 0x800
+# Of an event: it is about a directory.
+pub const IN_ISDIR: u32 = 0x4000_0000
+const IN_ALL_EVENTS: u32 = 0xFFF
+const IN_UNMOUNT: u32 = 0x2000
+# How inotify_add_watch takes its path and its mask.
+const IN_ONLYDIR: u32 = 0x0100_0000
+const IN_DONT_FOLLOW: u32 = 0x0200_0000
+const IN_EXCL_UNLINK: u32 = 0x0400_0000
+const IN_MASK_CREATE: u32 = 0x1000_0000
+const IN_MASK_ADD: u32 = 0x2000_0000
+const IN_ONESHOT: u32 = 0x8000_0000
+# What a watch keeps of its mask.
+const KEPT: u32 = IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT
+const TAKEN: u32 = (
+    KEPT | IN_UNMOUNT | IN_Q_OVERFLOW | IN_IGNORED | IN_ISDIR | IN_ONLYDIR | IN_DONT_FOLLOW
+    | IN_MASK_CREATE | IN_MASK_ADD
+)
+
+# Instances open at once: Linux's default for one user.
+pub const INSTANCE_CAP: i64 = 128
+# The highest number a watch can have.
+const LAST_NUMBER: i32 = 0x7FFF_FFFF
+# Watches all of them have together.
+pub const WATCH_CAP: i64 = 4096
+# Watches whose file's name the file cache keeps, so that they follow a
+# rename of a directory above it. The rest of the cache is for open files.
+const FOLLOWED_CAP: i64 = KNOWN_CAP / 2
+# Chains of watches by key. A power of two.
+const CHAINS: i64 = 1024
+const CHAIN_SHIFT: u64 = 54
+const FIBONACCI: u64 = 0x9E3779B97F4A7C15
+
+const ENOENT: i64 = -2
+const EEXIST: i64 = -17
+const EINVAL: i64 = -22
+const ENOSPC: i64 = -28
+
+# Why a watch is not added or not found.
+pub enum WatchError
+    Exists                  # IN_MASK_CREATE of a file already watched
+    Full                    # WATCH_CAP watches are in use, or every number has been
+    Missing                 # the instance has no such watch
+
+impl WatchError
+    # The negative Linux errno the guest sees.
+    pub fn errno(self: WatchError) -> i64
+        match self
+            Exists => EEXIST
+            Full => ENOSPC
+            Missing => EINVAL
+
+# What a second add to a file does to its watch's mask.
+pub enum MaskRule
+    Replace
+    Add                     # IN_MASK_ADD
+    Refuse                  # IN_MASK_CREATE
+
+# What inotify_add_watch asks.
+pub struct WatchAsk
+    mask: u32               # the events, and the flags its watch keeps
+    rule: MaskRule
+    only_dir: bool
+    follows: bool           # a symbolic link at the path's end
+
+# What `mask` asks; None for a mask Linux refuses.
+pub fn watch_ask(mask: u32) -> Option<WatchAsk>
+    let adds: bool = (mask & IN_MASK_ADD) != 0
+    let creates: bool = (mask & IN_MASK_CREATE) != 0
+    if (mask & TAKEN) == 0 or (adds and creates)
+        return None
+    Some(WatchAsk {
+        mask: mask & KEPT,
+        rule: if adds then MaskRule.Add else if creates then MaskRule.Refuse else MaskRule.Replace,
+        only_dir: (mask & IN_ONLYDIR) != 0,
+        follows: (mask & IN_DONT_FOLLOW) == 0,
+    })
+
+pub struct FileWatch
+    file: u64               # the file's key; 0 for a free slot
+    instance: i64
+    number: i32             # the guest's watch descriptor
+    mask: u32
+    followed: bool          # the file cache keeps the file's name for it
+    next: i32               # in its chain: a slot's index + 1, or 0
+
+impl FileWatch
+    # Whether it asks for `event`, of a file whose name is gone when `gone`.
+    pub fn wants(self: @FileWatch, event: u32, gone: bool) -> bool
+        if gone and (self.mask & IN_EXCL_UNLINK) != 0
+            return false
+        (self.mask & event & IN_ALL_EVENTS) != 0
+
+    # Whether its first event is its last.
+    pub fn is_oneshot(self: @FileWatch) -> bool
+        (self.mask & IN_ONESHOT) != 0
+
+# A watch inotify_add_watch answered with, in slot `at`.
+pub struct Added
+    at: i64
+    number: i32
+    fresh: bool             # it was not there before
+
+pub struct Instance
+    live: bool
+    last_number: i32        # the newest watch's: none is given twice
+    object: i64             # the lxk object its descriptors name
+    queue: NoteQueue
+
+# All zero is a table with no instance.
+pub struct WatchTable
+    watches: [WATCH_CAP]FileWatch
+    count: i64
+    followed: i64
+    chains: [CHAINS]i32
+    instances: [INSTANCE_CAP]Instance
+    last_cookie: u32
+
+fn chain_of(file: u64) -> i64
+    ((file *% FIBONACCI) >> CHAIN_SHIFT) as i64
+
+impl WatchTable
+    # Whether no file is watched, so nothing that happens need be told.
+    pub fn is_idle(self: @WatchTable) -> bool
+        self.count == 0
+
+    # A new instance whose queue is lent `page`. None when INSTANCE_CAP are open.
+    pub fn open(self: @&WatchTable, page: u64) -> Option<i64>
+        for id in 0..INSTANCE_CAP
+            if not self.instances[id].live
+                self.instances[id] = Instance {
+                    live: true, last_number: 0, object: -1, queue: NoteQueue.new(page),
+                }
+                return Some(id)
+        None
+
+    # Instance `id`, all of whose watches are removed, is closed.
+    pub fn close(self: @&WatchTable, id: i64)
+        self.instances[id].live = false
+
+    # The cookie that ties the two halves of one move.
+    pub fn new_cookie(self: @&WatchTable) -> u32
+        self.last_cookie = self.last_cookie +% 1
+        if self.last_cookie == 0
+            self.last_cookie = 1
+        self.last_cookie
+
+    # The watch in slot `at`.
+    pub fn at(self: @WatchTable, at: i64) -> FileWatch
+        self.watches[at]
+
+    fn from_link(self: @WatchTable, file: u64, link: i32) -> Option<i64>
+        var at: i32 = link
+        while at > 0
+            let slot: i64 = (at - 1) as i64
+            if self.watches[slot].file == file
+                return Some(slot)
+            at = self.watches[slot].next
+        None
+
+    # The first watch on `file`, of any instance.
+    pub fn first_on(self: @WatchTable, file: u64) -> Option<i64>
+        if self.count == 0 or file == 0
+            return None
+        self.from_link(file, self.chains[chain_of(file)])
+
+    # The watch on the same file after slot `at`.
+    pub fn next_on(self: @WatchTable, at: i64) -> Option<i64>
+        self.from_link(self.watches[at].file, self.watches[at].next)
+
+    # Instance `id`'s first watch in slot `from` or after it.
+    pub fn next_of(self: @WatchTable, id: i64, from: i64) -> Option<i64>
+        for at in from..WATCH_CAP
+            if self.watches[at].file != 0 and self.watches[at].instance == id
+                return Some(at)
+        None
+
+    # Instance `id`'s watch `number`.
+    pub fn numbered(self: @WatchTable, id: i64, number: i64) -> Result<i64, WatchError>
+        var at: Option<i64> = self.next_of(id, 0)
+        loop
+            match at
+                Some(slot) =>
+                    if self.watches[slot].number as i64 == number
+                        return Ok(slot)
+                    at = self.next_of(id, slot + 1)
+                None => return Err(WatchError.Missing)
+
+    fn watch_by(self: @WatchTable, id: i64, file: u64) -> Option<i64>
+        var at: Option<i64> = self.first_on(file)
+        loop
+            let slot: i64 = at?
+            if self.watches[slot].instance == id
+                return Some(slot)
+            at = self.next_on(slot)
+
+    # Instance `id` watches `file` as `ask` says: with a new watch, or the one
+    # it has on that file already.
+    pub fn add(self: @&WatchTable, id: i64, file: u64, ask: WatchAsk) -> Result<Added, WatchError>
+        match self.watch_by(id, file)
+            Some(at) =>
+                let held: @&FileWatch = @&self.watches[at]
+                match ask.rule
+                    Refuse => return Err(WatchError.Exists)
+                    Add => held.mask = held.mask | ask.mask
+                    Replace => held.mask = ask.mask
+                return Ok(Added { at: at, number: held.number, fresh: false })
+            None => pass
+        if self.instances[id].last_number == LAST_NUMBER
+            return Err(WatchError.Full)
+        for at in 0..WATCH_CAP
+            if self.watches[at].file == 0
+                self.instances[id].last_number += 1
+                let number: i32 = self.instances[id].last_number
+                self.watches[at] = FileWatch {
+                    file: file, instance: id, number: number, mask: ask.mask, followed: false, next: 0,
+                }
+                self.chain(at)
+                self.count += 1
+                return Ok(Added { at: at, number: number, fresh: true })
+        Err(WatchError.Full)
+
+    # Whether the file cache may keep one more watched file's name.
+    pub fn may_follow(self: @WatchTable) -> bool
+        self.followed < FOLLOWED_CAP
+
+    # The file cache keeps the name of watch `at`'s file until the watch goes.
+    pub fn follow(self: @&WatchTable, at: i64)
+        self.watches[at].followed = true
+        self.followed += 1
+
+    # Watch `at` goes. What it was: the caller ends its hold on the cache.
+    pub fn remove(self: @&WatchTable, at: i64) -> FileWatch
+        let was: FileWatch = self.watches[at]
+        self.unchain(at)
+        self.watches[at].file = 0
+        self.count -= 1
+        if was.followed
+            self.followed -= 1
+        was
+
+    # File `from` is known as `to` from now on.
+    pub fn renamed(self: @&WatchTable, from: u64, to: u64)
+        if from == to
+            return
+        loop
+            match self.first_on(from)
+                Some(at) =>
+                    self.unchain(at)
+                    self.watches[at].file = to
+                    self.chain(at)
+                None => return
+
+    fn chain(self: @&WatchTable, at: i64)
+        let chain: i64 = chain_of(self.watches[at].file)
+        self.watches[at].next = self.chains[chain]
+        self.chains[chain] = (at + 1) as i32
+
+    fn unchain(self: @&WatchTable, at: i64)
+        let link: i32 = (at + 1) as i32
+        let after: i32 = self.watches[at].next
+        let chain: i64 = chain_of(self.watches[at].file)
+        if self.chains[chain] == link
+            self.chains[chain] = after
+            return
+        var before: i32 = self.chains[chain]
+        while before > 0
+            let slot: i64 = (before - 1) as i64
+            if self.watches[slot].next == link
+                self.watches[slot].next = after
+                return
+            before = self.watches[slot].next
