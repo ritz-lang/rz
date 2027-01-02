@@ -1238,6 +1238,7 @@ Kernel words (before `--`):
 | `scrub-pass=SECONDS` | how long a background scrub of the storage pool takes to read all of it, from 1 to 31536000; default a day (harland `docs/PERSISTENT_TREE.md` §7) |
 | `vm-test` | a word only, no marker file: `boot-test`'s vm self-tests and no other, the lx boot suite's (`harland/tools/suite_machine.sh`) |
 | `first-boot` | a word only, no marker file: a blank storage disk is not formatted but held for setup (`docs/FIRST_BOOT.md`); the release's line has it |
+| `ebs-data-format` | a word only, no marker file: the EBS volume attached as `sdb` is formatted though it is not blank, unless it holds something the kernel knows (`docs/FIRST_BOOT.md`, "The data volume"); only the release AMI's line has it |
 | `service-disk=BB:DD.F` | a virtio disk, an NVMe controller or an AHCI HBA, by PCI address on segment 0, that the kernel's own storage stack leaves alone so that a service can own it (harland `docs/STORAGE_SERVICE.md` §9.1) |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 

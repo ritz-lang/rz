@@ -55,7 +55,7 @@ TAGGED = "1.0.0"
 DEV = "1.0.1-dev+3ceb9cc744e1"
 COMMIT = "3ceb9cc744e1" + "0" * 28
 RELEASE_CMDLINE = "quiet first-boot -- mode=prism-v2"
-EC2_CMDLINE = "-- mode=login sshd=on setup=ec2"
+EC2_CMDLINE = "ebs-data-format -- mode=login sshd=on setup=ec2"
 DRY_AMI = "ami-0123456789abcdef0"
 
 
@@ -544,7 +544,7 @@ def test_run_sh_ami(tmp_path):
 
 def make_release_ami_runs_the_tool_with_the_ec2_command_line(env):
     """`make release-ami VERSION=<ver>` names the release dir, preferring
-    the downloaded `-published` one, and passes CMDLINE_ec2; no VERSION is
+    the downloaded `-published` one, and passes CMDLINE_ami, the one line with ebs-data-format; no VERSION is
     an error, even under `make -n` (a tools/ test runs no package make)."""
     dist = env["tmp"] / "dist"
 
