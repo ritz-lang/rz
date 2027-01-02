@@ -58,6 +58,7 @@ LOCAL_MODULES = {
     "acceptance_session",  # projects/indium/tools/, the acceptance walk's driver
     "indium_run_session",  # projects/indium/tools/, the installed run's driver
     "console_password_session",  # projects/indium/tools/, the console password boot's driver
+    "builder_session",  # projects/indium/tools/, the builder image's driver
     "disk_session",  # projects/rperf/tools/, the disk bench's driver
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema
     "packages",  # projects/ritz/packages.py, rz lib pack / install

@@ -343,13 +343,27 @@ def _console_password(con: ss.Console) -> None:
     _ask(con)
 
 
+def _builder(con: ss.Console) -> None:
+    import builder_session
+
+    def first_line(*_):
+        _ask(con)
+        raise _Asked
+
+    session = builder_session.BuilderSession(con, DRIVER_TIMEOUT_S, 1, "ada", "pw", "new",
+                                             None, None, None)
+    with mock.patch.object(session, "run_line", first_line), contextlib.suppress(_Asked):
+        session.run()
+        raise AssertionError("the builder's login failed")
+
+
 @pytest.mark.unit
 def test_a_driver_that_logs_in_types_only_after_logins_line():
     """One row per driver, and one each with a wrong answer, which must
     still fail."""
     sys.path[:0] = [str(REPO / "projects/indium/tools"), str(REPO / "projects/rperf/tools")]
     drivers = [("indium_run", _indium_run), ("setup", _setup), ("disk", _disk),
-               ("console_password", _console_password)]
+               ("console_password", _console_password), ("builder", _builder)]
 
     def reads_the_answer(driver):
         problem = _first_answer(driver, HOSTNAME.encode())

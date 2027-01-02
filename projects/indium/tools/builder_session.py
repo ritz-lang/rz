@@ -25,7 +25,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harland" / "tools"))
 import login_session as login  # noqa: E402
-from shell_session import PROMPT  # noqa: E402
 
 PACKAGE = "demo"
 PROGRAM = f"{PACKAGE}/build/debug/{PACKAGE}"
@@ -45,7 +44,7 @@ class BuilderSession(login.Session):
                           self.con.buf):
             return 1
         self.answer(USER, USER)
-        if not self.check(self.expect(PROMPT) is not None, f"{USER} logs in", self.con.buf):
+        if not self.check(self.until_logged_in() is not None, f"{USER} logs in", self.con.buf):
             return 1
         self.run_line(f"rz new {PACKAGE}",
                       lambda p: any(f"Created {PACKAGE} (bin)" in line for line in p),
