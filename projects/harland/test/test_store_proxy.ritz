@@ -27,6 +27,10 @@ struct Script
     end: u64                      # the file's end, which each append moves on
     fill: u8
     leaves: bool                  # never answers: the wait is cut off
+    restarts: bool                # exits instead of answering
+    late: bool                    # answers nothing before the wait's limit
+    closed: u32                   # the last handle closed
+    starts: i64                   # the calls that began a wait's limit
     requests: i64
     last: StoreReq
     path: [64]u8
@@ -38,12 +42,19 @@ struct Script
 const ASKED: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 impl Waiter for Script
+    fn starts(self: @&Script)
+        self.starts += 1
+
     fn notify(self: @&Script) -> Result<(), CallError>
         Ok(())
 
     fn wait(self: @&Script, client: @StoreClient) -> Result<(), CallError>
         if self.leaves
             return Err(CallError.Gone)
+        if self.restarts
+            return Err(CallError.Restarted)
+        if self.late
+            return Err(CallError.TimedOut)
         match self.server.take()
             Ok(t) =>
                 match t
@@ -66,6 +77,8 @@ impl Script
         let status: i32 = if self.requests == self.link_at then 0 else self.status
         self.requests += 1
         self.last = req
+        if req.kind == StoreKind.Close as u16
+            self.closed = req.handle
         let arena: Span<u8> = self.server.arena()
         self.path_len = if req.path_len as i64 > 64 then 64 else req.path_len as i64
         for i in 0..self.path_len
@@ -94,7 +107,7 @@ fn proxy(r: @Rig, status: i32, value: u64) -> ProxyEnd<Script>
     let base: u64 = r.mem.as_ptr() as u64
     let script = Script {
         server: StoreServer.new(store_region(base)), status: status, value: value, aux: 0, end: 0,
-        fill: 0x5A, leaves: false, requests: 0, last: zero_req(), path: [0; 64], path_len: 0,
+        fill: 0x5A, leaves: false, restarts: false, late: false, closed: 0, starts: 0, requests: 0, last: zero_req(), path: [0; 64], path_len: 0,
         offsets: [0; 8], copies_left: 99, link_at: -1,
     }
     ProxyEnd.new(StoreClient.new(store_region(base)), script)
@@ -263,6 +276,58 @@ fn test_store_proxy_ends_the_exchange_when_the_service_leaves() -> i32
     match p.close(3)
         Ok(_) => assert false, "nobody answered"
         Err(e) => assert e == Errno.Io
+    0
+
+[[test]]
+fn test_store_proxy_tells_of_a_service_that_restarted() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    p.waiter().restarts = true
+    for _ in 0..2
+        match p.close(3)
+            Ok(_) => assert false, "nobody answered"
+            Err(e) => assert e == Errno.Restarted, "this call, and each on the same exchange"
+    assert p.waiter().requests == 0
+    0
+
+[[test_helper]]
+fn times_out(r: Result<(), Errno>)
+    match r
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.TimedOut
+
+# The request that timed out is withdrawn, so the service only refuses it;
+# the exchange and its handles go on.
+[[test]]
+fn test_store_proxy_goes_on_after_a_call_that_timed_out() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 0)
+    p.waiter().late = true
+    times_out(p.fsync(3))
+    times_out(p.fsync(4))
+    assert p.waiter().starts == 2, "each call has the whole limit"
+    p.waiter().late = false
+    assert p.fsync(5).is_ok()
+    assert p.waiter().requests == 2, "the owed answer, and this one: the second was never sent"
+    assert p.waiter().last.handle == 5
+    assert p.waiter().last.kind == StoreKind.Fsync as u16
+    0
+
+# An open the service had taken already is answered late, with a handle
+# nobody holds: the next call closes it first.
+[[test]]
+fn test_store_proxy_closes_a_handle_that_came_too_late() -> i32
+    let r: Rig = rig()
+    var p: ProxyEnd<Script> = proxy(@r, 0, 7)
+    p.waiter().late = true
+    match p.open("/var/a", @(OpenAs { write: false, create: false, excl: false, trunc: false, mode: 0 }))
+        Ok(_) => assert false, "nobody answered"
+        Err(e) => assert e == Errno.TimedOut
+    p.waiter().late = false
+    p.waiter().closed = 0
+    assert p.fsync(5).is_ok()
+    assert p.waiter().requests == 3, "the open's answer, the close, the call"
+    assert p.waiter().closed == 7
     0
 
 [[test]]

@@ -11,7 +11,8 @@
 # A call parks the caller (fs/link_rows.ritz LinkWait) until the
 # service's ShmNotify on the exchange, which finds no other holder and
 # wakes it (proc/waitset.ritz shm_notify). The service's exit wakes it
-# too, and every call on that exchange from then on is Io.
+# too, with Restarted, and the next call on a path makes a new exchange
+# with the service's next server.
 #
 # Which exchange a call takes is fs/link_rows.ritz's: the rows are per
 # process slot, and the BSP makes one (link_make). The kernel holds the
@@ -40,12 +41,13 @@ import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { EVENT_ATTACH, EVENT_PEER_CLOSE }
 import storage_abi.exchange { AuthPage, STORE_AUTH_CAPS, STORE_AUTH_OFF, STORE_EXCHANGE_SIZE }
 import storage_abi.ring { StoreClient, store_region }
-import fs.served { ServedBy, served_table }
+import fs.served { served_table }
 import fs.store_auth { NsGrant, auth_publish }
 import fs.store_proxy { ProxyEnd }
 import fs.link_rows {
     LinkRow, LinkWait, StoreLinkError, link_route, link_row_add, link_row_at,
-    link_row_confirm, link_row_end, link_row_gone, link_rows_service_exited, link_wait_room,
+    link_row_confirm, link_row_end, link_row_gone, link_rows_service_exited, link_until,
+    link_wait_room,
 }
 
 extern fn cpu_index() -> i32
@@ -58,11 +60,12 @@ pub type LinkEnd = ProxyEnd<LinkWait>
 # live row for the slot.
 var g_ends: [MAX_PROCS]LinkEnd
 
-# The calling process's exchange with the service `served` names, made
-# now if it has none, or if the one it has was with a service that left.
-# Its row is the process's own until it exits.
-pub fn store_link_of(served: @ServedBy, mount: StrView) -> Result<@&LinkEnd, StoreLinkError>
-    link_in(proc_current_slot(), served.pid, mount)
+# The calling process's exchange with process `service`, which serves
+# `mount`: made now if it has none, or if the one it has was with a server
+# that left. Its row is the process's own until it exits. A wait for the
+# service to take it ends at `until`.
+pub fn store_link_of(service: u32, mount: StrView, until: u64) -> Result<@&LinkEnd, StoreLinkError>
+    link_in(proc_current_slot(), service, mount, until)
 
 # BSP: the child in slot `slot`, which a spawn is making and which has not
 # run, gets on its exchange with service `service` at `mount` (made now if
@@ -71,12 +74,12 @@ pub fn store_link_of(served: @ServedBy, mount: StrView) -> Result<@&LinkEnd, Sto
 pub fn store_link_share(
     slot: i32, service: u32, mount: StrView, handle: u32, giver: u32,
 ) -> Result<(), Errno>
-    match link_in(slot, service, mount)
+    match link_in(slot, service, mount, link_until())
         Ok(_) => pass
         Err(why) => return Err(why.errno())
     g_ends[slot].share(handle, giver)
 
-fn link_in(slot: i32, service: u32, mount: StrView) -> Result<@&LinkEnd, StoreLinkError>
+fn link_in(slot: i32, service: u32, mount: StrView, until: u64) -> Result<@&LinkEnd, StoreLinkError>
     if slot < 0
         return Err(StoreLinkError.NoService)
     let caller: u32 = proc_at(slot).pid as u32
@@ -91,7 +94,7 @@ fn link_in(slot: i32, service: u32, mount: StrView) -> Result<@&LinkEnd, StoreLi
             Err(why) =>
                 if why != StoreLinkError.Crowded
                     return Err(why)
-        link_wait_room(service)?
+        link_wait_room(service, until)?
 
 # The calling process's exchange with service `service`, which an fd's
 # handle came from: None when it has none, or its service has left. Never
@@ -158,7 +161,7 @@ fn link_publish(
     write_authority(base, pid, mount)
     if not waitset_inbox_post_grant(service as u64, cap_handle_pack(h), EVENT_ATTACH, pid)
         return Err(StoreLinkError.Crowded)
-    let wait = LinkWait { slot: slot, object: object, pid: pid as u64, service: service as u64 }
+    let wait = LinkWait.new(slot, object, pid, service)
     g_ends[slot] = ProxyEnd.new(StoreClient.new(store_region(base)), wait)
     link_row_add(slot, service, pid, object)
     link_row_confirm(slot, served_table().mount_of(service).is_some())
@@ -219,6 +222,6 @@ pub fn store_link_process_end(slot: i32)
         None => pass
 
 # Service `pid` exited: every exchange it served is over, and a caller
-# parked on one wakes to Io.
+# parked on one wakes to Restarted.
 pub fn store_link_service_exited(pid: u32)
     link_rows_service_exited(pid)
