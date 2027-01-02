@@ -374,9 +374,10 @@ returns is sent before the next sleep, so a timer never waits for traffic.
 
 ## 5. ISNs and ephemeral ports
 
-Both come from `Rng`, which netd fills from GetRandom (#5121; a syscall
-whose bytes are the kernel's CSPRNG). The core never reads the generator
-directly, so a host test seeds a fixed sequence.
+Sequence numbers come from `Rng`, which netd seeds from GetRandom (#5121; a
+syscall whose bytes are the kernel's CSPRNG). Ports come from a keyed hash
+whose 64-bit key is a GetRandom draw of its own. The core never reads
+GetRandom directly, so a host test fixes both.
 
 **Initial sequence numbers** are drawn from `Rng` in this milestone. The
 RFC 6528 shape below lands with the service loop, which owns the per-boot
@@ -397,8 +398,10 @@ GetRandom supplies the key once at startup.
 port = 49152 + (F(local_ip, remote_ip, remote_port, key) + next_ephemeral) % 16384
 ```
 
-`F` is SipHash-1-3 keyed with netd's GetRandom seed (`ConnTable.key_ports`),
-and `next_ephemeral` steps once per port probed. The scan skips a port
+`F` is SipHash-1-3 under netd's port key (`ConnTable.key_ports`), and
+`next_ephemeral` steps once per port probed. The key is never the `Rng`
+seed: peers see what the seed produces and can work it back. UDP's port-0
+binds (`AppPorts`) use the same key over a count of their draws. The scan skips a port
 whose 4-tuple is not free (a live connection, a listener, our own
 TIME_WAIT for that peer, a NIC-steered class) and wraps once; a full range
 fails the connect with `EV_ERROR` `-110`. Successive connects to one peer
