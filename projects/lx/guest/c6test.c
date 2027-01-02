@@ -6656,6 +6656,91 @@ static void unreached6(void) {
     }
 }
 
+/* A call's limit, SO_RCVTIMEO or SO_SNDTIMEO, on sockets the guest itself is
+   both ends of. */
+#define SO_RCVTIMEO_ 20
+#define SO_SNDTIMEO_ 21
+static void limit_calls(i64 fd, int option, i64 ms) {
+    struct timeval64 limit = {ms / 1000, (ms % 1000) * 1000};
+    sys5(SYS_setsockopt, fd, 1, option, &limit, sizeof limit);
+}
+
+static void limit_receives(i64 fd, i64 ms) {
+    limit_calls(fd, SO_RCVTIMEO_, ms);
+}
+
+/* A listener on 127.0.0.1, named in `at`. */
+static i64 inet_listener(struct inet_name *at) {
+    struct inet_name any = name4(127, 0);
+    i64 srv = new_inet(2, STREAM_, 0);
+    bind_name(srv, &any);
+    sys2(SYS_listen, srv, 8);
+    *at = own_name(srv);
+    return srv;
+}
+
+/* One byte from `fd`. Linux interrupts a receive with a limit to tear down a
+   ring closed just before: that one is asked again. */
+static i64 receive_one(i64 fd, char *got) {
+    i64 r;
+    do {
+        r = sys6(SYS_recvfrom, fd, (i64)got, 1, 0, 0, 0);
+    } while (r == -EINTR);
+    return r;
+}
+
+static void receive_ends(const char *what, i64 fd) {
+    char got;
+    struct timespec64 start;
+    limit_receives(fd, 40);
+    sys2(SYS_clock_gettime, 1, &start);
+    i64 r = receive_one(fd, &got);
+    i64 took = ms_since(&start);
+    check(what, r == -EAGAIN && took >= 40, r == -EAGAIN ? took : r);
+}
+
+static void test_receive_limit(void) {
+    struct inet_name at;
+    i64 srv = inet_listener(&at);
+    i64 cli = -1;
+    i64 r = dial(2, &at, &cli);
+    check("receive limit: a connection", r == 0, r);
+    receive_ends("receive limit: EAGAIN on one not accepted yet", cli);
+    i64 acc = sys4(SYS_accept4, srv, 0, 0, 0);
+    receive_ends("receive limit: and on an accepted one", acc);
+    /* Another task that never sleeps does not hold it up. */
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        for (;;) {
+            sys0(SYS_getpid);
+        }
+    }
+    receive_ends("receive limit: and beside a busy task", acc);
+    int status;
+    sys2(SYS_kill, child, 9);
+    sys4(SYS_wait4, child, &status, 0, 0);
+    char got = 0;
+    struct iovec64 iov = {&got, 1};
+    u64 msg[7] = {0, 0, (u64)&iov, 1, 0, 0, 0};
+    r = sys3(SYS_recvmsg, acc, msg, 0);
+    check("receive limit: recvmsg has it too", r == -EAGAIN, r);
+    sys3(SYS_write, cli, "x", 1);
+    r = sys6(SYS_recvfrom, acc, (i64)&got, 1, 0, 0, 0);
+    check("receive limit: what is there comes", r == 1 && got == 'x', r);
+    static char bulk[4096];
+    struct timespec64 start;
+    limit_calls(cli, SO_SNDTIMEO_, 40);
+    do {
+        sys2(SYS_clock_gettime, 1, &start);
+        r = sys3(SYS_write, cli, bulk, sizeof bulk);
+    } while (r > 0);
+    i64 took = ms_since(&start);
+    check("send limit: EAGAIN when there is no room", r == -EAGAIN && took >= 40, r == -EAGAIN ? took : r);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, srv);
+}
+
 static void test_v6_loopback(void) {
     loop6_datagrams();
     loop6_stream();
@@ -11657,6 +11742,7 @@ int main(void) {
     test_read_ahead_coherence();
     test_read_position();
     test_ring_wait_ends();
+    test_receive_limit();
     test_kept_program_pages();
     test_wide_program();
     test_file_calls();
