@@ -3416,6 +3416,7 @@ fn serve(args: Span<StrView>, turns: i64)
 | `Control.unanswered() -> Option<u32>` | svcd: the request still waiting, if any |
 | `Control.said_ready() -> bool` / `Control.say_ready()` | the Ready word, read and set |
 | `Control.next_asked() -> Option<Asked>` / `Control.answer(seq, outcome, took_us)` | the service: the waiting request, and its answer |
+| `EXIT_DEVICE_UNFIT: i32` | the exit status (34) of a service whose device the kernel could not reset after its last owner: no later try finds it better |
 | `control_seed_of(args) -> Option<u32>` | the seed `--control SEED` names |
 | `Supervised.serve(clients: u64) -> Option<Order>` | an overlap-swapped service: answer a Ping as `answer` does, and hand back an Activate or Drain svcd gave, again each call until obeyed |
 | `Supervised.obey(order: Order)` / `Control.obey(order)` | `order` is carried out: answer it (a Drain's answer is Drained) |
@@ -4574,6 +4575,7 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 | `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect_parked`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's start or restart |
 | `service_hold` | `fn(StrView, Duration) -> Result<u32, Errno>` | Hold the name: clients that connect wait, at most the limit each, until a release. Again changes the limit. The answer is the id `wait_arrivals` reports the name by. `Err(Exist)` while another live process holds it, `Err(Perm)` without HANDOVER, `Err(Inval)` for a limit under 1 ms or over an hour |
 | `service_release` | `fn(StrView, Release) -> Result<(), Errno>` | End the hold: `Release.ToServer` answers the waiting clients, in order, with channels to the active server, `Release.ToNobody` with `NoDev` |
+| `service_limit` | `fn(Duration) -> Result<(), Errno>` | From here on each file call of this process on a service's mount ends `Err(TimedOut)` once it has waited that long; a process that never asked waits as long as it takes. For a process that must not be stopped by a service that is down, as the one that restarts it. A spawned child has no limit. `Err(Inval)` under 1 ms or over a day, `Err(NoSys)` on Linux |
 | `service_narrow` | `fn(any: @CapHandle, name: StrView, rights: u32, grant: u32) -> Result<CapHandle, Errno>` | A capability for one name, from the one for every name: `rights` as far as `any` holds them, and the grant word its connections carry. `Err(Perm)` when `any` is another capability or lacks DERIVE, `Err(NoMem)` without room |
 | `service_seed` | `fn() -> Option<CapHandle>` | The registry capability among the program's seeds, for one name or for every name: what a supervisor passes on to a child it starts. `None` on Linux |
 | `service_seed_for` | `fn(service: u32, rights: u32) -> Option<CapHandle>` | The first seed for the one service with that id (`Seat.id`) that holds every one of `rights`: the capability a server lends its clients. `None` on Linux |
@@ -4874,6 +4876,7 @@ pub enum Errno
     NotEmpty        # ENOTEMPTY 39
     Loop            # ELOOP 40
     Overflow        # EOVERFLOW 75
+    Restarted       # ERESTART 85: the service behind an open file restarted; open it again
     AddrInUse       # EADDRINUSE 98
     ConnReset       # ECONNRESET 104
     TimedOut        # ETIMEDOUT 110

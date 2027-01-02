@@ -262,8 +262,8 @@ fn open_pipe() -> PipeFds
 
 fn is_fifo(fd: i32) -> bool
     match sys_fstat(fd)
-        Some(st) => st.kind == FileKind.Pipe
-        None => false
+        Ok(st) => st.kind == FileKind.Pipe
+        Err(_) => false
 
 """
 

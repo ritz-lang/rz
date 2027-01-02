@@ -149,7 +149,7 @@ import ritzlib.fs { read_file, read_file_capped, sync }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.ipc { Arrivals, Client, NameEvent, NameServer, Watch }
-import ritzlib.service { service_handover, service_narrow, service_serve }
+import ritzlib.service { service_handover, service_limit, service_narrow, service_serve }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
 import ritzlib.job {
@@ -157,6 +157,7 @@ import ritzlib.job {
     job_usage,
 }
 import ritzlib.option { Option }
+import ritzlib.os.power { reboot }
 import ritzlib.ptr { replace_value }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -177,7 +178,10 @@ import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
     ServiceKind, StartMode, SwapMode, parse_manifest, services_dir,
 }
-import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
+import svc_critical {
+    TRY_EVERY_MS, is_storage_outage, needs_restart, refusal_of_critical, storage_limit,
+    wait_before_try,
+}
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_idle { IdleClock, idle_clock }
 import svc_names {
@@ -373,6 +377,13 @@ impl StartError
             NotCopied(_) => false
             NoLog(_) => true
 
+    # The service with the program's file was down: the program is tried
+    # again until it is back, and that counts as no crash of it.
+    fn is_outage(self: @StartError) -> bool
+        match *self
+            Spawn(e) => is_storage_outage(e)
+            _ => false
+
     fn describe(self: @StartError) -> String
         var out: String = string_new()
         match *self
@@ -391,6 +402,14 @@ impl StartError
             NotCopied(why) => out.push_str(why.as_view())
             NoLog(e) => format_into(@&out, "no log: {e.as_view()}")
         out
+
+# The disk of the root-critical service `name` can't be given to its next
+# process, so nothing here will read the root pool again. Returns only when
+# the machine did not restart.
+fn restart_machine(name: StrView)
+    print("[svcd] {name}: its disk could not be reset: restarting the machine\n")
+    let refused: Errno = reboot()
+    print("[svcd] the machine did not restart: {refused.name()}\n")
 
 # How a program of a service starts.
 enum Role
@@ -878,6 +897,8 @@ impl Service
                 self.start_error = Some(why)
                 if e.is_refusal() and not self.is_root_critical()
                     self.step(Event.GiveUp(Reason.Refused), now_ms)
+                else if e.is_outage() and self.manifest().restart != RestartPolicy.Never
+                    self.restart_in(TRY_EVERY_MS, now_ms)
                 else
                     self.on_crash(now_ms)
 
@@ -1068,6 +1089,8 @@ impl Service
                 None => pass
         if reason == ExitReason.Memory
             print("[svcd] {self.name()} reached its memory limit\n")
+        if self.is_root_critical() and needs_restart(code)
+            restart_machine(self.name())
         if code != 0 and self.watch.covers(now_ms) and self.has_previous()
             print("[svcd] {self.name()} exited {code}\n")
             if self.roll_back_failed(now_ms)
@@ -4270,6 +4293,9 @@ fn refuse_absent(
 
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log is read while it runs
+    match service_limit(storage_limit())
+        Ok(_) => pass
+        Err(e) => print("[svcd] no limit on waits for storage: {e.name()}\n")
     let system: CapHandle = match seed_of_type(CAP_TYPE_JOB)
         Some(h) => h
         None =>

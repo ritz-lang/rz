@@ -117,7 +117,7 @@ In the gate:
 | `test_job_limits_boot.sh` | `mode=services` on one CPU, so its CPU-bound services share one |
 | `test_svcd_boot.sh` | `mode=services`, with svcd running only its own test manifests: `order_probe` stops and restarts services and asserts every move svcd makes, which a shared svcd that also runs netd would add to |
 | `test_svcd_critical_boot.sh` | `mode=services` with a blank storage disk: a root-critical service, which changes when svcd starts every other one |
-| `test_netd_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_blk_assign_boot.sh` and `test_blockdrv_boot.sh` (each also with `DISK=nvme` and `DISK=ahci`), `test_goliathd_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh`, `test_service_names_boot.sh`, `test_service_demand_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
+| `test_netd_svcd_boot.sh`, `test_nic_handover_boot.sh`, `test_blk_assign_boot.sh` and `test_blockdrv_boot.sh` (each also with `DISK=nvme` and `DISK=ahci`), `test_goliathd_boot.sh`, `test_storage_crash_boot.sh`, `test_exchange_handover_boot.sh`, `test_netd_swap_live_boot.sh`, `test_netd_restart_boot.sh`, `test_netd_capture_boot.sh`, `test_service_names_boot.sh`, `test_service_demand_boot.sh` | `mode=services`: svcd is started once, from each test's own manifests |
 | `test_tcp_boot.sh`, a step for each NIC | the test is `/bin/init`, against a TCP peer of its own behind a lossy link |
 | `test_wifi_boot.sh` | the boot word `wifi-sim`, and an access point on the other end of the NIC |
 | `test_queue_boot.sh` | a multi-queue NIC, with a queue pair given away |
