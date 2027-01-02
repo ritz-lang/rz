@@ -31,8 +31,13 @@
 # the file has (Metadata.links), so a stat reads the count with the entry and
 # a link, an unlink or a rename rewrites it in every name. A file with one
 # name that has never been linked has identity 0, so equal bytes alone never
-# join two files. Identities are numbered per namespace, past the largest in
-# the tree.
+# join two files. Identities are numbered per store, past the largest it has
+# held.
+#
+# Finding a linked file's names is a walk over the tree, which passes over
+# every directory with no linked file in it or below it: each directory blob
+# says whether it may have one (MemoryBlobStore.links_below). An entry that
+# brings one marks its directory and all those above.
 #
 # A tree may be far deeper than a path can name, and a kernel stack is small:
 # nothing here calls itself once per directory level. A walk that reads or
@@ -106,20 +111,20 @@ pub struct Namespace
     store: *MemoryBlobStore
     root: BlobId
     root_version: Version       # guards root
-    next_file: u64      # the identity the next link gives; 0 until the tree is counted
+    walked: i64         # entries read by walks over the whole tree
 
 # ============================================================================
 # Construction
 # ============================================================================
 
 # The namespace whose root directory is blob `root`, a reference it takes over.
-fn rooted(store: *MemoryBlobStore, root: BlobId, next_file: u64) -> Namespace
-    Namespace { store: store, root: root, root_version: Version.new(), next_file: next_file }
+fn rooted(store: *MemoryBlobStore, root: BlobId) -> Namespace
+    Namespace { store: store, root: root, root_version: Version.new(), walked: 0 }
 
 # A new namespace over `store` with an empty root directory. (Out of memory
 # leaves a zero root, which every lookup treats as missing.)
 pub fn namespace_new(store: *MemoryBlobStore) -> Namespace
-    var ns: Namespace = rooted(store, blob_id_zero(), 0)
+    var ns: Namespace = rooted(store, blob_id_zero())
     ns.root = put_empty_dir(@ns)
     ns
 
@@ -128,14 +133,14 @@ pub fn namespace_new(store: *MemoryBlobStore) -> Namespace
 # `root` reaches and frees what it doesn't reach. See namespace_recount for
 # a loader that needs to know the tree is whole.
 pub fn namespace_open(store: *MemoryBlobStore, root: *BlobId) -> Namespace
-    var ns: Namespace = rooted(store, blob_id_copy(root), 0)
+    var ns: Namespace = rooted(store, blob_id_copy(root))
     namespace_recount(@ns)
     ns
 
 # namespace_open for a loader: false (and `ns_out` untouched) if the tree
 # names a blob the store doesn't hold, or a directory that isn't one.
 pub fn namespace_open_whole(store: *MemoryBlobStore, root: *BlobId, ns_out: *Namespace) -> bool
-    var ns: Namespace = rooted(store, blob_id_copy(root), 0)
+    var ns: Namespace = rooted(store, blob_id_copy(root))
     if namespace_recount(@ns) != 0
         return false
     *ns_out = ns
@@ -156,10 +161,11 @@ pub fn namespace_recount(ns: *Namespace) -> i32
 struct TreeChild
     id: BlobId
     directory: bool
+    file: u64
 
 fn tree_child(ns: *Namespace, dir: *BlobId, index: i32) -> TreeChild
     let entry: NsEntry = read_dir_entry(ns, dir, index)
-    TreeChild { id: entry.blob_id, directory: dir_entry_is_dir(@entry) }
+    TreeChild { id: entry.blob_id, directory: dir_entry_is_dir(@entry), file: entry.metadata.file }
 
 # Mark every blob the tree reaches; namespace_recount's count of those missing.
 fn mark_tree(ns: @&Namespace) -> i32
@@ -170,11 +176,13 @@ fn mark_tree(ns: @&Namespace) -> i32
             None => return missing
         for i in 0..read_dir_count(ns, @dir)
             let child: TreeChild = tree_child(ns, @dir, i)
+            ns.store.note_file(child.file)
             missing += mark_blob(ns, @child.id, child.directory)
 
 # Mark `id` once more, and set a directory aside the first time it is
-# reached: its entries hold references then. 1 if it is missing or `is_dir`
-# and it is no directory blob.
+# reached: its entries hold references then, and as what is below it is not
+# read yet, it may have linked files. 1 if it is missing or `is_dir` and it
+# is no directory blob.
 fn mark_blob(ns: @&Namespace, id: @BlobId, is_dir: bool) -> i32
     if memory_store_mark(ns.store, id) == 0
         return 1
@@ -183,12 +191,18 @@ fn mark_blob(ns: @&Namespace, id: @BlobId, is_dir: bool) -> i32
     if read_dir_count(ns, id) < 0
         return 1
     if memory_store_hold_children(ns.store, id)
+        ns.store.note_links(id)
         ns.store.set_aside(id)
     0
 
 # The store this namespace keeps its blobs in
 pub fn namespace_store(ns: *Namespace) -> *MemoryBlobStore
     (*ns).store
+
+impl Namespace
+    # Diagnostics (tests): how many entries the walks over this tree have read.
+    pub fn entries_walked(self: @Namespace) -> i64
+        self.walked
 
 # Get the root directory BlobId
 pub fn namespace_root(ns: *Namespace) -> BlobId
@@ -351,7 +365,7 @@ fn put_sealed_dir(ns: *Namespace, data: *u8, size: u64) -> BlobId
     hold_entries(ns, memory_store_put(ns.store, data, size))
 
 # `id`, after a directory blob just stored as `id` takes its entries'
-# references (if it holds none yet)
+# references (if it holds none yet) and is marked if one brings linked files
 fn hold_entries(ns: *Namespace, id: BlobId) -> BlobId
     if blob_id_is_zero(@id)
         return id
@@ -361,8 +375,17 @@ fn hold_entries(ns: *Namespace, id: BlobId) -> BlobId
         while i < count
             var entry: NsEntry = read_dir_entry(ns, @id, i)
             memory_store_retain((*ns).store, @entry.blob_id)
+            ns.store.note_file(entry.metadata.file)
+            if brings_links(ns, entry.kind, @entry.blob_id, entry.metadata.file)
+                ns.store.note_links(@id)
             i = i + 1
     id
+
+# Whether an entry of `kind` naming blob `id`, with the identity `file`, is a
+# linked file or a directory that may have one below it. A directory's own
+# identity is no link.
+fn brings_links(ns: @&Namespace, kind: EntryKind, id: @BlobId, file: u64) -> bool
+    if kind == ENTRY_DIRECTORY then ns.store.links_below(id) else file != 0
 
 fn put_empty_dir(ns: *Namespace) -> BlobId
     var empty: [4]u8
@@ -424,7 +447,7 @@ pub fn namespace_unhold(ns: *Namespace, id: *BlobId)
 pub fn namespace_fork(ns: *Namespace) -> Namespace
     let root: BlobId = blob_id_copy(@(*ns).root)
     memory_store_retain((*ns).store, @root)
-    rooted(ns.store, root, ns.next_file)
+    rooted(ns.store, root)
 
 # Make `fork`'s tree the live tree of `ns`, releasing the one it replaces.
 # `fork` is left empty (a zero root). Can't fail: no blob is written.
@@ -434,14 +457,12 @@ pub fn namespace_adopt(ns: *Namespace, fork: *Namespace)
     var old_root: BlobId = blob_id_copy(@(*ns).root)
     set_root(ns, fork.root)
     (*fork).root = blob_id_zero()
-    if fork.next_file > ns.next_file
-        ns.next_file = fork.next_file
     release(ns, @old_root)
 
 # Make the tree at directory blob `root` the live tree of `ns`, releasing the
 # one it replaces. The namespace takes the caller's reference to `root`.
 pub fn namespace_replace_root(ns: @&Namespace, root: BlobId)
-    var built: Namespace = rooted(ns.store, root, 0)
+    var built: Namespace = rooted(ns.store, root)
     namespace_adopt(ns, @built)
 
 # A directory blob listing `entries` in order, stored, with one reference for
@@ -604,6 +625,8 @@ fn dir_edit(
         memory_store_retain(ns.store, child)
         let at: i32 = if idx < 0 then count else idx
         write_entry(bytes.ptr, at, name, child, child_kind, meta)
+        if brings_links(ns, child_kind, child, meta.file)
+            ns.store.note_links(dir)
     else
         let from: i64 = dir_entry_at(bytes.ptr, idx + 1) as i64 - bytes.ptr as i64
         let entry_size: i64 = dir_entry_disk_size()
@@ -799,6 +822,7 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
         Ok(id) => id
         Err(e) => return e
     if owned
+        note_links_above(ns, @dir, @parents)
         return ErrorCode.Ok
     while parents.len > 0
         var parent: Ancestor = parents.pop()
@@ -810,11 +834,20 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
             Ok(id) => id
             Err(e) => return e
         if parent.owned
+            note_links_above(ns, @parent.dir, @parents)
             return ErrorCode.Ok
     var old_root: BlobId = blob_id_copy(@ns.root)
     set_root(ns, root)
     release(ns, @old_root)
     ErrorCode.Ok
+
+# `dir`, whose entry was just changed where it lies, is below each of
+# `above`: what it may have below it, they may.
+fn note_links_above(ns: @&Namespace, dir: @BlobId, above: @Vec<Ancestor>)
+    if not ns.store.links_below(dir)
+        return
+    for i in 0..above.len
+        ns.store.note_links(@above[i].dir)
 
 # commit a change that may take a name from one linked file, give one to
 # another, or both, keeping the count every name of each carries.
@@ -908,6 +941,7 @@ impl TreeWalk
         if at.read >= at.count
             return None
         at.read += 1
+        self.ns.walked += 1
         Some(dir_entry_at(memory_store_get(self.ns.store, @at.dir), at.read - 1) as *DiskDirEntry)
 
     # The next entry, leaving each directory that has no more. None at the
@@ -974,7 +1008,9 @@ impl TreeWalk
                 Some(e) => e
                 None => return Ok(names)
             if entry.kind == ENTRY_DIRECTORY
-                self.enter(entry.blob(), 0)?
+                let below: BlobId = entry.blob()
+                if self.ns.store.links_below(@below)
+                    self.enter(below, 0)?
             else if entry.metadata().file == file
                 self.own_path()?
                 names += 1
@@ -990,7 +1026,9 @@ impl TreeWalk
                 Some(e) => e
                 None => return
             if entry.kind == ENTRY_DIRECTORY
-                self.rewalked(self.enter(entry.blob(), 0))
+                let below: BlobId = entry.blob()
+                if self.ns.store.links_below(@below)
+                    self.rewalked(self.enter(below, 0))
             else if entry.metadata().file == file
                 self.edit_entry(edit)
 
@@ -1275,7 +1313,7 @@ pub fn namespace_link(ns: *Namespace, from: StrView, to: StrView) -> Result<u64,
         place_entry(ns, to, @entry)?
         return Ok(entry.metadata.file)
     var known: NsEntry = entry
-    known.metadata.file = take_file(ns)
+    known.metadata.file = ns.store.take_file()
     known.metadata.links = 1
     identify(ns, from, @known.metadata)?
     match place_entry(ns, to, @known)
@@ -1646,7 +1684,7 @@ pub fn namespace_first_link(
 # File identity: the names of one file
 # ============================================================================
 #
-# Finding a file's names walks the tree, so it costs a pass over every entry.
+# Finding a file's names walks the directories that may have linked files.
 # Only a change to a linked file (identity not 0) pays it: a write to a file
 # with one name changes that name alone.
 
@@ -1660,34 +1698,6 @@ fn linked_file_at(ns: *Namespace, path: StrView) -> Option<NsEntry>
                 return None
             Some(entry)
         Err(_) => None
-
-# A new identity, past every one in the tree and every one handed out.
-fn take_file(ns: *Namespace) -> u64
-    if ns.next_file == 0
-        ns.next_file = largest_stored(ns, file_of) + 1
-    let file: u64 = ns.next_file
-    ns.next_file = file + 1
-    file
-
-fn file_of(meta: @Metadata) -> u64
-    meta.file
-
-# The largest that `field` gives for an entry of any stored directory, the
-# tree's and those something else still holds: 0 for none.
-fn largest_stored(ns: @&Namespace, field: fn(@Metadata) -> u64) -> u64
-    var largest: u64 = 0
-    for slot in 0..memory_store_capacity(ns.store)
-        if not ns.store.slot_directory(slot)
-            continue
-        let dir: BlobId = memory_store_slot_id(ns.store, slot)
-        let data: *u8 = memory_store_slot_data(ns.store, slot)
-        for i in 0..read_dir_count(ns, @dir)
-            let entry: *DiskDirEntry = dir_entry_at(data, i) as *DiskDirEntry
-            let meta: Metadata = entry.metadata()
-            let value: u64 = field(@meta)
-            if value > largest
-                largest = value
-    largest
 
 # Make every name of the file `meta.file` name blob `id` with metadata
 # `meta`, but for its count of names. The caller keeps its reference to `id`.
@@ -1730,7 +1740,7 @@ pub fn namespace_identify(ns: @&Namespace, path: StrView) -> Result<u64, ErrorCo
     if entry.metadata.file != 0
         return Ok(entry.metadata.file)
     var known: Metadata = entry.metadata
-    known.file = take_file(ns)
+    known.file = ns.store.take_file()
     identify(ns, path, @known)?
     Ok(known.file)
 
@@ -1861,7 +1871,15 @@ pub fn namespace_file(ns: *Namespace, path: StrView) -> Result<StoredFile, Error
 # (Harland's, every boot) starts it past this, so a time it stamps never
 # repeats one already stored.
 pub fn namespace_max_modified(ns: *Namespace) -> u64
-    largest_stored(ns, modified_of)
-
-fn modified_of(meta: @Metadata) -> u64
-    meta.modified
+    var newest: u64 = 0
+    for slot in 0..memory_store_capacity(ns.store)
+        if not ns.store.slot_directory(slot)
+            continue
+        let dir: BlobId = memory_store_slot_id(ns.store, slot)
+        let data: *u8 = memory_store_slot_data(ns.store, slot)
+        for i in 0..read_dir_count(ns, @dir)
+            let entry: *DiskDirEntry = dir_entry_at(data, i) as *DiskDirEntry
+            let modified: u64 = entry.metadata().modified
+            if modified > newest
+                newest = modified
+    newest
