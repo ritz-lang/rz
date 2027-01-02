@@ -17,7 +17,7 @@ import ritzlib.strview { StrView }
 
 import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.tsc { tsc_hz }
-import io { inl, outl, rdmsr, rdtsc, wrmsr, xgetbv }
+import io { inl, outl, rdmsr, rdtsc, write_cr2, wrmsr, xgetbv }
 import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page_below, pmm_free_page }
 import mm.vmm { phys_to_virt }
@@ -25,18 +25,19 @@ import proc.sched { SCHED_HZ, sched_start, sched_stop, sched_tick_count }
 import proc.table { proc_current_slot }
 import syscall.errno { Errno }
 import vm.guest {
-    GuestProbe, GUEST_PROBE_CODE, GUEST_PROBE_EAX_AT, GUEST_PROBE_RAN, GUEST_PROBE_UD,
-    GUEST_PROBE_GP,
+    GuestProbe, GUEST_PROBE_CODE, GUEST_PROBE_CODE_AT, GUEST_PROBE_EAX_AT, GUEST_PROBE_RAN,
+    GUEST_PROBE_UD, GUEST_PROBE_GP,
 }
 import vm.loop_guest { FaultLoop, LOOP_HANDLED, LOOP_NOT_RAISED }
 import vm.runner { RunShare }
-import vm.smp_guest { PAGE, USER_BSP, GuestKind, SmpError, SmpGuest, make_guest }
-import vm.svm { vcpu_exits, vcpu_rax, vcpu_run, vm_svm_present }
+import vm.smp_guest { GUEST_GPA, PAGE, USER_BSP, GuestKind, SmpError, SmpGuest, make_guest }
+import vm.svm { vcpu_exits, vcpu_rax, vcpu_run, vcpu_set_rip, vm_svm_present }
 import vm.vmx { vmx_wbinvd_can_exit }
 
 const NOP: u8 = 0x90
 const RDMSR: [2]u8 = [0x0F, 0x32]
 const WRMSR: [2]u8 = [0x0F, 0x30]
+const READ_CR2: [3]u8 = [0x0F, 0x20, 0xD0]   # mov eax, cr2
 
 const MSR_EFER: u32 = 0xC000_0080
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102
@@ -336,6 +337,52 @@ fn xcr0_held(quiet: i64) -> bool
         complain(set.name, "the host's XCR0 changed")
     refused and same
 
+# CR2 is the guest's own: what the host's page faults leave there is not seen
+# by a new guest, nor by one that set its own and halted in between.
+fn cr2_held() -> bool
+    let name: StrView = "CR2"
+    write_cr2(HOST_WORD as u64)
+    let fresh: Seen = match run_probe(probe(0, 0, 0, @READ_CR2))
+        Ok(s) => s
+        Err(e) =>
+            complain(name, "the guest did not halt")
+            e.report()
+            return false
+    let clean: bool = fresh.eax == 0
+    if not clean
+        complain(name, "a new guest read the host's fault address")
+    match cr2_after_halt()
+        Ok(value) =>
+            if value != GUEST_WORD
+                complain(name, "the guest lost its fault address to the host")
+                return false
+        Err(e) =>
+            complain(name, "the guest did not halt")
+            e.report()
+            return false
+    clean
+
+# What a guest that set CR2 to GUEST_WORD and halted reads there when it goes
+# on, the host's CR2 having changed.
+fn cr2_after_halt() -> Result<u32, SmpError>
+    # mov cr2, eax; hlt; mov eax, cr2
+    let code: [7]u8 = [0x0F, 0x22, 0xD0, 0xF4, 0x0F, 0x20, 0xD0]
+    let past_halt: u64 = GUEST_GPA + (GUEST_PROBE_CODE_AT + 4) as u64
+    let guest: SmpGuest = make_guest(USER_BSP, GuestKind.Probe(probe(GUEST_WORD, 0, 0, @code)))?
+    var ran: i64 = vcpu_run(guest.vcpu, RunShare.Hold)
+    # SVM leaves a halted guest's RIP at the hlt.
+    let moved: bool = ran == 0 and vcpu_set_rip(guest.vcpu, past_halt)
+    if moved
+        write_cr2(HOST_WORD as u64)
+        ran = vcpu_run(guest.vcpu, RunShare.Hold)
+    let value: u32 = *guest.word(GUEST_PROBE_EAX_AT)
+    guest.end()
+    if ran == 0 and not moved
+        return Err(SmpError.Setup("rip"))
+    if ran != 0
+        return Err(SmpError.Run("CR2", ran))
+    Ok(value)
+
 # How a guest that may never leave its CPU ended, and what the host got done.
 struct Spun
     ran: i64                    # vcpu_run's result
@@ -462,6 +509,7 @@ pub fn vm_contain_boot_test() -> bool
     ok = port_held(quiet) and ok
     ok = vmsave_held(quiet) and ok
     ok = xcr0_held(quiet) and ok
+    ok = cr2_held() and ok
     ok = plain_held(quiet) and ok
     ok = wbinvd_held(quiet) and ok
     ok = cpu_returned(quiet) and ok

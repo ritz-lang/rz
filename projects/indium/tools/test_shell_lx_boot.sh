@@ -636,8 +636,8 @@ if ! ssh_boot; then
 fi
 echo "--- boot: the same accounts' desktop logins ($MODE; timeout ${TIMEOUT}s)"
 if ! desktop_boot; then
-    echo "----- serial (tail) -----"
-    tail -n 60 "$WORK/shell_lx_desktop.log" 2>/dev/null
+    echo "----- serial, without prismd's lines for each frame -----"
+    grep -avE '^prismd: (frame|sample) ' "$WORK/shell_lx_desktop.log"
     rc=1
 fi
 HASWELL_TIMEOUT=$((${BOOT_TIMEOUT:-300} * 4))
