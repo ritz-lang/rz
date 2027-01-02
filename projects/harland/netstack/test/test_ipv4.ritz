@@ -11,7 +11,7 @@ import ritzlib.endian { endian_read_u16_be, endian_write_u16_be, endian_write_u3
 import netstack.checksum { inet_checksum }
 import netstack.ethernet { MacAddr, SendError, ETH_PAYLOAD_OFF, eth_demux }
 import netstack.ipv4 {
-    Ipv4Config, Ipv4Drop, Ipv4Rx, IpProto, IPV4_BROADCAST, ipv4_is_group, ipv4_parse,
+    Ipv4Config, Ipv4Drop, Ipv4Header, Ipv4Rx, IpProto, IPV4_BROADCAST, ipv4_is_group, ipv4_header_parse, ipv4_parse,
     ipv4_next_hop, ipv4_header_write, ipv4_frame_write, ipv4_unconfigured, ip_from_v4, ip_to_v4,
 }
 import ritzlib.net_addr { IpAddr, Ipv6Addr }
@@ -58,6 +58,11 @@ fn reseal(packet: [u8])
     endian_write_u16_be(packet, 10, inet_checksum(header))
 
 fn dropped(r: Result<Ipv4Rx, Ipv4Drop>, why: Ipv4Drop) -> bool
+    match r
+        Err(w) => w == why
+        Ok(_) => false
+
+fn no_header(r: Result<Ipv4Header, Ipv4Drop>, why: Ipv4Drop) -> bool
     match r
         Err(w) => w == why
         Ok(_) => false
@@ -479,4 +484,61 @@ fn test_ip_from_v4_and_back() -> i32
             assert false, "an IPv4 address has a u32"
     let v6 = IpAddr.V6(Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15]))
     assert ip_to_v4(@v6).is_none(), "an IPv6 address has none"
+    0
+
+# ---------------------------------------------------------------------------
+# The header of a clipped packet
+# ---------------------------------------------------------------------------
+
+# A capture keeps a packet's first bytes: the header says how long it was,
+# and the body is what was kept. ipv4_parse refuses the same bytes.
+[[test]]
+fn test_header_parse_reads_a_clipped_packet() -> i32
+    let packet = ip_of(udp_frame(PEER_IP, OTHER_IP, 44000, 9999, "clipped here"))
+    let kept_bytes = packet[0..30]
+    match ipv4_header_parse(kept_bytes)
+        Ok(h) =>
+            assert h.src == PEER_IP and h.dst == OTHER_IP, "another station's packet"
+            assert h.protocol == 17, "UDP"
+            assert h.total_len == packet.len, "the length on the wire"
+            assert h.header_len == 20 and h.body.len == 10, "the body that was kept"
+            assert h.fragment_offset == 0 and not h.more_fragments, "not a fragment"
+        Err(_) =>
+            assert false, "a whole header parses"
+    assert dropped(ipv4_parse(kept_bytes, configured()), Ipv4Drop.TotalLength), "receive refuses it"
+    0
+
+[[test]]
+fn test_header_parse_reads_a_fragment() -> i32
+    let packet = ip_of(udp_frame(PEER_IP, OUR_IP, 1, 2, "fragment"))
+    endian_write_u16_be(packet, 6, 0x2003)
+    match ipv4_header_parse(packet)
+        Ok(h) =>
+            assert h.fragment_offset == 24, "the offset in bytes"
+            assert h.more_fragments, "MF"
+        Err(_) =>
+            assert false, "a fragment's header parses"
+    0
+
+[[test]]
+fn test_header_parse_ends_the_body_at_the_total_length() -> i32
+    let packet = ip_of(udp_frame(PEER_IP, OUR_IP, 1, 2, "padding"))
+    endian_write_u16_be(packet, 2, 24)
+    match ipv4_header_parse(packet)
+        Ok(h) =>
+            assert h.body.len == 4, "nothing past the total length"
+        Err(_) =>
+            assert false, "the header parses"
+    0
+
+[[test]]
+fn test_header_parse_refuses_what_is_no_header() -> i32
+    let packet = ip_of(udp_frame(PEER_IP, OUR_IP, 1, 2, "x"))
+    assert no_header(ipv4_header_parse(packet[0..19]), Ipv4Drop.Short), "19 bytes"
+    packet[0] = 0x65
+    assert no_header(ipv4_header_parse(packet), Ipv4Drop.Version), "version 6"
+    packet[0] = 0x44
+    assert no_header(ipv4_header_parse(packet), Ipv4Drop.HeaderLength), "a 16-byte header"
+    packet[0] = 0x4F
+    assert no_header(ipv4_header_parse(packet), Ipv4Drop.HeaderLength), "a header past the total length"
     0

@@ -1,0 +1,434 @@
+# tcpdump_line: one captured frame as one line of text, in tcpdump's words.
+#
+#   12:00:01.000250 IP 10.0.2.15.4242 > 10.0.2.2.80: Flags [S], seq 7, ...
+#
+# netstack's parsers decode the frame: the ones that read a header as it
+# stands, since a capture keeps a frame's first bytes, sees frames for other
+# stations, and sees a sent frame before the card fills in its checksum. So
+# no checksum is judged here. `[|tcp]` marks a header the capture cut short.
+# Times are UTC and sequence numbers absolute. docs/TRACING.md section 7.
+#
+# The words are those of Linux's `tcpdump -n -S`, which goes on to name what
+# a UDP or TCP payload holds and what an ICMP error was about. TCP options
+# are the ones netstack reads, in a fixed order.
+
+import ritzlib.hex { hex_push_u64 }
+import ritzlib.net_addr { IpAddr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from_i64, string_with_cap }
+import ritzlib.strview { StrView }
+
+import libnet.capture_ring { CapturedFrame }
+import netstack.arp { ArpDrop, ArpOp, ArpRx, arp_parse }
+import netstack.ethernet {
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_PAYLOAD_OFF, EthHeader, MacAddr,
+    eth_header_parse,
+}
+import netstack.icmp { IcmpHeader, IcmpType, icmp_header_parse }
+import netstack.icmpv6 { Icmpv6Message, icmpv6_message }
+import netstack.ipv4 {
+    IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, Ipv4Drop, Ipv4Header, ip_from_v4, ipv4_header_parse,
+}
+import netstack.ipv6 {
+    Ipv6Chain, Ipv6ErrorKind, Ipv6Packet, NextHeader, ipv6_chain_clipped,
+}
+import netstack.ndp { NdpKind, NdpMessage, ndp_parse }
+import netstack.tcp.segment {
+    SegError, Segment, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG,
+    parse_trusted,
+}
+import netstack.udp { UDP_HEADER_LEN, UdpDrop, UdpHeader, udp_header_parse }
+
+const SECS_PER_MIN: u32 = 60
+const SECS_PER_HOUR: u32 = 3600
+const SECS_PER_DAY: u32 = 86400
+
+# Most lines are shorter, so most are one allocation.
+const LINE_BYTES: i64 = 160
+
+# A transport message and who sent it to whom. `body` is the bytes the
+# capture kept of `wire_len`.
+struct Carried
+    src: IpAddr
+    dst: IpAddr
+    body: [u8]
+    wire_len: i64
+
+struct FlagName
+    flag: u8
+    letter: u8
+
+# tcpdump's letters, in its order.
+const FLAG_NAMES: [8]FlagName = [
+    FlagName { flag: TCP_FIN, letter: 'F' },
+    FlagName { flag: TCP_SYN, letter: 'S' },
+    FlagName { flag: TCP_RST, letter: 'R' },
+    FlagName { flag: TCP_PSH, letter: 'P' },
+    FlagName { flag: TCP_ACK, letter: '.' },
+    FlagName { flag: TCP_URG, letter: 'U' },
+    FlagName { flag: TCP_ECE, letter: 'E' },
+    FlagName { flag: TCP_CWR, letter: 'W' }
+]
+
+# The line for `frame`, whose kept bytes are `bytes`, without a newline.
+pub fn frame_line(frame: @CapturedFrame, bytes: [u8]) -> String
+    var out: String = string_with_cap(LINE_BYTES)
+    push_time(@&out, frame.ts_sec, frame.ts_usec)
+    out.push_str(" ")
+    match eth_header_parse(bytes)
+        Some(eth) => push_frame(@&out, @eth, frame.orig_len)
+        None => out.push_str("[|ether]")
+    out
+
+# `n` in at least `width` digits.
+fn push_padded(out: @&String, n: u32, width: i64)
+    let digits: String = string_from_i64(n as i64)
+    for _ in digits.len()..width
+        out.push_str("0")
+    out.push_str(digits.as_view())
+
+fn push_time(out: @&String, sec: u32, usec: u32)
+    let of_day: u32 = sec % SECS_PER_DAY
+    push_padded(out, of_day / SECS_PER_HOUR, 2)
+    out.push_str(":")
+    push_padded(out, of_day / SECS_PER_MIN % SECS_PER_MIN, 2)
+    out.push_str(":")
+    push_padded(out, of_day % SECS_PER_MIN, 2)
+    out.push_str(".")
+    push_padded(out, usec, 6)
+
+fn push_mac(out: @&String, mac: MacAddr)
+    for i in 0..6
+        if i > 0
+            out.push_str(":")
+        hex_push_u64(out, mac[i] as u64, 2)
+
+fn push_frame(out: @&String, eth: @EthHeader, orig_len: u32)
+    match eth.ethertype
+        ETHERTYPE_IPV4 => push_ipv4(out, eth.payload)
+        ETHERTYPE_IPV6 => push_ipv6(out, eth.payload)
+        ETHERTYPE_ARP => push_arp(out, eth.payload, orig_len as i64 - ETH_PAYLOAD_OFF)
+        _ =>
+            push_mac(out, eth.src)
+            out.push_str(" > ")
+            push_mac(out, eth.dst)
+            out.push_str(", ethertype 0x")
+            hex_push_u64(out, eth.ethertype as u64, 4)
+            format_into(out, ", length {orig_len}")
+
+# `length` is the packet's on the wire, with the padding of a short frame.
+fn push_arp(out: @&String, packet: [u8], length: i64)
+    let arp: ArpRx = match arp_parse(packet)
+        Ok(a) => a
+        Err(why) =>
+            out.push_str(arp_fault(why))
+            return
+    let sender: String = ip_from_v4(arp.sender_ip).to_string()
+    match arp.op
+        Request =>
+            let target: String = ip_from_v4(arp.target_ip).to_string()
+            format_into(out, "ARP, Request who-has {target.as_view()} tell {sender.as_view()}")
+        Reply =>
+            format_into(out, "ARP, Reply {sender.as_view()} is-at ")
+            push_mac(out, arp.sender_mac)
+    format_into(out, ", length {length}")
+
+fn arp_fault(why: ArpDrop) -> StrView
+    match why
+        Short => "[|arp]"
+        Header => "ARP, not for IPv4 over Ethernet"
+        Op => "ARP, neither a request nor a reply"
+        Sender => "ARP, from a group address"
+
+# ---------------------------------------------------------------------------
+# IP
+# ---------------------------------------------------------------------------
+
+# `src > dst: `, each with its port after a dot when there are ports.
+fn push_ends(out: @&String, carried: @Carried)
+    carried.src.write_into(out)
+    out.push_str(" > ")
+    carried.dst.write_into(out)
+    out.push_str(": ")
+
+fn push_ends_with_ports(out: @&String, carried: @Carried, src_port: u16, dst_port: u16)
+    carried.src.write_into(out)
+    format_into(out, ".{src_port} > ")
+    carried.dst.write_into(out)
+    format_into(out, ".{dst_port}: ")
+
+fn push_ipv4(out: @&String, packet: [u8])
+    let ip: Ipv4Header = match ipv4_header_parse(packet)
+        Ok(h) => h
+        Err(why) =>
+            out.push_str(ipv4_fault(why))
+            return
+    let carried = Carried {
+        src: ip_from_v4(ip.src), dst: ip_from_v4(ip.dst), body: ip.body,
+        wire_len: ip.total_len - ip.header_len,
+    }
+    out.push_str("IP ")
+    # A fragment past the first starts in the middle of its message.
+    if ip.fragment_offset != 0
+        push_ends(out, @carried)
+        format_into(out, "ip-proto-{ip.protocol} fragment at {ip.fragment_offset}")
+        format_into(out, ", length {carried.wire_len}")
+        return
+    match ip.protocol
+        IPPROTO_TCP => push_tcp(out, @carried)
+        IPPROTO_UDP => push_udp(out, @carried)
+        IPPROTO_ICMP => push_icmp(out, @carried)
+        _ => push_other(out, @carried, ip.protocol)
+
+fn ipv4_fault(why: Ipv4Drop) -> StrView
+    match why
+        Short => "[|ip]"
+        Version => "IP, not version 4"
+        HeaderLength => "IP, bad header length"
+        TotalLength | Checksum | Fragment | Destination | Source | Protocol =>
+            unreachable("ipv4_header_parse checks none of these")
+
+fn push_other(out: @&String, carried: @Carried, protocol: u8)
+    push_ends(out, carried)
+    format_into(out, "ip-proto-{protocol}, length {carried.wire_len}")
+
+fn push_ipv6(out: @&String, packet: [u8])
+    let ip: Ipv6Packet = match ipv6_chain_clipped(packet)
+        Ok(p) => p
+        Err(e) =>
+            out.push_str(ipv6_fault(e.kind))
+            return
+    out.push_str("IP6 ")
+    match ip.chain
+        Upper(next, body) => push_upper(out, @ip, next, @carried_by(@ip, body))
+        Fragment(header, body) =>
+            let carried: Carried = carried_by(@ip, body)
+            push_ends(out, @carried)
+            let id: u32 = header.id
+            let protocol: u8 = header.next as u8
+            format_into(out, "ip-proto-{protocol} fragment {id} at {header.offset}")
+            format_into(out, ", length {carried.wire_len}")
+        Esp(body) => push_other(out, @carried_by(@ip, body), NextHeader.Esp as u8)
+        NoNext => push_other(out, @carried_by(@ip, packet[0..0]), NextHeader.NoNext as u8)
+
+fn carried_by(ip: @Ipv6Packet, body: [u8]) -> Carried
+    Carried {
+        src: IpAddr.V6(ip.src), dst: IpAddr.V6(ip.dst), body: body,
+        wire_len: body.len + ip.missing,
+    }
+
+fn push_upper(out: @&String, ip: @Ipv6Packet, next: NextHeader, carried: @Carried)
+    match next
+        Tcp => push_tcp(out, carried)
+        Udp => push_udp(out, carried)
+        Icmpv6 => push_icmpv6(out, carried, ip.hop_limit)
+        HopByHop | Routing | Fragment | Esp | Ah | NoNext | DestinationOptions =>
+            push_other(out, carried, next as u8)
+
+fn ipv6_fault(kind: Ipv6ErrorKind) -> StrView
+    match kind
+        Short => "[|ip6]"
+        Version => "IP6, not version 6"
+        PayloadLength => "IP6, bad payload length"
+        UnrecognizedNextHeader => "IP6, unknown next header"
+        ExtensionOrder => "IP6, extension headers out of order"
+        ExtensionLength => "IP6, an extension header cut short"
+        ChainLength | ChainBytes => "IP6, too many extension headers"
+        RoutingTypeZero => "IP6, a type 0 routing header"
+        RoutingNotFinal => "IP6, a routing header with segments left"
+        FragmentHeader => "IP6, bad fragment header"
+        OptionLength | OptionDiscard | UnrecognizedOption => "IP6, an option this host drops"
+
+# ---------------------------------------------------------------------------
+# TCP and UDP
+# ---------------------------------------------------------------------------
+
+fn push_udp(out: @&String, carried: @Carried)
+    let udp: UdpHeader = match udp_header_parse(carried.body)
+        Ok(h) => h
+        Err(why) =>
+            push_ends(out, carried)
+            out.push_str(udp_fault(why))
+            return
+    push_ends_with_ports(out, carried, udp.src_port, udp.dst_port)
+    let length: i64 = udp.length - UDP_HEADER_LEN
+    format_into(out, "UDP, length {length}")
+
+fn udp_fault(why: UdpDrop) -> StrView
+    match why
+        Short => "[|udp]"
+        Length => "UDP, bad length"
+        Checksum => unreachable("udp_header_parse checks no checksum")
+
+fn push_tcp(out: @&String, carried: @Carried)
+    let segment: Segment = match parse_trusted(carried.body)
+        Ok(s) => s
+        Err(why) =>
+            push_ends(out, carried)
+            out.push_str(tcp_fault(why))
+            return
+    push_ends_with_ports(out, carried, segment.src_port, segment.dst_port)
+    out.push_str("Flags [")
+    push_flags(out, @segment)
+    out.push_str("]")
+    let length: i64 = carried.wire_len - segment.header_len()
+    push_sequence(out, @segment, length)
+    if segment.has(TCP_ACK)
+        format_into(out, ", ack {segment.ack}")
+    format_into(out, ", win {segment.window}")
+    push_options(out, @segment)
+    format_into(out, ", length {length}")
+
+fn tcp_fault(why: SegError) -> StrView
+    match why
+        Short | Offset | OptionLength => "[|tcp]"
+        Length | Checksum | TooBig | BlockCount => "TCP, bad segment"
+
+fn push_flags(out: @&String, segment: @Segment)
+    if segment.flags == 0
+        out.push_str("none")
+    for name in FLAG_NAMES
+        if segment.has(name.flag)
+            out.push(name.letter)
+
+# `seq N`, or `seq N:M` for the bytes N up to M. Left out of a bare ACK, as
+# tcpdump leaves it out.
+fn push_sequence(out: @&String, segment: @Segment, length: i64)
+    if length > 0
+        let end: u32 = segment.seq +% length as u32
+        format_into(out, ", seq {segment.seq}:{end}")
+    else if (segment.flags & (TCP_SYN | TCP_FIN | TCP_RST)) != 0
+        format_into(out, ", seq {segment.seq}")
+
+# ` options [...]`, or nothing for a segment without any.
+fn push_options(out: @&String, segment: @Segment)
+    if segment.options_len == 0
+        return
+    var list: String = string_with_cap(LINE_BYTES)
+    match segment.mss()
+        Some(mss) => format_into(@&list, ",mss {mss}")
+        None => pass
+    if segment.sack_permitted()
+        list.push_str(",sackOK")
+    match segment.timestamps()
+        Some(ts) => format_into(@&list, ",TS val {ts.val} ecr {ts.ecr}")
+        None => pass
+    match segment.window_scale()
+        Some(shift) => format_into(@&list, ",wscale {shift}")
+        None => pass
+    push_sack(@&list, segment)
+    format_into(out, ", options [{list.as_view().skip(1)}]")
+
+fn push_sack(list: @&String, segment: @Segment)
+    let blocks: i64 = segment.sack_block_count()
+    if blocks == 0
+        return
+    format_into(list, ",sack {blocks} ")
+    for i in 0..blocks
+        match segment.sack_block(i)
+            Some(block) =>
+                list.push_str("{")
+                format_into(list, "{block.left}:{block.right}")
+                list.push_str("}")
+            None => pass
+
+# ---------------------------------------------------------------------------
+# ICMP
+# ---------------------------------------------------------------------------
+
+fn push_icmp(out: @&String, carried: @Carried)
+    push_ends(out, carried)
+    let icmp: IcmpHeader = match icmp_header_parse(carried.body)
+        Some(h) => h
+        None =>
+            out.push_str("[|icmp]")
+            return
+    match icmp.echo
+        Some(kind) =>
+            let what: StrView = match kind
+                EchoRequest => "request"
+                EchoReply => "reply"
+            format_into(out, "ICMP echo {what}, id {icmp.id}, seq {icmp.seq}")
+        None =>
+            match icmp_name(icmp.icmp_type)
+                Some(name) => format_into(out, "ICMP {name}, code {icmp.code}")
+                None => format_into(out, "ICMP type {icmp.icmp_type}, code {icmp.code}")
+    format_into(out, ", length {carried.wire_len}")
+
+# An ICMP type's name (RFC 792), or None for one without.
+fn icmp_name(icmp_type: u8) -> Option<StrView>
+    match icmp_type
+        3 => Some("destination unreachable")
+        5 => Some("redirect")
+        11 => Some("time exceeded")
+        12 => Some("parameter problem")
+        _ => None
+
+fn push_icmpv6(out: @&String, carried: @Carried, hop_limit: u8)
+    push_ends(out, carried)
+    out.push_str("ICMP6, ")
+    if carried.body.len == 0
+        out.push_str("[|icmp6]")
+        return
+    match icmpv6_message(carried.body)
+        Ok(message) => push_icmpv6_message(out, @message)
+        Err(_) => push_ndp(out, carried, hop_limit)
+    format_into(out, ", length {carried.wire_len}")
+
+fn push_icmpv6_message(out: @&String, message: @Icmpv6Message)
+    match *message
+        EchoRequest(id, seq, _) => format_into(out, "echo request, id {id}, seq {seq}")
+        EchoReply(id, seq, _) => format_into(out, "echo reply, id {id}, seq {seq}")
+        DestinationUnreachable(code, _) =>
+            let number: u8 = code as u8
+            format_into(out, "destination unreachable, code {number}")
+        PacketTooBig(mtu, _) => format_into(out, "packet too big, mtu {mtu}")
+        TimeExceeded(code, _) =>
+            let number: u8 = code as u8
+            format_into(out, "time exceeded, code {number}")
+        ParameterProblem(code, pointer, _) =>
+            let number: u8 = code as u8
+            format_into(out, "parameter problem, code {number}, pointer {pointer}")
+
+# A neighbour discovery message and what it is about, or its name alone when
+# a host would drop it or the capture cut it; else an ICMPv6 type number.
+fn push_ndp(out: @&String, carried: @Carried, hop_limit: u8)
+    let icmp_type: u8 = carried.body[0]
+    let kind: NdpKind = match NdpKind.from(icmp_type)
+        Some(k) => k
+        None =>
+            format_into(out, "type {icmp_type}")
+            return
+    out.push_str(ndp_name(kind))
+    match ndp_target(carried, hop_limit)
+        Some(target) =>
+            out.push_str(if kind == NdpKind.NeighborSolicitation then ", who has " else ", tgt is ")
+            target.write_into(out)
+        None => pass
+
+fn ndp_name(kind: NdpKind) -> StrView
+    match kind
+        RouterSolicitation => "router solicitation"
+        RouterAdvertisement => "router advertisement"
+        NeighborSolicitation => "neighbor solicitation"
+        NeighborAdvertisement => "neighbor advertisement"
+        Redirect => "redirect"
+
+# The address a well-formed message asks for or answers for.
+fn ndp_target(carried: @Carried, hop_limit: u8) -> Option<Ipv6Addr>
+    let src: Ipv6Addr = v6_of(carried.src)?
+    let dst: Ipv6Addr = v6_of(carried.dst)?
+    match ndp_parse(hop_limit, @src, @dst, carried.body)
+        Ok(message) =>
+            match message
+                NeighborSolicitation(target, _) => Some(target)
+                NeighborAdvertisement(_, _, _, target, _) => Some(target)
+                Redirect(target, _, _) => Some(target)
+                RouterSolicitation | RouterAdvertisement => None
+        Err(_) => None
+
+fn v6_of(ip: IpAddr) -> Option<Ipv6Addr>
+    match ip
+        V6(v6) => Some(v6)
+        V4(_) => None

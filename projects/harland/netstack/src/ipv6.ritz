@@ -137,6 +137,7 @@ pub struct Ipv6Packet
     dst: Ipv6Addr
     hop_limit: u8
     chain: Ipv6Chain
+    missing: i64                    # payload bytes cut off the end; 0 from ipv6_chain
 
 # Why a header could not be built.
 pub enum Ipv6BuildError
@@ -187,29 +188,46 @@ fn fixed_next(packet: [u8]) -> Result<NextHeader, Ipv6Error>
             Err(ipv6_error(Ipv6ErrorKind.UnrecognizedNextHeader, 6,
                            PARAM_PROBLEM_UNRECOGNIZED_NEXT_HEADER))
 
-# Decode one fixed header. Ok's payload is exactly the declared length,
-# never the frame's Ethernet padding.
-pub fn ipv6_parse(packet: [u8]) -> Result<Ipv6Header, Ipv6Error>
+# The payload length the fixed header of `packet` declares.
+fn declared_payload(packet: [u8]) -> Result<i64, Ipv6Error>
     if packet.len < IPV6_HEADER_LEN
         return Err(ipv6_error(Ipv6ErrorKind.Short, 0, PARAM_PROBLEM_ERRONEOUS_HEADER))
     if packet[0] >> 4 != IPV6_VERSION
         return Err(ipv6_error(Ipv6ErrorKind.Version, 0, PARAM_PROBLEM_ERRONEOUS_HEADER))
-    let payload_len: i64 = endian_read_u16_be(packet, 4) as i64
-    if payload_len > packet.len - IPV6_HEADER_LEN
-        return Err(ipv6_error(Ipv6ErrorKind.PayloadLength, 4, PARAM_PROBLEM_ERRONEOUS_HEADER))
+    Ok(endian_read_u16_be(packet, 4) as i64)
+
+# The fixed header's fields, and up to `payload_len` bytes past it.
+fn header_of(packet: [u8], payload_len: i64) -> Result<Ipv6Header, Ipv6Error>
     let next: NextHeader = fixed_next(packet)?
-    let payload = packet[IPV6_HEADER_LEN..(IPV6_HEADER_LEN + payload_len)]
     Ok(Ipv6Header {
         src: addr_at(packet, 8),
         dst: addr_at(packet, 24),
         next: next,
         hop_limit: packet[7],
-        payload: payload,
+        payload: packet.slice(IPV6_HEADER_LEN, IPV6_HEADER_LEN + payload_len),
     })
+
+# Decode one fixed header. Ok's payload is exactly the declared length,
+# never the frame's Ethernet padding.
+pub fn ipv6_parse(packet: [u8]) -> Result<Ipv6Header, Ipv6Error>
+    let payload_len: i64 = declared_payload(packet)?
+    if payload_len > packet.len - IPV6_HEADER_LEN
+        return Err(ipv6_error(Ipv6ErrorKind.PayloadLength, 4, PARAM_PROBLEM_ERRONEOUS_HEADER))
+    header_of(packet, payload_len)
 
 # Walk the extension-header chain of a packet ipv6_parse accepts.
 pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
-    let header = ipv6_parse(packet)?
+    walk_chain(ipv6_parse(packet)?, 0)
+
+# ipv6_chain for a packet that may be cut short, as a capture keeps one:
+# `missing` says by how much. A cut inside an extension header is that
+# header's length error.
+pub fn ipv6_chain_clipped(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
+    let payload_len: i64 = declared_payload(packet)?
+    let header: Ipv6Header = header_of(packet, payload_len)?
+    walk_chain(header, payload_len - header.payload.len)
+
+fn walk_chain(header: Ipv6Header, missing: i64) -> Result<Ipv6Packet, Ipv6Error>
     let body: [u8] = header.payload
     var next: NextHeader = header.next
     var offset: i64 = 0
@@ -224,6 +242,7 @@ pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
                     dst: header.dst,
                     hop_limit: header.hop_limit,
                     chain: Ipv6Chain.Upper(next, body[offset..body.len]),
+                    missing: missing,
                 })
             NextStep.NoNext =>
                 return Ok(Ipv6Packet {
@@ -231,6 +250,7 @@ pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
                     dst: header.dst,
                     hop_limit: header.hop_limit,
                     chain: Ipv6Chain.NoNext,
+                    missing: missing,
                 })
             NextStep.Esp =>
                 return Ok(Ipv6Packet {
@@ -238,6 +258,7 @@ pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
                     dst: header.dst,
                     hop_limit: header.hop_limit,
                     chain: Ipv6Chain.Esp(body[offset..body.len]),
+                    missing: missing,
                 })
             NextStep.Fragment =>
                 let frag = parse_fragment(body, offset)?
@@ -247,6 +268,7 @@ pub fn ipv6_chain(packet: [u8]) -> Result<Ipv6Packet, Ipv6Error>
                     dst: header.dst,
                     hop_limit: header.hop_limit,
                     chain: Ipv6Chain.Fragment(frag, data),
+                    missing: missing,
                 })
             NextStep.Ext(kind) =>
                 if headers >= IPV6_CHAIN_MAX_HEADERS

@@ -1,0 +1,244 @@
+# tcpdump: print or save the frames netd sees (docs/TRACING.md section 7).
+#
+# Usage: tcpdump [-n] [-s SNAPLEN] [-c COUNT] [-w FILE] [EXPR]
+#
+# netd copies the frames EXPR keeps into a ring this program reads. Each is
+# a line on stdout, or with -w a record of a classic pcap file. It runs
+# until COUNT frames or Ctrl-C, which ends it at once: the file is brought
+# up to date whenever the ring is empty, so it is whole then too. Messages
+# and the closing counts go to stderr.
+#
+# Exit 0 once COUNT frames are taken, 1 when the capture could not start or
+# stopped early, 2 for a bad command line.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs, wants_help }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open, fd_stdout }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.shm { shm_map_handle }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import libnet.attach { wait_data }
+import libnet.capture_ring { CapturedFrame, CaptureNext, CaptureReader }
+import libnet.client { CaptureResult, CaptureStopResult, NetExchange }
+import libnet.error { CaptureRefusal }
+import libnet.ring { app_ev_ring, app_req_ring }
+import libnet.session { Session, SessionError }
+import net_abi.capture { CAPTURE_SLOTS_DEFAULT, CAPTURE_SNAPLEN_MAX, CaptureGrant, CaptureStart }
+import pcap.batch { FrameStamp, PcapBatch }
+import tcpdump_cli { DumpOptions, options_of, spec }
+import tcpdump_line { frame_line }
+
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# How often an empty ring is looked at again: netd wakes no reader.
+const POLL_MS: u64 = 20
+
+# A request's answer wakes the wait, so this only bounds a lost wake.
+const ANSWER_MS: u64 = 1000
+
+# A capture holds other programs' plaintext: its owner's alone to read.
+const SAVEFILE_MODE: i32 = 384       # 0600
+
+# The most of a frame that a capture keeps.
+const FRAME_BYTES: i64 = CAPTURE_SNAPLEN_MAX as i64
+
+# Lines held before they are written, when the ring is never empty.
+const PRINT_BYTES: i64 = 4096
+
+# The attachment: a global, since NetExchange is over 1 MiB.
+var g_exchange: NetExchange
+
+# Why a capture did not run to its end.
+enum DumpError
+    Attach(SessionError)
+    Refused(CaptureRefusal)
+    Map(Errno)                       # the ring does not map
+    NotARing                         # what was mapped is no capture ring
+    Open(Errno)                      # the savefile
+    Write(Errno)                     # stdout or the savefile
+    ServiceEnded                     # netd exited, or was swapped
+
+impl DumpError
+    fn describe(self: DumpError) -> String
+        var out: String = string_new()
+        match self
+            Attach(e) => format_into(@&out, "cannot reach the network service: {e.message()}")
+            Refused(why) => format_into(@&out, "{why.message()}")
+            Map(e) => format_into(@&out, "cannot map the capture: {e.message()}")
+            NotARing => format_into(@&out, "the network service gave no capture ring")
+            Open(e) => format_into(@&out, "cannot open the file: {e.message()}")
+            Write(e) => format_into(@&out, "cannot write: {e.message()}")
+            ServiceEnded => format_into(@&out, "the network service ended the capture")
+        out
+
+# Where frames go.
+trait FrameSink
+    fn take(self: @&Self, frame: @CapturedFrame, kept: [u8]) -> Result<(), DumpError>
+
+    # Put what was taken where a reader can see it.
+    fn flush(self: @&Self) -> Result<(), DumpError>
+
+# Each frame as a line. Lines are written together, so that a busy link
+# does not cost a syscall for each.
+struct Printer
+    out: Fd
+    lines: String                    # not yet written
+
+impl FrameSink for Printer
+    fn take(self: @&Printer, frame: @CapturedFrame, kept: [u8]) -> Result<(), DumpError>
+        let line: String = frame_line(frame, kept)
+        self.lines.push_str(line.as_view())
+        self.lines.push_str("\n")
+        if self.lines.len() < PRINT_BYTES
+            return Ok(())
+        self.flush()
+
+    fn flush(self: @&Printer) -> Result<(), DumpError>
+        written(self.out.write_str(self.lines.as_view()))?
+        self.lines.clear()
+        Ok(())
+
+# A pcap file and the records not yet in it.
+struct Savefile
+    file: Fd
+    batch: PcapBatch
+
+impl FrameSink for Savefile
+    fn take(self: @&Savefile, frame: @CapturedFrame, kept: [u8]) -> Result<(), DumpError>
+        let stamp = FrameStamp {
+            ts_sec: frame.ts_sec, ts_usec: frame.ts_usec, orig_len: frame.orig_len,
+        }
+        if self.batch.add(stamp, kept).is_ok()
+            return Ok(())
+        self.flush()?
+        match self.batch.add(stamp, kept)
+            Ok(_) => Ok(())
+            Err(_) => unreachable("an empty batch holds any frame")
+
+    fn flush(self: @&Savefile) -> Result<(), DumpError>
+        written(self.file.write_all(self.batch.pending()))?
+        self.batch.clear()
+        Ok(())
+
+fn written(r: Result<(), Errno>) -> Result<(), DumpError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(DumpError.Write(e))
+
+fn open_savefile(path: StrView, snaplen: u32) -> Result<Savefile, DumpError>
+    match fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, SAVEFILE_MODE)
+        Ok(file) => Ok(Savefile { file: file, batch: PcapBatch.new(snaplen) })
+        Err(e) => Err(DumpError.Open(e))
+
+fn attach() -> Result<Session, DumpError>
+    match Session.attach()
+        Ok(session) =>
+            g_exchange.init(app_req_ring(session.region), app_ev_ring(session.region))
+            Ok(session)
+        Err(e) => Err(DumpError.Attach(e))
+
+fn start(session: @Session, options: @DumpOptions) -> Result<CaptureReader, DumpError>
+    let ask = CaptureStart {
+        snaplen: options.snaplen, slots: CAPTURE_SLOTS_DEFAULT, filter: options.filter,
+    }
+    loop
+        let r: CaptureResult = g_exchange.net_capture_start(@ask)
+        session.wake(g_exchange.take_published())
+        match r
+            CaptureResult.Started(grant) => return open_ring(@grant)
+            CaptureResult.Refused(why) => return Err(DumpError.Refused(why))
+            CaptureResult.Pending => wait_data(@&g_exchange, session, ANSWER_MS)
+
+fn open_ring(grant: @CaptureGrant) -> Result<CaptureReader, DumpError>
+    let region: u64 = match shm_map_handle(grant.handle)
+        Ok(addr) => addr
+        Err(e) => return Err(DumpError.Map(e))
+    match CaptureReader.open(region, grant.bytes)
+        Some(reader) => Ok(reader)
+        None => Err(DumpError.NotARing)
+
+# End the capture before exiting, so that the next one is not told Busy.
+fn stop(session: @Session) -> Result<(), DumpError>
+    loop
+        let r: CaptureStopResult = g_exchange.net_capture_stop()
+        session.wake(g_exchange.take_published())
+        match r
+            CaptureStopResult.Stopped => return Ok(())
+            CaptureStopResult.Refused(why) => return Err(DumpError.Refused(why))
+            CaptureStopResult.Pending => wait_data(@&g_exchange, session, ANSWER_MS)
+
+# Frames, counted in words.
+fn report(count: u64, what: StrView)
+    let noun: StrView = if count == 1 then "packet" else "packets"
+    eprint("{count} {noun} {what}\n")
+
+# Move frames from `reader` to `sink` until `limit` of them, or for ever.
+# Ok is how many.
+fn pump<S: FrameSink>(
+    session: @Session, reader: @&CaptureReader, sink: @&S, limit: Option<u64>
+) -> Result<u64, DumpError>
+    var buf: [FRAME_BYTES]u8 = [0; FRAME_BYTES]
+    let bytes: [u8] = @buf
+    var taken: u64 = 0
+    while taken < limit.unwrap_or(taken + 1)
+        match reader.next(bytes)
+            CaptureNext.Frame(frame) =>
+                sink.take(@frame, bytes[0..frame.incl_len as i64])?
+                taken += 1
+            CaptureNext.Empty =>
+                sink.flush()?
+                if g_exchange.is_retired()
+                    return Err(DumpError.ServiceEnded)
+                wait_data(@&g_exchange, session, POLL_MS)
+            CaptureNext.Ended =>
+                sink.flush()?
+                return Err(DumpError.ServiceEnded)
+    sink.flush()?
+    Ok(taken)
+
+fn dump<S: FrameSink>(
+    session: @Session, reader: @&CaptureReader, sink: @&S, options: @DumpOptions
+) -> Result<(), DumpError>
+    eprint("tcpdump: listening, {options.snaplen} bytes of each packet\n")
+    let taken: u64 = pump(session, reader, sink, options.count)?
+    report(taken, "captured")
+    report(reader.dropped(), "dropped")
+    stop(session)
+
+fn run(options: @DumpOptions) -> Result<(), DumpError>
+    let session: Session = attach()?
+    var reader: CaptureReader = start(@session, options)?
+    match options.file
+        Some(path) =>
+            var savefile: Savefile = open_savefile(path, options.snaplen)?
+            defer savefile.file.close_quiet()
+            dump(@session, @&reader, @&savefile, options)
+        None =>
+            var printer = Printer { out: fd_stdout(), lines: string_new() }
+            dump(@session, @&reader, @&printer, options)
+
+pub fn main(args: Span<StrView>) -> i32
+    let arg_spec: ArgSpec = spec()
+    if wants_help(args)
+        arg_spec.print_help()
+        return 0
+    let parsed: ParsedArgs = match arg_spec.parse(args.from(1))
+        Ok(p) => p
+        Err(e) =>
+            arg_spec.error_print(@e)
+            return EXIT_USAGE
+    let options: DumpOptions = match options_of(@parsed)
+        Ok(o) => o
+        Err(why) =>
+            eprint("tcpdump: {why.describe().as_view()}\n")
+            return EXIT_USAGE
+    match run(@options)
+        Ok(_) => 0
+        Err(why) =>
+            eprint("tcpdump: {why.describe().as_view()}\n")
+            EXIT_FAILED

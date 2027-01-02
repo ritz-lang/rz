@@ -49,6 +49,14 @@ rights = ["user"]
 '''
 
 
+def ssh_argv(port: int, account: str, key: Path, *command: str) -> list[str]:
+    """ssh to the guest as `account`: its shell, or `command`."""
+    return ["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=60", "-o", "LogLevel=ERROR",
+            "-p", str(port), "-i", str(key), f"{account}@127.0.0.1", *command]
+
+
 class Login:
     """A shell over ssh that stays, told what to run a line at a time."""
 
@@ -56,10 +64,7 @@ class Login:
         self.guest = guest
         self.out = b""
         self.proc = subprocess.Popen(
-            ["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=no",
-             "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
-             "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=60", "-o", "LogLevel=ERROR",
-             "-p", str(port), "-i", str(key), f"{account}@127.0.0.1"],
+            ssh_argv(port, account, key),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         os.set_blocking(self.proc.stdout.fileno(), False)
 
@@ -68,12 +73,15 @@ class Login:
         start = len(self.out)
         self.proc.stdin.write(f"{line}\necho over-$?\n".encode())
         self.proc.stdin.flush()
+        return self.said(rb"over-\d", start)
+
+    def said(self, pattern: bytes, start: int) -> str:
+        """What came since `start`, once `pattern` is in it; what came, if it
+        never is."""
         deadline = time.monotonic() + WAIT
-        while time.monotonic() < deadline:
+        while not re.search(pattern, self.out[start:]) and time.monotonic() < deadline:
             self.guest.con.drain(0.05)
             self.out += self.proc.stdout.read() or b""
-            if re.search(rb"over-\d", self.out[start:]):
-                break
         return self.out[start:].decode(errors="replace")
 
     def leave(self) -> None:
