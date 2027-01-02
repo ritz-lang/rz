@@ -16,13 +16,16 @@
 # keeps the exchanges it is given; their requests wait in them until the pool
 # is open.
 #
-# The loop: a round over every exchange, the notifies it owes, the commit
-# if the open group is due, then one wait on the exchanges, the disk's
-# interrupt and the inbox (a new client's exchange, a client's exit, a /sys
-# read), until the next commit deadline. Before it sleeps it says on every
+# The loop: a round over every exchange; after one that answered something, a
+# poll for the next request (goliathd.polling), and round again if one comes;
+# then the commit if the open group is due, the notifies still owed and one
+# wait on the exchanges, the disk's interrupt and the inbox (a
+# new client's exchange, a client's exit, a /sys read), until the next commit
+# deadline. Before it sleeps it says on every
 # exchange that it is parked and looks once more, so a request published in
 # between is served, not slept on. With work already waiting the wait only
-# looks: the inbox is read every time round, however long the load lasts.
+# looks: the commit's turn and the inbox's come after every ANSWERS_A_LOOK
+# answers at most, however long the load lasts.
 
 import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
 import ritzlib.driver { device_assign, drv_notify_wait }
@@ -59,6 +62,7 @@ import goliathd.attended { Attendant, Attended }
 import goliathd.bringup { Format, PoolUpError, pool_up }
 import goliathd.grants { GrantPage, Grants }
 import goliathd.pool { Pool, PoolStats, Clocks }
+import goliathd.polling { Notifier, Polling, another_round }
 import goliathd.server { Round, Server, wait_ms }
 import goliathd.sys_storage { PoolState, Snapshot, SYS_STORAGE_PREFIX, sys_answer }
 
@@ -234,10 +238,14 @@ impl Looper
 
     # Serve until the wait fails.
     fn run(self: @&Looper, server: @&Server<PoolDisk>) -> Result<(), MainError>
+        var polling: Polling = Polling.new()
+        var latches: Latches = Latches {}
         loop
-            let r: Round = server.round()
+            var r: Round = server.round()
             for i in 0..r.broken.len()
                 drop_exchange(server, r.broken[i])
+            if another_round(@&polling, server, @&r, @&latches)
+                continue
             match server.pool().commit_if_due(clock_ns())
                 Ok(_) => pass
                 Err(e) => print("[goliathd] commit: {e.name()}\n")
@@ -284,7 +292,9 @@ impl Looper
             if posted < NOTES_MAX
                 notes[posted] = WaitEvent { handle: notify[i], bits: EVENT_DATA, grant: 0 }
                 posted += 1
-        notify_each(notify, posted)
+        var latches: Latches = Latches {}
+        for i in posted..notify.len()
+            latches.wake(notify[i])
         var req = WaitRequest {
             sources: @self.sources[0], source_count: count as u32, out_cap: WAIT_OUT_CAP,
             out: @self.events[0], deadline: ms, out_count: 0, flags: 0,
@@ -304,10 +314,12 @@ impl Looper
             else if (ev.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
                 drop_exchange(server, ev.handle)
 
-# Post a notify to each exchange in `notify` from the `from`th on.
-fn notify_each(notify: @Vec<u64>, from: i64)
-    for i in from..notify.len()
-        match shm_notify(notify[i], EVENT_DATA)
+# The clients of the exchanges, woken through each one's latch.
+struct Latches
+
+impl Notifier for Latches
+    fn wake(self: @&Latches, exchange: u64)
+        match shm_notify(exchange, EVENT_DATA)
             Ok(_) => pass
             # The kernel's client has no latch: it is woken, and says nothing.
             Err(_) => pass
