@@ -151,6 +151,14 @@ unit = "…"                          # the file's build key (below)
     developer's previous local build, and older than any distribution build
     of a later commit.
 
+On Indium the commit, the count and whether the tree has edits come from the
+git clone the package is built in, which `rz` reads through `deckard`; a
+shallow clone is refused, since its commits can't be counted. An input is an
+edit when its bytes are not those HEAD holds, so a build that took ritzlib
+from an image of another commit is marked. A tree that is no clone, a copy of
+the image's `/src/rz`, has them in its `SOURCE_COMMIT` and `MANIFEST.sha256`.
+The toolchain is always the image's own, and so is its key.
+
 A newer distribution package does not silently replace a local one: see
 "held" in section 5.2.
 
@@ -493,6 +501,9 @@ rz install steven
 #   sudo --service updated -- update install <that file>
 steven                                      # the new build, after a reboot too
 ```
+
+The whole round, with a `deckard push` and a rollback, is a gate: the
+`develop` stage of `tools/test_prism_boot.sh`.
 
 `rz install` itself holds no right to change the system. It builds first and
 starts `sudo` last, so the trusted prompt comes when the package is finished

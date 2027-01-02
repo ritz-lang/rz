@@ -523,9 +523,9 @@ repository, `git fsck --strict` on each result.
 `src/cli.ritz` parses argv and dispatches; one file per command group. The
 first milestones need `init`, `add`, `rm`, `status`, `commit`,
 `checkout`/`switch`, `branch`, `tag`, `log`, `diff`/`show`, `hash-object`,
-`cat-file`, `fsck`, `gc`, `merge-base`, `merge`, `rebase`, `cherry-pick`,
-`remote`, `clone`, `fetch`, `pull`, `push`, `ls-remote`, `worktree`. The
-network commands run through the function each platform's entry gives
+`cat-file`, `fsck`, `gc`, `merge-base`, `rev-list`, `merge`, `rebase`,
+`cherry-pick`, `remote`, `clone`, `fetch`, `pull`, `push`, `ls-remote`,
+`worktree`. The network commands run through the function each platform's entry gives
 `run_cli`: `src/main.ritz` runs them
 over Linux's connections (`lib/transport/connect.ritz`), and
 `src/main_harland.ritz` over Harland's (`lib/transport/harland_connect.ritz`:

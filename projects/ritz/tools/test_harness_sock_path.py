@@ -160,7 +160,7 @@ def test_every_prism_stage_binds_its_sockets_where_the_longest_name_fits():
         assert path.startswith("$SOCK_DIR/"), path
         for stage in dirs.split():
             name = path.removeprefix("$SOCK_DIR/")
-            name = name.replace("rzinstall-$leg", "$name").replace("${dir##*/}", "$name").replace("$name", stage)
+            name = re.sub(r"\w+-\$leg", "$name", name).replace("${dir##*/}", "$name").replace("$name", stage)
             assert "$" not in name and len(name) <= len(longest), (path, name)
 
 

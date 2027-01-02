@@ -1374,6 +1374,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="steven build" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        'PRISM_STAGES=develop bash projects/indium/tools/test_prism_boot.sh',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_prism_ping_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_irq_dest_boot.sh",
@@ -2401,7 +2403,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 92, names
+    assert len(names) == 93, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4206,6 +4208,7 @@ BOOT_STAGE_BOOTS = [
     'Boot into Prism (/home across a reboot, vkcube, panda and a signing key trusted through the prompt)',
     'Boot into Prism (the prism-image rebuild and dash)',
     'Boot into Prism (a scripted steven session builds the weather app)',
+    'Boot into Prism (rzsh edited, built, installed, pushed and rolled back in a clone in the home)',
     'Boot into Prism on fakelan and ping a name from the terminal',
     'Boot harland with an APIC ID 256 CPU (MSI-X / I/O APIC destinations, VT-d and AMD-Vi remapping)',
     'Boot harland with xHCI + USB keyboards (enumeration on MSI-X events)',

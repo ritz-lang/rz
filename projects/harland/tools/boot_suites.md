@@ -110,7 +110,7 @@ In the gate:
 | `test_dev_services_boot.sh` | the developer image, once in each mode |
 | `test_netd_crash_boot.sh` | netd killed over and over under rperf and a host sshd |
 | `test_netd_edit_swap_boot.sh` | the developer image, its netd replaced under a host ssh session |
-| `test_prism_boot.sh`'s other stages | a display, a keyboard or a disk of their own (`vga`, `ps2`, `resize`, `home`, `home-move`, `panda`), or a session from login to logout (`session`, `serial`, `split`); `elevate` has an app registry of its own and ends by powering the machine off |
+| `test_prism_boot.sh`'s other stages | a display, a keyboard or a disk of their own (`vga`, `ps2`, `resize`, `home`, `home-move`, `panda`), or a session from login to logout (`session`, `serial`, `split`); `elevate` has an app registry of its own and ends by powering the machine off; `develop` reboots a root pool it installs into, with a clone of the monorepo on its storage disk |
 | `test_prism_ping_boot.sh` | the desktop on fakelan's LAN: the display's machine and the network fixture's at once |
 | `test_netd_svcd_boot.sh` with `NIC=igb` | an igb PF with SR-IOV VFs behind an IOMMU |
 | `rperf/tools/test_vf_boot.sh` | the same PF in `mode=services`, a VF granted to each of two servers |

@@ -55,6 +55,8 @@
 #                                       repository's objects (alternates)
 #     deckard ls-remote [--heads] [--tags] [<remote> [<pattern>...]]
 #     deckard merge-base [--all | --is-ancestor] <commit> <commit>
+#     deckard rev-list [--count] --first-parent <rev>   a commit and its
+#                                       first parents, or how many
 #     deckard show <rev>:<path>         a blob's bytes or a tree's names
 #     deckard fetch [-u] [--depth <n> | --shallow-since <date> | --unshallow]
 #                   [<remote>] [<refspec>...]   download refs and objects
