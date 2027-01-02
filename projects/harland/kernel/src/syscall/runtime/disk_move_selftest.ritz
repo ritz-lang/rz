@@ -1,0 +1,248 @@
+# Boot self-test: an owner's disks go to the next owner together or not at
+# all (syscall/runtime/disk_grants.ritz DiskMove). Two device doubles, each
+# a status byte and an MSI-X table in one RAM page, with one DMA run each,
+# belong to a process that never runs, and another is to take them:
+#
+#   * stage, with memory for one allocation more each time: whichever step
+#     fails, for the first disk or the second, unstage leaves the taker with
+#     no handle and no boot page, and the owner with both disks.
+#   * commit, with the first disk's run mapped in the taker and no page
+#     table to be had for the second's: the first's mapping goes again, and
+#     both disks are the owner's, as they ran.
+#   * commit with memory: both are the taker's, and its exit resets them and
+#     frees their runs.
+
+import cap.table { CapTable, cap_irq_owner, cap_kernel_grant, cap_table_get }
+import cap.types { CAP_RIGHT_READ, CAP_TYPE_IRQ, cap_handle_is_valid }
+import drivers.device_grant { DeviceGrant, DeviceIrq, DeviceReset }
+import klog { klog }
+import mm.dma_runs { DmaRun, dma_run_add, dma_run_at }
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_free_page,
+    pmm_range_has_free,
+}
+import mm.shm { shm_object_count }
+import mm.vmm {
+    DRV_DMA_BASE, PTE_ADDR_MASK, phys_to_virt, vmm_pte_in, vmm_slot_end, vmm_unmap_page_in,
+}
+import proc.sched { sched_start, sched_stop }
+import proc.table { proc_current_slot }
+import proc.waitset { IRQ_NO_VECTOR, irq_object_register, irq_object_unregister }
+import ritzlib.harland.device { DeviceClass }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import serial { serial_flush }
+import syscall.runtime.disk_grants { DiskMove }
+import syscall.runtime.driver { devices, drv_dma_leaf, map_run }
+import syscall.runtime.net { pml4_of }
+import syscall.runtime.process { process_spawn_image, process_wait }
+
+const DISKS: i32 = 2
+const TEST_OBJECT: u64 = 0xFFFF7153A           # and the next: the disks' IRQ objects
+const TEST_SID: u32 = 0xFFFF_FFF0              # and the next: no real functions
+
+# Disk k's registers in the doubles' page.
+const STATUS_OFF: u64 = 0x14
+const TABLE_OFF: u64 = 0x800
+const DOUBLE_STRIDE: u64 = 0x100
+const MSIX_ENTRIES: u32 = 3
+const DRIVER_OK: u8 = 0x0F
+
+# What one page table maps.
+const TABLE_SPAN: u64 = 2097152
+
+# More allocations than staging both disks makes.
+const STAGE_ALLOCS_MAX: u64 = 64
+
+fn object_of(k: i32) -> u64
+    TEST_OBJECT + k as u64
+
+# Each disk's run is under a page table of its own.
+fn run_va(k: i32) -> u64
+    DRV_DMA_BASE + k as u64 * TABLE_SPAN
+
+fn fails(why: StrView) -> bool
+    klog("  ")
+    klog(why)
+    klog("\n")
+    false
+
+struct Machine
+    page: u64                   # the doubles' registers
+    owner: u32
+    taker: u32
+    rows: [DISKS]i32
+    frames: [DISKS]u64          # each disk's run
+    handles: u32                # the taker's before anything was staged
+    objects: i32                # the shm objects then
+
+impl Machine
+    fn status(self: @Machine, k: i32) -> *u8
+        phys_to_virt(self.page + STATUS_OFF + k as u64 * DOUBLE_STRIDE) as *u8
+
+    # Disk `k` recorded, live, and the owner's with its run.
+    fn add_disk(self: @&Machine, k: i32) -> bool
+        let object: u64 = object_of(k)
+        volatile_store(self.status(k), DRIVER_OK)
+        let table: u64 = phys_to_virt(self.page + TABLE_OFF + k as u64 * DOUBLE_STRIDE)
+        let sid: u32 = TEST_SID + k as u32
+        let double: DeviceGrant = DeviceGrant.bare(
+            sid, DeviceReset.Virtio(self.status(k) as u64), DeviceIrq.Msix(table, MSIX_ENTRIES))
+        if not irq_object_register(object, IRQ_NO_VECTOR)
+            return fails("no IRQ object for a double")
+        if not devices.add(object, sid, Some(DeviceClass.Block), double)
+            return fails("a double was not recorded")
+        self.rows[k] = match devices.find(object)
+            Some(i) => i
+            None => return false
+        let irq = cap_kernel_grant(self.owner, CAP_TYPE_IRQ, CAP_RIGHT_READ, object)
+        if not cap_handle_is_valid(irq)
+            return fails("the owner has no IRQ")
+        devices.own(self.rows[k], self.owner as u64)
+        self.frames[k] = pmm_alloc_page()
+        let run = DmaRun {
+            pid: self.owner, dom: 0, object_id: object, vaddr: run_va(k), iova: 0,
+            phys: self.frames[k], pages: 1,
+        }
+        if self.frames[k] == 0 or not self.map(self.owner, k) or not dma_run_add(run)
+            return fails("the owner has no DMA run")
+        true
+
+    fn map(self: @Machine, pid: u32, k: i32) -> bool
+        map_run(pml4_of(pid), run_va(k), self.frames[k], 1, drv_dma_leaf())
+
+    # Disk `k`, its IRQ and its run are `pid`'s, and `other` maps none of it.
+    fn is_of(self: @Machine, k: i32, pid: u32, other: u32) -> bool
+        let object: u64 = object_of(k)
+        let owned: bool = devices.is_owned_by(self.rows[k], pid as u64) and cap_irq_owner(object) == pid
+        let recorded: bool = dma_run_at(pid, object, run_va(k)).is_some()
+        let leaf: u64 = vmm_pte_in(pml4_of(pid), run_va(k)) & PTE_ADDR_MASK
+        let only: bool = vmm_pte_in(pml4_of(other), run_va(k)) == 0
+        owned and recorded and leaf == self.frames[k] and only
+
+    # Nothing moved, and nothing is left of the try.
+    fn untouched(self: @Machine) -> bool
+        for k in 0..DISKS
+            if not self.is_of(k, self.owner, self.taker)
+                return fails("a disk is not wholly its owner's after a refused move")
+            if volatile_load(self.status(k)) != DRIVER_OK
+                return fails("a refused move reset a disk")
+        if handles_of(self.taker) != self.handles
+            return fails("a refused move left the taker a handle")
+        if shm_object_count() != self.objects
+            return fails("a refused move left a boot page")
+        if vmm_slot_end(pml4_of(self.taker), DRV_DMA_BASE) != DRV_DMA_BASE
+            return fails("a refused move left the taker a DMA window")
+        true
+
+    # How many disks `m` staged.
+    fn stage(self: @Machine, m: @&DiskMove) -> i32
+        for k in 0..DISKS
+            if not m.stage(self.rows[k])
+                return k
+        DISKS
+
+    fn new_move(self: @Machine) -> DiskMove
+        DiskMove.new(self.owner as u64, self.taker as u64)
+
+    fn stage_fails_everywhere(self: @Machine) -> bool
+        var halfway: bool = false
+        for allocs in 0..STAGE_ALLOCS_MAX
+            var m: DiskMove = self.new_move()
+            pmm_fail_allocs_after(allocs)
+            let staged: i32 = self.stage(@&m)
+            pmm_fail_allocs_off()
+            m.unstage()
+            if not self.untouched()
+                return false
+            if staged == 1
+                halfway = true
+            if staged == DISKS
+                return halfway or fails("staging never failed at the second disk")
+        fails("both disks were never staged")
+
+    fn commit_fails_halfway(self: @Machine) -> bool
+        # The first run's page tables are there, and the second's is not.
+        let first: bool = self.map(self.taker, 0)
+        vmm_unmap_page_in(pml4_of(self.taker), run_va(0))
+        pmm_fail_allocs_after(0)
+        let again: bool = self.map(self.taker, 0)
+        let second: bool = self.map(self.taker, 1)
+        pmm_fail_allocs_off()
+        vmm_unmap_page_in(pml4_of(self.taker), run_va(0))
+        if not first or not again or second
+            return fails("the second run does not need memory the first has")
+        var m: DiskMove = self.new_move()
+        if self.stage(@&m) != DISKS
+            return fails("the disks were not staged")
+        pmm_fail_allocs_after(0)
+        let moved: bool = m.commit()
+        pmm_fail_allocs_off()
+        if moved
+            return fails("a move without memory was made")
+        m.unstage()
+        self.untouched()
+
+    fn commit_moves_both(self: @Machine) -> bool
+        var m: DiskMove = self.new_move()
+        if self.stage(@&m) != DISKS or not m.commit()
+            return fails("the disks did not move")
+        for k in 0..DISKS
+            if not self.is_of(k, self.taker, self.owner)
+                return fails("a disk is not wholly its new owner's")
+            if volatile_load(self.status(k)) != DRIVER_OK
+                return fails("the move reset a disk")
+        true
+
+    # Both processes have exited: the taker's disks were reset and its runs
+    # freed.
+    fn ended(self: @Machine) -> bool
+        for k in 0..DISKS
+            if devices.owner(self.rows[k]) != 0 or volatile_load(self.status(k)) != 0
+                return fails("the new owner's exit left a disk running")
+            if not pmm_range_has_free(self.frames[k], PAGE_SIZE)
+                return fails("the new owner's exit kept a DMA run")
+        true
+
+fn handles_of(pid: u32) -> u32
+    let table: *CapTable = cap_table_get(pid)
+    if table == null then 0 else table.active_count
+
+# `image` is a program that exits by itself when its first argument is 0.
+# Called as pid 1 with the scheduler stopped, so neither process runs before
+# the disks have moved.
+pub fn disk_move_selftest(image: Span<u8>) -> bool
+    klog("\nTesting the move of an owner's two disks...\n")
+    let page: u64 = pmm_alloc_page()
+    let owner: i64 = process_spawn_image(image, 0, 0)
+    let taker: i64 = process_spawn_image(image, 0, 0)
+    var ok: bool = page != 0 and owner > 0 and taker > 0
+    var m = Machine {
+        page: page, owner: owner as u32, taker: taker as u32, rows: [0; DISKS],
+        frames: [0; DISKS], handles: 0, objects: 0,
+    }
+    if ok
+        m.handles = handles_of(m.taker)
+        m.objects = shm_object_count()
+        ok = m.add_disk(0) and m.add_disk(1)
+    else
+        fails("no page or no process for the test")
+    ok = ok and m.stage_fails_everywhere() and m.commit_fails_halfway() and m.commit_moves_both()
+    # The move's lines are on COM1's ring alone (klog_soon): out before the
+    # next klog line, as the log has them.
+    serial_flush()
+    sched_start(proc_current_slot())
+    for pid in [owner, taker]
+        if pid > 0
+            process_wait(pid as i32)
+    sched_stop()
+    ok = ok and m.ended()
+    for k in 0..DISKS
+        devices.remove(object_of(k))
+        irq_object_unregister(object_of(k))
+    if page != 0
+        pmm_free_page(page)
+    if ok
+        klog("  both moved or neither, whichever step failed\n")
+    ok

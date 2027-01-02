@@ -988,8 +988,8 @@ standby; both are processes, and a process's exit frees its seat.
 Every call needs a SERVICE capability for the name. The boot hands init one
 for any name, with every right; `ServiceNarrow` makes one for a single name
 from it, with a 32-bit grant word the capability's holder can't change. A
-caller without the capability gets Perm whatever the name's state, so it
-learns nothing about who serves.
+caller without the capability gets Perm whatever the name's state, so a call
+tells it nothing about who serves; `/sys/names` tells whoever may read it.
 
 | Call | Number | Arguments | Returns |
 |---|---|---|---|
@@ -999,6 +999,11 @@ learns nothing about who serves.
 | `ServiceHold` | 0x308 | name, len, limit in ms | the service's id |
 | `ServiceRelease` | 0x309 | name, len, 1 to let the waiting callers through | 0 |
 | `ServiceLimit` | 0x30A | limit in ms, 0 for none | 0 |
+| `ServiceFreeze` | 0x30B | name, len | 0 |
+| `ServiceThaw` | 0x30C | name, len | 0 |
+| `ServiceAdopt` | 0x30D | name, len, an `AdoptedExchange` array, its length | how many of them it filled; bit 32 set when the last owner had died |
+| `ServiceActivate` | 0x30E | name, len | 0 |
+| `ServiceKeep` | 0x30F | name, len, a `KeptKind`, bytes | a SHM handle |
 | `ServiceNarrow` | 0x408 | handle, name, len, rights in the low half and the grant word in the high | a SERVICE handle |
 | `ServiceMount` | 0x409 | name, len, prefix, len | 0 |
 
@@ -1047,6 +1052,42 @@ learns nothing about who serves.
   the services that serve mounts. Each request, and each wait for a server,
   then ends TimedOut once the limit passes. At most a day (Inval). A child
   starts with no limit.
+- **`ServiceFreeze`, `ServiceThaw`, `ServiceAdopt`, `ServiceActivate`**
+  replace a server while its clients wait (docs/STORAGE_SERVICE.md 6.2). Who
+  may call each is who has the name, not a right: its live server freezes,
+  the one that froze it thaws, its live standby adopts, the one that adopted
+  activates; Perm for anyone else. From the freeze until the thaw or the
+  activation a connect to the name and a file call on its mount wait, and
+  nobody is told.
+  - `ServiceFreeze`: the caller has stopped. Its disks are frozen with the
+    name and no `DeviceAssign` takes one. Again when the name is frozen or
+    not yet active; Inval when the caller owns a device that is no disk.
+  - `ServiceAdopt` moves the server's disks with their DMA runs and
+    interrupts, the server's end of every exchange on its mount, its `/sys`
+    prefixes, the mount, the kept memory and the name, or nothing. Each
+    exchange is one `AdoptedExchange` (16 bytes: the handle to map, the
+    client's pid). One the last server was never told of is among them, with
+    nothing taken from it: its `EVENT_ATTACH` was still in that server's
+    inbox. Again while the name is not frozen; Perm also when the
+    caller holds no DEVICE capability with ASSIGN on one of the disks; NoSpc
+    when the array or the caller's table has no room; NoMem when a disk's
+    memory can't be mapped. The caller then asks `DeviceAssign` for each
+    disk, which answers with its boot record and resets nothing.
+  - A process that dies with the name frozen or adopted leaves it orphaned:
+    its disks are reset, the rest is kept, and the callers go on waiting. The
+    next adopter gets all but the disks, with bit 32 set, and takes those as
+    a new owner. A `ServiceServe` without the standby's flag starts the name
+    afresh instead: its exchanges end as at a crash, and the handover record
+    goes.
+- **`ServiceKeep`** gives the name's server, or its adopter, memory that
+  outlives it: made zeroed at the first call, one object a kind, at most
+  4 MiB and 16 objects in all. `KeptKind` 0, the record, is for the successor
+  and ends at the thaw, the activation, a fresh start, or the death of a
+  serving server; 1, the ledger, stays until the reboot. One process has a
+  name's memory at a time: an adoption unmaps it from the last. Perm for any
+  other caller, Inval for no such kind or a size out of range, NoSpc when it
+  was made smaller, NoMem without room.
+- `/sys/names` has each name's state and its two processes (docs/SYS.md).
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
   attach, so a server that waits for something else loses no client.
 

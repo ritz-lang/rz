@@ -6,7 +6,7 @@
 
 import klog { KlogLine, klog, klog_line, klog_soon }
 import serial { StrView }
-import cap.table { cap_kernel_grant }
+import cap.table { cap_kernel_grant, cap_kernel_take_back }
 import cap.types {
     CapHandle, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_TYPE_IRQ, CAP_TYPE_MMIO, CAP_TYPE_SHM,
     cap_handle_is_valid, cap_handle_pack,
@@ -22,7 +22,7 @@ import mm.vmm { phys_to_virt }
 import ritzlib.harland.device { DeviceClass }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import syscall.runtime.driver { HandOver, devices, drv_device_hand_over }
+import syscall.runtime.driver { HandOver, devices, drv_devices_hand_over }
 import syscall.runtime.net { pml4_of }
 
 # Why DeviceAssign gave the caller nothing.
@@ -44,7 +44,7 @@ pub struct BootPage
     va: u64                          # where it is mapped in the owner
 
 # A new boot page held by process `pid` with `rights` and mapped in it. Err
-# says what was not made; a page that was granted goes with the process.
+# says what was not made, and leaves nothing of it.
 pub fn device_boot_page(pid: u64, rights: u32) -> Result<BootPage, StrView>
     let pml4: u64 = pml4_of(pid as u32)
     if pml4 == 0
@@ -59,6 +59,8 @@ pub fn device_boot_page(pid: u64, rights: u32) -> Result<BootPage, StrView>
     let writable: bool = (rights & CAP_RIGHT_WRITE) != 0
     let va: i64 = shm_map(pid as u32, pml4, object_id, writable)
     if va < 0
+        let _ = cap_kernel_take_back(pid as u32, handle)
+        shm_destroy(object_id)
         return Err("the boot page did not map")
     Ok(BootPage { object_id: object_id, handle: handle, va: va as u64 })
 
@@ -86,6 +88,10 @@ pub fn device_handles(
     if not cap_handle_is_valid(irq)
         return Err("the IRQ capability was not granted")
     boot.irq = cap_handle_pack(irq)
+    device_windows(pid, g, boot)
+
+# The windows' half of device_handles.
+pub fn device_windows(pid: u64, g: @DeviceGrant, boot: @&DriverBoot) -> Result<(), StrView>
     let rw: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
     for i in 0..g.window_count
         if i >= DRIVER_BOOT_WINDOWS
@@ -121,16 +127,15 @@ pub fn device_line(i: i32) -> KlogLine
     line
 
 # Move row `i` from its frozen `owner` to `taker` (the running process)
-# whole: drv_device_hand_over. The number of DMA runs moved, or None with
+# whole: drv_devices_hand_over. The number of DMA runs moved, or None with
 # nothing moved, logged.
 pub fn device_move(i: i32, owner: u64, taker: u64) -> Option<u32>
     let object_id: u64 = devices.rows[i].object_id
     let pml4: u64 = pml4_of(taker as u32)
-    let why: StrView = match drv_device_hand_over(owner as u32, taker as u32, pml4, object_id)
-        HandOver.Moved(n) => return Some(n)
-        HandOver.NotOwner => "it does not own the IRQ"
-        HandOver.NotFresh => "the taker has DMA of its own"
-        HandOver.NoRoom => "a DMA run would not map"
+    let end: HandOver = drv_devices_hand_over(owner as u32, taker as u32, pml4, [object_id])
+    let why: StrView = match end.refusal()
+        Some(text) => text
+        None => return end.moved()
     var line: KlogLine = device_line(i)
     line.text(": not handed over from frozen pid ")
     line.dec(owner as i64)

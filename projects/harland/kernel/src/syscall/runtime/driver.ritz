@@ -918,29 +918,63 @@ pub enum HandOver
     NotFresh                    # `to` already has a DMA window of its own
     NoRoom                      # a run would not map in `to`
 
-# Hand the device behind IRQ object `object_id` from its frozen owner `from`
-# to `to`, whose page table `to_pml4` is loaded: every one of `from`'s DMA
-# runs of it is mapped in `to` at the same VA, the device's view (domain,
-# IOVAs, frames) untouched, then cleared from `from`'s page table and
-# recorded as `to`'s, and `to` owns the IRQ. `from`'s mappings of the
-# device's registers go too, so it can no longer program it. No reset, no quarantine: in
-# flight DMA lands in frames `to` now owns. All or nothing: `to` must have
-# no DMA window yet, and a run that will not map unmaps the ones before it
-# and leaves the device with `from`.
-pub fn drv_device_hand_over(from: u32, to: u32, to_pml4: u64, object_id: u64) -> HandOver
-    if cap_irq_owner(object_id) != from
-        return HandOver.NotOwner
-    if vmm_slot_end(to_pml4, DRV_DMA_BASE) != DRV_DMA_BASE
+impl HandOver
+    # The number of runs moved, or None when nothing was.
+    pub fn moved(self: @HandOver) -> Option<u32>
+        match *self
+            Moved(n) => Some(n)
+            _ => None
+
+    # Why nothing moved, for the log; None when it did.
+    pub fn refusal(self: @HandOver) -> Option<StrView>
+        match *self
+            Moved(_) => None
+            NotOwner => Some("it does not own the IRQ")
+            NotFresh => Some("the taker has DMA of its own")
+            NoRoom => Some("a DMA run would not map")
+
+# Hand the devices behind the IRQ objects `objects` from their frozen owner
+# `from` to `to`, whose page table `to_pml4` is loaded: every one of `from`'s
+# DMA runs of them is mapped in `to` at the same VA, the device's view
+# (domain, IOVAs, frames) untouched, then cleared from `from`'s page table and
+# recorded as `to`'s, and `to` owns the IRQs. `from`'s mappings of the
+# devices' registers go too, so it can no longer program them. No reset, no
+# quarantine: in flight DMA lands in frames `to` now owns. All or nothing:
+# `to` must have no DMA window yet, and a run that will not map unmaps the
+# ones before it and leaves every device with `from`.
+pub fn drv_devices_hand_over(from: u32, to: u32, to_pml4: u64, objects: [u64]) -> HandOver
+    for object_id in objects
+        if cap_irq_owner(object_id) != from
+            return HandOver.NotOwner
+    if objects.len > 0 and vmm_slot_end(to_pml4, DRV_DMA_BASE) != DRV_DMA_BASE
         return HandOver.NotFresh
-    # A queue pair `from` lent goes with it: its runs are about to move.
-    queue_revoke_device(from, object_id)
+    for k in 0..objects.len
+        # A queue pair `from` lent goes with it: its runs are about to move.
+        queue_revoke_device(from, objects[k])
+        if not map_runs_of(from, to_pml4, objects[k])
+            for done in 0..k
+                unmap_mapped(from, to_pml4, objects[done], DMA_RUN_MAX)
+            return HandOver.NoRoom
+    var moved: u32 = 0
+    for object_id in objects
+        moved += move_mapped(from, to, object_id)
+    HandOver.Moved(moved)
+
+# `from`'s runs of `object_id` mapped in `to_pml4` too. False, with none of
+# them left there, when one would not map.
+fn map_runs_of(from: u32, to_pml4: u64, object_id: u64) -> bool
     for slot in 0..DMA_RUN_MAX
         match dma_run_of(slot, from, object_id)
             Some(run) =>
                 if not map_run(to_pml4, run.vaddr, run.phys, run.pages, drv_dma_leaf())
                     unmap_mapped(from, to_pml4, object_id, slot)
-                    return HandOver.NoRoom
+                    return false
             None => pass
+    true
+
+# The device behind `object_id`, whose runs `to` maps, is `to`'s: how many
+# runs went with it.
+fn move_mapped(from: u32, to: u32, object_id: u64) -> u32
     let from_pml4: u64 = pml4_of(from)
     if from_pml4 != 0
         revoke_registers(from, from_pml4, object_id)
@@ -951,12 +985,12 @@ pub fn drv_device_hand_over(from: u32, to: u32, to_pml4: u64, object_id: u64) ->
                 if from_pml4 != 0
                     unmap_run(from, from_pml4, run.vaddr, run.pages)
                 dma_run_reown(slot, to)
-                moved = moved + 1
+                moved += 1
             None => pass
     cap_irq_owner_move(object_id, from, to)
     # The VFs `from` gave of the device are `to`'s to revoke from now on.
     vf_hand_over(from, to, object_id)
-    HandOver.Moved(moved)
+    moved
 
 # Undo a handover's maps in `to_pml4`: `from`'s runs of `object_id` in
 # the slots before `end`, which mapped.

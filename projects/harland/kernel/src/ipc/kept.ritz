@@ -1,0 +1,123 @@
+# Memory the kernel keeps for a service's name (docs/STORAGE_SERVICE.md
+# sections 6.2 and 7)
+#
+# What a server knows dies with it, unless it is here: two objects a name,
+# made when its server first asks, and given to one process at a time, the
+# one that serves the name now. The handover record lives from one server's
+# freeze to the next one's activation, for it is true of the devices only
+# until somebody writes to them: a thaw, an activation and a server started
+# afresh each end it. The ledger stays until the reboot.
+#
+# Before a holder exits its handles are taken back here, since the retire of
+# all it holds (cap/table.ritz cap_retire_held_shm) would end the objects.
+#
+# BSP only, as the registry (ipc/service.ritz).
+
+import ritzlib.harland.abi { KeptKind }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cap.table { cap_kernel_grant, cap_kernel_hand_off_shm }
+import cap.types { CapHandle, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_TYPE_SHM, cap_handle_is_valid }
+import ipc.service { SERVICES_MAX, service_is_serving }
+import mm.pmm { PAGE_SIZE }
+import mm.shm { SHM_KEPT_MAX, shm_bytes, shm_create_kept, shm_kernel_release }
+
+# The most one object holds: a handover record of a hundred thousand handles.
+pub const KEPT_BYTES_MAX: u64 = 4_194_304
+
+# Why a name's memory was not given.
+pub enum KeptError
+    BadSize                 # no bytes, or more than KEPT_BYTES_MAX
+    Smaller                 # it was made before, and is smaller than asked for
+    NoRoom                  # no object, no pages, or no room in the caller's table
+
+# One name's objects, 0 for one not made, and the process that has their
+# handles, 0 for nobody.
+struct Kept
+    holder: u32
+    record: u64
+    ledger: u64
+
+impl Kept
+    fn object(self: @Kept, kind: KeptKind) -> u64
+        match kind
+            Record => self.record
+            Ledger => self.ledger
+
+    fn set(self: @&Kept, kind: KeptKind, object: u64)
+        match kind
+            Record => self.record = object
+            Ledger => self.ledger = object
+
+# Service k + 1's is kept_of_names[k].
+var kept_of_names: [SERVICES_MAX]Kept
+
+# A handle on `service`'s object `kind` for `pid`, its server, which then is
+# the only process with one. The object is made, zeroed, with at least
+# `bytes` bytes when the name has none.
+pub fn kept_open(
+    service: u32, pid: u32, kind: KeptKind, bytes: u64,
+) -> Result<CapHandle, KeptError>
+    if bytes == 0 or bytes > KEPT_BYTES_MAX
+        return Err(KeptError.BadSize)
+    let at: @&Kept = @&kept_of_names[service as i64 - 1]
+    if at.holder != pid
+        kept_take_back(service)
+        at.holder = pid
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    if at.object(kind) == 0
+        if kept_count() >= SHM_KEPT_MAX
+            return Err(KeptError.NoRoom)
+        match shm_create_kept((bytes + PAGE_SIZE - 1) / PAGE_SIZE)
+            Some(object) => at.set(kind, object)
+            None => return Err(KeptError.NoRoom)
+    else if shm_bytes(at.object(kind)).unwrap_or(0) < bytes
+        return Err(KeptError.Smaller)
+    let handle: CapHandle = cap_kernel_grant(pid, CAP_TYPE_SHM, rights, at.object(kind))
+    if cap_handle_is_valid(handle) then Ok(handle) else Err(KeptError.NoRoom)
+
+fn kept_count() -> i32
+    var n: i32 = 0
+    for k in 0..SERVICES_MAX
+        for object in [kept_of_names[k].record, kept_of_names[k].ledger]
+            if object != 0
+                n += 1
+    n
+
+# Nobody has a handle on, or a mapping of, `service`'s objects any more.
+pub fn kept_take_back(service: u32)
+    let at: @&Kept = @&kept_of_names[service as i64 - 1]
+    if at.holder == 0
+        return
+    for object in [at.record, at.ledger]
+        if object != 0
+            cap_kernel_hand_off_shm(at.holder, object)
+    at.holder = 0
+
+# `service`'s handover record is not true any more: it goes, from under
+# whoever maps it.
+pub fn kept_record_end(service: u32)
+    let at: @&Kept = @&kept_of_names[service as i64 - 1]
+    if at.record == 0
+        return
+    if at.holder != 0
+        cap_kernel_hand_off_shm(at.holder, at.record)
+    shm_kernel_release(at.record, 0, 0)
+    at.record = 0
+
+# `service`'s record goes if no process has it: a swap left it for an adopter
+# that will not come.
+pub fn kept_record_unheld_end(service: u32)
+    if kept_of_names[service as i64 - 1].holder == 0
+        kept_record_end(service)
+
+# Process `pid` exits, its capability table still there. What it held stays
+# with the name; a record it was writing for a swap that never froze goes.
+pub fn kept_process_exiting(pid: u32)
+    for k in 0..SERVICES_MAX
+        if pid == 0 or kept_of_names[k].holder != pid
+            continue
+        let service: u32 = (k + 1) as u32
+        kept_take_back(service)
+        if service_is_serving(service)
+            kept_record_end(service)

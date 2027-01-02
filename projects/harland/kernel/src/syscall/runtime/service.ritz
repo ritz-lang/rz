@@ -16,11 +16,12 @@ import arch.x86_64.tsc { deadline_after_us, time_ns }
 import mm.uptr { uptr_check_read }
 import syscall.errno { Errno }
 import cap.types { cap_handle_pack, cap_handle_unpack }
-import fs.link_rows { link_limit_set, link_rows_mounted }
+import fs.link_rows { link_limit_set, link_rows_mounted, link_rows_service_exited }
 import fs.served { ServedRefusal, SERVED_PREFIX_MAX, served_table }
+import ipc.kept { kept_record_unheld_end }
 import ipc.service {
     ServiceError, ServiceName, Turn, SERVICE_NAME_MAX, service_connect,
-    service_handover, service_hold, service_narrow, service_release,
+    service_handover, service_hold, service_is_serving, service_narrow, service_release,
     service_serve, service_served_by, service_turn, service_unpark,
 }
 import proc.sched { sched_block }
@@ -46,7 +47,7 @@ const SERVICE_LIMIT_MAX_MS: u64 = 86_400_000
 
 # The name at user address `ptr`, copied. Errno.Inval for one no service may
 # have, Errno.Fault when it can't be read.
-fn name_in(ptr: u64, len: u64) -> Result<ServiceName, Errno>
+pub fn name_in(ptr: u64, len: u64) -> Result<ServiceName, Errno>
     if len == 0 or len > SERVICE_NAME_MAX as u64
         return Err(Errno.Inval)
     if uptr_check_read(ptr as *u8, len) != 0
@@ -66,12 +67,25 @@ pub fn sys_service_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let name: ServiceName = match name_in(rdi, rsi)
         Ok(n) => n
         Err(e) => return e as i64
-    match service_serve(current_pid(), @name, rdx == 1)
+    let pid: u32 = current_pid()
+    match service_serve(pid, @name, rdx == 1)
         Ok(seat) =>
             match seat
-                Active(id) => id as i64
+                Active(id) =>
+                    seat_taken(id)
+                    id as i64
                 Standby(id) => (id as u64 | SEAT_STANDBY) as i64
         Err(e) => e.errno() as i64
+
+# A process has the active seat of `service`. What a swap left there for an
+# adopter goes when it is none: the exchanges end, as at a crash.
+fn seat_taken(service: u32)
+    if not service_is_serving(service)
+        return
+    kept_record_unheld_end(service)
+    match served_table().abandon(service)
+        Some(generation) => link_rows_service_exited(generation)
+        None => pass
 
 # service_handover(name, len) -> 0 or -errno.
 pub fn sys_service_handover_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

@@ -18,7 +18,7 @@ import cap.table {
     cap_watch_authority,
 }
 import fs.link_rows { link_rows_reset }
-import fs.served { served_table }
+import fs.served { ServedBy, served_table }
 import fs.store_link { store_link_add, store_link_authority_changed, store_link_irqsave }
 import storage_abi.exchange { AuthPage, STORE_RIGHT_READ, STORE_RIGHT_WRITE }
 import goliathd.authority { Authority }
@@ -63,6 +63,7 @@ const MOUNT: StrView = "/store"
 const FILE: StrView = "/store/out"
 const SUBTREE: StrView = "/store/kept"
 const SERVICE: u32 = 40
+const NEXT_SERVER: u32 = 41
 const STORAGE: u32 = 1                  # the service name it serves
 const OBJECT: u64 = 7                  # the exchanges' object: none is let go here
 const NO_SUCH_ROOT: u64 = 0xFFFF_FFFF  # no root has this id
@@ -74,6 +75,14 @@ const ALL: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT | CAP_RIGHT_
 var g_client_tables: [MAX_PROCS]CapTable
 var g_client_pages: [3]AuthPage
 
+# The service as a path's look-up finds it. Its first server began the
+# mount's generation.
+[[test_helper]]
+fn serving() -> ServedBy
+    match served_table().now_serving(SERVICE)
+        Some(at) => at
+        None => unreachable("family mounts the service")
+
 # A process with a table, an exchange with the service, and its page.
 struct Client
     table: *CapTable
@@ -84,7 +93,7 @@ fn client(slot: i32, pid: u32) -> Client
     let table: *CapTable = cap_table_alloc(pid)
     assert table != null, "a table"
     let page: @&AuthPage = @&g_client_pages[slot]
-    store_link_add(slot, SERVICE, pid, OBJECT, page)
+    store_link_add(slot, @serving(), pid, OBJECT, page)
     Client { table: table, page: page }
 
 # A parent, its child and the child's child, each with an exchange with one
@@ -257,6 +266,25 @@ fn test_store_link_a_bystanders_page_is_not_written() -> i32
     let display: CapHandle = cap_table_insert(f.child.table, CAP_TYPE_DISPLAY, ALL, 0)
     assert cap_close(f.child.table, display), "the child drops a display"
     assert f.child.page.seq == before, "which is on no page"
+    0
+
+# The next server judges by the same page, so a right lost in the middle of a
+# swap, or after it, is off the page as well.
+[[test]]
+fn test_store_link_a_revoke_during_and_after_a_swap_is_on_the_page() -> i32
+    let f: Family = family()
+    let writes: CapHandle = whole_tree(f.parent.table, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT)
+    let reads: CapHandle = whole_tree(f.parent.table, CAP_RIGHT_READ | CAP_RIGHT_GRANT)
+    granted(f.parent.table, writes, f.child.table, CAP_RIGHT_WRITE)
+    granted(f.parent.table, reads, f.child.table, CAP_RIGHT_READ)
+    served_table().pause(STORAGE)
+    defer served_table().resume(STORAGE, SERVICE)
+    assert cap_revoke(f.parent.table, writes), "revoked while nobody serves"
+    assert not may(@f.child, STORE_RIGHT_WRITE), "the page lost it"
+    assert may(@f.child, STORE_RIGHT_READ), "and keeps the rest"
+    served_table().resume(STORAGE, NEXT_SERVER)
+    assert cap_revoke(f.parent.table, reads), "revoked under the next server"
+    assert not may(@f.child, STORE_RIGHT_READ), "the page lost that too"
     0
 
 [[test]]

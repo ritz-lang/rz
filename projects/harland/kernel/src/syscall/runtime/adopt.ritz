@@ -1,0 +1,238 @@
+# A service replaced while its clients wait (docs/STORAGE_SERVICE.md section
+# 6.2): ServiceFreeze, ServiceThaw, ServiceAdopt, ServiceActivate and
+# ServiceKeep.
+#
+# The registry (ipc/service.ritz) says whose move it is. This module moves
+# what the kernel has for the name: its server's disks, its exchanges, its
+# /sys prefixes, its mount, its kept memory and the name itself. ServiceAdopt
+# moves all of it or nothing: each part is staged first, and what follows the
+# disks' move can't fail.
+#
+# A NIC goes by DeviceAssign (net/ring1.ritz net_device_hand_over), which
+# also gives its owner an address page: a server that owns one can't freeze.
+
+import ritzlib.harland.abi { AdoptedExchange, KeptKind }
+import ritzlib.harland.device { DeviceClass }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cap.device { cap_device_covers }
+import cap.types { CAP_RIGHT_ASSIGN, cap_handle_pack }
+import drivers.device_table { DEVICE_MAX }
+import fs.link_rows { link_rows_mounted }
+import fs.served { served_table }
+import fs.store_link { LinkMove, MovedLink }
+import fs.sysservice { MountMove }
+import ipc.kept { KeptError, kept_open, kept_record_end, kept_take_back }
+import ipc.service {
+    Adoption, ServiceError, ServiceName, service_activate, service_adopted, service_adoption,
+    service_freeze, service_served_by, service_thaw,
+}
+import klog { KlogLine, klog_line, klog_soon }
+import mm.shm { SHM_STORE_LINKS }
+import mm.uptr { uptr_check_write }
+import mm.user { user_store }
+import serial { StrView }
+import syscall.errno { Errno }
+import syscall.runtime.disk_grants { DiskMove }
+import syscall.runtime.driver { devices }
+import syscall.runtime.process { current_pid }
+import syscall.runtime.service { name_in }
+
+# Set in ServiceAdopt's answer when the last owner had died: its devices
+# were reset and are to be assigned as a new owner's.
+const ADOPTED_FROM_NOBODY: u64 = 1 << 32
+
+# service_freeze(name, len) -> 0 or -errno: the caller, the name's live
+# server, has stopped: it touches no device, exchange or page of the name's
+# until it thaws. Calls on its paths and connects to it wait. Perm when it is
+# not the server, Again when a swap has the name already, Inval when it owns
+# a device that is no disk.
+pub fn sys_service_freeze_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let pid: u32 = current_pid()
+    if service_served_by(pid, @name).is_some() and not owns_only_disks(pid)
+        return Errno.Inval as i64
+    match service_freeze(pid, @name)
+        Ok(service) =>
+            devices.freeze_all(pid as u64)
+            served_table().pause(service)
+            log_step(@name, " frozen by pid ", pid)
+            0
+        Err(why) => why.errno() as i64
+
+fn owns_only_disks(pid: u32) -> bool
+    for i in 0..DEVICE_MAX
+        if devices.is_owned_by(i, pid as u64) and not devices.is_class(i, DeviceClass.Block)
+            return false
+    true
+
+# service_thaw(name, len) -> 0 or -errno: the caller takes its freeze back
+# and serves on, with everything it had. Its handover record ends. Perm when
+# the name is not frozen by it, as when it was adopted first.
+pub fn sys_service_thaw_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let pid: u32 = current_pid()
+    match service_thaw(pid, @name)
+        Ok(service) =>
+            devices.thaw_all(pid as u64)
+            serve_on(service, pid)
+            log_step(@name, " thawed by pid ", pid)
+            0
+        Err(why) => why.errno() as i64
+
+# service_activate(name, len) -> 0 or -errno: the caller serves the name it
+# adopted, and the handover record it adopted by ends. Perm when it did not.
+pub fn sys_service_activate_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let pid: u32 = current_pid()
+    match service_activate(pid, @name)
+        Ok(service) =>
+            serve_on(service, pid)
+            log_step(@name, " active in pid ", pid)
+            0
+        Err(why) => why.errno() as i64
+
+# A swap of `service` is over, with `pid` its server: the record it was made
+# by ends before anything can be written, and the callers waiting go on.
+fn serve_on(service: u32, pid: u32)
+    kept_record_end(service)
+    served_table().resume(service, pid)
+    link_rows_mounted(service)
+
+# service_adopt(name, len, out, room) -> how many exchanges the caller has
+# now, each an AdoptedExchange at `out`, with ADOPTED_FROM_NOBODY when the
+# last owner had died; or -errno, and nothing moved. The caller is the
+# name's standby and has an ASSIGN right on each of its devices. Again while
+# the name is not frozen; Perm for any other caller; NoSpc when `out` has no
+# room for every exchange, or the caller's table for what is moved; NoMem
+# when a disk can't move to it; Fault for an `out` it can't write.
+pub fn sys_service_adopt_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let most: u64 = SHM_STORE_LINKS as u64
+    let room: u64 = if r10 < most then r10 else most
+    if room > 0 and uptr_check_write(rdx as *u8, room * sizeof(AdoptedExchange)) != 0
+        return Errno.Fault as i64
+    let pid: u32 = current_pid()
+    let found: Adoption = match service_adoption(pid, @name)
+        Ok(a) => a
+        Err(why) => return why.errno() as i64
+    let links: LinkMove = match adopt(@found, pid, room as i64)
+        Ok(moved) => moved
+        Err(e) => return e as i64
+    log_step(@name, " adopted by pid ", pid)
+    let out: *AdoptedExchange = rdx as *AdoptedExchange
+    for i in 0..links.count
+        let m: MovedLink = links.moved(i)
+        let told = AdoptedExchange { handle: cap_handle_pack(m.handle), pid: m.pid, _pad: 0 }
+        user_store(out + i, told)
+    let flag: u64 = match found.from
+        Live(_) => 0
+        Nobody => ADOPTED_FROM_NOBODY
+    (links.count as u64 | flag) as i64
+
+# Everything of the name's to `pid`, or nothing.
+fn adopt(found: @Adoption, pid: u32, room: i64) -> Result<LinkMove, Errno>
+    let generation: u32 = served_table().generation_of(found.service)
+    let links: LinkMove = match LinkMove.stage(generation, pid)
+        Some(m) => m
+        None => return Err(Errno.NoSpc)
+    if links.count > room
+        links.unstage()
+        return Err(Errno.NoSpc)
+    match found.from
+        Live(owner) =>
+            match adopt_from(owner, pid)
+                Ok(_) => pass
+                Err(e) =>
+                    links.unstage()
+                    return Err(e)
+        Nobody => pass
+    links.commit()
+    kept_take_back(found.service)
+    service_adopted(found.service, pid)
+    Ok(links)
+
+# What live `owner` has itself, its disks and its /sys prefixes, to `pid`.
+fn adopt_from(owner: u32, pid: u32) -> Result<(), Errno>
+    if not may_own_all(owner, pid)
+        return Err(Errno.Perm)
+    let prefixes: MountMove = match MountMove.stage(owner, pid)
+        Ok(m) => m
+        Err(_) => return Err(Errno.NoSpc)
+    var disks: DiskMove = DiskMove.new(owner as u64, pid as u64)
+    var staged: bool = true
+    for i in 0..DEVICE_MAX
+        if staged and devices.is_owned_by(i, owner as u64)
+            staged = disks.stage(i)
+    if not staged or not disks.commit()
+        disks.unstage()
+        prefixes.unstage()
+        return Err(Errno.NoMem)
+    prefixes.commit()
+    Ok(())
+
+# Whether `pid` may own every device `owner` does, all of them disks: serving
+# a name is no authority over hardware.
+fn may_own_all(owner: u32, pid: u32) -> bool
+    for i in 0..DEVICE_MAX
+        if not devices.is_owned_by(i, owner as u64)
+            continue
+        let sid: u32 = devices.rows[i].sid
+        if not devices.is_class(i, DeviceClass.Block)
+            return false
+        if not cap_device_covers(pid, CAP_RIGHT_ASSIGN, DeviceClass.Block, sid)
+            return false
+    true
+
+# service_keep(name, len, kind, bytes) -> a SHM handle on the memory the
+# kernel keeps for the name (KeptKind), for the caller to map, or -errno. The
+# caller is the name's live server, its adopter included: Perm otherwise.
+# The memory is made zeroed at the first call. Inval for no such kind or a
+# size out of range; NoSpc when it was made smaller; NoMem without room.
+pub fn sys_service_keep_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    let kind: KeptKind = match kept_kind(rdx)
+        Some(k) => k
+        None => return Errno.Inval as i64
+    let pid: u32 = current_pid()
+    let service: u32 = match service_served_by(pid, @name)
+        Some(id) => id
+        None => return Errno.Perm as i64
+    match kept_open(service, pid, kind, r10)
+        Ok(handle) => cap_handle_pack(handle) as i64
+        Err(why) => kept_errno(why) as i64
+
+# ServiceKeep's `raw` third argument; None for no such kind.
+fn kept_kind(raw: u64) -> Option<KeptKind>
+    if raw == KeptKind.Record as u64
+        return Some(KeptKind.Record)
+    if raw == KeptKind.Ledger as u64
+        return Some(KeptKind.Ledger)
+    None
+
+fn kept_errno(why: KeptError) -> Errno
+    match why
+        BadSize => Errno.Inval
+        Smaller => Errno.NoSpc
+        NoRoom => Errno.NoMem
+
+# Logs "[service] NAME WHAT P". Calls are waiting, so it goes out without
+# waiting on COM1.
+fn log_step(name: @ServiceName, what: StrView, pid: u32)
+    var line: KlogLine = klog_line()
+    line.text("[service] ")
+    line.text(name.view())
+    line.text(what)
+    line.dec(pid as i64)
+    line.text("\n")
+    klog_soon(line.view())

@@ -1,0 +1,558 @@
+# /test/swap_probe: a storage service replaced again and again while its
+# clients work (docs/STORAGE_SERVICE.md section 6.2;
+# tools/test_service_swap_boot.sh). It (swap_store.ritz) keeps two counts, the files
+# /srv/swap/count0 and count1: a write adds one, a read gives the count.
+# svcd starts it in these roles:
+#
+#   first    serves, and freezes. stranger can't have the name, so it thaws
+#            and serves on; then it freezes for second, and finds that it
+#            has nothing left.
+#   stranger stands by, with no right on the disk: refused the frozen name.
+#   second   adopts first's disk as it runs, the exchanges and the counts;
+#            serves; then freezes and dies.
+#   third    adopts what the dead left, and dies before it activates.
+#   fourth   adopts what is left now, serves until the clients are gone, and
+#            ends as a server does.
+#   fifth    serves the name anew: the counts are there, and no record. It
+#            dies frozen too.
+#   sixth    takes the name without adopting it: nothing waits for it.
+#   nic      serves another name and owns the NIC: it can't freeze.
+#   holder   one client: writes count0 and reads it back through one open
+#            file, from before the first freeze to the end.
+#   opener   another: opens count1 anew for each.
+#
+# A client whose write is lost, done twice or answered with an error, or
+# whose file is not good any more, reads another count than its own.
+#
+# Every server that adopts starts with no room in its capability table, and
+# makes room for one handle more until the adoption goes through: each one
+# refused has to have left the table as it was, and the name still frozen.
+#
+# Each prints "[swap_probe] FAIL: <why>" and exits 1 on a failed check.
+
+import ritzlib.cap { CAP_RIGHT_READ, CAP_TYPE_DEVICE, CAP_TYPE_NAMESPACE, CapHandle, seed_of_type }
+import ritzlib.driver { device_assign }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, SEEK_SET, fd_open }
+import ritzlib.fs { path_exists, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.harland.abi { AdoptedExchange, KeptKind }
+import ritzlib.harland.device { DeviceClass, DeviceScope }
+import ritzlib.instant { Instant }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.option { Option }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.service {
+    Adopted, AdoptedDevices, Seat, service_activate, service_adopt, service_freeze, service_keep,
+    service_mount, service_serve, service_standby, service_thaw,
+}
+import ritzlib.shm { shm_map_handle }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { SplitIter, StrView, strview_from_bytes }
+import ritzlib.sys { O_RDWR, O_WRONLY }
+import ritzlib.time { sleep_ms }
+import blockdrv.blk_bringup { blk_running, blk_take_over, blk_up }
+import blockdrv.blk_pci { PciDisk }
+import blockdrv.blk_snapshot { blk_frozen_of }
+import blockdrv.block_device { blk_read }
+import blockdrv.disk { Disk, SECTOR_BYTES }
+import blockdrv.drive { VirtioPci }
+import blockdrv.frozen { BlkFrozen }
+import blockdrv.takeover { Takeover }
+import driver_abi.boot { DriverBoot, driver_boot_at }
+import goliathd.swap_store {
+    CLIENTS_MAX, Fault, Ledger, NAME, Record, SERVE_MS, Store, WAIT_MS, done, fault, ledger, record,
+    refused,
+}
+
+const MOUNT: StrView = "/srv/swap"
+const NIC_NAME: StrView = "test.nic"
+
+# Where the roles tell each other how far they are.
+const STRANGER_WAITS: StrView = "/tmp/swap_probe.stranger_waits"
+const STRANGER_REFUSED: StrView = "/tmp/swap_probe.stranger_refused"
+const FIRST_THAWED: StrView = "/tmp/swap_probe.first_thawed"
+const SECOND_WAITS: StrView = "/tmp/swap_probe.second_waits"
+const SECOND_HAS_IT: StrView = "/tmp/swap_probe.second_has_it"
+const THIRD_WAITS: StrView = "/tmp/swap_probe.third_waits"
+const THIRD_HAS_IT: StrView = "/tmp/swap_probe.third_has_it"
+const FIFTH_SERVES: StrView = "/tmp/swap_probe.fifth_serves"
+const STOP: StrView = "/tmp/swap_probe.stop"
+const STALE: StrView = "/tmp/swap_probe.stale"
+
+const NAMES_FILE: StrView = "/sys/names"
+
+const POLL_MS: i64 = 5
+
+const ARENA_RUNS: i64 = 1               # a sector at a time: the smallest
+const PROBE_SECTOR: u64 = 3             # where the test script writes its line
+
+const NO_EXCHANGE: AdoptedExchange = AdoptedExchange { handle: 0, pid: 0, _pad: 0 }
+const KEPT_MAX: i64 = 4_194_304         # the kernel's: one object of a name's memory
+
+const HANDLES_MAX: i64 = 1024            # more than a capability table holds
+
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+# The exit of a server that dies in the middle of a swap, as it should.
+const EXIT_MID_SWAP: i32 = 3
+
+fn post(path: StrView) -> Result<(), Fault>
+    done(path, write_file(path, "1\n"))?
+    Ok(())
+
+fn await_file(path: StrView) -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < WAIT_MS
+        if path_exists(path)
+            return Ok(())
+        sleep_ms(POLL_MS)
+    fault<()>(path, "never appeared")
+
+# ============================================================================
+# The disk
+# ============================================================================
+
+# The device of `class`, whoever had it last: its boot record.
+fn assigned(class: DeviceClass) -> Result<DriverBoot, Fault>
+    let device: CapHandle = match seed_of_type(CAP_TYPE_DEVICE)
+        Some(h) => h
+        None => return fault<DriverBoot>("the device", "no capability")
+    let clock: Instant = Instant.now()
+    loop
+        match device_assign(@device, DeviceScope.Class(class))
+            Ok(va) => return Ok(*driver_boot_at(va))
+            Err(e) =>
+                if e.code() != Errno.Again.code() or clock.elapsed().as_millis() >= WAIT_MS
+                    return fault<DriverBoot>("the device", e.name())
+        sleep_ms(POLL_MS)
+
+fn registers(boot: @DriverBoot) -> Result<PciDisk, Fault>
+    match PciDisk.map(boot)
+        Ok(hw) => Ok(hw)
+        Err(why) => fault<PciDisk>("the disk's registers", why.name())
+
+# The disk, reset and brought up.
+fn disk_up(boot: @DriverBoot) -> Result<Disk<VirtioPci>, Fault>
+    let hw: PciDisk = registers(boot)?
+    if blk_running<PciDisk>(@hw)
+        return fault<Disk<VirtioPci>>("a new owner's disk", "was not reset")
+    match blk_up<PciDisk>(hw, ARENA_RUNS)
+        Ok(d) => Ok(d)
+        Err(why) => fault<Disk<VirtioPci>>("the disk", why.name())
+
+# The disk as its last owner froze it, its queue going on.
+fn disk_adopted(boot: @DriverBoot, left: @Record) -> Result<Disk<VirtioPci>, Fault>
+    let hw: PciDisk = registers(boot)?
+    if not blk_running<PciDisk>(@hw)
+        return fault<Disk<VirtioPci>>("the frozen disk", "was reset")
+    let snapshot: [u8] = @left.disk
+    let frozen: BlkFrozen = match blk_frozen_of(snapshot[0..left.disk_len])
+        Ok(f) => f
+        Err(_) => return fault<Disk<VirtioPci>>("the record", "holds no frozen queue")
+    match blk_take_over<PciDisk>(hw, @frozen, ARENA_RUNS)
+        Ok(t) =>
+            match t.how
+                Adopted => Ok(t.disk)
+                Reset(why) => fault<Disk<VirtioPci>>("the disk was not adopted", why.name())
+        Err(why) => fault<Disk<VirtioPci>>("the frozen disk", why.name())
+
+# The script's line, read off the disk, said by `role`.
+fn say_line(role: StrView, disk: @&Disk<VirtioPci>) -> Result<(), Fault>
+    var sector: [SECTOR_BYTES]u8 = [0; SECTOR_BYTES]
+    match blk_read<VirtioPci>(disk, PROBE_SECTOR, @sector)
+        Ok(_) => pass
+        Err(why) => return fault<()>("a read of the disk", why.name())
+    let text: StrView = strview_from_bytes(@sector)
+    print("[swap_probe] {role}: pid {process_id()} read '{text.take(text.find_byte('\n'))}'\n")
+    Ok(())
+
+# ============================================================================
+# The servers, one after another
+# ============================================================================
+
+fn first() -> Result<i32, Fault>
+    done("service_serve", service_serve(NAME))?
+    let boot: DriverBoot = assigned(DeviceClass.Block)?
+    var disk: Disk<VirtioPci> = disk_up(@boot)?
+    say_line("first", @&disk)?
+    var store: Store = Store.new(boot.irq)?
+    done("service_mount", service_mount(NAME, MOUNT))?
+    store.serve_until(STRANGER_WAITS)?
+    store.freeze(@&disk)?
+    refused("a second freeze", service_freeze(NAME), Errno.Again)?
+    await_file(STRANGER_REFUSED)?
+    done("service_thaw", service_thaw(NAME))?
+    expect_no_record()?
+    disk.thaw()
+    say_line("first, thawed", @&disk)?
+    post(FIRST_THAWED)?
+    store.serve_until(SECOND_WAITS)?
+    let left: @&Record = store.freeze(@&disk)?
+    await_file(SECOND_HAS_IT)?
+    refused("a thaw of an adopted name", service_thaw(NAME), Errno.Perm)?
+    refused("its last server's ledger", service_keep(NAME, KeptKind.Ledger, 1), Errno.Perm)?
+    # The kernel copies the bytes, and finds no page there.
+    let gone: [u8] = span_from_ptr<u8>(left as *u8, 1)
+    refused("the record's mapping", write_file(STALE, strview_from_bytes(gone)), Errno.Fault)?
+    let registers: StrView = strview_from_bytes(disk.queue.hw.registers())
+    refused("the disk's mapping", write_file(STALE, registers), Errno.Fault)?
+    let exchange: u64 = store.exchanges[0].handle
+    refused("an exchange's handle", shm_map_handle(exchange), Errno.Perm)?
+    print("[swap_probe] first: nothing of the name's is left here\n")
+    Ok(0)
+
+fn stranger() -> Result<i32, Fault>
+    stand_by()?
+    var room: [CLIENTS_MAX]AdoptedExchange = [NO_EXCHANGE; CLIENTS_MAX]
+    refused("an adopt of a name that serves", service_adopt(NAME, @room), Errno.Again)?
+    refused("a standby's freeze", service_freeze(NAME), Errno.Perm)?
+    refused("a standby's activation", service_activate(NAME), Errno.Perm)?
+    post(STRANGER_WAITS)?
+    await_state(NAME, "frozen")?
+    refused("an adopt without the disk's right", service_adopt(NAME, @room), Errno.Perm)?
+    post(STRANGER_REFUSED)?
+    print("[swap_probe] stranger: refused a name whose disk it may not own\n")
+    Ok(0)
+
+# The name's standby, once no other is.
+fn stand_by() -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    loop
+        match service_standby(NAME)
+            Ok(seat) =>
+                match seat
+                    Standby(_) => return Ok(())
+                    Active(_) => return fault<()>("service_standby", "made it the server")
+            Err(e) =>
+                if e.code() != Errno.Exist.code() or clock.elapsed().as_millis() >= WAIT_MS
+                    return fault<()>("service_standby", e.name())
+        sleep_ms(POLL_MS)
+
+# Until /sys/names says `name`'s state is `want`.
+fn await_state(name: StrView, want: StrView) -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < WAIT_MS
+        let text: String = done(NAMES_FILE, read_file(NAMES_FILE))?
+        if state_in(text.as_view(), name).eq(want)
+            return Ok(())
+        sleep_ms(POLL_MS)
+    fault<()>("a name's state is never", want)
+
+# `name`'s state as the text of /sys/names has it, "" when it has none.
+fn state_in(text: StrView, name: StrView) -> StrView
+    var lines: SplitIter = text.split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => return ""
+        let end: i64 = line.find_byte('\t')
+        if line.take(end).eq(name)
+            let rest: StrView = line.skip(end + 1)
+            return rest.take(rest.find_byte('\t'))
+
+# A name taken from its last owner, not yet activated.
+struct TakenOver
+    store: Store
+    disk: Disk<VirtioPci>
+    blackout: Instant           # since the adoption began
+
+# The adoption that went through, after those without room in the table.
+struct Adoption
+    got: Adopted
+    began: Instant
+    disk_refused: bool          # one had room for the exchanges and not for the disk
+
+# Everything the name has, once it is frozen. An adoption with no room for
+# the exchanges in `room`, or for a handle in this process's table, is
+# refused first, and has to have moved nothing.
+fn adopt_waiting(room: [AdoptedExchange]) -> Result<Adoption, Fault>
+    await_frozen(room[0..0])?
+    var table: FullTable = FullTable.new()?
+    var disk_refused: bool = false
+    for free in 0..HANDLES_MAX
+        let began: Instant = Instant.now()
+        match service_adopt(NAME, room)
+            Ok(got) =>
+                if free == 0
+                    return fault<Adoption>("an adoption with a full table", "was allowed")
+                table.make_room(table.held.len())?
+                return Ok(Adoption { got: got, began: began, disk_refused: disk_refused })
+            Err(e) =>
+                match e
+                    NoSpc => pass
+                    NoMem => disk_refused = true
+                    _ => return fault<Adoption>("an adoption without room", e.name())
+        if table.fill() != free
+            return fault<Adoption>("a refused adoption", "left the table changed")
+        table.make_room(free + 1)?
+    fault<Adoption>("an adoption", "never had room enough")
+
+# This process's capability table, full but for the handles let go.
+struct FullTable
+    source: CapHandle
+    held: Vec<CapHandle>
+
+impl FullTable
+    fn new() -> Result<FullTable, Fault>
+        match seed_of_type(CAP_TYPE_NAMESPACE)
+            Some(h) =>
+                var t = FullTable { source: h, held: vec_new<CapHandle>() }
+                if t.fill() == 0
+                    return fault<FullTable>("the namespace", "can't be copied")
+                Ok(t)
+            None => fault<FullTable>("the namespace", "no capability")
+
+    # Takes every free entry: how many there were.
+    fn fill(self: @&FullTable) -> i64
+        for made in 0..HANDLES_MAX
+            match self.source.narrow(CAP_RIGHT_READ)
+                Ok(h) => self.held.push(h)
+                Err(_) => return made
+        HANDLES_MAX
+
+    fn make_room(self: @&FullTable, entries: i64) -> Result<(), Fault>
+        if self.held.len() < entries
+            return fault<()>("the table", "has too few handles to let go")
+        for _ in 0..entries
+            let last: CapHandle = self.held.pop()
+            done<()>("a handle's close", last.close())?
+        Ok(())
+
+fn await_frozen(no_room: [AdoptedExchange]) -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < WAIT_MS
+        match service_adopt(NAME, no_room)
+            Ok(_) => return fault<()>("an adoption without room", "was allowed")
+            Err(e) =>
+                if e.code() == Errno.NoSpc.code()
+                    return Ok(())
+                if e.code() != Errno.Again.code()
+                    return fault<()>("an adoption without room", e.name())
+        sleep_ms(POLL_MS)
+    fault<()>("the name", "was never frozen")
+
+# Adopt the name, which is frozen or soon is; `devices` is how its disk has
+# to come.
+fn adopted(role: StrView, devices: AdoptedDevices) -> Result<TakenOver, Fault>
+    var room: [CLIENTS_MAX]AdoptedExchange = [NO_EXCHANGE; CLIENTS_MAX]
+    let adoption: Adoption = adopt_waiting(@&room)?
+    let got: Adopted = adoption.got
+    if got.devices != devices
+        return fault<TakenOver>("service_adopt", "said the disk came another way")
+    if devices == AdoptedDevices.Moved and not adoption.disk_refused
+        return fault<TakenOver>("service_adopt", "was never short of room for the disk")
+    let left: @&Record = record()?
+    if got.exchanges == 0
+        return fault<TakenOver>("service_adopt", "gave no exchange")
+    let boot: DriverBoot = assigned(DeviceClass.Block)?
+    var disk: Disk<VirtioPci> = match devices
+        Moved => disk_adopted(@boot, left)?
+        Reset => disk_up(@boot)?
+    say_line(role, @&disk)?
+    var store: Store = Store.new(boot.irq)?
+    for i in 0..got.exchanges
+        store.attach(room[i].handle, room[i].pid, left.marks_of(room[i].pid))?
+    Ok(TakenOver { store: store, disk: disk, blackout: adoption.began })
+
+fn activated(role: StrView, t: @TakenOver) -> Result<(), Fault>
+    done("service_activate", service_activate(NAME))?
+    expect_no_record()?
+    print("[swap_probe] {role}: active {t.blackout.elapsed().as_micros()} us after it asked\n")
+    Ok(())
+
+fn second() -> Result<i32, Fault>
+    await_file(FIRST_THAWED)?
+    stand_by()?
+    post(SECOND_WAITS)?
+    var t: TakenOver = adopted("second", AdoptedDevices.Moved)?
+    activated("second", @t)?
+    post(SECOND_HAS_IT)?
+    t.store.serve_until(THIRD_WAITS)?
+    t.store.freeze(@&t.disk)?
+    print("[swap_probe] second: dies frozen\n")
+    Ok(EXIT_MID_SWAP)
+
+fn third() -> Result<i32, Fault>
+    await_file(SECOND_HAS_IT)?
+    stand_by()?
+    post(THIRD_WAITS)?
+    await_state(NAME, "orphaned")?
+    let _t: TakenOver = adopted("third", AdoptedDevices.Reset)?
+    await_state(NAME, "adopting")?
+    post(THIRD_HAS_IT)?
+    print("[swap_probe] third: dies before it activates\n")
+    Ok(EXIT_MID_SWAP)
+
+fn fourth() -> Result<i32, Fault>
+    await_file(THIRD_HAS_IT)?
+    await_state(NAME, "orphaned")?
+    stand_by()?
+    var t: TakenOver = adopted("fourth", AdoptedDevices.Reset)?
+    activated("fourth", @t)?
+    t.store.serve_for(SERVE_MS)?
+    post(STOP)?
+    t.store.serve_clients_out()?
+    print("[swap_probe] done: {t.store.counts.counts[0]} and {t.store.counts.counts[1]}\n")
+    # Half a record, as a server's that dies before it freezes.
+    let half: @&Record = record()?
+    half.count = 1
+    Ok(0)
+
+# The name's server, once it has none.
+fn serve_waiting() -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    loop
+        match service_serve(NAME)
+            Ok(_) => break
+            Err(e) =>
+                if e.code() != Errno.Exist.code() or clock.elapsed().as_millis() >= WAIT_MS
+                    return fault<()>("service_serve", e.name())
+        sleep_ms(POLL_MS)
+    done("service_mount", service_mount(NAME, MOUNT))
+
+# What the kernel has for a name that is served afresh.
+fn expect_afresh() -> Result<(), Fault>
+    await_state(NAME, "serving")?
+    let kept: @&Ledger = ledger()?
+    if kept.counts[0] == 0 or kept.counts[1] == 0
+        return fault<()>("the ledger", "lost its counts")
+    expect_no_record()
+
+# The record ended, so the one there is now is new.
+fn expect_no_record() -> Result<(), Fault>
+    let left: @&Record = record()?
+    if left.count != 0
+        return fault<()>("the record", "outlived what it was true of")
+    Ok(())
+
+fn fifth() -> Result<i32, Fault>
+    await_file(STOP)?
+    serve_waiting()?
+    expect_afresh()?
+    refused("no memory", service_keep(NAME, KeptKind.Ledger, 0), Errno.Inval)?
+    let over: Result<CapHandle, Errno> = service_keep(NAME, KeptKind.Ledger, KEPT_MAX + 1)
+    refused("more memory than there is", over, Errno.Inval)?
+    refused("a larger ledger", service_keep(NAME, KeptKind.Ledger, KEPT_MAX), Errno.NoSpc)?
+    let left: @&Record = record()?
+    left.count = 1
+    done("service_freeze", service_freeze(NAME))?
+    post(FIFTH_SERVES)?
+    print("[swap_probe] fifth: dies frozen\n")
+    Ok(EXIT_MID_SWAP)
+
+fn sixth() -> Result<i32, Fault>
+    await_file(FIFTH_SERVES)?
+    await_state(NAME, "orphaned")?
+    serve_waiting()?
+    expect_afresh()?
+    print("[swap_probe] sixth: serves the name afresh\n")
+    Ok(0)
+
+# The NIC goes to its next owner by DeviceAssign, with its address page:
+# the name's server can't freeze with it, and serves on.
+fn nic() -> Result<i32, Fault>
+    done("service_serve", service_serve(NIC_NAME))?
+    let _boot: DriverBoot = assigned(DeviceClass.Net)?
+    refused("a NIC owner's freeze", service_freeze(NIC_NAME), Errno.Inval)?
+    await_state(NIC_NAME, "serving")?
+    refused("a thaw of what never froze", service_thaw(NIC_NAME), Errno.Perm)?
+    refused("a NIC owner's second freeze", service_freeze(NIC_NAME), Errno.Inval)?
+    print("[swap_probe] nic: serves on, refused a freeze\n")
+    Ok(0)
+
+# ============================================================================
+# The clients
+# ============================================================================
+
+# The mount, once it is served.
+fn await_mount(path: StrView) -> Result<(), Fault>
+    let clock: Instant = Instant.now()
+    while clock.elapsed().as_millis() < WAIT_MS
+        if read_file(path).is_ok()
+            return Ok(())
+        sleep_ms(POLL_MS)
+    fault<()>(path, "is not served")
+
+fn holder() -> Result<i32, Fault>
+    let path: StrView = "/srv/swap/count0"
+    await_mount(path)?
+    var file: Fd = done("open", fd_open(path, O_RDWR, 0))?
+    var tally = Tally.new()
+    while not path_exists(STOP)
+        tally.starts()
+        done("a write", file.write_str("+"))?
+        done("a seek", file.seek(0, SEEK_SET))?
+        var text: String = string_new()
+        done("a read", file.read_to_end(@&text))?
+        done("a seek", file.seek(0, SEEK_SET))?
+        tally.reads(text.as_view())?
+    done("close", file.close())?
+    tally.say("holder")
+    Ok(0)
+
+fn opener() -> Result<i32, Fault>
+    let path: StrView = "/srv/swap/count1"
+    await_mount(path)?
+    var tally = Tally.new()
+    while not path_exists(STOP)
+        tally.starts()
+        var file: Fd = done("open", fd_open(path, O_WRONLY, 0))?
+        done("a write", file.write_str("+"))?
+        done("close", file.close())?
+        let text: String = done("a read", read_file(path))?
+        tally.reads(text.as_view())?
+    tally.say("opener")
+    Ok(0)
+
+# What a client wrote, and the longest it waited for one turn.
+struct Tally
+    count: i64
+    began: Instant
+    longest_us: i64
+
+impl Tally
+    fn new() -> Tally
+        Tally { count: 0, began: Instant.now(), longest_us: 0 }
+
+    fn starts(self: @&Tally)
+        self.began = Instant.now()
+
+    # Its turn ends with `text` read: the count is its own, one more.
+    fn reads(self: @&Tally, text: StrView) -> Result<(), Fault>
+        self.count += 1
+        let us: i64 = self.began.elapsed().as_micros()
+        if us > self.longest_us
+            self.longest_us = us
+        if text.trim_end().parse_i64().unwrap_or(-1) != self.count
+            print("[swap_probe] wrote {self.count}, and read '{text.trim_end()}'\n")
+            return fault<()>("a count", "is not what was written")
+        Ok(())
+
+    fn say(self: @Tally, role: StrView)
+        print("[swap_probe] {role}: {self.count} writes, each counted once; ")
+        print("the longest turn took {self.longest_us} us\n")
+
+pub fn main(args: Span<StrView>) -> i32
+    stdout_line_buffered()
+    if args.len < 2
+        return EXIT_USAGE
+    let ended: Result<i32, Fault> = match args[1]
+        "first" => first()
+        "stranger" => stranger()
+        "second" => second()
+        "third" => third()
+        "fourth" => fourth()
+        "fifth" => fifth()
+        "sixth" => sixth()
+        "nic" => nic()
+        "holder" => holder()
+        "opener" => opener()
+        _ => return EXIT_USAGE
+    match ended
+        Ok(code) => code
+        Err(f) =>
+            print("[swap_probe] FAIL: {args[1]}: {f.what}: {f.why}\n")
+            EXIT_FAIL
