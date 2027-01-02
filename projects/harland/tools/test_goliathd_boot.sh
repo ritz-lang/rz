@@ -8,6 +8,7 @@
 #   - goliathd serves /var, and the kernel routes /var to it;
 #   - goliathd_check wrote, read, stat'ed, renamed, listed and removed a
 #     file and a directory there;
+#   - an O_APPEND fd on a file there starts at 0 and writes at the end;
 #   - 25 rounds of 16 new client processes each got every answer, though
 #     each makes its first call while goliathd waits on its disk;
 #   - diskperf ran every workload on /var, and its device lines are
@@ -162,6 +163,7 @@ has "[goliathd_check] /var is served" || fail "goliathd_check never saw /var ser
 has "[goliathd_check] write, read, stat, rename, mkdir, list, rmdir, unlink: ok" \
     || fail "the calls through the proxy did not all work"
 has "[goliathd_check] symlink, readlink, first_link: ok" || fail "goliathd_check's link calls on /var failed"
+has "[goliathd_check] append: ok" || fail "goliathd_check's O_APPEND fds on /var failed"
 has "[goliathd_check] chdir: ok" || fail "goliathd_check could not enter /var"
 has "[goliathd_check] 25 rounds of 16 clients: ok" || fail "a crowd of new clients did not all get their answers"
 for workload in seq-write seq-read; do

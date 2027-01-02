@@ -1,5 +1,6 @@
 # seek_test: no lseek offset stops the kernel, and none leaves an fd at a
-# position that a later call stops it with.
+# position that a later call stops it with. An O_APPEND fd starts at 0, and
+# its writes go to the end.
 #
 # Steps, on /tmp and, when the boot has a storage disk, on /var:
 #   1  a small file, opened to read and write
@@ -13,16 +14,21 @@
 #   7  a directory fd at the largest index getdents64 counts to, and at the
 #      largest position, still lists or ends
 #   8  a directory fd sent back to the start lists again
+#   9  an O_APPEND fd starts at 0 and reads the whole file
+#  10  its first write, with nothing read, lands at the end and leaves the
+#      fd there
 #
-# Each exit code names the step that failed: 10 + step for /tmp, 20 + step
+# Each exit code names the step that failed: 10 + step for /tmp, 30 + step
 # for /var. tools/test_tier1_boot.sh requires the PASS line to name /var.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, O_DIRECTORY, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_END, SEEK_SET, fd_open }
+import ritzlib.fd {
+    Fd, O_APPEND, O_DIRECTORY, O_RDONLY, O_RDWR, SEEK_CUR, SEEK_END, SEEK_SET, fd_open,
+}
 import ritzlib.fs { mkdir, read_file, unlink, write_file }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_getdents64 }
 
@@ -33,6 +39,8 @@ const NO_WHENCE: i32 = 5
 const DIR_MODE: i32 = 493           # 0755
 const EOVERFLOW: i32 = 75
 const TEXT: StrView = "seek"
+const MORE: StrView = "er"
+const TEXT_AND_MORE: StrView = "seeker"
 
 fn fail(step: i32, what: StrView) -> i32
     print("[seek_test] FAIL step {step}: {what}\n")
@@ -82,6 +90,29 @@ fn file_steps(f: @Fd) -> i32
     if f.write(span_from_strview(TEXT).to(1)).is_ok()
         return fail(5, "a byte ending at the largest position was taken")
     0
+
+# Whether an O_APPEND fd on `path`, which holds TEXT, starts at 0 and reads
+# all of it.
+fn append_reads_whole(path: StrView) -> bool
+    let f: Fd = match fd_open(path, O_RDWR | O_APPEND, 0)
+        Ok(fd) => fd
+        Err(_) => return false
+    var back: String = string_new()
+    lands(@f, 0, SEEK_CUR, 0) and f.read_to_end(@&back).is_ok() and back.eq(TEXT)
+
+# Whether the first call on an O_APPEND fd on `path`, which holds TEXT, can
+# be a write of MORE that lands after TEXT, with the fd then at the end.
+fn append_writes_at_end(path: StrView) -> bool
+    var f: Fd = match fd_open(path, O_RDWR | O_APPEND, 0)
+        Ok(fd) => fd
+        Err(_) => return false
+    if f.write_all(span_from_strview(MORE)).is_err()
+        return false
+    if not lands(@f, 0, SEEK_CUR, TEXT_AND_MORE.len) or f.close().is_err()
+        return false
+    match read_file(path)
+        Ok(back) => back.eq(TEXT_AND_MORE)
+        Err(_) => false
 
 # One getdents64 call on `d`: the bytes of its records, 0 at the end, or a
 # negative errno.
@@ -138,6 +169,10 @@ fn run_steps(dir: StrView) -> i32
         return fail(7, "getdents64 at a far position failed")
     if not lists_again(dir)
         return fail(8, "a directory fd does not list again from the start")
+    if not append_reads_whole(path)
+        return fail(9, "an O_APPEND fd does not read from the start")
+    if not append_writes_at_end(path)
+        return fail(10, "an O_APPEND fd's first write is not at the end, or left it elsewhere")
     if unlink(path).is_err()
         return fail(6, "unlink failed")
     0
@@ -157,6 +192,6 @@ pub fn main() -> i32
         return 0
     let stored: i32 = run_steps("/var/seek_test")
     if stored != 0
-        return 20 + stored
+        return 30 + stored
     print("[seek_test] PASS: /tmp and /var\n")
     0

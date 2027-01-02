@@ -6,9 +6,10 @@
 # It waits for goliathd to serve MOUNT (its /sys/storage/goliathd/mount
 # names it), then works the mount through the kernel's proxy: a file is
 # written, read back, stat'ed, renamed, listed and removed, a directory made
-# and removed, a link made, read and found by FirstLink, the mount made the
-# working directory. A crowd of client processes (goliathd_check --client
-# MOUNT NAME) follows, each making its first call while others wait for a sync.
+# and removed, a link made, read and found by FirstLink, a file appended to
+# through an fd that starts at 0, the mount made the working directory. A
+# crowd of client processes (goliathd_check --client MOUNT NAME) follows, each
+# making its first call while others wait for a sync.
 # Then it runs /bin/diskperf on MOUNT with the arguments given,
 # /bin/storeprobe, and /test/stdio_file_test on MOUNT, which hands a child
 # served files as its stdio, and prints their exits. A check that fails prints
@@ -16,6 +17,7 @@
 
 import ritzlib.command { Child, Command }
 import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_APPEND, O_RDWR, SEEK_CUR, fd_open }
 import ritzlib.fs {
     chdir, list_dir, mkdir, path_first_link, path_join, read_file, read_link, rename, rmdir, stat,
     symlink, sync, unlink, write_file,
@@ -24,7 +26,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_secs, sleep_ms }
@@ -131,6 +133,30 @@ fn links(mount: StrView) -> Result<(), CheckError>
     print("[goliathd_check] symlink, readlink, first_link: ok\n")
     Ok(())
 
+# An O_APPEND fd on a served file: it starts at 0 and reads the whole file,
+# and another's first write lands at the end and leaves that fd there.
+fn append(mount: StrView) -> Result<(), CheckError>
+    let file: String = path_join(mount, "goliathd_check.log")
+    step("write", write_file(file.as_view(), PAYLOAD))?
+    let reader: Fd = step("open to append", fd_open(file.as_view(), O_RDWR | O_APPEND, 0))?
+    if step("seek", reader.seek(0, SEEK_CUR))? != 0
+        return Err(CheckError.Wrong("the position of an O_APPEND open"))
+    var back: String = string_new()
+    step("read of an O_APPEND fd", reader.read_to_end(@&back))?
+    if not back.eq(PAYLOAD)
+        return Err(CheckError.Wrong("read of an O_APPEND fd"))
+    let writer: Fd = step("open to append", fd_open(file.as_view(), O_RDWR | O_APPEND, 0))?
+    step("append", writer.write_all(span_from_strview(PAYLOAD)))?
+    if step("seek", writer.seek(0, SEEK_CUR))? != 2 * PAYLOAD.len
+        return Err(CheckError.Wrong("the position after an append"))
+    back.push_str(PAYLOAD)
+    let whole: String = step("read", read_file(file.as_view()))?
+    if not whole.eq(back.as_view())
+        return Err(CheckError.Wrong("append"))
+    step("unlink of the appended file", unlink(file.as_view()))?
+    print("[goliathd_check] append: ok\n")
+    Ok(())
+
 # A served directory as the working directory: a name in it reaches a file
 # there.
 fn enter(mount: StrView) -> Result<(), CheckError>
@@ -230,6 +256,7 @@ fn run(args: Span<StrView>) -> Result<(), CheckError>
     print("[goliathd_check] {mount} is served\n")
     work(mount)?
     links(mount)?
+    append(mount)?
     enter(mount)?
     crowd(mount)?
     var perf: Command = Command.new(DISKPERF)

@@ -127,7 +127,8 @@ struct FsFile
     blob_id: BlobId         # The blob this fd refers to, held while it is open
     data_ptr: *u8           # The blob's bytes (the hold keeps them alive)
     size: u64               # File size
-    position: u64           # Current read/write position
+    position: u64           # Current read/write position, 0 at open; an O_APPEND
+                            # write goes to the end and leaves it there
     flags: i32              # Open flags
     wbuf: *u8               # Pending writes, flushed on close (null if none)
     wbuf_pos: u64           # The file offset of wbuf[0]
@@ -925,10 +926,6 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
         (*f).size = 0
         (*f).position = 0
 
-    # Handle O_APPEND - position at end (after O_TRUNC has emptied it)
-    if (flags & O_APPEND) != 0
-        (*f).position = (*f).size
-
     # Store path for write-back on close
     if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
         let copy: *u8 = kalloc(path.len as u64 + 1)
@@ -1019,18 +1016,8 @@ fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     var meta: NsStat = NsStat {
         is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1
     }
-    var position: u64 = 0
     let is_dir: bool = match opened
-        File(o) =>
-            if (flags & O_APPEND) != 0
-                position = match o.size()
-                    Ok(n) => n
-                    Err(e) =>
-                        kfree(copy)
-                        fs_unopen(p, fd)
-                        pool_fd_abandon(opened)
-                        return e as i64
-            false
+        File(_) => false
         Dir(_) =>
             meta = kfs_pool_stat(path).unwrap_or(meta)
             true
@@ -1040,7 +1027,7 @@ fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     (*f).blob_id = blob_id_zero()
     (*f).data_ptr = 0 as *u8
     (*f).size = 0
-    (*f).position = position
+    f.position = 0
     (*f).flags = flags
     (*f).wbuf = 0 as *u8
     (*f).wbuf_pos = 0
@@ -1058,48 +1045,41 @@ fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     fd as i64
 
 # open(2) of a path a service serves (fs/served_fs.ritz): an fd on the
-# service's handle, at the file's end for O_APPEND. Nothing is kept of the
-# path: every later call names the handle. Allocates nothing when the fd
-# table has a free fd, so an AP may make it then (fs_open_served_here). The fd or
-# an Errno as i64, sys_open's return.
+# service's handle. Nothing is kept of the path: every later call names the
+# handle. Allocates nothing when the fd table has a free fd, so an AP may
+# make it then (fs_open_served_here). The fd or an Errno as i64, sys_open's
+# return.
 fn fs_open_served(p: *FsProc, sp: @ServedPath, flags: i32, mode: u32) -> i64
     let file: ServedFile = match served_open(sp, flags, mode)
         Ok(o) => o
         Err(e) => return e as i64
-    var position: u64 = 0
-    if (flags & O_APPEND) != 0
-        match served_size(@file)
-            Ok(n) => position = n
-            Err(e) =>
-                let _ = served_close(@file)
-                return e as i64
-    match fs_served_row(p, file, flags, position)
+    match fs_served_row(p, file, flags)
         Ok(fd) => fd as i64
         Err(e) =>
             let _ = served_close(@file)
             e as i64
 
-# A new fd of p on the served file `file`, at `position`. With a free fd in
-# the table the row is added under `rows`, as fs_open_image's is. Without one
-# the table grows, which allocates: only an open on the BSP gets here then
+# A new fd of p on the served file `file`. With a free fd in the table the
+# row is added under `rows`, as fs_open_image's is. Without one the table
+# grows, which allocates: only an open on the BSP gets here then
 # (fs_open_served_here), where no link runs beside it.
-fn fs_served_row(p: *FsProc, file: ServedFile, flags: i32, position: u64) -> Result<i32, Errno>
+fn fs_served_row(p: *FsProc, file: ServedFile, flags: i32) -> Result<i32, Errno>
     if not p.fds.has_room()
-        return add_served_row(p, file, flags, position)
+        return add_served_row(p, file, flags)
     let g: SpinGuard = spin_lock(@p.rows)
-    let fd: Result<i32, Errno> = add_served_row(p, file, flags, position)
+    let fd: Result<i32, Errno> = add_served_row(p, file, flags)
     spin_unlock(@p.rows, g)
     fd
 
 # The row fs_served_row adds to `p`. It never waits.
-fn add_served_row(p: *FsProc, file: ServedFile, flags: i32, position: u64) -> Result<i32, Errno>
+fn add_served_row(p: *FsProc, file: ServedFile, flags: i32) -> Result<i32, Errno>
     let fd: i32 = fs_new_file(p)?
     let f: *FsFile = fs_file_row(p, fd)
     f.ns = 0 as *Namespace
     f.blob_id = blob_id_zero()
     f.data_ptr = 0 as *u8
     f.size = 0
-    f.position = position
+    f.position = 0
     f.flags = flags
     f.wbuf = 0 as *u8
     f.wbuf_pos = 0
@@ -2145,8 +2125,6 @@ fn fs_open_live(
     f.entries = DirSource.Held
     f.sync_mark = kfs_sync_mark()
     f.live = Some(open)
-    if (flags & O_APPEND) != 0
-        f.position = open.file.stamp().size
     Ok(fd)
 
 # Whether open `flags` give an fd that writes bytes: O_WRONLY or O_RDWR.

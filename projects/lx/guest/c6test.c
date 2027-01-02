@@ -4193,8 +4193,9 @@ static void test_read_position_writes(void) {
     sys1(SYS_close, fd);
 
     i64 app = sys3(SYS_open, path, 02 | O_APPEND_, 0);
-    sys3(SYS_lseek, app, 0, 0);
+    at = sys3(SYS_lseek, app, 0, 1);
     seen = ra_in_order(app, 0, 2, 'a');
+    check("position: an O_APPEND open starts at 0", at == 0 && seen == 2, at);
     r = sys3(SYS_write, app, "E", 1);
     at = sys3(SYS_lseek, app, 0, 1);
     sys4(SYS_pread64, app, page, 1, 8 * RA_PAGE);
