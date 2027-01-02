@@ -85,6 +85,7 @@ else
 fi
 
 . "$SCRIPT_DIR/accel.sh"
+. "$SCRIPT_DIR/esp_disk.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
@@ -140,6 +141,7 @@ RESULT=""
 boot() {
     local name="$1" dir log="$LOGS/$1.log" vars=() brc
     dir="$(esp "$2")"
+    esp_disk "$dir" ide-hd || return 1
     if [ -n "$VARS_SRC" ]; then
         cp "$VARS_SRC" "$WORK/vars-$name.fd"
         vars=(-drive "if=pflash,format=raw,file=$WORK/vars-$name.fd")
@@ -151,7 +153,7 @@ boot() {
         qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-        -drive "format=raw,file=fat:rw:$dir" \
+        "${ESP_DISK[@]}" \
         -device virtio-blk-pci,drive=initramfs \
         -drive "file=$WORK/initramfs-$name.qcow2,format=qcow2,if=none,id=initramfs" \
         -device virtio-blk-pci,drive=storage \

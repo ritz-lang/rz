@@ -90,6 +90,7 @@ import os
 import random
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -667,6 +668,27 @@ def _echo_pattern(line: bytes) -> re.Pattern | None:
 # prompt, a match that stopped short would leave the line end to open the
 # next command's output, and that command's echo would read as output.
 LOGGED_IN = re.compile(rb"login: session job (\d+) started\r?\n")
+
+
+# How long a QEMU that closed its serial port may take to be gone.
+QEMU_EXIT_S = 2
+
+
+def end_qemu(proc: subprocess.Popen) -> None:
+    """Stop QEMU at a session's end. One that had failed by itself gets a FAIL
+    line with its stderr: on the console its death looks like a guest that
+    hung up. SIGKILL is the sessions' own way to cut the power."""
+    try:
+        status = proc.wait(timeout=QEMU_EXIT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return
+    if status in (0, -signal.SIGKILL):
+        return
+    how = signal.Signals(-status).name if status < 0 else f"exit status {status}"
+    err = proc.stderr.read().decode(errors="replace").strip()
+    print(f"FAIL: QEMU itself stopped ({how}): {err or 'nothing on its stderr'}")
 
 
 class Console:
@@ -1687,9 +1709,7 @@ def main(argv: list[str]) -> int:
                       f"tail {tail[-200:].decode(errors='replace')!r}")
                 rc = 1
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        end_qemu(proc)
         srv.close()
         if host is not None:
             host.close()

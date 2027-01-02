@@ -201,9 +201,11 @@ def test_esp_disk_boots_a_directory_as_a_fat32_image(tmp_path):
     assert "FAIL: building the boot disk" in r.stderr
 
 
-def test_no_gate_boot_reads_its_initramfs_from_a_vvfat_esp():
+def test_boots_that_need_a_disk_image_esp_have_one():
     """OVMF reads a 364 MB TAR out of a `fat:` directory in 12-63 s, and out
-    of a FAT32 image on virtio-blk in 1-2 s."""
+    of a FAT32 image on virtio-blk in 1-2 s. And QEMU aborts when the loader
+    starts its full log over on a `fat:rw:` directory, which one ESP reaches
+    at about its 17th boot."""
     workflow = (REPO / ".github/workflows/main.yml").read_text()
     gate = {name: (REPO / name).read_text()
             for name in set(re.findall(r"projects/[\w./-]+\.sh", workflow))
@@ -212,3 +214,6 @@ def test_no_gate_boot_reads_its_initramfs_from_a_vvfat_esp():
     assert {"projects/harland/tools/test_esp_initramfs_boot.sh",
             "projects/indium/tools/test_prism_ping_boot.sh"} <= on_esp
     assert sorted(name for name in on_esp if "fat:rw" in gate[name]) == []
+    for script in ("test_g2_powercut_boot.sh", "test_intent_log_boot.sh"):
+        text = (REPO / "projects/harland/tools" / script).read_text()
+        assert "fat:" not in text and '"${ESP_DISK[@]}"' in text, script

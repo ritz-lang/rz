@@ -1,9 +1,12 @@
 # shellcheck shell=bash
 # esp_disk.sh: a boot volume directory as the FAT32 disk QEMU boots.
 #
-# Sourced by the boot scripts whose ESP holds harland/initramfs.tar. OVMF
-# reads a few hundred MB from this image on virtio-blk in a second or two;
-# from QEMU's `fat:` directory, or over IDE, it takes up to a minute.
+# Sourced by the boot scripts whose ESP holds harland/initramfs.tar, or that
+# boot one ESP many times. OVMF reads a few hundred MB from this image on
+# virtio-blk in a second or two; from QEMU's `fat:` directory, or over IDE, it
+# takes up to a minute. And a `fat:rw:` directory keeps the loader's
+# \harland-boot.log from boot to boot: some 17 boots in, the loader deletes
+# and recreates the full log, and QEMU aborts (block/vvfat.c, commit_one_file).
 
 ESP_IMAGE_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/../inventory" && pwd)/esp_image.py"
 
