@@ -19,7 +19,11 @@ import goliath.names { SipNames }
 import goliath.directory { ROOT_INO, lookup }
 import goliath.zil_block { log_head_key }
 import goliath.zil_record { LogOp, Made, Rooted, Named, Written, Dropped, Moved }
-import goliath.zil { IntentLog, LogReplay, LogError, log_run, log_apply, log_sync, log_commit, log_replay }
+import goliath.switch_point { switch_points_call }
+import goliath.zil {
+    IntentLog, LogReplay, LogError, log_run, log_apply, log_sync, log_commit, log_committed,
+    log_replay
+}
 import test.support.sim_device { SIM_UNLIMITED }
 import test.support.sim_labels { SimLabels }
 import test.support.file_volume { owner, at, bytes_of, same, orphaned }
@@ -553,4 +557,62 @@ fn test_zil_flushed_first_forgets_only_the_records_a_batch_held() -> i32
     log.flushed_first(later + 1)
     assert log.pending_records() == 0, "all of them"
     assert log.pending_bytes() == 0, "and their bytes"
+    0
+
+var g_points: i64 = 0
+
+fn count_point()
+    g_points += 1
+
+# A log on `g` with three creates of the open group buffered, points counted
+# from here on.
+[[test_helper]]
+fn three_buffered(g: @&Pool) -> IntentLog
+    var log: IntentLog = replayed(g, 0)
+    for ino in 2..5
+        ran(@&log, g, new_file(ino as u64, ino))
+    assert log.pending_records() == 3, "three records"
+    g_points = 0
+    switch_points_call(Some(count_point))
+    log
+
+[[test]]
+fn test_zil_a_commit_drops_its_records_with_a_switch_point_after_each() -> i32
+    var g: Pool = anchored(1)
+    var log: IntentLog = three_buffered(@&g)
+    let group: u64 = last_txg(@g) + 1
+    log_committed(@&log, @&g, group)
+    switch_points_call(None)
+    assert g_points == 3
+    assert log.pending_records() == 0, "dropped"
+    assert log.pending_bytes() == 0, "and not counted"
+    0
+
+[[test]]
+fn test_zil_a_commit_leaves_the_records_of_a_later_group_alone() -> i32
+    var g: Pool = anchored(1)
+    var log: IntentLog = three_buffered(@&g)
+    let bytes: i64 = log.pending_bytes()
+    let group: u64 = last_txg(@g)
+    log_committed(@&log, @&g, group)
+    switch_points_call(None)
+    assert g_points == 0, "nothing was dropped"
+    assert log.pending_records() == 3, "all kept"
+    assert log.pending_bytes() == bytes, "and still counted"
+    synced(@&log, @&g)
+    var back: Pool = crashed(g)
+    replayed(@&back, 3)
+    for ino in 2..5
+        assert has(@&back, ino as u64), "the bytes kept replay"
+    0
+
+[[test]]
+fn test_zil_a_durable_batch_is_dropped_with_a_switch_point_after_each() -> i32
+    var g: Pool = anchored(1)
+    var log: IntentLog = three_buffered(@&g)
+    log.flushed()
+    switch_points_call(None)
+    assert g_points == 3
+    assert log.pending_records() == 0, "dropped"
+    assert log.pending_bytes() == 0, "and not counted"
     0

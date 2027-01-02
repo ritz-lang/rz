@@ -562,9 +562,26 @@ The budget is not met everywhere, and these runs do not show what hardware
 would do. What stays over it is mostly interrupts and page faults, which this
 work did not cut. Of 99 samples taken inside an interrupt handler, 88 were in
 the `wrmsr` that sets the local APIC timer, a VM exit here. The page faults
-were not traced to a cause. Single stretches of several ms remain, mostly in
-Write (up to 5.8 ms in every one of the five boots), and no cause was shown
-for them either (#7737).
+were not traced to a cause.
+
+The stretches of several ms in Write were a pool's group commit, made by the
+write that fills the intent log to its 16 MiB limit. It zeroed and freed every
+record of the log in one piece (3-5 ms), and the tree nodes the group replaced
+in another (up to 1.6 ms). Each has a switch point after every record and every
+node now. On a host at a load average of 16-34, boots each way in turn, steal
+under 0.1% in the self-builds:
+
+| CPU 0 | before | after |
+|---|---|---|
+| `-j 16` self-build, five boots: stretches of 0.8 ms or more | 11 in each | 0 |
+| its longest Write since boot | 4.3-4.7 ms | 0.41-0.74 ms |
+| the build | 7.2-8.0 s | 7.1-7.7 s |
+| six `rz` jobs, first window, two boots: stretches of 3.2 ms or more | 27, 30 | 0, 0 |
+| its longest Write since boot | 5.4, 5.8 ms | 0.75, 0.78 ms |
+| the first job done after | 34.1, 34.4 s | 35.2, 36.2 s |
+
+Two boots do not say whether the six jobs end later. Unlink (call 272) still
+holds CPU 0 for 2.4 ms in that load, before and after; its cause is not known.
 
 ### 4.8 Threads: later, and ready for them
 
