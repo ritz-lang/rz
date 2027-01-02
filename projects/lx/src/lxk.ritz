@@ -4716,8 +4716,8 @@ fn ring_io(sqe: [u8]) -> i64
         if op == 26 or op == 23
             # A SEND's msg_flags are in the SQE's op-flags union; a WRITE has none.
             let msg_flags: u64 = if op == 26 then i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 else 0
-            return loop_send(stream, UserBuf.Flat(va, len), true, msg_flags, push_of(id, msg_flags))
-        return loop_recv(stream, UserBuf.Flat(va, len), true)
+            return loop_send(stream, UserBuf.Flat(va, len), PipeWait.Never, msg_flags, push_of(id, msg_flags))
+        return loop_recv(stream, UserBuf.Flat(va, len), PipeWait.Never)
     if op == RING_OP_ACCEPT
         return ring_accept(sqe)
     if op == 19
@@ -16365,7 +16365,7 @@ fn push_of(id: i64, flags: u64) -> Push
 
 # A send on a loopback stream. One whose writing end is shut down is
 # EPIPE, with SIGPIPE unless `flags` has MSG_NOSIGNAL.
-fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64, push: Push) -> i64
+fn loop_send(stream: LoopStream, src: UserBuf, wait: PipeWait, flags: u64, push: Push) -> i64
     match packet_fits(stream, src)
         Ok(_) => pass
         Err(e) => return e
@@ -16375,7 +16375,9 @@ fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64, push: P
     if n <= 0
         return n
     match stream.output
-        Some(pipe) => write_pipe_as(pipe, buf.to(n), if nowait then SPLICE_F_NONBLOCK else 0, push)
+        Some(pipe) =>
+            let wrote: i64 = write_pipe_as(pipe, buf.to(n), SPLICE_F_NONBLOCK, push)
+            if wrote == EAGAIN then wait.on(pipe) else wrote
         None =>
             if (flags & MSG_NOSIGNAL) == 0
                 apply_sig(g_cur, SIGPIPE_NUM)
@@ -16393,7 +16395,7 @@ fn packet_fits(stream: LoopStream, src: UserBuf) -> Result<(), i64>
         return Err(EMSGSIZE)
     Ok(())
 
-fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
+fn loop_recv(stream: LoopStream, dst: UserBuf, wait: PipeWait) -> i64
     let size: u64 = match user_len(dst)
         Ok(n) => n
         Err(e) => return e
@@ -16411,22 +16413,49 @@ fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
             let copied: i64 = scatter(dst, buf, n)
             if copied < 0 then copied else n
         End => 0
-        Block => pipe_block(pipe, if nowait then SPLICE_F_NONBLOCK else 0)
+        Block => wait.on(pipe)
         Bad | TooLong => EBADF
 
-# The pipes a unix socket's descriptor receives from and sends into; None for
-# an end that is shut down.
+# How long a socket call waits for its pipe.
+enum PipeWait
+    Never
+    Within(u64)             # ms, or WAIT_NO_LIMIT
+
+impl PipeWait
+    # That of a call on socket `id` with MSG flags `flags`: its descriptor's
+    # mode, and its SO_RCVTIMEO or SO_SNDTIMEO, `limit`.
+    fn of(id: i64, flags: u64, limit: u64) -> PipeWait
+        if g_socks.nonblock_of(id)
+            return PipeWait.Never
+        PipeWait.Within(limit).unless(flags & MSG_DONTWAIT)
+
+    # This one, or Never when the flag bits `dont` are set.
+    fn unless(self: PipeWait, dont: u64) -> PipeWait
+        if dont != 0 then PipeWait.Never else self
+
+    # Pipe `id` was not ready: EAGAIN, or the call runs again when it is.
+    fn on(self: PipeWait, id: i64) -> i64
+        match self
+            Never => EAGAIN
+            Within(limit) =>
+                g_awaits.add(WaitKey.Pipe(id))
+                wait_for_input(limit)
+
+# The pipes a unix socket's descriptor receives from and sends into, None for
+# an end that is shut down, and how long its calls wait for them.
 struct UnixEnds
     input: Option<i64>
     output: Option<i64>
-    nonblock: bool
+    receiving: PipeWait
+    sending: PipeWait
 
 # The ends of `fd` when it is one of a socketpair.
 fn pair_ends(fd: u64) -> Option<UnixEnds>
     let slot: i64 = fd_slot(fd)
     let out: i64 = g_fds.pipe_out(slot)?
     let input: i64 = g_fds.pipe_id(slot)
-    Some(UnixEnds { input: Some(input), output: Some(out), nonblock: pipe_nonblock(slot) })
+    let wait: PipeWait = if pipe_nonblock(slot) then PipeWait.Never else PipeWait.Within(WAIT_NO_LIMIT)
+    Some(UnixEnds { input: Some(input), output: Some(out), receiving: wait, sending: wait })
 
 # The ends of `fd` when it is one of a socketpair or a connected unix stream.
 fn unix_ends(fd: u64) -> Option<UnixEnds>
@@ -16437,7 +16466,10 @@ fn unix_ends(fd: u64) -> Option<UnixEnds>
     if not g_socks.is_unix(id)
         return None
     let stream: LoopStream = g_loopback[id].stream?
-    Some(UnixEnds { input: stream.input, output: stream.output, nonblock: g_socks.nonblock_of(id) })
+    Some(UnixEnds {
+        input: stream.input, output: stream.output,
+        receiving: PipeWait.of(id, 0, recv_limit(id)), sending: PipeWait.of(id, 0, send_limit(id)),
+    })
 
 # Send `src` into `ends`, with the descriptors the control messages at
 # `control` name. A send with no bytes on a stream sends nothing, them
@@ -16464,11 +16496,10 @@ fn unix_send(ends: UnixEnds, src: UserBuf, flags: u64, control: u64, controllen:
     let count: i64 = match lend_descriptors(control, controllen, @lent)
         Ok(c) => c
         Err(e) => return e
-    let nowait: bool = ends.nonblock or (flags & MSG_DONTWAIT) != 0
-    let wrote: i64 = write_pipe_bytes(pipe, buf.to(n), if nowait then SPLICE_F_NONBLOCK else 0)
+    let wrote: i64 = write_pipe_bytes(pipe, buf.to(n), SPLICE_F_NONBLOCK)
     if wrote <= 0
         return_lent(@lent, count)
-        return wrote
+        return if wrote == EAGAIN then ends.sending.unless(flags & MSG_DONTWAIT).on(pipe) else wrote
     let end: u64 = g_pipes[pipe].taken + (g_pipes[pipe].len as u64)
     for i in 0..count
         if not g_flights.send(pipe, end - (wrote as u64), end, lent[i])
@@ -16543,7 +16574,7 @@ fn unix_recvmsg(ends: UnixEnds, msg: @MsgHdr, msg_va: u64, flags: u64) -> i64
     let pipe: i64 = ends.input.unwrap_or(-1)
     let at: u64 = if pipe < 0 then 0 else g_pipes[pipe].taken
     let got: i64 = unix_receive(ends, dst, flags)
-    if got < 0 or g_yield
+    if got < 0 or call_waits()
         return got
     var done: Delivery = Delivery { used: 0, cut: false }
     if got > 0 and not peek
@@ -16571,7 +16602,6 @@ fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
     let all: [u8] = @data
     let buf: [u8] = all.to(if size > PIPE_BUF as u64 then PIPE_BUF else size as i64)
     let peek: bool = (flags & MSG_PEEK) != 0
-    let nowait: bool = ends.nonblock or (flags & MSG_DONTWAIT) != 0
     let at: u64 = g_pipes[pipe].taken
     let got: Xfer = if peek then g_pipes[pipe].peek(buf) else read_message(pipe, buf)
     match got
@@ -16584,7 +16614,7 @@ fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
                 close_received(pipe, at)
             copied
         End => 0
-        Block => pipe_block(pipe, if nowait then SPLICE_F_NONBLOCK else 0)
+        Block => ends.receiving.unless(flags & MSG_DONTWAIT).on(pipe)
         Bad | TooLong => EBADF
 
 fn deliver_descriptors(pipe: i64, at: u64, msg: @MsgHdr, cloexec: bool) -> Result<Delivery, i64>
@@ -16915,8 +16945,8 @@ fn netlink_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va
                 return EAGAIN
             wait_for_input(recv_limit(id))
 
-# Wait for input to arrive, at most `limit_ms` (WAIT_NO_LIMIT: forever),
-# across reruns of one call. EAGAIN once the limit has passed.
+# Wait for input to arrive, or room, at most `limit_ms` (WAIT_NO_LIMIT:
+# forever), across reruns of one call. EAGAIN once the limit has passed.
 fn wait_for_input(limit_ms: u64) -> i64
     if limit_ms == WAIT_NO_LIMIT
         g_yield = true
@@ -17470,8 +17500,8 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<InetAddr>, flags: u64) -> i64
         None => pass
     match g_loopback[id].stream
         Some(stream) =>
-            let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
-            return loop_send(stream, src, nowait, flags, push_of(id, flags))
+            let wait: PipeWait = PipeWait.of(id, flags, send_limit(id))
+            return loop_send(stream, src, wait, flags, push_of(id, flags))
         None => pass
     if g_socks.is_unix(id) and g_socks.is_datagram(id)
         return match dest
@@ -17754,7 +17784,7 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
         Some(e) => return e
         None => pass
     match g_loopback[id].stream
-        Some(stream) => return loop_recv(stream, dst, g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0)
+        Some(stream) => return loop_recv(stream, dst, PipeWait.of(id, msg_flags, recv_limit(id)))
         None => pass
     if local_datagrams(id)
         return dgram_recv(id, dst, msg_flags, from_va, from_len_va)
@@ -17900,7 +17930,7 @@ fn pair_recvfrom(ends: UnixEnds, dst: UserBuf, flags: u64, from_len_va: u64) -> 
     let pipe: i64 = ends.input.unwrap_or(-1)
     let at: u64 = if pipe < 0 then 0 else g_pipes[pipe].taken
     let got: i64 = unix_receive(ends, dst, flags)
-    if got < 0 or g_yield
+    if got < 0 or call_waits()
         return got
     if got > 0 and (flags & MSG_PEEK) == 0
         close_received(pipe, at)
@@ -17943,7 +17973,7 @@ fn linux_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64
         Err(e) => return e
     let name_len_va: u64 = if msg.name != 0 then msg_va + (MSG_NAMELEN as u64) else 0
     let got: i64 = sock_recv(id, UserBuf.Vec(msg.iov, msg.iovlen), flags, msg.name, name_len_va)
-    if got < 0 or g_yield
+    if got < 0 or call_waits()
         return got
     var zero: [8]u8 = [0; 8]
     let cleared: i64 = copy_to_user_at(msg_va + (MSG_CONTROLLEN as u64), @zero, 0, 8)
@@ -22947,10 +22977,11 @@ fn splice_in(
     let nowait: bool = (flags & SPLICE_F_NONBLOCK) != 0
     let got: i64 = match pair_ends(in_fd)
         Some(ends) =>
-            match read_bytes(ends.input.unwrap_or(-1), room)
+            let pipe: i64 = ends.input.unwrap_or(-1)
+            match read_bytes(pipe, room)
                 Moved(n) => n
                 End => 0
-                Block => tee_block(flags_for(flags, ends.nonblock))
+                Block => ends.receiving.unless(flags & SPLICE_F_NONBLOCK).on(pipe)
                 Bad | TooLong => EBADF
         None =>
             match sock_id(in_fd)
