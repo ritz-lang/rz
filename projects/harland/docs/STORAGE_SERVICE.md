@@ -577,15 +577,42 @@ is what `Spawn` needs anyway, and a binary built last year keeps working. The
 ring and the mapping are faster ways to the same handles, adopted by ritzlib
 one operation at a time.
 
+**The ring, as built** (`ritzlib/harland/own_ring.ritz`, `store_files.ritz`).
+After a process's eighth file call ritzlib asks for its exchange with
+`StoreRing`, and from then on makes `stat`, `read`, `write`, `fsync`, a whole
+file's read and write, and a directory's listing by requests of its own.
+`open`, `close` and `seek` are still system calls, for the fd is the kernel's.
+A process that makes a few calls never maps the ring, and one that limits its
+waits (`service_limit`) stops using it, since a limit is the kernel's to keep.
+ritzlib makes the system call whenever only the kernel can answer: a path with
+a link on it or outside the mount, an fd that is not lent, an exchange that is
+over. An error the service gives to a write or an fsync is passed on, never
+tried again.
+
+- **Two writers, one end.** The kernel still writes the same rings for the
+  calls that remain. They take turns, for a process has one thread: each reads
+  the shared indexes again before it writes, drops an answer nobody took, and
+  starts only with nothing outstanding (`StoreClient.rejoin`).
+- **Waiting is `StoreRingWait`, not `ShmWait`.** The process holds no handle on
+  its exchange, so it cannot pass it on, and a sleeper wakes for a service's
+  exit as a proxied call does.
+- **A poll only helps across CPUs.** A client whose home is the service's CPU
+  says so in its park word, and the service then does not poll for anyone for
+  the next 64 rounds it answers in (`goliathd/src/polling.ritz`).
+
 The fd table stays in the kernel. An fd on a pool file holds the service's
 handle id; `Spawn` copies it to a child and tells the service, and a process's
-exit closes its handles when the kernel retires its exchange. ritzlib asks
-once per fd for the handle behind it.
+exit closes its handles when the kernel retires its exchange. The kernel lends
+the handle behind an fd to the process, in a table of 128 on page 0 of the
+exchange (`LentFile`), so ritzlib asks for none.
 
 The file offset stays with the fd too, in the kernel's file entry that
 inheritors share, and every request carries its offset: the service keeps
-none. ritzlib keeps the position itself while the entry has one user. When
-a parent and a child share it, ritzlib reads through the proxy, which for
+none. While the entry has one user the position is in the lent table, where a
+system call and a request of the process's own move the same one. The process
+can write anything there, which only misplaces its own reads: the kernel
+bounds it before it adds to it. When a parent and a child share the entry,
+ritzlib reads through the proxy, which for
 cached data is one local call and asks nobody (5.5).
 
 ### 5.2 The exchange

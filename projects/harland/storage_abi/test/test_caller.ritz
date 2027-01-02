@@ -1,0 +1,276 @@
+# A process's own end of its exchange against a scripted service: batches,
+# answers out of order, a parked service, a restart, and answers a client
+# must not believe.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_of_bytes }
+import ritzlib.strview { StrView }
+import storage_abi.exchange { StoreReq, StoreDone, StatRecord, STORE_ARENA_SIZE, STORE_REGION_SIZE }
+import storage_abi.request { StoreKind, ReqArgs, NO_ARGS }
+import storage_abi.ring { StoreClient, StoreServer, Take, store_region }
+import storage_abi.client { Answered, Call }
+import ritzlib.harland.store_caller { Ask, Sleeper, StoreCaller, StoreError, STORE_BATCH_MAX }
+
+# What the service fills an answer with: another byte for each offset, so
+# one request's bytes are not taken for its neighbour's.
+fn fill_of(offset: u64) -> u8
+    (offset % 251) as u8 + 1
+
+# What the service does with what it finds when the client sleeps.
+enum Mood
+    Serves                        # answers each request in order
+    Reverses                      # answers the newest first
+    Restarts                      # exits without answering
+    Forges                        # answers a tag nobody sent
+    Repeats                       # answers the first tag twice
+    Overstates                    # says it read more than was asked
+
+# A service that runs inside the client's sleep.
+struct Fake
+    server: StoreServer
+    mood: Mood
+    notifies: i64
+    unsaid: i64                   # wakes by a client that had not said it is parked
+    sleeps: i64
+    beside: bool                  # it runs on the client's CPU, from its next sleep on
+    seats: i64                    # answers given while the client said so
+    served: i64
+    most: i64                     # the most requests found waiting at once
+
+# A request the service took, and its ring slot.
+struct Held
+    seq: u64
+    req: StoreReq
+
+fn taken(server: @&StoreServer) -> Option<Held>
+    match server.take()
+        Ok(t) =>
+            match t
+                Request(seq, req) => Some(Held { seq: seq, req: req })
+                Empty | Stalled => None
+        Err(_) => None
+
+impl Fake
+    fn reply(self: @&Fake, seq: u64, req: StoreReq, tag: u32)
+        let arena: Span<u8> = self.server.arena()
+        let from: i64 = req.data_off as i64
+        for i in from..from + req.data_len as i64
+            if req.kind != StoreKind.Write as u16
+                arena[i] = fill_of(req.offset)
+        let value: u64 = if self.mood == Mood.Overstates then req.data_len as u64 + 1 else req.data_len as u64
+        if self.server.client_beside()
+            self.seats += 1
+        let done = StoreDone { tag: tag, status: 0, value: value, aux: req.offset, _pad: 0 }
+        match self.server.answer(seq, done)
+            Ok(_) =>
+                self.served += 1
+            Err(_) => pass
+
+    fn serve(self: @&Fake)
+        var found: Vec<Held> = vec_new<Held>()
+        loop
+            match taken(@&self.server)
+                Some(r) => found.push(r)
+                None => break
+        let n: i64 = found.len()
+        if n > self.most
+            self.most = n
+        for k in 0..n
+            let h: Held = found[if self.mood == Mood.Reverses then n - 1 - k else k]
+            let tag: u32 = match self.mood
+                Forges => 0xDEAD_BEEF
+                Repeats => found[0].req.tag
+                Serves | Reverses | Restarts | Overstates => h.req.tag
+            self.reply(h.seq, h.req, tag)
+
+impl Sleeper for Fake
+    fn sleep(self: @&Fake, client: @StoreClient) -> Result<(), StoreError>
+        self.sleeps += 1
+        if self.mood == Mood.Restarts
+            return Err(StoreError.Restarted)
+        self.serve()
+        Ok(())
+
+    fn wake_and_sleep(self: @&Fake, client: @StoreClient) -> Result<(), StoreError>
+        self.notifies += 1
+        if not self.server.client_parked()
+            self.unsaid += 1
+        self.sleep(client)
+
+    fn is_beside(self: @Fake) -> bool
+        self.beside
+
+fn caller(mem: @Vec<u8>, mood: Mood) -> StoreCaller<Fake>
+    let base: u64 = mem.as_ptr() as u64
+    let fake = Fake {
+        server: StoreServer.new(store_region(base)), mood: mood, notifies: 0, unsaid: 0, sleeps: 0, beside: false,
+        seats: 0, served: 0, most: 0,
+    }
+    StoreCaller.new(StoreClient.new(store_region(base)), fake, 0)
+
+fn region_bytes() -> Vec<u8>
+    vec_zeroed<u8>(STORE_REGION_SIZE as i64)
+
+fn read_ask(offset: u64, into: Span<u8>) -> Ask
+    var args: ReqArgs = NO_ARGS
+    args.handle = 1
+    args.offset = offset
+    Ask {
+        call: Call { kind: StoreKind.Read, args: args, path: "", path2: "", data: into.len, put: span_empty<u8>() },
+        into: into,
+    }
+
+fn no_answer() -> Answered
+    Answered { status: -1, value: 0, aux: 0, data: NO_ARGS.data }
+
+[[test_helper]]
+fn fails_as(r: Result<Answered, StoreError>, want: StoreError)
+    match r
+        Ok(_) => assert false, "no answer to believe"
+        Err(why) => assert why == want, "the reason"
+
+[[test]]
+fn test_caller_copies_the_answer_out() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    var out: [5]u8 = [0; 5]
+    match c.ask(@read_ask(70, @out))
+        Ok(a) => assert a.status == 0 and a.value == 5 and a.aux == 70
+        Err(_) => assert false, "answered"
+    assert out[0] == fill_of(70) and out[4] == fill_of(70), "the whole answer"
+    assert c.sleeper().notifies == 0, "the service was awake"
+    0
+
+[[test]]
+fn test_caller_notifies_a_parked_service_once_a_batch() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    c.sleeper().server.park(true)
+    var a: [8]u8 = [0; 8]
+    var b: [8]u8 = [0; 8]
+    let asks: [2]Ask = [read_ask(1, @a), read_ask(2, @b)]
+    var answers: [2]Answered = [no_answer(); 2]
+    assert c.run(@asks, @answers).is_ok(), "both answered"
+    assert c.sleeper().notifies == 1, "one wake for the batch"
+    assert c.sleeper().most == 2, "both were there at once"
+    assert c.sleeper().sleeps == 1, "woken and slept on in one call"
+    assert c.sleeper().unsaid == 0, "the client said it is parked first"
+    assert not c.sleeper().server.client_parked(), "and is awake again"
+    0
+
+# The client may move to the service's CPU and off it again: what it says of
+# where it runs follows the last sleep's word.
+[[test]]
+fn test_caller_says_where_it_runs_as_each_sleep_finds_it() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    var out: [4]u8 = [0; 4]
+    assert c.ask(@read_ask(0, @out)).is_ok()
+    assert not c.sleeper().server.client_beside(), "elsewhere"
+    c.sleeper().beside = true
+    assert c.ask(@read_ask(0, @out)).is_ok()
+    assert c.sleeper().server.client_beside(), "moved beside the service"
+    assert c.ask(@read_ask(0, @out)).is_ok()
+    assert c.sleeper().seats == 1, "and says so with its next request"
+    c.sleeper().beside = false
+    assert c.ask(@read_ask(0, @out)).is_ok()
+    assert not c.sleeper().server.client_beside(), "moved away"
+    0
+
+[[test]]
+fn test_caller_matches_answers_that_come_out_of_order() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Reverses)
+    var bytes: [24]u8 = [0; 24]
+    let all: Span<u8> = @bytes
+    let asks: [3]Ask = [read_ask(10, all[0..8]), read_ask(20, all[8..16]), read_ask(30, all[16..24])]
+    var answers: [3]Answered = [no_answer(); 3]
+    assert c.run(@asks, @answers).is_ok(), "all answered"
+    assert answers[0].aux == 10 and answers[1].aux == 20 and answers[2].aux == 30
+    assert all[0] == fill_of(10) and all[8] == fill_of(20) and all[16] == fill_of(30)
+    0
+
+[[test]]
+fn test_caller_runs_more_requests_than_the_ring_holds() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Reverses)
+    var bytes: Vec<u8> = vec_zeroed<u8>(300)
+    let all: Span<u8> = @bytes
+    var asks: Vec<Ask> = vec_new<Ask>()
+    var answers: Vec<Answered> = vec_new<Answered>()
+    for i in 0..300
+        asks.push(read_ask(i as u64, all[i..i + 1]))
+        answers.push(no_answer())
+    assert c.run(@asks, @answers).is_ok(), "every one answered"
+    for i in 0..300
+        assert answers[i].aux == i as u64, "its own answer"
+        assert all[i] == fill_of(i as u64), "its own bytes"
+    assert c.sleeper().most == STORE_BATCH_MAX, "no batch is larger"
+    0
+
+[[test]]
+fn test_caller_splits_a_batch_the_arena_cannot_hold() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    let half: i64 = STORE_ARENA_SIZE as i64 / 2
+    var bytes: Vec<u8> = vec_zeroed<u8>(3 * half)
+    let all: Span<u8> = @bytes
+    let asks: [3]Ask = [
+        read_ask(0, all[0..half]), read_ask(1, all[half..2 * half]), read_ask(2, all[2 * half..3 * half])
+    ]
+    var answers: [3]Answered = [no_answer(); 3]
+    assert c.run(@asks, @answers).is_ok(), "all answered"
+    assert c.sleeper().most == 2, "two fill the arena"
+    assert all[0] == fill_of(0) and all[half] == fill_of(1) and all[3 * half - 1] == fill_of(2), "the last one's bytes too"
+    0
+
+[[test]]
+fn test_caller_refuses_one_request_past_the_arena_and_goes_on() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    var big: Vec<u8> = vec_zeroed<u8>(STORE_ARENA_SIZE as i64 + 1)
+    fails_as(c.ask(@read_ask(0, @big)), StoreError.TooBig)
+    assert c.sleeper().served == 0, "nothing was sent"
+    var out: [1]u8 = [0]
+    assert c.ask(@read_ask(0, @out)).is_ok(), "the exchange is whole"
+    0
+
+[[test]]
+fn test_caller_says_restarted_once_then_gone() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Restarts)
+    var out: [1]u8 = [0]
+    fails_as(c.ask(@read_ask(0, @out)), StoreError.Restarted)
+    assert c.is_over(), "a new exchange is needed"
+    fails_as(c.ask(@read_ask(0, @out)), StoreError.Gone)
+    assert c.sleeper().sleeps == 1, "the second asked nobody"
+    0
+
+[[test]]
+fn test_caller_believes_no_forged_answer() -> i32
+    let moods: [3]Mood = [Mood.Forges, Mood.Repeats, Mood.Overstates]
+    for i in 0..3
+        let mem: Vec<u8> = region_bytes()
+        var c: StoreCaller<Fake> = caller(@mem, moods[i])
+        var bytes: [2]u8 = [0; 2]
+        let all: Span<u8> = @bytes
+        let asks: [2]Ask = [read_ask(0, all[0..1]), read_ask(1, all[1..2])]
+        var answers: [2]Answered = [no_answer(); 2]
+        match c.run(@asks, @answers)
+            Ok(_) => assert false, "a forged answer"
+            Err(why) => assert why == StoreError.Broken, "the exchange is broken"
+        assert c.is_over(), "and over"
+    0
+
+[[test]]
+fn test_caller_copies_a_record_whole() -> i32
+    let mem: Vec<u8> = region_bytes()
+    var c: StoreCaller<Fake> = caller(@mem, Mood.Serves)
+    var rec: StatRecord = StatRecord { ino: 0, size: 0, mtime_ns: 0, mode: 0, links: 0, kind: 0, _pad: [0; 7] }
+    let into: Span<u8> = span_of_bytes<StatRecord>(@&rec)
+    let call = Call { kind: StoreKind.Stat, args: NO_ARGS, path: "/var/x", path2: "", data: into.len, put: span_empty<u8>() }
+    assert c.ask(@Ask { call: call, into: into }).is_ok(), "answered"
+    assert rec.kind == fill_of(0) and rec.ino != 0, "first field to last"
+    0

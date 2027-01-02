@@ -97,6 +97,7 @@ DISPATCHED = {
     "TtyAttach", "TtyHold",
     "WaitNohang", "WaitAny", "GroupKill", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod", "Unlinkat", "Symlinkat", "Fcntl", "WriteNow", "ReadNow", "FileStart", "FirstLink",
+    "StoreRing", "StoreRingWait",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "PcmOpen", "PcmWrite", "PcmStatus", "PcmClose", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow", "WifiServe", "WifiAttach", "RadioCheck",
     "ServiceServe", "ServiceHandover", "ServiceConnect", "ServiceNarrow",
@@ -190,7 +191,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 192, len(abi)
+    assert len(abi) == 194, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8
@@ -431,6 +432,7 @@ SYS_LOCAL_ALLOWLIST = {
     "Exit", "Spawn", "SpawnArgs", "SpawnBg", "SpawnIo", "SpawnStart",
     "Wait", "WaitNohang", "WaitAny", "Kill",
     "ChannelCreate", "IpcSend", "IpcRecv", "ShmCreate", "ShmMap",
+    "StoreRing", "StoreRingWait",
 }
 
 

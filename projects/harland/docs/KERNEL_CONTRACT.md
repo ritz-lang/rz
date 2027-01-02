@@ -1047,6 +1047,21 @@ learns nothing about who serves.
   the services that serve mounts. Each request, and each wait for a server,
   then ends TimedOut once the limit passes. At most a day (Inval). A child
   starts with no limit.
+- **`StoreRing`** (0x126, no arguments) maps the caller's exchange with the
+  service that serves its files into the caller and returns its address, with
+  bit 0 set when both have one home CPU. The process may then write the
+  requests itself (docs/STORAGE_SERVICE.md 5.1). It needs no capability: the
+  exchange's authority page already says what the caller may ask, and its
+  grant word says from here on that the caller writes the ring. NoEnt before
+  the caller's first call on a served path and once the service has exited;
+  NoMem when it can't be mapped. A second call returns the same address. The
+  pages stay mapped after the service exits, until the next `StoreRing` or the
+  caller's exit.
+- **`StoreRingWait`** (0x127: ring, flags) wakes the service (1), sleeps until
+  an answer may be there (2), or both, for the ring at the address `StoreRing`
+  gave. Restarted when that ring's service has exited, TimedOut at the
+  caller's `ServiceLimit`, Io when the service let the exchange go, Inval for
+  any other flag.
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
   attach, so a server that waits for something else loses no client.
 
