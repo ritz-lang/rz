@@ -1299,12 +1299,14 @@ tlb_owner_unmap() {
 # Reads of an open file and its Close forward nothing, and the close's
 # hold is released by the next forwarded call: "[smp-user] fs OK: cpu K
 # lstat forwarded 0, read forwarded 0, close forwarded 0". Of a file in the
-# storage pool only the first Lstat of each path forwards, and the one Read
-# and one Fstat after another process wrote to it: "[smp-user] pool fs OK: cpu K
-# lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5,
-# close forwarded 0, first_link forwarded 4 of 10": each missing name's first
-# FirstLink, and the one after another CPU made a link there. Locking a home zeroes the copy an open fd holds of a
-# file in it: "[smp-user] home lock OK: an open file's copy wiped". A
+# storage pool only the first Lstat of each path forwards, and the one Read,
+# one Fstat and one Open after another process wrote to it: "[smp-user] pool
+# fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded
+# 1 of 5, close forwarded 0, first_link forwarded 4 of 10, open forwarded 2
+# of 7". The other Open is the file's first; the FirstLinks are each missing
+# name's first, and the one after another CPU made a link there. Locking a
+# home zeroes the copy an open fd shares of a file in it: "[smp-user] home
+# lock OK: an open file's copy wiped". A
 # homes lock owed where nothing may sleep (a tied group's end on the exit
 # path) locks nothing at once and is made at the pool's thread's turn:
 # "[smp-user] owed home lock OK: made at the pool's thread's turn".
@@ -1382,7 +1384,7 @@ smp_user() {
         echo "FAIL ($1): no fs verdict for cpu $last (got: ${fs:-none})"
         return 1
     fi
-    if ! grep -aqF "[smp-user] pool fs OK: cpu $last lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10" "$WORK/$1.log"; then
+    if ! grep -aqF "[smp-user] pool fs OK: cpu $last lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5, close forwarded 0, first_link forwarded 4 of 10, open forwarded 2 of 7" "$WORK/$1.log"; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no pool fs verdict for cpu $last"
         return 1

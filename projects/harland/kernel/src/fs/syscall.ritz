@@ -31,10 +31,12 @@ import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
 import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat, kfs_has_storage, MKDIR_MODE }
-import fs.parked { ParkedHolds, ParkedPool }
+import fs.kfs { OpenAsk, OpenPath, PoolFile, kfs_held_let_go, kfs_resolve_open }
+import fs.held_file { HeldFile }
+import fs.parked { ParkedHolds }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
-    PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd_abandon, pool_fd_release
+    PoolFd, PoolOpen, PoolList, PoolWrite, pool_fd_open, pool_fd_abandon, pool_fd_on, pool_fd_wants
 }
 import fs.file_op {
     FILE_OP_BYTES, FileOp, FileOpKind, file_op_add, file_op_give_back, file_op_hold,
@@ -543,7 +545,7 @@ pub fn fs_process_end() -> i32
     if not p.holders.let_go()
         fs_set_current(p.parent)
         return 0
-    let _ = p.parked.settle(pool_fd_release, live_let_go)
+    let _ = p.parked.settle(live_let_go)
     var closed: i32 = 0
     for fd in 0..p.fds.cap()
         if fs_is_pipe(p, fd)
@@ -785,9 +787,17 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i64
-    let path: StrView = match open_target(named, flags, buf)
-        Ok(target) => target
+    let target: OpenPath = match open_target(named, flags, buf)
+        Ok(found) => found
         Err(e) => return e as i64
+    let path: StrView = target.path
+    match target.file
+        Some(file) =>
+            fwd_open_branch_current(OpenBranch.Pool)
+            return match open_pool_row(p, path, flags, PoolFd.File(pool_fd_on(file)), file_meta())
+                Ok(fd) => fd as i64
+                Err(e) => e as i64
+        None => pass
     match cap_ns_view(p.pid as u32, path, open_rights(flags))
         Reached => pass
         Passage =>
@@ -992,57 +1002,106 @@ fn add_image_row(p: *FsProc, file: @StoredFile, flags: i32) -> Option<i32>
     f.pool = PoolFd.NotPool
     Some(fd)
 
-# open(2) of a path in the pool (fs/pool_fd.ritz): an fd on a handle of the
-# file or directory, nothing of it in RAM. The fd keeps its own copy of
-# `path`: what its close publishes a shadow through, and openat's base for
-# a directory. The fd or an Errno as i64, sys_open's return.
+# open(2) of a path in the pool whose walk took no file (fs/pool_fd.ritz): a
+# directory, a create, a truncating open, or nothing there. The fd or an
+# Errno as i64, sys_open's return.
 fn fs_open_pool(p: *FsProc, path: StrView, flags: i32, mode: u32) -> i64
     let opened: PoolFd = match pool_fd_open(path, flags, mode)
         Ok(o) => o
         Err(e) => return e as i64
-    let copy: *u8 = kalloc(path.len as u64 + 1)
-    if copy == null
-        pool_fd_abandon(opened)
-        return Errno.NoMem as i64
-    let name: Span<u8> = span_from_ptr<u8>(copy, path.len + 1)
-    name.to(path.len).copy_from(span_from_strview(path))
-    name[path.len] = 0
+    let meta: NsStat = match opened
+        File(_) => file_meta()
+        Dir(_) => kfs_pool_stat(path).unwrap_or(file_meta())
+        NotPool => unreachable("pool_fd_open opens a file or a directory")
+    match open_pool_row(p, path, flags, opened, meta)
+        Ok(fd) => fd as i64
+        Err(e) => e as i64
+
+# The open's stat of a pool file, which every later stat asks the file for.
+fn file_meta() -> NsStat
+    NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1 }
+
+# A new fd of `p` on `opened`, at `path` in the pool; the file is let go when
+# there is none to give. The fd keeps its own copy of the path: what its
+# close publishes a shadow through, and openat's base for a directory.
+fn open_pool_row(
+    p: *FsProc, path: StrView, flags: i32, opened: PoolFd, meta: NsStat
+) -> Result<i32, Errno>
+    let copy: StrView = match path_copy(path)
+        Some(made) => made
+        None =>
+            pool_fd_abandon(opened)
+            return Err(Errno.NoMem)
     let fd: i32 = match fs_new_file(p)
         Ok(n) => n
         Err(e) =>
-            kfree(copy)
+            kfree(copy.ptr)
             pool_fd_abandon(opened)
-            return e as i64
-    var meta: NsStat = NsStat {
-        is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1
-    }
-    let is_dir: bool = match opened
-        File(_) => false
-        Dir(_) =>
-            meta = kfs_pool_stat(path).unwrap_or(meta)
-            true
-        NotPool => unreachable("pool_fd_open opens a file or a directory")
-    let f: *FsFile = fs_file(p, fd)
-    (*f).ns = 0 as *Namespace
-    (*f).blob_id = blob_id_zero()
-    (*f).data_ptr = 0 as *u8
-    (*f).size = 0
+            return Err(e)
+    set_pool_row(fs_file(p, fd), copy, flags, opened, meta)
+    Ok(fd)
+
+# A copy of `path` on the kernel heap, a NUL after it: the caller's to kfree.
+# None without room.
+fn path_copy(path: StrView) -> Option<StrView>
+    let copy: *u8 = kalloc(path.len as u64 + 1)
+    if copy == null
+        return None
+    let name: Span<u8> = span_from_ptr<u8>(copy, path.len + 1)
+    name.to(path.len).copy_from(span_from_strview(path))
+    name[path.len] = 0
+    Some(name.to(path.len).as_strview())
+
+# Make `f`, a new fd's row, one on `opened`. `path`, which path_copy made, is
+# the row's from here.
+fn set_pool_row(f: @&FsFile, path: StrView, flags: i32, opened: PoolFd, meta: NsStat)
+    f.ns = null
+    f.blob_id = blob_id_zero()
+    f.data_ptr = null
+    f.size = 0
     f.position = 0
-    (*f).flags = flags
-    (*f).wbuf = 0 as *u8
-    (*f).wbuf_pos = 0
-    (*f).wbuf_size = 0
-    (*f).wbuf_cap = 0
-    (*f).path = copy
-    (*f).path_len = path.len as u64
-    (*f).meta = meta
-    (*f).create = WriteMode.Keep
-    (*f).dir = is_dir
-    (*f).sys = false
-    (*f).entries = DirSource.Held
-    (*f).sync_mark = kfs_sync_mark()
-    (*f).pool = opened
-    fd as i64
+    f.flags = flags
+    f.wbuf = null
+    f.wbuf_pos = 0
+    f.wbuf_size = 0
+    f.wbuf_cap = 0
+    f.path = path.ptr
+    f.path_len = path.len as u64
+    f.meta = meta
+    f.create = WriteMode.Keep
+    f.dir = meta.is_dir
+    f.sys = false
+    f.entries = DirSource.Held
+    f.sync_mark = kfs_sync_mark()
+    f.pool = opened
+
+# open(2) on any CPU of the pool file at `path` whose copy `held` is
+# (kfs_pool_share), with `flags` that fs_open_only_reads: an fd of the
+# current process, or None when its table must grow, which the BSP does. The
+# copy is the fd's, or let go.
+pub fn fs_open_shared(path: StrView, held: HeldFile, flags: i32) -> Option<i32>
+    let fd: Option<i32> = shared_row(fs_current_proc(), path, held, flags)
+    if fd.is_none()
+        kfs_held_let_go(@held)
+    fd
+
+fn shared_row(p: *FsProc, path: StrView, held: HeldFile, flags: i32) -> Option<i32>
+    if p == null
+        return None
+    let copy: StrView = path_copy(path)?
+    let g: SpinGuard = spin_lock(@p.rows)
+    var fd: Option<i32> = None
+    if p.fds.has_room()
+        fd = fs_new_file(p).ok()
+    match fd
+        Some(n) =>
+            let opened: PoolFd = PoolFd.File(pool_fd_on(PoolFile.Shared(held)))
+            set_pool_row(fs_file_row(p, n), copy, flags, opened, file_meta())
+        None => pass
+    spin_unlock(@p.rows, g)
+    if fd.is_none()
+        kfree(copy.ptr)
+    fd
 
 # open(2) of a path a service serves (fs/served_fs.ritz): an fd on the
 # service's handle. Nothing is kept of the path: every later call names the
@@ -1204,20 +1263,29 @@ pub fn fs_dir_abs_path(fd: i32) -> Option<StrView>
 # open that name itself: O_NOFOLLOW, which refuses a link there with Loop, or
 # NotDir under O_DIRECTORY, and O_CREAT | O_EXCL, whose name must be new (a
 # link there is Exist).
-fn open_target(named: StrView, flags: i32, buf: [u8]) -> Result<StrView, Errno>
+# A pool file there that the open may have comes with it.
+fn open_target(named: StrView, flags: i32, buf: [u8]) -> Result<OpenPath, Errno>
+    let ask = OpenAsk { want: pool_fd_wants(flags), flags: flags, may: may_open_pool_file }
     match link_rule(flags)
-        FollowAll => kfs_resolve(named, Follow.Last, buf)
-        Parents => kfs_resolve(named, Follow.Parents, buf)
+        FollowAll => kfs_resolve_open(named, Follow.Last, ask, buf)
+        Parents => kfs_resolve_open(named, Follow.Parents, ask, buf)
         RefuseLast => refusing_link(named, Errno.Loop, buf)
         RefuseLastDir => refusing_link(named, Errno.NotDir, buf)
 
+# Whether the current process may open the pool file at `path` with `flags`.
+fn may_open_pool_file(path: StrView, flags: i32) -> bool
+    if open_writes(flags) and kfs_is_read_only(path)
+        return false
+    let p: *FsProc = fs_current_proc()
+    cap_ns_view(p.pid as u32, path, open_rights(flags)) == NsView.Reached
+
 # `named` with the links before its last name followed, into `buf`; Err(why)
 # when a link is at the end.
-fn refusing_link(named: StrView, why: Errno, buf: [u8]) -> Result<StrView, Errno>
+fn refusing_link(named: StrView, why: Errno, buf: [u8]) -> Result<OpenPath, Errno>
     let path: StrView = kfs_resolve(named, Follow.Parents, buf)?
     if is_link_at(path)
         return Err(why)
-    Ok(path)
+    Ok(OpenPath { path: path, file: None })
 
 # Whether a symbolic link is at `path` (absolute): false when nothing is.
 fn is_link_at(path: StrView) -> bool
@@ -1407,7 +1475,7 @@ pub fn sys_close_parked(fd: i32) -> i64
     match f.pool
         File(o) =>
             if p.fds.refs(fd) == 1
-                park_pool_fd(p, f, o)
+                let_go_shared(f, @o)
         Dir(_) => pass
         NotPool => pass
     match f.live
@@ -1429,13 +1497,13 @@ pub fn sys_close_parked(fd: i32) -> i64
         Ok(_) => 0
         Err(e) => e as i64
 
-# Park what `f`, the last fd on the pool file `o`, held.
-fn park_pool_fd(p: *FsProc, f: *FsFile, o: PoolOpen)
-    let file: ParkedPool = match o.parts(f.path)
-        Some(parts) => parts
-        None => unreachable("fs_close_is_local found a held copy")
-    if not p.parked.park_pool(file)
-        unreachable("fs_close_is_local found room to park")
+# Let go of what `f`, the last fd on the pool file `o`, had: a shared copy and
+# its own path, which any CPU may.
+fn let_go_shared(f: *FsFile, o: @PoolOpen)
+    match o.shared()
+        Some(copy) => kfs_held_let_go(@copy)
+        None => unreachable("fs_close_is_local found a shared copy")
+    kfree(f.path)
     f.path = null
     f.path_len = 0
     f.pool = PoolFd.NotPool
@@ -1447,7 +1515,7 @@ pub fn fs_settle_parked() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return 0
-    p.parked.settle(pool_fd_release, live_let_go)
+    p.parked.settle(live_let_go)
 
 # Who closes an fd: the process's close(2), or its exit (fs_process_end).
 # Only the first commits an O_TRUNC fd that wrote nothing.
@@ -3082,7 +3150,7 @@ fn file_class(f: @FsFile) -> FdClass
 
 # Whether closing `fd` touches nothing another CPU owns, so an AP may
 # serve it: a pipe or pty end, a runtime-tree file with nothing to publish
-# or free, or a pool file its fd holds a copy of, whose hold can be parked.
+# or free, or a pool file whose copy its fd shares.
 # A writable fd commits at its close, a /sys fd frees its snapshot, a directory fd its
 # path copy and a shared file its SharedFile, so those stay on the BSP.
 pub fn fs_close_is_local(fd: i32) -> bool
@@ -3096,7 +3164,7 @@ pub fn fs_close_is_local(fd: i32) -> bool
         return true
     match f.pool
         NotPool => pass
-        File(o) => return o.parts(f.path).is_some() and p.parked.has_room()
+        File(o) => return o.shared().is_some()
         Dir(_) => return false
     if f.live.is_some()
         return not writes_bytes(f.flags) and p.parked.has_room()

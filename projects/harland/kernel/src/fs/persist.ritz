@@ -78,7 +78,7 @@ import goliath.error { ErrorCode }
 import goliath.names { NameError }
 import goliath.volume {
     Carried, VolumeError, VolumeStat, VolumeEntry, VolumeLink, FileHandle, DirHandle, EntriesPage,
-    DamagedPath, LostNames, NameLimits, SyncBatch, SyncStart, MODE_DIR
+    DamagedPath, LostNames, NameLimits, SyncBatch, SyncStart, Walked, MODE_DIR
 }
 import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.format { NODE_SIZE }
@@ -422,6 +422,60 @@ pub struct FileCommit
 # reports success first; a handle opened after it hears only of later ones.
 pub struct SyncMark
     seen: u64
+
+# A file, directory or link a look found.
+pub struct LookedFile
+    dataset: u64
+    st: VolumeStat
+    sealed: bool                # in a dataset under a key of its own: a home's
+
+# What a look is to take of a regular file, decided where it finds it.
+pub enum Take
+    Nothing
+    Handle
+    Copy([u8])                  # a handle, and the whole file into these bytes
+
+# Who decides, under the save gate: it must not call the pool.
+pub trait Taker
+    fn take(self: @&Self, file: @LookedFile) -> Take
+
+# What a look took.
+pub enum Taken
+    Nothing
+    Handle(FileHandle)          # the file, a copy asked for or not, did not read whole
+    Copied(FileHandle)
+
+# What one look at a path found (look).
+pub enum Looked
+    Link(VolumeLink)            # a link on the way, its end counted in the path looked at
+    Found(LookedFile, Taken)
+    Unread                      # a name is there, and its inode does not read
+    Missing
+    UnderFile                   # a name before the last is no directory
+
+# What `path` leads to, and what `taker` wants of it, in one walk under one
+# hold of the gate. Every name but the last is followed through a link, the
+# last one when `follow_last`. A handle taken is the caller's to close.
+pub fn look<T: Taker>(
+    p: @&Persist, path: StrView, follow_last: bool, taker: @&T
+) -> Result<Looked, Errno>
+    p.enter_look_at(path)?
+    defer p.gate.leave()
+    let vol: *KernelVolume = p.volume()?
+    let at: Place = p.aim_look(vol, path)?
+    match checked<Walked>(vol.v.walk(at.path, follow_last))?
+        Link(link) =>
+            let above: i64 = if at.path.eq("/") then 0 else path.len() - at.path.len()
+            Ok(Looked.Link(VolumeLink { end: link.end + above, target: link.target }))
+        Found(st) =>
+            let file = LookedFile { dataset: vol.v.dataset(), st: st, sealed: vol.v.has_key() }
+            let taken: Taken = match st.kind
+                File => p.taken(vol, @st, taker.take(@file))?
+                Directory | Symlink => Taken.Nothing
+            Ok(Looked.Found(file, taken))
+        Unread => Ok(Looked.Unread)
+        Missing => Ok(Looked.Missing)
+        UnderFile => Ok(Looked.UnderFile)
 
 # How a sync's device flush treats the gate its caller holds.
 enum FlushAs
@@ -944,8 +998,8 @@ impl Persist
             self.gate.enter()?
         Ok(())
 
-    # enter_look for a call that looks at `path`: open, stat, read_link,
-    # first_link, open_dir, entries and home_newest_ns. One whose path leads
+    # enter_look for a call that looks at `path`: look, open, stat, read_link,
+    # open_dir, entries and home_newest_ns. One whose path leads
     # into a dataset the volume does not hold ready also waits for the flush:
     # the first hold of a home reads its tree, that of a system dataset
     # replays its log and commits (goliath Volume.open_dataset), and a locked
@@ -1802,6 +1856,21 @@ impl Persist
         self.tell(PoolChange.Name(path))
         changed<()>(self, writable.v.write(at.path, empty[0..0], Some(mode), true, self.now()))
 
+    # Take `what` of the file `st` is of, which the walk of `vol` just found.
+    fn taken(
+        self: @&Persist, vol: *KernelVolume, st: @VolumeStat, what: Take
+    ) -> Result<Taken, Errno>
+        let out: [u8] = match what
+            Nothing => return Ok(Taken.Nothing)
+            Handle => return Ok(Taken.Handle(checked<FileHandle>(vol.v.open_found(st))?))
+            Copy(room) => room
+        let h: FileHandle = checked<FileHandle>(vol.v.open_found(st))?
+        match vol.v.read_at(@h, 0, out)
+            Ok(n) => Ok(if n == out.len then Taken.Copied(h) else Taken.Handle(h))
+            Err(why) =>
+                let _ = self.refused(@h, why)
+                Ok(Taken.Handle(h))
+
     # A handle on the regular file at `path`: IsDir for a directory, Inval
     # for a link (the caller resolves links first).
     pub fn open(self: @&Persist, path: StrView) -> Result<FileHandle, Errno>
@@ -2053,20 +2122,6 @@ impl Persist
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
         checked<SecretBytes>(vol.v.read_link(at.path))
-
-    # The first link on `path`: every name but the last, and the last when
-    # `follow_last`. None when there is none or the walk leaves the tree.
-    pub fn first_link(self: @&Persist, path: StrView, follow_last: bool) -> Result<Option<VolumeLink>, Errno>
-        self.enter_look_at(path)?
-        defer self.gate.leave()
-        let vol: *KernelVolume = self.volume()?
-        let at: Place = self.aim_look(vol, path)?
-        let found = checked<Option<VolumeLink>>(vol.v.first_link(at.path, follow_last))?
-        # Its end is counted in the path the caller gave
-        let above: i64 = if at.path.eq("/") then 0 else path.len() - at.path.len()
-        match found
-            Some(link) => Ok(Some(VolumeLink { end: link.end + above, target: link.target }))
-            None => Ok(None)
 
     # The directory at `path`, to list a page at a time.
     pub fn open_dir(self: @&Persist, path: StrView) -> Result<DirHandle, Errno>

@@ -83,9 +83,9 @@ import ritzlib.string { String }
 import goliath.blob_id { BlobId, blob_id_is_zero, blob_id_copy }
 import fs.epoch { Limbo }
 import sync.epoch { EpochGuard }
-import fs.file_gens { FileGens, FileStamp }
-import fs.held_file { HeldFile, HeldFiles }
-import fs.path_stats { PathStats, PathAnswer }
+import fs.file_gens { FileGens }
+import fs.held_file { FileId, HeldFile, HeldFiles, Keep, held_budget_for }
+import fs.path_stats { PathStats, PathAnswer, PoolStat }
 import goliath.block_store { BlockDevice }
 import fs.g2 { KernelDisk, KernelVolume, G2Error }
 pub import fs.scrub_pace { ScrubReport }
@@ -99,7 +99,8 @@ import fs.open_plan { WriteMode }
 import fs.persist {
     persist_checked, Persist, SaveStats, FileCommit, RemoveKind, Shadow, PoolSpaceBytes,
     PublishAs, PoolChange, SystemDone, SystemStep, TreeStep, persist_new, remove_entry,
-    rename_entry, link_entry, set_modified_entry, symlink_entry
+    rename_entry, link_entry, set_modified_entry, symlink_entry, Looked, LookedFile, Take, Taken,
+    Taker, look
 }
 import fs.persist { HomeState }
 import fs.homes { homes_mounted }
@@ -261,12 +262,12 @@ var g_kfs_clock: FileClock = FileClock { base: 0, last: 0 }
 var g_limbo: Limbo
 # What an AP answers for the pools without reaching them (docs/SMP_USER.md
 # §2 "Pool files", "Pool paths"): the generation of each file, the copies
-# fds hold, and what paths name.
+# fds share, and what paths name.
 # The table is made on the BSP at the first path kept, null until then.
 var g_pool_gens: FileGens
 var g_pool_held: HeldFiles
 var g_pool_paths: *PathStats = null
-# Changes to what the storage pool's paths name. The BSP's.
+# Changes to what the pools' paths name. The BSP's.
 var g_pool_names: u64 = 0
 # The bytes the files of /tmp and /run hold, under the caps kfs_init sets
 # from the RAM size.
@@ -741,6 +742,7 @@ pub fn kfs_blob_count() -> i32
 pub fn kfs_save() -> i32
     if not kfs_has_storage()
         return Errno.NoDev as i32
+    held_settle()
     kfs_rc(g_kfs_persist.save())
 
 # What the saves to the storage device have cost so far (/sys/storage):
@@ -869,7 +871,9 @@ fn staged_commit()
 # Take one step of an update of the system (fs/persist.ritz change_system):
 # NoDev without a root pool, Again on an AP.
 pub fn kfs_change_system(step: SystemStep) -> Result<SystemDone, Errno>
-    pool_of(Tree.System)?.change_system(step)
+    let p: @&Persist = pool_of(Tree.System)?
+    held_drop_idle()
+    p.change_system(step)
 
 # Take a step on a tree of the storage pool, `path` the directory it makes,
 # seals or removes (fs/persist.ritz tree_step). NoDev for a path no storage
@@ -877,7 +881,9 @@ pub fn kfs_change_system(step: SystemStep) -> Result<SystemDone, Errno>
 pub fn kfs_tree_step(path: StrView, step: TreeStep) -> Result<(), Errno>
     if served_table().at(path).is_some()
         return Err(Errno.NoDev)
-    pool_at(path)?.tree_step(step)
+    let p: @&Persist = pool_at(path)?
+    held_drop_idle()
+    p.tree_step(step)
 
 # Whether a clone of the system is staged. NoDev without a root pool, Again
 # on an AP.
@@ -896,20 +902,22 @@ fn staged_commit_due() -> bool
         Some(p) => p.commit_due(SAVE_WINDOW_NS)
         None => false
 
-# Whether the pools' thread has work due: a pool's, or a block of the runtime
-# tree that waited on an AP's read and nothing has freed since. The BSP's
-# timer tick asks.
+# Whether the pools' thread has work due: a pool's, a file copy to free, or a
+# block of the runtime tree that waited on an AP's read and nothing has freed
+# since. The BSP's timer tick asks.
 pub fn kfs_work_due() -> bool
-    g_limbo.waits() > 0 or storage_work_due() or staged_commit_due()
+    g_limbo.waits() > 0 or g_pool_held.is_due() or storage_work_due() or staged_commit_due()
 
 # What is due, a turn of the pools' thread (fs/pool_thread.ritz): the
-# runtime tree's freed blocks; the root pool's commit; then the storage
+# runtime tree's freed blocks; the file copies that ended, before the commits
+# that may free their files; the root pool's commit; then the storage
 # pool's owed homes lock (kfs_homes_lock_later), its open group's commit, the
 # next scrub step (Persist.scrub_later) and a step of sealing an open
 # home's records again (Persist.reseal_later). The pool reports a step that
 # fails; one the deep stack turned away stays due.
 pub fn kfs_work()
     g_limbo.reclaim()
+    held_settle()
     if staged_commit_due()
         staged_commit()
     if not storage_work_due()
@@ -1148,7 +1156,9 @@ fn kfs_remove(path: StrView, kind: RemoveKind) -> Result<(), Errno>
         return Ok(())
     if route_is_persist_root(path)
         return Err(Errno.Perm)
-    pool_at(path)?.remove(path, kind)
+    let removed: Result<(), Errno> = pool_at(path)?.remove(path, kind)
+    held_settle()
+    removed
 
 # unlink: the file at `path` (IsDir for a directory)
 pub fn kfs_unlink(path: StrView) -> Result<(), Errno>
@@ -1172,7 +1182,9 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
         return rename_runtime(from, to)
     if route_is_persist_root(from) or route_is_persist_root(to)
         return Err(Errno.Perm)
-    pool_at(from)?.rename(from, to)
+    let renamed: Result<(), Errno> = pool_at(from)?.rename(from, to)
+    held_settle()
+    renamed
 
 # A rename in the runtime tree. A file or directory moved into or out of
 # /tmp or /run moves its files' bytes into or out of that mount's count,
@@ -1353,6 +1365,19 @@ pub fn kfs_check(path: StrView) -> Result<(), Errno>
 struct KfsLinks
     mounts: Mounts
     target: SecretBytes
+    ask: Option<OpenAsk>        # the open this is for, if it is for one
+    file: Option<PoolFile>      # what the last walk took for it
+
+impl KfsLinks
+    fn new(ask: Option<OpenAsk>) -> KfsLinks
+        KfsLinks { mounts: kfs_mounts(), target: SecretBytes.empty(), ask: ask, file: None }
+
+# An open whose path is being resolved: a walk of the pool that finds the
+# file at its end takes it at once, when `may` lets the open have it.
+pub struct OpenAsk
+    want: PoolWant
+    flags: i32
+    may: fn(path: StrView, flags: i32) -> bool
 
 impl LinkTable for KfsLinks
     fn first_link(self: @&KfsLinks, path: StrView, follow_last: bool) -> Result<Option<LinkHit>, LinkError>
@@ -1379,21 +1404,56 @@ impl KfsLinks
         let p: @&Persist = match pool_of(tree)
             Ok(found) => found
             Err(_) => return Err(LinkError.Unread)
-        let found: VolumeLink = match p.first_link(path, follow_last)
-            Ok(hit) =>
-                match hit
-                    Some(link) => link
-                    None => return Ok(None)
-            Err(e) =>
-                # No clone is staged: nothing is there, a link included
-                if e == Errno.NoEnt
-                    return Ok(None)
-                return Err(link_store_error(e))
+        let want: PoolWant = self.wanted(path)
+        if not p.reopen_due and self.is_kept(tree, path, follow_last, want)
+            return Ok(None)
+        let found: VolumeLink = match pool_look(tree, path, follow_last, want)
+            Ok(seen) =>
+                match seen
+                    Link(link) => link
+                    NoLink(file) =>
+                        self.file = file
+                        return Ok(None)
+            Err(e) => return Err(link_store_error(e))
         if found.target.len() > GOLIATH_PATH_MAX
             return Err(LinkError.TooLong)
         self.target = found.target
         let target: StrView = strview_from_bytes(self.target.view())
         Ok(Some(LinkHit { end: found.end, target: target }))
+
+    # What the walk of `path` is to take if a file is there.
+    fn wanted(self: @KfsLinks, path: StrView) -> PoolWant
+        match self.ask
+            Some(ask) =>
+                let may: fn(StrView, i32) -> bool = ask.may
+                if may(path, ask.flags) then ask.want else PoolWant.Look
+            None => PoolWant.Look
+
+    # Whether what is kept says that `path` holds no link, and holds or
+    # shares all an open wants of the file there.
+    fn is_kept(
+        self: @&KfsLinks, tree: Tree, path: StrView, follow_last: bool, want: PoolWant
+    ) -> bool
+        let named: PoolStat = match kept_answer(path)
+            Some(answer) =>
+                match answer
+                    Found(found) => found
+                    Missing => return true
+                    UnderFile => return true
+            None => return false
+        if named.st.is_link and follow_last
+            return false
+        if named.st.is_link or named.st.is_dir
+            return true
+        match want
+            Look => true
+            Handle => false
+            Copy =>
+                let copy: HeldFile = match kept_copy(tree, @named)
+                    Some(shared) => shared
+                    None => return false
+                self.file = Some(PoolFile.Shared(copy))
+                true
 
 # `path` (absolute and normal) with its links followed as `follow` says,
 # into `buf`; the view is `buf`'s. Loop past LINKS_MAX links, NameTooLong
@@ -1401,10 +1461,28 @@ impl KfsLinks
 # must forward the call: the path reaches the pool, or the runtime tree kept
 # changing under the walk.
 pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
-    var links: KfsLinks = KfsLinks { mounts: kfs_mounts(), target: SecretBytes.empty() }
+    var links: KfsLinks = KfsLinks.new(None)
     match resolve_links(@&links, path, follow, buf)
         Ok(resolved) => Ok(resolved)
         Err(e) => Err(link_errno(e))
+
+# Where an open's path leads.
+pub struct OpenPath
+    path: StrView               # of the caller's buffer
+    file: Option<PoolFile>      # the pool file there, if the walk took it: the caller's to let go
+
+# kfs_resolve for the open `ask`.
+pub fn kfs_resolve_open(
+    path: StrView, follow: Follow, ask: OpenAsk, buf: [u8]
+) -> Result<OpenPath, Errno>
+    var links: KfsLinks = KfsLinks.new(Some(ask))
+    match resolve_links(@&links, path, follow, buf)
+        Ok(resolved) => Ok(OpenPath { path: resolved, file: links.file })
+        Err(e) =>
+            match links.file
+                Some(file) => kfs_pool_let_go(file)
+                None => pass
+            Err(link_errno(e))
 
 fn link_errno(e: LinkError) -> Errno
     match e
@@ -1425,7 +1503,7 @@ pub struct FoundLink
 # target does not fit, Again when the path reaches the pool from an AP and
 # what is kept there does not say (forward the call).
 pub fn kfs_first_link(path: StrView, buf: [u8]) -> Result<Option<FoundLink>, Errno>
-    var links: KfsLinks = KfsLinks { mounts: kfs_mounts(), target: SecretBytes.empty() }
+    var links: KfsLinks = KfsLinks.new(None)
     let found: Option<LinkHit> = match links.first_link(path, true)
         Ok(answer) => answer
         Err(e) => return Err(link_errno(e))
@@ -1641,6 +1719,7 @@ pub fn kfs_homes_lock()
     let locked: Result<i64, Errno> = match pool_of(Tree.Persist)
         Ok(p) => p.lock_homes(home_keys_is_loaded)
         Err(e) => Err(e)
+    held_settle()
     log_homes_locked(locked)
 
 # kfs_homes_lock, made by the pool's thread (kfs_work) at its next turn: for
@@ -1729,7 +1808,12 @@ fn ns_stat_of(st: @VolumeStat) -> NsStat
 
 # What `path` names in the pool; no link is followed.
 pub fn kfs_pool_stat(path: StrView) -> Result<NsStat, Errno>
-    let st: VolumeStat = pool_at(path)?.stat(path)?
+    let p: @&Persist = pool_at(path)?
+    if not p.reopen_due
+        match kfs_pool_kept(path)
+            Some(kept) => return kept
+            None => pass
+    let st: VolumeStat = p.stat(path)?
     Ok(ns_stat_of(@st))
 
 # A handle on the regular file at `path`.
@@ -1756,7 +1840,9 @@ pub fn kfs_pool_stat_handle(tree: Tree, h: @FileHandle) -> Result<NsStat, Errno>
 # the other's copies too, which costs a forwarded call.
 pub fn pool_changing(change: PoolChange)
     match change
-        File(n) => g_pool_gens.changed(n)
+        File(n) =>
+            g_pool_gens.changed(n)
+            g_pool_held.changed(n)
         Name(path) =>
             g_pool_names += 1
             if g_pool_paths != null
@@ -1768,31 +1854,18 @@ pub fn pool_changing(change: PoolChange)
             if g_pool_paths != null
                 g_pool_paths.forget_every()
 
-# How many times the pool's names have changed: kfs_pool_keep's `names`.
-pub fn kfs_pool_names() -> u64
-    g_pool_names
-
-# Keep for the APs that `path`, with no link before its last name, stats as
-# `st`: a stat of it on the BSP just now, begun (its links followed too) when
-# kfs_pool_names was `names`. A failure other than a missing name is not
-# kept, nor a stat that a change of names overtook.
-pub fn kfs_pool_keep(path: StrView, st: Result<NsStat, Errno>, names: u64)
+# Keep that `path`, which a walk of the pool has just found to hold no link
+# before its last name, names `answer`, unless a name changed since
+# `names` was g_pool_names.
+fn keep_path(path: StrView, answer: PathAnswer, names: u64)
     if names != g_pool_names
         return
-    var file: u64 = 0
-    let answer: PathAnswer = match st
-        Ok(found) =>
-            file = found.file
-            PathAnswer.Found(found)
-        Err(e) =>
-            if e == Errno.NoEnt
-                PathAnswer.Missing
-            else if e == Errno.NotDir
-                PathAnswer.UnderFile
-            else
-                return
     if g_pool_paths == null and not make_pool_paths()
         return
+    let file: u64 = match answer
+        Found(found) => found.st.file
+        Missing => 0
+        UnderFile => 0
     g_pool_paths.keep(path, answer, g_pool_gens.stamp(file))
 
 # The path table, empty: false when the heap has no room for it.
@@ -1814,11 +1887,11 @@ fn kept_answer(path: StrView) -> Option<PathAnswer>
         return None
     g_pool_paths.find(path, @g_pool_gens)
 
-# kfs_pool_stat of `path` from what is kept, for an AP: None when the call
-# must be forwarded.
+# kfs_pool_stat of `path` from what is kept, on any CPU: None when the pool
+# must be asked.
 pub fn kfs_pool_kept(path: StrView) -> Option<Result<NsStat, Errno>>
     match kept_answer(path)?
-        Found(st) => Some(Ok(st))
+        Found(found) => Some(Ok(found.st))
         Missing => Some(Err(Errno.NoEnt))
         UnderFile => Some(Err(Errno.NotDir))
 
@@ -1828,44 +1901,206 @@ fn kept_link(path: StrView, follow_last: bool) -> Result<Option<LinkHit>, LinkEr
     match kept_answer(path)
         Some(answer) =>
             match answer
-                Found(st) =>
-                    if st.is_link and follow_last then Err(LinkError.Unread) else Ok(None)
+                Found(found) =>
+                    if found.st.is_link and follow_last then Err(LinkError.Unread) else Ok(None)
                 Missing => Ok(None)
                 UnderFile => Ok(None)
         None => Err(LinkError.Unread)
 
-# A copy of `h`'s file for its fd to hold (fs/held_file.ritz), the caller's
-# to give to kfs_held_free. None for a file too big, a budget spent, or a
-# file that cannot be read whole: its reads go to the pool, which reports
-# why.
-pub fn kfs_pool_hold(tree: Tree, h: @FileHandle) -> Option<HeldFile>
-    let stamp: FileStamp = g_pool_gens.stamp(h.ino)
-    let st: NsStat = match kfs_pool_stat_handle(tree, h)
-        Ok(now) => now
-        Err(_) => return None
-    let place: i64 = g_pool_held.take(st.size)?
+# ----------------------------------------------------------------------------
+# One walk for an open, and the copies opens share
+# ----------------------------------------------------------------------------
+
+# What an open wants of the file its path leads to.
+pub enum PoolWant
+    Look                        # nothing: only what the path names
+    Handle
+    Copy                        # the shared copy (fs/held_file.ritz), or a handle without one
+
+# A handle on a file, and the tree of the pool it is from.
+pub struct PoolHandle
+    tree: Tree
+    h: FileHandle
+
+# A pool file an open took.
+pub enum PoolFile
+    Own(PoolHandle)
+    Shared(HeldFile)
+
+# What pool_look found at a path: where a link leads, or that there is none
+# on it, with the file it took.
+enum PoolSeen
+    Link(VolumeLink)
+    NoLink(Option<PoolFile>)
+
+# What pool_look asks of the walk. `filling` is the copy its bytes go to,
+# which no fd can share yet.
+struct PoolTaker
+    tree: Tree
+    want: PoolWant
+    shared: Option<HeldFile>
+    filling: Option<HeldFile>
+
+impl Taker for PoolTaker
+    fn take(self: @&PoolTaker, file: @LookedFile) -> Take
+        match self.want
+            Look => return Take.Nothing
+            Handle => return Take.Handle
+            Copy => pass
+        let id = FileId { tree: self.tree, dataset: file.dataset, ino: file.st.ino }
+        self.shared = g_pool_held.share(@id, @g_pool_gens)
+        if self.shared.is_some()
+            return Take.Nothing
+        self.filling = new_copy(id, ns_stat_of(@file.st))
+        match self.filling
+            Some(copy) => Take.Copy(copy.bytes)
+            None => Take.Handle
+
+impl PoolTaker
+    # The file, as the walk took it; a copy that filled is shared from here.
+    fn file(self: @&PoolTaker, taken: Taken, sealed: bool) -> Option<PoolFile>
+        match taken
+            Nothing => Some(PoolFile.Shared(self.shared?))
+            Handle(h) =>
+                self.give_up()
+                Some(PoolFile.Own(PoolHandle { tree: self.tree, h: h }))
+            Copied(h) =>
+                let copy: HeldFile = self.filling?
+                if not kfs_held_is_current(@copy)
+                    self.give_up()
+                    return Some(PoolFile.Own(PoolHandle { tree: self.tree, h: h }))
+                g_pool_held.publish(@copy, if sealed then Keep.WhileOpen else Keep.UntilChanged)
+                self.filling = None
+                Some(PoolFile.Shared(copy))
+
+    # Release the room of a copy that did not fill.
+    fn give_up(self: @&PoolTaker)
+        match self.filling
+            Some(copy) =>
+                g_pool_held.cancel(copy.place)
+                copy.bytes.secure_zero()
+                free_copy(@copy)
+            None => pass
+        self.filling = None
+
+# One walk of `path` in `tree`'s pool, under one hold of its gate, taking
+# `want` of a regular file at its end. What the path names is kept.
+fn pool_look(
+    tree: Tree, path: StrView, follow_last: bool, want: PoolWant
+) -> Result<PoolSeen, Errno>
+    let p: @&Persist = pool_of(tree)?
+    let names: u64 = g_pool_names
+    var taker = PoolTaker { tree: tree, want: want, shared: None, filling: None }
+    let looked: Looked = match look(p, path, follow_last, @&taker)
+        Ok(found) => found
+        Err(e) =>
+            taker.give_up()
+            if e != Errno.NoEnt
+                return Err(e)
+            # No clone is staged: nothing is there, a link included.
+            Looked.Missing
+    match looked
+        Link(link) => return Ok(PoolSeen.Link(link))
+        Found(file, taken) =>
+            let named = PoolStat { st: ns_stat_of(@file.st), dataset: file.dataset }
+            keep_path(path, PathAnswer.Found(named), names)
+            let took: Option<PoolFile> = taker.file(taken, file.sealed)
+            if want == PoolWant.Copy
+                held_make_room()
+            return Ok(PoolSeen.NoLink(took))
+        Unread => pass
+        Missing => keep_path(path, PathAnswer.Missing, names)
+        UnderFile => keep_path(path, PathAnswer.UnderFile, names)
+    Ok(PoolSeen.NoLink(None))
+
+# The file at the pool path `path`, no link followed, as an open for
+# reading takes it. None when no file is there.
+pub fn kfs_pool_take(path: StrView) -> Result<Option<PoolFile>, Errno>
+    match pool_look(kfs_pool_tree(path), path, false, PoolWant.Copy)?
+        Link(_) => Ok(None)
+        NoLink(file) => Ok(file)
+
+# Let go of a file an open took.
+pub fn kfs_pool_let_go(file: PoolFile)
+    match file
+        Own(own) =>
+            let _ = kfs_pool_close(own.tree, own.h)
+        Shared(copy) => kfs_held_let_go(@copy)
+
+# The shared copy of the file `named`, which a kept path in `tree` names.
+fn kept_copy(tree: Tree, named: @PoolStat) -> Option<HeldFile>
+    let id = FileId { tree: tree, dataset: named.dataset, ino: named.st.file }
+    g_pool_held.share(@id, @g_pool_gens)
+
+# The shared copy of the file at the pool path `path`, for an open on any CPU
+# to hold: None when the pool must be asked. kfs_held_let_go gives it back.
+pub fn kfs_pool_share(path: StrView) -> Option<HeldFile>
+    match kept_answer(path)?
+        Found(found) =>
+            if found.st.is_dir or found.st.is_link
+                return None
+            kept_copy(kfs_pool_tree(path), @found)
+        Missing => None
+        UnderFile => None
+
+# Room for a copy of file `id`, which `st` says is there now: None when it is
+# too big, or the copies' budget or the heap has no room.
+fn new_copy(id: FileId, st: NsStat) -> Option<HeldFile>
+    let place: i64 = g_pool_held.take(st.size, held_budget())?
     let room: *u8 = if st.size == 0 then null else kalloc_for(st.size, HeapUse.HeldFiles)
     if room == null and st.size != 0
-        g_pool_held.give(place)
+        g_pool_held.cancel(place)
         return None
     let bytes: Span<u8> = span_from_ptr<u8>(room, st.size as i64)
-    g_pool_held.fill(place, bytes)
-    let copy: HeldFile = HeldFile { bytes: bytes, st: st, stamp: stamp, place: place }
-    let whole: bool = match kfs_pool_read(tree, h, 0, bytes)
-        Ok(n) => n as u64 == st.size
-        Err(_) => false
-    if not whole or not kfs_held_is_current(@copy)
-        kfs_held_free(copy)
-        return None
-    Some(copy)
+    Some(HeldFile { id: id, bytes: bytes, st: st, stamp: g_pool_gens.stamp(id.ino), place: place })
 
-# Zero and free a copy kfs_pool_hold gave: it may be a sealed file's
-# plaintext. The BSP's: the heap is.
-pub fn kfs_held_free(copy: HeldFile)
-    g_pool_held.give(copy.place)
+fn free_copy(copy: @HeldFile)
     if copy.bytes.len > 0
-        copy.bytes.secure_zero()
         let _ = kfree_for(copy.bytes.ptr, copy.bytes.len as u64, HeapUse.HeldFiles)
+
+fn held_budget() -> u64
+    held_budget_for(pmm_get_free_pages() * PAGE_SIZE)
+
+# Free a copy taken away from the table, and close its handle.
+fn held_release(copy: HeldFile)
+    free_copy(@copy)
+    let _ = kfs_pool_close(copy.id.tree, copy.handle())
+
+# Release the copies that ended. Like the next two it enters the pool's gate,
+# so its caller holds none.
+fn held_settle()
+    loop
+        match g_pool_held.next_ended(@g_pool_gens)
+            Some(copy) => held_release(copy)
+            None => return
+
+# The copies one open releases at most to make room: each takes the pool's
+# gate, and every open adds one copy.
+const SPARE_PER_OPEN: i64 = 16
+
+# Release copies no fd shares, so that the next opens have room for theirs.
+fn held_make_room()
+    let budget: u64 = held_budget()
+    if not g_pool_held.is_crowded(budget)
+        return
+    for _ in 0..SPARE_PER_OPEN
+        match g_pool_held.next_spare(budget)
+            Some(copy) => held_release(copy)
+            None => return
+
+# Release every copy no fd shares: a dataset goes only once no handle on a
+# file of it is open.
+fn held_drop_idle()
+    loop
+        match g_pool_held.next_idle()
+            Some(copy) => held_release(copy)
+            None => return
+
+# An fd's use of `copy` is over. Any CPU; off the BSP the pools' thread
+# releases a copy that ended.
+pub fn kfs_held_let_go(copy: @HeldFile)
+    if g_pool_held.let_go(copy, @g_pool_gens) and kfs_reaches_pool()
+        held_settle()
 
 # Whether the file is still as `copy` has it. Any CPU.
 pub fn kfs_held_is_current(copy: @HeldFile) -> bool
@@ -1875,7 +2110,7 @@ pub fn kfs_held_is_current(copy: @HeldFile) -> bool
 pub fn kfs_held_read(copy: @HeldFile, off: u64, out: [u8]) -> Option<i64>
     copy.read(off, out, @g_pool_gens)
 
-# The bytes the copies of every open fd take.
+# The bytes the shared copies take.
 pub fn kfs_held_bytes() -> u64
     g_pool_held.used
 

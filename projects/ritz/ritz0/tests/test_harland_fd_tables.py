@@ -425,6 +425,7 @@ import goliath.namespace {
     Namespace, NsStat, StoredFile, namespace_file, ns_stub_get, ns_stub_link, ns_stub_write
 }
 import sync.spin { spin_held_count }
+import fs.held_file { HeldFile }
 import fs.links { Follow }
 import fs.route { Tree, route_is_image }
 
@@ -446,6 +447,28 @@ pub fn kfs_ns_for(path: StrView) -> *Namespace
 # The stub tree holds no symbolic links: every path resolves to itself.
 pub fn kfs_resolve(path: StrView, follow: Follow, buf: [u8]) -> Result<StrView, Errno>
     Ok(path)
+
+# Nor has it a pool, so no open's walk takes a file and no copy is shared.
+pub enum PoolWant
+    Look
+
+pub enum PoolFile
+    Shared(HeldFile)
+
+pub struct OpenAsk
+    want: PoolWant
+    flags: i32
+    may: fn(path: StrView, flags: i32) -> bool
+
+pub struct OpenPath
+    path: StrView
+    file: Option<PoolFile>
+
+pub fn kfs_resolve_open(path: StrView, follow: Follow, ask: OpenAsk, buf: [u8]) -> Result<OpenPath, Errno>
+    Ok(OpenPath { path: path, file: None })
+
+pub fn kfs_held_let_go(copy: @HeldFile)
+    pass
 
 pub fn kfs_has_storage() -> bool
     false
@@ -851,8 +874,8 @@ import ritzlib.result
 import syscall.errno { Errno }
 import goliath.namespace { NsStat }
 import fs.route { Tree }
-import fs.kfs { SyncMark }
-import fs.parked { ParkedPool }
+import fs.held_file { HeldFile }
+import fs.kfs { PoolFile, PoolWant, SyncMark }
 import fs.seek { Region, Regions }
 
 # The stub tree has no pool (kfs_is_durable is false): no fd is a pool fd,
@@ -878,7 +901,7 @@ impl PoolOpen
     pub fn is_local(self: @PoolOpen) -> bool
         false
 
-    pub fn parts(self: @PoolOpen, path: *u8) -> Option<ParkedPool>
+    pub fn shared(self: @PoolOpen) -> Option<HeldFile>
         None
 
     pub fn read(self: @PoolOpen, off: u64, out: [u8]) -> Result<i64, Errno>
@@ -919,11 +942,14 @@ pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errn
 pub fn pool_fd_abandon(opened: PoolFd)
     pass
 
-pub fn pool_fd_release(file: ParkedPool)
-    pass
+pub fn pool_fd_wants(flags: i32) -> PoolWant
+    PoolWant.Look
+
+pub fn pool_fd_on(file: PoolFile) -> PoolOpen
+    PoolOpen { deferred: false, wrote: false }
 """
 
-# goliath's file handle, which fs/parked.ritz's record of a pool fd holds.
+# goliath's file handle, which a shared copy (fs/held_file.ritz) owns.
 VOLUME_STUB = """\
 pub struct FileHandle
     dataset: u64
