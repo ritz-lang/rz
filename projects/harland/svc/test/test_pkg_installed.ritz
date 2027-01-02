@@ -7,7 +7,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import pkg_chain { ReleaseCert }
+import pkg_chain { ReleaseCert, key_fingerprint }
 import pkg_index { FileMode, MAX_FILES, PackageFile, PackageIndex }
 import pkg_installed { Installed, installed_new, parse_installed }
 
@@ -167,7 +167,7 @@ fn malformed(text: StrView, want: StrView)
 [[test_helper]]
 fn bad_field(fields: StrView, want: StrView)
     var text: String = string_new()
-    format_into(@&text, "[[package]]\nfiles = []\n{fields}")
+    format_into(@&text, "[[package]]\nfiles = []\nroot = \"{KEY}\"\n{fields}")
     malformed(text.as_view(), want)
 
 # A package whose `files` is `files` is no record.
@@ -175,7 +175,7 @@ fn bad_field(fields: StrView, want: StrView)
 fn bad_files(files: StrView)
     var text: String = string_new()
     text.push_str("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n")
-    format_into(@&text, "files = {files}\n")
+    format_into(@&text, "root = \"{KEY}\"\nfiles = {files}\n")
     malformed(text.as_view(), "its `files` is not one")
 
 [[test]]
@@ -188,11 +188,18 @@ fn test_installed_refuses_a_damaged_record() -> i32
     bad_field("name = \"A\"\nversion = \"1\"\nsequence = 1\n", "its `name`")
     bad_field("name = \"a\"\nversion = \"1\"\nsequence = -1\n", "its `sequence`")
     bad_field("name = \"a\"\nversion = 1\nsequence = 1\n", "its `version`")
-    let twice: StrView = "[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\nfiles = []\n"
-    var text: String = string_from(twice)
-    text.push_str(twice)
+    let fields: StrView = "name = \"a\"\nversion = \"1\"\nsequence = 1\nfiles = []"
+    var twice: String = string_new()
+    format_into(@&twice, "[[package]]\n{fields}\nroot = \"{KEY}\"\n")
+    var text: String = twice.clone()
+    text.push_str(twice.as_view())
     malformed(text.as_view(), "its `name` is not one")
     malformed("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n", "its `package`")
+    var unsigned: String = string_new()
+    format_into(@&unsigned, "[[package]]\n{fields}\n")
+    malformed(unsigned.as_view(), "its `package` is not one")
+    unsigned.push_str("root = \"ab\"\n")
+    malformed(unsigned.as_view(), "its `root` is not one")
     bad_files("1")
     bad_files("[1]")
     bad_files("[\"/etc/keys/root/a.pub\"]")
@@ -239,4 +246,59 @@ fn test_installed_files_below_lists_every_packages_files_in_a_directory() -> i32
     assert files.len() == 2, "neither a program nor a name the directory's begins"
     assert files[0].eq("/etc/prism/apps/notes.conf"), "in the order installed"
     assert files[1].eq("/etc/prism/apps/draw.conf")
+    0
+
+# The fingerprint of the root whose key is all `root`.
+fn print_of(root: u8) -> String
+    let key: [32]u8 = [root; 32]
+    key_fingerprint(@key)
+
+# A record with a tool signed under root 1 and an editor under root 2.
+[[test_helper]]
+fn two_signers() -> Installed
+    var record: Installed = installed_new()
+    let tool: PackageIndex = index_with("tool", "/bin/tool", "/etc/tool.toml")
+    let steven: PackageIndex = index_with("steven", "/bin/steven", "/etc/steven.toml")
+    let channel: ReleaseCert = cert_of(1, 1)
+    let local: ReleaseCert = cert_of(2, 1)
+    assert record.record(@tool, @channel).is_ok(), "tool is recorded"
+    assert record.record(@steven, @local).is_ok(), "steven is recorded"
+    record
+
+[[test]]
+fn test_installed_reads_back_each_packages_signer() -> i32
+    let made: Installed = two_signers()
+    var again: Installed = read_back(@made)
+    let one: [32]u8 = [1; 32]
+    let two: [32]u8 = [2; 32]
+    assert again.is_under("tool", @one) and not again.is_under("tool", @two)
+    assert again.is_under("steven", @two) and not again.is_under("steven", @one)
+    assert not again.is_under("netd", @one), "never installed"
+    recorded(@&again, "steven", 2, 1, 1)
+    assert again.is_under("steven", @one), "the last install's signer"
+    0
+
+[[test]]
+fn test_installed_lists_the_installed_packages_of_a_signer() -> i32
+    var record: Installed = two_signers()
+    let local: Vec<StrView> = record.packages_under(print_of(2).as_view())
+    assert local.len() == 1 and local[0].eq("steven")
+    assert record.packages_under(print_of(3).as_view()).is_empty(), "no package of its"
+    assert record.forget_files("steven").is_some()
+    assert record.packages_under(print_of(2).as_view()).is_empty(), "not once uninstalled"
+    0
+
+# `update apply` takes what this says yes to.
+[[test]]
+fn test_an_update_of_everything_leaves_a_held_local_build_alone() -> i32
+    var record: Installed = two_signers()
+    let channel: [32]u8 = [1; 32]
+    assert record.takes_update("tool", 2, @channel), "the channel's own, newer"
+    assert not record.takes_update("tool", 1, @channel), "the same release"
+    assert not record.takes_update("steven", 2, @channel), "a local build is held"
+    assert not record.takes_update("netd", 2, @channel), "not installed"
+    recorded(@&record, "steven", 1, 1, 1)
+    assert record.takes_update("steven", 2, @channel), "the channel's build again"
+    assert record.forget_files("tool").is_some()
+    assert not record.takes_update("tool", 2, @channel), "uninstalled"
     0

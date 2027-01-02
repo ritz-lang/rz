@@ -5,7 +5,8 @@
 # trusted root and whose index names the service and the binary's SHA-256.
 # The roots are the records in three directories of the system:
 #
-#     ROOT_DIR       release roots; a DEV chain is refused through them
+#     ROOT_DIR       release roots; a DEV chain is refused through them. The
+#                    one in MAIN_CHANNEL_ROOT certifies the main channel's key
 #     LOCAL_ROOT_DIR roots the machine's user added on the trusted prompt
 #                    (src/local_root.ritz), trusted as release roots are
 #     DEV_ROOT_DIR   insecure development roots, present only on an image
@@ -17,14 +18,18 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { file_size, list_dir, path_join, read_file, read_file_capped }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { now }
 import binary_sig { BinaryIndexError, check_binary, check_manifest, sig_path }
-import pkg_chain { ChainError, Policy, TrustedRoots, Verified, trusted_roots_new, verify }
+import pkg_chain {
+    ChainError, Policy, RootRecord, TrustedRoots, Verified, key_fingerprint, same_key,
+    trusted_roots_new, verify,
+}
 import pkg_installed {
     INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES, installed_new,
     parse_installed,
@@ -34,6 +39,11 @@ pub const ROOT_DIR: StrView = "/etc/keys/root"
 pub const LOCAL_ROOT_DIR: StrView = "/etc/keys/local"
 pub const DEV_ROOT_DIR: StrView = "/etc/keys/dev"
 pub const ROOT_SUFFIX: StrView = ".pub"
+# The file of ROOT_DIR that holds the repository root.
+pub const MAIN_CHANNEL_ROOT: StrView = "repository-root.pub"
+# How much of a local root's fingerprint names it on one line of a prompt. The
+# user trusted it by the whole one.
+const SIGNER_DIGITS: i64 = 16
 # The largest binary svcd reads to check: far past any service's.
 pub const MAX_BINARY_BYTES: i64 = 67108864
 # More than any signed index verify accepts (pkg_chain's MAX_INDEX_LEN and
@@ -71,15 +81,82 @@ impl TrustError
                 format_into(@&out, "{INSTALLED_PATH} is not a record: {why.as_view()}")
         out
 
+# Who signed a package, by the root its chain ends at.
+pub enum Signer
+    Release                             # a release of Indium
+    MainChannel                         # the repository's main channel
+    Local(String)                       # the fingerprint of a root the user added
+    Development                         # the insecure development root
+
+impl Signer
+    # The signer as a prompt names it.
+    pub fn describe(self: @Signer) -> String
+        match *self
+            Release => string_from("Indium release")
+            MainChannel => string_from("main channel")
+            Local(fingerprint) =>
+                var out: String = string_from("local key ")
+                out.push_str(fingerprint.as_view().take(SIGNER_DIGITS))
+                out
+            Development => string_from("development key")
+
+# Which of the system's directories of root records one is from.
+pub enum RootPlace
+    Shipped                             # ROOT_DIR
+    Local                               # LOCAL_ROOT_DIR
+    Dev                                 # DEV_ROOT_DIR
+
 # The roots svcd trusts: the release ones, with those the user added, and the
 # development ones an image built for development carries.
 pub struct Roots
     release: TrustedRoots
     dev: TrustedRoots
+    channel_keys: Vec<[32]u8>           # those of `release` from MAIN_CHANNEL_ROOT
+    local_keys: Vec<[32]u8>             # those of `release` the user added
 
 # No roots: every chain is refused.
 pub fn roots_new() -> Roots
-    Roots { release: trusted_roots_new(), dev: trusted_roots_new() }
+    Roots {
+        release: trusted_roots_new(), dev: trusted_roots_new(),
+        channel_keys: vec_new<[32]u8>(), local_keys: vec_new<[32]u8>(),
+    }
+
+impl Roots
+    # Trust the root record `data`, the file `name` of `place`. A file that is
+    # no `*.pub` or does not decode is left out: it can only make a chain fail.
+    pub fn add(self: @&Roots, place: RootPlace, name: StrView, data: [u8])
+        if not name.ends_with(ROOT_SUFFIX)
+            return
+        let into: @&TrustedRoots = match place
+            Shipped | Local => @&self.release
+            Dev => @&self.dev
+        let root: RootRecord = match into.add(data)
+            Ok(record) => record
+            Err(_) => return
+        match place
+            Shipped =>
+                if name.eq(MAIN_CHANNEL_ROOT)
+                    self.channel_keys.push(root.key)
+            Local => self.local_keys.push(root.key)
+            Dev => pass
+
+    # Who signs under the root `root_key`. None when it is not trusted.
+    pub fn signer_of(self: @Roots, root_key: @[32]u8) -> Option<Signer>
+        if holds_key(@self.channel_keys, root_key)
+            return Some(Signer.MainChannel)
+        if holds_key(@self.local_keys, root_key)
+            return Some(Signer.Local(key_fingerprint(root_key)))
+        if self.release.has_key(root_key)
+            return Some(Signer.Release)
+        if self.dev.has_key(root_key)
+            return Some(Signer.Development)
+        None
+
+fn holds_key(keys: @Vec<[32]u8>, key: @[32]u8) -> bool
+    for i in 0..keys.len()
+        if same_key(@keys[i], key)
+            return true
+    false
 
 # `signed`, once its chain holds at unix second `now_s` through the release
 # roots (no DEV chain) or the development ones (DEV allowed), under a cert
@@ -189,27 +266,22 @@ pub fn installed_in(read: Result<String, Errno>) -> Result<Installed, TrustError
 pub fn load_roots() -> Roots
     roots_from(ROOT_DIR, LOCAL_ROOT_DIR, DEV_ROOT_DIR)
 
-# The root records (`*.pub`) in `release_dir` and `local_dir`, which are
-# release roots, and in `dev_dir`. A record that is unreadable or does not
-# decode is left out: it can only make a chain fail. A directory that is
-# missing holds no roots.
+# The root records in `release_dir` and `local_dir`, which are release roots,
+# and in `dev_dir`, as Roots.add takes them. An unreadable one is left out, and
+# a directory that is missing holds no roots.
 pub fn roots_from(release_dir: StrView, local_dir: StrView, dev_dir: StrView) -> Roots
     var roots: Roots = roots_new()
-    add_dir(@&roots.release, release_dir)
-    add_dir(@&roots.release, local_dir)
-    add_dir(@&roots.dev, dev_dir)
+    add_dir(@&roots, RootPlace.Shipped, release_dir)
+    add_dir(@&roots, RootPlace.Local, local_dir)
+    add_dir(@&roots, RootPlace.Dev, dev_dir)
     roots
 
-fn add_dir(into: @&TrustedRoots, dir: StrView)
+fn add_dir(into: @&Roots, place: RootPlace, dir: StrView)
     let names: Vec<String> = match list_dir(dir)
         Ok(n) => n
         Err(_) => return
     for i in 0..names.len()
         let name: StrView = names[i].as_view()
-        if not name.ends_with(ROOT_SUFFIX)
-            continue
-        let path: String = path_join(dir, name)
-        match read_file(path.as_view())
-            Ok(data) =>
-                let _ = into.add(span_from_strview(data.as_view()))
+        match read_file(path_join(dir, name).as_view())
+            Ok(data) => into.add(place, name, span_from_strview(data.as_view()))
             Err(_) => pass

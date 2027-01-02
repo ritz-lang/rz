@@ -5,6 +5,7 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
@@ -13,9 +14,10 @@ import cryptosec.ed25519 { Ed25519SecretKey }
 import local_root {
     LocalRootError, local_root_in, trust_facts, trust_root, untrust_facts, untrust_root,
 }
-import pkg_chain { Validity, issue_release, make_root, sign_index }
-import pkg_index { FileMode }
+import pkg_chain { ReleaseCert, Validity, decode_cert, issue_release, make_root, sign_index }
+import pkg_index { FileMode, PackageFile }
 import pkg_install { Downgrade, PackageDir, install_packages }
+import pkg_installed { Installed, installed_new }
 import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
 import test.support.packages { NOW, TestPackage, key_fixture, package_new }
 
@@ -218,7 +220,7 @@ const SECOND_HALF: StrView = "\nfedc ba98 7654 3210 fedc ba98 7654 3210\n"
 [[test]]
 fn test_the_prompt_shows_the_whole_fingerprint_and_what_it_means() -> i32
     let trust: String = trust_facts(PRINT).text().unwrap()
-    let untrust: String = untrust_facts(PRINT).text().unwrap()
+    let untrust: String = untrust_facts(PRINT, None).text().unwrap()
     assert trust.as_view().contains(FIRST_HALF) and trust.as_view().contains(SECOND_HALF)
     assert untrust.as_view().contains(FIRST_HALF) and untrust.as_view().contains(SECOND_HALF)
     for shown in [trust.as_view(), untrust.as_view()]
@@ -226,4 +228,66 @@ fn test_the_prompt_shows_the_whole_fingerprint_and_what_it_means() -> i32
     assert trust.as_view().contains("trust the signing key")
     assert trust.as_view().contains("EVERY PACKAGE this key signs will be trusted")
     assert untrust.as_view().contains("stop trusting the signing key")
+    0
+
+# What the untrust prompt says of `who`'s root on a system with `record`.
+[[test_helper]]
+fn untrust_text(who: @Developer, record: @Installed) -> String
+    untrust_facts(who.fingerprint().as_view(), Some(record)).text().unwrap()
+
+[[test]]
+fn test_the_untrust_prompt_lists_what_the_key_signed() -> i32
+    let mine: Developer = developer(1)
+    let other: Developer = developer(7)
+    let hello: TestPackage = mine.hello()
+    let cert: ReleaseCert = decode_cert(span_from_vec<u8>(@mine.cert)).unwrap()
+    var record: Installed = installed_new()
+    let none: String = untrust_text(@mine, @record)
+    assert none.as_view().contains("\nno installed package is signed by it\n")
+    assert record.record(@hello.index, @cert).is_ok()
+    let shown: String = untrust_text(@mine, @record)
+    assert shown.as_view().contains("\nwhat it installed stays and still runs until uninstalled\n")
+    assert shown.as_view().contains("\ninstalled packages it signed: hello\n")
+    assert shown.as_view().contains("\na service of `svc install` it signed no longer starts\n")
+    assert not untrust_text(@other, @record).as_view().contains("hello"), "another key's"
+    let unread: String = untrust_facts(mine.fingerprint().as_view(), None).text().unwrap()
+    assert unread.as_view().contains("which packages those are is not known")
+    0
+
+# However much it signed, a key can be given up.
+[[test]]
+fn test_the_untrust_prompt_fits_any_number_of_packages() -> i32
+    let mine: Developer = developer(1)
+    let cert: ReleaseCert = decode_cert(span_from_vec<u8>(@mine.cert)).unwrap()
+    var record: Installed = installed_new()
+    for i in 0..100
+        var name: String = string_new()
+        format_into(@&name, "package{i}")
+        var p: TestPackage = package_new(name.as_view(), 1)
+        var path: String = string_new()
+        format_into(@&path, "/bin/{name.as_view()}")
+        p.index.files.push(PackageFile {
+            path: path, digest: [0; 32], mode: FileMode.Exec, unit: None,
+        })
+        assert record.record(@p.index, @cert).is_ok()
+    let shown: String = untrust_text(@mine, @record)
+    assert shown.as_view().contains(" package0 package1 ") and shown.as_view().contains(" more\n")
+    0
+
+# Bytes alone do not say whose build is installed.
+[[test]]
+fn test_the_same_release_of_another_signer_is_not_installed_already() -> i32
+    var m: KernelSystem = machine()
+    let mine: Developer = developer(1)
+    let other: Developer = developer(7)
+    trusts(@&m, @mine)
+    var both: KernelSystem = updated(@&m)
+    trusts(@&both, @other)
+    var next: KernelSystem = updated(@&both)
+    assert install_refusal(@&next, @mine).is_empty()
+    var with_mine: KernelSystem = updated(@&next)
+    assert install_refusal(@&with_mine, @mine).is_empty(), "unchanged"
+    assert not with_mine.has_staged()
+    let why: String = install_refusal(@&with_mine, @other)
+    assert why.eq("sequence 1 is not above the installed 1"), "it takes an approval"
     0
