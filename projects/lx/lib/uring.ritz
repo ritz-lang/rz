@@ -1,5 +1,6 @@
 # Linux io_uring's three shared mappings. The supervisor owns the
 # capacity and derives each index from it, never from a user-written mask.
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
@@ -106,3 +107,53 @@ pub fn write_probe(out: [u8], ops: i64) -> Result<i64, ProbeError>
         out[at] = op as u8
         out[at + 2] = if runs(op) then OP_SUPPORTED else 0
     Ok(need)
+
+# io_uring_params' features: what this ring does beyond the first io_uring.
+# IORING_FEAT_EXT_ARG: a wait takes a limit.
+pub const RING_FEATURES: i64 = 1 << 8
+
+# io_uring_enter's flags.
+const ENTER_GETEVENTS: u64 = 1      # wait for completions
+const ENTER_EXT_ARG: u64 = 8        # the argument is an io_uring_getevents_arg
+
+# struct io_uring_getevents_arg: a signal mask and its size, padding, and
+# the address of the timespec that limits the wait, 0 for none.
+pub const WAIT_ARG_BYTES: i64 = 24
+const WAIT_ARG_PAD_AT: i64 = 12
+const WAIT_ARG_TIMESPEC_AT: i64 = 16
+
+# An io_uring_getevents_arg as the caller passes it.
+pub struct WaitArg
+    at: u64                 # its address
+    size: u64               # the bytes the caller says it has
+
+# How an io_uring_enter waits.
+pub enum EnterWait
+    Never                   # it only submits
+    Unlimited
+    Within(WaitArg)         # as the argument says
+
+# Why an io_uring_enter is refused.
+pub enum EnterError
+    Unsupported             # a flag or a signal mask lx does not take
+    Invalid                 # EINVAL
+
+# How an enter with `flags`, argument `arg` and its `size` waits.
+pub fn enter_wait(flags: u64, arg: u64, size: u64) -> Result<EnterWait, EnterError>
+    if (flags & ~(ENTER_GETEVENTS | ENTER_EXT_ARG)) != 0
+        return Err(EnterError.Unsupported)
+    let waits: bool = (flags & ENTER_GETEVENTS) != 0
+    if (flags & ENTER_EXT_ARG) == 0
+        if arg != 0
+            return Err(EnterError.Unsupported)
+        return Ok(if waits then EnterWait.Unlimited else EnterWait.Never)
+    Ok(if waits then EnterWait.Within(WaitArg { at: arg, size: size }) else EnterWait.Never)
+
+# The address of the timespec that `raw`, an io_uring_getevents_arg, limits
+# the wait by: 0 for no limit.
+pub fn wait_limit_at(raw: @[WAIT_ARG_BYTES]u8) -> Result<u64, EnterError>
+    if endian_read_u64_le(@*raw, 0) != 0
+        return Err(EnterError.Unsupported)
+    if endian_read_u32_le(@*raw, WAIT_ARG_PAD_AT) != 0
+        return Err(EnterError.Invalid)
+    Ok(endian_read_u64_le(@*raw, WAIT_ARG_TIMESPEC_AT))

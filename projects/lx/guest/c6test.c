@@ -106,6 +106,7 @@ typedef unsigned int u32;
 #define ENOSPC 28
 #define EEXIST 17
 #define ETIMEDOUT 110
+#define ETIME 62
 #define EINTR 4
 #define ESPIPE 29
 #define ENOSYS 38
@@ -4344,6 +4345,105 @@ static i64 ring_read_here(i64 fd, char *to, i64 n) {
     sys2(SYS_munmap, sqe, RA_PAGE);
     sys1(SYS_close, ring);
     return got;
+}
+
+/* struct io_uring_getevents_arg: what io_uring_enter's argument points at
+   under IORING_ENTER_EXT_ARG. */
+struct ring_limit {
+    u64 sigmask;
+    u32 sigmask_size;
+    u32 pad;
+    u64 timespec;
+};
+#define RING_GETEVENTS 1
+#define RING_EXT_ARG 8
+#define RING_FEAT_EXT_ARG (1u << 8)
+
+static i64 ms_since(const struct timespec64 *then) {
+    struct timespec64 now;
+    sys2(SYS_clock_gettime, 1, &now);
+    return (now.sec - then->sec) * 1000 + (now.nsec - then->nsec) / 1000000;
+}
+
+/* Enter `ring` with `submit` entries and wait `ms` at most for one
+   completion. */
+static i64 ring_wait(i64 ring, i64 submit, i64 ms) {
+    struct timespec64 t = {ms / 1000, (ms % 1000) * 1000000};
+    struct ring_limit limit = {0, 0, 0, (u64)&t};
+    return sys6(SYS_io_uring_enter, ring, submit, 1, RING_GETEVENTS | RING_EXT_ARG, (i64)&limit, sizeof(limit));
+}
+
+/* io_uring_enter's bounded wait. */
+static void test_ring_wait_ends(void) {
+    u32 params[30] = {0};
+    i64 ring = sys2(SYS_io_uring_setup, 1, params);
+    char *asked = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, 0);
+    char *done = (char *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, RING_OFF_CQ);
+    u64 *sqe = (u64 *)sys6(SYS_mmap, 0, RA_PAGE, 3, 0x8001, ring, RING_OFF_SQES);
+    if (ring < 0 || (i64)asked <= 0 || (i64)done <= 0 || (i64)sqe <= 0) {
+        check("ring wait: a ring", 0, ring);
+        return;
+    }
+    const u32 *sq = params + 10;
+    const u32 *cq = params + 20;
+    check("ring wait: the ring says it takes a limit", (params[5] & RING_FEAT_EXT_ARG) != 0, params[5]);
+    struct timespec64 start;
+    sys2(SYS_clock_gettime, 1, &start);
+    i64 r = ring_wait(ring, 0, 30);
+    i64 took = ms_since(&start);
+    check("ring wait: nothing by the limit is ETIME", r == -ETIME, r);
+    check("ring wait: and not before it", took >= 30, took);
+    r = ring_wait(ring, 0, 0);
+    check("ring wait: a limit of nothing is ETIME at once", r == -ETIME, r);
+    struct ring_limit limit = {0, 0, 0, 1};
+    r = sys6(SYS_io_uring_enter, ring, 0, 1, RING_GETEVENTS | RING_EXT_ARG, (i64)&limit, sizeof(limit) - 8);
+    check("ring wait: an argument of another size is EINVAL", r == -EINVAL, r);
+    r = sys6(SYS_io_uring_enter, ring, 0, 1, RING_GETEVENTS | RING_EXT_ARG, (i64)&limit, sizeof(limit));
+    check("ring wait: a limit that is not there is EFAULT", r == -EFAULT, r);
+    r = sys6(SYS_io_uring_enter, -1, 0, 1, RING_GETEVENTS | RING_EXT_ARG, (i64)&limit, 0);
+    check("ring wait: no ring is EBADF before either", r == -EBADF, r);
+    sqe[0] = 0;
+    *ring_word(asked, sq[6]) = 0;
+    *(volatile u32 *)ring_word(asked, sq[1]) = 1;
+    r = sys6(SYS_io_uring_enter, ring, 1, 1, RING_GETEVENTS | RING_EXT_ARG, (i64)&limit, 0);
+    check("ring wait: an entry is submitted whatever the argument", r == 1, r);
+    *(volatile u32 *)ring_word(done, cq[0]) = 1;
+
+    int ends[2];
+    char got = 0;
+    sys1(SYS_pipe, ends);
+    sqe[0] = RING_READ | ((u64)ends[0] << 32);
+    sqe[1] = (u64)-1;
+    sqe[2] = (u64)&got;
+    sqe[3] = 1;
+    *(volatile u32 *)ring_word(asked, sq[1]) = 2;
+    sys2(SYS_clock_gettime, 1, &start);
+    r = ring_wait(ring, 1, 30);
+    took = ms_since(&start);
+    check("ring wait: one that submits gives the count, not ETIME", r == 1, r);
+    check("ring wait: also at the limit", took >= 30, took);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(30);
+        sys3(SYS_write, ends[1], "!", 1);
+        sys1(SYS_exit, 0);
+    }
+    sys2(SYS_clock_gettime, 1, &start);
+    r = ring_wait(ring, 0, 20000);
+    took = ms_since(&start);
+    u32 second = 1 & *ring_word(done, cq[2]);
+    check("ring wait: a completion ends it before the limit",
+          r == 0 && took < 10000 && *(volatile int *)(done + cq[5] + second * 16 + 8) == 1 && got == '!', r);
+    r = ring_wait(ring, 0, 20000);
+    check("ring wait: one already there needs none", r == 0, r);
+    int status;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    sys2(SYS_munmap, asked, RA_PAGE);
+    sys2(SYS_munmap, done, RA_PAGE);
+    sys2(SYS_munmap, sqe, RA_PAGE);
+    sys1(SYS_close, ring);
 }
 
 static void test_read_position_ring(const char *path) {
@@ -11556,6 +11656,7 @@ int main(void) {
     test_wait_and_priority();
     test_read_ahead_coherence();
     test_read_position();
+    test_ring_wait_ends();
     test_kept_program_pages();
     test_wide_program();
     test_file_calls();

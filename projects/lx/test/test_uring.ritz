@@ -1,7 +1,9 @@
 # Queue capacity and indexing are independent of the guest's wrapping counters.
+import ritzlib.strview { StrView }
+
 import lib.uring {
-    IoRing, probe_bytes, ring_entries, write_probe, CQ_OFFSET, ENTRIES_OFFSET, PROBE_BYTES_MAX,
-    PROBE_OPS_MAX,
+    enter_wait, EnterError, EnterWait, IoRing, probe_bytes, ring_entries, wait_limit_at,
+    write_probe, CQ_OFFSET, ENTRIES_OFFSET, PROBE_BYTES_MAX, PROBE_OPS_MAX, WAIT_ARG_BYTES,
 }
 
 # The flags io_uring_probe gives opcode `op`.
@@ -57,4 +59,45 @@ fn test_ring_views_require_all_three_mappings() -> i32
     assert ring.map(CQ_OFFSET, 0x30000, 8192)
     assert ring.ready()
     assert not ring.map(1, 0x40000, 4096)
+    0
+
+# How an io_uring_enter with `flags`, `arg` and `size` waits, in a word.
+fn waits(flags: u64, arg: u64, size: u64) -> StrView
+    match enter_wait(flags, arg, size)
+        Ok(wait) =>
+            match wait
+                Never => "never"
+                Unlimited => "unlimited"
+                Within(given) =>
+                    if given.at == arg and given.size == size then "within" else "another limit"
+        Err(e) => if e == EnterError.Unsupported then "unsupported" else "invalid"
+
+[[test]]
+fn test_enter_wait_reads_the_flags() -> i32
+    assert waits(0, 0, 0).eq("never"), "no flag only submits"
+    assert waits(1, 0, 8).eq("unlimited"), "GETEVENTS"
+    assert waits(9, 0x5000, 24).eq("within"), "GETEVENTS and EXT_ARG"
+    assert waits(8, 0x5000, 24).eq("never"), "EXT_ARG alone waits for nothing"
+    0
+
+[[test]]
+fn test_enter_wait_refuses_what_lx_does_not_do() -> i32
+    assert waits(2, 0, 0).eq("unsupported"), "SQ_WAKEUP"
+    assert waits(1, 0x5000, 8).eq("unsupported"), "a signal mask"
+    0
+
+[[test]]
+fn test_wait_limit_at_is_the_timespecs_address() -> i32
+    var raw: [WAIT_ARG_BYTES]u8 = [0; WAIT_ARG_BYTES]
+    assert wait_limit_at(@raw).unwrap_or(1) == 0, "no limit"
+    raw[17] = 0x50
+    assert wait_limit_at(@raw).unwrap_or(0) == 0x5000, "the address"
+    raw[12] = 1
+    match wait_limit_at(@raw)
+        Ok(_) => assert false, "padding is zero"
+        Err(e) => assert e == EnterError.Invalid, "EINVAL"
+    raw[0] = 1
+    match wait_limit_at(@raw)
+        Ok(_) => assert false, "a signal mask is not taken"
+        Err(e) => assert e == EnterError.Unsupported, "nor dropped unsaid"
     0
