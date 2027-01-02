@@ -37,7 +37,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order  # noqa: E402
+from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, end_qemu  # noqa: E402
 
 ZIL = "/test/zil_stress"
 SYNCED = re.compile(rb"zil synced (\d+)")
@@ -170,9 +170,7 @@ def main(argv: list[str]) -> int:
                 return _fail(f"no rzsh prompt within {timeout:.0f}s", con.buf)
             return session(mode, con, proc, timeout, result)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        end_qemu(proc)
         srv.close()
         try:
             os.unlink(sock_path)

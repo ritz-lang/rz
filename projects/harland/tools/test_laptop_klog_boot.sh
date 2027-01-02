@@ -23,6 +23,9 @@
 #          writes and still hold the whole log, and the save after it must
 #          say so.
 #
+# The stick's \harland-boot.log is over the loader's BOOT_LOG_CAP before the
+# boot, as after some 17 boots: the loader must start it over.
+#
 # It boots a copy of the image: the one to write to the stick stays as built.
 #
 # Usage: tools/test_laptop_klog_boot.sh
@@ -89,6 +92,9 @@ finish() {
 }
 trap finish EXIT
 cp "$IMAGE" "$WORK/stick.img" || setup_error "cannot copy $IMAGE"
+yes "an older boot" | head -c 70000 > "$WORK/full-boot.log"
+python3 "$HARLAND_DIR/inventory/esp_image.py" put "$WORK/stick.img" harland-boot.log "$WORK/full-boot.log" \
+    || setup_error "cannot put a full harland-boot.log on the stick"
 
 stick="if=none,id=stick,format=raw,file=$WORK/stick.img,cache=writethrough"
 case "$STICK" in
@@ -200,6 +206,10 @@ def qmp(*commands):
 first = wait_for(FIRST_SAVE, "the log of the boot up to rzsh")
 if any(line in first for line in AFTER_PLUG[1:]):
     fail("the first save already shows a mouse")
+loader = esp_image.read_files(IMG).get("harland-boot.log", b"")
+if not loader.startswith(b"\n=== harland loader boot @0 ===\n") or b"an older boot" in loader:
+    fail(f"the loader did not start its full log over: {loader[:80]!r}")
+print(f"PASS: the loader started its full \\harland-boot.log over ({len(loader)} bytes)")
 print(f"PASS: the boot's log is on the {stick} stick ({len(first)} bytes, {len(first.splitlines())} lines)")
 
 qmp({"execute": "device_add", "arguments": {"driver": "usb-mouse", "id": "mouse", "bus": "xhci1.0"}})

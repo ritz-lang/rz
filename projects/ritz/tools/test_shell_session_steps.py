@@ -205,15 +205,16 @@ def _drivers():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("driver", ["setup", "indium_run", "disk"])
-def test_every_answer_checking_driver_reads_past_a_service_line(driver, capsys):
+def test_every_answer_checking_driver_reads_past_a_service_line(capsys):
     """setup_session, indium_run_session and rperf's disk_session check a
     command's answer as fde_session does: a service's line before the echo
     and inside the answer is passed over, and a wrong answer still fails."""
-    check, cmd, right, failure = _drivers()[driver]
-    echo = cmd.encode() + b"\r\n"
-    check(Scripted(LEASE + echo + LEASE + right + b"\r\n/> "))
-    if driver != "disk":
-        assert "PASS: `cat s` prints ['mounted']" in capsys.readouterr().out
-    with pytest.raises(failure):
-        check(Scripted(LEASE + echo + LEASE + b"locked\r\n/> "))
+    def reads(name, check, cmd, right, failure):
+        echo = cmd.encode() + b"\r\n"
+        check(Scripted(LEASE + echo + LEASE + right + b"\r\n/> "))
+        if name != "disk":
+            assert "PASS: `cat s` prints ['mounted']" in capsys.readouterr().out
+        with pytest.raises(failure):
+            check(Scripted(LEASE + echo + LEASE + b"locked\r\n/> "))
+
+    assert_rows(reads, [(name, (name, *row)) for name, row in _drivers().items()])

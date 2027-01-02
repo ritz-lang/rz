@@ -46,7 +46,7 @@ import time
 from collections.abc import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines, is_prompt_line  # noqa: E402
+from shell_session import EXIT_MARKERS, PROMPT, Console, _in_order, _listing, _lines, end_qemu, is_prompt_line  # noqa: E402
 
 SMALL_FILES = 200
 MANY_FILES = 2000
@@ -317,9 +317,7 @@ def drive(log_path: str, timeout: float, qemu: list[str], session: Session,
         print(f"FAIL: {why}")
         return 1
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        end_qemu(proc)
         srv.close()
         try:
             os.unlink(sock_path)
