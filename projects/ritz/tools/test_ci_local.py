@@ -1218,6 +1218,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         # The OS image, built once per compiler; every boot below
         # consumes it read-only (SKIP_BUILD=1).
         "bash projects/indium/tools/build_os.sh",
+        # netstack's timing test, which rz fails with 1 or 2.
+        './rz test "$pkg" "${GATE_QUIET_TEST#"$pkg/"}" --compiler ritz1',
         # The Tier-1 boot, one step per ESP. The native
         # step ends with its KVM boot (SKIP, exit 0, without /dev/kvm;
         # exit 3 only for the same missing tools).
@@ -1817,6 +1819,7 @@ SPEC_TIER_STEPS = [
     ("build-all", "Smoke stack (start every server and CLI, real requests)"),
     ("build-all", "Build ritz1 for Harland (the initramfs's /bin/ritz1)"),
     ("build-all", "Build the OS image"),
+    ("build-all", "TCP snapshot budget, with nothing beside it"),
     ("build-all", "Boot harland under OVMF (native ESP + KVM, init Tier-1 suite)"),
     ("build-all", "Boot harland under OVMF (GRUB-EFI, its reboot + Goliath 1 conversion, init Tier-1 suite)"),
     ("test-all", "Seed the toolchain job's build"),
@@ -3522,11 +3525,90 @@ def test_a_quiet_boot_runs_last_and_alone(tmp_path, monkeypatch, capsys):
     log.unlink()
     assert ci_local.main(["--parallel", "--job", "timing", "--job", "slow"]) == 0
     assert log.read_text().split() == ["build", "other", "e2e", "slow", *timed]
-    assert "[boot pool] Boot timed: the host is quiet after" in capsys.readouterr().out
+    assert "[ci-local] Boot timed: the host is quiet after" in capsys.readouterr().out
     wf.write_text(wf.read_text().replace(
         "      - name: Slow\n", "      - name: Boot slow\n        env: {GATE_QUIET: '1'}\n"))
     with pytest.raises(SystemExit, match="GATE_QUIET.*slow, timing|GATE_QUIET.*timing, slow"):
         ci_local.main(["--parallel", "--job", "timing", "--job", "slow"])
+
+
+QUIET_TEST_WF = """\
+jobs:
+  timing:
+    steps:
+      - name: Timed test
+        run: echo timed:$GATE_QUIET_TEST >> {log}
+        env:
+          GATE_QUIET: '1'
+          GATE_QUIET_TEST: 'p/test/test_t.ritz'
+      - name: Build image
+        run: echo build >> {log}
+  sweep:
+    steps:
+      - name: Test workspace
+        run: |
+          sleep 0.5
+          echo sweep:${{RZ_GATE_EXCEPT:-all}} >> {log}
+"""
+
+
+@pytest.mark.integration
+def test_the_sweep_leaves_out_a_timing_test_only_when_a_quiet_step_runs_it(
+        tmp_path, monkeypatch):
+    """A package test judged on time runs in a GATE_QUIET step, once every
+    other job has exited, and not in the loaded sweep too.  The sweep keeps it
+    in every run whose quiet step is not selected or is skipped."""
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    wf.write_text(QUIET_TEST_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("RZ_GATE_EXCEPT", raising=False)
+    timed = "p/test/test_t.ritz"
+    both = ["--parallel", "--job", "timing", "--job", "sweep"]
+    for argv, ran in ((both, ["build", f"sweep:{timed}", f"timed:{timed}"]),
+                      (["--job", "sweep"], ["sweep:all"]),
+                      ([*both, "--skip", "Timed test"], ["build", "sweep:all"])):
+        log.unlink(missing_ok=True)
+        assert ci_local.main(argv) == 0
+        assert log.read_text().split() == ran, argv
+
+
+@pytest.mark.integration
+def test_the_gate_runs_the_tcp_snapshot_budget_quietly(tmp_path):
+    """main.yml's own commands, with a stub `./rz`: the sweep passes what it
+    is told to leave out, and the quiet step runs that file, in every tier,
+    unless the diff does not reach its package."""
+    steps = ci_local.load_steps()
+    quiet = [s for s in steps if ci_local.QUIET_TEST_ENV in s.env]
+    assert [s.env[ci_local.QUIET_TEST_ENV] for s in quiet] == [
+        "harland/netstack/test/test_tcp_snapshot.ritz"]
+    step = quiet[0]
+    assert ci_local.is_quiet(step) and not ci_local.tier_skips(step, "spec")
+    assert step.job in ci_local.GATE_JOBS
+    assert (ci_local.REPO_ROOT / "projects" / step.env[ci_local.QUIET_TEST_ENV]).is_file()
+
+    rz = tmp_path / "rz"
+    rz.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > argv\n')
+    rz.chmod(0o755)
+
+    def argv(s, **env):
+        (tmp_path / "argv").unlink(missing_ok=True)
+        base = {k: v for k, v in os.environ.items()
+                if k not in (ci_local.PACKAGES_ENV, ci_local.EXCEPT_ENV)}
+        subprocess.run(["bash", "-e", "-o", "pipefail", "-c", s.run], cwd=tmp_path,
+                       env={**base, **s.env, **env}, check=True)
+        out = tmp_path / "argv"
+        return out.read_text().split("\n")[:-1] if out.exists() else None
+
+    run = ["test", "harland/netstack", "test/test_tcp_snapshot.ritz", "--compiler", "ritz1"]
+    assert argv(step) == run
+    assert argv(step, **{ci_local.PACKAGES_ENV: "rz,harland/netstack"}) == run
+    assert argv(step, **{ci_local.PACKAGES_ENV: "rz,harland"}) is None
+    sweep = next(s for s in steps if s.name == ci_local.SWEEP_STEP)
+    assert "--except" not in argv(sweep)
+    swept = argv(sweep, **{ci_local.EXCEPT_ENV: "a/test/test_b.ritz"})
+    assert swept[swept.index("--except") + 1] == "a/test/test_b.ritz"
 
 
 @pytest.mark.unit
@@ -3535,7 +3617,7 @@ def test_the_boots_judged_on_timing_are_the_quiet_ones():
     limit.  A quiet boot adds its whole length to the gate's wall, so a boot
     joins this list only for that."""
     quiet = [s.run.split("projects/harland/tools/")[-1].strip()
-             for s in ci_local.load_steps() if ci_local.is_quiet_boot(s)]
+             for s in ci_local.load_steps() if ci_local.is_boot_step(s.name) and ci_local.is_quiet(s)]
     assert sorted(quiet) == ["boot_suite.sh lx", "test_scaling_boot.sh",
                              "test_selfbuild_boot.sh",
                              "test_service_sched_boot.sh"]

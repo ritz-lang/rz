@@ -1,5 +1,5 @@
 # test_filter.ritz - the test files `rz test PKG PATTERN...` runs, and the
-# packages `rz test --all --only LIST` runs.
+# packages and files `rz test --all [--only LIST] [--except LIST]` runs.
 #
 # A pattern names a test file by its stem (`test_connection`), its basename
 # (`test_connection.ritz`), its path below the package
@@ -9,14 +9,15 @@
 # `-f` filter, which `-k` passes through.
 
 import ritzlib.fmt
-import ritzlib.fs { path_basename, path_stem }
+import ritzlib.fs { is_file, path_basename, path_join, path_stem }
 import ritzlib.glob { glob_match }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty, span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { SplitIter, StrView }
+import lib.absolute { absolute_or_given }
 import src.args { Args, lists_package }
 
 # Why a filter cannot be run.
@@ -27,6 +28,8 @@ pub enum FilterError
     OnlyWithoutAll          # --only given without --all
     NoPackage               # --only with no package list
     UnknownPackage(StrView) # an --only item that names no workspace package
+    ExceptWithoutAll        # --except given without --all
+    UnknownFile(StrView)    # an --except item that is no file under projects/
 
 impl FilterError
     # The failure as the one line the caller prints.
@@ -45,6 +48,10 @@ impl FilterError
                 out.push_str("--only needs a comma-separated package list")
             UnknownPackage(name) =>
                 format_into(@&out, "--only names `{name}`, which is not a workspace package")
+            ExceptWithoutAll =>
+                out.push_str("--except narrows --all; one project needs no --except")
+            UnknownFile(name) =>
+                format_into(@&out, "--except names `{name}`, which is no file under projects/")
         out
 
 # The files of `discovered` (full paths below `pkg_dir`, in discovery order)
@@ -92,25 +99,59 @@ fn names_file(pkg_dir: StrView, file: StrView, pattern: StrView) -> bool
 pub struct TestSelection
     patterns: [StrView]         # test files, as select_test_files reads them
     names: Option<StrView>      # ritzunit's `-f EXPR` within each file
+    left_out: Vec<String>       # full paths of files not to run
 
 impl TestSelection
     # The selection `rz test PROJECT [PATTERN...] [-k EXPR]` names; views
     # into `args`.
     pub fn of(args: @Args) -> TestSelection
-        TestSelection { patterns: span_from_vec<StrView>(@args.patterns), names: args.names }
+        TestSelection { patterns: span_from_vec<StrView>(@args.patterns), names: args.names,
+                        left_out: vec_new<String>() }
 
-    # Every test of the package.
-    pub fn everything() -> TestSelection
-        TestSelection { patterns: span_empty<StrView>(), names: None }
+    # Every test of the package but the files `left_out` (excepted_files) names.
+    pub fn all_but(left_out: Vec<String>) -> TestSelection
+        TestSelection { patterns: span_empty<StrView>(), names: None, left_out: left_out }
 
     # True when a pattern or a name narrows the run.
     pub fn is_narrowed(self: @TestSelection) -> bool
         self.patterns.len > 0 or self.names.is_some()
 
-    # The files of `discovered` the patterns name (select_test_files).
+    # The files of `discovered` the patterns name (select_test_files), without
+    # the ones left out.
     pub fn files(self: @TestSelection, pkg_dir: StrView,
                  discovered: Vec<String>) -> Result<Vec<String>, FilterError>
-        select_test_files(pkg_dir, discovered, self.patterns)
+        let named: Vec<String> = select_test_files(pkg_dir, discovered, self.patterns)?
+        Ok(without_files(named, @self.left_out))
+
+# `files` without the ones `left_out` holds, in their order.
+pub fn without_files(files: Vec<String>, left_out: @Vec<String>) -> Vec<String>
+    if left_out.len == 0
+        return files
+    var kept: Vec<String> = vec_new<String>()
+    for i in 0..files.len
+        let file: StrView = files[i].as_view()
+        if not contains_text(left_out, file)
+            kept.push(string_from(file))
+    kept
+
+# The full paths of the files `except`, an `--except` list of paths under
+# projects/, names; none for no list. An item that is no file is an error, so
+# a renamed test does not quietly rejoin the sweep.
+pub fn excepted_files(except: Option<StrView>) -> Result<Vec<String>, FilterError>
+    var files: Vec<String> = vec_new<String>()
+    let list: StrView = match except
+        Some(l) => l
+        None => return Ok(files)
+    var items: SplitIter = list.split(',')
+    while true
+        match items.next()
+            Some(item) =>
+                let path: String = path_join("projects", item)
+                if not is_file(path.as_view())
+                    return Err(FilterError.UnknownFile(item))
+                files.push(absolute_or_given(path.as_view()))
+            None => break
+    Ok(files)
 
 # Ok when `args` names a selection a run can make: -k needs an expression,
 # and patterns and -k choose within one package, not across --all.
@@ -129,6 +170,8 @@ pub fn check_selection(args: @Args) -> Result<(), FilterError>
             if list.len == 0
                 return Err(FilterError.NoPackage)
         None => pass
+    if args.except.is_some() and not args.all_projects
+        return Err(FilterError.ExceptWithoutAll)
     Ok(())
 
 # The packages of `projects` (in discovery order) that `only`, an `--only`

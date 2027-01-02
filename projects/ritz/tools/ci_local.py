@@ -207,8 +207,9 @@ without KVM, exactly the old serial run). A boot step's `timeout-minutes` is
 enforced, so a stalled OVMF/QEMU guest ends as rc 124, not a hang. When
 `--diff-base` says the boots' read set is reachable, they run right after the
 steps that build their image, before the rest of their job (AGAST #5064):
-a change that breaks a boot goes red early instead of after the suite.  A boot
-step whose `env:` sets GATE_QUIET runs last, once every other job has exited.
+a change that breaks a boot goes red early instead of after the suite.  A
+step whose `env:` sets GATE_QUIET runs last, once every other job has exited;
+one that names a package test in GATE_QUIET_TEST takes it out of the sweep.
 
 `--shard-plan N` runs nothing: it prints the jobs this run would select as
 at most N sets for N hosts, balanced by each job's recorded cost
@@ -521,8 +522,8 @@ def is_boot_step(name: str) -> bool:
     return name.startswith("Boot ")
 
 
-# A boot step whose `env:` sets this judges how late work runs, so the rest of
-# the gate beside it fails it: it runs last in its job, by itself, and under
+# A step whose `env:` sets this is judged on time, so the rest of the gate
+# beside it fails it: it runs last in its job, by itself, and under
 # --parallel once every other job has exited.  GitHub gives a shard a runner
 # of its own and ignores it.
 QUIET_ENV = "GATE_QUIET"
@@ -530,9 +531,29 @@ QUIET_ENV = "GATE_QUIET"
 QUIET_FILE_ENV = "RZ_GATE_QUIET_FILE"
 
 
-def is_quiet_boot(step: Step) -> bool:
-    """Whether `step` is a boot that must have the host to itself."""
-    return is_boot_step(step.name) and step.env.get(QUIET_ENV) == "1"
+# The test file a quiet step runs, `<package>/test/<file>.ritz`: a package test
+# judged on time.  A run that runs the step tells the sweep to leave the file
+# out, through EXCEPT_ENV (`rz test --all --except`).
+QUIET_TEST_ENV = "GATE_QUIET_TEST"
+EXCEPT_ENV = "RZ_GATE_EXCEPT"
+
+
+def is_quiet(step: Step) -> bool:
+    """Whether `step` must have the host to itself."""
+    return step.env.get(QUIET_ENV) == "1"
+
+
+def except_quiet_tests(steps: list[Step], selected: list[str], skip: list[str],
+                       tier: str) -> None:
+    """Tell the sweep to leave out the tests this run's own quiet steps run.
+    One whose step is not selected, or is skipped, stays in the sweep, so no
+    run drops it."""
+    tests = [s.env[QUIET_TEST_ENV] for s in steps
+             if is_quiet(s) and QUIET_TEST_ENV in s.env and s.job in selected
+             and s.name not in skip and not tier_skips(s, tier)]
+    for s in steps:
+        if tests and s.name == SWEEP_STEP:
+            s.env[EXCEPT_ENV] = ",".join(tests)
 
 
 def wait_for_quiet(step: Step) -> None:
@@ -544,7 +565,7 @@ def wait_for_quiet(step: Step) -> None:
     t0 = time.monotonic()
     while not Path(path).exists():
         time.sleep(0.1)
-    print(f"[boot pool] {step.name}: the host is quiet after "
+    print(f"[ci-local] {step.name}: the host is quiet after "
           f"{time.monotonic() - t0:.0f}s", flush=True)
 
 
@@ -1405,10 +1426,10 @@ def plan_boot_order(steps: list[Step], boot_names: set[str], *,
     (`likely`), those prerequisites run, then the boots, then everything
     else -- so a kernel change that breaks a boot goes red early instead of
     after the job's whole suite.  Without a likely verdict the declared order
-    stands: a gate that cannot name the cause reorders nothing.  A quiet boot
+    stands: a gate that cannot name the cause reorders nothing.  A quiet step
     (QUIET_ENV) runs after every other step either way.
     """
-    quiet = [s for s in steps if s.name in boot_names and is_quiet_boot(s)]
+    quiet = [s for s in steps if is_quiet(s)]
     if quiet:
         boot_names = boot_names - {s.name for s in quiet}
         steps = [s for s in steps if s not in quiet]
@@ -1442,7 +1463,7 @@ def plan_boot_groups(order: list[Step], boot_by_name: dict[str, Step],
     groups: list[list[Step]] = []
     current: list[Step] = []
     for s in order:
-        if s.name in boot_by_name and is_quiet_boot(s):
+        if s.name in boot_by_name and is_quiet(s):
             groups.extend(g for g in (current, [boot_by_name[s.name]]) if g)
             current = []
         elif s.name in boot_by_name:
@@ -1645,7 +1666,7 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     ran_boots: set[str] = set()
 
     def run_boot_group(group: list[Step]) -> None:
-        if is_quiet_boot(group[0]):
+        if is_quiet(group[0]):
             wait_for_quiet(group[0])
         print(f"\n{'=' * 70}", flush=True)
         print(f"[boot pool] {len(group)} boot step(s) from "
@@ -1697,6 +1718,8 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
         if s.name in ran_early:
             continue
         if s.name != PYTEST_STEP:
+            if is_quiet(s) and not args.dry_run:
+                wait_for_quiet(s)
             run(s)
             continue
         # its cost report orders the next gate's pre-pass.
@@ -2161,9 +2184,9 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     """
     needs = needs or {}
     by_job = {job: [s for s in chosen if s.job == job] for job in selected}
-    quiet_jobs = [job for job in selected if any(map(is_quiet_boot, by_job[job]))]
+    quiet_jobs = [job for job in selected if any(map(is_quiet, by_job[job]))]
     if len(quiet_jobs) > 1:
-        raise SystemExit(f"{QUIET_ENV} boots in more than one job would wait "
+        raise SystemExit(f"{QUIET_ENV} steps in more than one job would wait "
                          f"for each other: {', '.join(quiet_jobs)}")
     total_jobs = gate_jobs_total()
     boot_shares = boot_pool_shares(boot_pool.pool_width(),
@@ -2529,6 +2552,8 @@ def main(argv: list[str] | None = None) -> int:
         for name in args.package_scoped_out:
             print(f"SKIPPED {name}: the diff reaches no package (tools/gate_scope.py)",
                   flush=True)
+
+    except_quiet_tests(steps, selected, args.skip, args.tier)
 
     # one hand-off directory for the run, outside every job's
     # checkout, where the toolchain job packs its build and the jobs that

@@ -249,7 +249,9 @@ the Python build system does that and prints the per-file verdicts. `test --all`
 and test files as units of one worker pool (`src/test_sweep.ritz`), the
 same `PKG` lines in plan order. `test --all --only a,b` sweeps only the
 packages listed, refusing a name that is not one: the way to run one
-package's files on the pool. `--update-snapshots` is parsed and forwarded to
+package's files on the pool. `test --all --except a/test/test_x.ritz` leaves
+those test files out, each named by its path under `projects/`; a path that is
+no file is refused. `--update-snapshots` is parsed and forwarded to
 the test path (ritzunit's snapshot switch, #5232).
 
 ## Parity harness
@@ -398,6 +400,7 @@ Options:
     --lib                       new: scaffold a library, not a binary
     -k EXPR                     test: run only the tests EXPR names
     --only LIST                 test --all: only the packages LIST names (a,b)
+    --except LIST               test --all: all but the test files LIST names
     --release                   Build with release profile
     --no-cache                  build: rebuild every target
     --target-os OS              build: only the [[bin]]s for OS (linux, harland)
