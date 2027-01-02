@@ -18,10 +18,10 @@ kernel's in-kernel `NetDevice` (`kernel/src/drivers/ena/`).
 ## Shape
 
 `EnaNic<R: Regs, M: Mem64>` is a library like the virtio-net and e1000e
-NICs: it makes no syscalls. Its owner maps BAR0 (the registers) and BAR2
-(the low-latency queue's device memory, write-combined), allocates the eight
-DMA runs `run_bytes` names (zeroed, as `DrvDmaAlloc` gives them), and calls
-`up` with the windows' lengths and the MSI-X entry the queue pair
+NICs: it makes no syscalls. Its owner maps BAR0 (the registers) and, on a
+function that has it, BAR2 (the low-latency queue's device memory), allocates
+the nine DMA runs `EnaRun` names (zeroed, as `DrvDmaAlloc` gives them), and
+calls `up` with the windows, their lengths and the MSI-X entry the queue pair
 interrupts on (`ena_io_vector`: the boot record's RX entry). The register
 and LLQ windows are traits (`nic/src/mmio.ritz`), so the same driver runs
 over `MmioRegs` on the device and over a model in the host tests.
@@ -37,10 +37,12 @@ over `MmioRegs` on the device and over a model in the host tests.
    (AENQ) over their runs; mask the admin interrupt (the admin queue is
    polled, one command at a time, a phase bit per lap).
 4. `GET_FEATURE` device attributes (the MAC, the largest MTU, the feature
-   bits); `GET`/`SET_FEATURE` LLQ; `GET`/`SET_FEATURE` AENQ config
+   bits); `GET`/`SET_FEATURE` LLQ where there is one; `GET`/`SET_FEATURE`
+   AENQ config
    (link change, fatal error, keep-alive); `SET_FEATURE` MTU 1500 when the
    device has the feature.
-5. `CREATE_CQ` and `CREATE_SQ` for TX (placement DEV: the LLQ) and for RX
+5. `CREATE_CQ` and `CREATE_SQ` for TX (placement DEV: the LLQ; HOST without
+   one) and for RX
    (placement HOST), both CQs on the one MSI-X entry, then post every RX
    buffer the ring's share allows.
 
@@ -55,6 +57,25 @@ is Linux's default layout and the one asked for first), then the frame's
 first 96 bytes inline. The rest, if any, the device reads by DMA from the
 frame's TX buffer. The doorbell rings at `kick`, or mid-burst when the
 device caps the bytes between doorbells (`LIMIT_TX_BURST`).
+
+### TX without an LLQ: the host ring
+
+A t3's ENA has neither BAR2 nor the LLQ feature. As Linux does
+(`ena_set_queues_placement_policy`), `up` then creates the TX queue with
+placement HOST over the `TxSq` run, and it does the same when a device has
+only one of the two. An LLQ offered in no layout the driver knows is still
+refused (`EnaUpError.LlqLayout`).
+
+Each frame is one 16-byte descriptor naming its whole TX buffer. The header
+length stays 0, which leaves the device to find the headers in the buffer.
+The doorbell is written after the frame and the descriptor are visible. The
+driver never reads the ring back. At most `ENA_RING_USABLE` frames are out, so no descriptor the
+device may still read is overwritten.
+
+The device reads this ring by DMA, so it is a run like the others: an IOVA in
+the NIC's domain when isolated, a physical address when trusted, and checked
+against the device's address width either way. An LLQ device gets the run too
+and is never told its address.
 
 ### RX
 
@@ -89,12 +110,13 @@ without translation (every EC2 instance), bus master on for a trusted owner
 (`RING1_DRIVER.md` "Trusted DMA"). MSI-X entries 0-2 go to one vector on the
 BSP; the queue pair interrupts on entry 1, the boot record's RX entry.
 
-netd gets two windows (`driver_abi.boot`): `ENA_WINDOW_REGS`, BAR0 from its
+netd gets one or two windows (`driver_abi.boot`): `ENA_WINDOW_REGS`, BAR0 from its
 first byte up to the first page of its MSI-X table or PBA, which the kernel
 keeps (`window_below_msix`, `kernel/src/drivers/virtio/window.ritz`), and `ENA_WINDOW_LLQ`, BAR2
-whole. `DrvMmioMap` maps both uncached: the LLQ is not write-combined yet,
+whole, on a function that has BAR2 (`drivers/ena/llq_bar.ritz`; the log says
+`no BAR2` otherwise). `DrvMmioMap` maps both uncached: the LLQ is not write-combined yet,
 which costs TX speed, not correctness. netd matches `NIC_KIND_ENA` once
-(`system/src/nicboot.ritz`), allocates the eight runs and runs its loop on
+(`system/src/nicboot.ritz`), allocates the nine runs and runs its loop on
 `EnaNic`. It never frees a run while it holds the device: a trusted run goes
 only after the reset at its exit.
 
@@ -113,9 +135,11 @@ command against the model's answers, BAR2 is a host array, and the tests
 play the device's side of TX (read the lines up to the doorbell and
 complete them), RX (fill the next posted buffer) and the AENQ. Every
 bring-up error is reached, each admin step held silent, refused and
-answered with the wrong id, and both rings run past three phase laps.
+answered with the wrong id, and both rings run past three phase laps. The
+same model without BAR2 and the LLQ feature runs the host TX ring.
 
 `test/test_window_below_msix.ritz` holds the register window's bound,
+`test/test_ena_llq_bar.ritz` what BAR2 may be,
 `system/test/test_nicboot.ritz` the record netd accepts, and
 `ritz0/tests/test_harland_ena_ring1.py` the probe's order and the one-owner
 rule. No QEMU boot reaches the device.

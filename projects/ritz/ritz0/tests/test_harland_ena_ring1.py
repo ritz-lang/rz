@@ -74,10 +74,12 @@ def test_a_trusted_ena_is_reset_with_bus_master_off_before_netd_aims_it():
 
 @pytest.mark.unit
 def test_netds_windows_keep_the_msix_table_and_quiesce_resets_the_ena():
-    """The register window stops below the MSI-X table; the grant records
-    how to reset the ENA and stop its bus mastering when netd dies."""
+    """The register window stops below the MSI-X table, and a function without
+    BAR2 is granted that window alone; the grant records how to reset the ENA
+    and stop its bus mastering when netd dies."""
     probe = _fn_body(_code(ENA_RING1), "ena_ring1_probe")
     _in_order(probe, "window_below_msix(", "if regs_len < ENA_REGS_LEN as u64", "ena_window(bar0, regs_len")
+    _in_order(probe, "LlqBar.Absent => None", "window_count: 1", "grant.window_count = 2", "Some(grant)")
     assert "bus: DeviceBus.Pci(dev)" in probe and "reset: DeviceReset.Ena(regs)" in probe
     reset = _fn_body(_code(DRIVER), "device_reset")
     assert re.search(r"DeviceReset\.Ena\(regs\) =>\n\s+let ena_ended: EnaReset = ena_reset\(regs\)\n"

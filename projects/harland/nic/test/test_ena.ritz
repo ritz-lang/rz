@@ -9,7 +9,8 @@
 # second host array written 64 bits at a time. Any admin command can be
 # held silent, refused or answered with the wrong id, and each handshake
 # held stuck, to test the errors. The device's I/O is the tests':
-# device_send reads the LLQ lines up to the TX doorbell and completes them,
+# device_send reads the LLQ lines, or with TX placed in host memory the
+# descriptors of the TX ring, up to the TX doorbell and completes them,
 # device_receive fills the next posted RX buffer and completes it, and
 # device_event writes an AENQ entry. The IOVAs are arbitrary numbers
 # distinct from the CPU addresses, so a mix-up of the two names no buffer.
@@ -76,6 +77,7 @@ var g_cq_depth: u16
 var g_tx_db: u32
 var g_llq_off: u32
 var g_no_head_db: bool
+var g_no_bar2: bool
 
 # What the driver asked for.
 var g_cmds: u32
@@ -357,6 +359,7 @@ fn model_reset()
     g_tx_db = TX_SQ_DB
     g_llq_off = LLQ_OFF
     g_no_head_db = false
+    g_no_bar2 = false
     g_cmds = 0
     g_bad_phase = false
     g_unknown_cmd = false
@@ -401,6 +404,7 @@ const ADMIN_CQ_IOVA: u64 = 0x1_0001_0000
 const AENQ_IOVA: u64 = 0x1_0002_0000
 const TX_CQ_IOVA: u64 = 0x1_0003_0000
 const RX_SQ_IOVA: u64 = 0x1_0004_0000
+const TX_SQ_IOVA: u64 = 0x1_0006_0000
 const RX_CQ_IOVA: u64 = 0x1_0005_0000
 const RX_POOL_IOVA: u64 = 0x2000_0000
 const TX_POOL_IOVA: u64 = 0x3000_0000
@@ -409,6 +413,7 @@ var g_admin_sq: [256]u64
 var g_admin_cq: [256]u64
 var g_aenq: [128]u64
 var g_tx_cq: [256]u64
+var g_tx_sq: [512]u64
 var g_rx_sq: [512]u64
 var g_rx_cq: [512]u64
 var g_rx_pool: [65536]u64
@@ -427,14 +432,18 @@ fn dma() -> EnaDma
         admin_cq: run(@g_admin_cq as u64, ADMIN_CQ_IOVA),
         aenq: run(@g_aenq as u64, AENQ_IOVA),
         tx_cq: run(@g_tx_cq as u64, TX_CQ_IOVA),
+        tx_sq: run(@g_tx_sq as u64, TX_SQ_IOVA),
         rx_sq: run(@g_rx_sq as u64, RX_SQ_IOVA),
         rx_cq: run(@g_rx_cq as u64, RX_CQ_IOVA),
         rx_pool: run(@g_rx_pool as u64, RX_POOL_IOVA),
         tx_pool: run(@g_tx_pool as u64, TX_POOL_IOVA)
     }
 
-fn windows() -> EnaWindows
-    EnaWindows { regs_len: REGS_LEN, llq_len: LLQ_LEN }
+# BAR2, where the model has one.
+fn llq_window() -> Option<LlqWindow<Llq>>
+    if g_no_bar2
+        return None
+    Some(LlqWindow { mem: Llq { unused: 0 }, len: LLQ_LEN })
 
 # up() over the model as model_reset left it (and as a test then changed
 # it), the rings zeroed as DrvDmaAlloc gives them.
@@ -446,9 +455,10 @@ fn try_up_with(d: EnaDma) -> Result<NetInfo, EnaUpError>
     for i in 0..128
         g_aenq[i] = 0
     for i in 0..512
+        g_tx_sq[i] = 0
         g_rx_sq[i] = 0
         g_rx_cq[i] = 0
-    g_nic.up(Model { unused: 0 }, Llq { unused: 0 }, windows(), d, VECTOR)
+    g_nic.up(Model { unused: 0 }, REGS_LEN, llq_window(), d, VECTOR)
 
 fn try_up() -> Result<NetInfo, EnaUpError>
     try_up_with(dma())
@@ -465,15 +475,24 @@ fn fresh() -> @&EnaNic<Model, Llq>
     g_log_len = 0
     @&g_nic
 
-# The device sends every LLQ line from its head up to the TX doorbell and
+# The TX descriptor at `n`, and the line it heads: in BAR2 where the SQ was
+# created there, else in the ring at the address CREATE_SQ gave.
+fn tx_entry(n: u32) -> [u8]
+    let slot: u64 = (n % ENA_RING) as u64
+    if (g_tx_sq_cmd.sq_caps_2 & 0xF) == PLACEMENT_DEV
+        let line_at: u64 = @g_llq as u64 + (g_llq_off as u64) + slot * (LLQ_LINE_BYTES as u64)
+        return span_from_ptr<u8>(line_at as *u8, LLQ_LINE_BYTES as i64)
+    let base: u64 = (g_tx_sq_cmd.sq_ba_lo as u64) | ((g_tx_sq_cmd.sq_ba_hi as u64) << 32)
+    let at: u64 = @g_tx_sq as u64 + (base - TX_SQ_IOVA) + slot * (TX_DESC_BYTES as u64)
+    span_from_ptr<u8>(at as *u8, TX_DESC_BYTES as i64)
+
+# The device sends every TX entry from its head up to the TX doorbell and
 # completes each one.
 fn device_send() -> u32
     var sent: u32 = 0
     let before: i64 = (g_llq_set.descs_before_header_enabled as i64) * (TX_DESC_BYTES as i64)
     while (g_tx_head & DOORBELL_MASK) != reg(g_tx_db)
-        let line_off: u64 = ((g_tx_head % ENA_RING) as u64) * (LLQ_LINE_BYTES as u64)
-        let line_at: u64 = @g_llq as u64 + (g_llq_off as u64) + line_off
-        let line: [u8] = span_from_ptr<u8>(line_at as *u8, LLQ_LINE_BYTES as i64)
+        let line: [u8] = tx_entry(g_tx_head)
         let d: TxDesc = TxDesc {
             len_ctrl: endian_read_u32_le(line, 0),
             meta_ctrl: endian_read_u32_le(line, 4),
@@ -632,6 +651,7 @@ fn test_run_bytes_cover_each_ring_and_pool() -> i32
     assert EnaRun.AdminSq.bytes() == 2048 and EnaRun.AdminCq.bytes() == 2048
     assert EnaRun.Aenq.bytes() == 1024
     assert EnaRun.TxCq.bytes() == 2048
+    assert EnaRun.TxSq.bytes() == 4096
     assert EnaRun.RxSq.bytes() == 4096 and EnaRun.RxCq.bytes() == 4096
     assert EnaRun.RxPool.bytes() == 256 * 2048 and EnaRun.TxPool.bytes() == 256 * 2048
     0
@@ -895,7 +915,6 @@ fn test_up_negotiates_llq_events_and_mtu() -> i32
     assert g_llq_set.stride_enabled == LLQ_STRIDE_MULTIPLE_DESCS
     assert g_llq_set.accel_flags == (LLQ_ACCEL_DISABLE_META_CACHING | LLQ_ACCEL_LIMIT_TX_BURST)
     assert g_llq_set.max_tx_burst_bytes == 0
-    assert g_nic.layout.burst_lines == 8
     assert g_aenq_enabled == AENQ_GROUPS_WANTED
     assert g_mtu_set == 1500
     0
@@ -935,6 +954,7 @@ fn test_up_creates_tx_on_the_llq_and_rx_in_host_memory() -> i32
     assert g_rx_cq_cmd.cq_ba_lo == 0x0005_0000 and g_rx_cq_cmd.cq_ba_hi == 1
     assert g_tx_sq_cmd.sq_identity == (SQ_DIRECTION_TX << 5)
     assert (g_tx_sq_cmd.sq_caps_2 & 0xF) == PLACEMENT_DEV
+    assert g_nic.tx_place_name().eq("on the LLQ"), "the owner's log line"
     assert g_tx_sq_cmd.sq_ba_lo == 0 and g_tx_sq_cmd.sq_ba_hi == 0 and g_tx_sq_cmd.cq_idx == 0
     assert g_tx_sq_cmd.sq_depth == 256 and g_tx_sq_cmd.sq_caps_3 == SQ_PHYSICALLY_CONTIGUOUS
     assert g_rx_sq_cmd.sq_identity == (SQ_DIRECTION_RX << 5)
@@ -992,13 +1012,10 @@ fn test_a_fatal_device_stops_the_admin_wait() -> i32
     0
 
 [[test]]
-fn test_up_refuses_no_llq_a_small_mtu_and_a_short_queue() -> i32
-    model_reset()
-    g_features = g_features & (ALL_ONES ^ (1 << (FEAT_LLQ as u32)))
-    assert failed_as(try_up(), EnaUpError.NoLlq)
+fn test_up_refuses_an_unknown_llq_a_small_mtu_and_a_short_queue() -> i32
     model_reset()
     g_offer.entry_size_supported = 2
-    assert failed_as(try_up(), EnaUpError.NoLlq)
+    assert failed_as(try_up(), EnaUpError.LlqLayout)
     model_reset()
     g_max_mtu = 1499
     assert failed_as(try_up(), EnaUpError.Mtu)
@@ -1040,10 +1057,128 @@ fn test_up_refuses_a_run_past_the_dma_width() -> i32
     d.tx_cq.iova = 0x4000
     d.rx_sq.iova = 0x5000
     d.rx_cq.iova = 0x6000
+    d.tx_sq.iova = 0x7000
     d.rx_pool.iova = 0xFFFF_FFFF - 256 * 2048
     d.tx_pool.iova = 0xFFFF_FFFF - 256 * 2048 + 2
     model_reset()
     set_reg(REG_CAPS, caps(32))
+    assert failed_as(try_up_with(d), EnaUpError.DmaWidth)
+    0
+
+# ---------------------------------------------------------------------------
+# A device without a low-latency queue: TX in host memory
+# ---------------------------------------------------------------------------
+
+# A t3's ENA: BAR0 alone, no LLQ feature, and no CQ head doorbells.
+fn no_llq_model()
+    model_reset()
+    g_no_bar2 = true
+    g_no_head_db = true
+    g_features = g_features & (ALL_ONES ^ feature_bit(FEAT_LLQ))
+
+[[test_helper]]
+fn fresh_host() -> @&EnaNic<Model, Llq>
+    no_llq_model()
+    match try_up()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "up() without an LLQ"
+    g_nic.kick()
+    g_log_len = 0
+    @&g_nic
+
+# No LLQ command is sent, and the TX SQ is a host ring at its run's address.
+[[test]]
+fn test_up_without_an_llq_places_tx_in_host_memory() -> i32
+    fresh_host()
+    assert g_cmds == ADMIN_STEPS - 2, "neither GET nor SET of the LLQ"
+    assert g_nic.tx_place_name().eq("in host memory"), "the owner's log line"
+    assert not g_unknown_cmd and not g_bad_phase
+    assert (g_tx_sq_cmd.sq_caps_2 & 0xF) == PLACEMENT_HOST
+    assert g_tx_sq_cmd.sq_ba_lo == 0x0006_0000 and g_tx_sq_cmd.sq_ba_hi == 1
+    assert g_tx_sq_cmd.sq_depth == 256 and g_tx_sq_cmd.sq_caps_3 == SQ_PHYSICALLY_CONTIGUOUS
+    0
+
+# Linux takes the host ring in both halves of the mismatch: the feature
+# without BAR2, and BAR2 without the feature.
+[[test]]
+fn test_up_needs_both_bar2_and_the_feature_for_an_llq() -> i32
+    model_reset()
+    g_no_bar2 = true
+    assert try_up().is_ok(), "the feature without BAR2"
+    assert (g_tx_sq_cmd.sq_caps_2 & 0xF) == PLACEMENT_HOST
+    model_reset()
+    g_features = g_features & (ALL_ONES ^ feature_bit(FEAT_LLQ))
+    assert try_up().is_ok(), "BAR2 without the feature"
+    assert (g_tx_sq_cmd.sq_caps_2 & 0xF) == PLACEMENT_HOST
+    0
+
+# The LLQ offset in the reply means nothing for a host ring; the doorbell's
+# is still checked.
+[[test]]
+fn test_a_host_ring_checks_its_doorbell_and_ignores_the_llq_offset() -> i32
+    no_llq_model()
+    g_llq_off = 0xFFFFFFFF
+    assert try_up().is_ok(), "no line offset to check"
+    no_llq_model()
+    g_tx_db = REGS_LEN as u32
+    assert failed_as(try_up(), EnaUpError.BadOffset(AdminStep.CreateTxSq))
+    0
+
+# The device reads the whole frame from its buffer: nothing inline, and not
+# one write to BAR2.
+[[test]]
+fn test_host_tx_names_the_whole_frame_in_its_descriptor() -> i32
+    let n = fresh_host()
+    send(n, must_tx(n), 1500, 7)
+    assert writes_to(TX_SQ_DB) == 0
+    n.kick()
+    assert writes_to(TX_SQ_DB) == 1 and reg(TX_SQ_DB) == 1
+    let d: TxDesc = get<TxDesc>(@g_tx_sq as u64)
+    assert d.header_len() == 0 and (d.len_ctrl & TX_DESC_LENGTH_MASK) == 1500
+    assert d.addr_lo == TX_POOL_IOVA as u32
+    assert device_send() == 1 and g_sent_len == 1500
+    for i in 0..1500
+        assert g_sent[i] == 7 +% (i as u8)
+    assert g_llq_writes == 0
+    0
+
+[[test]]
+fn test_host_tx_keeps_going_across_phase_laps() -> i32
+    let n = fresh_host()
+    for i in 0..800
+        let t: TxFrame = must_tx(n)
+        assert t.token != NONE
+        send(n, t, 64, i as u8)
+        n.kick()
+        assert device_send() == 1 and g_sent[0] == i as u8
+    assert not g_bad_phase and n.bad_completions == 0 and n.tx_free() == 255
+    0
+
+# The ring is the device's to write as well as read: what it leaves there
+# changes no later frame.
+[[test]]
+fn test_host_tx_refuses_to_trust_the_ring_s_contents() -> i32
+    let n = fresh_host()
+    for i in 0..512
+        g_tx_sq[i] = 0xFFFF_FFFF_FFFF_FFFF
+    send(n, must_tx(n), 200, 3)
+    n.kick()
+    assert device_send() == 1 and g_sent_len == 200 and g_sent[199] == 3 +% 199
+    assert n.tx_free() == 255 and not g_bad_phase and n.bad_completions == 0
+    0
+
+# An isolated NIC's ring is at an IOVA and a trusted one's at a physical
+# address: CREATE_SQ takes either whole, up to the device's width.
+[[test]]
+fn test_host_tx_ring_address_is_whole_and_inside_the_dma_width() -> i32
+    no_llq_model()
+    var d: EnaDma = dma()
+    d.tx_sq.iova = 0xFFFF_FFFF_F000
+    assert try_up_with(d).is_ok(), "the last page of 48 bits"
+    assert g_tx_sq_cmd.sq_ba_lo == 0xFFFF_F000 and g_tx_sq_cmd.sq_ba_hi == 0xFFFF
+    no_llq_model()
+    d.tx_sq.iova = 0xFFFF_FFFF_F010
     assert failed_as(try_up_with(d), EnaUpError.DmaWidth)
     0
 
