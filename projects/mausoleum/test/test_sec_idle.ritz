@@ -1,0 +1,133 @@
+# test/test_sec_idle.ritz - which silent clients the async servers drop
+import ritzlib.box { Box, box_new }
+import ritzlib.errno { Errno }
+import ritzlib.fd
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_WRONLY, STDOUT }
+import ritzlib.testlib { BackgroundFn, expect_connect, expect_listener, spawn_background_fn }
+import ritzlib.time { sleep_ms }
+import lib.buffer_pool
+import lib.client
+import lib.collection
+import lib.protocol
+import lib.server_async
+
+const IDLE_SECS: i32 = 1
+const WAIT_MS: i32 = 3000
+const POOL_FRAMES: i32 = 64
+const PING_ROOM: i32 = 64
+
+var g_listener: Socket
+
+fn serve_plain() -> i32
+    serve(false)
+
+fn serve_encrypted() -> i32
+    serve(true)
+
+# Serve an empty in-memory collection on g_listener until killed.  The
+# server prints, and spawn_background_fn's child has nowhere to print to.
+fn serve(encrypted: bool) -> i32
+    match fd_open("/dev/null", O_WRONLY, 0)
+        Ok(quiet) => quiet.dup_to(STDOUT)
+        Err(_) => return 1
+    var frames: Box<BufferPool> = match buffer_pool_new(POOL_FRAMES)
+        Some(made) => box_new<BufferPool>(made)
+        None => return 1
+    var collection: Collection = collection_empty()
+    if collection_init(@collection, frames.as_ptr(), 1) < 0
+        return 1
+    let fd: i32 = g_listener.raw()
+    if encrypted
+        return serve_async_encrypted(fd, frames.as_ptr(), null, @collection, IDLE_SECS)
+    serve_async(fd, frames.as_ptr(), null, @collection, IDLE_SECS)
+
+struct Server
+    port: i32
+    running: BackgroundFn
+
+[[test_helper]]
+fn served(body: fn() -> i32) -> Server
+    g_listener = expect_listener()
+    let port: i32 = g_listener.local_port().unwrap_or(0)
+    match spawn_background_fn(body)
+        Ok(r) => Server { port: port, running: r }
+        Err(_) =>
+            assert false, "the server runs"
+            unreachable("a failed assert ends the test")
+
+# Connect to `port`, send `opening` and no more: the server must hang up.
+[[test_helper]]
+fn expect_dropped(port: i32, opening: [u8])
+    var s: Socket = expect_connect(port, WAIT_MS)
+    if opening.len > 0
+        assert s.send(opening).is_ok(), "its first bytes go out"
+    var got: Vec<u8> = vec_new<u8>()
+    match s.recv(@&got, 64)
+        Ok(n) =>
+            assert n == 0, "the server closes the connection"
+        Err(_) =>
+            assert false, "the silent client is dropped, not kept"
+    s.close()
+
+[[test]]
+fn test_async_drops_a_client_that_never_speaks() -> i32
+    let server: Server = served(serve_plain)
+    expect_dropped(server.port, "".as_bytes())
+    0
+
+[[test]]
+fn test_encrypted_async_drops_a_client_that_never_speaks() -> i32
+    let server: Server = served(serve_encrypted)
+    expect_dropped(server.port, "".as_bytes())
+    0
+
+# Half of a handshake key, then nothing.
+[[test]]
+fn test_encrypted_async_drops_a_client_that_stops_inside_its_key() -> i32
+    let server: Server = served(serve_encrypted)
+    expect_dropped(server.port, "0123456789abcdef".as_bytes())
+    0
+
+# Answered, but never connected: a PING is not a session.
+[[test]]
+fn test_async_drops_a_silent_client_that_never_connected() -> i32
+    let server: Server = served(serve_plain)
+    var s: Socket = expect_connect(server.port, WAIT_MS)
+    var ping: MessageBuffer = msgbuf_new(PING_ROOM)
+    build_ping(@ping, 1)
+    assert s.send(msgbuf_bytes(@ping)).is_ok(), "PING goes out"
+    var got: Vec<u8> = vec_new<u8>()
+    assert s.recv(@&got, 64).unwrap_or(0) > 0, "and is answered"
+    assert s.recv(@&got, 64).unwrap_or(-1) == 0, "then the silent client is dropped"
+    s.close()
+    0
+
+# A connected client, silent for three timeouts, is still served.
+[[test_helper]]
+fn expect_kept(port: i32, encrypted: bool)
+    var owner: Box<Client> = client_new()
+    let client: *Client = owner.as_ptr()
+    let dial: fn(*Client, StrView, i32, StrView) -> i32 =
+        if encrypted then client_connect_encrypted else client_connect
+    let connected: i32 = dial(client, "127.0.0.1", port, "idle")
+    assert connected == 0, "the client connects"
+    sleep_ms(WAIT_MS as i64)
+    assert client_ping(client) == 0, "the idle client is still served"
+    client_free(client)
+
+[[test]]
+fn test_async_keeps_a_connected_client_between_requests() -> i32
+    let server: Server = served(serve_plain)
+    expect_kept(server.port, false)
+    0
+
+[[test]]
+fn test_encrypted_async_keeps_a_connected_client_between_requests() -> i32
+    let server: Server = served(serve_encrypted)
+    expect_kept(server.port, true)
+    0

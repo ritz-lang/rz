@@ -83,6 +83,9 @@ import ritzlib.span
 
 const SESSION_MAX: i32 = 256
 
+# The idle_secs mausoleum serves with (serve_async).
+pub const ASYNC_IDLE_SECS: i32 = 60
+
 # Document ids one FIND may return.  nexus keeps at most 64 copies of a
 # slug (repos/wiki_page_repo.ritz's MAX_COPIES); the rest are older copies
 # a lookup never needs.
@@ -133,6 +136,7 @@ pub const ASYNC_MAX_FRAME: i32 = 36896
 
 struct M7SPSession
     in_use: i32                # 1 when the slot is mapped to a live task
+    connected: bool            # a CONNECT has been answered CONNECTED
     parse_state: i32           # PARSE_*
     msg_len: i32               # parsed from header — total bytes for current msg
     have: i32                  # bytes accumulated so far in read_buf
@@ -235,6 +239,7 @@ pub fn m7sp_session_at(idx: i32) -> *M7SPSession
 
 fn m7sp_session_init(idx: i32)
     g_sessions[idx].in_use = 1
+    g_sessions[idx].connected = false
     g_sessions[idx].parse_state = PARSE_NEED_HEADER
     g_sessions[idx].msg_len = 0
     g_sessions[idx].have = 0
@@ -290,6 +295,7 @@ pub fn m7sp_session_destroy(idx: i32)
 # only after receiving the client's, so nothing must persist before then.
 pub fn m7sp_session_init_encrypted(idx: i32)
     g_sessions[idx].in_use = 1
+    g_sessions[idx].connected = false
     g_sessions[idx].parse_state = PARSE_HANDSHAKE_RECV
     g_sessions[idx].msg_len = 0
     g_sessions[idx].have = 0
@@ -988,6 +994,7 @@ fn m7sp_dispatch_connect(reader: *MessageReader, resp: *MessageBuffer, session: 
         build_error(resp, request_id, PROTO_ERR_COLLECTION_REFUSED, "Collection name too long, or too many collections")
         return
     session.collection = bound as i64
+    session.connected = true
     build_connected(resp, request_id, 1)
 
 
@@ -1349,6 +1356,14 @@ fn m7sp_await(submitted: bool, idx: i32) -> TaskStep
         return TaskStep.Pending
     m7sp_close(idx)
 
+# Wait for the session's next request.  A connected client may take as long
+# as it likes over it: a shell or a pooled connection has nothing to say
+# until its user does.
+fn m7sp_await_request(task: @&Task, session: *M7SPSession, idx: i32) -> TaskStep
+    if session.connected
+        task.allow_idle()
+    m7sp_await(task.reset_for_recv(), idx)
+
 fn handle_task_event(task: @&Task) -> TaskStep
     let idx: i32 = task_to_session_idx(task)
     let session: *M7SPSession = @g_sessions[idx]
@@ -1414,7 +1429,7 @@ fn handle_task_event(task: @&Task) -> TaskStep
         session.msg_len = 0
         session.recv_big = 0
 
-        return m7sp_await(task.reset_for_recv(), idx)
+        return m7sp_await_request(task, session, idx)
 
     # ─── A recv completed ───
     let n: i32 = task.io_result
@@ -1576,7 +1591,7 @@ fn enc_on_reply_sent(task: @&Task, idx: i32, session: *M7SPSession) -> TaskStep
     session.have = 0
     session.msg_len = 0
     session.recv_big = 0
-    m7sp_await(task.reset_for_recv(), idx)
+    m7sp_await_request(task, session, idx)
 
 # HANDSHAKE_RECV: collect 32 bytes of client pubkey.
 fn enc_on_handshake_recv(task: @&Task, idx: i32, session: *M7SPSession) -> TaskStep
@@ -1726,9 +1741,8 @@ fn serve_async_refused(state: @&AsyncState, who: StrView, e: Errno) -> i32
 
 # Run `srv` until it stops, then tear it down: 0, or 1 when the loop
 # stopped on an io_uring error.
-fn serve_async_run(srv: @&TaskServer, state: @&AsyncState, handler: fn(@&Task) -> TaskStep, banner: StrView) -> i32
-    # Reasonable defaults; tunable later.
-    srv.set_idle_timeout(60)
+fn serve_async_run(srv: @&TaskServer, state: @&AsyncState, handler: fn(@&Task) -> TaskStep, idle_secs: i32, banner: StrView) -> i32
+    srv.set_idle_timeout(idle_secs)
     srv.set_max_connections(1000)
     shutdown_install(srv)
 
@@ -1750,8 +1764,11 @@ fn serve_async_run(srv: @&TaskServer, state: @&AsyncState, handler: fn(@&Task) -
 # see "Graceful shutdown"), or an io_uring error.
 # Public — main.ritz calls this when --async is passed.
 #
+# A client that keeps the server waiting `idle_secs` seconds is dropped
+# (0: never), except a connected one between requests.
+#
 # Caller retains ownership of `listen_fd` — this function does NOT close it.
-pub fn serve_async(listen_fd: i32, pool: *BufferPool, storage: *Storage, collection: *Collection) -> i32
+pub fn serve_async(listen_fd: i32, pool: *BufferPool, storage: *Storage, collection: *Collection, idle_secs: i32) -> i32
     # Stash the shared resources for the handler to find.
     g_pool = pool as i64
     g_storage = storage as i64
@@ -1771,7 +1788,7 @@ pub fn serve_async(listen_fd: i32, pool: *BufferPool, storage: *Storage, collect
         Ok(s) => s
         Err(e) => return serve_async_refused(@&state, "serve_async", e)
 
-    serve_async_run(srv, @&state, handle_task_event, "Mausoleum (async)")
+    serve_async_run(srv, @&state, handle_task_event, idle_secs, "Mausoleum (async)")
 
 
 # Phase 6: encrypted async serve loop.  Same shape as `serve_async` but
@@ -1780,7 +1797,7 @@ pub fn serve_async(listen_fd: i32, pool: *BufferPool, storage: *Storage, collect
 # ChaCha20-Poly1305 handshake before any M7SP traffic.
 #
 # Caller retains ownership of `listen_fd` — this function does NOT close it.
-pub fn serve_async_encrypted(listen_fd: i32, pool: *BufferPool, storage: *Storage, collection: *Collection) -> i32
+pub fn serve_async_encrypted(listen_fd: i32, pool: *BufferPool, storage: *Storage, collection: *Collection, idle_secs: i32) -> i32
     # Same globals as the plain path — the dispatcher is shared.
     g_pool = pool as i64
     g_storage = storage as i64
@@ -1798,4 +1815,4 @@ pub fn serve_async_encrypted(listen_fd: i32, pool: *BufferPool, storage: *Storag
         Ok(s) => s
         Err(e) => return serve_async_refused(@&state, "serve_async_encrypted", e)
 
-    serve_async_run(srv, @&state, handle_task_event_encrypted, "Mausoleum (async, encrypted)")
+    serve_async_run(srv, @&state, handle_task_event_encrypted, idle_secs, "Mausoleum (async, encrypted)")

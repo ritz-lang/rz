@@ -11,11 +11,12 @@ import ritzlib.span
 import ritzlib.async.tasks
 import ritzlib.async.runtime
 import ritzlib.fd
+import ritzlib.gvec
 import ritzlib.net
 import ritzlib.option
 import ritzlib.result
 import ritzlib.testlib
-import ritzlib.time { Duration, duration_ms }
+import ritzlib.time { Duration, Instant, duration_ms }
 
 
 # A fresh 64-entry ring, or None where io_uring is unavailable.
@@ -376,35 +377,172 @@ fn test_more_without_send_zc_wakes_at_once()
     assert task.io_result == 9
     ring.destroy()
 
-# check_idle never recycles a task whose write_buf the kernel still holds.
+# ============================================================================
+# Idle timeout: a silent connection is shut down, its handler ends the task
+# ============================================================================
+
+const IDLE_SECS: i32 = 1
+# How long a client waits to see what the server does with it: well past
+# IDLE_SECS and the second between two idle checks.
+const IDLE_WATCH_MS: i32 = 4000
+
+# A timeout with an idle check inside it, and a silence that spans the check.
+const LONG_IDLE_SECS: i32 = 2
+const PAUSE_MS: i32 = 1500
+
+var g_idle_listener: Socket
+var g_idle_secs: i32 = IDLE_SECS
+var g_idle_handler: fn(@&Task) -> TaskStep
+
+# Serve g_idle_listener with g_idle_handler: the body of a background child.
+fn serve_idle() -> i32
+    serve_idle_in(false)
+
+fn serve_idle_multishot() -> i32
+    serve_idle_in(true)
+
+fn serve_idle_in(multishot: bool) -> i32
+    let srv: @&TaskServer = match TaskServer.new(@g_idle_listener)
+        Ok(s) => s
+        Err(_) => return 1
+    srv.set_idle_timeout(g_idle_secs)
+    if multishot
+        return srv.run_multishot(g_idle_handler).is_err() as i32
+    srv.run(g_idle_handler).is_err() as i32
+
+# `body` serving `handler` on a fresh port, and a client connected to it.
+struct IdleServer
+    client: Socket
+    running: BackgroundFn
+
+[[test_helper]]
+fn idle_server(body: fn() -> i32, handler: fn(@&Task) -> TaskStep) -> IdleServer
+    g_idle_handler = handler
+    g_idle_listener = expect_listener()
+    let port: i32 = g_idle_listener.local_port().unwrap_or(0)
+    let running: BackgroundFn = match spawn_background_fn(body)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the server runs"
+            unreachable("a failed assert ends the test")
+    g_idle_listener.close()
+    IdleServer { client: expect_connect(port, IDLE_WATCH_MS), running: running }
+
+# Whether the server ends `client`'s connection within IDLE_WATCH_MS.
+fn hangs_up(client: @&Socket) -> bool
+    var got: Vec<u8> = vec_new<u8>()
+    match client.recv(@&got, 16)
+        Ok(n) => n == 0
+        Err(_) => false
+
+# Receive until the connection ends.
+fn eof_handler(task: @&Task) -> TaskStep
+    if task.io_result != TASK_IO_FRESH and task.io_result <= 0
+        return TaskStep.Done
+    if task.recv() then TaskStep.Pending else TaskStep.Done
+
 [[test]]
-fn test_check_idle_spares_a_task_awaiting_its_notif()
+fn test_idle_timeout_drops_a_client_that_never_speaks() -> i32
+    var s: IdleServer = idle_server(serve_idle, eof_handler)
+    assert hangs_up(@&s.client), "the silent client is dropped"
+    s.client.close()
+    0
+
+[[test]]
+fn test_idle_timeout_drops_a_silent_client_under_multishot_accept() -> i32
+    var s: IdleServer = idle_server(serve_idle_multishot, eof_handler)
+    assert hangs_up(@&s.client), "the silent client is dropped"
+    s.client.close()
+    0
+
+# Each silence is shorter than the timeout; together they are longer.
+[[test]]
+fn test_idle_timeout_keeps_a_client_that_speaks() -> i32
+    g_idle_secs = LONG_IDLE_SECS
+    var s: IdleServer = idle_server(serve_idle, eof_handler)
+    s.client.set_io_timeout(PAUSE_MS)
+    for _ in 0..3
+        assert s.client.send_str("x").is_ok(), "the connection takes another byte"
+        assert not hangs_up(@&s.client), "and is still open"
+    s.client.close()
+    0
+
+# As eof_handler, for a connection that may say nothing for as long as it likes.
+fn patient_handler(task: @&Task) -> TaskStep
+    task.allow_idle()
+    eof_handler(task)
+
+[[test]]
+fn test_allow_idle_keeps_a_silent_client() -> i32
+    var s: IdleServer = idle_server(serve_idle, patient_handler)
+    assert not hangs_up(@&s.client), "the idle client is kept"
+    s.client.close()
+    0
+
+# allow_idle for the first wait only.
+fn patient_once_handler(task: @&Task) -> TaskStep
+    if task.io_result == TASK_IO_FRESH
+        task.allow_idle()
+    eof_handler(task)
+
+[[test]]
+fn test_allow_idle_covers_one_wait() -> i32
+    var s: IdleServer = idle_server(serve_idle, patient_once_handler)
+    assert s.client.send_str("x").is_ok(), "the first wait ends"
+    assert hangs_up(@&s.client), "the second has the timeout again"
+    s.client.close()
+    0
+
+# A long poll: three timers, then an answer, with the client silent.
+const POLL_TICKS: i32 = 3
+var g_poll_ts: KernelTimespec
+
+fn long_poll_handler(task: @&Task) -> TaskStep
+    if task.handler_state > POLL_TICKS
+        return TaskStep.Done
+    task.handler_state += 1
+    if task.handler_state <= POLL_TICKS
+        g_poll_ts.tv_sec = PAUSE_MS as i64 / 1000
+        g_poll_ts.tv_nsec = (PAUSE_MS as i64 % 1000) * 1000000
+        return if task.timeout(@&g_poll_ts) then TaskStep.Pending else TaskStep.Done
+    task.write_buf[0] = '!'
+    if task.send(1) then TaskStep.Pending else TaskStep.Done
+
+[[test]]
+fn test_idle_timeout_spares_a_handler_that_polls() -> i32
+    g_idle_secs = LONG_IDLE_SECS
+    var s: IdleServer = idle_server(serve_idle, long_poll_handler)
+    s.client.set_io_timeout(2 * IDLE_WATCH_MS)
+    var got: Vec<u8> = vec_new<u8>()
+    assert s.client.recv(@&got, 16).unwrap_or(0) == 1, "the answer comes, two timeouts later"
+    s.client.close()
+    0
+
+# check_idle shuts the connection down and leaves the slot to its handler:
+# the ring may still be using the task's buffers, a zero-copy send's too.
+[[test]]
+fn test_check_idle_leaves_the_slot_to_the_handler()
     var listener: Socket = match socket_tcp()
         Ok(s) => s
         Err(_) => return
     let srv: @&TaskServer = match TaskServer.new(@listener)
         Ok(s) => s
         Err(_) => return close_listener(@&listener)
-    srv.idle_timeout = 1
+    srv.set_idle_timeout(IDLE_SECS)
     let task: @&Task = match zc_task(@&srv.pool)
         Some(t) => t
         None => return assert_never()
-    # TaskServer.wake_task hands the CQEs over the way its run loop does.
     srv.wake_task(task.id, 4, IORING_CQE_F_MORE)
-    task.last_activity = 0
-    let spared: i32 = srv.check_idle()
+    task.waiting_since = Instant { nanos: 0 }
+    let ended: i32 = srv.check_idle()
     let still_waiting: bool = task.state == TASK_WAITING
     srv.wake_task(task.id, 0, IORING_CQE_F_NOTIF)
     let woke_with_result: bool = task.state == TASK_READY and task.io_result == 4
-    task.state = TASK_WAITING
-    task.last_activity = 0
-    let closed: i32 = srv.check_idle()
     srv.free()
     listener.close()
-    assert spared == 0
+    assert ended == 1
     assert still_waiting
     assert woke_with_result
-    assert closed == 1
 
 # End to end: Task.send_zc over a loopback connection reaches the peer, the
 # handler sees the bytes sent, and run() returns with no CQE left behind

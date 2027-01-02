@@ -22,6 +22,8 @@
 #   * expect_read / expect_write / expect_fixture / expect_fixture_file
 #                            — file I/O that fails the calling test
 #   * expect_fifo            — a named pipe (Linux)
+#   * expect_listener / expect_connect / expect_free_port
+#                            — loopback TCP for a server beside the test (Linux)
 #   * expect_bytes           — two byte spans that must be the same
 #   * is_mapped              — whether a range of pages is mapped, to prove
 #                              an owner unmapped its memory on drop
@@ -58,7 +60,9 @@ pub import ritzlib.process
 import ritzlib.command { Child, Command }
 import ritzlib.fd
 import ritzlib.fs { path_join, read_file, unlink, write_file, write_file_bytes_mode }
+import ritzlib.net { Socket, socket_tcp }
 import ritzlib.os.env
+import ritzlib.time { sleep_ms }
 
 # exec_capture's stdin file: 0600, read and written by this user only.
 const STDIN_FILE_MODE: i32 = 384
@@ -155,6 +159,59 @@ pub fn expect_fifo(path: StrView)
     if made < 0
         eprint("cannot make a fifo at {path}\n")
     assert made == 0, "the fifo is made"
+
+# How long expect_connect waits for a server to start, and between tries.
+const CONNECT_TRIES: i64 = 250
+const CONNECT_PAUSE_MS: i64 = 20
+const LISTEN_BACKLOG: i32 = 16
+
+[[target_os = "linux"]]
+[[test_helper]]
+fn expect_tcp() -> Socket
+    match socket_tcp()
+        Ok(s) => s
+        Err(e) =>
+            eprint("cannot open a TCP socket: {e.message()}\n")
+            assert false, "a TCP socket opens"
+            unreachable("a failed assert ends the test")
+
+# A socket listening on a free loopback port (`local_port` says which), the
+# caller's to close. Fails the calling test when it can't be had.
+[[target_os = "linux"]]
+[[test_helper]]
+pub fn expect_listener() -> Socket
+    var s: Socket = expect_tcp()
+    assert s.bind("127.0.0.1", 0).is_ok(), "a loopback port binds"
+    assert s.listen(LISTEN_BACKLOG).is_ok(), "the socket listens"
+    s
+
+# A loopback port nothing listens on, for a server that takes its port as an
+# option. Another process can take it first: use expect_listener where the
+# server accepts a socket.
+[[target_os = "linux"]]
+[[test_helper]]
+pub fn expect_free_port() -> i32
+    var s: Socket = expect_tcp()
+    defer s.close()
+    assert s.bind("127.0.0.1", 0).is_ok(), "a loopback port binds"
+    s.local_port().unwrap_or(0)
+
+# A connection to loopback `port`, the caller's to close, whose reads and
+# writes give up after `io_timeout_ms`. Waits up to 5 s for a server that is
+# still starting, then fails the calling test.
+[[target_os = "linux"]]
+[[test_helper]]
+pub fn expect_connect(port: i32, io_timeout_ms: i32) -> Socket
+    for _ in 0..CONNECT_TRIES
+        var s: Socket = expect_tcp()
+        if s.connect("127.0.0.1", port).is_ok()
+            assert s.set_io_timeout(io_timeout_ms).is_ok(), "the connection takes a timeout"
+            return s
+        s.close()
+        sleep_ms(CONNECT_PAUSE_MS)
+    eprint("nothing listens on port {port}\n")
+    assert false, "the server listens"
+    unreachable("a failed assert ends the test")
 
 # The bytes of the package's fixture `name`, test/fixtures/<name>, owned by
 # the caller; view them with `.as_view().as_bytes()`. Fails the calling test

@@ -6357,6 +6357,7 @@ for a kernel-ABI hand-off). A `TaskServer` borrows its listener's descriptor
 import ritzlib.uring
 import ritzlib.iovec
 import ritzlib.fd
+import ritzlib.time { Instant }
 
 pub enum TaskStep
     Pending
@@ -6377,7 +6378,9 @@ struct Task
     user_data: *u8
     request_count: i32
     iov_builder: IoVecBuilder
-    last_activity: i64
+    waiting_since: Instant
+    idle_allowed: bool
+    zc_inflight: bool
 
 struct TaskPool
     tasks: [256]Task
@@ -6393,8 +6396,7 @@ struct TaskServer
     running: i32
     shutdown_hook: fn() -> bool
     idle_timeout: i32
-    timeout_user_data: i64
-    timeout_ts: KernelTimespec
+    idle_checked: Instant
     max_connections: i32
 ```
 
@@ -6432,6 +6434,7 @@ struct TaskServer
 | `t.on_cqe(res, flags)` | `fn(res: i32, flags: i32)` | Take one of the task's CQEs: READY with `res` in `io_result`, except a zero-copy send's first CQE, which waits for its NOTIF |
 | `t.splice(@src, off_in, len, splice_flags)` | `fn(src: @Fd, off_in: i64, len: u32, splice_flags: i32) -> bool` | Splice from `src` to the task's connection |
 | `t.reset_for_recv()` | `fn() -> bool` | Reset for keep-alive |
+| `t.allow_idle()` | `fn()` | Exempt the wait about to begin, or just begun, from the server's idle timeout: a subscriber, or a client between requests. It covers that one wait |
 | `t.timeout(ts)` | `fn(ts: @&KernelTimespec) -> bool` | `pool.submit_timeout` for this task |
 | `t.yield()` | `fn() -> bool` | `pool.submit_nop` for this task |
 | `t.send_buf(buf)` | `fn(buf: Span<u8>) -> bool` | `pool.submit_send_buf` for this task |
@@ -6449,7 +6452,7 @@ struct TaskServer
 | `srv.run_multishot(handler)` | `fn(handler: fn(@&Task) -> TaskStep) -> Result<(), Errno>` | Run with multishot accept |
 | `srv.stop()` | `fn()` | Stop server |
 | `srv.set_shutdown_hook(hook)` | `fn(hook: fn() -> bool)` | Set a hook run once per loop iteration; `true` stops the server |
-| `srv.set_idle_timeout(timeout_secs)` | `fn(timeout_secs: i32)` | Set idle timeout |
+| `srv.set_idle_timeout(timeout_secs)` | `fn(timeout_secs: i32)` | Drop a connection whose handler has waited `timeout_secs` for one completion, unless it said `allow_idle`; 0 (the default) never does. The connection is shut down, so its recv completes with 0, or its send with an error, and the handler ends the task as it does for a client that left. Needs kernel 5.11; before that `run` is `Err(Inval)` |
 | `srv.set_max_connections(max_conns)` | `fn(max_conns: i32)` | Set max connections |
 | `srv.free()` | `fn()` | Free a heap-allocated TaskServer |
 | `srv.submit_accept()` | `fn() -> bool` | Queue an accept |
@@ -6457,7 +6460,7 @@ struct TaskServer
 | `srv.poll_tasks()` | `fn()` | Run the handler of every READY task |
 | `srv.handle_accept(client, handler)` | `fn(client:= Socket, handler: fn(@&Task) -> TaskStep)` | Start a task for a new connection (closed if the server can't take it) |
 | `srv.wake_task(task_id, result, flags)` | `fn(task_id: i64, result: i32, flags: i32)` | Hand a task its CQE (`t.on_cqe`) |
-| `srv.check_idle()` | `fn() -> i32` | Close idle connections, sparing one whose zero-copy send's NOTIF is due; returns how many |
+| `srv.check_idle()` | `fn() -> i32` | Shut down the connections that have waited out the idle timeout, leaving each slot to its handler; returns how many. `run` calls it once a second |
 
 ---
 
@@ -6536,6 +6539,7 @@ struct IoUring
 | `ring.sqe_submit()` | `fn()` | Advance SQ tail |
 | `ring.submit()` | `fn() -> Result<i32, Errno>` | Submit pending SQEs: `Ok(count)`, `Ok(0)` with none pending (no syscall) |
 | `ring.submit_and_wait(min_complete)` | `fn(min_complete: i32) -> Result<i32, Errno>` | Submit and wait for `min_complete` CQEs |
+| `ring.submit_and_wait_for(min_complete, limit)` | `fn(min_complete: i32, limit: Duration) -> Result<i32, Errno>` | `submit_and_wait` for `limit` at most; `Ok` too when that passes first, with fewer CQEs to peek at. `Err(Inval)` before kernel 5.11 |
 | `ring.peek_cqe()` | `fn() -> Option<@IoUringCqe>` | Peek CQE (None when none is ready) |
 | `ring.wait_cqe()` | `fn() -> Option<@IoUringCqe>` | Wait for CQE |
 | `ring.cqe_seen(cqe)` | `fn(cqe: @IoUringCqe)` | Mark CQE consumed |
@@ -9088,6 +9092,9 @@ so there is no `Result` to match. It re-exports `gvec`, `string`, `strview`,
 | `expect_read` | `fn(path: StrView) -> String` | The file's bytes, owned by the caller |
 | `expect_write` | `fn(path: StrView, text: StrView)` | Make `path` hold exactly `text` |
 | `expect_fifo` | `fn(path: StrView)` | Make a named pipe at `path`, 0600; an entry already there fails the test. Linux only: Harland's pipes have no names |
+| `expect_listener` | `fn() -> Socket` | A socket listening on a free loopback port (`local_port()` says which). Linux only, as the next two are |
+| `expect_connect` | `fn(port: i32, io_timeout_ms: i32) -> Socket` | A connection to loopback `port` whose reads and writes give up after `io_timeout_ms`; waits up to 5 s for the server to listen |
+| `expect_free_port` | `fn() -> i32` | A loopback port nothing listens on, for a server that takes its port as an option |
 | `expect_fixture` | `fn(name: StrView) -> String` | The bytes of `test/fixtures/<name>`, from the package the test runs in |
 | `expect_fixture_file` | `fn(stem: StrView, ext: StrView) -> String` | The bytes of `test/fixtures/<stem><ext>`, for a case with several files |
 | `sandbox_path` | `fn(prefix: StrView, suffix: StrView) -> String` | A scratch path of this process's own under `$TMPDIR`; the test removes what it makes there |
