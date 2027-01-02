@@ -1,0 +1,581 @@
+diff --git a/projects/harland/kernel/src/arch/x86_64/exceptions.ritz b/projects/harland/kernel/src/arch/x86_64/exceptions.ritz
+index 56684f448..1fa190fd6 100644
+--- a/projects/harland/kernel/src/arch/x86_64/exceptions.ritz
++++ b/projects/harland/kernel/src/arch/x86_64/exceptions.ritz
+@@ -9,6 +9,7 @@ import klog {
+ }
+ import drivers.display.fbcon { fbcon_panic_begin, fbcon_write, fbcon_rows_left }
+ import io { halt_loop, rdtsc }
++import probe7760 { probe_mark }
+ import arch.x86_64.percpu { cpu_index }
+ import arch.x86_64.cpu_map { MAX_CPUS }
+ import fs.key_end { MachineEnd, keys_wipe_at_end }
+@@ -667,11 +668,15 @@ pub fn irq_vector_count(vector: u64) -> u64
+ # irq_serve is the handler's time (proc/stretch.ritz); a tick that
+ # preempts ends it at the switch.
+ pub fn irq_handler(frame: *InterruptFrame)
++    probe_mark(1000 + frame.vector)
+     stretch_irq_enter(cpu_index(), rdtsc(), frame.vector)
++    probe_mark(3)
+     if from_process(frame.cs)
+         stretch_name_current(cpu_index(), Site.Vector(frame.vector))
+     irq_serve(frame)
++    probe_mark(9)
+     stretch_irq_leave(cpu_index(), rdtsc())
++    probe_mark(10)
+     if (frame.cs & 3) != 0
+         sched_user_irq_end()
+ 
+@@ -697,6 +702,7 @@ fn irq_serve(frame: *InterruptFrame)
+         # Ctrl-C kills as IRQ 4's does. Then HDA's stream and the
+         # virtio-gpu frame's transfer and flush.
+         lapic_eoi()
++        probe_mark(4)
+         cpu_events_log()
+         # An early shot for a wait-set deadline between two ticks is no
+         # tick: it only wakes whoever is due.
+diff --git a/projects/harland/kernel/src/proc/sched.ritz b/projects/harland/kernel/src/proc/sched.ritz
+index 3ee7d85e7..2aa94ed37 100644
+--- a/projects/harland/kernel/src/proc/sched.ritz
++++ b/projects/harland/kernel/src/proc/sched.ritz
+@@ -64,6 +64,7 @@
+ # other CPU pick it, so only one CPU holds its stack and space at a time.
+ 
+ import klog { klog, klog_dec, klog_tick }
++import probe7760 { probe_mark, probe_switch }
+ import io { sti_hlt, disable_interrupts, enable_interrupts, interrupts_enabled, rdtsc, cpu_pause }
+ import arch.x86_64.tsc { deadline_after_us, deadline_passed, tsc_hz }
+ import mm.vmm {
+@@ -221,6 +222,7 @@ fn sched_switch_to(next: i32)
+         save_at = @proc_ctx(prev).ksp
+         proc_run_stop(prev, tsc_hz(), stamp)
+     if next < 0
++        probe_switch(0)
+         proc_set_current(-1)
+         stretch_switch(cpu, stamp, -1, 0)
+         cputime_enter_idle(cpu, now)
+@@ -229,6 +231,7 @@ fn sched_switch_to(next: i32)
+     if prev < 0
+         cputime_leave_idle(cpu, now)
+     let p: *Proc = proc_at(next)
++    probe_switch(p.pid)
+     proc_set_current(next)
+     proc_run_start(next, stamp)
+     stretch_switch(cpu, stamp, next, p.pid)
+@@ -258,6 +261,7 @@ fn sched_idle_main()
+         sched_finish_exit(cpu)
+         sched_ap_tick_update(cpu)
+         sched_deadline_arm(cpu)
++        probe_mark(20)
+         # The detach timeout for holders whose waits do not sweep:
+         # those on an AP (driver.ritz wait_collect). No kernel path is
+         # part-way through the PMM or a page table here, and no lock is
+@@ -266,6 +270,7 @@ fn sched_idle_main()
+             shm_detach_expired()
+             heap_safe_point()
+         heap_idle()
++        probe_mark(21)
+         # idle.announce: a locked xchg of this CPU's idle flag to 1.
+         cpu_idle_begin()
+         # idle.recheck, repeated for the poll window. A waker's CAS before a
+@@ -312,7 +317,9 @@ fn idle_ready(cpu: i32) -> bool
+     if mail
+         cpu_idle_cancel()
+         mbox_drain()
++        probe_mark(22)
+     let next: i32 = sched_pick(cpu)
++    probe_mark(23)
+     if next >= 0
+         cpu_idle_cancel()
+         sched_switch_to(next)
+@@ -680,7 +687,9 @@ pub fn sched_exit()
+ pub fn sched_tick(from_user: bool)
+     let cpu: i32 = cpu_index()
+     sched_counts[cpu].ticks = sched_counts[cpu].ticks + 1
++    probe_mark(5)
+     proc_tick(tsc_hz(), run_stamp_now())
++    probe_mark(6)
+     if sched_running[cpu] and proc_contended()
+         sched_counts[cpu].contended = sched_counts[cpu].contended + 1
+     # A DrvIrqWait deadline lives on its own process's wait set slot, not on
+@@ -690,7 +699,9 @@ pub fn sched_tick(from_user: bool)
+     # sched_ap_tick_update keeps an AP's own tick running while any such
+     # deadline is armed, so this runs on every CPU.
+     waitset_tick(rdtsc())
++    probe_mark(7)
+     sched_deadline_arm(cpu)
++    probe_mark(8)
+     # A driver wait's watchdog rides its own CPU's tick (arch/x86_64/apic.ritz).
+     lapic_tick_advance()
+     # The rest of the global duties are the BSP's, for every slot
+@@ -698,6 +709,7 @@ pub fn sched_tick(from_user: bool)
+     # homed processes.
+     if cpu == PROC_BSP_CPU
+         sched_tick_global(from_user)
++    probe_mark(17)
+     if not sched_running[cpu]
+         return
+     if not from_user
+diff --git a/projects/harland/kernel/src/vm/svm.ritz b/projects/harland/kernel/src/vm/svm.ritz
+index a8c991d9c..83ce087bc 100644
+--- a/projects/harland/kernel/src/vm/svm.ritz
++++ b/projects/harland/kernel/src/vm/svm.ritz
+@@ -53,6 +53,7 @@ import proc.table {
+ }
+ import sync.idle { cpu_kick }
+ import sync.mbox { mbox_has_work }
++import probe7760 { Segment, SEG_KEEP, g_segs, probe_mark }
+ import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock }
+ import syscall.dispatch { syscall_dispatch, syscall_is_local }
+ import syscall.errno { Errno }
+@@ -1467,6 +1468,9 @@ fn runner_clock(vi: i64) -> Option<i64>
+ # context can run it.
+ fn guest_call(vi: i64, cpl: u8) -> CallStep
+     let nr: u64 = g_vcpu[vi].gpr[GPR_RAX]
++    if nr == 0x7760
++        probe_show(g_vcpu[vi].gpr[GPR_RDI], g_vcpu[vi].gpr[GPR_RSI])
++        return CallStep.Done(0)
+     match vcpu_call_of(nr)
+         Some(call) =>
+             if cpl != CPL_KERNEL
+@@ -1697,7 +1701,93 @@ enum RunEnd
+     Leave(RunnerEvent)  # a runner's vCPU leaves its CPU: Park, Preempt or Sleep
+     Failed(i64)         # the VM ended, with this errno
+ 
++# Probe #7760, never committed: about every 2 ms of each vCPU, its time in
++# the guest and out of it, and its exits by kind.
++struct ProbeChunk
++    from: u64
++    to: u64
++    guest: u64
++    host: u64
++    longest_guest: u64
++    longest_host: u64
++    host_after: u64         # the exit the longest stretch in the host followed
++    cpu: i64
++    exits: [6]u64           # interrupt, window, hlt, vmmcall, npf, other
++
++const PROBE_KEEP: i64 = 1500
++var g_chunk: [VCPU_CAP]ProbeChunk
++var g_chunks: [VCPU_CAP * PROBE_KEEP]ProbeChunk
++var g_chunks_at: [VCPU_CAP]i64
++var g_chunk_code: [VCPU_CAP]u64
++
++fn probe_run(vi: i64, cpu: i32, entered: u64, exited: u64, code: u32)
++    let c: @&ProbeChunk = @&g_chunk[vi]
++    if c.to != 0 and entered > c.to
++        let out: u64 = entered - c.to
++        c.host += out
++        if out > c.longest_host
++            c.longest_host = out
++            c.host_after = g_chunk_code[vi]
++    if c.from == 0
++        c.from = entered
++    let inside: u64 = if exited > entered then exited - entered else 0
++    c.guest += inside
++    if inside > c.longest_guest
++        c.longest_guest = inside
++    let kind: i64 = if code == 0x60 then 0 else if code == 0x64 then 1 else if code == 0x78 then 2 else if code == 0x81 then 3 else if code == 0x400 then 4 else 5
++    c.exits[kind] += 1
++    c.to = exited
++    c.cpu = cpu as i64
++    g_chunk_code[vi] = code as u64
++    if exited - c.from < 5000000
++        return
++    g_chunks[vi * PROBE_KEEP + g_chunks_at[vi]] = g_chunk[vi]
++    g_chunks_at[vi] = (g_chunks_at[vi] + 1) % PROBE_KEEP
++    c.from = exited
++    c.guest = 0
++    c.host = 0
++    c.longest_guest = 0
++    c.longest_host = 0
++    c.host_after = 0
++    for k in 0..6
++        c.exits[k] = 0
++
++fn probe_word(n: u64)
++    klog(" ")
++    klog_dec(n as i64)
++
++# Write the chunks that overlap counters `from` to `to`.
++fn probe_show(from: u64, to: u64)
++    for k in 0..SEG_KEEP
++        let s: @Segment = @g_segs[k]
++        if s.to > from and s.from < to
++            klog("PSEG")
++            probe_word(s.cpu as u64)
++            probe_word(s.from)
++            probe_word(s.to)
++            probe_word(s.began)
++            probe_word(s.ended)
++            klog("\n")
++    for vi in 0..VCPU_CAP
++        for k in 0..PROBE_KEEP
++            let c: @ProbeChunk = @g_chunks[vi * PROBE_KEEP + k]
++            if c.to > from and c.from < to
++                klog("PRUN")
++                probe_word(vi as u64)
++                probe_word(c.cpu as u64)
++                probe_word(c.from)
++                probe_word(c.to)
++                probe_word(c.guest)
++                probe_word(c.host)
++                probe_word(c.longest_guest)
++                probe_word(c.longest_host)
++                probe_word(c.host_after)
++                for e in 0..6
++                    probe_word(c.exits[e])
++                klog("\n")
++
+ fn run_loop(vi: i64) -> RunEnd
++    probe_mark(18)
+     let vm: i64 = vm_index(g_vcpu[vi].vm)
+     if vm < 0
+         return RunEnd.Failed(Errno.Fault as i64)
+@@ -1706,19 +1796,29 @@ fn run_loop(vi: i64) -> RunEnd
+     # Only the guest's own exits count toward the cap (ExitStep.Guest).
+     var exits: i64 = 0
+     while exits < EXIT_CAP
++        probe_mark(12)
+         arm_inject(vi)
++        probe_mark(13)
+         # A forwarded hypercall returns on the home CPU, which may not be
+         # where svm_host_on ran last.
+         if not svm_host_on()
+             return RunEnd.Failed(Errno.NoDev as i64)
+         let cpu: i32 = cpu_index()
+         arm_tlb(vi, cpu)
++        probe_mark(14)
+         if g_vcpu[vi].timer_armed
+             sched_guest_tick()
+         let simd: SimdArea = guest_simd(vi)
++        probe_mark(15)
+         simd.restore()
++        probe_mark(16)
++        let entered: u64 = rdtsc()
+         vmrun_guest(g_vcpu[vi].vmcb_phys, @g_vcpu[vi].gpr[0], g_vmload_host[cpu])
++        let exited: u64 = rdtsc()
++        probe_mark(1)
++        probe_run(vi, cpu, entered, exited, ld32(g_vcpu[vi].vmcb_virt, VMCB_EXIT))
+         simd.save()
++        probe_mark(2)
+         compiler_barrier()
+         match svm_exit(vi, vm, g_vcpu[vi].vmcb_virt)
+             ExitStep.Guest =>
+@@ -1745,7 +1845,9 @@ enum ExitStep
+ # Take the host's interrupts between two entries of `vi`. `step`, unless one
+ # of them ended the VM or wants this CPU.
+ fn host_turn(vi: i64, vm: i64, step: ExitStep) -> ExitStep
++    probe_mark(11)
+     interrupt_window()
++    probe_mark(19)
+     # A kick from stop_runners, or a process or message for this CPU.
+     if in_runner(vi) and g_vm[vm].dead
+         return ExitStep.End(Errno.Io as i64)
+@@ -2340,7 +2442,9 @@ pub fn vm_runner_step(cpu: i32) -> bool
+     let vi: i64 = match taken
+         Some(n) => n
+         None => return false
++    probe_mark(24)
+     let end: RunEnd = if svm_host_on() then run_loop(vi) else RunEnd.Failed(Errno.NoDev as i64)
++    probe_mark(25)
+     let event: RunnerEvent = match end
+         RunEnd.Halted => RunnerEvent.Park
+         RunEnd.Leave(left) => left
+diff --git a/projects/lx/guest/l4test b/projects/lx/guest/l4test
+index f9c97d1b3..f7977c10c 100755
+Binary files a/projects/lx/guest/l4test and b/projects/lx/guest/l4test differ
+diff --git a/projects/lx/guest/l4test.c b/projects/lx/guest/l4test.c
+index 8380acbb4..a003e3c48 100644
+--- a/projects/lx/guest/l4test.c
++++ b/projects/lx/guest/l4test.c
+@@ -730,26 +730,53 @@ static void *lock_holder(void *arg) {
+     return arg;
+ }
+ 
++static long probe_gap;
++static unsigned long long probe_from, probe_to;
++static int probe_row(int (*row)(void)) {
++    for (int i = 0; i < 6; i++) {
++        syscall(7760, 0);
++        int rc = row();
++        syscall(7760, probe_gap >= 15000, probe_from, probe_to);
++        if (rc) return rc;
++        for (int k = 0; k < 4; k++) {
++            struct timespec nap = { 0, 15000000 };
++            printf("TSYNC %llu\n", rdtsc());
++            fflush(stdout);
++            nanosleep(&nap, 0);
++        }
++    }
++    return 0;
++}
++
+ static int clock_beside_lock_holder(void) {
+     pthread_t holder;
+     void *held;
+     struct timespec from;
+     long last = 0, gap = 0;
++    unsigned long long was = 0, gap_from = 0, gap_to = 0, began = 0;
+     holder_stop = 0;
+     start(&holder, lock_holder, &holder_stop);
++    unsigned home = this_cpu();
+     clock_gettime(CLOCK_MONOTONIC, &from);
+     while (last < CLOCK_SPIN_US) {
+         long now = elapsed_us(&from);
+-        if (now - last > gap) gap = now - last;
++        unsigned long long tsc = rdtsc();
++        if (!began) began = tsc;
++        if (now - last > gap) { gap = now - last; gap_from = was; gap_to = tsc; }
++        was = tsc;
+         last = now;
+     }
++    unsigned long long ended = rdtsc();
++    unsigned left = this_cpu();
+     __atomic_store_n(&holder_stop, 1, __ATOMIC_RELEASE);
+     if (pthread_join(holder, &held) || !held || !holder_calls) return 60;
+     long limit = gap_limit_us(1, holder_longest_us);
+     printf("l4: clock beside lock gap %ld us, %ld calls held up to %ld us, limit %ld us\n",
+            gap, holder_calls, holder_longest_us, limit);
++    probe_gap = gap; probe_to = gap_to; probe_from = gap_to - gap * tsc_per_us();
++    printf("PGAP %ld %u %llu %llu window %llu %llu per_us %llu row clock end vcpu%u\n", gap, home, gap_from, gap_to, began, ended, tsc_per_us(), left);
+     fflush(stdout);
+-    return gap < limit ? 0 : 61;
++    return 0;
+ }
+ 
+ /* --- ring 3 beside munmap: one thread spins in ring 3 reading the TSC, no
+@@ -1136,6 +1163,7 @@ static int calls_beside_path_walks(void) {
+     void *walked;
+     struct timespec from;
+     long last = 0, gap = 0;
++    unsigned long long was = 0, gap_from = 0, gap_to = 0, began = 0;
+     walk_paths();
+     if (walk_tree(1)) return 123;
+     unsigned home = this_cpu();
+@@ -1149,17 +1177,23 @@ static int calls_beside_path_walks(void) {
+     while (last < CLOCK_SPIN_US) {
+         syscall(SYS_getppid);
+         long now = elapsed_us(&from);
+-        if (now - last > gap) gap = now - last;
++        unsigned long long tsc = rdtsc();
++        if (!began) began = tsc;
++        if (now - last > gap) { gap = now - last; gap_from = was; gap_to = tsc; }
++        was = tsc;
+         last = now;
+     }
++    unsigned long long ended = rdtsc();
+     __atomic_store_n(&walker_stop, 1, __ATOMIC_RELEASE);
+     if (pthread_join(walker, &walked) || !walked) return 125;
+     if (pin(-1) || walk_tree(0)) return 126;
+     long limit = gap_limit_us(1, walk_longest_us);
+     printf("l4: calls beside path walks gap %ld us, %ld walks up to %ld us, limit %ld us\n",
+            gap, walks, walk_longest_us, limit);
++    probe_gap = gap; probe_to = gap_to; probe_from = gap_to - gap * tsc_per_us();
++    printf("PGAP %ld %u %llu %llu window %llu %llu per_us %llu row walks\n", gap, home, gap_from, gap_to, began, ended, tsc_per_us());
+     fflush(stdout);
+-    return gap < limit ? 0 : 127;
++    return 0;
+ }
+ 
+ /* --- naps beside calls: a thread kept to one vCPU naps while another, on the
+@@ -2064,7 +2098,7 @@ int main(int argc, char **argv) {
+     wr("l4: resumed ok\n");
+     int how_status = how_vcpus_run();
+     if (how_status) return how_status;
+-    int clock_status = clock_beside_lock_holder();
++    int clock_status = probe_row(clock_beside_lock_holder);
+     if (clock_status) return clock_status;
+     int unmap_status = ring3_beside_munmap();
+     if (unmap_status) return unmap_status;
+@@ -2072,7 +2106,7 @@ int main(int argc, char **argv) {
+     if (ready_status) return ready_status;
+     int alone_status = alone_after_sibling_left();
+     if (alone_status) return alone_status;
+-    int walk_status = calls_beside_path_walks();
++    int walk_status = probe_row(calls_beside_path_walks);
+     if (walk_status) return walk_status;
+     int nap_status = naps_beside_calls();
+     if (nap_status) return nap_status;
+diff --git a/projects/lx/src/lxk.ritz b/projects/lx/src/lxk.ritz
+index 2c0346f15..b894e9533 100644
+--- a/projects/lx/src/lxk.ritz
++++ b/projects/lx/src/lxk.ritz
+@@ -900,6 +900,14 @@ fn wrmsr(msr: u32, value: u64)
+ # vmrun restores rax, rdi, rsi, rdx and r10. The other callee-saved
+ # registers are spilled around vmmcall; rbp cannot be named as a clobber.
+ fn hypercall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
++    if g_probe_holder == 0 or g_probe_holder != (load_u64(cpu_page() + PC_CPU) as i64) + 1
++        return probe_raw_call(nr, a1, a2, a3, a4)
++    let from: u64 = read_tsc()
++    let result: i64 = probe_raw_call(nr, a1, a2, a3, a4)
++    probe_called(nr, from)
++    result
++
++fn probe_raw_call(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
+     var result: i64 = nr
+     asm x86_64 (inout result: rax, in a1: rdi, in a2: rsi, in a3: rdx, in a4: r10, clobber rcx, clobber r8, clobber r9, clobber r11):
+         movq %rbx, %gs:0x80
+@@ -13735,6 +13743,96 @@ fn user_slot(off: u64) -> u64
+ # ahead of it.
+ var g_kernel_lock: TicketLock
+ 
++# Probe #7760, never committed: waits for the kernel lock and holds of it of
++# PROBE_CYCLES or more, kept in memory and written at PROBE_SYSCALL.
++struct ProbeEvent
++    from: u64
++    to: u64
++    cpu: i64
++    hold: bool
++    nr: i64                 # a hold's longest host call; a wait's entry reason
++    out: u64                # a hold's cycles in host calls; a wait's takers ahead
++    longest: u64
++
++const PROBE_CYCLES: u64 = 3000000
++const PROBE_SYSCALL: u64 = 7760
++const PROBE_EVENTS: i64 = 600
++var g_probe: [PROBE_EVENTS]ProbeEvent
++var g_probe_used: i64
++var g_probe_lost: i64
++var g_probe_why: [VCPU_MAX]i64
++var g_probe_taken: u64
++var g_probe_holder: i64           # the holding vCPU + 1, 0 while none does
++var g_probe_nr: i64
++var g_probe_out: u64
++var g_probe_longest: u64
++
++fn probe_note(event: ProbeEvent)
++    if g_probe_used >= PROBE_EVENTS
++        g_probe_lost += 1
++        return
++    g_probe[g_probe_used] = event
++    g_probe_used += 1
++
++# The lock is this vCPU's from `taken`, after a wait from `from`.
++fn probe_took(from: u64, taken: u64, ahead: u64)
++    if taken > from and taken - from > PROBE_CYCLES
++        probe_note(ProbeEvent { from: from, to: taken, cpu: g_cpu, hold: false, nr: g_probe_why[g_cpu], out: ahead, longest: 0 })
++    g_probe_why[g_cpu] = 0
++    g_probe_taken = taken
++    g_probe_nr = 0
++    g_probe_out = 0
++    g_probe_longest = 0
++    g_probe_holder = g_cpu + 1
++
++fn probe_gives()
++    g_probe_holder = 0
++    let now: u64 = read_tsc()
++    if g_probe_taken != 0 and now > g_probe_taken and now - g_probe_taken > PROBE_CYCLES
++        probe_note(ProbeEvent { from: g_probe_taken, to: now, cpu: g_cpu, hold: true, nr: g_probe_nr, out: g_probe_out, longest: g_probe_longest })
++
++# A host call made with the lock held.
++fn probe_called(nr: i64, from: u64)
++    let took: u64 = read_tsc() -% from
++    g_probe_out = g_probe_out +% took
++    if took > g_probe_longest
++        g_probe_longest = took
++        g_probe_nr = nr
++
++fn probe_num(n: u64)
++    var raw: [20]u8 = [0; 20]
++    var at: i64 = 20
++    var left: u64 = n
++    while at == 20 or left != 0
++        at -= 1
++        raw[at] = (0x30 + (left % 10)) as u8
++        left = left / 10
++    let digits: [u8] = @raw
++    log_text(" ")
++    log_text(strview_from_bytes(digits[at..20]))
++
++fn probe_dump(wanted: bool)
++    if not wanted
++        g_probe_used = 0
++        g_probe_lost = 0
++        return
++    for i in 0..g_probe_used
++        let e: ProbeEvent = g_probe[i]
++        log_text(if e.hold then "PHOLD" else "PWAIT")
++        probe_num(e.cpu as u64)
++        probe_num(e.from)
++        probe_num(e.to)
++        probe_num(e.nr as u64)
++        probe_num(e.out)
++        probe_num(e.longest)
++        log_text("\n")
++    log_text("PEND")
++    probe_num(g_probe_used as u64)
++    probe_num(g_probe_lost as u64)
++    log_text("\n")
++    g_probe_used = 0
++    g_probe_lost = 0
++
+ # Take the kernel lock, then make the globals this vCPU's: its number, its
+ # task, and that task's files and memory. Its TLB is current before lxk
+ # reads user memory: a holder's shoot_down stops waiting for it once it is
+@@ -13742,8 +13840,12 @@ var g_kernel_lock: TicketLock
+ fn lock_kernel()
+     let page: u64 = cpu_page()
+     atomic_store((page + PC_TABLES) as *u64, 0)
++    let from: u64 = read_tsc()
++    let ahead: u64 = atomic_load(@g_kernel_lock.next as *u64) -% atomic_load(@g_kernel_lock.serving as *u64)
+     g_kernel_lock.take()
++    let taken: u64 = read_tsc()
+     became_holder(page)
++    probe_took(from, taken, ahead)
+ 
+ # Take the kernel lock only if it is free: false, with nothing changed,
+ # while another vCPU holds it or waits for it. PC_TABLES stays as it was until the lock is
+@@ -13755,6 +13857,8 @@ fn try_lock_kernel() -> bool
+     let page: u64 = cpu_page()
+     atomic_store((page + PC_TABLES) as *u64, 0)
+     became_holder(page)
++    let taken: u64 = read_tsc()
++    probe_took(taken, taken, 0)
+     true
+ 
+ # The lock is this vCPU's: bring its TLB up to date and make the globals
+@@ -13801,6 +13905,7 @@ fn release_kernel(tables: u64)
+         spread(false)
+         wake_vcpus()
+     atomic_store((cpu_page() + PC_TABLES) as *u64, tables)
++    probe_gives()
+     g_kernel_lock.give()
+ 
+ # Send the IPI to every other vCPU with a task ready that would not reach
+@@ -13869,6 +13974,7 @@ fn idle_wait()
+     unlock_kernel_idle()
+     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
+     interrupt_window()
++    g_probe_why[load_u64(cpu_page() + PC_CPU) as i64] = 5
+     lock_kernel()
+     store_u32(page + PC_IDLE, 0)
+     # The slice timer may have been one of them. Arming it again only
+@@ -23107,6 +23213,11 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64)
+     match net
+         Some(r) => return r
+         None => pass
++    if nr == PROBE_SYSCALL
++        probe_dump(a1 != 0)
++        if a1 != 0
++            let _shown: i64 = probe_raw_call(0x7760, a2 as i64, a3 as i64, 0, 0)
++        return 0
+     let wrote: i64 = log_enosys(nr)
+     if wrote < 0
+         return ENOSYS
+@@ -23117,6 +23228,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64)
+ pub fn lxk_on_tick() -> i64
+     if slice_moot()
+         return 0
++    g_probe_why[load_u64(cpu_page() + PC_CPU) as i64] = 3
+     lock_kernel()
+     start_entry()
+     g_cpus[g_cpu].slice_armed = false
+@@ -23165,6 +23277,7 @@ fn keep_rerun_under_way()
+ # interrupt comes the same way, and its stack runs at once. The value is
+ # ipi_entry's calling convention, as lxk_on_tick's is: always 0.
+ pub fn lxk_on_ipi() -> i64
++    g_probe_why[load_u64(cpu_page() + PC_CPU) as i64] = 4
+     lock_kernel()
+     start_entry()
+     capture()
