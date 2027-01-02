@@ -70,16 +70,20 @@ def _seed_package(root: Path) -> Path:
     return seed
 
 
-def _build_closure_store(shared: Path, target, producer) -> Path:
+def _cas():
+    for d in (str(_RITZ0.parent), str(_RITZ0)):
+        if d not in sys.path:
+            sys.path.insert(0, d)
+    return importlib.import_module("cas")
+
+
+def _build_closure_store(shared: Path, host: Path, target, producer) -> Path:
     """The shared store for one (target pin, object producer) pair, built by
     the first worker to hold its lock. Keys fold both in, so a store built
     under other settings would be a store of misses. `target` None is this
     host's: keyed by its value, since whichever build runs first caches it in
     `cas._TARGET`."""
-    for d in (str(_RITZ0.parent), str(_RITZ0)):
-        if d not in sys.path:
-            sys.path.insert(0, d)
-    cas = importlib.import_module("cas")
+    cas = _cas()
     target = target or cas.target_id()
     tag = re.sub(r"[^\w.-]", "_", f"{target}-{producer or 'default'}")
     store = shared / f"ritzunit-closure-{tag}"
@@ -92,6 +96,8 @@ def _build_closure_store(shared: Path, target, producer) -> Path:
         shutil.rmtree(work, ignore_errors=True)
         seed = _seed_package(work)
         with pytest.MonkeyPatch.context() as mp:
+            if not os.environ.get("RITZ_NO_CAS"):
+                importlib.import_module("host_store").read_through(mp, cas, cas.ArtifactStore(host))
             mp.setenv(cas.CAS_DIR_ENV, str(work / "cas"))
             mp.delenv(cas.STATS_LOG_ENV, raising=False)
             mp.delenv("RITZ_NO_CAS", raising=False)
@@ -117,11 +123,14 @@ def ritzunit_closure_store(tmp_path_factory):
     Copy it into a test's private store; never write to it.
 
     A cold closure is ~40 CPU-s of ritz0 for each test that runs a test file
-    from an empty store. The seed package's name, sources and test file are
+    from an empty store, so what the host's store holds of it is copied
+    (host_store.py). The seed package's name, sources and test file are
     its own, so a test's package and harness still miss (module identities
     are package-relative). Building it costs the first test that asks."""
     shared = _xdist_shared_dir(tmp_path_factory)
-    return lambda target, producer: _build_closure_store(shared, target, producer)
+    # Now, before a test's own fixture points RITZ_CACHE_DIR at its store.
+    host = _cas().default_root()
+    return lambda target, producer: _build_closure_store(shared, host, target, producer)
 
 
 @pytest.fixture

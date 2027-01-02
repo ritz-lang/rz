@@ -48,7 +48,8 @@ from standard_report import (
     hand_built_spans_by_project,
 )
 
-pytestmark = pytest.mark.unit
+# One worker walks the tree once (`sites`) for every test that reads it.
+pytestmark = [pytest.mark.unit, pytest.mark.xdist_group("standard_callers")]
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 PROJECTS = RITZ_ROOT.parent

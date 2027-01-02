@@ -71,6 +71,7 @@ LOCAL_MODULES = {
     "cas",  # projects/ritz/cas.py, the artifact store (cas._TARGET pins)
     "compiler_identity",  # projects/ritz/ritz0/, the compiler hash
     "module_interface",  # projects/ritz/ritz0/, what an importer sees of a module
+    "parser",  # projects/ritz/ritz0/parser.py
     "emitter",  # projects/ritz/ritz0/emitter/, fn_cache's COMPILER_HASH
     "apply_string_migration",
     "check_liveness",

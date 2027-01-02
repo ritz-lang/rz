@@ -41,9 +41,7 @@ INITRAMFS_BIN="$OUT_DIR/initramfs"
 INITRAMFS_TEST="$OUT_DIR/initramfs-test"
 
 os_out_require() {
-    local tree
-    tree="$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")"
-    python3 "$OS_BUILD_PY" check "$OUT_DIR" --tree "$tree" --compiler "$OS_COMPILER" \
+    python3 "$OS_BUILD_PY" check "$OUT_DIR" --tree-of "$ROOT_DIR" --compiler "$OS_COMPILER" \
         || { echo "FAIL: refusing to boot a stale OS build; rebuild with projects/indium/tools/build_os.sh $OS_COMPILER" >&2; exit 1; }
     for f in "$KERNEL_ELF" "$LOADER_EFI"; do
         [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }

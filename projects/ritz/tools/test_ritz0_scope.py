@@ -31,7 +31,9 @@ import indium_build
 import ritz0_scope
 from case_table import assert_rows
 
-pytestmark = pytest.mark.integration  # every test starts a process
+# Every test starts a process.  One worker, so the real tree's sources are
+# tokenized once (ritz0_scope._py_strings) for the tests that judge it.
+pytestmark = [pytest.mark.integration, pytest.mark.xdist_group("ritz0_scope")]
 
 # The tree at the base: a ritz project whose sources name some packages by
 # path (as ritz0's tests name harland, indium, cryptosec, ...) and one

@@ -91,6 +91,7 @@ non-OS library) skips the boots; anything unknown, an unparseable main.yml inclu
 from __future__ import annotations
 
 import fnmatch
+import functools
 import io
 import os
 import re
@@ -493,6 +494,9 @@ def _sources(repo: Path) -> str:
     return "\n".join(t for _, t in _source_files(repo))
 
 
+# Steps share sources, and a run judges several steps: each text is
+# tokenized once.
+@functools.cache
 def _py_strings(text: str) -> str:
     """The string literals of Python `text`, less docstrings and other bare
     string statements: the only place a path or an embedded Ritz import can

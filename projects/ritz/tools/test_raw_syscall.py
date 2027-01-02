@@ -33,31 +33,13 @@ ALLOWLIST = tuple(SYSCALL_PROBES)
 pytestmark = pytest.mark.unit
 
 
+# A string, to its closing quote or the end of its line, or a `#` comment.
+STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\\n])*(?:["\n]|\\?\Z)|#[^\n]*', re.S)
+
+
 def strip_code(src: str) -> str:
     """Source with `"` and `c"` strings, and `#` comments, removed."""
-    out = []
-    i = 0
-    n = len(src)
-    while i < n:
-        c = src[i]
-        if c == '"':
-            i += 1
-            while i < n:
-                if src[i] == "\\":
-                    i += 2
-                    continue
-                if src[i] == '"' or src[i] == "\n":
-                    i += 1
-                    break
-                i += 1
-            continue
-        if c == "#":
-            while i < n and src[i] != "\n":
-                i += 1
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+    return STRING_OR_COMMENT.sub("", src)
 
 
 def sys_const_names(src: str) -> set[str]:

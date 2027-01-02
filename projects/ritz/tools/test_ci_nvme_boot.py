@@ -96,7 +96,7 @@ for a in "$@"; do
     if [ "$prev" = "-drive" ] && [ "$persist" = 1 ]; then
         case "$a" in *id=data*)
             f="${a#file=}"; f="${f%%,*}"
-            for label in 16 80 16256 16320; do
+            for label in 16 80 $((PATTERN_SECTORS / 8 - 128)) $((PATTERN_SECTORS / 8 - 64)); do
                 { printf 'GOLIATH2\n/var/\n/var/boots\n'; head -c 4070 /dev/zero; } |
                     dd of="$f" bs=4096 seek="$label" count=1 iflag=fullblock conv=notrunc status=none
             done
@@ -129,7 +129,10 @@ def _pattern_fnv(first: int = 1) -> int:
     return h
 
 
-DATA_SECTORS = 131072
+# The stub boots' data disk, 4 MiB: room for the stand-in pool's labels at both
+# ends.  The script writes, copies and hashes it several times a run, and the
+# real boots' is 64 MiB (test_the_real_boots_data_disk_is_64_mib).
+DATA_SECTORS = 8192
 
 
 def nvme_line(sectors: int = DATA_SECTORS, fnv: int | None = None, lba: int = 512) -> str:
@@ -298,6 +301,7 @@ def _run(tree, serial: str = "", *, persist=True, qemu=True,
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "PATTERN_SECTORS": str(DATA_SECTORS),
         "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
@@ -382,6 +386,19 @@ def test_damaged_boot_that_formats_the_pool_fails(tree):
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL (damaged): kfs did not log" in r.stdout
     assert "FAIL (damaged): the boot wrote" in r.stdout
+
+
+@pytest.mark.integration
+def test_the_real_boots_data_disk_is_64_mib():
+    """Only these tests shrink the disk: a boot that sets nothing gets the
+    size a pool needs for a chunk between its labels, and no CI step sets it."""
+    r = subprocess.run(
+        ["bash", "-c", '. "$1" && echo "$PATTERN_SECTORS"', "-",
+         str(REPO / "projects/harland/tools/pattern_disk.sh")],
+        env={"PATH": os.environ["PATH"], "PROJECTS_DIR": str(REPO / "projects")},
+        capture_output=True, text=True, check=True)
+    assert int(r.stdout) * 512 == 64 << 20
+    assert "PATTERN_SECTORS" not in (REPO / ".github/workflows/main.yml").read_text()
 
 
 @pytest.mark.integration

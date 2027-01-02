@@ -152,29 +152,16 @@ def _is_bit_value(value: str) -> bool:
     return cast is not None and _BOOLISH.search(cast.group(1)) is not None
 
 
+# A string, to its closing quote or the line's end; a char literal such as
+# '#' or '\\n'; or a `#` comment.
+_STRING_CHAR_OR_COMMENT = re.compile(r"""(")(?:\\.|[^"\\])*(?:"|\\?\Z)|'(?:\\.|[^\\])'|#.*""", re.S)
+
+
 def _code(line: str) -> str:
     """`line` as code: string contents blanked, a trailing `#` comment cut."""
-    out = []
-    i, end = 0, len(line)
-    while i < end:
-        ch = line[i]
-        if ch == "#":
-            break
-        if ch == "'":  # a char literal such as '#' or '\\n'
-            j = i + 2 if i + 1 < end and line[i + 1] == "\\" else i + 1
-            if j + 1 < end and line[j + 1] == "'":
-                i = j + 2
-                continue
-        if ch == '"':
-            i += 1
-            while i < end and line[i] != '"':
-                i += 2 if line[i] == "\\" else 1
-            out.append('""')
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    if "#" not in line and '"' not in line and "'" not in line:
+        return line
+    return _STRING_CHAR_OR_COMMENT.sub(lambda m: '""' if m.group(1) else "", line)
 
 
 def _indent(line: str) -> int:

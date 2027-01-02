@@ -14,7 +14,8 @@ import ritz1_text_ratchet as rt
 import standard_report
 from case_table import assert_rows
 
-pytestmark = pytest.mark.unit
+# One worker measures the tree (_this_tree) once for every test that reads it.
+pytestmark = [pytest.mark.unit, pytest.mark.xdist_group("ritz1_text_ratchet")]
 
 PORTED = ("emitter_expr_arith", "emitter_ir", "text_bridge")
 
@@ -42,18 +43,20 @@ def test_counts_the_five_forms():
 
 # a view unwrapped into a raw `*u8` local is the C form inside a
 # body, where u8_params does not look.
-@pytest.mark.parametrize(
-    "line",
-    [
-        "    var name: *u8 = name_sv.ptr",
-        "    let p: *u8 = v.ptr",
-        "        var buf: *u8 = malloc(64) as *u8",
-        "pub var g_input: *u8 = null",
-    ],
+_U8_LOCALS = (
+    "    var name: *u8 = name_sv.ptr",
+    "    let p: *u8 = v.ptr",
+    "        var buf: *u8 = malloc(64) as *u8",
+    "pub var g_input: *u8 = null",
 )
-def test_a_u8_local_is_counted(line):
-    assert rt.count_file(line)["u8_locals"] == 1
-    assert rt.count_file(line)["u8_fields"] == 0
+
+
+def test_a_u8_local_is_counted():
+    def check(line):
+        assert rt.count_file(line)["u8_locals"] == 1
+        assert rt.count_file(line)["u8_fields"] == 0
+
+    assert_rows(check, [(repr(t), (t,)) for t in _U8_LOCALS])
 
 
 # a struct field that holds a `*u8`, or a fn that takes or
@@ -74,18 +77,20 @@ def test_a_u8_field_is_counted():
     assert_rows(check, [(repr(t), (t,)) for t in _U8_FIELDS])
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        "    var em: S = S { s: s as *u8, n: 0 }",
-        "    name: StrView",
-        "    marks: Vec<bool>",
-        "    s: @&EmitterState",
-        "        Some(p) => use(p as *u8)",
-    ],
+_NOT_U8_FIELDS = (
+    "    var em: S = S { s: s as *u8, n: 0 }",
+    "    name: StrView",
+    "    marks: Vec<bool>",
+    "    s: @&EmitterState",
+    "        Some(p) => use(p as *u8)",
 )
-def test_a_literal_cast_or_typed_field_is_not_a_u8_field(line):
-    assert rt.count_file(line)["u8_fields"] == 0
+
+
+def test_a_literal_cast_or_typed_field_is_not_a_u8_field():
+    def check(line):
+        assert rt.count_file(line)["u8_fields"] == 0
+
+    assert_rows(check, [(repr(t), (t,)) for t in _NOT_U8_FIELDS])
 
 
 def test_a_view_local_a_cast_and_a_signature_are_not_u8_locals():
@@ -138,10 +143,12 @@ def test_raw_write_and_memory_primitives_are_counted():
     assert (row["sys_write"], row["memcpy"]) == (0, 0)
 
 
-@pytest.mark.parametrize("col", ("sys_write", "memcmp", "memcpy", "memmove"))
-def test_ritz1_has_no_raw_write_or_memory_primitive(col):
-    assert {name: row[col] for name, row in _this_tree().items() if row[col]} == {}
-    assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
+def test_ritz1_has_no_raw_write_or_memory_primitive():
+    def check(col):
+        assert {name: row[col] for name, row in _this_tree().items() if row[col]} == {}
+        assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
+
+    assert_rows(check, [(c, (c,)) for c in ("sys_write", "memcmp", "memcpy", "memmove")])
 
 
 def test_a_string_holding_the_words_is_not_a_call():
@@ -216,11 +223,14 @@ def test_the_text_columns_are_at_their_floor():
     assert_rows(check, [(c, (c,)) for c in ("c_literals", "emit_str", "u8_params", "u8_fields")])
 
 
-@pytest.mark.parametrize("name", PORTED)
-def test_a_ported_file_is_pinned_at_zero_in_every_text_column(name):
+def test_a_ported_file_is_pinned_at_zero_in_every_text_column():
     text = [c for c in rt.COLUMNS if c != "out_params"]
-    assert {c: n for c, n in rt.load(rt.DEFAULT_BASELINE).get(name, {}).items() if c in text and n} == {}
-    assert {c: n for c, n in _this_tree()[name].items() if c in text and n} == {}
+
+    def check(name):
+        assert {c: n for c, n in rt.load(rt.DEFAULT_BASELINE).get(name, {}).items() if c in text and n} == {}
+        assert {c: n for c, n in _this_tree()[name].items() if c in text and n} == {}
+
+    assert_rows(check, [(name, (name,)) for name in PORTED])
 
 
 # outside the emitter, literal text is a plain "..." StrView. A
@@ -234,16 +244,18 @@ def c_text_forms(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if _C_VIEW.search(line) or _C_COMPARE.search(line)]
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        '    f(StrView { ptr: (c"self"), len: (4) as i64 })',
-        '    if len > 4 and memcmp(name, c"ptr_", 4) == 0',
-        '    if bytes_eq_cstr(name, c"Ok") == 1',
-    ],
+_C_TEXT_FORMS = (
+    '    f(StrView { ptr: (c"self"), len: (4) as i64 })',
+    '    if len > 4 and memcmp(name, c"ptr_", 4) == 0',
+    '    if bytes_eq_cstr(name, c"Ok") == 1',
 )
-def test_a_c_literal_view_or_compare_is_found(line):
-    assert c_text_forms(line) == [line.strip()]
+
+
+def test_a_c_literal_view_or_compare_is_found():
+    def check(line):
+        assert c_text_forms(line) == [line.strip()]
+
+    assert_rows(check, [(repr(t), (t,)) for t in _C_TEXT_FORMS])
 
 
 def test_a_plain_literal_and_a_pointer_compare_are_not():

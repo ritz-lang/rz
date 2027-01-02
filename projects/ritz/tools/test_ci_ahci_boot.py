@@ -84,8 +84,11 @@ ROOT_LINE = (
     "[ahci] 00:1f.2 port 0: QEMU HARDDISK harland-root, 2048 sectors, "
     "512-byte sectors, write cache\n"
 )
+# The stub boots' data disk, 4 MiB (the real boots' is 64 MiB,
+# test_ci_nvme_boot.py's test_the_real_boots_data_disk_is_64_mib).
+DATA_SECTORS = 8192
 DATA_LINE = (
-    "[ahci] 00:1f.2 port 1: QEMU HARDDISK harland-data, 131072 sectors, "
+    f"[ahci] 00:1f.2 port 1: QEMU HARDDISK harland-data, {DATA_SECTORS} sectors, "
     "512-byte sectors, write cache\n"
 )
 SUMMARY = "[ahci] 00:1f.2: 2 disks\n"
@@ -244,6 +247,7 @@ def _run(tree, serial: str = "", *, qemu=True, env_extra=None) -> subprocess.Com
         "PATH": path,
         "HOME": str(tree["tmp"]),
         "SKIP_BUILD": "1",
+        "PATTERN_SECTORS": str(DATA_SECTORS),
         "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
         "OVMF_CODE": str(tree["ovmf"]),
