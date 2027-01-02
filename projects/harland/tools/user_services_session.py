@@ -35,7 +35,7 @@ import re
 import sys
 import time
 
-from login_session import LOGIN_PROMPT, MADE, OPENED, PROMPT, STARTED, Session, _printed, with_console
+from login_session import LOGGED_IN, LOGIN_PROMPT, MADE, OPENED, PROMPT, Session, _printed, with_console
 
 OWNER = "harland"
 OTHER = "jimmy"
@@ -251,7 +251,7 @@ class UserServices(Session):
             self.check(False, "login asks for the password", self.con.buf)
             return None
         out = self.until_logged_in()
-        found = STARTED.search(out or b"")
+        found = LOGGED_IN.search(out or b"")
         self.check(found is not None, f"{OWNER} logs in again", out or self.con.buf)
         return found.group(1).decode() if found else None
 

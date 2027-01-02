@@ -663,6 +663,12 @@ def _echo_pattern(line: bytes) -> re.Pattern | None:
     return re.compile(gap.join(re.escape(line[i:i + 1]) for i in range(len(line))))
 
 
+# login's whole line, its line end too: when it comes after the shell's
+# prompt, a match that stopped short would leave the line end to open the
+# next command's output, and that command's echo would read as output.
+LOGGED_IN = re.compile(rb"login: session job (\d+) started\r?\n")
+
+
 class Console:
     def __init__(self, conn: socket.socket, log):
         self.conn = conn
@@ -756,6 +762,15 @@ class Console:
                 return self._take(max(span[1] for span in spans)), [True] * len(markers)
             if FATAL.search(self.buf) or time.monotonic() > deadline or not self._recv():
                 return None, [span is not None for span in spans]
+
+    def until_logged_in(self, timeout: float) -> bytes | None:
+        """Everything up to login's line (LOGGED_IN) and the first prompt of
+        the session's shell, whichever comes last; None when either did not
+        come. login says its line once authd has answered, and the shell of
+        the session authd started may prompt first: a command typed at that
+        prompt could get login's line inside its echo."""
+        out, _ = self.expect_all([LOGGED_IN, PROMPT], timeout)
+        return out
 
     def expect_first(self, markers, timeout: float):
         """Everything up to and including whichever of `markers` shows up

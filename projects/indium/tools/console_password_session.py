@@ -156,7 +156,8 @@ class Boot:
 
     def console_login(self) -> None:
         self.type_login(PASSWORD)
-        self.expect(PROMPT, f"{USER} logs in on the console with the password")
+        out = self.con.until_logged_in(self.timeout)
+        check(out is not None, f"{USER} logs in on the console with the password", self.con.buf[-300:])
 
     def console_run(self, command: str) -> bytes:
         self.con.type_line(command)

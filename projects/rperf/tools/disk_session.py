@@ -118,7 +118,7 @@ def login_session(con: ss.Console, args: argparse.Namespace) -> None:
         if con.expect(prompt, args.timeout) is None:
             raise fde.Failure(f"{prompt.decode()!r} never reached the serial console")
         con.type_line(answer)
-    if con.expect(ss.PROMPT, args.timeout) is None:
+    if con.until_logged_in(args.timeout) is None:
         raise fde.Failure(f"{user} did not reach rzsh")
     home = f"/home/{user}"
     bench(con, home, args)
