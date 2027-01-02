@@ -1,0 +1,102 @@
+# test/test_sec_idle.ritz - which silent clients tome-server drops
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.errno { Errno }
+import ritzlib.net { Socket }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.strview
+import ritzlib.testlib { BackgroundFn, expect_connect, spawn_background_fn }
+import lib.server
+
+const IDLE_SECS: i32 = 1
+const WAIT_MS: i32 = 3000
+
+var g_srv: TomeServer
+
+fn serve() -> i32
+    match tome_server_run(@&g_srv)
+        Ok(_) => 0
+        Err(_) => 1
+
+# A server that drops a client after a second of silence, and a client of it.
+struct Served
+    client: Socket
+    running: BackgroundFn
+
+[[test_helper]]
+fn served() -> Served
+    assert tome_server_init(@&g_srv, 0).is_ok(), "the server starts"
+    g_srv.task_server.set_idle_timeout(IDLE_SECS)
+    let port: i32 = g_srv.listener.local_port().unwrap_or(0)
+    let running: BackgroundFn = match spawn_background_fn(serve)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the server runs"
+            unreachable("a failed assert ends the test")
+    Served { client: expect_connect(port, WAIT_MS), running: running }
+
+# The bytes of the next read: 0 once the server has closed the connection,
+# None while it is open and silent.
+fn heard(s: @&Socket) -> Option<i64>
+    var got: Vec<u8> = vec_new<u8>()
+    match s.recv(@&got, 256)
+        Ok(n) => Some(n)
+        Err(_) => None
+
+[[test_helper]]
+fn expect_dropped(s: @&Socket)
+    match heard(s)
+        Some(n) =>
+            assert n == 0, "the server closes the connection"
+        None =>
+            assert false, "the silent client is dropped, not kept"
+
+[[test]]
+fn test_server_survives_a_client_that_never_speaks() -> i32
+    var s: Served = served()
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+# A client at a prompt: it has said PING, and thinks about what comes next.
+[[test]]
+fn test_server_keeps_a_client_between_commands() -> i32
+    var s: Served = served()
+    assert s.client.send_str("PING\r\n").is_ok(), "PING goes out"
+    assert heard(@&s.client).unwrap_or(0) > 0, "and is answered"
+    assert heard(@&s.client).is_none(), "the idle client is kept"
+    assert s.client.send_str("PING\r\n").is_ok(), "its next command goes out"
+    assert heard(@&s.client).unwrap_or(0) > 0, "and is answered"
+    s.client.close()
+    0
+
+[[test]]
+fn test_server_drops_a_client_that_stops_inside_a_command() -> i32
+    var s: Served = served()
+    assert s.client.send_str("PING\r\n").is_ok(), "PING goes out"
+    assert heard(@&s.client).unwrap_or(0) > 0, "and is answered"
+    assert s.client.send_str("*2\r\n$3\r\nGET").is_ok(), "half a GET goes out"
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+# With a password set, being refused is not enough to stay.
+[[test]]
+fn test_server_drops_a_silent_client_without_the_password() -> i32
+    tome_server_set_password("secret")
+    var s: Served = served()
+    assert s.client.send_str("PING\r\n").is_ok(), "PING goes out"
+    assert heard(@&s.client).unwrap_or(0) > 0, "and is refused"
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+[[test]]
+fn test_server_keeps_an_idle_client_with_the_password() -> i32
+    tome_server_set_password("secret")
+    var s: Served = served()
+    assert s.client.send_str("AUTH secret\r\n").is_ok(), "AUTH goes out"
+    assert heard(@&s.client).unwrap_or(0) > 0, "and is answered"
+    assert heard(@&s.client).is_none(), "the idle client is kept"
+    s.client.close()
+    0

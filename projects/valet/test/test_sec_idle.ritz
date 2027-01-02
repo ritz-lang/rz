@@ -1,0 +1,93 @@
+# test/test_sec_idle.ritz - valet drops a client that keeps it waiting
+#
+# Each test runs valet_run itself, with an idle timeout of a second.
+import ritzlib.errno { Errno }
+import ritzlib.fd
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.strview
+import ritzlib.sys { O_WRONLY, STDOUT }
+import ritzlib.testlib { BackgroundFn, expect_connect, expect_free_port, spawn_background_fn }
+import lib.valet
+
+const IDLE_SECS: i32 = 1
+const WAIT_MS: i32 = 3000
+
+var g_app: Valet
+
+# valet prints, and spawn_background_fn's child has nowhere to print to.
+fn serve() -> i32
+    match fd_open("/dev/null", O_WRONLY, 0)
+        Ok(quiet) => quiet.dup_to(STDOUT)
+        Err(_) => return 1
+    valet_run(@g_app)
+
+struct Served
+    client: Socket
+    running: BackgroundFn
+
+# A client of a fresh valet, which speaks TLS when `tls`.
+[[test_helper]]
+fn served(tls: bool, multishot: bool) -> Served
+    let port: i32 = expect_free_port()
+    valet_init(@g_app, port)
+    valet_idle_timeout(@g_app, IDLE_SECS)
+    g_app.tls_enabled = tls as i32
+    g_app.multishot = multishot as i32
+    let running: BackgroundFn = match spawn_background_fn(serve)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "valet runs"
+            unreachable("a failed assert ends the test")
+    Served { client: expect_connect(port, WAIT_MS), running: running }
+
+[[test_helper]]
+fn expect_dropped(s: @&Socket)
+    var got: Vec<u8> = vec_new<u8>()
+    match s.recv(@&got, 16)
+        Ok(n) =>
+            assert n == 0, "valet closes the connection"
+        Err(_) =>
+            assert false, "the silent client is dropped, not kept"
+
+[[test]]
+fn test_valet_drops_a_client_that_never_speaks() -> i32
+    var s: Served = served(false, false)
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+[[test]]
+fn test_valet_drops_a_silent_client_under_multishot_accept() -> i32
+    var s: Served = served(false, true)
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+[[test]]
+fn test_valet_drops_a_tls_client_that_never_speaks() -> i32
+    var s: Served = served(true, false)
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+[[test]]
+fn test_valet_drops_a_client_that_stops_inside_its_headers() -> i32
+    var s: Served = served(false, false)
+    assert s.client.send_str("GET / HTTP/1.1\r\nHost:").is_ok(), "half a request goes out"
+    expect_dropped(@&s.client)
+    s.client.close()
+    0
+
+# A kept-alive connection has the same second between requests.
+[[test]]
+fn test_valet_ends_an_idle_keep_alive_connection() -> i32
+    var s: Served = served(false, false)
+    assert s.client.send_str("GET /none HTTP/1.1\r\nHost: x\r\n\r\n").is_ok(), "a request goes out"
+    var got: Vec<u8> = vec_new<u8>()
+    assert s.client.recv(@&got, 4096).unwrap_or(0) > 0, "and is answered"
+    expect_dropped(@&s.client)
+    s.client.close()
+    0

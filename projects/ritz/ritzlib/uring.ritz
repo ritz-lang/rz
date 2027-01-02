@@ -29,6 +29,7 @@ import ritzlib.iovec
 import ritzlib.net
 import ritzlib.box
 import ritzlib.fd
+import ritzlib.time { Duration }
 # Errno is part of this API (submit), so importers of uring get it too.
 pub import ritzlib.errno
 
@@ -234,6 +235,33 @@ pub fn sys_io_uring_enter(fd: i32, to_submit: i32, min_complete: i32, flags: i32
     if rc < 0
         return Err(errno_from_raw(rc))
     Ok(rc)
+
+# The errno of a bounded io_uring_enter(2) whose limit passed first.
+const WAIT_EXPIRED: i32 = 62          # ETIME
+const GETEVENTS_ARG_SIZE: i64 = 24
+const NANOS_IN_SEC: i64 = 1000000000
+
+# struct io_uring_getevents_arg: what argp points at under IORING_ENTER_EXT_ARG.
+struct GeteventsArg
+    sigmask: u64          # 0: the thread's own
+    sigmask_sz: u32
+    pad: u32
+    ts: *KernelTimespec
+
+# sys_io_uring_enter, waiting for completions no longer than `limit`.
+fn enter_within(fd: i32, to_submit: i32, min_complete: i32, limit: Duration) -> Result<i32, Errno>
+    var ts: KernelTimespec = KernelTimespec {
+        tv_sec: limit.as_nanos() / NANOS_IN_SEC,
+        tv_nsec: limit.as_nanos() % NANOS_IN_SEC,
+    }
+    var arg: GeteventsArg = GeteventsArg { ts: @ts }
+    let flags: i32 = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG
+    stdout_release()        # as in sys_io_uring_enter
+    let rc: i64 = syscall6(
+        SYS_IO_URING_ENTER, fd as i64, to_submit as i64, min_complete as i64,
+        flags as i64, @arg as i64, GETEVENTS_ARG_SIZE)
+    errno_check(rc)?
+    Ok(rc as i32)
 
 # standard-exempt: raw-ptr-param: io_uring_register(2) syscall ABI
 pub fn sys_io_uring_register(fd: i32, opcode: i32, arg: *u8, nr_args: i32) -> i32
@@ -500,6 +528,16 @@ impl IoUring
         let to_submit: i32 = tail -% head
 
         return sys_io_uring_enter(self.ring_fd, to_submit, min_complete, IORING_ENTER_GETEVENTS)
+
+    # submit_and_wait, for `limit` (not negative) at most: Ok(SQEs submitted)
+    # also when that passes first, with fewer completions to peek at.
+    # Err(Inval) from a kernel before 5.11, which can't bound the wait.
+    pub fn submit_and_wait_for(
+        self: @IoUring, min_complete: i32, limit: Duration) -> Result<i32, Errno>
+        let to_submit: i32 = *self.sq_tail -% *self.sq_head
+        match enter_within(self.ring_fd, to_submit, min_complete, limit)
+            Ok(n) => Ok(n)
+            Err(e) => if e.code() == WAIT_EXPIRED then Ok(0) else Err(e)
 
     # Peek at the next CQE without consuming it, or None if none is available.
     pub fn peek_cqe(self: @IoUring) -> Option<@IoUringCqe>

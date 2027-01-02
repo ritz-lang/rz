@@ -29,6 +29,7 @@ import ritzlib.iovec
 import ritzlib.option
 import ritzlib.result
 import ritzlib.fd
+import ritzlib.time { Duration, Instant, duration_ms, duration_secs }
 
 # ============================================================================
 # Constants
@@ -42,8 +43,8 @@ const TASK_IDLE: i32 = 0                # Slot is unused
 const TASK_WAITING: i32 = 1             # Waiting for I/O completion
 const TASK_READY: i32 = 2               # Ready to be polled
 
-# Error codes
-const ETIME: i32 = -62                  # Timer expired (from io_uring timeout)
+# How often a TaskServer with an idle timeout looks for idle connections.
+const IDLE_CHECK_MS: i64 = 1000
 
 # Sentinel value for `task.io_result` indicating no I/O has completed yet.
 # Used to distinguish "fresh task — please submit your initial I/O" from
@@ -92,8 +93,9 @@ struct Task
     # Vectored I/O builder for zero-copy responses
     iov_builder: IoVecBuilder
 
-    # Idle timeout tracking
-    last_activity: i64              # Unix timestamp of last activity (seconds)
+    # Idle timeout (TaskServer.check_idle)
+    waiting_since: Instant          # When the wait in progress began
+    idle_allowed: bool              # The wait in progress may last (allow_idle)
 
     # A zero-copy send is in flight: the kernel references its buffer until
     # the IORING_CQE_F_NOTIF CQE, which is what wakes the task (on_cqe).
@@ -130,7 +132,7 @@ fn task_pool_wake(pool: *TaskPool, task_id: i64, result: i32, flags: i32)
 # Time helpers
 # ============================================================================
 
-# Get current time in seconds (for idle timeout tracking)
+# The wall clock, in whole seconds since the Unix epoch.
 pub fn get_current_time() -> i64
     var tv: Timeval
     sys_gettimeofday(@tv, null)
@@ -158,8 +160,7 @@ pub fn get_current_time() -> i64
 # A SEND_ZC posts two CQEs: its result (IORING_CQE_F_MORE set), then an
 # IORING_CQE_F_NOTIF one once the kernel is done with the buffer.
 # The pool wakes the task on the second (Task.on_cqe), so when the handler
-# runs again the buffer is free to reuse, and check_idle never recycles a
-# slot whose write_buf the kernel still holds.
+# runs again the buffer is free to reuse.
 
 # ============================================================================
 # Splice operations (zero-copy between file descriptors)
@@ -188,10 +189,7 @@ struct TaskServer
     shutdown_hook: fn() -> bool
     # Idle timeout in seconds (0 = disabled)
     idle_timeout: i32
-    # Special user_data for timeout
-    timeout_user_data: i64
-    # Timeout spec for idle check timer (1 second intervals)
-    timeout_ts: KernelTimespec
+    idle_checked: Instant               # When check_idle last ran
     # Maximum concurrent connections (0 = unlimited)
     max_connections: i32
 
@@ -269,7 +267,8 @@ impl TaskPool
         task.write_pos = 0
         task.user_data = self as *u8     # Store self pointer for I/O helpers
         task.request_count = 0           # No requests yet
-        task.last_activity = get_current_time()  # Initialize activity timestamp
+        task.waiting_since = Instant.now()
+        task.idle_allowed = false
         task.zc_inflight = false
 
         self.active_count += 1
@@ -458,7 +457,7 @@ impl TaskPool
                 let h: fn(@&Task) -> TaskStep = task.handler
                 match h(task)
                     TaskStep.Done => self.complete(task)
-                    TaskStep.Pending => pass
+                    TaskStep.Pending => task.waiting_since = Instant.now()
 
     # Run all tasks, polling READY tasks and waiting for I/O: Ok(()) once
     # every task is Done, or Err(errno) from submitting or waiting.
@@ -501,7 +500,23 @@ impl Task
             if self.zc_inflight and (flags & IORING_CQE_F_MORE) != 0
                 return
         self.zc_inflight = false
+        self.idle_allowed = false
         self.state = TASK_READY
+
+    # Exempt the wait this handler is about to begin, or has just begun, from
+    # the server's idle timeout: a subscriber, or a client between requests.
+    # It covers that one wait, so a handler says it again each time, and a
+    # client that stalls halfway through a request is still dropped.
+    pub fn allow_idle(self: @&Task)
+        self.idle_allowed = true
+
+    # Whether, at `now`, the task is in a wait that has lasted `limit` and may not.
+    fn is_overdue(self: @Task, now: Instant, limit: Duration) -> bool
+        if self.state != TASK_WAITING or self.idle_allowed
+            return false
+        match now.duration_since(self.waiting_since)
+            Some(waited) => waited.as_nanos() >= limit.as_nanos()
+            None => false
 
     # Submit recv using pool from task.user_data
     pub fn recv(self: @&Task) -> bool
@@ -599,14 +614,8 @@ impl TaskServer
         self.running = 0
         self.shutdown_hook = null
         self.idle_timeout = 0
+        self.idle_checked = Instant.now()
         self.max_connections = 0             # 0 = unlimited
-        # Use a large positive value for timeout user_data
-        # Task IDs start at 1 and increment, so this won't conflict
-        self.timeout_user_data = 0x7FFFFFFE
-
-        # Initialize timeout timespec
-        self.timeout_ts.tv_sec = 0
-        self.timeout_ts.tv_nsec = 0
 
         self.ring = IoUring.new(256)?
         self.pool.init(@&self.ring)
@@ -617,20 +626,16 @@ impl TaskServer
     pub fn set_shutdown_hook(self: @&TaskServer, hook: fn() -> bool)
         self.shutdown_hook = hook
 
-    # Set idle timeout for connections (in seconds, 0 = disabled)
+    # Drop a connection whose handler has waited `timeout_secs` for one
+    # completion, unless it said allow_idle; 0 = never.  The connection is
+    # shut down, so the recv or send in flight completes (0 or an error) and
+    # the handler ends the task as it does for a client that left.  Needs
+    # kernel 5.11: run() is Err(Inval) before that.
     pub fn set_idle_timeout(self: @&TaskServer, timeout_secs: i32)
         self.idle_timeout = timeout_secs
 
     pub fn set_max_connections(self: @&TaskServer, max_conns: i32)
         self.max_connections = max_conns
-
-    # Arm the periodic idle-check timer.  Disabled: IORING_OP_TIMEOUT
-    # returns EINVAL on some kernels (WSL2 6.6), so idle timeouts are only
-    # checked when other activity wakes the loop.  Re-enabled, it would set
-    # timeout_ts to 1s and prep_timeout it under timeout_user_data, skipping
-    # the tick when the SQ is full.
-    fn submit_idle_timeout(self: @&TaskServer)
-        pass
 
     pub fn destroy(self: @&TaskServer)
         self.ring.destroy()
@@ -689,32 +694,43 @@ impl TaskServer
             Some(t) => t
             None => return
         task.on_cqe(result, flags)
-        task.last_activity = get_current_time()  # Update activity timestamp
 
-    # Check for idle connections and close them
-    # Returns number of connections closed
+    # Shut down each connection that has waited out the idle timeout; returns
+    # how many.  The slot and the descriptor stay its handler's: closing them
+    # here would leave the ring's recv or send using buffers the next task,
+    # or the allocator, already has.
     pub fn check_idle(self: @&TaskServer) -> i32
         if self.idle_timeout <= 0
             return 0
 
-        let now: i64 = get_current_time()
-        let timeout_secs: i64 = self.idle_timeout as i64
-        var closed: i32 = 0
-
+        let now: Instant = Instant.now()
+        let limit: Duration = duration_secs(self.idle_timeout as i64)
+        var ended: i32 = 0
         for i in 0..MAX_TASKS
             let task = @&self.pool.tasks[i]
-            # Only check tasks that are waiting for I/O (not IDLE, not READY),
-            # and not one whose write_buf the kernel still references (a
-            # zero-copy send's NOTIF is due: recycling the slot would let a
-            # new task overwrite bytes still being sent).
-            if task.state == TASK_WAITING and not task.zc_inflight
-                let idle_time: i64 = now - task.last_activity
-                if idle_time >= timeout_secs
-                    # Connection is idle too long - close it
-                    self.pool.complete(task)
-                    closed += 1
+            if task.is_overdue(now, limit)
+                var conn: Socket = socket_from_raw(task.fd.raw())
+                # An Err is a connection that is already gone.
+                conn.shutdown(SHUT_RDWR)
+                ended += 1
+        ended
 
-        return closed
+    # Submit what is queued and wait for a completion, or until the next idle
+    # check when a connection may need one.
+    fn wait_for_work(self: @&TaskServer) -> Result<(), Errno>
+        if self.idle_timeout <= 0 or self.pool.active_count == 0
+            self.ring.submit_and_wait(1)?
+        else
+            self.ring.submit_and_wait_for(1, duration_ms(IDLE_CHECK_MS))?
+        Ok(())
+
+    # Run check_idle once every IDLE_CHECK_MS, however busy the loop is.
+    # Call it with no completion left unread: one may end a wait.
+    fn check_idle_when_due(self: @&TaskServer)
+        if self.idle_checked.elapsed().as_millis() < IDLE_CHECK_MS
+            return
+        self.check_idle()
+        self.idle_checked = Instant.now()
 
     pub fn stop(self: @&TaskServer)
         self.running = 0
@@ -727,9 +743,6 @@ impl TaskServer
 
         # Submit initial accept
         self.submit_accept()
-
-        # Submit initial idle check timeout if enabled
-        self.submit_idle_timeout()
 
         self.ring.submit()?
 
@@ -747,7 +760,7 @@ impl TaskServer
             self.poll_tasks()
 
             # Submit any pending I/O and wait for completions
-            self.ring.submit_and_wait(1)?
+            self.wait_for_work()?
 
             # Process all CQEs
             loop
@@ -765,15 +778,12 @@ impl TaskServer
                         self.handle_accept(socket_from_raw(cqe_res), handler)
                     # Re-submit accept for next connection
                     self.submit_accept()
-                else if user_data == self.timeout_user_data
-                    # Timeout fired - check idle connections and re-submit
-                    self.check_idle()
-                    self.submit_idle_timeout()
                 else
                     # Wake the task
                     self.wake_task(user_data, cqe_res, cqe_flags)
 
                 self.ring.cqe_seen(@*cqe)
+            self.check_idle_when_due()
 
         Ok(())
 
@@ -785,9 +795,6 @@ impl TaskServer
 
         # Submit multishot accept - only needs to be done once
         self.submit_accept_multishot()
-
-        # Submit initial idle check timeout if enabled
-        self.submit_idle_timeout()
 
         self.ring.submit()?
 
@@ -805,7 +812,7 @@ impl TaskServer
             self.poll_tasks()
 
             # Submit any pending I/O and wait for completions
-            self.ring.submit_and_wait(1)?
+            self.wait_for_work()?
 
             # Process all CQEs
             loop
@@ -828,14 +835,11 @@ impl TaskServer
                         if cqe.res < 0
                             # Error - re-submit multishot
                             self.submit_accept_multishot()
-                else if user_data == self.timeout_user_data
-                    # Timeout fired - check idle connections and re-submit
-                    self.check_idle()
-                    self.submit_idle_timeout()
                 else
                     # Wake the task
                     self.wake_task(user_data, cqe_res, cqe_flags)
 
                 self.ring.cqe_seen(@*cqe)
+            self.check_idle_when_due()
 
         Ok(())
