@@ -3,11 +3,13 @@
 # never drain their answers, none of which may hurt another client.
 
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
 import storage_abi.exchange {
     StoreReq, StoreDone, AuthPage, AuthCap, GrantEntry, STORE_REGION_SIZE, STORE_DEPTH,
     STORE_AUTH_CAPS, STORE_AUTH_ROOT_MAX, STORE_HANDLES_MAX, STORE_OPEN_WRITE, STORE_OPEN_CREATE,
@@ -22,7 +24,7 @@ import goliathd.handles { Handles }
 import goliathd.pool { Clocks }
 import goliathd.server { Server, Round, BATCH_MAX, IDLE_WAIT_MS, wait_ms }
 import test.support.ram_disk { RamDisk }
-import test.support.served { served_now, served_pool, served_wall }
+import test.support.served { served_now, served_pool, served_pool_on, served_wall }
 import test.support.session { auth_cap, ALL_RIGHTS }
 import test.support.peer { Peer, peer, trusted, attached, next_answer, create_rw, on }
 
@@ -377,4 +379,150 @@ fn test_server_refuses_a_client_without_authority() -> i32
     server.round()
     assert next_answer(@&p).status == 0 - Errno.Acces.code(), "a page mid-rewrite grants nothing"
     assert next_answer(@&p).status == 0 - Errno.Acces.code()
+    0
+
+# The kernel's rewrite of `p`'s authority page: odd, the page, even.
+fn rewritten(p: @&Peer, caps: [AuthCap])
+    p.auth.seq += 1
+    for i in 0..caps.len
+        p.auth.caps[i] = caps[i]
+    p.auth.count = caps.len as u32
+    p.auth.seq += 1
+
+# Whether a Mkdir of `path` from `p` is allowed.
+[[test_helper]]
+fn may_make<D: LabelDevice + Gathering>(server: @&Server<D>, p: @&Peer, path: StrView) -> bool
+    p.sent(StoreKind.Mkdir, 1, NO_ARGS, path)
+    server.round()
+    let got: StoreDone = next_answer(p)
+    let refused: bool = got.status == 0 - Errno.Acces.code()
+    assert got.status == 0 or refused, "made, or refused for want of a right"
+    got.status == 0
+
+# NsNarrow and CapRevoke each rewrite the page before they return, so the
+# client's next request is the first that can be later than they are.
+[[test]]
+fn test_server_refuses_the_first_request_after_a_narrowing_or_a_revoke() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    assert may_make(@&server, @&p, "/store/a"), "every right"
+    let narrowed: [1]AuthCap = [auth_cap("/store/a", ALL_RIGHTS)]
+    rewritten(@&p, @narrowed)
+    assert not may_make(@&server, @&p, "/store/b"), "outside the narrowed root"
+    assert may_make(@&server, @&p, "/store/a/in"), "inside it"
+    let readable: [1]AuthCap = [auth_cap("/store/a", STORE_RIGHT_READ)]
+    rewritten(@&p, @readable)
+    assert not may_make(@&server, @&p, "/store/a/more"), "the right to create is gone"
+    let none: [0]AuthCap = []
+    rewritten(@&p, @none)
+    assert not may_make(@&server, @&p, "/store/a/none"), "revoked"
+    0
+
+# The page the next look at the clock revokes: a change made while a batch
+# is being served, as a revoke on another CPU is.
+var g_revoke_next: Option<*AuthPage> = None
+
+fn revoking_wall() -> i64
+    match g_revoke_next
+        Some(page) =>
+            page.seq += 1
+            page.count = 0
+            page.seq += 1
+            g_revoke_next = None
+        None => pass
+    served_wall()
+
+[[test]]
+fn test_server_refuses_the_rest_of_a_batch_after_a_revoke() -> i32
+    let clocks = Clocks { since_boot: served_now, wall: revoking_wall }
+    var server: Server<RamDisk> = Server.new(served_pool_on(clocks))
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    p.sent(StoreKind.Mkdir, 1, NO_ARGS, "/store/a")
+    p.sent(StoreKind.Mkdir, 2, NO_ARGS, "/store/a")
+    p.sent(StoreKind.Space, 3, NO_ARGS, "")
+    g_revoke_next = Some(@&p.auth)
+    assert server.round().answered == 3, "one batch"
+    assert next_answer(@&p).status == 0, "asked for while it was allowed"
+    assert g_revoke_next.is_none(), "revoked as the first was applied"
+    assert next_answer(@&p).status == 0 - Errno.Acces.code(), "the next request in the batch"
+    assert next_answer(@&p).status == 0 - Errno.Acces.code(), "and the one after"
+    0
+
+[[test]]
+fn test_server_allows_the_first_request_after_a_grant() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    let none: [0]AuthCap = []
+    var p: Peer = peer(@none)
+    attached(@&server, @&p, 1)
+    assert not may_make(@&server, @&p, "/store/a"), "no capability"
+    let all: [1]AuthCap = [auth_cap("/", ALL_RIGHTS)]
+    rewritten(@&p, @all)
+    assert may_make(@&server, @&p, "/store/a")
+    0
+
+[[test]]
+fn test_server_uses_no_earlier_authority_while_the_page_is_rewritten() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    assert may_make(@&server, @&p, "/store/a")
+    p.auth.seq += 1
+    assert not may_make(@&server, @&p, "/store/b"), "mid-rewrite: what it had before is not used"
+    p.auth.seq += 1
+    assert may_make(@&server, @&p, "/store/b"), "the rewrite is done"
+    0
+
+# The copy is read again only when the counter says so: a page that changed
+# without it, which the kernel never writes, is not seen.
+[[test]]
+fn test_server_reads_an_unchanged_authority_page_once() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var p: Peer = trusted()
+    attached(@&server, @&p, 1)
+    assert may_make(@&server, @&p, "/store/a")
+    p.auth.count = 0
+    assert may_make(@&server, @&p, "/store/b"), "the copy is used"
+    p.auth.seq += 2
+    assert not may_make(@&server, @&p, "/store/c"), "and read again once the counter moves"
+    0
+
+# Each client's authority is its own: one client's page says nothing of
+# another's, whichever was read last.
+[[test]]
+fn test_server_keeps_each_clients_authority_apart() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    let none: [0]AuthCap = []
+    var mighty: Peer = trusted()
+    var weak: Peer = peer(@none)
+    attached(@&server, @&mighty, 1)
+    attached(@&server, @&weak, 2)
+    assert may_make(@&server, @&mighty, "/store/a")
+    assert not may_make(@&server, @&weak, "/store/b")
+    assert server.detach(1), "the last exchange takes the first one's place"
+    assert not may_make(@&server, @&weak, "/store/c")
+    0
+
+const CROWD: i64 = 20
+
+# Every client with a request is answered in the round it was there for,
+# whichever clients are idle and wherever the round starts.
+[[test]]
+fn test_server_skips_no_client_with_a_request() -> i32
+    var server: Server<RamDisk> = Server.new(served_pool())
+    var crowd: Vec<Peer> = vec_new<Peer>()
+    for i in 0..CROWD
+        crowd.push(trusted())
+    for i in 0..CROWD
+        attached(@&server, @&crowd[i], i as u64 + 1)
+    for step in 1..8
+        var asked: i64 = 0
+        for i in 0..CROWD
+            if i % step == 0
+                crowd[i].sent(StoreKind.Space, step as u32, NO_ARGS, "")
+                asked += 1
+        assert server.round().answered == asked
+        for i in 0..CROWD
+            assert crowd[i].answer().is_some() == (i % step == 0), "those that asked, and no other"
     0

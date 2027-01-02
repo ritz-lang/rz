@@ -80,7 +80,7 @@ import proc.tick { ap_tick_wanted, shot_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
 import proc.stretch { stretch_point, stretch_point_due, stretch_switch }
 import proc.switch_point { kernel_switch_points_call }
-import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep, cpu_is_idle }
+import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_poll, cpu_idle_sleep, cpu_is_idle }
 import sync.mbox {
     MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain,
     mbox_kick_self, mbox_settle_chases, mbox_is_chased
@@ -117,6 +117,7 @@ import mm.heap { heap_safe_point, heap_idle }
 extern fn sched_switch(save_ksp: *u64, new_ksp: u64)
 # vm/svm.ritz: run a vCPU queued on this CPU, as its idle work.
 extern fn vm_runner_step(cpu: i32) -> bool
+extern fn vm_runner_waits(cpu: i32) -> bool
 extern fn proc_first_entry()
 extern fn kstack_set_current(top: u64)
 
@@ -257,9 +258,9 @@ fn sched_switch_to(next: i32)
     sched_switch(save_at, ctx.ksp)
 
 # The idle context's loop: the CPU-level sleep of SMP_USER.md §4. IF=0
-# but for the hlt and the windows between the poll's looks. The re-check
-# repeats for the CPU's idle poll window; one look of it is the handshake
-# test/test_smp_proto.ritz models. Entered by
+# but for the hlt and the windows between the poll's looks. It polls for the
+# CPU's idle poll window, then announces, looks again and halts: the
+# handshake test/test_smp_proto.ritz models. Entered by
 # the first switch onto the idle context; never returns.
 fn sched_idle_main()
     let cpu: i32 = cpu_index()
@@ -278,12 +279,16 @@ fn sched_idle_main()
             shm_detach_expired()
             heap_safe_point()
         heap_idle()
+        # idle.poll: while the flag says so, no waker sends a kick.
+        cpu_idle_poll()
+        if idle_take(cpu)
+            continue
         # idle.announce: a locked xchg of this CPU's idle flag to 1.
         cpu_idle_begin()
-        # idle.recheck, repeated for the poll window. A waker's CAS before a
-        # look is seen here; one after it reads the flag and kicks. The
-        # kick stays pending (IF=0) until the halt below.
-        if not idle_take(cpu)
+        # idle.recheck: a waker's CAS before this look is seen here; one
+        # after it reads the flag and kicks. The kick stays pending (IF=0)
+        # until the halt.
+        if not idle_ready(cpu)
             # idle.sleep: sti;hlt. A kick held pending since the announce
             # ends the hlt at once.
             cpu_idle_sleep()
@@ -292,35 +297,33 @@ fn sched_idle_main()
 fn idle_window_us(cpu: i32) -> u64
     sched_idle_poll[cpu].window_us(steal_ns(cpu), rdtsc(), deadline_after_us(HOST_BUSY_US))
 
-# True when this CPU found a process or a mailbox message and took it.
-# The idle flag is already set. A miss leaves it set for the halt.
+# The idle poll. True when this CPU found a process or a mailbox message and
+# took it. False, with IF=0, when the window is over or a vCPU waits here,
+# which runs only once the CPU has announced its sleep.
 fn idle_take(cpu: i32) -> bool
-    if idle_ready(cpu)
+    if idle_found(cpu)
         return true
     sched_ask_for_batch(cpu)
     # Each look runs with IF=0; between looks interrupts are open, so a
     # device interrupt aimed at this CPU is taken within one look.
     let until: u64 = deadline_after_us(idle_window_us(cpu))
-    while not deadline_passed(until)
+    while not deadline_passed(until) and not vm_runner_waits(cpu)
         # A kick or a device interrupt taken here has made its work visible
-        # by the next look, which runs with IF=0 again. The last look's miss
-        # leaves IF=0 for the halt, so a kick after it stays pending.
+        # by the next look, which runs with IF=0 again.
         enable_interrupts()
         cpu_pause()
         disable_interrupts()
-        if idle_ready(cpu)
+        if idle_found(cpu)
             return true
     false
 
-# idle.recheck: a mailbox message, or a runnable process. Takes it and
-# clears the idle flag. A miss leaves the flag set. Then a vCPU queued here
-# (vm/svm.ritz runners): it runs with the flag still set, so a waker or a
-# post kicks it out of the guest as it would end the halt.
+# A mailbox message, or a runnable process: takes it and clears the idle
+# flag. A miss leaves the flag as it was.
 #
 # The mailbox comes first: a process a FORWARD or RETURN brought is runnable
 # from the `on` word alone, so a CPU that always finds one would never take
 # the messages, and the ring would fill and stop their senders.
-fn idle_ready(cpu: i32) -> bool
+fn idle_found(cpu: i32) -> bool
     let mail: bool = mbox_has_work(cpu)
     if mail
         cpu_idle_cancel()
@@ -330,8 +333,14 @@ fn idle_ready(cpu: i32) -> bool
         cpu_idle_cancel()
         sched_switch_to(next)
         return true
-    # After a drain the flag is clear: the loop announces again before it halts.
-    mail or vm_runner_step(cpu)
+    # After a drain the flag is clear: the loop starts again before it halts.
+    mail
+
+# idle.recheck: idle_found, then a vCPU queued here (vm/svm.ritz runners).
+# It runs with the sleep announced, so a waker or a post kicks it out of the
+# guest as it would end the halt.
+fn idle_ready(cpu: i32) -> bool
+    idle_found(cpu) or vm_runner_step(cpu)
 
 # CPU `cpu` may run batch work that was homed on another. The BSP takes none:
 # batch work leaves it to the desktop (proc/place.ritz).
@@ -340,7 +349,7 @@ fn may_take_batch(cpu: i32) -> bool
 
 # CPU `cpu`, this one, has nothing to run and its idle flag is set: the CPU
 # with the most batch work waiting gives it some at its next safe point
-# (sched_share_batch), and its kick ends the halt.
+# (sched_share_batch), which the poll finds, or its kick ends the halt.
 fn sched_ask_for_batch(cpu: i32)
     if not may_take_batch(cpu)
         return
