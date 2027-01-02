@@ -1334,6 +1334,9 @@ class StubGuest(session_suite.Guest):
     def __init__(self, log_path):
         self.con = types.SimpleNamespace(seen=b"rzsh> ")
         self.failed, self.dead, self.timeout, self.log_path = 0, False, 1.0, log_path
+        self.services_on_console = False
+        if log_path is not None:
+            log_path.write_bytes(b"")
 
     def settle(self):
         pass
@@ -1367,6 +1370,115 @@ def _panics(guest, _host):
 
 def _fills_a_mailbox(guest, _host):
     guest.con.seen += b"[mbox] full: cpu 0\n"
+
+
+class LoggedGuest(StubGuest):
+    """A guest whose services write to their logs: `logs` has each one's
+    lines at every reading, the last for good."""
+
+    def __init__(self, console: bytes, **logs):
+        super().__init__(None)
+        self.con.seen, self.logs, self.waited = console, logs, []
+        self.con.drain = lambda _secs: b""
+
+    def wait_for(self, line, what):
+        self.waited.append(line)
+
+    def service_log(self, name):
+        readings = self.logs.get(name, [[]])
+        return readings.pop(0) if len(readings) > 1 else readings[0]
+
+
+LEASE_AT = "+3.120 [netd] configured 10.0.2.15"
+SERVING_AT = "+3.400 [resolvd] serving"
+
+
+@pytest.mark.unit
+def test_a_session_suite_reads_its_services_logs(capsys):
+    """The suites' services are not on the console a test types at: whether
+    the network is up, and what netd said, is read from their logs. The
+    kernel's netd, which svcd's takes over from, has the console alone."""
+    def comes_up(console, netd, resolvd, sshd):
+        guest = LoggedGuest(console, netd=netd, resolvd=resolvd)
+        session_suite.network_up(guest, sshd)
+        assert guest.waited == ([b"sshd: listening on port 22"] if sshd else [])
+
+    def never_up(netd, resolvd):
+        with pytest.raises(session_suite.NoPrompt):
+            session_suite.network_up(LoggedGuest(b"", netd=netd, resolvd=resolvd), False)
+
+    def stayed(console, netd, svcd, failed):
+        guest = LoggedGuest(console, netd=[netd], svcd=[svcd])
+        session_suite._netd_stayed(guest)
+        assert guest.failed == failed, capsys.readouterr().out
+
+    page, start = "+1.000 [netd] control page from svcd", "+0.900 [svcd] started netd pid 9 job 3"
+    assert_rows(comes_up, [
+        ("lease-in-the-log", (b"", [[LEASE_AT]], [[SERVING_AT]], False)),
+        ("lease-later", (b"", [[], [LEASE_AT]], [[], [], [SERVING_AT]], False)),
+        ("the-kernels-netd", (b"[netd] configured 10.0.2.15\n", [[]], [[SERVING_AT]], False)),
+        ("sshd-too", (b"", [[LEASE_AT]], [[SERVING_AT]], True)),
+    ])
+    assert_rows(never_up, [("no-lease", ([[]], [[SERVING_AT]])), ("no-resolvd", ([[LEASE_AT]], [[]]))])
+    assert_rows(stayed, [
+        ("svcds-one", (b"", [page], [start], 0)),
+        ("restarted", (b"", [page, page], [start, start], 0)),
+        ("log-shown-twice", (f"{page}\n{page}\n".encode(), [page], [start], 0)),
+        ("another-netd", (b"[netd] control page from svcd\n", [page], [start], 1)),
+        ("told-to-exit", (b"[net] netd pid 4 died (status 137)\n", [page], [start], 0)),
+        ("died", (b"[net] netd pid 4 died (status 1)\n", [page], [start], 1)),
+    ])
+
+
+@pytest.mark.integration
+def test_a_failure_shows_what_the_services_said(tmp_path, monkeypatch, capsys):
+    """In the gate's output, as the console has none of it: their logs where
+    the guest still prompts; else a repeat with them on the console. (A dead
+    guest is first booted past.)"""
+    said, words = "+9.000 [svcd] authd hung", []
+
+    class Guest(StubGuest):
+        def service_log(self, name):
+            self.typed(f"svclog {name}")
+            return [said] if name == "svcd" else []
+
+        def wait_for(self, line, what):
+            pass
+
+        def typed(self, command, wait=None):
+            if self.dead and "services-log=console" in words[-1]:
+                self.con.seen += b"[svcd] authd hung\n"
+            return super().typed(command, wait)
+
+    monkeypatch.setattr(session_suite, "machine", lambda *_: [])
+    monkeypatch.setattr(session_suite, "stage", lambda _image, suite, _host: words.append(suite.words))
+
+    def boots(log, no_prompt=False):
+        if no_prompt:
+            log.write_bytes(b"[init] up\n" + b"[svcd] authd hung\n" * ("services-log" in words[-1]))
+            raise session_suite.BootFailed("no rzsh prompt")
+        return Guest(log)
+
+    def check(play, no_prompt, shown, consoles):
+        monkeypatch.setattr(session_suite.Guest, "boot", lambda _q, log, _t: boots(log, no_prompt))
+        words.clear()
+        tests = [session_suite.Test("t", play)]
+        monkeypatch.setitem(session_suite.SUITES, "stub", session_suite.Suite(tuple(tests)))
+        out = tmp_path / f"{play.__name__}{no_prompt}"
+        out.mkdir()
+        boot = session_suite.booter(session_suite.Image(*[tmp_path] * 5, None, []), "stub", tests,
+                                    out, out, 1.0)
+        run = boot_suite.run_suites(boot, ["stub"], {})
+        assert boot_suite.report(run.boot, run.results, out, run.alone) == (play is not _passes or no_prompt)
+        printed = capsys.readouterr().out
+        assert shown in printed.splitlines(), printed
+        assert ["services-log=console" in w for w in words] == consoles
+
+    assert_rows(check, [
+        ("fails", (_fails, False, f"  | {said}", [False, True])),
+        ("hangs", (_panics, False, "  | [svcd] authd hung", [False, False, True])),
+        ("never-up", (_passes, True, "  | [svcd] authd hung", [False, True])),
+    ])
 
 
 @pytest.mark.integration

@@ -42,7 +42,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -78,6 +78,15 @@ from shell_session import EXIT_MARKERS, NETD_CONFIGURED, _in_order, kernel_lines
 
 EXIT_SETUP = 3
 RESOLVD_SERVING = b"[resolvd] serving"
+# How often a service's log is read for a line still to come.
+LOG_POLL = 0.5
+# The services whose logs a failed test shows, and how much of each.
+SHOWN_LOGS, SHOWN_LINES = ("svcd", "netd", "resolvd", "sshd"), 60
+# The boot word that copies the services' lines to the console.
+ON_CONSOLE = "services-log=console"
+# A netd's line on the console itself, not one of a log read there, which has
+# its time before it.
+CONTROL_PAGE = re.compile(rb"(?<![0-9Z] )\[netd\] control page from svcd")
 NETD_DIED = re.compile(rb"\[net\] netd pid \d+ died \(status (-?\d+)\)")
 KERNEL_DEATH = re.compile(r"KERNEL PANIC|!!! EXCEPTION !!!")
 FAULT = "[fault]"
@@ -100,10 +109,24 @@ def _flush_dns(guest: Guest) -> None:
     guest.run("resolvctl flush ; echo $?", "resolvd's cache is empty", lambda ls: ls[-1:] == ["0"])
 
 
-def network_up(guest: Guest) -> None:
-    """Wait for what the network services log once they serve."""
-    guest.wait_for(NETD_CONFIGURED, "netd logged no DHCP lease")
-    guest.wait_for(RESOLVD_SERVING, "resolvd logged no `[resolvd] serving`")
+def _has_said(guest: Guest, service: str, line: bytes) -> bool:
+    """Whether `service` has logged `line`. The netd that svcd's takes over
+    from has no log: it says it on the console."""
+    return line in guest.con.seen or any(line.decode() in said for said in guest.service_log(service))
+
+
+def network_up(guest: Guest, sshd: bool) -> None:
+    """Wait until the network services serve. With `sshd`, which has the
+    console in every boot, also until it has said it listens."""
+    for service, line, what in (("netd", NETD_CONFIGURED, "netd logged no DHCP lease"),
+                                ("resolvd", RESOLVD_SERVING, "resolvd logged no `[resolvd] serving`")):
+        deadline = time.monotonic() + guest.timeout
+        while not _has_said(guest, service, line):
+            if time.monotonic() > deadline:
+                raise NoPrompt(f"{what} within {guest.timeout:.0f}s")
+            guest.con.drain(LOG_POLL)
+    if sshd:
+        guest.wait_for(sshd_session.LISTENING, "sshd did not listen")
 
 
 def play_shell(guest: Guest, _host: Host) -> None:
@@ -200,15 +223,16 @@ def _netd_stayed(guest: Guest) -> None:
     seen = guest.con.seen
     died = [m[0].decode() for m in NETD_DIED.finditer(seen) if m[1] != b"137"]
     guest.verdict(not died, "no netd died of itself", "; ".join(died))
-    whole = kernel_lines_apart(seen)
-    pages = whole.count(b"[netd] control page from svcd")
-    starts = whole.count(b"[svcd] started netd pid")
+    shown = len(CONTROL_PAGE.findall(kernel_lines_apart(seen)))
+    logged = sum("[netd] control page from svcd" in line for line in guest.service_log("netd"))
+    pages = max(shown, logged) if guest.services_on_console else shown + logged
+    starts = sum("[svcd] started netd pid" in line for line in guest.service_log("svcd"))
     guest.verdict(pages <= starts, "no netd but svcd's took a control page",
                   f"{pages} pages, {starts} starts")
 
 
 def play_link_up(guest: Guest, _host: Host) -> None:
-    guest.verdict(b"] link up" in guest.con.seen, "netd reported the e1000e's link up")
+    guest.verdict(_has_said(guest, "netd", b"] link up"), "netd reported the e1000e's link up")
 
 
 def play_resolve(guest: Guest, host: Host) -> None:
@@ -343,11 +367,13 @@ NICS = {
 class Suite:
     """One machine and the tests it runs, in order. No `nic`: a machine
     whose NIC no driver takes, so no network service runs. `com2`: a second
-    serial port with nobody on it."""
+    serial port with nobody on it. `words` leave the services' lines in their
+    own logs, as a shipped boot does: the tests read commands' answers off
+    the console (Guest.service_log reads a log)."""
     tests: tuple[Test, ...]
     nic: str | None = None
     com2: bool = False
-    words: str = "mode=shell services-log=console"
+    words: str = "mode=shell"
 
 
 # Shell first: it needs the console as the boot left it. A `last` test ends
@@ -361,7 +387,7 @@ SUITES: dict[str, Suite] = {
         Test("selfhost", play_selfhost, (fixtures.compiler_sources,), kvm=True),
         Test("reboot", play_reboot, console=True, last=True),
     )),
-    "net": Suite(nic="virtio", words="mode=shell services-log=console sshd=on", tests=(
+    "net": Suite(nic="virtio", words="mode=shell sshd=on", tests=(
         Test("dig", play_dig, (fixtures.dns,)),
         Test("resolvd", play_resolvd, (fixtures.dns, fixtures.stalled_dns)),
         Test("services", play_services, (fixtures.dns, fixtures.scheduled)),
@@ -551,8 +577,24 @@ def play(guest: Guest, host: Host, test: Test, log: Transcript) -> None:
     log.lines += tee.kept.getvalue().splitlines()
     if not alive:
         raise Dead(f"no prompt after {test.name}")
+    if guest.failed and not test.last:
+        show_services(guest, test.name)
+        log.read = len(guest.con.seen)      # not part of the next test's console
     verdict = "PASS" if guest.failed == 0 else "FAIL"
     log.add(f"TEST {test.name} {verdict} secs={time.monotonic() - began:.3f}")
+
+
+def show_services(guest: Guest, after: str) -> None:
+    """Print what the services said last, for a failure's reader: it is not
+    on the console."""
+    try:
+        for name in SHOWN_LOGS:
+            lines = guest.service_log(name)[-SHOWN_LINES:]
+            print(f"----- {name}'s log after {after}: the last {len(lines)} lines -----")
+            print("\n".join(f"  | {line}" for line in lines), flush=True)
+    except NoPrompt as e:
+        print(f"the services' logs can't be read: {e}", flush=True)
+        guest.prompt_again()
 
 
 def leave(guest: Guest, test: Test) -> bool:
@@ -575,10 +617,13 @@ def leave(guest: Guest, test: Test) -> bool:
 
 
 def boot_and_play(image: Image, name: str, tests: Sequence[Test], work: Path, serial: Path,
-                  timeout: float) -> boot_suite.BootLog:
+                  timeout: float, repeat: bool = False) -> boot_suite.BootLog:
     """Boot the machine of suite `name` with the fixtures `tests` use, and
-    play them."""
+    play them. A `repeat` is for a failure's reader and passes nothing: its
+    services write to the console too, as a guest that hangs shows no log."""
     suite, log, host = SUITES[name], Transcript(), Host(work, image.bin_dir, timeout)
+    if repeat and ON_CONSOLE not in suite.words:
+        suite = replace(suite, words=f"{suite.words} {ON_CONSOLE}")
     guest = None
     try:
         for start in dict.fromkeys(f for t in tests for f in t.uses):
@@ -586,8 +631,9 @@ def boot_and_play(image: Image, name: str, tests: Sequence[Test], work: Path, se
         stage(image, suite, host)
         began = time.monotonic()
         guest = Guest.boot(machine(image, suite, host), serial, timeout)
+        guest.services_on_console = repeat
         if suite.nic:
-            network_up(guest)
+            network_up(guest, sshd="sshd=on" in suite.words)
         guest.settle()
         booted = log.console(guest.con.seen)
         log.add(f"SUITE {name} BOOT secs={time.monotonic() - began:.3f}")
@@ -599,9 +645,12 @@ def boot_and_play(image: Image, name: str, tests: Sequence[Test], work: Path, se
         return boot_suite.BootLog(log.text(), boot_suite.POWER_OFF)
     except (BootFailed, NoPrompt, fixtures.FixtureFailed) as e:
         print(f"FAIL: {name} did not boot: {e}")
+        if guest is not None:
+            show_services(guest, "the boot")
         return boot_suite.BootLog(log.text(), boot_suite.SILENT)
     except Dead as e:
         print(f"FAIL: the guest is gone: {e}")
+        log.console(guest.con.seen)
         died = KERNEL_DEATH.search(guest.con.seen.decode(errors="replace"))
         return boot_suite.BootLog(log.text(), boot_suite.PANIC if died else boot_suite.SILENT)
     finally:
@@ -628,7 +677,19 @@ def booter(image: Image, name: str, tests: Sequence[Test], work: Path, out: Path
         here.mkdir()
         print(f"--- {label}: {', '.join(t.name for t in left)}", flush=True)
         try:
-            return boot_and_play(image, name, left, here, out / f"{label}.log", timeout)
+            serial = out / f"{label}.log"
+            log = boot_and_play(image, name, left, here, serial, timeout, repeat="only" in given)
+            if "only" in given and log.end != boot_suite.POWER_OFF:
+                print("\n".join(boot_suite.last_words(log.text)), flush=True)
+            if not serial.exists() or "BOOT secs=" in log.text:
+                return log
+            again = out / f"{label}.again.log"
+            shutil.rmtree(here)
+            here.mkdir()
+            print(f"--- {label}: the boot again, the services on the console", flush=True)
+            boot_and_play(image, name, left[:0], here, again, timeout, repeat=True)
+            print("\n".join(boot_suite.last_words(again.read_text(errors="replace"))), flush=True)
+            return log
         finally:
             for made in here.glob("*.log"):
                 shutil.copyfile(made, out / f"{label}-{made.name}")

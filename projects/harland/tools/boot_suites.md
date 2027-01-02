@@ -37,7 +37,12 @@ one of `alone`'s that ends as another thread's call does: a wait for it.
 `session_suite.sh SUITE[/TEST]...` boots the standard image once and plays
 each test at rzsh over the serial console, with the host servers it needs
 beside it. `SUITES` in `session_suite.py` has each suite's machine, tests and
-their order. Results, reruns and logs are `boot_suite.py`'s.
+their order. Results, reruns and logs are `boot_suite.py`'s. The services
+write to their own logs, not to the console the host types at: a test reads
+one with `Guest.service_log`, and a failed test prints svcd's, netd's,
+resolvd's and sshd's. A guest that hangs can't, so a repeat boot, of a failed
+test alone or of a boot that never came up, has `services-log=console`. sshd alone has the console in every boot, and has said it listens
+before the first test.
 
 | Suite | Machine | Tests |
 |---|---|---|

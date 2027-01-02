@@ -11,6 +11,7 @@ raises NoPrompt: nothing typed behind it would be answered. `cut_power` and
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -28,6 +29,10 @@ POWER_OFF_WAIT = 15.0
 # Quiet the console needs after boot or another test, so a late service line
 # does not land in the next command's output.
 SETTLE = 0.5
+# More lines than a service logs in a boot.
+LOG_LINES = 10000
+# A log's line: its time, UTC or seconds since the boot, then what was said.
+STAMPED = re.compile(r"(?:\+\d+\.\d+|\S+Z) ")
 
 
 class NoPrompt(Exception):
@@ -92,6 +97,7 @@ class Guest:
         self.timeout = timeout
         self.log_path = log_path
         self.failed = 0
+        self.services_on_console = False    # whether they also write there
 
     @classmethod
     def boot(cls, qemu: Sequence[str], log_path: Path, timeout: float) -> Guest:
@@ -143,6 +149,13 @@ class Guest:
     def capture(self, command: str, wait: float | None = None) -> list[str]:
         """Type `command`; the lines it printed."""
         return _listing(_lines(before_prompt(self.typed(command, wait))))
+
+    def service_log(self, name: str) -> list[str]:
+        """What service `name` has logged, each line after its time; none
+        while there is no such log. svclog reads the files itself, so a
+        svcd that hangs does not keep its log."""
+        lines = self.capture(f"svclog read {name} {LOG_LINES}")
+        return [line for line in lines if STAMPED.match(line)]
 
     def run(self, command: str, what: str, check: Callable[[list[str]], bool],
             wait: float | None = None) -> list[str]:

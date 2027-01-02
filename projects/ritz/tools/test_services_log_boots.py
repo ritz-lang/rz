@@ -14,6 +14,11 @@ BOOTS lists every boot tool whose session waits on `[netd] configured`
 must write the word into the command line it boots. A new boot that waits
 on the line joins the table.
 
+The session suites are the other way round: a host types at that console
+and reads each command's answer there, so a service's line would be read as
+part of it, whole or cut into it. Their services write to their logs alone,
+as in a shipped boot, and the suites read those with `svc logs`.
+
 A mode=login session waits for no such line: init lets nobody log in before
 svcd's netd has its lease (NO_NETWORK in login_session.py).
 
@@ -54,7 +59,8 @@ BOOTS = {
 
 
 def test_boots_keep_services_on_the_console():
-    """One table: every BOOTS row writes the word into each command line."""
+    """One table: every BOOTS row writes the word into each command line,
+    and no session suite does."""
     bad = []
     for boot, session in sorted(BOOTS.items()):
         lines = WRITTEN_CMDLINE.findall((ROOT / boot).read_text())
@@ -67,9 +73,8 @@ def test_boots_keep_services_on_the_console():
                        f"its log alone; add `{CONSOLE_WORD}`: {missing}")
     sys.path.insert(0, str(ROOT / "projects/harland/tools"))
     import session_suite
-    bad += [f"session suite {name} waits on it too: add `{CONSOLE_WORD}`"
-            for name, suite in session_suite.SUITES.items()
-            if suite.nic and CONSOLE_WORD not in suite.words]
+    bad += [f"session suite {name} types at the console: drop `{CONSOLE_WORD}`"
+            for name, suite in session_suite.SUITES.items() if CONSOLE_WORD in suite.words]
     bad += [f"{tool.relative_to(ROOT)} boots mode=login: look for login_session.NO_NETWORK, "
             f"not `[netd] configured`"
             for tool in sorted(ROOT.glob("projects/*/tools/*.sh"))

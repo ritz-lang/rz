@@ -78,8 +78,7 @@ def dns_acceptance_checks(guest: Guest) -> None:
         """`command`'s output lines, its exit status last."""
         return guest.capture(f"{command} ; echo $?")
 
-    # A guest service may log to the console while a command runs, so a
-    # check looks for its lines rather than the whole listing.
+    # A check looks for its lines rather than the whole listing.
     def run(command: str, what: str, check) -> list[str]:
         return guest.run(f"{command} ; echo $?", what, check)
 
