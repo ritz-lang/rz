@@ -14,20 +14,18 @@
 # - while a request waits for the disk, whose interrupt must end the wait.
 
 import ritzlib.gvec { Vec }
-import ritzlib.option { Option }
 import ritzlib.shm { Arrival, POLL_WINDOW_US, poll_before_park }
 import goliath.uberblock_ring { LabelDevice }
 import blockdrv.blk_labels { Gathering }
 import goliathd.server { Round, Server }
 
-const NS_PER_US: i64 = 1000
-
 # Rounds with an answer, after one to a caller on the service's own CPU,
 # that are followed by no poll: what counts as that caller being active.
 const BESIDE_ROUNDS: i64 = 64
 
-# Answers the service may give between two looks at its inbox and svcd's
-# page, which a round that follows a poll leaves out. One may need a sync.
+# Answers the service may give between two looks at its commit deadline, its
+# inbox and svcd's page, which a round that follows a poll leaves out: each
+# look is a system call or two, and an answer may take a sync.
 pub const ANSWERS_A_LOOK: i64 = 64
 
 # What wakes the client of an exchange.
@@ -41,15 +39,6 @@ struct Requests<D>
 impl<D: LabelDevice + Gathering> Arrival for Requests<D>
     fn has_arrived(self: @Requests<D>) -> bool
         self.server.has_requests()
-
-# How long a poll may last at `now`, in microseconds: the window, or what is
-# left before the commit `deadline` if that is less.
-pub fn window_to(deadline: Option<i64>, now: i64) -> i64
-    match deadline
-        Some(due) =>
-            let left: i64 = (due - now) / NS_PER_US
-            if left < 0 then 0 else if left < POLL_WINDOW_US then left else POLL_WINDOW_US
-        None => POLL_WINDOW_US
 
 pub struct Polling
     beside_left: i64              # rounds with an answer before it polls again
@@ -78,20 +67,18 @@ impl Polling
         self.unlooked = 0
 
 # After round `r` of `server`: true when a request is there for another round
-# at once, polled for if need be, on the since-boot clock `now`. False when
-# the service is to look at its inbox, and sleep if nothing came. Before a
+# at once, polled for if need be. False when the service is to see to its
+# commit and its inbox, and sleep if nothing came. Before a
 # poll every client `r` owes a wake has had it, and `r` owes none.
 pub fn another_round<D: LabelDevice + Gathering, N: Notifier>(
-    polling: @&Polling, server: @&Server<D>, r: @&Round, notifier: @&N, now: fn() -> i64,
+    polling: @&Polling, server: @&Server<D>, r: @&Round, notifier: @&N,
 ) -> bool
     let is_reading: bool = server.waiting() > 0 or server.pool().disk().reads_in_flight() > 0
     if polling.is_worth(r, is_reading)
         for i in 0..r.notify.len()
             notifier.wake(r.notify[i])
         r.notify.clear()
-        let deadline: Option<i64> = server.pool().commit_deadline()
-        let window_us: i64 = if deadline.is_some() then window_to(deadline, now()) else POLL_WINDOW_US
-        if poll_before_park(@Requests { server: @*server }, window_us)
+        if poll_before_park(@Requests { server: @*server }, POLL_WINDOW_US)
             return true
     polling.looks()
     false
