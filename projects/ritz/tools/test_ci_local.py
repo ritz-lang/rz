@@ -4208,7 +4208,7 @@ BOOT_STAGE_BOOTS = [
     'Boot into Prism (/home across a reboot, vkcube, panda and a signing key trusted through the prompt)',
     'Boot into Prism (the prism-image rebuild and dash)',
     'Boot into Prism (a scripted steven session builds the weather app)',
-    'Boot into Prism (rzsh edited, built, installed, pushed and rolled back in a clone in the home)',
+    'Boot into Prism (rzsh edited, built, installed, pushed, uninstalled and rolled back in a clone in the home)',
     'Boot into Prism on fakelan and ping a name from the terminal',
     'Boot harland with an APIC ID 256 CPU (MSI-X / I/O APIC destinations, VT-d and AMD-Vi remapping)',
     'Boot harland with xHCI + USB keyboards (enumeration on MSI-X events)',

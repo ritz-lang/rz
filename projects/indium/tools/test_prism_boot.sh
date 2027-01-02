@@ -202,23 +202,22 @@
 # service of test/fixtures/hailer in a workspace in the home, signs it with
 # the key there and has the updater install it, past the trusted prompt:
 # svcd swaps the running service to the new build at once. The second boots
-# the new system, where `rz uninstall hailer` is refused, since the image's
-# manifest would be left with no program, and installs the program hailcat:
+# the new system, where `rz uninstall rzsh` is refused, since no package
+# installed the image's own, and installs the program hailcat:
 # the next `hailcat` typed is the new build and not the image's. The third
 # runs hailcat again, starts the two apps its package registers from the
-# launcher, and uninstalls it, which takes it away at once; the fourth has
-# none of them.
+# launcher, and uninstalls it, which brings the image's hailcat back at once;
+# the fourth has that one and neither app.
 #
 # The develop stage is a person's whole round on Indium (prism_m1.py develop):
-# three boots of one root pool and one storage disk, whose home holds a git
+# four boots of one root pool and one storage disk, whose home holds a git
 # clone of this commit. In the first, rzsh's version is edited in
 # Buddhafinger, built, run from the build directory, installed with
 # `rz install rzsh`, run from the path, committed and pushed to the host with
-# deckard. The second boot's shell is the new one, and `update rollback` is
-# approved there; the third boot's shell is the image's again. It is a
-# rollback and not `rz uninstall`, which removes the files a package installed
-# and brings back none it replaced: the system would have no /bin/rzsh. The
-# host then checks the pushed commit.
+# deckard. The second boot's shell is the new one, and `rz uninstall rzsh` is
+# approved there, which brings the image's back at once; the third boot's
+# shell is the image's, and `update rollback` is approved there; the fourth
+# boot's is the new one again. The host then checks the pushed commit.
 #
 # The trust stage makes two developers' keys with `rz key init` and a package
 # from each (prism_m1.py trust). The machine refuses both until one root is
@@ -257,8 +256,9 @@
 #                        root through the trusted prompt), rzinstall (`rz install`
 #                        and `rz uninstall` of a service and a program,
 #                        four boots of one root disk), develop (rzsh edited,
-#                        built, installed, pushed and rolled back in a clone
-#                        in the home, three boots of one root disk), apps (the split session's
+#                        built, installed, pushed, uninstalled and rolled
+#                        back in a clone in the home, four boots of one
+#                        root disk), apps (the split session's
 #                        app checks in one login, PRISM_APPS),
 #                        a11y (`iris-mcp --prism` opens calc and works it
 #                        by role and name, over ssh: prism_a11y.py),
@@ -458,7 +458,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone develop-edit develop-installed develop-restored a11y apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone develop-edit develop-installed develop-removed develop-restored a11y apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -2045,7 +2045,7 @@ stage_rzinstall() {
         bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
     done
     rm -f "$disk" "$vol.goliath"
-    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed ran at once and after the reboot, and from the launcher, until rz uninstall removed it"
+    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and a program it installed ran at once and after the reboot, and from the launcher, until rz uninstall brought the image's back"
 }
 
 # The commit the develop stage's clone is of: HEAD, or in a shallow checkout,
@@ -2115,7 +2115,7 @@ stage_develop() {
         || { echo "FAIL: could not serve this commit to the guest" >&2; return 1; }
     develop_disk "$disk" "$served" "$MIRROR_PORT" "$WORK/develop-keys" || return 1
     on_writable_volume "$vol" "$disk"
-    for leg in edit installed restored; do
+    for leg in edit installed removed restored; do
         dir="$WORK/develop-$leg"
         mkdir -p "$dir"
         if ! python3 "$SCRIPT_DIR/prism_m1.py" develop --leg "$leg" --commit "$commit" \
@@ -2131,7 +2131,7 @@ stage_develop() {
     develop_pushed "$served/rz.git" "$commit" || return 1
     monorepo_stop
     rm -rf "$disk" "$vol.goliath" "$served"
-    echo "PASS: in a clone in the home, rzsh was edited, built, installed and pushed on Indium; the next boot ran it, and the boot after a rollback ran the image's again"
+    echo "PASS: in a clone in the home, rzsh was edited, built, installed and pushed on Indium; the next boot ran it, its uninstall brought the image's back, and a rollback undid that"
 }
 
 stage_a11y() {

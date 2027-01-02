@@ -9,7 +9,9 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import pkg_chain { ReleaseCert, key_fingerprint }
 import pkg_index { FileMode, MAX_FILES, PackageFile, PackageIndex }
-import pkg_installed { Installed, installed_new, parse_installed }
+import pkg_installed {
+    ForgetError, Installed, InstalledError, Uninstalled, installed_new, parse_installed,
+}
 
 const KEY: StrView = "3f74a58f969eabac98bd8906df1cbb7b689321a1912293e3b0cd64a58b063e68"
 
@@ -28,6 +30,13 @@ fn index_with(name: StrView, first: StrView, second: StrView) -> PackageIndex
         })
     index
 
+# Record `index`, which replaces nothing of the system's own.
+fn added(
+    record: @&Installed, index: @PackageIndex, cert: @ReleaseCert,
+) -> Result<(), InstalledError>
+    let none: Vec<String> = vec_new<String>()
+    record.record(index, cert, @none)
+
 # A release cert of the root whose key is all `root`.
 fn cert_of(root: u8, sequence: u64) -> ReleaseCert
     ReleaseCert {
@@ -39,7 +48,7 @@ fn cert_of(root: u8, sequence: u64) -> ReleaseCert
 fn recorded(record: @&Installed, name: StrView, sequence: i64, root: u8, cert: u64)
     let index: PackageIndex = index_of(name, sequence)
     let signed_by: ReleaseCert = cert_of(root, cert)
-    assert record.record(@index, @signed_by).is_ok(), "it is recorded"
+    assert added(record, @index, @signed_by).is_ok(), "it is recorded"
 
 [[test_helper]]
 fn read_back(record: @Installed) -> Installed
@@ -93,7 +102,7 @@ fn test_installed_refuses_a_cert_sequence_it_can_not_hold() -> i32
     recorded(@&record, "authd", 1, 1, 0x7fffffffffffffff)
     let index: PackageIndex = index_of("authd", 2)
     let past: ReleaseCert = cert_of(1, 0x8000000000000000)
-    match record.record(@index, @past)
+    match added(@&record, @index, @past)
         Ok(_) =>
             assert false, "past an i64"
         Err(e) =>
@@ -105,7 +114,7 @@ fn test_installed_a_file_stays_with_the_package_that_installed_it() -> i32
     var record: Installed = installed_new()
     let signed_by: ReleaseCert = cert_of(1, 1)
     let authd: PackageIndex = index_with("authd", "/bin/authd", "/etc/authd.toml")
-    assert record.record(@authd, @signed_by).is_ok()
+    assert added(@&record, @authd, @signed_by).is_ok()
     # A later release with neither file
     recorded(@&record, "authd", 2, 1, 1)
     let again: Installed = read_back(@record)
@@ -115,7 +124,7 @@ fn test_installed_a_file_stays_with_the_package_that_installed_it() -> i32
             assert false, "the file is authd's"
         Err(e) =>
             assert e.describe().as_view().eq("/etc/authd.toml belongs to the installed authd")
-    assert record.record(@thief, @signed_by).is_err(), "and is not recorded as base's"
+    assert added(@&record, @thief, @signed_by).is_err(), "and is not recorded as base's"
     assert record.package("base").is_none(), "nor is any of base"
     let more: PackageIndex = index_with("authd", "/bin/authd", "/bin/authctl")
     match again.new_files(@more)
@@ -142,7 +151,7 @@ fn test_installed_refuses_to_write_a_record_too_large_to_read() -> i32
             index.files.push(PackageFile {
                 path: path, digest: [0; 32], mode: FileMode.Data, unit: None,
             })
-        assert record.record(@index, @signed_by).is_ok()
+        assert added(@&record, @index, @signed_by).is_ok()
         if name.eq("one")
             assert record.text().is_ok(), "one package of the most files fits"
     match record.text()
@@ -213,25 +222,94 @@ fn test_installed_refuses_a_damaged_record() -> i32
     malformed(root.as_view(), "its `key` is not one")
     0
 
+fn not_installed(forgotten: Result<Uninstalled, ForgetError>) -> bool
+    match forgotten
+        Ok(_) => false
+        Err(why) =>
+            match why
+                NotInstalled => true
+                Untold => false
+
 [[test]]
 fn test_installed_forgets_a_packages_files_and_keeps_its_sequence() -> i32
     var record: Installed = installed_new()
     let signed_by: ReleaseCert = cert_of(1, 1)
     let authd: PackageIndex = index_with("authd", "/bin/authd", "/etc/authd.toml")
-    assert record.record(@authd, @signed_by).is_ok()
+    assert added(@&record, @authd, @signed_by).is_ok()
     let had: i64 = record.package("authd").unwrap_or(0)
     match record.forget_files("authd")
-        Some(gone) =>
-            assert gone.files.len() == 2
-            assert gone.files[0].eq("/bin/authd") and gone.files[1].eq("/etc/authd.toml")
+        Ok(gone) =>
+            assert gone.removed.len() == 2 and gone.restored.is_empty()
+            assert gone.removed[0].eq("/bin/authd") and gone.removed[1].eq("/etc/authd.toml")
             assert gone.sequence == had
-        None => assert false, "it was installed"
+        Err(_) => assert false, "it was installed"
     var again: Installed = read_back(@record)
     assert again.package("authd").unwrap_or(0) == had, "an older release is still refused"
-    assert again.forget_files("authd").is_none(), "it has no files any more"
-    assert again.forget_files("netd").is_none(), "never installed"
+    assert not_installed(again.forget_files("authd")), "it has no files any more"
+    assert not_installed(again.forget_files("netd")), "never installed"
     let other: PackageIndex = index_with("other", "/bin/authd", "/etc/other.toml")
-    assert again.record(@other, @signed_by).is_ok(), "its paths are free"
+    assert added(@&again, @other, @signed_by).is_ok(), "its paths are free"
+    0
+
+[[test]]
+fn test_installed_keeps_which_files_were_the_systems_own() -> i32
+    var record: Installed = installed_new()
+    let signed_by: ReleaseCert = cert_of(1, 1)
+    let first: PackageIndex = index_with("authd", "/bin/authd", "/etc/authd.toml")
+    var there: Vec<String> = vec_new<String>()
+    there.push(string_from("/bin/authd"))
+    assert record.record(@first, @signed_by, @there).is_ok()
+    # The next release replaces one more, and its own /bin/authd
+    let second: PackageIndex = index_with("authd", "/bin/authd", "/bin/authctl")
+    there.clear()
+    there.push(string_from("/bin/authctl"))
+    assert record.record(@second, @signed_by, @there).is_ok()
+    var again: Installed = read_back(@record)
+    match again.forget_files("authd")
+        Ok(gone) =>
+            assert gone.removed.len() == 1 and gone.removed[0].eq("/etc/authd.toml")
+            assert gone.restored.len() == 2
+            assert gone.restored[0].eq("/bin/authd") and gone.restored[1].eq("/bin/authctl")
+        Err(_) => assert false, "it was installed"
+    0
+
+# A record whose package has the file /bin/a and then the lines `more`.
+fn record_of_a(more: StrView) -> String
+    var text: String = string_new()
+    text.push_str("[[package]]\nname = \"a\"\nversion = \"1\"\nsequence = 1\n")
+    format_into(@&text, "root = \"{KEY}\"\nfiles = [\"/bin/a\"]\n{more}")
+    text
+
+[[test_helper]]
+fn is_untold(record: @&Installed)
+    match record.forget_files("a")
+        Ok(_) => assert false, "what it replaced is not known"
+        Err(why) =>
+            match why
+                Untold => pass
+                NotInstalled => assert false, "it is installed"
+
+# It stays unknown through a later release, and until then the record reads.
+[[test]]
+fn test_installed_does_not_forget_a_package_that_may_have_replaced_files() -> i32
+    let text: String = record_of_a("")
+    var old: Installed = parse_installed(text.as_view()).unwrap()
+    is_untold(@&old)
+    let next: PackageIndex = index_with("a", "/bin/a", "/bin/b")
+    let signed_by: ReleaseCert = cert_of(1, 1)
+    assert added(@&old, @next, @signed_by).is_ok()
+    var again: Installed = read_back(@old)
+    is_untold(@&again)
+    assert again.package("a").unwrap_or(0) == 1, "its entry is as it was"
+    0
+
+[[test]]
+fn test_installed_refuses_a_replaced_file_that_is_not_the_packages() -> i32
+    for list in ["1", "[1]", "[\"/bin/b\"]", "[\"/bin/a\", \"/bin/a\"]"]
+        var more: String = string_new()
+        format_into(@&more, "replaced = {list}\n")
+        malformed(record_of_a(more.as_view()).as_view(), "its `replaced` is not one")
+    malformed(record_of_a("other = 1\n").as_view(), "its `package` is not one")
     0
 
 [[test]]
@@ -240,8 +318,8 @@ fn test_installed_files_below_lists_every_packages_files_in_a_directory() -> i32
     let signed_by: ReleaseCert = cert_of(1, 1)
     let notes: PackageIndex = index_with("notes", "/bin/notes", "/etc/prism/apps/notes.conf")
     let draw: PackageIndex = index_with("draw", "/etc/prism/apps/draw.conf", "/etc/prism/appsx")
-    assert record.record(@notes, @signed_by).is_ok(), "notes is recorded"
-    assert record.record(@draw, @signed_by).is_ok(), "draw is recorded"
+    assert added(@&record, @notes, @signed_by).is_ok(), "notes is recorded"
+    assert added(@&record, @draw, @signed_by).is_ok(), "draw is recorded"
     let files: Vec<StrView> = record.files_below("/etc/prism/apps")
     assert files.len() == 2, "neither a program nor a name the directory's begins"
     assert files[0].eq("/etc/prism/apps/notes.conf"), "in the order installed"
@@ -261,8 +339,8 @@ fn two_signers() -> Installed
     let steven: PackageIndex = index_with("steven", "/bin/steven", "/etc/steven.toml")
     let channel: ReleaseCert = cert_of(1, 1)
     let local: ReleaseCert = cert_of(2, 1)
-    assert record.record(@tool, @channel).is_ok(), "tool is recorded"
-    assert record.record(@steven, @local).is_ok(), "steven is recorded"
+    assert added(@&record, @tool, @channel).is_ok(), "tool is recorded"
+    assert added(@&record, @steven, @local).is_ok(), "steven is recorded"
     record
 
 [[test]]
@@ -284,7 +362,7 @@ fn test_installed_lists_the_installed_packages_of_a_signer() -> i32
     let local: Vec<StrView> = record.packages_under(print_of(2).as_view())
     assert local.len() == 1 and local[0].eq("steven")
     assert record.packages_under(print_of(3).as_view()).is_empty(), "no package of its"
-    assert record.forget_files("steven").is_some()
+    assert record.forget_files("steven").is_ok()
     assert record.packages_under(print_of(2).as_view()).is_empty(), "not once uninstalled"
     0
 
@@ -299,6 +377,6 @@ fn test_an_update_of_everything_leaves_a_held_local_build_alone() -> i32
     assert not record.takes_update("netd", 2, @channel), "not installed"
     recorded(@&record, "steven", 1, 1, 1)
     assert record.takes_update("steven", 2, @channel), "the channel's build again"
-    assert record.forget_files("tool").is_some()
+    assert record.forget_files("tool").is_ok()
     assert not record.takes_update("tool", 2, @channel), "uninstalled"
     0

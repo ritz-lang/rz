@@ -9,11 +9,12 @@ import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.dataset { STAGED_DIR, dataset_clone, dataset_discard, dataset_open }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
-import ritzlib.fs { lstat, path_dirname, read_file_capped }
+import ritzlib.fs { lstat, mode_is_dir, path_dirname, path_join, read_file_capped, rename }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import ritzlib.sys { O_DIRECTORY, O_RDONLY }
 import pkg_index { FileMode }
 import pkg_install { SystemTree, absent_or }
 import svc_trust { Roots, load_roots }
@@ -24,11 +25,12 @@ const DIR_MODE: i32 = 493               # 0755
 # No link in it is followed: an absolute one would lead into the running
 # system.
 pub struct TreeWriter
+    dir: String
     root: ConfinedRoot
 
 impl TreeWriter
     pub fn open(dir: StrView) -> Result<TreeWriter, Errno>
-        Ok(TreeWriter { root: confined_root_open(dir)? })
+        Ok(TreeWriter { dir: string_from(dir), root: confined_root_open(dir)? })
 
     # SystemTree.write under the directory. NotDir or Loop when a directory of
     # `path` is a link.
@@ -45,6 +47,31 @@ impl TreeWriter
         match self.root.remove(path.skip(1))
             Ok(_) => Ok(())
             Err(e) => Err(errno_of(e))
+
+    # SystemTree.rename under the directory. NotDir or Loop when a directory
+    # of either path is a link.
+    pub fn rename(self: @TreeWriter, from: StrView, to: StrView) -> Result<(), Errno>
+        match self.move_file(from.skip(1), to.skip(1))
+            Ok(_) => Ok(())
+            Err(e) => Err(errno_of(e))
+
+    # rename(2) takes whole paths and follows a link in a directory's place.
+    # Each directory is opened first, which refuses one; nobody else changes
+    # the tree in between.
+    fn move_file(self: @TreeWriter, from: StrView, to: StrView) -> Result<(), ConfineError>
+        let source: String = path_join(self.dir.as_view(), self.root.join(from)?.as_view())
+        let target: String = path_join(self.dir.as_view(), self.root.join(to)?.as_view())
+        var above: Fd = self.root.open_file(path_dirname(from), O_RDONLY | O_DIRECTORY)?
+        above.close_quiet()
+        match lstat(source.as_view())
+            Ok(st) =>
+                if mode_is_dir(st.type_mode())
+                    return Err(ConfineError.Io(Errno.IsDir))
+            Err(e) => return Err(ConfineError.Io(e))
+        self.root.mkdir_all(path_dirname(to), DIR_MODE)?
+        match rename(source.as_view(), target.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(ConfineError.Io(e))
 
     fn replace(
         self: @TreeWriter, name: StrView, data: [u8], mode: FileMode,
@@ -141,6 +168,11 @@ impl SystemTree for HarlandSystem
     fn remove(self: @&HarlandSystem, path: StrView) -> Result<(), Errno>
         match @self.staged
             Some(clone) => clone.tree.remove(path)
+            None => Err(Errno.NoEnt)
+
+    fn rename(self: @&HarlandSystem, from: StrView, to: StrView) -> Result<(), Errno>
+        match @self.staged
+            Some(clone) => clone.tree.rename(from, to)
             None => Err(Errno.NoEnt)
 
     # The clone's directory is closed first: an open one keeps it Busy.

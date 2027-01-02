@@ -806,7 +806,8 @@ at its path in the system (`files/bin/authd`).
 
 `replaces` and the files name the same paths: a file it leaves out and a
 path with no file are both refused, so an install never removes a file; an
-uninstall does ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.4). A
+uninstall does, and puts back the image's own that the package replaced
+([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.4). A
 path is absolute and plain, and under `/bin`, `/lib`, `/share`, `/src`,
 `/test` or `/etc`, the directories the system dataset serves. Two places
 under them are no package's to write: `/etc/keys`, or a stolen release key
@@ -824,9 +825,10 @@ The index is signed with Ed25519 (`cryptosec`) by a release key. `updated`:
    was approved on the prompt (§9.2), and a file that is not the package's
    to replace (below); the installed release itself, every file still as
    signed, is not refused but changes nothing;
-4. clones the system and writes each file into the clone once its hash
-   holds, and refuses the package on the first mismatch (the clone is
-   discarded, nothing half applied);
+4. clones the system, moves each file of the image's that the package
+   replaces to `/replaced` in the clone, writes each file into the clone once
+   its hash holds, and refuses the package on the first mismatch (the clone
+   is discarded, nothing half applied);
 5. writes the new installed record into the clone.
 
 One install takes one or more packages into one clone. Each is checked
@@ -835,14 +837,15 @@ once, and a failure of any discards the clone. When none changes anything,
 nothing is staged.
 
 **The installed record** is `/etc/packages/installed.toml`: each package's
-name, version, sequence, files and the root key it was installed under, and for
-each root key the highest cert sequence a package was installed under. The
-package's root key says who signed it: a release is installed already only when
-that is the same too, and an update from a channel leaves another signer's
-package alone ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.2,
-"Held"). It is in the system dataset, so it is always
-the record of what that dataset holds, and a rollback takes it back with the
-files. A record that can't be read refuses every package.
+name, version, sequence, files, which of those replaced a file of the image's,
+and the root key it was installed under, and for each root key the highest
+cert sequence a package was installed under. The package's root key says who
+signed it: a release is installed already only when that is the same too, and
+an update from a channel leaves another signer's package alone
+([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.2, "Held"). It is in
+the system dataset, so it is always the record of what that dataset holds, and
+a rollback takes it back with the files. A record that can't be read refuses
+every package.
 
 **Whose file it is.** Sequences only order the releases of one package, so an
 old, genuinely signed package of another name could put back a file with a
@@ -854,7 +857,8 @@ known hole. Therefore:
   between packages yet; one that is added must carry its own approval.
 - A file that is there and in no package's record, as everything the image
   put there is, has an unknown age. Replacing it needs the same approval as
-  a downgrade; from then on it is the package's.
+  a downgrade; from then on it is the package's, until the uninstall puts
+  back the one that was there.
 
 The image ships no record today, so the first update of each program it
 ships needs that approval. An image that records its own packages, with their
