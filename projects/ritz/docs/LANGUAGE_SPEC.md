@@ -209,6 +209,67 @@ fn mixed(a: bool, b: bool, c: bool, d: bool) -> bool
     h
 ```
 
+A line also continues when its last token is the `=` of a binding or an
+assignment (or a compound one, `+=`), or the `,` after an `assert`'s condition
+(LARB R84, AGAST #7727). Here the next line must be *deeper* than the
+statement:
+
+```ritz
+const GREETING: StrView =
+    "a long literal that would not fit beside its name"
+
+[[test]]
+fn test_greeting() -> i32
+    let words: i64 =
+        GREETING.len / 5
+    assert words > 1 and
+        words < 100,
+        "the greeting is a sentence"
+    0
+```
+
+At the same indent the statement is unfinished, which is an error at the end
+of its line, so a forgotten value never takes the next statement for its own:
+
+```ritz expect-error="unexpected end of line"
+fn g() -> i32
+    0
+
+fn forgotten() -> i32
+    let x: i32 =
+    g()
+    x
+```
+
+The `=` of a type alias or of an enum's discriminant doesn't continue a line,
+nor does any other `,` outside brackets.
+
+No block opens on a continuation line, whichever token the line before ended
+in: a multi-line `if` or `match` there is an error at the keyword. Start it on
+the statement's first line (`let t = match n`), or bind it to a `let`. A match
+arm's body is not part of its pattern's continuation, so after the `=>` a block
+may open.
+
+```ritz expect-error="a block can't open on a continuation line"
+fn pick(n: i32) -> i32
+    let t: i32 =
+        match n
+            1 => 10
+            _ => 20
+    t
+```
+
+A one-line `if c then a else b` may stand on a continuation line, but a line
+never continues at its `then` or `else`. To break one, put it in parentheses,
+where line breaks are ignored:
+
+```ritz
+fn first(anchor: i64, cursor: i64) -> i64
+    let lo: i64 = (if anchor < cursor then anchor
+                   else cursor)
+    lo
+```
+
 ### 2.3 Comments
 
 ```ritz

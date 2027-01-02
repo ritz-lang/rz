@@ -1005,8 +1005,9 @@ The compiler accepts any consistent width. The tree uses 4.
 **Status: ADVISORY**
 
 Break a long expression after a binary operator (the next line continues at
-the same indent, LANGUAGE_SPEC §2.2), and a long signature one parameter per
-line.
+the same indent, LANGUAGE_SPEC §2.2), a long binding after its `=` and a long
+`assert` after its `,` (the next line is indented deeper), a one-line `if` inside
+parentheses, and a long signature one parameter per line.
 
 ```ritz
 struct Config
@@ -1020,6 +1021,9 @@ fn should_retry(
 ) -> bool
     cfg.retries > attempt and
     last_status != 0
+
+const RETRY_ADVICE: StrView =
+    "the server is still busy: wait a minute, then run the command again"
 ```
 
 #### S-FMT-4 Two blank lines between top-level items

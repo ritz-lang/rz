@@ -30,11 +30,10 @@ one-line forms, including a condition continued across a line after an
 operator and one whose line breaks inside a bracket of its own.
 """
 
-import re
-
 import pytest
 
-from test_ref_into_value import _compile, _run
+from test_ref_into_value import _batch_build, _batch_compile, _run
+from test_table_rows import Refused, Row, Whole, assert_rows
 
 COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
@@ -78,17 +77,18 @@ fn main() -> i32
 """
 
 
+def _at(where):
+    line, col = where.split(":")
+    return int(line), int(col)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_block_in_brackets_is_refused_at_the_keyword(request, tmp_path, compiler, name):
+def test_block_in_brackets_is_refused_at_the_keyword(request, tmp_path, compiler):
     request.getfixturevalue("ritz1_bin")
-    src, where, bracket = REFUSED[name]
-    comp, ll, _ = _compile(compiler, tmp_path, name, src)
-    out = comp.stdout + comp.stderr
-    assert comp.returncode != 0 and not ll.exists(), f"{compiler} accepted {name}:\n{src}\n{out}"
-    found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
-    assert (where, _msg(bracket)) in found, f"{compiler}: {name}, wanted {where}:\n{src}\n{out}"
+    rows = [Row(name, (compiler,), Refused(src, Whole(_msg(bracket)), at=_at(where)))
+            for name, (src, where, bracket) in REFUSED.items()]
+    assert_rows(compiler, rows, build=_batch_build, compile=_batch_compile, work=tmp_path)
 
 
 @pytest.mark.integration
