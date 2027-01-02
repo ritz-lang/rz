@@ -1,0 +1,130 @@
+# fs/disk_contents.ritz - what a disk that is not ours holds
+#
+# Before the kernel formats a disk it was not told to format by name, it
+# looks for everything here (docs/AHCI.md, "Storage safety on real
+# hardware"). A match need not be a whole, sound filesystem: a magic number
+# is enough to leave the disk alone.
+#
+# Pure: reads only the BlockDevice it is handed, so
+# test/test_disk_contents.ritz runs it on the host.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import cryptosec.fde_header { HEADER_REGION_BYTES, has_header_magic }
+import goliath.block_store { BlockDevice, BLOCK_SECTOR_SIZE }
+
+pub enum DiskContents
+    Gpt
+    EncryptedVolume                  # this system's own (cryptosec.fde_header)
+    Luks
+    Lvm
+    Raid
+    Xfs
+    Btrfs
+    Swap
+    Ext
+    Mbr                              # or a FAT, exFAT or NTFS boot sector
+
+impl DiskContents
+    pub fn name(self: DiskContents) -> StrView
+        match self
+            DiskContents.Gpt => "a GPT partition table"
+            DiskContents.EncryptedVolume => "a Harland encrypted volume"
+            DiskContents.Luks => "a LUKS volume"
+            DiskContents.Lvm => "an LVM physical volume"
+            DiskContents.Raid => "a Linux RAID member"
+            DiskContents.Xfs => "an XFS filesystem"
+            DiskContents.Btrfs => "a btrfs filesystem"
+            DiskContents.Swap => "Linux swap"
+            DiskContents.Ext => "an ext filesystem"
+            DiskContents.Mbr => "an MBR partition table or a boot sector"
+
+# The disk could not be read, so what it holds is not known.
+pub enum ContentsError
+    Unreadable
+
+const SECTOR: i64 = BLOCK_SECTOR_SIZE
+const KIB: i64 = 1024
+const MIB: i64 = 1024 * 1024
+
+const MBR_SIGNATURE: [2]u8 = [0x55, 0xAA]
+const EXT_MAGIC: [2]u8 = [0x53, 0xEF]
+const MD_MAGIC: [4]u8 = [0xFC, 0x4E, 0x2B, 0xA9]
+
+# A disk read one sector at a time.
+struct Probe
+    dev: BlockDevice
+    sector: [512]u8                  # SECTOR
+
+impl Probe
+    fn bytes(self: @Probe) -> i64
+        self.dev.sectors as i64 * SECTOR
+
+    # The sector holding byte `at`, or None past either end of the disk.
+    fn read(self: @&Probe, at: i64) -> Result<Option<[u8]>, ContentsError>
+        if at < 0 or at >= self.bytes()
+            return Ok(None)
+        let read: fn(*u8, u64, u32, *u8) -> i32 = self.dev.read
+        if read(self.dev.dev, (at / SECTOR) as u64, 1, @&self.sector[0]) != 0
+            return Err(ContentsError.Unreadable)
+        Ok(Some(@self.sector))
+
+    # Whether `magic`, which no offset here splits over two sectors, is at
+    # one of the byte offsets `at`.
+    fn has(self: @&Probe, magic: [u8], at: [i64]) -> Result<bool, ContentsError>
+        for offset in at
+            match self.read(offset)?
+                Some(sector) =>
+                    let from: i64 = offset % SECTOR
+                    if sector[from..from + magic.len].eq(@magic)
+                        return Ok(true)
+                None => pass
+        Ok(false)
+
+    fn has_fde_header(self: @&Probe, at: i64) -> Result<bool, ContentsError>
+        match self.read(at)?
+            Some(sector) => Ok(has_header_magic(sector))
+            None => Ok(false)
+
+# What `dev` holds, or None when nothing here is found. A partition table or
+# a volume is named before what an older use left beside it.
+pub fn disk_contents(dev: @BlockDevice) -> Result<Option<DiskContents>, ContentsError>
+    var disk: Probe = Probe { dev: *dev, sector: [0; 512] }
+    let end: i64 = disk.bytes()
+    # The header is in logical block 1 and its backup in the last one.
+    if disk.has("EFI PART".as_bytes(), [512, 4 * KIB, end - 512, end - 4 * KIB])?
+        return Ok(Some(DiskContents.Gpt))
+    if disk.has_fde_header(0)? or disk.has_fde_header(end - HEADER_REGION_BYTES)?
+        return Ok(Some(DiskContents.EncryptedVolume))
+    if disk.has("LUKS".as_bytes(), [0])?
+        return Ok(Some(DiskContents.Luks))
+    # LUKS2's second header, after a first of any of its sizes.
+    let second: []i64 = [
+        16 * KIB, 32 * KIB, 64 * KIB, 128 * KIB, 256 * KIB, 512 * KIB, MIB, 2 * MIB, 4 * MIB
+    ]
+    if disk.has("SKUL".as_bytes(), @second)?
+        return Ok(Some(DiskContents.Luks))
+    if disk.has("LABELONE".as_bytes(), [0, 512, 1024, 1536])?
+        return Ok(Some(DiskContents.Lvm))
+    # Metadata 1.1, 1.2, 1.0 and 0.90, the last two from the disk's end.
+    let md_1_0: i64 = (end - 8 * KIB) / (4 * KIB) * (4 * KIB)
+    let md_0_90: i64 = end / (64 * KIB) * (64 * KIB) - 64 * KIB
+    if disk.has(@MD_MAGIC, [0, 4 * KIB, md_1_0, md_0_90])?
+        return Ok(Some(DiskContents.Raid))
+    if disk.has("XFSB".as_bytes(), [0])?
+        return Ok(Some(DiskContents.Xfs))
+    if disk.has("_BHRfS_M".as_bytes(), [64 * KIB + 64, 64 * MIB + 64])?
+        return Ok(Some(DiskContents.Btrfs))
+    # The end of the first page, for each page size Linux has.
+    let page_ends: []i64 = [4 * KIB - 10, 8 * KIB - 10, 16 * KIB - 10, 64 * KIB - 10]
+    if disk.has("SWAPSPACE2".as_bytes(), @page_ends)?
+        return Ok(Some(DiskContents.Swap))
+    if disk.has("SWAP-SPACE".as_bytes(), @page_ends)?
+        return Ok(Some(DiskContents.Swap))
+    if disk.has(@EXT_MAGIC, [1080])?
+        return Ok(Some(DiskContents.Ext))
+    if disk.has(@MBR_SIGNATURE, [510])?
+        return Ok(Some(DiskContents.Mbr))
+    Ok(None)

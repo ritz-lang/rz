@@ -68,10 +68,11 @@ default profile, or the `AWS_*` variables.
 1. checks the disk against `SHA256SUMS`: the `.img`, or for a downloaded
    release the `.img.zst` and the disk it decompresses to; and
    `SHA256SUMS.sig` against `--root` when the directory has one;
-2. writes `CMDLINE_ec2` (`-- mode=login sshd=on setup=ec2`) into a copy of
-   the disk as `harland/cmdline`. The release's own line asks for
-   `first-boot`, which would hold the blank data volume for a passphrase
-   nobody can type on EC2;
+2. writes `CMDLINE_ami` (`ebs-data-format -- mode=login sshd=on setup=ec2`)
+   into a copy of the disk as `harland/cmdline`. The release's own line asks
+   for `first-boot`, which would hold the blank data volume for a passphrase
+   nobody can type on EC2. `ebs-data-format` lets the kernel format the
+   data volume of step 3 (`docs/FIRST_BOOT.md`, "The data volume");
 3. checks the account, refuses a name already taken, uploads the copy
    (`tools/ebs_snapshot.py`) and runs `aws ec2 register-image`: UEFI, ENA,
    x86_64, IMDSv2 only, `/dev/xvda` from the snapshot, `/dev/sdb` a 16 GiB

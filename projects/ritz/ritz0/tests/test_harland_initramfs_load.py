@@ -201,6 +201,9 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
         return @g_dev
     null
 
+pub fn virtio_blk_is_ami_data(dev: *VirtioBlkDevice) -> bool
+    false
+
 pub fn virtio_blk_number(dev: *VirtioBlkDevice) -> Option<i32>
     if dev == @g_dev then Some(0) else None
 
@@ -295,7 +298,7 @@ STUBS = {
     "proc/table.ritz": PROC_TABLE_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "mm/user.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/epoch.ritz", "sync/epoch.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/trees.ritz", "fs/tree_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/served.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/storage_crypt.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz", "mm/heap_use.ritz", "proc/switch_point.ritz", "fs/live_file.ritz", "fs/seek.ritz", "fs/live_table.ritz", "sync/spin.ritz"]
+REAL = ["boot_options.ritz", "mm/user.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/epoch.ritz", "sync/epoch.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/disk_contents.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/trees.ritz", "fs/tree_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/served.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/storage_crypt.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz", "mm/heap_use.ritz", "proc/switch_point.ritz", "fs/live_file.ritz", "fs/seek.ritz", "fs/live_table.ritz", "sync/spin.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -413,6 +416,7 @@ INITRAMFS = f"""\
 import ritzlib.sys
 import serial {{ StrView }}
 import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_injected }}
+import fs.storage_claim {{ FormatConsent }}
 import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count, StorageMode, OlderSubtree }}
 import fs.initramfs {{ initramfs_load }}
 import io {{ halt_count }}
@@ -446,7 +450,7 @@ pub fn run_initramfs() -> i32
     blk_stub_set(@g_image[0], len as u64)
 
     # No storage device: an empty namespace
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
+    if kfs_init(0 as *VirtioBlkDevice, FormatConsent.Never, StorageMode.Plain, OlderSubtree.Var) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -513,10 +517,11 @@ KFS_BORROWED = """\
 import ritzlib.sys
 import serial { StrView }
 import drivers.virtio.blk { VirtioBlkDevice }
+import fs.storage_claim { FormatConsent }
 import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode, OlderSubtree }
 
 pub fn run_borrowed() -> i32
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
+    if kfs_init(0 as *VirtioBlkDevice, FormatConsent.Never, StorageMode.Plain, OlderSubtree.Var) != 0
         return 91
     var data: [4]u8 = [97, 98, 99, 100]
     if kfs_write_borrowed(kfs_get(), "/f", @data[0], 4) != 0
@@ -549,6 +554,7 @@ import ritzlib.fs {{ read_file }}
 import ritzlib.string {{ String }}
 import serial {{ StrView }}
 import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_inject }}
+import fs.storage_claim {{ FormatConsent }}
 import fs.kfs {{ kfs_init, kfs_get, kfs_read, StorageMode, OlderSubtree }}
 import fs.initramfs {{ initramfs_set_boot_image, initramfs_load }}
 import io {{ halt_count }}
@@ -562,7 +568,7 @@ fn load_big(image: @String, from_memory: bool) -> i32
     else
         blk_stub_inject(false)
         blk_stub_set(tar.ptr, tar.len as u64)
-    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
+    if kfs_init(0 as *VirtioBlkDevice, FormatConsent.Never, StorageMode.Plain, OlderSubtree.Var) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -641,6 +647,7 @@ import drivers.virtio.blk {
     VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush,
     blk_stub_set, blk_stub_dev, blk_stub_inject,
 }
+import fs.storage_claim { FormatConsent }
 import fs.kfs {
     kfs_init, kfs_mount, kfs_key_installed, kfs_get, kfs_read, kfs_has_storage,
     kfs_pool_open, kfs_pool_read, kfs_pool_close, StorageMode, OlderSubtree,
@@ -806,7 +813,7 @@ pub fn run_two_phase() -> i32
     initramfs_set_boot_image(@g_boot_tar[0] as u64, g_boot_tar_len)
     # Phase 1: the namespace exists and carries the initramfs, and no image
     # is mounted yet.
-    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted, OlderSubtree.Var) != 0
+    if kfs_init(blk_stub_dev(), FormatConsent.Never, StorageMode.Encrypted, OlderSubtree.Var) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -860,7 +867,7 @@ pub fn run_home_import() -> i32
     let built: i32 = write_image()
     if built != 0
         return built
-    if kfs_init(blk_stub_dev(), false, StorageMode.Plain, OlderSubtree.Home) != 0
+    if kfs_init(blk_stub_dev(), FormatConsent.Never, StorageMode.Plain, OlderSubtree.Home) != 0
         return 91
     if kfs_mount() != 0
         return 1
@@ -910,7 +917,7 @@ pub fn run_sealed() -> i32
     blk_stub_set(@g_store_disk[0], 25165824)
     if not write_sealed_pool()
         return 90
-    if kfs_init(blk_stub_dev(), true, StorageMode.Sealed, OlderSubtree.Var) != 0
+    if kfs_init(blk_stub_dev(), FormatConsent.AnyDisk, StorageMode.Sealed, OlderSubtree.Var) != 0
         return 91
     kfs_mount_boot(next_salt)
     if kfs_has_storage() or kfs_mount() != Errno.Perm as i32

@@ -23,19 +23,26 @@ import goliath.format { BLOCK_SIZE, LABEL_COUNT, LABEL_SIZE }
 import goliath.pool { FormatOptions, pool_cover_bytes, pool_format_sealed }
 import goliath.pool_key { MachineKey }
 import goliath.uberblock_ring { label_byte }
-import fs.storage_claim { BlankRule, StorageClaim, storage_claim, storage_claimed, Claimed }
+import fs.disk_contents { DiskContents }
+import fs.storage_claim {
+    BlankRule, Claimed, FormatConsent, StorageClaim, format_consent, storage_claim,
+    storage_claimed,
+}
 
 # A RAM disk of 512-byte sectors; a read that reaches sector fail_from fails.
 struct RamDisk
     data: Vec<u8>
     sectors: u64
     fail_from: u64
+    bad_sector: u64             # a read of this one sector fails too
     reads: i64                  # read requests made
 
 fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let d: *RamDisk = dev as *RamDisk
     d.reads += 1
     if lba + count as u64 > (*d).fail_from or lba + count as u64 > (*d).sectors
+        return -5
+    if lba <= d.bad_sector < lba + count as u64
         return -5
     let disk: [u8] = (*d).data[(lba * 512) as i64..((lba + count as u64) * 512) as i64]
     var i: i64 = 0
@@ -61,7 +68,7 @@ fn ram_flush(dev: *u8) -> i32
 
 fn ram_new(sectors: u64) -> RamDisk
     let data: Vec<u8> = vec_zeroed<u8>((sectors * 512) as i64)
-    RamDisk { data: data, sectors: sectors, fail_from: sectors, reads: 0 }
+    RamDisk { data: data, sectors: sectors, fail_from: sectors, bad_sector: 0xFFFF_FFFF, reads: 0 }
 
 fn ram_device(d: *RamDisk) -> BlockDevice
     BlockDevice { dev: d as *u8, sectors: (*d).sectors, read: ram_read, write: ram_write, flush: ram_flush }
@@ -76,13 +83,20 @@ fn ram_byte(d: *RamDisk, lba: u64, offset: i64) -> u8
 # A pool holds a whole 16 MiB chunk and its labels.
 const POOL_SECTORS: u64 = 40960
 
-fn claim(d: *RamDisk, format: bool) -> StorageClaim
+# This boot's consent with storage-format asked for or not.
+fn consent_of(format: bool) -> FormatConsent
+    if format then FormatConsent.AnyDisk else FormatConsent.Never
+
+fn claimed_under(d: *RamDisk, consent: FormatConsent) -> Claimed
     var dev: BlockDevice = ram_device(d)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace
-    let c: Claimed = storage_claim(@dev, @store, @ns, format, BlankRule.HeaderArea, 1)
+    let c: Claimed = storage_claim(@dev, @store, @ns, consent, BlankRule.HeaderArea, 1)
     memory_store_free(@store)
-    c.verdict
+    c
+
+fn claim(d: *RamDisk, format: bool) -> StorageClaim
+    claimed_under(d, consent_of(format)).verdict
 
 # What `d` holds as storage_claim opens it: the verdict, and the file
 # `path`'s text in the claimed pool, which must be `want`.
@@ -91,7 +105,7 @@ fn claim_reads(d: *RamDisk, format: bool, path: StrView, want: StrView) -> Stora
     var dev: BlockDevice = ram_device(d)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    let c: Claimed = storage_claim(@dev, @store, @ns, format, BlankRule.HeaderArea, 1)
+    let c: Claimed = storage_claim(@dev, @store, @ns, consent_of(format), BlankRule.HeaderArea, 1)
     memory_store_free(@store)
     match c.volume
         Some(v) =>
@@ -142,7 +156,7 @@ fn claim_under(d: *RamDisk, rule: BlankRule) -> StorageClaim
     var dev: BlockDevice = ram_device(d)
     var store: MemoryBlobStore = memory_store_new()
     var ns: Namespace = namespace_new(@store)
-    let c: Claimed = storage_claim(@dev, @store, @ns, false, rule, 1)
+    let c: Claimed = storage_claim(@dev, @store, @ns, FormatConsent.Never, rule, 1)
     memory_store_free(@store)
     c.verdict
 
@@ -360,4 +374,115 @@ fn test_converted_pool_with_every_label_damaged_is_not_converted_again() -> i32
     assert claim(@disk, false) == StorageClaim.Converted, "converted"
     flip_every_label(@&disk)
     refuses_damaged_pool(@&disk)
+    0
+
+# ---------------------------------------------------------------------------
+# The release AMI's data volume: FormatConsent.Unrecognised
+# ---------------------------------------------------------------------------
+
+# A disk whose every byte is noise, as an encrypted EBS volume nothing was
+# written to reads, with the two-byte magics an MBR and an ext filesystem
+# would have cleared.
+fn noise_disk(sectors: u64) -> RamDisk
+    var disk: RamDisk = ram_new(sectors)
+    var x: u64 = 0x9E37_79B9_7F4A_7C15
+    for i in 0..disk.data.len()
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        disk.data[i] = (x >> 32) as u8
+    disk.data[510] = 0
+    disk.data[1080] = 0
+    disk
+
+[[test]]
+fn test_only_the_ami_data_volume_under_its_word_is_formatted_unrecognised() -> i32
+    assert format_consent(false, true, true) == FormatConsent.Unrecognised, "both"
+    assert format_consent(false, true, false) == FormatConsent.Never, "another disk"
+    assert format_consent(false, false, true) == FormatConsent.Never, "without the word"
+    assert format_consent(true, false, false) == FormatConsent.AnyDisk, "storage-format"
+    assert format_consent(true, true, true) == FormatConsent.AnyDisk, "storage-format with it"
+    0
+
+# The next boot opens the pool the first one made, and the file in it.
+[[test]]
+fn test_a_noise_disk_is_formatted_once_and_survives_a_reboot() -> i32
+    var disk: RamDisk = noise_disk(POOL_SECTORS)
+    assert claimed_under(@disk, FormatConsent.Never).verdict == StorageClaim.Foreign, "no consent"
+    let first: Claimed = claimed_under(@disk, FormatConsent.Unrecognised)
+    assert first.verdict == StorageClaim.Format, "formatted"
+    match first.volume
+        Some(v) =>
+            var vol: KernelVolume = v
+            assert vol.v.write("/boots", "1".as_bytes(), None, false, 1).is_ok(), "a file"
+            assert vol.v.commit().is_ok(), "saved"
+        None =>
+            assert false, "the formatted disk has a volume"
+    for boot in 0..2
+        var dev: BlockDevice = ram_device(@disk)
+        var store: MemoryBlobStore = memory_store_new()
+        var ns: Namespace = namespace_new(@store)
+        let c: Claimed = storage_claim(
+            @dev, @store, @ns, FormatConsent.Unrecognised, BlankRule.HeaderArea, 1
+        )
+        memory_store_free(@store)
+        assert c.verdict == StorageClaim.Pool, "kept, not formatted again"
+        match c.volume
+            Some(v) =>
+                var vol: KernelVolume = v
+                match vol.v.read("/boots")
+                    Ok(got) =>
+                        assert strview_from_bytes(span_from_vec<u8>(@got)).eq("1"), "the file"
+                    Err(_) =>
+                        assert false, "the file is still there"
+            None =>
+                assert false, "the pool opens"
+    0
+
+# Something known in the noise: refused under the narrow consent, named, and
+# no byte of the disk changes.
+[[test]]
+fn test_a_recognised_disk_is_named_and_left_alone() -> i32
+    var disk: RamDisk = noise_disk(POOL_SECTORS)
+    disk.data[1080] = 0x53
+    disk.data[1081] = 0xEF
+    var before: Vec<u8> = vec_zeroed<u8>(disk.data.len())
+    let kept: [u8] = before[0..before.len()]
+    kept.copy_from(disk.data[0..disk.data.len()])
+    let c: Claimed = claimed_under(@disk, FormatConsent.Unrecognised)
+    assert c.verdict == StorageClaim.Foreign, "refused"
+    match c.found
+        Some(what) =>
+            assert what == DiskContents.Ext, "what it holds"
+        None =>
+            assert false, "it is named"
+    let after: [u8] = disk.data[0..disk.data.len()]
+    assert after.eq(@kept), "unchanged"
+    0
+
+# A pool or a Goliath 1 image that is damaged, a disk that can't be read
+# through and an encrypted volume's payload are refused as before.
+[[test]]
+fn test_the_narrow_consent_formats_nothing_damaged_or_unread() -> i32
+    var pool: RamDisk = ram_new(POOL_SECTORS)
+    assert claim(@pool, false) == StorageClaim.Blank, "formatted"
+    flip_every_label(@&pool)
+    let consent: FormatConsent = FormatConsent.Unrecognised
+    assert claimed_under(@pool, consent).verdict == StorageClaim.DamagedPool, "a damaged pool"
+    var image: RamDisk = noise_disk(POOL_SECTORS)
+    let magic: [u8] = "GOLIATHB".as_bytes()
+    for i in 0..magic.len
+        image.data[i] = magic[i]
+    assert claimed_under(@image, consent).verdict == StorageClaim.Unreadable, "a damaged image"
+    # A sector no header or label is in, where LUKS2's second header may be.
+    var unread: RamDisk = noise_disk(POOL_SECTORS)
+    unread.bad_sector = 2 * 1024 * 1024 / 512
+    assert claimed_under(@unread, consent).verdict == StorageClaim.Unreadable, "not read through"
+    var payload: RamDisk = noise_disk(POOL_SECTORS)
+    var dev: BlockDevice = ram_device(@payload)
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let c: Claimed = storage_claim(@dev, @store, @ns, consent, BlankRule.Unwritten, 1)
+    memory_store_free(@store)
+    assert c.verdict == StorageClaim.Foreign, "an encrypted volume's payload"
     0

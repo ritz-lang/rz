@@ -183,6 +183,10 @@ pub fn nvme_ns_write(ns: *NvmeNamespace, sector: u64, count: u32, buf: *u8) -> i
 
 pub fn nvme_ns_flush(ns: *NvmeNamespace) -> i32
     -1
+
+impl NvmeNamespace
+    pub fn is_ami_data(self: @NvmeNamespace) -> bool
+        false
 """
 
 # blk.ritz probes AHCI and ignores the count, then looks up and

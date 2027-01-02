@@ -288,7 +288,12 @@ other disk is logged
 and the namespace runs without persistent storage. A `storage-format` boot
 option (an ESP marker file, like `net-selftest`, and a GRUB cmdline word)
 overrides that (`HARLAND_BOOT_FLAG_STORAGE_FORMAT`; the rule is
-`kernel/src/fs/storage_claim.ritz`, #4883). The CI boot scripts whose data
+`kernel/src/fs/storage_claim.ritz`, #4883). The release AMI's word
+`ebs-data-format` overrides it for one disk only, the EBS volume attached as
+`sdb`, and only when `kernel/src/fs/disk_contents.ritz` finds nothing it knows
+there (indium `docs/FIRST_BOOT.md`, "The data volume"). What that module finds
+on a refused disk is named in the log line
+(`kfs: block device 1 holds a GPT partition table; not using it`). The CI boot scripts whose data
 disks carry a sector pattern (`test_nvme_boot.sh`, `test_ahci_boot.sh`,
 `test_msix_boot.sh`, `test_nvme_ap_boot.sh`) set the option;
 `test_nvme_boot.sh` first boots without it and checks that kfs logs the line

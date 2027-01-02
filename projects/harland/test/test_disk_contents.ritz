@@ -1,0 +1,193 @@
+# What a disk that is not ours holds (fs/disk_contents.ritz). Each thing is
+# looked for in a disk of noise, where its magic number is all there is to
+# find, and the offsets are those of the format's own documentation.
+
+import fs.disk_contents { ContentsError, DiskContents, disk_contents }
+import goliath.block_store { BlockDevice }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+const KIB: i64 = 1024
+const MIB: i64 = 1024 * 1024
+# Past btrfs's second superblock, and no multiple of 64 KiB: the RAID offsets
+# round down.
+const DISK_BYTES: i64 = 65 * 1024 * 1024 + 5 * 1024
+
+const MBR: [2]u8 = [0x55, 0xAA]
+const EXT: [2]u8 = [0x53, 0xEF]
+const MD: [4]u8 = [0xFC, 0x4E, 0x2B, 0xA9]
+const FDE: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0x45, 0x30, 0x30, 0x31]
+
+struct RamDisk
+    data: Vec<u8>
+    bad_sector: u64                  # a read of it fails
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    let end: u64 = lba + count as u64
+    if end * 512 > d.data.len() as u64 or lba <= d.bad_sector < end
+        return -5
+    for i in 0..count as i64 * 512
+        *(buf + i) = d.data[lba as i64 * 512 + i]
+    0
+
+fn ram_refuse_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    -5
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+# `bytes` of a byte no magic number here has.
+fn disk_of(bytes: i64) -> RamDisk
+    var data: Vec<u8> = vec_zeroed<u8>(bytes)
+    for i in 0..bytes
+        data[i] = 0xC7
+    RamDisk { data: data, bad_sector: 0xFFFF_FFFF }
+
+fn contents(d: *RamDisk) -> Result<Option<DiskContents>, ContentsError>
+    var dev: BlockDevice = BlockDevice {
+        dev: d as *u8,
+        sectors: d.data.len() as u64 / 512,
+        read: ram_read,
+        write: ram_refuse_write,
+        flush: ram_flush
+    }
+    disk_contents(@dev)
+
+fn is_found(d: *RamDisk, want: DiskContents) -> bool
+    match contents(d)
+        Ok(found) =>
+            match found
+                Some(what) => what == want
+                None => false
+        Err(_) => false
+
+fn is_unknown(d: *RamDisk) -> bool
+    match contents(d)
+        Ok(found) => found.is_none()
+        Err(_) => false
+
+# `magic` at each of `offsets`, one at a time, is `want`, and one byte of it
+# changed is nothing known.
+[[test_helper]]
+fn finds(want: DiskContents, magic: [u8], offsets: [i64])
+    var disk: RamDisk = disk_of(DISK_BYTES)
+    for at in offsets
+        for i in 0..magic.len
+            disk.data[at + i] = magic[i]
+        assert is_found(@disk, want), "the magic number is there"
+        disk.data[at + magic.len - 1] = 0xC7
+        assert is_unknown(@disk), "one byte short of it is not"
+        for i in 0..magic.len
+            disk.data[at + i] = 0xC7
+
+[[test]]
+fn test_noise_holds_nothing_known() -> i32
+    var disk: RamDisk = disk_of(DISK_BYTES)
+    assert is_unknown(@disk)
+    0
+
+[[test]]
+fn test_gpt_is_found_by_its_header_or_its_backup() -> i32
+    finds(DiskContents.Gpt, "EFI PART".as_bytes(), [512, 4096, DISK_BYTES - 512, DISK_BYTES - 4096])
+    0
+
+[[test]]
+fn test_mbr_is_found_by_its_signature() -> i32
+    finds(DiskContents.Mbr, @MBR, [510])
+    0
+
+[[test]]
+fn test_ext_is_found_by_its_superblock() -> i32
+    finds(DiskContents.Ext, @EXT, [1024 + 56])
+    0
+
+[[test]]
+fn test_xfs_is_found_by_its_superblock() -> i32
+    finds(DiskContents.Xfs, "XFSB".as_bytes(), [0])
+    0
+
+[[test]]
+fn test_btrfs_is_found_by_either_superblock() -> i32
+    finds(DiskContents.Btrfs, "_BHRfS_M".as_bytes(), [64 * KIB + 64, 64 * MIB + 64])
+    0
+
+[[test]]
+fn test_luks_is_found_by_either_header() -> i32
+    finds(DiskContents.Luks, "LUKS".as_bytes(), [0])
+    let second: []i64 = [
+        16 * KIB, 32 * KIB, 64 * KIB, 128 * KIB, 256 * KIB, 512 * KIB, MIB, 2 * MIB, 4 * MIB
+    ]
+    finds(DiskContents.Luks, "SKUL".as_bytes(), @second)
+    0
+
+[[test]]
+fn test_swap_is_found_at_the_end_of_a_page_of_any_size() -> i32
+    let ends: []i64 = [4086, 8182, 16374, 65526]
+    finds(DiskContents.Swap, "SWAPSPACE2".as_bytes(), @ends)
+    finds(DiskContents.Swap, "SWAP-SPACE".as_bytes(), @ends)
+    0
+
+[[test]]
+fn test_lvm_is_found_in_any_of_the_first_four_sectors() -> i32
+    finds(DiskContents.Lvm, "LABELONE".as_bytes(), [0, 512, 1024, 1536])
+    0
+
+# Metadata 1.1 and 1.2 from the start; 1.0 at least 8 KiB from the end on a
+# 4 KiB boundary; 0.90 in the last whole 64 KiB but one boundary.
+[[test]]
+fn test_raid_is_found_at_each_metadata_version_s_place() -> i32
+    finds(DiskContents.Raid, @MD, [0, 4096, 65 * MIB - 4 * KIB, 65 * MIB - 64 * KIB])
+    0
+
+[[test]]
+fn test_our_encrypted_volume_is_found_by_either_header() -> i32
+    finds(DiskContents.EncryptedVolume, @FDE, [0, DISK_BYTES - 65536])
+    0
+
+# A GPT disk has a protective MBR, and a partition table outlives a
+# filesystem: the table is what is named.
+[[test]]
+fn test_a_partition_table_is_named_before_what_is_beside_it() -> i32
+    var disk: RamDisk = disk_of(DISK_BYTES)
+    disk.data[510] = MBR[0]
+    disk.data[511] = MBR[1]
+    let gpt: [u8] = "EFI PART".as_bytes()
+    for i in 0..gpt.len
+        disk.data[512 + i] = gpt[i]
+    assert is_found(@disk, DiskContents.Gpt)
+    0
+
+# A sector that can't be read is an error, never "nothing known".
+[[test]]
+fn test_a_disk_that_cannot_be_read_is_not_unknown() -> i32
+    for sector in [0, 1, 2, 8, 128]
+        var disk: RamDisk = disk_of(DISK_BYTES)
+        disk.bad_sector = sector as u64
+        assert contents(@disk).is_err(), "a sector a magic number would be in"
+    0
+
+[[test]]
+fn test_a_disk_of_no_sectors_or_one_is_read_no_further() -> i32
+    var none: RamDisk = disk_of(0)
+    assert is_unknown(@none), "no sectors"
+    var one: RamDisk = disk_of(512)
+    assert is_unknown(@one), "one"
+    one.data[510] = MBR[0]
+    one.data[511] = MBR[1]
+    assert is_found(@one, DiskContents.Mbr), "a one-sector disk's boot sector"
+    0
+
+[[test]]
+fn test_each_thing_has_a_name_for_the_console() -> i32
+    let all: []DiskContents = [
+        DiskContents.Gpt, DiskContents.EncryptedVolume, DiskContents.Luks, DiskContents.Lvm,
+        DiskContents.Raid, DiskContents.Xfs, DiskContents.Btrfs, DiskContents.Swap,
+        DiskContents.Ext, DiskContents.Mbr
+    ]
+    for i in 0..all.len
+        assert all[i].name().len > 0, "named"
+        for j in 0..i
+            assert not all[i].name().eq(all[j].name()), "by a name of its own"
+    0

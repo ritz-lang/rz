@@ -547,6 +547,11 @@ EC2_DISK = $(BUILD_DIR)/ec2-boot.img
 # until that account is given a password over ssh (docs/FIRST_BOOT.md, "EC2").
 CMDLINE_ec2 ?= -- mode=login sshd=on setup=ec2
 #
+# The release AMI's line alone adds ebs-data-format: the kernel formats the
+# AMI's own data volume, whose unwritten blocks need not read as zeros, unless
+# it holds something known (docs/FIRST_BOOT.md, "The data volume").
+CMDLINE_ami ?= ebs-data-format $(CMDLINE_ec2)
+#
 # tools/mkec2disk.py builds the disk without root: no sudo, losetup, sgdisk
 # or mkfs.vfat, none of which a task room has.
 #
@@ -832,7 +837,7 @@ builder-release:
 # CI (decision R-D2): tools/ec2_ami.py checks the disk of
 # DIST_DIR/indium-$(VERSION)-published/ (downloaded from the GitHub release)
 # or else DIST_DIR/indium-$(VERSION)/ against SHA256SUMS, uploads a copy
-# whose command line is CMDLINE_ec2, registers it (UEFI, ENA, an encrypted
+# whose command line is CMDLINE_ami, registers it (UEFI, ENA, an encrypted
 # gp3 data volume), boots it once through iac/run.sh --ami, which walks it
 # over ssh (iac/acceptance.sh), and makes a tagged version public in
 # us-west-2. The AMI id goes to stdout and the release dir's ec2.json. EC2_AMI_ARGS adds options: --root
@@ -845,7 +850,7 @@ EC2_AMI_ARGS ?=
 release-ami:
 	$(if $(VERSION),,$(error release-ami: VERSION=<ver> names the release, DIST_DIR/indium-<ver>[-published]/))
 	python3 ./tools/ec2_ami.py release $(RELEASE_AMI_DIR) --version '$(VERSION)' \
-		--cmdline '$(CMDLINE_ec2)' $(EC2_AMI_ARGS)
+		--cmdline '$(CMDLINE_ami)' $(EC2_AMI_ARGS)
 
 # The flag file changes only when STEVEN_PACK_ACCOUNT does, so turning it on
 # or off restages harland's starter files.

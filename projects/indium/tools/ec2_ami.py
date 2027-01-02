@@ -17,8 +17,8 @@ release build made (decision R-D2). The signature is added after the AMI
 so.
 
 The AMI boots a copy of that disk whose harland/cmdline is --cmdline, the
-EC2 line (the Makefile's CMDLINE_ec2: the serial shell, sshd, the account
-from instance metadata); every other byte is the release's. It is registered
+AMI's line (the Makefile's CMDLINE_ami: the serial shell, sshd, the account
+from instance metadata, and leave to format the data volume below); every other byte is the release's. It is registered
 UEFI + ENA, x86_64, IMDSv2 only, root /dev/xvda from the copy's snapshot,
 and a data volume at /dev/sdb, gp3 and EBS-encrypted (decision R-D3), named
 indium-<ver>-x86_64 and tagged with the version, commit and both sha256s.

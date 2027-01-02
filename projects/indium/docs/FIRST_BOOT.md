@@ -220,6 +220,32 @@ mapping alone has it. **If you map a data volume of your own, turn EBS
 encryption on for it**: the homes on it, `indium`'s among them, are plain
 directories.
 
+**When the kernel formats it.** A disk that reads as zeros where a pool's
+headers go is blank and is formatted, on EC2 as anywhere. A new encrypted
+volume may not read as zeros, so the AMI's command line alone has the word
+`ebs-data-format`. With it the kernel also formats a disk when all of these
+hold:
+
+- it is an EBS volume, by the vendor and model its NVMe controller gives;
+- the controller names it as attached at `sdb`, the AMI's data mapping;
+- it holds none of: a GPT or MBR partition table, ext, XFS, btrfs, LUKS, swap,
+  LVM, Linux RAID, or a volume this system encrypted.
+
+A disk that holds one of those is left alone, and the console names it:
+`kfs: block device 1 holds a LUKS volume; not using it`. So is a pool or an
+image of ours that is damaged, and a disk that can't be read. A sound pool is
+opened, never formatted.
+
+**What it cannot tell.** A disk encrypted with no header (plain dm-crypt, or
+LUKS with its header kept elsewhere) is noise, and so is an unwritten
+encrypted volume. **If you attach such a disk at `sdb` of our AMI, it is
+formatted and its data is lost.** So is a disk in a format not listed above.
+Attach it under another name; no other name is ever formatted this way.
+
+The marks of an MBR and of ext are two bytes each, so about one new volume of
+noise in 32768 is taken for one of them and refused. The console says so, and
+the instance runs without saved state: replace the volume.
+
 What else the metadata service tells an instance, and the design for hearing
 that EC2 is about to take it away: [`EC2_METADATA.md`](EC2_METADATA.md).
 

@@ -48,7 +48,7 @@ import fs.live_table { open_files }
 import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
 pub import fs.space { KfsSpace }
 import fs.space { StoreFiles, KFS_SPACE_UNIT, memory_space, pool_space }
-import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_number, virtio_blk_read }
+import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_number, virtio_blk_is_ami_data, virtio_blk_read }
 import io { cpu_pause }
 import syscall.errno { Errno }
 import syscall.deep_stack { on_deep_stack }
@@ -117,7 +117,11 @@ import fs.layout { Layout, persist_layout }
 import fs.storage_setup {
     SetupIoError, SetupRegion, setup_begin, setup_finish, setup_holds, setup_write_header
 }
-import fs.storage_claim { BlankRule, StorageClaim, Claimed, storage_claim, storage_claimed }
+import fs.disk_contents { DiskContents }
+import fs.storage_claim {
+    BlankRule, StorageClaim, Claimed, FormatConsent, format_consent, storage_claim,
+    storage_claimed,
+}
 import fs.block_key { BlockKey, block_key_take, block_key_wipe }
 import fs.crypt_block { CryptDevice, CryptError }
 import fs.storage_crypt { CryptReport, DiskCrypt }
@@ -160,6 +164,13 @@ pub fn storage_mode(storage: *VirtioBlkDevice, first_boot: bool) -> StorageMode
         return StorageMode.Setup
     var sectors = VirtioSectors { dev: storage }
     detect_storage_mode(@&sectors)
+
+# Whether this boot may format `storage` though it is foreign: what the two
+# boot options allow of that disk (FormatConsent).
+pub fn storage_consent(
+    storage: *VirtioBlkDevice, storage_format: bool, ebs_data_format: bool
+) -> FormatConsent
+    format_consent(storage_format, ebs_data_format, virtio_blk_is_ami_data(storage))
 
 # ============================================================================
 # Allocator and block device
@@ -218,8 +229,8 @@ var g_kfs_vol: *KernelVolume = 0 as *KernelVolume
 var g_kfs_has_dev: bool = false
 # The device kfs_init was given: remembered for kfs_mount, which attaches it.
 var g_kfs_storage: *VirtioBlkDevice = 0 as *VirtioBlkDevice
-# The storage-format boot option, held for kfs_mount's claim.
-var g_kfs_format: bool = false
+# Whether this boot may format a foreign disk, held for kfs_mount's claim.
+var g_kfs_consent: FormatConsent = FormatConsent.Never
 # The volume's StorageMode, and whether its key has arrived.
 var g_kfs_mode: StorageMode = StorageMode.Plain
 var g_kfs_key_ready: bool = false
@@ -287,12 +298,12 @@ pub fn kfs_read_leave(g: EpochGuard)
 # binary. `older`: which subtree a pool from before /var and /home both
 # persisted holds (Home under the home-mount boot option). 0, or -1 if the
 # root directory can't be allocated.
-pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
+pub fn kfs_init(storage: *VirtioBlkDevice, consent: FormatConsent, mode: StorageMode,
                 older: OlderSubtree) -> i32
     if g_kfs_initialized
         return 0
     g_kfs_storage = storage
-    g_kfs_format = format
+    g_kfs_consent = consent
     g_kfs_mode = mode
     g_kfs_older = older
     g_ram = RamMounts.new(pmm_get_total_pages() * PAGE_SIZE)
@@ -414,8 +425,8 @@ fn setup_step(done: Result<(), SetupIoError>) -> Result<(), Errno>
 # holds only /var and /home, so no stale saved file can shadow a boot
 # binary. A blank device starts the subtree empty; a damaged or
 # foreign one is logged and not used, so a save can't replace what may still
-# be recoverable, unless `format` (the storage-format boot option) asks to
-# format it. 0; Errno.Inval before kfs_init; Errno.Perm for a volume whose
+# be recoverable, unless this boot's FormatConsent lets it be
+# formatted. 0; Errno.Inval before kfs_init; Errno.Perm for a volume whose
 # key is not installed; -1 if a mount point can't be made; 0 with no device
 # or a layout that fails (logged). Errno.Again while another
 # caller's pool open is parked on the deep stack; Errno.NoMem when there is
@@ -481,14 +492,14 @@ fn mount_attach() -> i32
     KFS_OK
 
 # Say what the claim made of the storage device, by its block device number.
-# A pool and a blank disk need no line.
-fn log_claim(verdict: StorageClaim)
+# A pool and a blank disk need no line; `found` is what a foreign one holds.
+fn log_claim(verdict: StorageClaim, found: Option<DiskContents>)
     let what: StrView = match verdict
         StorageClaim.Pool => return
         StorageClaim.Blank => return
         StorageClaim.Converted => " held a goliath 1 image; converted it to a goliath 2 pool\n"
         StorageClaim.Format =>
-            " holds data that is not a goliath image; storage-format set, formatting it\n"
+            " holds data that is not a goliath image; this boot's options format it\n"
         StorageClaim.Foreign => " holds data that is not a goliath image; not using it\n"
         StorageClaim.DamagedPool =>
             " holds a goliath pool whose labels are all damaged; not using it\n"
@@ -497,7 +508,12 @@ fn log_claim(verdict: StorageClaim)
     match virtio_blk_number(g_kfs_storage)
         Some(n) => klog_dec(n as i64)
         None => klog("?")
-    klog(what)
+    match found
+        Some(contents) =>
+            klog(" holds ")
+            klog(contents.name())
+            klog("; not using it\n")
+        None => klog(what)
 
 # Claim the storage device `raw` as g_kfs_mode says, its device in
 # g_kfs_dev and the claim held (hold_claim); an Err is the mount's errno.
@@ -518,7 +534,7 @@ fn claim(raw: BlockDevice) -> Result<(), Errno>
 fn hold_claim(claimed: Claimed)
     g_kfs_claim = claimed.verdict
     g_kfs_has_dev = storage_claimed(g_kfs_claim)
-    log_claim(g_kfs_claim)
+    log_claim(g_kfs_claim, claimed.found)
     match claimed.volume
         Some(v) =>
             g_kfs_vol = kalloc(sizeof(KernelVolume) as u64) as *KernelVolume
@@ -535,7 +551,7 @@ fn hold_claim(claimed: Claimed)
 fn claim_device(blank: BlankRule) -> Claimed
     var g1_store: MemoryBlobStore = memory_store_new_in(kfs_allocator())
     var g1_ns: Namespace = namespace_new(@g1_store)
-    let claimed: Claimed = storage_claim(@g_kfs_dev, @g1_store, @g1_ns, g_kfs_format, blank,
+    let claimed: Claimed = storage_claim(@g_kfs_dev, @g1_store, @g1_ns, g_kfs_consent, blank,
                                          time_ns() as i64)
     memory_store_free(@g1_store)
     claimed
@@ -565,7 +581,7 @@ fn claim_sealed(raw: BlockDevice) -> Result<(), Errno>
     match open_sealed(@g_kfs_dev, time_ns() as i64)
         Ok(vol) =>
             klog("kfs: the sealed pool is unlocked\n")
-            hold_claim(Claimed { verdict: StorageClaim.Pool, volume: Some(vol) })
+            hold_claim(Claimed { verdict: StorageClaim.Pool, volume: Some(vol), found: None })
             Ok(())
         Err(why) => Err(sealed_refused(why))
 

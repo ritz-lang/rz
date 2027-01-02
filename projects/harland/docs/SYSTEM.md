@@ -392,7 +392,8 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   ([`K/fs/root_disk.ritz`](../kernel/src/fs/root_disk.ritz)).
 - **Claiming a disk:** kfs adopts a disk that already holds a goliath image
   or is blank (nothing where the headers and the pool labels go); any other
-  disk is used only with `storage-format`, and a pool whose labels are all
+  disk is used only with `storage-format`, or `ebs-data-format` for the
+  release AMI's own data volume, and a pool whose labels are all
   damaged is never formatted; with `first-boot` a blank one waits for setup
   ([`K/fs/storage_claim.ritz`](../kernel/src/fs/storage_claim.ritz)).
 - **Layout** ([`K/fs/layout.ritz`](../kernel/src/fs/layout.ritz)): the

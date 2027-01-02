@@ -11,7 +11,8 @@
 # are all zero. A pool none of whose labels verifies is damaged, and is never
 # formatted. Any other disk is foreign and left alone unless the
 # storage-format boot option (\harland\storage-format, or the GRUB cmdline
-# word) says to format it.
+# word) says to format it, or the release AMI's ebs-data-format says so of its
+# own data volume and the disk holds nothing fs/disk_contents.ritz knows.
 # docs/AHCI.md, "Storage safety on real hardware".
 #
 # Pure: reads only the BlockDevice it is handed, so
@@ -25,6 +26,7 @@ import goliath.block_store { BlockDevice, block_store_load, BLOCK_SECTOR_SIZE }
 import goliath.label_area { LabelArea, label_area }
 import goliath.error { ErrorCode }
 import goliath.import_g1 { import_namespace }
+import fs.disk_contents { DiskContents, disk_contents }
 import fs.g2 { KernelDisk, KernelVolume, G2Error, g2_open, g2_format }
 
 # The slot-header area, which must be zero, as the pool labels must, for a
@@ -42,11 +44,28 @@ pub enum BlankRule
     # formats it.
     Unwritten
 
+# Which foreign disks this boot may format.
+pub enum FormatConsent
+    Never
+    AnyDisk                          # the storage-format boot option
+    Unrecognised                     # one that holds nothing disk_contents knows
+
+# This boot's consent: what `storage_format` and `ebs_data_format`, the two
+# boot options, allow of a disk that is the AMI's data volume or is not.
+pub fn format_consent(
+    storage_format: bool, ebs_data_format: bool, is_ami_data: bool
+) -> FormatConsent
+    if storage_format
+        return FormatConsent.AnyDisk
+    if ebs_data_format and is_ami_data
+        return FormatConsent.Unrecognised
+    FormatConsent.Never
+
 pub enum StorageClaim
     Pool          # holds a Goliath 2 pool, opened
     Converted     # held a Goliath 1 image, now a pool holding the same tree
     Blank         # no image, its header areas all zero: formatted as a pool
-    Format        # foreign, and storage-format asked to format it anyway
+    Format        # foreign, and this boot's FormatConsent let it be formatted
     Foreign       # holds data that is not a goliath image: not used
     DamagedPool   # no label verifies, but a pool was there: not used, never formatted
     Unreadable    # the image is damaged or the disk can't be read: not used
@@ -59,9 +78,22 @@ pub fn storage_claimed(c: StorageClaim) -> bool
 pub struct Claimed
     verdict: StorageClaim
     volume: Option<KernelVolume>
+    found: Option<DiskContents>      # what a Foreign disk holds, when it is known
 
 fn refused(verdict: StorageClaim) -> Claimed
-    Claimed { verdict: verdict, volume: None }
+    Claimed { verdict: verdict, volume: None, found: None }
+
+# A foreign disk under `consent`: formatted, or refused with what it holds.
+# One that can't be read through is not formatted on a guess.
+fn foreign(dev: *BlockDevice, consent: FormatConsent, now: i64) -> Claimed
+    if consent == FormatConsent.AnyDisk
+        return formatted(dev, StorageClaim.Format, now)
+    let found: Option<DiskContents> = match disk_contents(dev)
+        Ok(what) => what
+        Err(_) => return refused(StorageClaim.Unreadable)
+    if found.is_none() and consent == FormatConsent.Unrecognised
+        return formatted(dev, StorageClaim.Format, now)
+    Claimed { verdict: StorageClaim.Foreign, volume: None, found: found }
 
 # What the device's first STORAGE_CLAIM_SECTORS sectors (or all of it, if
 # smaller) hold.
@@ -99,7 +131,7 @@ pub fn disk_unwritten(dev: @BlockDevice) -> bool
 # small or will not format.
 fn formatted(dev: *BlockDevice, verdict: StorageClaim, now: i64) -> Claimed
     match g2_format(dev, now)
-        Ok(vol) => Claimed { verdict: verdict, volume: Some(vol) }
+        Ok(vol) => Claimed { verdict: verdict, volume: Some(vol), found: None }
         Err(_) => refused(StorageClaim.Unreadable)
 
 # The Goliath 1 image `dev` holds, loaded into `ns_out`, then converted: the
@@ -113,25 +145,24 @@ fn convert(dev: *BlockDevice, ns_out: *Namespace, now: i64) -> Claimed
         Some(v) => v
         None => return refused(StorageClaim.Unreadable)
     match import_namespace(ns_out, @&vol.v)
-        Ok(_) => Claimed { verdict: StorageClaim.Converted, volume: Some(vol) }
+        Ok(_) => Claimed { verdict: StorageClaim.Converted, volume: Some(vol), found: None }
         Err(_) => refused(StorageClaim.Unreadable)
 
 # Decide whether kfs claims `dev`, and open its pool when it does. A
 # Goliath 1 image is loaded into `store` / `ns_out` to be converted; the
-# caller frees them after, whatever the verdict. `format` is the
-# storage-format boot option: it claims a foreign disk, never a damaged
-# image, a damaged pool or a disk that can't be read, and never under
-# BlankRule.Unwritten.
+# caller frees them after, whatever the verdict. `consent` may claim a
+# foreign disk, never a damaged image, a damaged pool or a disk that can't be
+# read, and never under BlankRule.Unwritten.
 pub fn storage_claim(
     dev: *BlockDevice,
     store: *MemoryBlobStore,
     ns_out: *Namespace,
-    format: bool,
+    consent: FormatConsent,
     blank: BlankRule,
     now: i64,
 ) -> Claimed
     match g2_open(dev, now)
-        Ok(vol) => return Claimed { verdict: StorageClaim.Pool, volume: Some(vol) }
+        Ok(vol) => return Claimed { verdict: StorageClaim.Pool, volume: Some(vol), found: None }
         Err(why) =>
             match why
                 G2Error.NoPool => pass
@@ -159,6 +190,6 @@ pub fn storage_claim(
         return refused(StorageClaim.Unreadable)
     if header == HeaderArea.Zero and labels == LabelArea.Unwritten
         return formatted(dev, StorageClaim.Blank, now)
-    if format and blank == BlankRule.HeaderArea
-        return formatted(dev, StorageClaim.Format, now)
-    refused(StorageClaim.Foreign)
+    match blank
+        BlankRule.HeaderArea => foreign(dev, consent, now)
+        BlankRule.Unwritten => refused(StorageClaim.Foreign)
