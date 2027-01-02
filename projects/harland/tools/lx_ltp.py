@@ -126,18 +126,20 @@ def programs(ltp):
 
 def stage(tree, batch, words, built):
     """The root of an island that runs `batch`: the programs, and those of
-    their folders that they start."""
+    their folders that they start. They run in /ltp, where a program looks
+    for the file it starts a copy of."""
     lx_hosted.helpers(tree)
     for folder in ("tmp", "dev", "etc", "ltp", "suite"):
         (tree / folder).mkdir(exist_ok=True)
     for name, text in ACCOUNTS.items():
         (tree / "etc" / name).write_text(text)
     lines = ["export PATH=/ltp:/bin:/usr/bin TMPDIR=/tmp",
-             "export " + " ".join(f"{key}={value}" for key, value in ENVIRONMENT.items())]
+             "export " + " ".join(f"{key}={value}" for key, value in ENVIRONMENT.items()),
+             "cd /ltp"]
     for name in batch:
         program, *args = words[name]
         source = built[program]
-        started = [path for kind in ("child", "helper") for path in source.parent.glob(f"*{kind}*")
+        started = [path for kind in ("child", "helper", "errno") for path in source.parent.glob(f"*{kind}*")
                    if path.name in built]
         for path in (source, *started):
             subprocess.run(["strip", "-o", tree / "ltp" / path.name, path], check=True)
@@ -173,7 +175,7 @@ def linux(rows, words, built):
         path = built[program]
         with tempfile.TemporaryDirectory() as scratch:
             env = dict(os.environ, **ENVIRONMENT, TMPDIR=scratch, PATH=f"{path.parent}:{os.environ['PATH']}")
-            ran = subprocess.run([path, *args], cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+            ran = subprocess.run([path, *args], cwd=path.parent, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIMIT)
         if not ended_as(linux_want(want), ran.stdout.decode(errors="replace"), ran.returncode):
             wrong.append(f"{name}: not {linux_want(want)} passes, exit {ran.returncode}")

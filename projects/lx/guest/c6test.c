@@ -8244,7 +8244,7 @@ static int with_cap_only(int cap, int as_user, int (*op)(void)) {
     return status_of(child) >> 8;
 }
 
-/* `op` as root with every capability but `cap`: its answer. */
+/* `op` with every capability the caller has but `cap`: its answer. */
 static int without_cap(int cap, int (*op)(void)) {
     i64 child = sys0(SYS_fork);
     if (child == 0) {
@@ -11176,6 +11176,304 @@ static int home_checks(const char *dir) {
     return tally("home ");
 }
 
+#define SYS_utime 132
+#define SYS_readahead 187
+#define SYS_utimes 235
+#define SYS_futimesat 261
+#define SYS_sync_file_range 277
+#define SYS_renameat2 316
+#define SYS_execveat 322
+#define SYS_accept_ 43
+#define SYS_linkat_ 265
+#define SYS_newfstatat_ 262
+#define EOPNOTSUPP_ 95
+#define ENOTSOCK_ 88
+#define AT_NOFOLLOW_ 0x100
+#define AT_FOLLOW_ 0x400
+#define AT_EMPTY_ 0x1000
+#define CAP_DAC_READ_SEARCH_ 2
+#define SYS_dup3_ 292
+#define NOREPLACE_ 1
+#define EXCHANGE_ 2
+#define WHITEOUT_ 4
+
+/* A file at `path` whose bytes are `text`. */
+static void file_of_text(const char *path, const char *text) {
+    sys1(SYS_unlink, path);
+    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
+    sys3(SYS_write, fd, text, len(text));
+    sys1(SYS_close, fd);
+}
+
+/* linkat's errno for the file descriptor 73 has open, 0 for a link made. */
+static int link_by_fd(void) {
+    return (int)-sys5(SYS_linkat_, 73, "", AT_FDCWD, "c6f-b", AT_EMPTY_);
+}
+
+/* The flag words of linkat, newfstatat, preadv2 and pwritev2: an unknown
+   bit is refused, and the known ones do what they say. */
+static void test_flag_words(void) {
+    struct stat64 st;
+    file_of_text("c6f-a", "a");
+    sys1(SYS_unlink, "c6f-b");
+    sys1(SYS_unlink, "c6f-link");
+    sys1(SYS_unlink, "c6f-hard");
+    sys2(SYS_symlink, "c6f-a", "c6f-link");
+    i64 fd = sys3(SYS_open, "c6f-a", 2, 0);
+    i64 want[] = {-EINVAL, -EINVAL, -EINVAL, 0, 0, -EOPNOTSUPP_, -EOPNOTSUPP_, 1, 1, 1, 1};
+    i64 got[11];
+    struct iovec64 one = {buf, 1};
+    got[0] = sys5(SYS_linkat_, AT_FDCWD, "c6f-a", AT_FDCWD, "c6f-b", 1);
+    got[1] = sys5(SYS_linkat_, AT_FDCWD, "c6f-a", AT_FDCWD, "c6f-b", AT_NOFOLLOW_);
+    got[2] = sys4(SYS_newfstatat_, AT_FDCWD, "c6f-a", &st, 9999);
+    got[3] = sys4(SYS_newfstatat_, AT_FDCWD, "c6f-a", &st, 0x800);
+    got[4] = sys4(SYS_newfstatat_, AT_FDCWD, "c6f-a", &st, 0x2000);
+    got[5] = sys6(SYS_preadv2, fd, (i64)&one, 1, 0, 0, -1);
+    got[6] = sys6(SYS_pwritev2, fd, (i64)&one, 1, 0, 0, 0x40000000);
+    got[7] = sys6(SYS_preadv2, fd, (i64)&one, 1, 0, 0, 1);
+    got[8] = sys6(SYS_pwritev2, fd, (i64)&one, 1, 0, 0, 1);
+    got[9] = sys6(SYS_pwritev2, fd, (i64)&one, 1, 0, 0, 2);
+    got[10] = sys6(SYS_pwritev2, fd, (i64)&one, 1, 0, 0, 4);
+    int wrong = first_wrong("flag word", got, want, 11);
+    check("linkat, newfstatat, preadv2 and pwritev2 refuse an unknown flag alone", wrong == 0, wrong);
+    sys2(SYS_dup2, fd, 73);
+    sys1(SYS_close, fd);
+    int hidden = without_cap(CAP_DAC_READ_SEARCH_, link_by_fd);
+    check("linkat by descriptor is ENOENT without the capability", hidden == ENOENT, hidden);
+    sys1(SYS_close, 73);
+
+    i64 r = sys5(SYS_linkat_, AT_FDCWD, "c6f-link", AT_FDCWD, "c6f-b", 0);
+    i64 s = sys2(SYS_lstat, "c6f-b", &st);
+    check("linkat of a symlink links the symlink", r == 0 && s == 0 && (st.mode & 0170000) == 0120000, r);
+    r = sys5(SYS_linkat_, AT_FDCWD, "c6f-link", AT_FDCWD, "c6f-hard", AT_FOLLOW_);
+    s = sys2(SYS_lstat, "c6f-hard", &st);
+    check("linkat under AT_SYMLINK_FOLLOW links the file it names",
+          r == 0 && s == 0 && (st.mode & 0170000) == 0100000, r);
+    sys1(SYS_unlink, "c6f-a");
+    sys1(SYS_unlink, "c6f-b");
+    r = sys5(SYS_linkat_, AT_FDCWD, "c6f-link", AT_FDCWD, "c6f-b", AT_FOLLOW_);
+    check("and is ENOENT for a dangling one", r == -ENOENT, r);
+    sys1(SYS_unlink, "c6f-link");
+    sys1(SYS_unlink, "c6f-hard");
+}
+
+/* renameat2: RENAME_NOREPLACE takes no name that is there, RENAME_EXCHANGE
+   swaps two that are, files and directories, and the descriptors open on
+   them keep their files. */
+static void test_renameat2(void) {
+    sys1(SYS_unlink, "c6r-d/in");
+    sys1(SYS_rmdir, "c6r-d");
+    sys1(SYS_unlink, "c6r-none");
+    file_of_text("c6r-a", "a");
+    file_of_text("c6r-b", "b");
+    i64 want[] = {-EEXIST, 0, -EINVAL, -EINVAL, -EINVAL, -ENOENT, -ENOENT, 0, -ENOENT, -ENOENT};
+    i64 got[10];
+    got[0] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-b", NOREPLACE_);
+    got[1] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-none", NOREPLACE_);
+    sys2(SYS_rename, "c6r-none", "c6r-a");
+    got[2] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-b", NOREPLACE_ | EXCHANGE_);
+    got[3] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-b", WHITEOUT_ | EXCHANGE_);
+    got[4] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-b", 8);
+    got[5] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-none", EXCHANGE_);
+    got[6] = sys5(SYS_renameat2, AT_FDCWD, "c6r-none", AT_FDCWD, "c6r-a", EXCHANGE_);
+    got[7] = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-a", EXCHANGE_);
+    got[8] = sys5(SYS_renameat2, AT_FDCWD, "c6r-none", AT_FDCWD, "c6r-a", NOREPLACE_);
+    got[9] = sys5(SYS_linkat_, AT_FDCWD, "c6r-none", AT_FDCWD, "c6r-a", 0);
+    int wrong = first_wrong("renameat2", got, want, 10);
+    check("renameat2 refuses a taken name, a missing one and a bad flag", wrong == 0, wrong);
+    check("and a refused one moves nothing", first_byte("c6r-a") == 'a' && first_byte("c6r-b") == 'b', 0);
+
+    i64 fd = sys3(SYS_open, "c6r-a", 2, 0);
+    i64 r = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-b", EXCHANGE_);
+    check("RENAME_EXCHANGE swaps two files", r == 0 && first_byte("c6r-a") == 'b' && first_byte("c6r-b") == 'a', r);
+    sys3(SYS_write, fd, "z", 1);
+    sys1(SYS_close, fd);
+    i64 other = first_byte("c6r-a");
+    i64 kept = first_byte("c6r-b");
+    check("a descriptor keeps its file through the swap", other == 'b' && kept == 'z', kept);
+
+    sys2(SYS_mkdir, "c6r-d", 0755);
+    file_of_text("c6r-d/in", "i");
+    r = sys5(SYS_renameat2, AT_FDCWD, "c6r-d", AT_FDCWD, "c6r-a", EXCHANGE_);
+    check("RENAME_EXCHANGE swaps a directory and a file",
+          r == 0 && first_byte("c6r-a/in") == 'i' && first_byte("c6r-d") == 'b', r);
+    r = sys5(SYS_renameat2, AT_FDCWD, "c6r-a", AT_FDCWD, "c6r-a/in", EXCHANGE_);
+    check("but not a directory and a file in it: EINVAL", r == -EINVAL && first_byte("c6r-a/in") == 'i', r);
+    r = sys5(SYS_renameat2, AT_FDCWD, "c6r-a/in", AT_FDCWD, "c6r-a", EXCHANGE_);
+    check("nor the other way round", r == -EINVAL && first_byte("c6r-a/in") == 'i', r);
+    sys1(SYS_unlink, "c6r-a/in");
+    r = sys1(SYS_rmdir, "c6r-a");
+    check("the swapped directory is left empty", r == 0, r);
+    sys1(SYS_unlink, "c6r-b");
+    sys1(SYS_unlink, "c6r-d");
+}
+
+/* The modification time of `path` in seconds, then its nanoseconds. */
+static int modified_at(const char *path, i64 sec, i64 nsec) {
+    struct stat64 st;
+    return sys2(SYS_stat, path, &st) == 0 && (i64)st.times[2] == sec && (i64)st.times[3] == nsec;
+}
+
+/* utime, utimes and futimesat set the times utimensat does, in seconds or
+   microseconds. */
+static void test_old_time_calls(void) {
+    i64 seconds[2] = {1000, 2000};
+    i64 micros[4] = {1000, 1, 3000, 250000};
+    i64 bad[4] = {1000, 0, 3000, 1000000};
+    i64 negative[4] = {1000, -1, 3000, 0};
+    file_of_text("c6u-a", "a");
+    i64 r = sys2(SYS_utime, "c6u-a", seconds);
+    check("utime sets seconds", r == 0 && modified_at("c6u-a", 2000, 0), r);
+    r = sys2(SYS_utimes, "c6u-a", micros);
+    check("utimes sets microseconds", r == 0 && modified_at("c6u-a", 3000, 250000000), r);
+    i64 fd = sys3(SYS_open, "c6u-a", 2, 0);
+    micros[2] = 4000;
+    r = sys3(SYS_futimesat, AT_FDCWD, "c6u-a", micros);
+    check("futimesat sets them of a path", r == 0 && modified_at("c6u-a", 4000, 250000000), r);
+    micros[2] = 5000;
+    r = sys3(SYS_futimesat, fd, 0, micros);
+    check("and of a descriptor", r == 0 && modified_at("c6u-a", 5000, 250000000), r);
+    i64 want[] = {-EINVAL, -EINVAL, -ENOENT, -EBADF, -ENOTDIR, -EFAULT, -EFAULT, 0};
+    i64 got[8];
+    got[0] = sys2(SYS_utimes, "c6u-none", bad);
+    got[1] = sys2(SYS_utimes, "c6u-a", negative);
+    got[2] = sys2(SYS_utime, "c6u-none", seconds);
+    got[3] = sys3(SYS_futimesat, 100, "c6u-a", micros);
+    got[4] = sys3(SYS_futimesat, fd, "c6u-a", micros);
+    got[5] = sys2(SYS_utimes, "c6u-a", KERNEL_HALF);
+    got[6] = sys2(SYS_utimes, 0, micros);
+    got[7] = sys2(SYS_utimes, "c6u-a", 0);
+    int wrong = first_wrong("time call", got, want, 8);
+    check("what they refuse", wrong == 0, wrong);
+    check("no times at all is now", !modified_at("c6u-a", 5000, 250000000), 0);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "c6u-a");
+}
+
+/* readahead and sync_file_range: nothing to see but what they refuse. An
+   O_PATH descriptor is no socket either, but closed for use first. */
+static void test_range_advice(void) {
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    file_of_text("c6s-a", "a");
+    i64 fd = sys3(SYS_open, "c6s-a", 2, 0);
+    i64 wo = sys3(SYS_open, "c6s-a", 1, 0);
+    i64 path = sys3(SYS_open, "c6s-a", O_PATH_, 0);
+    i64 dir = sys3(SYS_open, ".", 0, 0);
+    i64 null = sys3(SYS_open, "/dev/null", 2, 0);
+    i64 want[] = {0, -EBADF, -EBADF, -EBADF, -EINVAL, -EINVAL,
+                  0, 0, 0, 0, -EBADF, -EBADF, -ESPIPE, -ESPIPE, -EINVAL, -EINVAL, -EINVAL, -EINVAL,
+                  -EBADF, -ENOTSOCK_};
+    i64 got[20];
+    got[0] = sys3(SYS_readahead, fd, 0, 4096);
+    got[1] = sys3(SYS_readahead, -1, 0, 4096);
+    got[2] = sys3(SYS_readahead, wo, 0, 4096);
+    got[3] = sys3(SYS_readahead, path, 0, 4096);
+    got[4] = sys3(SYS_readahead, ends[0], 0, 4096);
+    got[5] = sys3(SYS_readahead, dir, 0, 4096);
+    got[6] = sys4(SYS_sync_file_range, fd, 0, 0, 7);
+    got[7] = sys4(SYS_sync_file_range, fd, 0, 1, 2);
+    got[8] = sys4(SYS_sync_file_range, fd, 0, 1, 0);
+    got[9] = sys4(SYS_sync_file_range, dir, 0, 1, 2);
+    got[10] = sys4(SYS_sync_file_range, -1, -1, 1, 8);
+    got[11] = sys4(SYS_sync_file_range, path, 0, 1, 2);
+    got[12] = sys4(SYS_sync_file_range, ends[1], 0, 1, 2);
+    got[13] = sys4(SYS_sync_file_range, null, 0, 1, 2);
+    got[14] = sys4(SYS_sync_file_range, null, 0, 1, 8);
+    got[15] = sys4(SYS_sync_file_range, fd, -1, 1, 2);
+    got[16] = sys4(SYS_sync_file_range, fd, 0, -1, 2);
+    got[17] = sys4(SYS_sync_file_range, fd, 0x7fffffffffffffffL, 2, 2);
+    got[18] = sys3(SYS_accept_, path, 0, 0);
+    got[19] = sys3(SYS_accept_, fd, 0, 0);
+    int wrong = first_wrong("range advice", got, want, 20);
+    check("readahead, sync_file_range and accept answer for each kind of descriptor", wrong == 0, wrong);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, wo);
+    sys1(SYS_close, path);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, null);
+    sys1(SYS_unlink, "c6s-a");
+}
+
+/* The exit status of a child that runs this program by execveat, which
+   exits 0 when its AT_EXECFN is `name`; 100 and the errno when the call
+   fails, -1 for a signal. */
+static int execveat_status(i64 dirfd, const char *path, i64 flags, const char *name) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        const char *argv[] = {"c6test", "execfn-is", name, 0};
+        i64 r = sys5(SYS_execveat, dirfd, path, argv, 0, flags);
+        sys1(SYS_exit, 100 - r);
+    }
+    int status = status_of(child);
+    return (status & 0x7f) != 0 ? -1 : status >> 8;
+}
+
+/* execveat runs a program by a directory's descriptor, by its own, and by
+   path, and names it as Linux does; and exec of a file open for writing is
+   ETXTBSY. */
+static void test_execveat(void) {
+    i64 me = sys3(SYS_open, "/proc/self/exe", 0, 0);
+    sys2(SYS_mkdir, "c6e-d", 0755);
+    sys1(SYS_unlink, "c6e-d/prog");
+    int copied = copy_file_to(me, "c6e-d/prog");
+    sys1(SYS_close, me);
+    sys1(SYS_unlink, "c6e-d/link");
+    sys2(SYS_symlink, "prog", "c6e-d/link");
+    i64 dir = sys2(SYS_dup2, sys3(SYS_open, "c6e-d", O_DIRECTORY_, 0), 70);
+    i64 prog = sys2(SYS_dup2, sys3(SYS_open, "c6e-d/prog", O_PATH_, 0), 71);
+    i64 want[] = {0, 0, 0, 0, 0, 100 + ENOENT, 100 + EBADF, 100 + EINVAL, 100 + ELOOP, 100 + ENOTDIR, 100 + EACCES};
+    i64 got[11];
+    got[0] = execveat_status(dir, "prog", 0, "/dev/fd/70/prog");
+    got[1] = execveat_status(AT_FDCWD, "c6e-d/prog", 0, "c6e-d/prog");
+    got[2] = execveat_status(dir, "link", 0, "/dev/fd/70/link");
+    got[3] = execveat_status(prog, "", AT_EMPTY_, "/dev/fd/71");
+    got[4] = execveat_status(dir, "prog", AT_NOFOLLOW_, "/dev/fd/70/prog");
+    got[5] = execveat_status(prog, "", 0, "");
+    got[6] = execveat_status(-1, "", AT_EMPTY_, "");
+    got[7] = execveat_status(dir, "prog", -1, "");
+    got[8] = execveat_status(dir, "link", AT_NOFOLLOW_, "");
+    got[9] = execveat_status(prog, "prog", 0, "");
+    got[10] = execveat_status(dir, "", AT_EMPTY_, "");
+    int wrong = first_wrong("execveat", got, want, 11);
+    check("execveat runs a program by descriptor and by path", copied == 0 && wrong == 0, wrong);
+
+    file_of_text("c6e-d/script", "#!c6e-d/prog execfn-is\n");
+    sys2(SYS_chmod, "c6e-d/script", 0755);
+    int script = execveat_status(dir, "script", 0, "");
+    sys3(SYS_dup3_, dir, 72, O_CLOEXEC);
+    int shut = execveat_status(72, "script", 0, "");
+    check("execveat runs a script by a descriptor its interpreter can open", script == 0, script);
+    check("and is ENOENT for one that closes at the exec", shut == 100 + ENOENT, shut);
+    sys1(SYS_close, 72);
+    sys1(SYS_unlink, "c6e-d/script");
+
+    i64 writer = sys3(SYS_open, "c6e-d/prog", 1, 0);
+    i64 busy = execveat_status(AT_FDCWD, "c6e-d/prog", 0, "c6e-d/prog");
+    i64 second = sys1(SYS_dup, writer);
+    sys1(SYS_close, writer);
+    i64 still = execveat_status(AT_FDCWD, "c6e-d/prog", 0, "c6e-d/prog");
+    sys1(SYS_close, second);
+    i64 free = execveat_status(AT_FDCWD, "c6e-d/prog", 0, "c6e-d/prog");
+    check("exec of a file open for writing is ETXTBSY", busy == 100 + ETXTBSY, busy);
+    check("until the last such descriptor closes", still == 100 + ETXTBSY && free == 0, free);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, prog);
+    sys1(SYS_unlink, "c6e-d/prog");
+    sys1(SYS_unlink, "c6e-d/link");
+    sys1(SYS_rmdir, "c6e-d");
+}
+
+static void test_file_arguments(void) {
+    test_flag_words();
+    test_renameat2();
+    test_old_time_calls();
+    test_range_advice();
+    test_execveat();
+}
+
 int main(void) {
     test_mq_signalled();
     test_eventfd();
@@ -11293,6 +11591,7 @@ int main(void) {
     test_controlling_terminal();
     test_job_control();
     test_no_exec();
+    test_file_arguments();
     return tally("");
 }
 
@@ -11378,6 +11677,10 @@ void start_c(u64 *sp) {
         test_epoll_rules();
         test_epoll_edges();
         sys1(SYS_exit, tally("epoll "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "file-args")) {
+        test_file_arguments();
+        sys1(SYS_exit, tally("file-args "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
         sys1(SYS_exit, exec_smp_checks(sp));

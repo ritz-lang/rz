@@ -16,6 +16,7 @@ import ritzlib.harland.abi { FileKind, Syscall }
 import ritzlib.harland.stat { Stat }
 import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
 import ritzlib.option { Option }
+import ritzlib.path_norm { path_holds }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView, strview_from_bytes }
@@ -181,9 +182,12 @@ import lib.layout {
     LINUX_PWRITEV2, LINUX_IO_URING_SETUP, declined, EINTR, LINUX_GETCWD, LINUX_LSEEK,
     LINUX_MKDIR, LINUX_MKDIRAT, LINUX_MKNOD, LINUX_MKNODAT,
     LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
-    LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME,
+    LINUX_RENAME, LINUX_RENAMEAT, LINUX_RENAMEAT2, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT,
+    LINUX_CLOCK_GETTIME,
     LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK,
-    LINUX_UTIMENSAT, LOG_GPA, MAP_32BIT, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
+    LINUX_UTIMENSAT, LINUX_UTIME, LINUX_UTIMES, LINUX_FUTIMESAT, LINUX_READAHEAD,
+    LINUX_SYNC_FILE_RANGE, LINUX_EXECVEAT,
+    LOG_GPA, MAP_32BIT, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
     MAP_GROWSDOWN, MAP_LOCKED, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE,
     MSR_FS_BASE,
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
@@ -229,8 +233,13 @@ import lib.guestpath {
     GUEST_PATH_CAP, PATH_BUF_CAP,
     guest_link_target, host_link_target, host_path, link_destination,
     holds_no_link, name_end, names_parent, resolved_path, seen_from_root, walk_path,
-    walk_under_root,
+    walk_under_root, descriptor_path,
 }
+import lib.fileflags {
+    Durability, ExecAsk, LinkAsk, LinkFrom, RenameAsk, exec_ask, link_ask, rename_ask,
+    stat_flags_known, sync_range_ask, transfer_ask,
+}
+import lib.filetimes { TIMES_BYTES, TimesForm }
 import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
 import lib.parked { ParkedLink, ParkedLinks, PARK_FROM, dir_of, is_parked_name }
 import lib.pagecache { Confirmed, Insert, PageCache }
@@ -552,7 +561,6 @@ var g_binds: *Binds
 # The strings the exec under way passes on.
 var g_words: *ExecWords
 var g_space: [120]u8
-var g_times: [32]u8
 var g_tmp: i64
 var g_argc: i64
 # The pipes' buffers and the message queues are in the pool (lib.memplan).
@@ -3334,7 +3342,6 @@ const O_CREAT: u64 = 64
 const O_EXCL: u64 = 128
 # unlinkat removes a directory when this is set.
 const AT_REMOVEDIR: u64 = 0x200
-const TIMES_BYTES: i64 = 32
 # Default 0022, inherited on fork and shared by a thread group.
 const UMASK_USUAL: u64 = 18
 
@@ -3525,6 +3532,9 @@ fn runs_image(n: i64) -> bool
 # `asked`: the caches learn of it, and an O_TRUNC truncated it.
 fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
     g_cache.opened(file, ino, name)
+    match access_of_flags(asked)
+        FdAccess.Write | FdAccess.ReadWrite => g_cache.opened_to_write(file)
+        FdAccess.Neither | FdAccess.Read | FdAccess.PathOnly => pass
     if (asked & O_TRUNC) != 0
         bus_past_end(ino, 0)
     ra_opened(file, ino)
@@ -6075,26 +6085,62 @@ fn name_moved(index: i64, cut: i64, to: StrView)
 fn linux_unlink(path_va: u64) -> i64
     linux_unlinkat(cwd_fd(), path_va, 0)
 
-# The source path for a link or a rename. `/proc/self/fd/N` is the path
-# the fd remembers, which is how an unnamed create gets its name; the fd's
-# writes are committed first, so the new name has them before it closes.
-fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
-    let n: i64 = resolve_user(dirfd, path_va, FinalLink.Keep)
+# What a call that gives a file a name does.
+enum Naming
+    Link(LinkAsk)
+    Rename(RenameAsk)
+
+# The source path for a link or a rename, into `dest`. A link asked to follow
+# takes `/proc/self/fd/N` as the file the descriptor has open, which is how
+# an unnamed create gets its name.
+fn from_path(dirfd: u64, path_va: u64, naming: Naming, dest: [u8]) -> i64
+    var ask = LinkAsk { from: LinkFrom.Name, by_fd: false }
+    match naming
+        Link(asked) => ask = asked
+        Rename(_) => pass
+    let last: FinalLink = match ask.from
+        Name => FinalLink.Keep
+        Target => FinalLink.Follow
+    let n: i64 = resolve_user(dirfd, path_va, last)
     if n < 0
         return n
     if n == 0
-        return ENOENT
-    match proc_self_fd(bytes_view(g_path, n))
-        Some(fd) =>
-            match g_fds.sync_plan(fd_slot(fd as u64))
-                SyncPlan.Host(host) =>
-                    let synced: i64 = hypercall(NATIVE_FSYNC, host, 0, 0, 0)
-                    if synced < 0
-                        return synced
-                SyncPlan.Nothing => pass
-                SyncPlan.Bad => pass
-            path_of_fd(fd, dest)
-        None => take_bytes(g_path, n, dest)
+        # Linux 6.1 wants the capability even of the task that opened it.
+        if not ask.by_fd or not g_tasks[g_cur].creds.capable(Cap.DacReadSearch)
+            return ENOENT
+        if ((dirfd as i32) as i64) == AT_FDCWD
+            return EPERM
+        return name_of_fd((dirfd as i32) as i64, dest)
+    let named: StrView = bytes_view(g_path, n)
+    match ask.from
+        Name =>
+            if proc_self_fd(named).is_some()
+                return EXDEV
+            take_bytes(g_path, n, dest)
+        Target =>
+            match proc_self_fd(named)
+                Some(fd) => name_of_fd(fd, dest)
+                None =>
+                    let target: StrView = keyed_view(named, FinalLink.Follow)
+                    take_bytes(target.as_bytes(), target.len, dest)
+
+# A name that leads to the file descriptor `fd` has open, into `dest`: its
+# length, or ENOENT when every name of it is gone. The descriptor's writes are
+# committed first, so a link made by that name has them before it closes.
+fn name_of_fd(fd: i64, dest: [u8]) -> i64
+    let slot: i64 = fd_slot(fd as u64)
+    let host: i64 = match g_fds.sync_plan(slot)
+        SyncPlan.Host(open) => open
+        SyncPlan.Nothing | SyncPlan.Bad => return path_of_fd(fd, dest)
+    let synced: i64 = hypercall(NATIVE_FSYNC, host, 0, 0, 0)
+    if synced < 0
+        return synced
+    let file: u64 = match g_cache.file_of(host)
+        Some(ino) => ino
+        None => return path_of_fd(fd, dest)
+    match live_name(slot, file)
+        Some(name) => take_bytes(@name.bytes, name.len, dest)
+        None => ENOENT
 
 # fsync and fdatasync: the host file's writes committed, and saved under
 # /var. The kernel keeps no metadata apart from the data, so both commit the
@@ -6125,11 +6171,25 @@ fn commit_writes_at(path: StrView) -> i64
 fn name_host(nr: i64, from: @PathBuf, to: @PathBuf) -> i64
     hypercall(nr, @from.bytes[0] as i64, from.len, @to.bytes[0] as i64, to.len)
 
-# `nr` is link or rename. The source is copied aside so resolving the
-# destination can reuse g_path.
-fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
-    var from: [GUEST_PATH_CAP]u8
-    let from_n: i64 = from_path(olddir, old_va, @from)
+# One end of a link or a rename: the path on the host, and the one guest
+# name its file goes by (keyed_name).
+struct NameEnd
+    host: PathBuf
+    name: PathBuf
+
+# The end at the guest path `path`. Err is ENAMETOOLONG, or ENOENT for a
+# name lxk keeps for itself.
+fn name_end_at(path: StrView) -> Result<NameEnd, i64>
+    var end: NameEnd
+    place_on_host(@&end.host, path)?
+    end.name = keyed_name(path, FinalLink.Keep)
+    Ok(end)
+
+# A link or a rename, as `naming` says. The source is copied aside so
+# resolving the destination can reuse g_path.
+fn two_names(naming: Naming, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
+    var source: [GUEST_PATH_CAP]u8
+    let from_n: i64 = from_path(olddir, old_va, naming, @source)
     if from_n < 0
         return from_n
     let to_n: i64 = resolve_user(newdir, new_va, FinalLink.Keep)
@@ -6137,65 +6197,134 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
         return to_n
     if to_n == 0
         return ENOENT
-    let kept: i64 = take_bytes(@from, from_n, g_dest)
+    let kept: i64 = take_bytes(@source, from_n, g_dest)
     if kept < 0
         return kept
     let committed: i64 = commit_writes_at(bytes_view(g_dest, kept))
     if committed < 0
         return committed
-    let from_host: PathBuf = match host_of_view(bytes_view(g_dest, kept))
-        Ok(hp) => hp
+    let from: NameEnd = match name_end_at(bytes_view(g_dest, kept))
+        Ok(end) => end
         Err(e) => return e
-    let to_host: PathBuf = match host_of(to_n)
-        Ok(hp) => hp
+    let to: NameEnd = match name_end_at(bytes_view(g_path, to_n))
+        Ok(end) => end
         Err(e) => return e
-    let from_name: PathBuf = keyed_name(bytes_view(g_dest, kept), FinalLink.Keep)
-    let to_name: PathBuf = keyed_name(bytes_view(g_path, to_n), FinalLink.Keep)
     # A login's home is a mount of its own, and which side of it an unlisted
     # file is on says whose it is.
-    if in_login_home(from_name.view()) != in_login_home(to_name.view())
+    if in_login_home(from.name.view()) != in_login_home(to.name.view())
         return EXDEV
-    let src: u64 = file_ino(from_name.view())
-    let dst: u64 = file_ino(to_name.view())
-    if nr == NATIVE_LINK and not g_names.can_link(src)
-        return ENFILE
-    let allowed: i64 = may_name(nr, kept, to_n, @to_host)
+    match naming
+        Link(_) =>
+            if not g_names.can_link(file_ino(from.name.view()))
+                return ENFILE
+        Rename(_) => pass
+    let allowed: i64 = may_name(naming, kept, to_n, @from, @to)
     if allowed < 0
         return allowed
+    match naming
+        Link(_) =>
+            let linked: i64 = name_host(NATIVE_LINK, @from.host, @to.host)
+            if linked == 0
+                g_names.link(file_ino(from.name.view()), file_ino(to.name.view()))
+            linked
+        Rename(ask) =>
+            match ask
+                Replace | NoReplace => move_name(@from, @to)
+                Exchange => swap_names(@from, @to)
+
+# Rename `from` to `to`, replacing what is there, on the host and in what
+# lxk keeps by name. 0, or the host's errno with nothing changed.
+fn move_name(from: @NameEnd, to: @NameEnd) -> i64
+    let src: u64 = file_ino(from.name.view())
+    let dst: u64 = file_ino(to.name.view())
     let before: u64 = g_names.inode(src)
     let over: u64 = g_names.inode(dst)
-    let replaces: bool = nr != NATIVE_LINK and over != before and g_names.links(over) <= 1
-    var rc: i64 = name_host(nr, @from_host, @to_host)
+    let replaces: bool = over != before and g_names.links(over) <= 1
+    var rc: i64 = name_host(NATIVE_RENAME, @from.host, @to.host)
     # The directory a rename replaces may hold parked links alone.
-    if rc == ENOTEMPTY and nr != NATIVE_LINK and not g_parked.is_empty() and unpark_dir(to_name.view())
-        rc = name_host(nr, @from_host, @to_host)
-    if rc == 0
-        if nr == NATIVE_LINK
-            g_names.link(src, dst)
-        else
-            g_names.rename(src, dst)
-            if replaces
-                file_unnamed(over)
-            else if over != before
-                g_cache.name_gone(over, to_name.view())
-            file_renamed(before, g_names.inode(dst))
-            names_moved(from_name.view(), to_name.view())
-            g_shm.forget_all()
-    rc
+    if rc == ENOTEMPTY and not g_parked.is_empty() and unpark_dir(to.name.view())
+        rc = name_host(NATIVE_RENAME, @from.host, @to.host)
+    if rc != 0
+        return rc
+    g_names.rename(src, dst)
+    if replaces
+        file_unnamed(over)
+    else if over != before
+        g_cache.name_gone(over, to.name.view())
+    file_renamed(before, g_names.inode(dst))
+    names_moved(from.name.view(), to.name.view())
+    g_shm.forget_all()
+    0
+
+# The files at `a` and `b`, both there, change places. The host has no such
+# call, so `a` steps aside under a name no guest path may be. No other
+# task of the guest sees the steps: the kernel lock is held through them. A
+# host that stops between two leaves `a` under that name.
+fn swap_names(a: @NameEnd, b: @NameEnd) -> i64
+    if a.name.view().eq(b.name.view())
+        return 0
+    if path_holds(a.name.view(), b.name.view()) or path_holds(b.name.view(), a.name.view())
+        return EINVAL
+    let committed: i64 = commit_writes_at(b.name.view())
+    if committed < 0
+        return committed
+    let id: i64 = match g_parked.add(dir_of(a.name.view()))
+        Some(made) => made
+        None => return ENOMEM
+    let swapped: i64 = match spare_name(id)
+        Some(aside) => swap_through(a, b, @aside)
+        None => ENOMEM
+    g_parked.forget(id)
+    swapped
+
+# The name parked link `id` would have, which nothing on the host has. None
+# when other guests have them all.
+fn spare_name(id: i64) -> Option<NameEnd>
+    for _ in 0..PARK_TRIES
+        let host: PathBuf = parked_host(id)?
+        if not host_has(@host)
+            return Some(NameEnd { host: host, name: g_parked.path_of(id)? })
+        g_parked.rename(id)
+    None
+
+fn swap_through(a: @NameEnd, b: @NameEnd, aside: @NameEnd) -> i64
+    let stepped: i64 = move_name(a, aside)
+    if stepped < 0
+        return stepped
+    let first: i64 = move_name(b, a)
+    if first < 0
+        let _back: i64 = move_name(aside, a)
+        return first
+    let second: i64 = move_name(aside, b)
+    if second < 0
+        let _b: i64 = move_name(a, b)
+        let _a: i64 = move_name(aside, a)
+    second
 
 # 0 when the task may make the name g_path[0..to_n] for the file
 # g_dest[0..from_n] (link), or move it there (rename): it may change the
 # new name's directory and, for a rename, take the name from the old one
-# and replace any file the new name, at `to_host`, holds.
-fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
+# and replace any file the new name holds. Before that, a name `naming` wants
+# free is refused when it is taken, and one it wants taken is ENOENT when it
+# is free. `from` and `to` are the same two names.
+fn may_name(naming: Naming, from_n: i64, to_n: i64, from: @NameEnd, to: @NameEnd) -> i64
     let to_dir: DirInfo = match parent_dir(to_n)
         Ok(d) => d
         Err(e) => return e
-    let taken: bool = host_has(to_host)
-    if taken and nr == NATIVE_LINK
-        return EEXIST
+    let taken: bool = host_has(@to.host)
     let into: i64 = may_change(to_dir)
-    if into < 0 or nr == NATIVE_LINK
+    match naming
+        Link(_) => return if taken then refuse_taken(from) else into
+        Rename(ask) =>
+            match ask
+                Replace => pass
+                NoReplace =>
+                    if taken
+                        return refuse_taken(from)
+                Exchange =>
+                    if not taken
+                        return ENOENT
+    if into < 0
         return into
     if taken
         let over: i64 = may_remove(to_dir, owner_of(owner_key_at(to_n, false)))
@@ -6217,78 +6346,102 @@ fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
         Ok(d) => may_remove(d, owner_of(from_key))
         Err(e) => e
 
-fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
-    two_names(NATIVE_RENAME, olddir, old_va, newdir, new_va)
+# The errno for a new name that is taken: EEXIST, or ENOENT when there is no
+# file at `from` to give it to.
+fn refuse_taken(from: @NameEnd) -> i64
+    if host_has(@from.host) then EEXIST else ENOENT
 
-fn linux_rename(from_va: u64, to_va: u64) -> i64
-    linux_renameat(cwd_fd(), from_va, cwd_fd(), to_va)
+fn linux_renameat(olddir: u64, old_va: u64, newdir: u64, new_va: u64, flags: u64) -> i64
+    match rename_ask(flags & U32_MAX)
+        Some(ask) => two_names(Naming.Rename(ask), olddir, old_va, newdir, new_va)
+        None => EINVAL
 
 fn linux_linkat(olddir: u64, old_va: u64, newdir: u64, new_va: u64, flags: u64) -> i64
-    let _flags: u64 = flags
-    two_names(NATIVE_LINK, olddir, old_va, newdir, new_va)
+    match link_ask(flags & U32_MAX)
+        Some(ask) => two_names(Naming.Link(ask), olddir, old_va, newdir, new_va)
+        None => EINVAL
 
-# The modification time. The directory fd is resolved first, and the
-# kernel call is made against the cwd.
 fn linux_utimensat(dirfd: u64, path_va: u64, times_va: u64, flags: u64) -> i64
     if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
         return EINVAL
+    if path_va == 0 and flags != 0
+        return EINVAL
+    times_at(dirfd, path_va, times_va, TimesForm.Nanos, flags)
+
+# Give a file the times at `times_va`, which are in `form`, or now when it is
+# 0: the file at `path_va` against `dirfd`, or for 0 the one `dirfd` has
+# open.
+fn times_at(dirfd: u64, path_va: u64, times_va: u64, form: TimesForm, flags: u64) -> i64
+    let times: Option<[TIMES_BYTES]u8> = match user_times(times_va, form)
+        Ok(given) => given
+        Err(e) => return e
     if path_va == 0
-        return if flags == 0 then linux_futimens(dirfd, times_va) else EINVAL
+        return linux_futimens(dirfd, @times)
     let n: i64 = resolve_user(dirfd, path_va, at_final(flags))
     if n < 0
         return n
     if n == 0
         return ENOENT
-    set_times(n, times_va, flags)
+    set_times(n, @times, flags)
+
+# The two timespecs the times at `va` come to, None for 0: now. Err is
+# EFAULT or EINVAL.
+fn user_times(va: u64, form: TimesForm) -> Result<Option<[TIMES_BYTES]u8>, i64>
+    if va == 0
+        return Ok(None)
+    var raw: [TIMES_BYTES]u8 = [0; TIMES_BYTES]
+    if not copy_user_bytes(va, @raw, form.bytes())
+        return Err(EFAULT)
+    match form.timespecs(@raw)
+        Some(times) => Ok(Some(times))
+        None => Err(EINVAL)
 
 # The times of the open file `fd`: a host file's, by the path it was opened
 # as. Nothing keeps those of a pipe, a socket or a synthesized file.
-fn linux_futimens(fd: u64, times_va: u64) -> i64
+fn linux_futimens(fd: u64, times: @Option<[TIMES_BYTES]u8>) -> i64
     if ((fd as i32) as i64) == AT_FDCWD
         return EFAULT
     match g_fds.kind_of(fd_slot(fd))
         FdKind.Empty => EBADF
         FdKind.Host =>
             let n: i64 = path_of_fd(fd as i64, g_path)
-            if n < 0 then n else set_times(n, times_va, 0)
+            if n < 0 then n else set_times(n, times, 0)
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth => 0
         FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
 
-# Give the file at g_path[0..n] the times at `times_va`, now when null.
-fn set_times(n: i64, times_va: u64, flags: u64) -> i64
+# Give the file at g_path[0..n] `times`, two timespecs, or now for None.
+fn set_times(n: i64, times: @Option<[TIMES_BYTES]u8>, flags: u64) -> i64
     var host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
     if host.len >= PATH_BUF_CAP
         return ENAMETOOLONG
     host.bytes[host.len] = 0
-    var times_at: i64 = 0
-    if times_va != 0
-        if not copy_user_bytes(times_va, @g_times, TIMES_BYTES)
-            return EFAULT
-        times_at = @g_times[0] as i64
+    let current: u64 = 1073741823
+    # Goliath's logical modification clock is independent of UTC. Resolve
+    # Linux UTIME_NOW using the same wall clock returned by clock_gettime.
+    var raw: [TIMES_BYTES]u8 = [0; TIMES_BYTES]
+    match *times
+        Some(given) => raw = given
+        None =>
+            put_timespec(@raw, 0, now_ns(CLOCK_REALTIME))
+            endian_write_u64_le(@raw, 24, current)
     let flag_n: i64 = match fits_i64(flags)
         Some(v) => v
         None => return EINVAL
     let omit: u64 = 1073741822
-    let current: u64 = 1073741823
-    let nanos: u64 = if times_va == 0 then current else u64_at(@g_times, 8)
+    let nanos: u64 = u64_at(@raw, 8)
     var stamp: Option<u64> = None
     if nanos == current
         stamp = Some(now_ns(CLOCK_REALTIME))
     else if nanos != omit
-        stamp = timespec_ns(@g_times, 0)
+        stamp = timespec_ns(@raw, 0)
         if stamp.is_none()
             return EINVAL
-    # Goliath's logical modification clock is independent of UTC. Resolve
-    # Linux UTIME_NOW using the same wall clock returned by clock_gettime.
-    if times_va == 0 or u64_at(@g_times, 24) == current
-        let now: u64 = now_ns(CLOCK_REALTIME)
-        if times_va == 0
-            put_timespec(@g_times, 0, now)
-        put_timespec(@g_times, 16, now)
-        times_at = @g_times[0] as i64
-    var rc: i64 = hypercall(NATIVE_UTIMENSAT, @host.bytes[0] as i64, host.len + 1, times_at, flag_n)
+    if u64_at(@raw, 24) == current
+        put_timespec(@raw, 16, now_ns(CLOCK_REALTIME))
+    let named: i64 = @host.bytes[0] as i64
+    var rc: i64 = hypercall(NATIVE_UTIMENSAT, named, host.len + 1, @raw[0] as i64, flag_n)
     if rc == EISDIR
         # The host keeps no modification time for a directory, so there is
         # none to set; Linux never refuses one.
@@ -11056,6 +11209,62 @@ fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
         FdKind.Stdio | FdKind.Synth | FdKind.Host | FdKind.Object | FdKind.Epoll =>
             if length < 0 or advice > FADV_NOREUSE then EINVAL else 0
 
+# Whether `slot` is a memfd's.
+fn is_memory_file(slot: i64) -> bool
+    let id: i64 = match g_fds.object_of(slot)
+        Some(found) => found
+        None => return false
+    match g_objs.get(id)
+        Some(obj) =>
+            match obj
+                Memory => true
+                _ => false
+        None => false
+
+# Whether `slot` is a regular file lxk makes up, as /proc's are.
+fn is_synth_file(slot: i64) -> bool
+    match g_fds.node_of(slot)
+        Some(node) =>
+            match node.class()
+                File => true
+                Dir | Chr | Link => false
+        None => false
+
+# readahead(2): a hint lxk has no use for, past the check that `fd` is a
+# regular file open for reading.
+fn linux_readahead(fd: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.Host =>
+            if not g_fds.may_read(slot)
+                return EBADF
+            if copied_file(slot).is_ok() then 0 else EINVAL
+        FdKind.Object => if is_memory_file(slot) then 0 else EINVAL
+        FdKind.Synth => if is_synth_file(slot) then 0 else EINVAL
+        FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Epoll => EINVAL
+
+# sync_file_range(2): the whole file's writes committed when the call is to
+# wait for the range's, else nothing to do. ESPIPE for what has no range.
+fn linux_sync_file_range(fd: u64, offset: u64, len: u64, flags: u64) -> i64
+    # The host answers nothing about a file whose commit is under way.
+    if own_call().is_some()
+        return linux_fsync(fd)
+    let slot: i64 = fd_slot(fd)
+    if g_fds.kind_of(slot) == FdKind.Empty
+        return EBADF
+    let when: Durability = match sync_range_ask(offset, len, flags & U32_MAX)
+        Some(asked) => asked
+        None => return EINVAL
+    if is_memory_file(slot)
+        return 0
+    match copied_file(slot)
+        Ok(_) =>
+            match when
+                Later => 0
+                Written => linux_fsync(fd)
+        Err(e) => if e == EISDIR then 0 else ESPIPE
+
 # The child whose tables are `cr3`, not in use yet, loses its copies of the
 # pages MADV_WIPEONFORK named: its first touch of one backs a zeroed page.
 fn wipe_child(cr3: u64)
@@ -12680,7 +12889,8 @@ fn program_of(fd: i64) -> Result<Program, i64>
     program.head_len = got
     Ok(program)
 
-# The program at the guest path `path`.
+# The program at the guest path `path`. ETXTBSY while a descriptor that
+# writes it is open, as runs_image keeps one from opening after.
 fn open_program(path: StrView) -> Result<Program, i64>
     let host: PathBuf = host_of_view(path)?
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
@@ -12692,6 +12902,8 @@ fn open_program(path: StrView) -> Result<Program, i64>
     hold_lock_in_walks()
     let path_key: u64 = ino_of(path, FinalLink.Follow)
     program.key = g_names.inode(path_key)
+    if g_cache.is_written(program.key)
+        return Err(ETXTBSY)
     program.cache_as = cache_name(fd, path_key)
     Ok(program)
 
@@ -13159,29 +13371,86 @@ fn is_directory(n: i64) -> bool
 # execve. Once it has ended the process's other threads (leave_threads),
 # an exec that fails ends the process, as past Linux's point of no return.
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let result: i64 = exec_path(path_va, argv_va, envp_va)
+    linux_execveat(cwd_fd(), path_va, argv_va, envp_va, 0)
+
+fn linux_execveat(dirfd: u64, path_va: u64, argv_va: u64, envp_va: u64, flags: u64) -> i64
+    let result: i64 = match exec_ask(flags & U32_MAX)
+        Some(ask) => exec_path(dirfd, path_va, argv_va, envp_va, ask)
+        None => EINVAL
     if result < 0 and task_ok(g_cur) and g_tasks[g_cur].de_threading
         return fail_exec()
     result
 
-fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let found: StrView = match user_path(path_va, FinalLink.Follow)
-        Ok(p) => p
-        Err(e) => return e
+# What an exec is to run.
+struct ExecName
+    n: i64                      # the program's path is g_path[0..n]
+    given: PathBuf              # what AT_EXECFN, and a script's interpreter, call it
+    gone_after: bool            # `given` goes through a descriptor the exec closes
+
+# The program at `path_va` against `dirfd`, or for an empty path the one
+# `dirfd` has open when `ask` says so. Err is an errno.
+fn exec_name(dirfd: u64, path_va: u64, ask: ExecAsk) -> Result<ExecName, i64>
+    let last: FinalLink = if ask.follows then FinalLink.Follow else FinalLink.Keep
+    let found: StrView = user_path_at(dirfd, path_va, last, Ids.Effective)?
     if found.len == 0
-        return ENOENT
+        if not ask.by_fd
+            return Err(ENOENT)
+        let own: i64 = program_of_fd(dirfd)
+        if own < 0
+            return Err(own)
+        return through_fd(dirfd, own, "")
     let n: i64 = keep_view(found)
     if n < 0
-        return n
+        return Err(n)
+    if not ask.follows
+        let host: PathBuf = host_of(n)?
+        if path_is(n, "/proc/self/exe") or is_link(@host)
+            return Err(ELOOP)
     # Before /proc/self/exe or a `#!` line rewrites g_path.
     let given: PathBuf = match guest_user_text(path_va)
         Ok(p) => p
         Err(e) =>
             if e != ENAMETOOLONG
-                return e
+                return Err(e)
             match PathBuf.from(bytes_view(g_path, n))
                 Ok(p) => p
-                Err(_) => return ENAMETOOLONG
+                Err(_) => return Err(ENAMETOOLONG)
+    if ((dirfd as i32) as i64) == AT_FDCWD or given.view().starts_with("/")
+        return Ok(ExecName { n: n, given: given, gone_after: false })
+    through_fd(dirfd, n, given.view())
+
+# The program at g_path[0..n], named as `below` in the directory `dirfd` has
+# open, or as `dirfd` itself for "".
+fn through_fd(dirfd: u64, n: i64, below: StrView) -> Result<ExecName, i64>
+    match descriptor_path(dirfd as u32, below)
+        Ok(name) =>
+            Ok(ExecName { n: n, given: name, gone_after: g_fds.cloexec_of(fd_slot(dirfd)) })
+        Err(_) => Err(ENAMETOOLONG)
+
+# A path that leads to the program `fd` has open, into g_path: its length,
+# ENOENT when the file has no name left, or EACCES for what the host has no
+# file of, a memfd among them.
+fn program_of_fd(fd: u64) -> i64
+    if ((fd as i32) as i64) == AT_FDCWD
+        return EACCES
+    let slot: i64 = fd_slot(fd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => EBADF
+        FdKind.Synth => path_of_slot(slot)
+        FdKind.Host =>
+            let file: u64 = match g_cache.file_of(g_fds.host_of(slot))
+                Some(ino) => ino
+                None => return path_of_slot(slot)
+            match live_name(slot, file)
+                Some(name) => keep_path(@name)
+                None => ENOENT
+        FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => EACCES
+
+fn exec_path(dirfd: u64, path_va: u64, argv_va: u64, envp_va: u64, ask: ExecAsk) -> i64
+    let named: ExecName = match exec_name(dirfd, path_va, ask)
+        Ok(name) => name
+        Err(e) => return e
+    let n: i64 = named.n
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
         exe_n = keep_path(@g_tasks[g_cur].exe)
@@ -13209,7 +13478,10 @@ fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let head: [u8] = program.head()
     match parse_shebang(head[0..line])
         Some(sb) =>
-            let placed: i64 = script_argv(@sb, given.view())
+            # The interpreter could not open the script by that name.
+            if named.gone_after
+                return ENOENT
+            let placed: i64 = script_argv(@sb, named.given.view())
             if placed < 0
                 return placed
             exe_n = match interp_path(sb.interp)
@@ -13232,7 +13504,7 @@ fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let image: Image = match plan_program(@program)
         Ok(planned) => planned
         Err(e) => return e
-    commit_image(@program, @exe, @given, image)
+    commit_image(@program, @exe, @named.given, image)
 
 # The layout of `program`, placed at USER_LO. Err is the errno: why libvm
 # will not plan it (image_errno), or EINVAL for one that plans but can't
@@ -13260,12 +13532,8 @@ fn image_errno(e: ImageError) -> i64
 # Put the argument words a `#!` script runs with in g_words, as Linux
 # builds them: the interpreter, its argument if the line has one, the
 # script's path as execve was given it (relative stays relative, as in
-# AT_EXECFN), then the words after the caller's argv[0]. 0, or an errno.
-# A script must be an absolute interpreter that fits a guest path; one
-# that is itself a script is not followed.
+# AT_EXECFN), then the words after the caller's argv[0]. 0, or E2BIG.
 fn script_argv(sb: @Shebang, script: StrView) -> i64
-    if sb.interp.len == 0 or sb.interp.get(0) != '/' or sb.interp.len > GUEST_PATH_CAP
-        return ENOEXEC
     let drop: i64 = if g_words.args() > 0 then 1 else 0
     let placed: bool = match sb.arg
         Some(a) =>
@@ -21843,6 +22111,24 @@ fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
             return total
     total
 
+# vectored for preadv2 and pwritev2, whose `flags` say what else the call
+# promises (transfer_ask): EOPNOTSUPP for what lxk can't.
+fn vectored_as(fd: u64, iov: u64, count: u64, off: u64, write: bool, flags: u64) -> i64
+    let when: Durability = match transfer_ask(flags & U32_MAX)
+        Some(asked) => asked
+        None => return vector_refused(fd, iov, count).unwrap_or(EOPNOTSUPP)
+    let moved: i64 = vectored(fd, iov, count, off, write)
+    if not write or moved <= 0 or call_waits()
+        return moved
+    match when
+        Later => moved
+        Written =>
+            match g_fds.sync_plan(fd_slot(fd))
+                SyncPlan.Host(host) =>
+                    let synced: i64 = hypercall(NATIVE_FSYNC, host, 0, 0, 0)
+                    if synced < 0 then synced else moved
+                SyncPlan.Nothing | SyncPlan.Bad => moved
+
 # madvise: every advice is a hint lxk may ignore, except MADV_DONTNEED on
 # a private anonymous mapping, which gives its pages back: the next touch
 # reads zeros; and MADV_WIPEONFORK, which only such a mapping takes, and
@@ -22682,8 +22968,9 @@ fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> 
         let write: bool = nr == LINUX_PWRITEV or nr == LINUX_PWRITEV2
         let two: bool = nr == LINUX_PREADV2 or nr == LINUX_PWRITEV2
         let form: VectorForm = if two then VectorForm.Two else VectorForm.Plain
+        let flags: u64 = if two then a6 else 0
         let answer: i64 = match vector_offset(a4, form)
-            Some(off) => vectored(a1, a2, a3, off, write)
+            Some(off) => vectored_as(a1, a2, a3, off, write, flags)
             None => EINVAL
         return Some(answer)
     if nr == LINUX_MADVISE
@@ -22901,6 +23188,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_truncate(a1, a2 as i64)
     if nr == LINUX_FADVISE
         return linux_fadvise(a1, a3 as i64, a4)
+    if nr == LINUX_READAHEAD
+        return linux_readahead(a1)
+    if nr == LINUX_SYNC_FILE_RANGE
+        return linux_sync_file_range(a1, a2, a3, a4)
     if nr == LINUX_FSYNC or nr == LINUX_FDATASYNC
         return linux_fsync(a1)
     if nr == LINUX_PIPE
@@ -22920,6 +23211,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_OPENAT
         return open_at(a1, a2, a3, a4)
     if nr == LINUX_NEWFSTATAT
+        if not stat_flags_known(a4 & U32_MAX)
+            return EINVAL
         return stat_at(a1, a2, StatTarget.Basic(a3), a4)
     if nr == LINUX_STATX
         let allowed: u64 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000
@@ -23008,6 +23301,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_fork(ForkAsk.fork())
     if nr == LINUX_EXECVE
         return linux_exec(a1, a2, a3)
+    if nr == LINUX_EXECVEAT
+        return linux_execveat(a1, a2, a3, a4, a5)
     if nr == LINUX_WAIT4
         return linux_wait4(int_arg(a1), a2, a3, a4)
     if nr == LINUX_WAITID
@@ -23092,9 +23387,11 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_UNLINKAT
         return linux_unlinkat(a1, a2, a3)
     if nr == LINUX_RENAME
-        return linux_rename(a1, a2)
+        return linux_renameat(cwd_fd(), a1, cwd_fd(), a2, 0)
     if nr == LINUX_RENAMEAT
-        return linux_renameat(a1, a2, a3, a4)
+        return linux_renameat(a1, a2, a3, a4, 0)
+    if nr == LINUX_RENAMEAT2
+        return linux_renameat(a1, a2, a3, a4, a5)
     if nr == LINUX_SPLICE
         return linux_splice(a1, a2, a3, a4, a5, a6)
     if nr == LINUX_TEE
@@ -23111,6 +23408,12 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_faccessat(a1, a2, a3, a4)
     if nr == LINUX_UTIMENSAT
         return linux_utimensat(a1, a2, a3, a4)
+    if nr == LINUX_FUTIMESAT
+        return times_at(a1, a2, a3, TimesForm.Micros, 0)
+    if nr == LINUX_UTIMES
+        return times_at(cwd_fd(), a1, a2, TimesForm.Micros, 0)
+    if nr == LINUX_UTIME
+        return times_at(cwd_fd(), a1, a2, TimesForm.Seconds, 0)
     if nr == LINUX_UMASK
         return linux_umask(a1)
     if nr == LINUX_STATFS
@@ -23609,9 +23912,10 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
         None => false
 
 # Where the interpreter a program or a script names as `name` is: under the
-# task's root, as Linux looks it up. A view into the vCPU's lookup buffers.
+# task's root, or for a relative name its working directory. One that is
+# itself a script is not followed. A view into the vCPU's lookup buffers.
 fn interp_path(name: StrView) -> Result<StrView, i64>
-    searched_from("/", name, FinalLink.Follow, Ids.Effective)
+    searched_from(cwd_view(), name, FinalLink.Follow, Ids.Effective)
 
 # The interpreter whose NUL-terminated path is `name`. ENOEXEC when the path
 # is empty or not terminated, else why the file does not open; EIO for an
