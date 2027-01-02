@@ -502,7 +502,7 @@ rz install steven
 steven                                      # the new build, after a reboot too
 ```
 
-The whole round, with a `deckard push` and a rollback, is a gate: the
+The whole round, with a `deckard push`, the uninstall and a rollback, is a gate: the
 `develop` stage of `tools/test_prism_boot.sh`.
 
 `rz install` itself holds no right to change the system. It builds first and
@@ -532,23 +532,37 @@ A rollback goes back one dataset. Going further back is installing an older
 package, a downgrade on the prompt.
 
 `rz uninstall <pkg>` runs `sudo --service updated -- update uninstall <pkg>`.
-`updated` removes the files the installed record gives the package from a
-clone, takes them out of the record, and confirms the clone, as for an install
-(`harland/svc/src/pkg_uninstall.ritz`): its programs are gone at once, and a
-service of it runs until the next boot. It needs no signature: like a
+`updated` clones the system, removes from the clone each file the package
+added, puts back each file of the image's that it replaced, takes them out of
+the record, and confirms the clone, as for an install
+(`harland/svc/src/pkg_uninstall.ritz`). `/bin` is the clone's at once, and a
+service of the package runs on its build until the next boot. It needs no signature: like a
 rollback, it is the user's word on the prompt. The package's sequence stays in
 the record, so an older release still needs a downgrade's approval.
 
-It removes; it does not restore. A package that replaced a program of the
-image takes the program with it, so to go back to the image's own, roll back
-(the last install) or install the channel's build. When that program is a
-service's, and the service's manifest is the image's, the uninstall is refused
-before the prompt: the service would fail in the next boot, which would then
-fall back and undo the uninstall. So is the uninstall of a service
-that a service which stays names in `requires` or `after`. Losing its program
-is refused for `authd` too, whose manifest is in `/etc/logins`, and for `sshd`
-whether or not it runs; and a package that holds authd's manifest is never
-uninstalled, since nobody could log in after it.
+**No uninstall takes away a program the image shipped.** An install that
+replaces a file no package has a record of, as every file of the image is,
+moves that file aside in the clone, to `/replaced/<its path>`, and the
+installed record lists it in the package's `replaced`. Later releases of the
+package leave it there, so after `rz install rzsh`, however often,
+`rz uninstall rzsh` brings back the image's `/bin/rzsh`, its bytes and mode.
+The prompt lists what goes and what comes back; what comes back is of unknown
+age, so an old fault may come with it. A package whose record has no
+`replaced`, one installed before the record had it, stays installed: `updated`
+can't tell whether a program of the image would go with it. Roll back, or
+install the channel's build over it.
+
+An uninstall is refused before the prompt when a service would keep its
+manifest and lose a program that the package added: the service would fail in
+the next boot, which would then fall back and undo the uninstall. So is the
+uninstall of a service that a service which stays names in `requires` or
+`after`. A service that is not enabled counts too, as `sshd` is in most boots,
+and the manifest that counts is the one svcd reads: this machine's own, where
+it has one. `sshd` has no rule of its own, so a package that replaced it gives
+the image's back, and one that added all of it can go: `authd` still logs users
+in on the machine. Losing its program is refused for `authd` as well, whose
+manifest is in `/etc/logins`; and a package that added that manifest, where the
+image had none, is never uninstalled, since nobody could log in after it.
 
 ### 5.5 The name `rz install`
 

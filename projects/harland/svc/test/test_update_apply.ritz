@@ -33,7 +33,8 @@ const LOOKS_IN_A_WINDOW: i64 = 3
 
 # svcd as `updated` meets it: what it was asked, in order, and the builds.
 struct MockMachine
-    services: Vec<String>       # each `name`, or `name` and a line of its manifest
+    services: Vec<String>       # each `name`, or `name` and lines of its manifest, which
+                                # runs /bin/<name> unless they say what
     log: String
     refused: StrView            # the service whose swap svcd refuses
     crashing: StrView           # the one whose new build fails in its window
@@ -85,7 +86,9 @@ impl Machine for MockMachine
             let end: i64 = line.find_byte(' ')
             let name: StrView = line.take(end)
             var text: String = string_new()
-            format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n{line.skip(end)}\n")
+            format_into(@&text, "name = \"{name}\"\n{line.skip(end)}\n")
+            if not line.contains("exec = ")
+                format_into(@&text, "exec = \"/bin/{name}\"\n")
             all.push(parse_manifest(text.as_view(), ConfigLayer.Image).unwrap())
         Ok(all)
 
@@ -613,12 +616,15 @@ fn test_an_uninstall_is_described_then_confirmed_with_no_swap() -> i32
     var svcd: MockMachine = mock("other")
     let asked: Described = described(@&sys, @&svcd, uninstall_both())
     let facts: StrView = asked.facts.as_view()
-    assert facts.contains("remove both 1.0, release 7: 2 file(s)")
+    assert facts.contains("remove both 1.0, release 7")
+    assert facts.contains("puts back the system's own, of unknown age: /bin/two")
+    assert facts.contains("/bin/one")
+    assert not facts.contains("files that go"), "it added none"
     assert not facts.contains("runs until"), "the package has no service"
     assert not sys.has_staged() and svcd.log.is_empty(), "a describe changes nothing"
     match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW)
         Ok(said) =>
-            assert said.as_view().starts_with("uninstalled both 1.0; its programs are gone, ")
+            assert said.as_view().starts_with("uninstalled both 1.0; what it replaced is back, ")
             assert said.as_view().ends_with("and the rest goes with the next boot")
         Err(_) =>
             assert false, "it is uninstalled"
@@ -637,16 +643,82 @@ fn test_an_uninstall_says_which_service_stops_at_the_next_boot() -> i32
     assert not facts.contains("other runs"), "the package has no file of its"
     0
 
+# A package with a program the system had none of, and with all of the
+# service that runs it.
+[[test_helper]]
+fn added_service() -> TestPackage
+    var p: TestPackage = package_new("added", 1)
+    p.add("/bin/three", "three", FileMode.Exec)
+    p.add("/etc/services/three.toml", "name = \"three\"\nexec = \"/bin/three\"\n", FileMode.Data)
+    p.sign()
+    p
+
+[[test_helper]]
+fn machine_with_added() -> KernelSystem
+    let p: TestPackage = added_service()
+    machine_with(@p)
+
+[[test]]
+fn test_an_uninstall_of_what_was_added_says_which_files_go() -> i32
+    var sys: KernelSystem = machine_with_added()
+    var svcd: MockMachine = mock("other")
+    let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("added")))
+    let facts: StrView = asked.facts.as_view()
+    assert facts.contains("files that go: /bin/three")
+    assert not facts.contains("puts back"), "it replaced nothing"
+    match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW)
+        Ok(said) =>
+            assert said.as_view().starts_with("uninstalled added 1.0; its programs are gone, ")
+        Err(_) => assert false, "it is uninstalled"
+    0
+
+# The service `one` has its program again, the system's own.
+[[test]]
+fn test_a_service_whose_program_comes_back_does_not_keep_its_package() -> i32
+    var sys: KernelSystem = machine_with_both()
+    var svcd: MockMachine = mock("one")
+    let asked: Described = described(@&sys, @&svcd, uninstall_both())
+    assert apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW).is_ok()
+    var next: KernelSystem = confirmed(@&sys)
+    assert next.text_at("/bin/one").eq("old one")
+    0
+
+# Its next start is by the system's manifest, whatever program the package's
+# named.
+[[test]]
+fn test_a_service_whose_manifest_comes_back_does_not_keep_its_package() -> i32
+    let root: String = key_fixture("root.pub")
+    let files: [3]SystemFile = [
+        SystemFile { path: "/bin/old", text: "old" },
+        SystemFile {
+            path: "/etc/services/one.toml", text: "name = \"one\"\nexec = \"/bin/old\"\n",
+        },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    let p: TestPackage = whole_service()
+    var before: KernelSystem = kernel_system(@files)
+    var sys: KernelSystem = booted_with(@&before, @p)
+    var svcd: MockMachine = mock("one; other requires = [\"one\"]")
+    let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("whole")))
+    assert not asked.facts.as_view().contains("one runs until"), "it stays a service"
+    svcd.overridden = "one"
+    assert undescribed(@&sys, @&svcd, Ask.Uninstall(string_from("whole"))).eq(
+        "service one stays and would have no /bin/one to run"), "this machine's own names it"
+    0
+
 # A service with a manifest and no program fails each boot, and a trial boot
 # with a failing service falls back: the uninstall would undo itself.
 [[test]]
 fn test_an_uninstall_that_leaves_a_service_no_program_is_refused() -> i32
-    var sys: KernelSystem = machine_with_both()
+    var p: TestPackage = package_new("program", 1)
+    p.add("/bin/three", "three", FileMode.Exec)
+    p.sign()
+    var sys: KernelSystem = machine_with(@p)
     var svcd: MockMachine = mock("other")
-    let asked: Described = described(@&sys, @&svcd, uninstall_both())
-    svcd.services.push(string_from("one"))
-    let ask: Ask = uninstall_both()
-    let want: StrView = "service one stays and would have no /bin/one to run"
+    let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("program")))
+    svcd.services.push(string_from("three"))
+    let ask: Ask = Ask.Uninstall(string_from("program"))
+    let want: StrView = "service three stays and would have no /bin/three to run"
     match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
         Ok(_) =>
             assert false, "nothing to prompt for"
@@ -663,16 +735,15 @@ fn test_an_uninstall_that_leaves_a_service_no_program_is_refused() -> i32
 # Its own manifest keeps it a service when the package's is gone.
 [[test]]
 fn test_an_uninstall_does_not_strand_an_overridden_service() -> i32
-    let p: TestPackage = whole_service()
-    var sys: KernelSystem = machine_with(@p)
-    var svcd: MockMachine = mock("one")
-    svcd.overridden = "one"
-    let ask: Ask = Ask.Uninstall(string_from("whole"))
+    var sys: KernelSystem = machine_with_added()
+    var svcd: MockMachine = mock("three")
+    svcd.overridden = "three"
+    let ask: Ask = Ask.Uninstall(string_from("added"))
     match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
         Ok(_) =>
             assert false, "nothing to prompt for"
         Err(why) =>
-            assert why.eq("service one stays and would have no /bin/one to run")
+            assert why.eq("service three stays and would have no /bin/three to run")
     0
 
 # What describing the uninstall of `whole`, which has all of the service `one`,
@@ -712,43 +783,32 @@ fn test_a_service_another_only_wants_can_be_uninstalled() -> i32
     assert uninstall_of_one_beside("wants = [\"one\"]").is_ok(), "it starts without it"
     0
 
-# The refusal of uninstalling `p` from a machine that also has `files`, its
-# svcd running none of the services.
+# The refusal of uninstalling `p` from a machine that also has `files`. Its
+# svcd does not run authd: one of its own does.
 [[test_helper]]
-fn kept_by_a_login(files: [SystemFile], p: @TestPackage) -> String
+fn kept_by_authd(files: [SystemFile], p: @TestPackage) -> String
     var before: KernelSystem = kernel_system(files)
     var sys: KernelSystem = booted_with(@&before, p)
     var svcd: MockMachine = mock("other")
     undescribed(@&sys, @&svcd, Ask.Uninstall(p.index.name.clone()))
 
-# authd runs under a svcd of its own, and sshd may not run at all.
 [[test]]
-fn test_an_uninstall_that_leaves_a_login_service_no_program_is_refused() -> i32
+fn test_an_uninstall_that_leaves_authd_no_program_is_refused() -> i32
     let root: String = key_fixture("root.pub")
-    let files: [3]SystemFile = [
+    let files: [2]SystemFile = [
         SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
         SystemFile {
             path: "/etc/logins/authd.toml",
             text: "name = \"authd\"\nexec = \"/bin/authd\"\nlogins = true\n",
         },
-        SystemFile {
-            path: "/etc/services/sshd.toml",
-            text: "name = \"sshd\"\nexec = \"/bin/sshd\"\nlogins = true\n",
-        },
     ]
-    var authd: TestPackage = package_new("accounts", 1)
-    authd.add("/bin/authd", "new authd", FileMode.Exec)
-    authd.sign()
-    assert kept_by_a_login(@files, @authd).eq(
-        "service authd stays and would have no /bin/authd to run")
-    var sshd: TestPackage = package_new("remote", 1)
-    sshd.add("/bin/sshd", "new sshd", FileMode.Exec)
-    sshd.sign()
-    assert kept_by_a_login(@files, @sshd).eq(
-        "service sshd stays and would have no /bin/sshd to run")
+    var p: TestPackage = package_new("accounts", 1)
+    p.add("/bin/authd", "new authd", FileMode.Exec)
+    p.sign()
+    assert kept_by_authd(@files, @p).eq("service authd stays and would have no /bin/authd to run")
     0
 
-# The image's authd does not come back when the package that replaced it goes.
+# This image has no authd of its own to come back.
 [[test]]
 fn test_an_uninstall_never_takes_the_last_login() -> i32
     let root: String = key_fixture("root.pub")
@@ -760,20 +820,112 @@ fn test_an_uninstall_never_takes_the_last_login() -> i32
     p.add("/etc/logins/authd.toml",
         "name = \"authd\"\nexec = \"/bin/authd\"\nlogins = true\n", FileMode.Data)
     p.sign()
-    assert kept_by_a_login(@files, @p).eq("nobody could log in without /etc/logins/authd.toml")
+    assert kept_by_authd(@files, @p).eq("nobody could log in without /etc/logins/authd.toml")
     0
 
+# The image's authd, its manifest and its program, comes back.
 [[test]]
-fn test_sshd_can_be_uninstalled_whole() -> i32
+fn test_a_package_that_replaced_authd_can_be_uninstalled() -> i32
+    let root: String = key_fixture("root.pub")
+    let manifest: StrView = "name = \"authd\"\nexec = \"/bin/authd\"\nlogins = true\n"
+    let files: [3]SystemFile = [
+        SystemFile { path: "/bin/authd", text: "the image's authd" },
+        SystemFile { path: "/etc/logins/authd.toml", text: manifest },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    var p: TestPackage = package_new("accounts", 1)
+    p.add("/bin/authd", "new authd", FileMode.Exec)
+    p.add("/bin/authd2", "newer authd", FileMode.Exec)
+    p.add("/etc/logins/authd.toml",
+        "name = \"authd\"\nexec = \"/bin/authd2\"\nlogins = true\n", FileMode.Data)
+    p.sign()
+    var before: KernelSystem = kernel_system(@files)
+    var sys: KernelSystem = booted_with(@&before, @p)
+    var svcd: MockMachine = mock("other")
+    let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("accounts")))
+    assert apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW).is_ok()
+    var next: KernelSystem = confirmed(@&sys)
+    assert next.text_at("/bin/authd").eq("the image's authd"), "somebody can log in"
+    assert next.text_at("/etc/logins/authd.toml").eq(manifest), "under its own manifest"
+    0
+
+# sshd as the image has it: a service svcd knows of, and starts when told to.
+const IMAGE_SSHD: StrView = "name = \"sshd\"\nexec = \"/bin/sshd\"\nenabled = false\nlogins = true\n"
+const SSHD_OFF: StrView = "other; sshd enabled = false\nlogins = true"
+
+# A machine whose image has sshd's manifest, and its program when
+# `with_program`, after `p` was installed and booted.
+[[test_helper]]
+fn machine_with_sshd(with_program: bool, p: @TestPackage) -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files: [3]SystemFile = [
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+        SystemFile { path: "/etc/services/sshd.toml", text: IMAGE_SSHD },
+        SystemFile {
+            path: if with_program then "/bin/sshd" else "/bin/other", text: "the image's",
+        },
+    ]
+    var before: KernelSystem = kernel_system(@files)
+    booted_with(@&before, p)
+
+# A package of sshd's program alone.
+[[test_helper]]
+fn sshd_program() -> TestPackage
     var p: TestPackage = package_new("remote", 1)
     p.add("/bin/sshd", "new sshd", FileMode.Exec)
+    p.sign()
+    p
+
+[[test]]
+fn test_an_uninstall_that_leaves_a_disabled_sshd_no_program_is_refused() -> i32
+    let p: TestPackage = sshd_program()
+    var sys: KernelSystem = machine_with_sshd(false, @p)
+    var svcd: MockMachine = mock(SSHD_OFF)
+    assert undescribed(@&sys, @&svcd, Ask.Uninstall(string_from("remote"))).eq(
+        "service sshd stays and would have no /bin/sshd to run")
+    0
+
+# What the image's manifest names is not what the next boot runs.
+[[test]]
+fn test_a_machine_whose_own_sshd_runs_another_program_can_lose_the_package() -> i32
+    let p: TestPackage = sshd_program()
+    var sys: KernelSystem = machine_with_sshd(false, @p)
+    var svcd: MockMachine = mock("other; sshd exec = \"/bin/own\"")
+    svcd.overridden = "sshd"
+    let ask: Ask = Ask.Uninstall(string_from("remote"))
+    assert describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW).is_ok(), "it starts"
+    0
+
+# The image's sshd, its manifest and its program, comes back.
+[[test]]
+fn test_a_package_that_replaced_sshd_can_be_uninstalled() -> i32
+    var p: TestPackage = package_new("remote", 1)
+    p.add("/bin/sshd", "new sshd", FileMode.Exec)
+    p.add("/bin/sshd2", "newer sshd", FileMode.Exec)
     p.add("/etc/services/sshd.toml",
-        "name = \"sshd\"\nexec = \"/bin/sshd\"\nlogins = true\n", FileMode.Data)
+        "name = \"sshd\"\nexec = \"/bin/sshd2\"\nlogins = true\n", FileMode.Data)
+    p.sign()
+    var sys: KernelSystem = machine_with_sshd(true, @p)
+    var svcd: MockMachine = mock("other; sshd exec = \"/bin/sshd2\"\nlogins = true")
+    let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("remote")))
+    assert not asked.facts.as_view().contains("sshd runs until"), "it stays a service"
+    assert apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW).is_ok()
+    var next: KernelSystem = confirmed(@&sys)
+    assert next.text_at("/bin/sshd").eq("the image's"), "its program"
+    assert next.text_at("/etc/services/sshd.toml").eq(IMAGE_SSHD), "under its own manifest"
+    0
+
+# This image has no sshd of its own, and authd is still there to log in by.
+[[test]]
+fn test_an_added_sshd_can_be_uninstalled_whole() -> i32
+    var p: TestPackage = package_new("remote", 1)
+    p.add("/bin/sshd", "new sshd", FileMode.Exec)
+    p.add("/etc/services/sshd.toml", IMAGE_SSHD, FileMode.Data)
     p.sign()
     var sys: KernelSystem = machine_with(@p)
-    var svcd: MockMachine = mock("other")
+    var svcd: MockMachine = mock(SSHD_OFF)
     let asked: Described = described(@&sys, @&svcd, Ask.Uninstall(string_from("remote")))
-    assert asked.facts.as_view().contains("remove remote 1.0, release 1: 2 file(s)")
+    assert asked.facts.as_view().contains("files that go: /bin/sshd /etc/services/sshd.toml")
     0
 
 [[test]]

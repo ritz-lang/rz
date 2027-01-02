@@ -2,11 +2,11 @@
 # (docs/SUPERVISOR.md section 10).
 #
 # uninstall_package clones the system, removes from the clone each file the
-# installed record gives the package, and writes the record without them. As
-# with an install, what runs is never written, a failure leaves no clone, and
-# booting the clone is the caller's act. A package that replaced a file of
-# the image takes that path with it: only a rollback brings back what was
-# there before.
+# package added, puts back each file of the system's own it replaced, and
+# writes the record without them. As with an install, what runs is never
+# written, a failure leaves no clone, and booting the clone is the caller's
+# act. A package whose record does not say what it replaced is refused: a
+# program of the image's might go with it, and nothing bring it back.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec }
@@ -15,9 +15,9 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import pkg_index { FileMode }
-import pkg_install { SystemTree }
+import pkg_install { SystemTree, kept_path }
 import pkg_installed {
-    INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES, Uninstalled,
+    ForgetError, INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES, Uninstalled,
 }
 import svc_trust { TrustError, installed_in }
 
@@ -25,9 +25,12 @@ import svc_trust { TrustError, installed_in }
 pub enum UninstallError
     Record(TrustError)                  # the running system's record could not be read
     NotInstalled(String)                # the name the record has no files for
+    Untold(String)                      # the name of a package that may have replaced
+                                        # files of the system's own
     NextRecord(InstalledError)          # the record without it can't be written
     Clone(Errno)                        # the system could not be cloned
     Remove(String, Errno)               # the path that stays in the clone
+    PutBack(String, Errno)              # the path whose own file did not come back
     Write(Errno)                        # the clone's record was not written
 
 impl UninstallError
@@ -38,9 +41,13 @@ impl UninstallError
             Record(e) => format_into(@&out, "{e.describe().as_view()}")
             NotInstalled(name) =>
                 format_into(@&out, "no package {name.as_view()} is recorded as installed")
+            Untold(name) =>
+                format_into(@&out, "the record does not say which of the system's own files ")
+                format_into(@&out, "{name.as_view()} replaced")
             NextRecord(e) => format_into(@&out, "{e.describe().as_view()}")
             Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
             Remove(p, e) => format_into(@&out, "{p.as_view()} was not removed ({e.name()})")
+            PutBack(p, e) => format_into(@&out, "{p.as_view()} was not put back ({e.name()})")
             Write(e) => format_into(@&out, "{INSTALLED_PATH} was not written ({e.name()})")
         out
 
@@ -55,12 +62,15 @@ pub fn removal_of<S: SystemTree>(sys: @&S, name: StrView) -> Result<Removal, Uni
         Ok(found) => found
         Err(e) => return Err(UninstallError.Record(e))
     match record.forget_files(name)
-        Some(gone) => Ok(Removal { gone: gone, record: record })
-        None => Err(UninstallError.NotInstalled(string_from(name)))
+        Ok(gone) => Ok(Removal { gone: gone, record: record })
+        Err(why) =>
+            match why
+                NotInstalled => Err(UninstallError.NotInstalled(string_from(name)))
+                Untold => Err(UninstallError.Untold(string_from(name)))
 
 # Uninstall the package `name` in a new clone of `sys`, named
-# `<name>-<sequence>-removed`: what was removed. The clone is left staged, not
-# confirmed. On Err there is no clone, and nothing changed.
+# `<name>-<sequence>-removed`: what was removed and put back. The clone is
+# left staged, not confirmed. On Err there is no clone, and nothing changed.
 pub fn uninstall_package<S: SystemTree>(
     sys: @&S, name: StrView,
 ) -> Result<Uninstalled, UninstallError>
@@ -73,7 +83,7 @@ pub fn uninstall_package<S: SystemTree>(
     match sys.stage(clone.as_view())
         Ok(_) => pass
         Err(e) => return Err(UninstallError.Clone(e))
-    match empty_clone<S>(sys, @removal.gone.files, next.as_view())
+    match change_clone<S>(sys, @removal.gone, next.as_view())
         Ok(_) => Ok(removal.gone)
         Err(why) =>
             # A clone that stays is never booted: nobody confirms it, and the
@@ -81,11 +91,18 @@ pub fn uninstall_package<S: SystemTree>(
             let _ = sys.discard()
             Err(why)
 
-# Remove `files` from the staged clone, then write its record. A file that is
-# already gone is no failure.
-fn empty_clone<S: SystemTree>(
-    sys: @&S, files: @Vec<String>, record: StrView,
+# Take `gone` out of the staged clone, then write its record.
+fn change_clone<S: SystemTree>(
+    sys: @&S, gone: @Uninstalled, record: StrView,
 ) -> Result<(), UninstallError>
+    remove_files<S>(sys, @gone.removed)?
+    put_back<S>(sys, @gone.restored)?
+    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
+        Ok(_) => Ok(())
+        Err(e) => Err(UninstallError.Write(e))
+
+# A file that is already gone is no failure.
+fn remove_files<S: SystemTree>(sys: @&S, files: @Vec<String>) -> Result<(), UninstallError>
     for i in 0..files.len()
         match sys.remove(files[i].as_view())
             Ok(_) => pass
@@ -93,6 +110,12 @@ fn empty_clone<S: SystemTree>(
                 match e
                     NoEnt => pass
                     _ => return Err(UninstallError.Remove(files[i].clone(), e))
-    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
-        Ok(_) => Ok(())
-        Err(e) => Err(UninstallError.Write(e))
+    Ok(())
+
+fn put_back<S: SystemTree>(sys: @&S, files: @Vec<String>) -> Result<(), UninstallError>
+    for i in 0..files.len()
+        let path: StrView = files[i].as_view()
+        match sys.rename(kept_path(path).as_view(), path)
+            Ok(_) => pass
+            Err(e) => return Err(UninstallError.PutBack(files[i].clone(), e))
+    Ok(())

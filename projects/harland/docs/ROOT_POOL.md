@@ -70,6 +70,10 @@ developer image, below, boots the root pool.
 - `/share`: data (fonts, zoneinfo, wallpapers, the ritzlib sources).
 - `/src`: the source layer.
 - `/test`: test fixtures, in the test image's root pool only.
+- `/replaced`: in an updated system, the image's files that packages
+  replaced, for an uninstall to put back
+  ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.4). No running
+  system shows it at `/`.
 
 What was `/usr/share` is in `/share`, in every image, and the release is in
 `/etc/os-release` alone. The kernel routes no `/usr` and a login's view has
