@@ -409,6 +409,10 @@ rules, the first two the kernel's:
    two polling sides a round trip is 0.27 µs; between two parked ones it is
    1.4 to 10 µs here, and 35 µs or more once the CPU has halted [m, 1.3]. So a burst
    of file calls, which is what a build is, pays the wake once.
+   `goliathd` wakes the clients that sleep on the round's answers first, and
+   does not poll after a round that answered nothing, while a request waits
+   for the disk, or for the 64 answering rounds after it answered a client on
+   its own CPU, which its poll would keep off it (`goliathd/src/polling.ritz`).
 
 Rule 2 is not the first of its kind. The desktop's work on the same
 scheduler (#7037) gives it a batch class, a kick when an interactive
@@ -600,6 +604,9 @@ tried again.
 - **Waiting is `StoreRingWait`, not `ShmWait`.** The process holds no handle on
   its exchange, so it cannot pass it on, and a sleeper wakes for a service's
   exit as a proxied call does.
+- **A poll only helps across CPUs.** A client whose home is the service's CPU
+  says so in its park word, and the service then does not poll for anyone for
+  the next 64 rounds it answers in (`goliathd/src/polling.ritz`).
 
 The fd table stays in the kernel. An fd on a pool file holds the service's
 handle id; `Spawn` copies it to a child and tells the service, and a process's
