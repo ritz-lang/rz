@@ -466,6 +466,7 @@ struct Task
     ra_fill: Option<RaFill> # its read-ahead fill, while that host read is out
     xfsz: SignalOwed        # SIGXFSZ the call has earned, sent when it ends
     file_wait: FileWait     # the host file's call it has under way
+    lock_wait: RecordLock   # what its F_SETLKW under way waits for
     fault: FaultRead        # the page fault that call reads for
     net_since: i64          # when a Wait over the mapped exchange began, in ms
     net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
@@ -7420,9 +7421,44 @@ fn record_lock(slot: i64, cmd: u64, va: u64, owner: i64) -> i64
                 RecError.NoLocks => ENOLCK
                 RecError.Again =>
                     if cmd == F_SETLKW
-                        g_yield = true
-                        return 0
+                        return wait_for_lock(RecordLock {
+                            file: file, owner: owner, start: span.0, end: span.1, kind: want,
+                        })
                     EAGAIN
+
+# The task waits for the record lock `asked`. EDEADLK when a process whose
+# lock is in the way is waiting, itself or through others, for the caller's.
+fn wait_for_lock(asked: RecordLock) -> i64
+    if asked.owner >= 0 and would_deadlock(@asked)
+        return EDEADLK
+    g_tasks[g_cur].lock_wait = asked
+    g_yield = true
+    0
+
+# Processes followed from one to the next before a wait is taken to be no
+# deadlock: Linux's limit.
+const DEADLOCK_STEPS: i64 = 10
+
+fn would_deadlock(asked: @RecordLock) -> bool
+    var wait: RecordLock = *asked
+    for _ in 0..DEADLOCK_STEPS
+        let holder: i64 = match g_reclocks.in_way_of(@wait)
+            Some(held) => held.owner
+            None => return false
+        if holder == asked.owner
+            return true
+        wait = match lock_wait_of(holder)
+            Some(next) => next
+            None => return false
+    false
+
+# The record lock a task of process `owner` waits for, if any does.
+fn lock_wait_of(owner: i64) -> Option<RecordLock>
+    for slot in 0..g_task_top
+        let task: @Task = @g_tasks[slot]
+        if task.retry and task.regs.rax == LINUX_FCNTL and task.lock_wait.owner == owner
+            return Some(task.lock_wait)
+    None
 
 # F_GETLK's answer: the lock in the way, or F_UNLCK with the rest of the
 # caller's struct unchanged.

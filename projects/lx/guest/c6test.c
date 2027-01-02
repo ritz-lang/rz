@@ -2874,6 +2874,99 @@ static void test_lock_identity(void) {
     check("a lock names the file, not the name it was opened by", wrong == 0, wrong);
 }
 
+#define RANGES_FILE "/tmp/c6-ranges"
+#define F_SETLKW_ 7
+#define EDEADLK 35
+
+static i64 set_range(i64 fd, int cmd, int type, i64 start, i64 len) {
+    struct flock64 l = {(short)type, 0, start, len, 0};
+    return sys3(SYS_fcntl, fd, cmd, &l);
+}
+
+/* The lock in the way of a write lock on [start, start + len), as
+   type * 10000 + first byte * 100 + length. */
+static i64 in_the_way(i64 fd, i64 start, i64 len) {
+    struct flock64 l = {1, 0, start, len, 0};
+    i64 r = sys3(SYS_fcntl, fd, F_GETLK_, &l);
+    return r < 0 ? r : l.type * 10000 + l.start * 100 + l.len;
+}
+
+static int ranges_seen(i64 fd) {
+    i64 want[] = {10005, 1005, 11510, 2510};
+    i64 got[4];
+    got[0] = in_the_way(fd, 0, 60);
+    got[1] = in_the_way(fd, 10, 60);
+    got[2] = in_the_way(fd, 15, 60);
+    got[3] = in_the_way(fd, 25, 60);
+    return first_wrong("split locks", got, want, 4);
+}
+
+/* A process with locks on [0,5) and [15,25) to write, [10,15) and [25,35) to
+   read, taken out of order and split from one another: F_GETLK names the
+   first in the way by its first byte. */
+static void test_lock_ranges(void) {
+    i64 fd = sys3(SYS_open, RANGES_FILE, 01102, 0644);
+    set_range(fd, F_SETLK_, 0, 10, 25);
+    set_range(fd, F_SETLK_, 1, 15, 10);
+    set_range(fd, F_SETLK_, 1, 0, 5);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, ranges_seen(fd));
+    }
+    int status = status_of(child);
+    check("F_GETLK names the first lock in the way", status == 0, status);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, RANGES_FILE);
+}
+
+/* A child that holds byte `own`, then waits for byte `next`. It says it has
+   the first on `ready` and exits with 0 once it has the second. */
+static i64 chain_child(i64 fd, i64 own, i64 next, i64 ready) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 r = set_range(fd, F_SETLK_, 1, own, 1);
+        sys3(SYS_write, ready, "r", 1);
+        if (r == 0) {
+            r = set_range(fd, F_SETLKW_, 1, next, 1);
+        }
+        sys1(SYS_exit, r == 0 ? 0 : 1);
+    }
+    return child;
+}
+
+/* Byte 0 is this process's, and child i holds byte i and waits for the one
+   before it. */
+static void test_lock_deadlock(void) {
+    i64 fd = sys3(SYS_open, RANGES_FILE, 01102, 0644);
+    int ready[2] = {-1, -1};
+    char c;
+    sys1(SYS_pipe, ready);
+    set_range(fd, F_SETLK_, 1, 0, 1);
+    i64 first = chain_child(fd, 1, 0, ready[1]);
+    sys3(SYS_read, ready[0], &c, 1);
+    i64 second = chain_child(fd, 2, 1, ready[1]);
+    sys3(SYS_read, ready[0], &c, 1);
+    sleep_ms(100);
+    i64 r = set_range(fd, F_SETLKW_, 1, 1, 1);
+    check("F_SETLKW of two processes' locks is EDEADLK", r == -EDEADLK, r);
+    r = set_range(fd, F_SETLKW_, 1, 2, 1);
+    check("and so it is through a third", r == -EDEADLK, r);
+    r = set_range(fd, F_SETLK_, 1, 2, 1);
+    check("F_SETLK there is EAGAIN", r == -EAGAIN, r);
+    r = set_range(fd, F_SETLKW_, 1, 3, 1);
+    check("a free byte is no deadlock", r == 0, r);
+    set_range(fd, F_SETLK_, 2, 0, 0);
+    int one = status_of(first);
+    int two = status_of(second);
+    check("each waiter has its lock once the one before lets go", one == 0 && two == 0, one | two);
+    r = set_range(fd, F_SETLKW_, 1, 0, 10);
+    check("and the last process all of them", r == 0, r);
+    sys1(SYS_close, ready[0]);
+    sys1(SYS_close, ready[1]);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, RANGES_FILE);
+}
+
 /* A file no format takes is ENOEXEC, an empty one included; execve
    returns, so nothing is replaced. */
 static void test_exec_no_format(void) {
@@ -13317,6 +13410,8 @@ int main(void) {
     test_flock_open_files();
     test_flock_waits();
     test_lock_identity();
+    test_lock_ranges();
+    test_lock_deadlock();
     test_exec_no_format();
     test_leases();
     test_fallocate_keep_size();
@@ -13487,6 +13582,11 @@ void start_c(u64 *sp) {
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "moved-dir")) {
         test_moved_dir();
         sys1(SYS_exit, tally("moved-dir "));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "locks")) {
+        test_lock_ranges();
+        test_lock_deadlock();
+        sys1(SYS_exit, tally("locks "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "inotify")) {
         test_notify();
