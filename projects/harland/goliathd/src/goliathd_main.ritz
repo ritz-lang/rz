@@ -2,6 +2,7 @@
 # kernel's proxy (docs/STORAGE_SERVICE.md sections 3.1 and 5).
 #
 #     goliathd [--format] MOUNT
+#     goliathd --adopt MOUNT
 #
 # It takes the disk `service-disk=` leaves for a service (a CAP_TYPE_DEVICE
 # capability svcd gives it), serves the name `storage`, and asks the kernel
@@ -29,33 +30,40 @@
 # handover snapshot in the name's kept memory and freezes the name. Then it
 # touches nothing until the next server has adopted the name, when it ends,
 # or until nobody has in THAW_AFTER_MS or svcd sends Thaw, when it serves on.
+#
+# With --adopt it is that next server: it stands by for the name, says Ready,
+# and adopts the name once it is frozen. It opens the pool as the snapshot
+# says it was left, writing nothing, then activates the name and serves.
 
 import ritzlib.cap { CAP_TYPE_DEVICE, CapHandle, seed_of_type, sysfs_register }
 import ritzlib.driver { device_assign, drv_notify_wait }
-import ritzlib.endian { endian_write_u64_le }
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.device { DeviceClass, DeviceScope }
-import ritzlib.harland.abi { KeptKind }
+import ritzlib.harland.abi { AdoptedExchange, KeptKind }
 import ritzlib.instant { Instant }
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
-import ritzlib.service { service_freeze, service_keep, service_mount, service_serve, service_thaw }
+import ritzlib.service {
+    Adopted, AdoptedDevices, Seat, service_activate, service_adopt, service_freeze, service_keep,
+    service_mount, service_serve, service_standby, service_thaw,
+}
 import ritzlib.shm { shm_map_handle, shm_notify }
 import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
 import ritzlib.span { Span, span_from_ptr, span_of_bytes }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control {
-    Asked, CONTROL_FLAG, ControlOp, ControlRefusal, EXIT_DEVICE_UNFIT, SCHEMA_BYTES, Supervised,
+    ADOPT_FLAG, Asked, CONTROL_FLAG, ControlOp, ControlRefusal, EXIT_DEVICE_UNFIT, SCHEMA_BYTES, Supervised,
     supervised,
 }
 import ritzlib.time { duration_ms, now_unix_ns, sleep }
 import blockdrv.arena { ARENA_RUNS_DEFAULT }
-import blockdrv.blk_bringup { blk_up }
+import blockdrv.blk_bringup { blk_adopt, blk_up }
 import blockdrv.blk_labels { BlkIo, BlkLabels, BlkTally }
 import blockdrv.blk_pci { PciDisk, PciDiskError }
-import blockdrv.blk_snapshot { blk_frozen_write }
+import blockdrv.blk_snapshot { blk_frozen_of, blk_frozen_write }
 import blockdrv.disk { Disk }
 import blockdrv.frozen { BlkFrozen }
 import blockdrv.takeover { UpError }
@@ -69,12 +77,16 @@ import sys_abi.serve { SysAnswer, sys_reply, sys_reply_region, sys_request }
 import sys_abi.sys { SYS_E_INVAL }
 import storage_abi.exchange { AuthPage, SpaceRecord, STORE_AUTH_OFF, STORE_GRANT_OFF }
 import storage_abi.ring { store_region }
+import goliath.adopt { Adopter }
 import goliathd.attended { Attendant, Attended }
+import goliathd.exchange_record { HeldExchange }
 import goliathd.bringup { Format, PoolUpError, pool_up }
 import goliathd.grants { GrantPage, Grants }
 import goliathd.pool { Pool, PoolStats, Clocks }
 import goliathd.server { Round, Server, wait_ms }
-import goliathd.swap { LeaveError, leave, prepare, stay, swap_schema }
+import goliathd.swap {
+    LeaveError, Succession, leave, prepare, stay, succeed, swap_schema, take_over,
+}
 import goliathd.sys_storage { PoolState, Snapshot, SYS_STORAGE_PREFIX, sys_answer }
 
 const STORAGE_NAME: StrView = "storage"
@@ -85,6 +97,7 @@ const EXIT_FAIL: i32 = 1
 # How often it looks up while it opens the pool.
 const LOOK_NS: i64 = 5_000_000
 const NS_PER_MS: i64 = 1_000_000
+const NS_PER_US: i64 = 1_000
 
 # The name's kept record: the snapshot's length, then the snapshot. 1 MiB
 # holds the exchanges of 64 clients and some 30,000 open files.
@@ -94,6 +107,11 @@ const RECORD_LEN_BYTES: i64 = 8
 const THAW_AFTER_MS: i64 = 5000
 # The longest a frozen server sleeps before it looks at its control page.
 const FROZEN_LOOK_MS: u64 = 5
+# How long the next server sleeps between two tries to adopt the name.
+const ADOPT_POLL_MS: i64 = 1
+# The most clients a name is adopted with: what one wait can list.
+const CLIENTS_MAX: i64 = WAIT_SOURCE_CAP as i64
+const NO_EXCHANGE: AdoptedExchange = AdoptedExchange { handle: 0, pid: 0, _pad: 0 }
 # The snapshot's producer build: a reader keys on its tags, not on this.
 const SNAPSHOT_BUILD: u64 = 0
 
@@ -111,6 +129,7 @@ enum MainError
     Mount(Errno)
     Sysfs(Errno)
     Wait(Errno)
+    Adopt(StrView)                   # the name was not taken over: which step would not go
     Replaced                         # the next server has the name: nothing is left to do
     Unthawed                         # nobody took over, and the pool would not go on
 
@@ -135,6 +154,7 @@ fn report(e: MainError)
         Mount(errno) => print("[goliathd] FAIL: ServiceMount: {errno.name()}\n")
         Sysfs(errno) => print("[goliathd] FAIL: SysfsRegister: {errno.name()}\n")
         Wait(errno) => print("[goliathd] FAIL: the wait: {errno.name()}\n")
+        Adopt(step) => print("[goliathd] FAIL: the adoption: {step}\n")
         Replaced => print("[goliathd] replaced: the next server has the name\n")
         Unthawed => print("[goliathd] FAIL: the pool would not go on after a thaw\n")
 
@@ -145,24 +165,28 @@ fn clock_ns() -> i64
 struct CommandLine
     mount: StrView
     format: bool
+    adopt: bool
 
 # svcd adds `--control SEED`, which ritzlib.svc_control reads.
 fn asked_of(args: Span<StrView>) -> Result<CommandLine, MainError>
     var mount: Option<StrView> = None
     var format: bool = false
+    var adopt: bool = false
     var i: i64 = 1
     while i < args.len
         if args[i].eq(CONTROL_FLAG)
             i += 1
         else if args[i].eq(FORMAT_FLAG)
             format = true
+        else if args[i].eq(ADOPT_FLAG)
+            adopt = true
         else if mount.is_none()
             mount = Some(args[i])
         else
             return Err(MainError.Usage)
         i += 1
     match mount
-        Some(path) => Ok(CommandLine { mount: path, format: format })
+        Some(path) => Ok(CommandLine { mount: path, format: format, adopt: adopt })
         None => Err(MainError.Usage)
 
 # The disk, up, and its interrupt's handle.
@@ -171,19 +195,24 @@ struct OpenedDisk
     irq: u64
 
 fn open_disk() -> Result<OpenedDisk, MainError>
+    let boot: DriverBoot = disk_boot()?
+    match blk_up<PciDisk>(registers(@boot)?, ARENA_RUNS_DEFAULT)
+        Ok(d) => Ok(OpenedDisk { disk: d, irq: boot.irq })
+        Err(why) => Err(MainError.Up(why))
+
+# The service's disk, assigned to this process.
+fn disk_boot() -> Result<DriverBoot, MainError>
     let device: CapHandle = match seed_of_type(CAP_TYPE_DEVICE)
         Some(h) => h
         None => return Err(MainError.NoDevice)
-    let at: u64 = match device_assign(@device, DeviceScope.Class(DeviceClass.Block))
-        Ok(va) => va
-        Err(e) => return Err(MainError.Assign(e))
-    let boot: DriverBoot = *driver_boot_at(at)
-    let hw: PciDisk = match PciDisk.map(@boot)
-        Ok(mapped) => mapped
-        Err(why) => return Err(MainError.Map(why))
-    match blk_up<PciDisk>(hw, ARENA_RUNS_DEFAULT)
-        Ok(d) => Ok(OpenedDisk { disk: d, irq: boot.irq })
-        Err(why) => Err(MainError.Up(why))
+    match device_assign(@device, DeviceScope.Class(DeviceClass.Block))
+        Ok(va) => Ok(*driver_boot_at(va))
+        Err(e) => Err(MainError.Assign(e))
+
+fn registers(boot: @DriverBoot) -> Result<PciDisk, MainError>
+    match PciDisk.map(boot)
+        Ok(mapped) => Ok(mapped)
+        Err(why) => Err(MainError.Map(why))
 
 fn format_of(asked: @CommandLine) -> Result<Format, MainError>
     if not asked.format
@@ -560,6 +589,8 @@ fn run(args: Span<StrView>) -> Result<(), MainError>
     let asked: CommandLine = asked_of(args)?
     let format: Format = format_of(@asked)?
     let svcd: Option<Supervised> = supervised(args)
+    if asked.adopt
+        return run_successor(asked.mount, svcd)
     var opened: OpenedDisk = open_disk()?
     let irq: u64 = opened.irq
     opened.disk.activate()
@@ -570,7 +601,7 @@ fn run(args: Span<StrView>) -> Result<(), MainError>
     print("[goliathd] serving {asked.mount}\n")
     # Changes are stamped with the kernel's real-time clock, as the kernel's
     # own pool stamps them.
-    let clocks = Clocks { since_boot: clock_ns, wall: now_unix_ns }
+    let clocks: Clocks = pool_clocks()
     let waiting: Looper = Looper.new(irq, asked.mount, svcd)
     let disk: PoolDisk = Attended.new(BlkLabels.new(opened.disk), waiting)
     let started: i64 = clock_ns()
@@ -584,6 +615,122 @@ fn run(args: Span<StrView>) -> Result<(), MainError>
         None => unreachable("the pool opened on an attended disk")
     looper.attach_early(@&server)
     looper.run(@&server)
+
+fn pool_clocks() -> Clocks
+    Clocks { since_boot: clock_ns, wall: now_unix_ns }
+
+# What the kernel moved to this process with the name.
+struct Inheritance
+    exchanges: [CLIENTS_MAX]AdoptedExchange
+    count: i64
+    devices: AdoptedDevices
+
+# The next server: wait for the name, take it over, and serve.
+fn run_successor(mount: StrView, svcd: Option<Supervised>) -> Result<(), MainError>
+    match service_standby(STORAGE_NAME)
+        Ok(seat) =>
+            match seat
+                Standby(_) => pass
+                Active(_) => return Err(MainError.Adopt("no server holds the name"))
+        Err(e) => return Err(MainError.Serve(e))
+    match @svcd
+        Some(page) => page.say_ready()
+        None => pass
+    let left: Inheritance = adopt_name(@svcd)?
+    let started: i64 = clock_ns()
+    let room: [u8] = match kept_record()
+        Ok(mapped) => mapped
+        Err(_) => return Err(MainError.Adopt("the record would not map"))
+    let len: u64 = endian_read_u64_le(room, 0)
+    if len > (room.len - RECORD_LEN_BYTES) as u64
+        return Err(MainError.Adopt("the record is longer than its memory"))
+    let snap: [u8] = room[RECORD_LEN_BYTES..RECORD_LEN_BYTES + len as i64]
+    var opened: OpenedDisk = inherited_disk(left.devices, snap)?
+    let irq: u64 = opened.irq
+    # A server that died before this one may have sealed under the entries
+    # the record names.
+    let adopter: Adopter = match left.devices
+        Moved => Adopter.First
+        Reset => Adopter.Later(fresh_salt)
+    let disk: PoolDisk = Attended.new(
+        BlkLabels.new(opened.disk), Looper.new(irq, mount, svcd),
+    )
+    let found = succeed<PoolDisk>(disk, snap, mount, pool_clocks(), adopter)
+    var next: Succession<PoolDisk> = match found
+        Ok(taken) => taken
+        Err(_) => return Err(MainError.Adopt("the pool is not as the record says"))
+    var server: Server<PoolDisk> = Server.new(next.pool)
+    var looper: Looper = match server.pool().disk().relieve()
+        Some(l) => l
+        None => unreachable("the pool opened on an attended disk")
+    for i in 0..left.count
+        inherit(@&server, left.exchanges[i], @&next.exchanges)
+    match service_activate(STORAGE_NAME)
+        Ok(_) => pass
+        Err(_) => return Err(MainError.Adopt("the name would not activate"))
+    server.pool().disk().device().disk().activate()
+    if take_over(@&server).is_err()
+        return Err(MainError.Adopt("the pool would not take changes"))
+    # These clients left while nobody served.
+    while next.exchanges.len() > 0
+        var gone: HeldExchange = next.exchanges.pop()
+        server.pool().release(gone.handles.drain())
+    print("[goliathd] took over {mount} in {(clock_ns() - started) / NS_PER_US} us\n")
+    looper.attach_early(@&server)
+    looper.run(@&server)
+
+# Adopt the name as soon as its server has frozen it, answering svcd's pings
+# until then.
+fn adopt_name(svcd: @Option<Supervised>) -> Result<Inheritance, MainError>
+    var room: [CLIENTS_MAX]AdoptedExchange = [NO_EXCHANGE; CLIENTS_MAX]
+    loop
+        match service_adopt(STORAGE_NAME, @room)
+            Ok(got) =>
+                return Ok(Inheritance {
+                    exchanges: room, count: got.exchanges, devices: got.devices,
+                })
+            Err(e) =>
+                if e.code() != Errno.Again.code()
+                    return Err(MainError.Serve(e))
+        match svcd
+            Some(page) => page.answer(0)
+            None => pass
+        sleep(duration_ms(ADOPT_POLL_MS))
+
+# The name's disk: its queue going on where the last server froze it, or
+# brought up anew when that server died since.
+fn inherited_disk(devices: AdoptedDevices, snap: [u8]) -> Result<OpenedDisk, MainError>
+    match devices
+        Reset => open_disk()
+        Moved =>
+            let frozen: BlkFrozen = match blk_frozen_of(snap)
+                Ok(f) => f
+                Err(_) => return Err(MainError.Adopt("the record holds no frozen disk"))
+            let boot: DriverBoot = disk_boot()?
+            match blk_adopt<PciDisk>(registers(@boot)?, @frozen)
+                Ok(d) => Ok(OpenedDisk { disk: d, irq: boot.irq })
+                Err(why) => Err(MainError.Adopt(why.name()))
+
+# Serve the exchange `from` as the record left it: the first in `held` of
+# its process, which is taken out. One the record does not have came after
+# the last server froze.
+fn inherit(
+    server: @&Server<PoolDisk>, from: AdoptedExchange, held: @&Vec<HeldExchange>,
+)
+    for i in 0..held.len()
+        if held[i].client == from.pid
+            resume_exchange(server, from.handle, held.remove(i))
+            return
+    attach(server, from.handle, from.pid)
+
+fn resume_exchange(server: @&Server<PoolDisk>, handle: u64, held: HeldExchange)
+    match shm_map_handle(handle)
+        Ok(va) =>
+            let auth: *AuthPage = (va + STORE_AUTH_OFF) as *AuthPage
+            let grants: Grants = Grants.at((va + STORE_GRANT_OFF) as *GrantPage)
+            if not server.resume(handle, held, store_region(va), auth, grants)
+                revoke(handle)
+        Err(_) => revoke(handle)
 
 # Serve the name, the /sys prefix and the paths: from here on each call on a
 # path at or below `mount` is a request to this process.
