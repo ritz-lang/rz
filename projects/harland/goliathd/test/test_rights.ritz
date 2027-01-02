@@ -1,0 +1,280 @@
+# The right each request needs, one row a StoreKind, and that the pool
+# refuses it without: a client may write its requests itself, so what the
+# kernel asks of the same call is asked here too.
+
+import ritzlib.errno { Errno }
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import storage_abi.exchange {
+    AuthCap, STORE_OPEN_CREATE, STORE_OPEN_WRITE, STORE_RIGHT_READ, STORE_RIGHT_WRITE, STORE_RIGHT_CREATE,
+    STORE_RIGHT_DELETE, STORE_RIGHT_LIST,
+}
+import storage_abi.request { ReqArgs, StoreKind, NO_ARGS }
+import goliathd.pool { Pool, Reply }
+import test.support.ram_disk { RamDisk }
+import test.support.served { served_pool }
+import test.support.session { ALL_RIGHTS, Session, auth_cap, session }
+
+const READ: u32 = STORE_RIGHT_READ
+const WRITE: u32 = STORE_RIGHT_WRITE
+const CREATE: u32 = STORE_RIGHT_CREATE
+const DELETE: u32 = STORE_RIGHT_DELETE
+const LIST: u32 = STORE_RIGHT_LIST
+
+# The handle a request names.
+enum Names
+    NoHandle
+    OpenFile
+    OpenDirectory
+
+# One request that succeeds on the tree `furnished` makes, and its rights, as
+# the kernel's handler of the same call asks for them: every one of `all`,
+# and one of `any` when that is not 0.
+struct Row
+    kind: StoreKind
+    path: StrView
+    path2: StrView
+    names: Names
+    data: i64
+    all: u32
+    any: u32
+
+const ROWS: [24]Row = [
+    Row {
+        kind: StoreKind.Stat, path: "/store/f", path2: "", names: Names.NoHandle, data: 40,
+        all: READ, any: 0,
+    },
+    Row {
+        kind: StoreKind.Open, path: "/store/f", path2: "", names: Names.NoHandle, data: 0,
+        all: READ | WRITE | CREATE, any: 0,
+    },
+    Row {
+        kind: StoreKind.OpenDir, path: "/store/d", path2: "", names: Names.NoHandle, data: 0,
+        all: 0, any: READ | LIST,
+    },
+    Row {
+        kind: StoreKind.Close, path: "", path2: "", names: Names.OpenFile, data: 0,
+        all: 0, any: 0,
+    },
+    Row {
+        kind: StoreKind.Read, path: "", path2: "", names: Names.OpenFile, data: 1,
+        all: READ, any: 0,
+    },
+    Row {
+        kind: StoreKind.Write, path: "", path2: "", names: Names.OpenFile, data: 1,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Truncate, path: "", path2: "", names: Names.OpenFile, data: 0,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.StatHandle, path: "", path2: "", names: Names.OpenFile, data: 40,
+        all: 0, any: READ | WRITE,
+    },
+    Row {
+        kind: StoreKind.Entries, path: "", path2: "", names: Names.OpenDirectory, data: 304,
+        all: LIST, any: 0,
+    },
+    Row {
+        kind: StoreKind.Fsync, path: "", path2: "", names: Names.OpenFile, data: 0,
+        all: 0, any: READ | WRITE,
+    },
+    Row {
+        kind: StoreKind.Mkdir, path: "/store/new", path2: "", names: Names.NoHandle, data: 0,
+        all: CREATE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Remove, path: "/store/f", path2: "", names: Names.NoHandle, data: 0,
+        all: DELETE, any: 0,
+    },
+    Row {
+        kind: StoreKind.RemoveDir, path: "/store/d", path2: "", names: Names.NoHandle, data: 0,
+        all: DELETE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Rename, path: "/store/f", path2: "/store/g", names: Names.NoHandle, data: 0,
+        all: DELETE | CREATE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Link, path: "/store/f", path2: "/store/g", names: Names.NoHandle, data: 0,
+        all: WRITE | CREATE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Symlink, path: "/store/new", path2: "f", names: Names.NoHandle, data: 0,
+        all: CREATE, any: 0,
+    },
+    Row {
+        kind: StoreKind.ReadLink, path: "/store/l", path2: "", names: Names.NoHandle, data: 8,
+        all: READ, any: 0,
+    },
+    Row {
+        kind: StoreKind.Chmod, path: "/store/f", path2: "", names: Names.NoHandle, data: 0,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.ChmodHandle, path: "", path2: "", names: Names.OpenFile, data: 0,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.SetModified, path: "/store/f", path2: "", names: Names.NoHandle, data: 0,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Space, path: "", path2: "", names: Names.NoHandle, data: 24,
+        all: READ, any: 0,
+    },
+    Row {
+        kind: StoreKind.ReadFile, path: "/store/f", path2: "", names: Names.NoHandle, data: 8,
+        all: READ, any: 0,
+    },
+    Row {
+        kind: StoreKind.Sync, path: "", path2: "", names: Names.NoHandle, data: 0,
+        all: WRITE, any: 0,
+    },
+    Row {
+        kind: StoreKind.Share, path: "", path2: "", names: Names.OpenFile, data: 0,
+        all: 0, any: 0,
+    },
+]
+
+# A client's open handles on `/store/f` and `/store/d`.
+struct Opened
+    file: u32
+    dir: u32
+
+[[test_helper]]
+fn handle_from(s: @&Session, pool: @&Pool<RamDisk>, kind: StoreKind, flags: u16, path: StrView) -> u32
+    var args: ReqArgs = NO_ARGS
+    args.flags = flags
+    match s.ask(pool, kind, args, path)
+        Ok(r) => r.value as u32
+        Err(_) =>
+            assert false, "it opens"
+            0
+
+# `/store/f`, a file of one byte, `/store/d`, an empty directory, and
+# `/store/l`, a link, made by a client that may do anything; its handles.
+[[test_helper]]
+fn furnished(s: @&Session, pool: @&Pool<RamDisk>) -> Opened
+    let file: u32 = handle_from(s, pool, StoreKind.Open, STORE_OPEN_WRITE | STORE_OPEN_CREATE, "/store/f")
+    var at_file: ReqArgs = NO_ARGS
+    at_file.handle = file
+    assert s.ask_with(pool, StoreKind.Write, at_file, "", "", 1, "x".as_bytes()).is_ok()
+    assert s.ask(pool, StoreKind.Mkdir, NO_ARGS, "/store/d").is_ok()
+    let none: [0]u8 = []
+    assert s.ask_with(pool, StoreKind.Symlink, NO_ARGS, "/store/l", "f", 0, @none).is_ok()
+    Opened { file: file, dir: handle_from(s, pool, StoreKind.OpenDir, 0, "/store/d") }
+
+# What `row`'s request answers a client that opened its handles with every
+# right and has been left with `rights` since: over the pool, or, when
+# `is_elsewhere`, over some other part of the tree, which its page leaves off.
+fn answer_with(row: @Row, rights: u32, is_elsewhere: bool) -> Result<Reply, Errno>
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    let opened: Opened = furnished(@&s, @&pool)
+    let left: [1]AuthCap = [auth_cap("/store", rights)]
+    let all: [AuthCap] = @left
+    s.holds(if is_elsewhere then all[0..0] else all, rights)
+    var args: ReqArgs = NO_ARGS
+    match row.names
+        NoHandle => pass
+        OpenFile => args.handle = opened.file
+        OpenDirectory => args.handle = opened.dir
+    if row.kind == StoreKind.Open
+        args.flags = STORE_OPEN_WRITE | STORE_OPEN_CREATE
+    let none: [0]u8 = []
+    s.ask_with(@&pool, row.kind, args, row.path, row.path2, row.data, @none)
+
+fn is_refused(r: Result<Reply, Errno>) -> bool
+    match r
+        Ok(_) => false
+        Err(why) => why.code() == Errno.Perm.code()
+
+fn row_of(kind: StoreKind) -> Option<Row>
+    for i in 0..ROWS.len
+        if ROWS[i].kind == kind
+            return Some(ROWS[i])
+    None
+
+[[test]]
+fn test_rights_every_kind_of_request_has_a_row() -> i32
+    var kinds: i64 = 0
+    for n in 0..0x10000
+        match StoreKind.from(n as u16)
+            Some(kind) =>
+                kinds += 1
+                if row_of(kind).is_none()
+                    print("no row for StoreKind {n}\n")
+                assert row_of(kind).is_some(), "say here which right the new kind needs"
+            None => pass
+    assert kinds == ROWS.len, "one row each"
+    0
+
+[[test]]
+fn test_rights_a_request_with_just_its_rights_is_answered() -> i32
+    for i in 0..ROWS.len
+        let row: Row = ROWS[i]
+        # The server answers a Share; the pool alone never does.
+        if row.kind == StoreKind.Share
+            continue
+        for bit in 0..32
+            let one: u32 = 1u32 << bit as u32
+            if (row.any & one) != 0 or (row.any == 0 and bit == 0)
+                let rights: u32 = row.all | (row.any & one)
+                let r: Result<Reply, Errno> = answer_with(@row, rights, false)
+                if r.is_err()
+                    print("row {i} with rights {rights}\n")
+                assert r.is_ok(), "no stricter than the kernel"
+    0
+
+[[test]]
+fn test_rights_a_request_without_one_of_its_rights_is_refused() -> i32
+    for i in 0..ROWS.len
+        let row: Row = ROWS[i]
+        for bit in 0..32
+            let one: u32 = 1u32 << bit as u32
+            if (row.all & one) != 0
+                let refused: bool = is_refused(answer_with(@row, ALL_RIGHTS & ~one, false))
+                if not refused
+                    print("row {i} without right {one}\n")
+                assert refused, "a right it needs is missing"
+        if row.any != 0
+            assert is_refused(answer_with(@row, ALL_RIGHTS & ~row.any, false)), "it has none of the rights that will do"
+    0
+
+# The kernel asks of a call on an fd, and of a sync, only whether the process
+# has the right at all: the fd may come from a process that could open the
+# file. A path is judged by what reaches it.
+[[test]]
+fn test_rights_only_a_path_needs_them_where_it_is() -> i32
+    for i in 0..ROWS.len
+        let row: Row = ROWS[i]
+        let names_place: bool = row.path.len > 0 or row.kind == StoreKind.Space
+        let r: Result<Reply, Errno> = answer_with(@row, ALL_RIGHTS, true)
+        let refused: bool = is_refused(r)
+        if refused != names_place
+            print("row {i}\n")
+        assert refused == names_place, "a path outside, or its space, and nothing else is refused"
+    0
+
+# Each path of a rename or a link is judged by the capability that reaches it.
+[[test]]
+fn test_rights_each_of_two_paths_needs_its_own() -> i32
+    var pool: Pool<RamDisk> = served_pool()
+    var s: Session = session()
+    furnished(@&s, @&pool)
+    let both: [2]AuthCap = [auth_cap("/store/f", DELETE | WRITE), auth_cap("/store/d", CREATE)]
+    s.holds(@both, DELETE | WRITE | CREATE)
+    let none: [0]u8 = []
+    let outside: Result<Reply, Errno> =
+        s.ask_with(@&pool, StoreKind.Link, NO_ARGS, "/store/f", "/store/g", 0, @none)
+    assert is_refused(outside), "no right at the new name"
+    let kept: Result<Reply, Errno> =
+        s.ask_with(@&pool, StoreKind.Rename, NO_ARGS, "/store/d", "/store/d/x", 0, @none)
+    assert is_refused(kept), "nor at the old"
+    assert s.ask_with(@&pool, StoreKind.Link, NO_ARGS, "/store/f", "/store/d/g", 0, @none).is_ok()
+    assert s.ask_with(@&pool, StoreKind.Rename, NO_ARGS, "/store/f", "/store/d/h", 0, @none).is_ok()
+    0
