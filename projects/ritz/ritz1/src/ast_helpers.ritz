@@ -252,6 +252,12 @@ pub fn gated_decl_at(ctx: @&ParseCtx, i: i32) -> StrView
     ctx.gated_names.get(i as i64)
 
 pub fn item_dispatch_fn(p: @&Parser, fn_def: *FnDef)
+    if (p.ctx.attr_bits & ATTR_EXPORT_BIT) != 0
+        fn_def.exported = true
+        if fn_def.type_params != null
+            export_refused(p.ctx, fn_def, "generic fn", "each instance is its own symbol")
+        else if fn_def.is_async
+            export_refused(p.ctx, fn_def, "async fn", "only Ritz can drive its future")
     # A fn gated out never reaches the module, so main's
     # fn-conflict checks can't see two gated to one other target; note it.
     if p.skip_item and (p.ctx.attr_bits & ATTR_TARGET_ANY_MASK) != 0 and fn_def.body != null
@@ -365,6 +371,7 @@ pub fn item_dispatch_global(p: @&Parser, g: *GlobalVarDef)
     if p.skip_item and g != null
         gated_decl_log(p.ctx, g.name)
     if not p.skip_item
+        g.exported = (p.ctx.attr_bits & ATTR_EXPORT_BIT) != 0
         module_add_global_var(p.module, g)
     p.skip_item = false
     p.ctx.attr_bits = 0
@@ -581,10 +588,12 @@ const ATTR_FUZZ_BIT: i32 = 2048
 # [[bench]]: a benchmark; recorded in ctx.bench_fns for `--bench-table`, and
 # an ordinary function outside bench mode.
 const ATTR_BENCH_BIT: i32 = 4096
+const ATTR_EXPORT_BIT: i32 = 8192    # [[export]]: the bare name is the symbol (§17.9)
 # A free fn's attributes a method refuses: the test tables list free fns
-# (§17.1), and a method's ABI is the compiler's (naked, and callconv in
-# attr_kv).
-const ATTR_FREE_FN_ONLY_MASK: i32 = ATTR_TEST_BIT + ATTR_FUZZ_BIT + ATTR_BENCH_BIT + ATTR_NAKED_BIT
+# (§17.1), and a method's ABI and symbol are the compiler's (naked, export,
+# and callconv in attr_kv).
+const ATTR_FREE_FN_ONLY_MASK: i32 = (ATTR_TEST_BIT + ATTR_FUZZ_BIT + ATTR_BENCH_BIT + ATTR_NAKED_BIT
+                                + ATTR_EXPORT_BIT)
 # The bits fn_attr_record keeps for the emitter.
 const ATTR_INLINE_FAMILY_MASK: i32 = ATTR_INLINE_BIT + ATTR_ALWAYS_INLINE_BIT + ATTR_NOINLINE_BIT
 const ATTR_FN_RECORDED_MASK: i32 = (ATTR_INLINE_FAMILY_MASK + ATTR_WIN64_BIT + ATTR_TEST_HELPER_BIT
@@ -595,7 +604,9 @@ enum AttrItem
     Fn
     Struct
     Const
+    Var
     ExternFn
+    ExternVar
     FnAlias               # `type X = fn(..) ..`
     TypeAlias             # `type X = ..` of any other type
     Impl
@@ -610,7 +621,9 @@ impl AttrItem
             AttrItem.Fn => Some("fn")
             AttrItem.Struct => Some("struct")
             AttrItem.Const => Some("const")
+            AttrItem.Var => Some("var")
             AttrItem.ExternFn => Some("extern fn")
+            AttrItem.ExternVar => Some("extern var")
             AttrItem.FnAlias => Some("type")
             AttrItem.TypeAlias => Some("type")
             AttrItem.Impl => Some("impl")
@@ -624,7 +637,9 @@ impl AttrItem
             AttrItem.Struct => true
             AttrItem.Const => true
             AttrItem.Impl => true
+            AttrItem.Var => false
             AttrItem.ExternFn => false
+            AttrItem.ExternVar => false
             AttrItem.FnAlias => false
             AttrItem.TypeAlias => false
             AttrItem.Other => false
@@ -682,6 +697,12 @@ fn attr_item_head(p: @&Parser) -> ItemHead
             return head
         else if tok.kind == TOK_IMPL
             head.kind = AttrItem.Impl
+            return head
+        else if tok.kind == TOK_VAR
+            head.kind = AttrItem.Var
+            return head
+        else if tok.kind == TOK_EXTERN and i + 1 < p.token_count and (p.tokens + (i + 1)).kind == TOK_VAR
+            head.kind = AttrItem.ExternVar
             return head
         else if tok.kind == TOK_EXTERN and i + 1 < p.token_count and (p.tokens + (i + 1)).kind == TOK_FN
             head.kind = AttrItem.ExternFn
@@ -741,7 +762,7 @@ fn attr_unknown(ctx: @&ParseCtx, name_sv: StrView, line: i32, col: i32)
         return
     ctx.attr_last_err = at
     ctx.attr_errors = ctx.attr_errors + 1
-    diag_error_name(ctx, ctx.parse_file, diag_span(line, col), "unknown attribute '", name_sv, "' (known: always_inline, bench, callconv, fuzz, inline, must_use, naked, noinline, packed, target_arch, target_os, test, test_helper)")
+    diag_error_name(ctx, ctx.parse_file, diag_span(line, col), "unknown attribute '", name_sv, "' (known: always_inline, bench, callconv, export, fuzz, inline, must_use, naked, noinline, packed, target_arch, target_os, test, test_helper)")
 
 # 1 for the attributes written bare, `[[name]]`.
 fn attr_is_bare_name(name_sv: StrView) -> bool
@@ -752,6 +773,8 @@ fn attr_is_bare_name(name_sv: StrView) -> bool
     if name_sv.eq("bench")
         return true
     if name_sv.eq("test_helper") or name_sv.eq("must_use")
+        return true
+    if name_sv.eq("export")
         return true
     if name_sv.eq("naked") or name_sv.eq("inline")
         return true
@@ -773,6 +796,8 @@ pub fn attr_flag(p: @&Parser, name_sv: StrView, line: i32, col: i32)
         bit = ATTR_BENCH_BIT
     else if name_sv.eq("must_use")
         bit = ATTR_MUST_USE_BIT
+    else if name_sv.eq("export")
+        bit = ATTR_EXPORT_BIT
     else if name_sv.eq("packed")
         bit = ATTR_PACKED_BIT
         applies_to = AttrItem.Struct
@@ -797,8 +822,11 @@ pub fn attr_flag(p: @&Parser, name_sv: StrView, line: i32, col: i32)
         attr_unknown(p.ctx, name_sv, line, col)
         return
     let kind: AttrItem = attr_item_kind(p)
-    if kind != applies_to
-        let kinds: StrView = if applies_to == AttrItem.Struct then "struct" else "fn"
+    let on_var: bool = bit == ATTR_EXPORT_BIT and kind == AttrItem.Var
+    if kind != applies_to and not on_var
+        var kinds: StrView = if applies_to == AttrItem.Struct then "struct" else "fn"
+        if bit == ATTR_EXPORT_BIT
+            kinds = "fn or var"
         attr_misplaced(p.ctx, name_sv, line, col, kinds, kind)
         return
     if p.ctx.in_impl and (bit & ATTR_FREE_FN_ONLY_MASK) != 0
@@ -890,6 +918,11 @@ pub fn struct_is_packed(ctx: @&ParseCtx, st: *StructDef) -> bool
 
 pub fn struct_mark_packed(ctx: @&ParseCtx, st: *StructDef)
     struct_attr_record(ctx, st, ATTR_PACKED_BIT)
+
+# True when `f`'s link symbol is its bare name: a `pub` fn's or an
+# `[[export]]` one's (§17.9).
+pub fn fn_keeps_name(f: @FnDef) -> bool
+    f.is_pub or f.exported
 
 # 1 if `f` was declared `[[naked]]` (§17.5).
 pub fn fn_is_naked(ctx: @&ParseCtx, f: *FnDef) -> bool
@@ -1966,6 +1999,16 @@ fn decl_refused(ctx: @&ParseCtx, at: SrcSpan, what: StrView, name: StrView, owne
     eprints("' cannot be declaration-only (= extern): ")
     eprintln(why)
 
+# "<what> '<name>' cannot be [[export]]: <why>", at `f`, once per fn.
+fn export_refused(ctx: @&ParseCtx, f: @FnDef, what: StrView, why: StrView)
+    let place: Option<SrcPos> = src_pos_of(ctx, f.name)
+    if src_pos_same(place, ctx.decl_last_err)
+        return
+    ctx.decl_last_err = place
+    ctx.attr_errors += 1
+    diag_error_at(ctx, ctx.parse_file, diag_span(f.line, f.col))
+    eprint("{what} '{f.name}' cannot be [[export]]: {why}\n")
+
 # Grammar action: `[pub] fn name[<T>](params) [-> R] = extern`.
 pub fn decl_fn_def_new(p: @&Parser, name_sv: StrView, type_params: *TypeParam, params: *Param, ret: *TypeRef, line: i32, col: i32) -> *FnDef
     if type_params != null
@@ -2195,6 +2238,7 @@ pub fn global_var_new(p: @&Parser, name_sv: StrView, tr: *TypeRef, init_expr: *E
     g.is_extern = false
     g.is_local = false   # parse_program marks the input file's own
     g.is_pub = false   # global_var_pub, for a `pub var`
+    g.exported = false
     tn_claim(p, null, null)
     g
 
@@ -2317,6 +2361,7 @@ pub fn fn_def_new(p: @&Parser, name_sv: StrView, params: *Param, ret: *TypeRef, 
     f.target_gated = false
     f.from_generated = false
     f.is_pub = false   # fn_pub sets it for a `pub fn`
+    f.exported = false
     f.col = col
     f.extern_decl = false   # decl_fn_def_new sets it
     tn_claim(p, f.type_params, f)

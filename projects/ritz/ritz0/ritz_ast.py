@@ -1236,6 +1236,10 @@ class VarDef(Item):
     # `let g = ...` at module level (LARB R60, §4.3): parsed so it can be
     # refused at the `let` with a located error, never a parse error.
     is_let: bool = False
+    attrs: List[Attr] = field(default_factory=list)
+
+    def has_attr(self, name: str) -> bool:
+        return any(a.name == name for a in self.attrs)
 
 
 @dataclass

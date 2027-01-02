@@ -6448,6 +6448,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # objects without `pub` (Drop's drop at another file's scope end).
         is_pub = fn_def.is_pub or getattr(
             getattr(fn_def, 'declared_method', None), 'is_pub', False)
+        # An [[export]] fn's symbol is its bare name, `pub` or not (§17.9).
+        is_pub = is_pub or fn_def.has_attr('export')
         #
         # a runtime-linked compile (a test file's harness) keeps
         # its own private fns internal, but one it only declares (another
