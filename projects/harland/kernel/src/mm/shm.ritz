@@ -27,9 +27,10 @@
 # shm_unmap) when it observes the bit; one that has not detached within
 # SHM_DETACH_TIMEOUT_MS is unmapped by shm_detach_expired, so its next
 # access to that address is a user fault that kills it. The pages go back
-# to the PMM only when the object is retired and its mapping count is 0,
-# whichever of those comes last. A retired id is never reused: a
-# replacement is a new object (net.ritz net_frame_replace).
+# to the PMM only when the object is retired, its mapping count is 0 and no
+# VM holds it for a guest (shm_guest_hold), whichever of those comes last.
+# A retired id is never reused: a replacement is a new object (net.ritz
+# net_frame_replace).
 #
 # Any CPU (docs/SMP_USER.md §2). The objects, the mapping records and the
 # cursors share one leaf lock, held to look up or change a row and never while
@@ -78,6 +79,7 @@ struct ShmObject
     pages: *u64             # page_count physical frames, a heap list the object owns
     page_count: u64
     map_count: u32          # mappings being made, live or being undone
+    guest_holds: u32        # VM spans whose nested leaves name its frames
     holders: HolderCount    # an anonymous object's handles in every table
     detach_deadline: u64    # TSC: a mapping left after it is unmapped by force
     retired: bool           # set by shm_retire; a retired object maps nothing
@@ -114,6 +116,12 @@ struct ShmMapping
     pages: u64
     pid: u32
     state: MapState
+
+impl ShmMapping
+    # All `bytes` from `vaddr` are in the mapping.
+    fn covers(self: @ShmMapping, vaddr: u64, bytes: u64) -> bool
+        let size: u64 = self.pages * PAGE_SIZE
+        vaddr >= self.vaddr and bytes <= size and vaddr - self.vaddr <= size - bytes
 
 # A process's next free address in the ring window. It only moves up, so
 # an address an unmapped object used is never handed to another object in
@@ -317,9 +325,10 @@ fn publish_object(slot: i32, list: *u64, page_count: u64, kind: ObjectKind) -> u
     shm_next_id += 1
     let storage: bool = kind == ObjectKind.Storage
     shm_objects[slot] = ShmObject {
-        id: id, pages: list, page_count: page_count, map_count: 0, holders: HolderCount.none(),
-        detach_deadline: 0, retired: false, in_use: true, close_on_drop: false,
-        anonymous: kind == ObjectKind.Anonymous, kernel_held: storage, storage: storage,
+        id: id, pages: list, page_count: page_count, map_count: 0, guest_holds: 0,
+        holders: HolderCount.none(), detach_deadline: 0, retired: false, in_use: true,
+        close_on_drop: false, anonymous: kind == ObjectKind.Anonymous, kernel_held: storage,
+        storage: storage,
         _padding: [0, 0], grants_of: 0, opener: 0, opened_to: 0,
     }
     leave(guard)
@@ -387,11 +396,17 @@ pub fn shm_handles(id: u64) -> u32
     leave(guard)
     held
 
-# Reclaim: the object in `slot` is retired, no process maps it any more and
-# the kernel does not hold it, so it ends. Anything else is left. Lock held.
+# No page table, a process's or a guest's, names a frame of the object in
+# `slot`. Lock held.
+fn unmapped(slot: i32) -> bool
+    shm_objects[slot].map_count == 0 and shm_objects[slot].guest_holds == 0
+
+# Reclaim: the object in `slot` is retired, no process or guest maps it any
+# more and the kernel does not hold it, so it ends. Anything else is left.
+# Lock held.
 fn end_if_done(slot: i32) -> EndedPages
     let o: *ShmObject = @shm_objects[slot]
-    let done: bool = o.in_use and o.retired and o.map_count == 0 and not o.kernel_held
+    let done: bool = o.in_use and o.retired and unmapped(slot) and not o.kernel_held
     if done then end_object(slot) else no_pages()
 
 # The kernel lets go of object `id`, held since shm_create_contiguous: it
@@ -410,13 +425,13 @@ pub fn shm_kernel_release(id: u64, from_pid: u64, bits: u32) -> bool
     was_retired or shm_retire(id, from_pid, bits)
 
 # Free object `id` and its pages at once, without retiring it. Only an
-# object no process maps: false (and nothing freed) while any mapping is
-# left, or for an unknown (or already reclaimed) id. NetAttach's undo and
-# the boot tests use it; everything else ends through shm_retire.
+# object no process or guest maps: false (and nothing freed) while any
+# mapping is left, or for an unknown (or already reclaimed) id. NetAttach's
+# undo and the boot tests use it; everything else ends through shm_retire.
 pub fn shm_destroy(id: u64) -> bool
     let guard: SpinGuard = enter()
     let slot: i32 = shm_object_slot(id)
-    let free: bool = slot >= 0 and shm_objects[slot].map_count == 0
+    let free: bool = slot >= 0 and unmapped(slot)
     let ended: EndedPages = if free then end_object(slot) else no_pages()
     leave(guard)
     ended.give_back()
@@ -740,6 +755,42 @@ pub fn shm_unmap(pid: u32, id: u64) -> bool
     leave(guard)
     undo_mapping(m, was)
     true
+
+# Hold, for a guest of process `pid`, the object that `pid` maps at all
+# `bytes` from `vaddr`: its id. The object's frames stay until
+# shm_guest_release(id), once for each hold, whatever becomes of `pid`'s
+# handle and mapping and whoever retires it. None when the range is not in
+# one live mapping of `pid`'s.
+pub fn shm_guest_hold(pid: u32, vaddr: u64, bytes: u64) -> Option<u64>
+    let guard: SpinGuard = enter()
+    let held: Option<u64> = hold_mapped(pid, vaddr, bytes)
+    leave(guard)
+    held
+
+# shm_guest_hold. Lock held.
+fn hold_mapped(pid: u32, vaddr: u64, bytes: u64) -> Option<u64>
+    for m in 0..MAX_SHM_MAPS
+        let at: ShmMapping = shm_maps[m]
+        if at.state != MapState.Live or at.pid != pid or not at.covers(vaddr, bytes)
+            continue
+        let slot: i32 = shm_object_slot(at.object_id)
+        if slot < 0
+            return None
+        shm_objects[slot].guest_holds += 1
+        return Some(at.object_id)
+    None
+
+# The VM that took a hold of object `id` is gone, its nested tables with it:
+# a retired object it was the last to name is reclaimed.
+pub fn shm_guest_release(id: u64)
+    let guard: SpinGuard = enter()
+    let slot: i32 = shm_object_slot(id)
+    var ended: EndedPages = no_pages()
+    if slot >= 0 and shm_objects[slot].guest_holds > 0
+        shm_objects[slot].guest_holds -= 1
+        ended = end_if_done(slot)
+    leave(guard)
+    ended.give_back()
 
 # Process `pid` is going away (its capability table is being freed: exit or
 # a spawn undone): drop its mappings and its cursor, reclaiming each retired

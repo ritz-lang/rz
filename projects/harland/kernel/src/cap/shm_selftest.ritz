@@ -27,7 +27,8 @@ import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_range_has_free }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM, PTE_ADDR_MASK, DRV_RING_BASE, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in, vmm_nx_flag, phys_to_virt }
 import mm.shm {
     SHM_MAX_PAGES, shm_create, shm_destroy, shm_page, shm_map_count, shm_retire,
-    shm_exists, shm_open_between, shm_is_anonymous, shm_live, shm_handles,
+    shm_exists, shm_open_between, shm_is_anonymous, shm_live, shm_handles, shm_guest_hold,
+    shm_guest_release,
 }
 import proc.waitset { shm_latch_bits }
 import driver_abi.wait { EVENT_PEER_CLOSE }
@@ -221,7 +222,39 @@ fn shm_map_steps() -> i32
         return 35
     if not shm_opens_one(SHM_PID_A, SHM_PID_B)
         return 38
-    return 0
+    guest_hold_steps()
+
+# A guest's hold (VmMap's) keeps the pages of an object its process has let
+# go of and its peer has retired; the release frees them. Only the process
+# that maps the object can take one, for no more than it maps.
+fn guest_hold_steps() -> i32
+    g_obj3 = shm_create(1).unwrap_or(0)
+    let h: u64 = shm_granted(SHM_PID_B, g_obj3)
+    if g_obj3 == 0 or shm_invalid(h)
+        return 39
+    let at: i64 = sys_shm_map(SHM_PID_B, g_pml4_b, h, 0)
+    let frame: u64 = shm_page(g_obj3, 0)
+    if at < 0
+        return 40
+    if shm_guest_hold(SHM_PID_A, at as u64, PAGE_SIZE).is_some()
+        return 41
+    if shm_guest_hold(SHM_PID_B, at as u64, 2 * PAGE_SIZE).is_some()
+        return 42
+    if shm_guest_hold(SHM_PID_B, at as u64, PAGE_SIZE).unwrap_or(0) != g_obj3
+        return 43
+    if not shm_retire(g_obj3, SHM_PID_A as u64, EVENT_PEER_CLOSE)
+        return 44
+    if sys_cap_revoke(SHM_PID_B, h) != 0
+        return 48
+    if shm_map_count(g_obj3) != 0 or not shm_exists(g_obj3) or pmm_range_has_free(frame, PAGE_SIZE)
+        return 45
+    if shm_destroy(g_obj3)
+        return 46
+    shm_guest_release(g_obj3)
+    if shm_exists(g_obj3) or not pmm_range_has_free(frame, PAGE_SIZE)
+        return 47
+    g_obj3 = 0
+    0
 
 # True when `client`, allowed one exchange with `service`, can open one now.
 # Nothing is left behind.

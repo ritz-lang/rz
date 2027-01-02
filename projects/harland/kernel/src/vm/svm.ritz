@@ -38,7 +38,7 @@ import boot_options { boot_log_vcpus }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_pages }
 import mm.uptr { uptr_check_read }
 import mm.vmm {
-    DemandError, UserPage, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ADDR_MASK, PTE_CACHE_DISABLE,
+    DemandError, UserPage, PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE,
     vmm_pml4_phys, vmm_pte_in, vmm_user_page, vmm_fault_in_of, phys_to_virt,
 }
 import fs.stat { Stat, Timespec }
@@ -48,6 +48,7 @@ import proc.sched {
 import proc.forwards { Caller, forwards_note, forwards_caller }
 import trace.log { CallStart, trace_start }
 import mm.filemap { filemap_overlap }
+import mm.shm { shm_guest_hold, shm_guest_release }
 import proc.table {
     PROC_BSP_CPU, BLOCK_VCPU, BLOCK_WAIT, proc_current, proc_current_pid, proc_current_slot,
     proc_runnable_on, proc_block, proc_reap_pending, proc_unblock_current, proc_wake_pid, proc_home,
@@ -63,6 +64,7 @@ import vm.backend { Backend }
 import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
+import vm.lend { Lent, lent_as }
 import vm.vtimer { GuestIrq, cut_short_interrupt, timer_fires }
 import vm.inject {
     ExternalEntry, ExternalVectors, GuestFault, LOOPING_EXCEPTIONS, external_entry, looping_fault,
@@ -85,8 +87,8 @@ import vm.runner {
     is_tcg_signature,
 }
 import vm.map {
-    VmMap, VmSpan, NptPages, NptError, NestedFault, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits,
-    npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
+    VmMap, VmSpan, NptPages, NptError, NestedFault, VM_PAGE, VM_SPAN_MAX, NPT_LEAF, NPT_TABLE,
+    leaf_bits, npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
 }
 import vm.vmx {
     VcpuVmcs, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
@@ -259,8 +261,30 @@ struct VmObj
     guest_base: u64
     msrpm: u64
     map: VmMap
+    held: HeldObjects       # the shared objects its spans map
     owner_pml4: u64         # the owner's address space, where a nested fault backs a span's page
     vcpus_made: i64         # vCPUs it has made: the next one's ordinal
+
+# The shared objects a VM holds (mm/shm.ritz shm_guest_hold), one for each
+# span that maps one: `count` ids.
+struct HeldObjects
+    ids: [VM_SPAN_MAX]u64
+    count: i64
+
+impl HeldObjects
+    fn none() -> HeldObjects
+        HeldObjects { ids: [0; VM_SPAN_MAX], count: 0 }
+
+    # Keep the hold of object `id`, one span's: VmMap.add has just had room
+    # for the span, so this has room for its object.
+    fn keep(self: @&HeldObjects, id: u64)
+        self.ids[self.count] = id
+        self.count += 1
+
+    # Let every one go: nothing of the VM names their frames any more.
+    fn release(self: @HeldObjects)
+        for i in 0..self.count
+            shm_guest_release(self.ids[i])
 
 struct VcpuObj
     used: bool
@@ -724,6 +748,7 @@ fn vm_alloc_locked(owner: u64) -> Result<i64, VmError>
     g_vm[i].dead = false
     g_vm[i].has_guest = false
     g_vm[i].map = VmMap.new()
+    g_vm[i].held = HeldObjects.none()
     g_vm[i].owner_pml4 = 0
     g_vm[i].guest_base = 0
     g_vm[i].msrpm = msrpm
@@ -757,9 +782,9 @@ pub fn vm_free(id: i64) -> bool
     let g: SpinGuard = spin_lock(@g_vm_lock)
     let vm: i64 = vm_index(id)
     let freed: bool = vm >= 0 and not vm_running(id)
-    if freed
-        free_vm(vm, id)
+    let held: HeldObjects = if freed then free_vm(vm, id) else HeldObjects.none()
     spin_unlock(@g_vm_lock, g)
+    held.release()
     freed
 
 fn vm_running(id: i64) -> bool
@@ -768,8 +793,10 @@ fn vm_running(id: i64) -> bool
             return true
     false
 
-# Free VM slot `vm`, whose id is `id`. The caller holds g_vm_lock.
-fn free_vm(vm: i64, id: i64)
+# Free VM slot `vm`, whose id is `id`. The caller holds g_vm_lock, and
+# releases the shared objects the VM held once it has let the lock go: an
+# object may have thousands of frames to give back.
+fn free_vm(vm: i64, id: i64) -> HeldObjects
     for c in 0..VCPU_CAP
         if g_vcpu[c].used and g_vcpu[c].vm == id
             vcpu_release(c)
@@ -781,19 +808,23 @@ fn free_vm(vm: i64, id: i64)
     g_vm[vm].dead = true
     g_vm[vm].owner = 0
     g_vm[vm].generation = g_vm[vm].generation +% 1
+    let held: HeldObjects = g_vm[vm].held
+    g_vm[vm].held = HeldObjects.none()
+    held
 
 # Process `owner` is exiting: free every VM it made, while its pages are
 # still its own (nested tables point at them). A vCPU still marked running
 # is the owner's own run, ended by its Exit hypercall: no CPU is in it.
 pub fn vm_process_end(owner: u64)
     for v in 0..VM_CAP
+        # Only the owner makes or frees its VMs, so the look needs no lock.
         if g_vm[v].used and g_vm[v].owner == owner
-            stop_runners(slot_id(v, g_vm[v].generation))
-    let g: SpinGuard = spin_lock(@g_vm_lock)
-    for i in 0..VM_CAP
-        if g_vm[i].used and g_vm[i].owner == owner
-            free_vm(i, slot_id(i, g_vm[i].generation))
-    spin_unlock(@g_vm_lock, g)
+            let id: i64 = slot_id(v, g_vm[v].generation)
+            stop_runners(id)
+            let g: SpinGuard = spin_lock(@g_vm_lock)
+            let held: HeldObjects = free_vm(v, id)
+            spin_unlock(@g_vm_lock, g)
+            held.release()
 
 # How many VMs could be made now, all owners together.
 pub fn vm_free_slots() -> i64
@@ -806,13 +837,22 @@ pub fn vm_free_slots() -> i64
 fn aligned_page(n: u64) -> bool
     (n & (VM_PAGE - 1)) == 0
 
-# Whether a user page of the owner's may go into its guest: one it may
-# reach, mapped or untouched.
-fn lendable(page: UserPage) -> bool
-    match page
-        UserPage.Mapped(leaf) => (leaf & PTE_USER) != 0
-        UserPage.Untouched(leaf) => (leaf & PTE_USER) != 0
-        UserPage.Absent => false
+# Check that the current process may lend its guest the `len` bytes at
+# `user` of its space `pml4`, and hold the shared object they are, if they
+# are one: its id. Unreadable for a page it may not lend (vm/lend.ritz), or
+# shared pages that are not all one object it maps.
+fn hold_lent(pml4: u64, user: u64, len: u64) -> Result<Option<u64>, VmError>
+    var shared: bool = false
+    for p in 0..len / VM_PAGE
+        match lent_as(vmm_user_page(pml4, user + p * VM_PAGE))
+            Lent.Page => pass
+            Lent.Shared => shared = true
+            Lent.Refused => return Err(VmError.Unreadable)
+    if not shared
+        return Ok(None)
+    match shm_guest_hold(proc_current_pid() as u32, user, len)
+        Some(id) => Ok(Some(id))
+        None => Err(VmError.Unreadable)
 
 # True when a live VM of `owner` maps any of the `bytes` of its memory at
 # `user`. Those frames are named by nested leaves, so the owner may not
@@ -830,10 +870,12 @@ pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
 # map commits no memory. Every page has to be the owner's to reach and the
 # caller the VM's creator; a page the owner cannot write is read-only to
 # the guest too. munmap refuses the range while the VM lives, a failed
-# map's included. Unreadable for a range with a file mapping in it or a
-# page that is neither. NoSuchVm when `id` is no live VM, Ended when the VM
-# has stopped, NotOwner when the caller did not make it, GuestTooLarge when
-# the VM's spans would pass VM_GUEST_BYTES_MAX.
+# map's included. A shared object's pages are held until the VM is freed, so
+# its frames outlive the owner's handle and mapping. Unreadable for a range
+# with a file mapping in it or a page hold_lent refuses. NoSuchVm when `id`
+# is no live VM, Ended when the VM has stopped, NotOwner when the caller did
+# not make it, GuestTooLarge when the VM's spans would pass
+# VM_GUEST_BYTES_MAX.
 pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError>
     let vm: i64 = vm_index(id)
     if vm < 0
@@ -854,14 +896,19 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError
         return Err(VmError.BadRange)
     let pml4: u64 = vmm_pml4_phys()
     let pages: u64 = len / VM_PAGE
-    for p in 0..pages
-        if not lendable(vmm_user_page(pml4, user + p * VM_PAGE))
-            return Err(VmError.Unreadable)
+    let object: Option<u64> = hold_lent(pml4, user, len)?
     # The span goes in before any leaf: munmap reads it, so no leaf ever
     # names a frame the map does not record.
     match g_vm[vm].map.add(gpa, user, len)
         Ok(_) => pass
-        Err(e) => return Err(VmError.Span(e))
+        Err(e) =>
+            match object
+                Some(held) => shm_guest_release(held)
+                None => pass
+            return Err(VmError.Span(e))
+    match object
+        Some(held) => g_vm[vm].held.keep(held)
+        None => pass
     g_vm[vm].owner_pml4 = pml4
     for p in 0..pages
         match vmm_user_page(pml4, user + p * VM_PAGE)
@@ -916,7 +963,7 @@ fn back_one(vm: i64, page: u64, user: u64) -> Backing
     let pte: u64 = match owner_leaf(g_vm[vm].owner_pml4, user)
         Ok(leaf) => leaf
         Err(why) => return Backing.NoMemory(why)
-    if (pte & PTE_PRESENT) == 0 or (pte & PTE_USER) == 0
+    if (pte & PTE_PRESENT) == 0 or lent_as(UserPage.Mapped(pte)) == Lent.Refused
         return Backing.Stray
     match map_one(vm, page, pte & PTE_ADDR_MASK, host_page(pte))
         Ok(_) => Backing.Backed

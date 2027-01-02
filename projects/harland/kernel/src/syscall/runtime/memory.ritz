@@ -42,14 +42,14 @@ import vm.svm { vm_lends_user }
 # program may reserve far more address space than it uses, as on Linux.
 
 # Protection flags (simplified - we always allow read)
-const PROT_READ: u64 = 1
-const PROT_WRITE: u64 = 2
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
 const PROT_EXEC: u64 = 4
 
 # Mapping flags
-const MAP_PRIVATE: u64 = 0x02     # Private mapping (copy-on-write if file-backed)
-const MAP_ANONYMOUS: u64 = 0x20   # No file backing
-const MAP_FIXED: u64 = 0x10       # Map at exact address (hint is required)
+pub const MAP_PRIVATE: u64 = 0x02     # Private mapping (copy-on-write if file-backed)
+pub const MAP_ANONYMOUS: u64 = 0x20   # No file backing
+pub const MAP_FIXED: u64 = 0x10       # Map at exact address (hint is required)
 
 # User address space limits.
 # The mmap region starts at 512 GiB, PML4[1]: every table under it is the
@@ -221,9 +221,14 @@ fn mmap_fits_in_memory(num_pages: u64) -> bool
 fn unmap_user_pages(addr: u64, count: u64)
     vmm_release_pages(addr, count)
 
-# As unmap_user_pages, with the file mappings there cut out first: NoMem,
-# with nothing changed, when one can't be cut in two.
+# As unmap_user_pages, with the file mappings there cut out first. Nothing
+# changes on an error: NoMem when a file mapping can't be cut in two, Busy
+# when a guest of the process maps any of the pages.
 fn unmap_range(addr: u64, count: u64) -> Result<(), Errno>
+    # A VM's nested leaves name these frames: freeing them would hand the
+    # guest whatever the allocator gives them to next.
+    if vm_lends_user(proc_current_pid(), addr, count * PAGE_SIZE)
+        return Err(Errno.Busy)
     let slot: i32 = proc_current_slot()
     if slot >= 0
         filemap_unmap(slot, addr, count)?
@@ -242,7 +247,8 @@ fn unmap_range(addr: u64, count: u64) -> Result<(), Errno>
 #
 # Returns:
 #   Address of mapped region, or Errno.Inval / Errno.NoMem. A range that
-#   overlaps the driver windows is Errno.Inval, MAP_FIXED or not.
+#   overlaps the driver windows is Errno.Inval, MAP_FIXED or not. A
+#   MAP_FIXED over pages a guest of the caller maps is Errno.Busy.
 #
 # Note: We only support anonymous private mappings for now.
 fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
@@ -343,7 +349,8 @@ fn sys_mmap_impl(addr_hint: u64, length: u64, prot: u64, flags: u64) -> i64
 #
 # Returns:
 #   0 on success, Errno.Inval for a bad address or a range that overlaps
-#   the driver windows, which unmaps nothing
+#   the driver windows, Errno.Busy for pages a guest of the caller maps.
+#   An error unmaps nothing
 fn sys_munmap_impl(addr: u64, length: u64) -> i64
     # Validate address alignment
     if (addr & 0xFFF) != 0
@@ -367,11 +374,6 @@ fn sys_munmap_impl(addr: u64, length: u64) -> i64
     if drv_window_overlaps(addr, num_pages)
         klog("[munmap] ERROR: range overlaps the driver windows\n")
         return Errno.Inval as i64
-
-    # A VM's nested leaves name these frames: freeing them would hand the
-    # guest whatever the allocator gives them to next.
-    if vm_lends_user(proc_current_pid(), addr, num_pages * PAGE_SIZE)
-        return Errno.Busy as i64
 
     match unmap_range(addr, num_pages)
         Ok(_) => 0

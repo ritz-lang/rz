@@ -515,6 +515,12 @@ handle; a process holds at most two VMs (`-EAGAIN` beyond), and its exit
 destroys them. `VmDestroy` ends every handle to the VM and its vCPUs: a
 later VM in the same slot has a new id. `VcpuCreate(vm)` needs CREATE on that VM
 and returns a VCPU handle. `VmMap(vm, gpa, user, len)` needs WRITE.
+It takes the caller's own pages, device registers the caller maps, and
+shared memory: one object a call, which the VM then holds, so its pages stay
+until the VM is destroyed even if the caller's handle is revoked. A file's
+page, a shared program page or a DMA run lent by another process is
+`-EFAULT`. While the VM lives, `Munmap` of those pages and a `MAP_FIXED`
+`Mmap` over them are `-EBUSY`.
 `VmDestroy(vm)` needs DELETE. `VcpuRun(vcpu)` needs EXECUTE and returns 0
 when the guest halts, or an errno when the VM has ended. `VcpuRegs(vcpu,
 op, value)` needs READ: op 0 reads the guest rax, op 1 sets rip from

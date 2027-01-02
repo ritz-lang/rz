@@ -11,14 +11,15 @@ import arch.x86_64.exceptions { irq_vector_count }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has }
 import cap.types {
-    CapEntry, CapHandle, CAP_TYPE_VM, CAP_TYPE_VCPU, CAP_TYPE_HYPERVISOR, CAP_TYPE_IRQ,
-    CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, CAP_RIGHT_DELETE,
+    CapEntry, CapHandle, CAP_TYPE_SHM, CAP_TYPE_VM, CAP_TYPE_VCPU, CAP_TYPE_HYPERVISOR,
+    CAP_TYPE_IRQ, CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, CAP_RIGHT_DELETE,
     CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_SEND,
     cap_handle_unpack, cap_handle_pack, cap_handle_is_valid, cap_has_right,
 }
 import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import klog { klog, klog_dec }
 import mm.pmm { pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
+import mm.shm { shm_exists }
 import mm.vmm {
     PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ACCESSED, PTE_DIRTY,
     vmm_map_page, vmm_unmap_page, phys_to_virt, vmm_reserve_demand_pages, vmm_is_demand_page,
@@ -27,7 +28,11 @@ import proc.table { proc_current_pid }
 import proc.waitset { irq_object_vector }
 import syscall.errno { Errno }
 import syscall.runtime.driver { held_object }
-import syscall.runtime.memory { sys_munmap_handler }
+import syscall.runtime.ipc { sys_cap_revoke_handler, sys_shm_create_handler, sys_shm_map_handler }
+import syscall.runtime.memory {
+    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap_handler,
+    sys_munmap_handler,
+}
 import vm.runner { RunShare }
 import vm.guest {
     guest_write_hyper_page, GUEST_PERM_AT, GUEST_TEXT_AT, GUEST_SYS_WRITE,
@@ -268,8 +273,9 @@ fn sec_guest_untranslated_call(image: [u8], vcpu: i64) -> bool
     klog("\n")
     rax < 0
 
-# An owner page a VM maps keeps its frame out of the allocator after the
-# owner unmaps it: the guest would read and write whoever gets it next.
+# An owner page a VM maps keeps its frame out of the allocator when the
+# owner unmaps it or maps over it: the guest would read and write whoever
+# gets it next.
 fn sec_unmap_keeps_guest_frame(vm: i64) -> bool
     let frame: u64 = pmm_alloc_page()
     if frame == 0
@@ -283,11 +289,52 @@ fn sec_unmap_keeps_guest_frame(vm: i64) -> bool
         pmm_free_page(vmm_unmap_page(SEC_MMAP_VA))
         return vm_fail("sec map", mapped)
     let unmapped: i64 = sys_munmap_handler(SEC_MMAP_VA, GUEST_LEN, 0, 0)
+    let over: u64 = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED
+    let replaced: i64 = sys_mmap_handler(SEC_MMAP_VA, GUEST_LEN, PROT_READ | PROT_WRITE, over)
     let next: u64 = pmm_alloc_page()
     klog("[vm-sec] munmap of a guest-mapped page: ")
     klog_dec(unmapped)
+    klog(" a map over it: ")
+    klog_dec(replaced)
     klog(if next == frame then " frame reused\n" else " frame kept\n")
-    next != frame
+    next != frame and replaced == Errno.Busy as i64
+
+# A shared object a guest maps outlives its owner's last handle: revoked
+# while the VM lives, its pages stay the object's, and they go with the VM.
+fn sec_revoke_keeps_guest_object() -> bool
+    let vm: i64 = sys_vm_create_handler(0, 0, 0, 0)
+    if vm <= 0
+        return vm_fail("sec shm vm", vm)
+    let kept: bool = sec_revoke_under(vm)
+    let destroyed: i64 = sys_vm_destroy_handler(vm as u64, 0, 0, 0)
+    if destroyed != 0
+        return vm_fail("sec shm destroy", destroyed)
+    let gone: bool = not shm_exists(g_sec_object)
+    klog(if gone then "[vm-sec] and freed with the VM\n" else "[vm-sec] and leaked by the VM\n")
+    kept and gone
+
+# The object sec_revoke_under made: looked for again once its VM is gone.
+var g_sec_object: u64 = 0
+
+fn sec_revoke_under(vm: i64) -> bool
+    let shm: i64 = sys_shm_create_handler(GUEST_LEN, 0, 0, 0)
+    if shm < 0
+        return vm_fail("sec shm", shm)
+    g_sec_object = match cap_object(shm as u64, CAP_TYPE_SHM, CAP_RIGHT_READ)
+        Ok(id) => id
+        Err(e) => return vm_fail("sec shm cap", e as i64)
+    let at: i64 = sys_shm_map_handler(shm as u64, 0, 0, 0)
+    if at < 0
+        return vm_fail("sec shm map", at)
+    let lent: i64 = sys_vm_map_handler(vm as u64, SEC_GPA, at as u64, GUEST_LEN)
+    let revoked: i64 = sys_cap_revoke_handler(shm as u64, 0, 0, 0)
+    let kept: bool = shm_exists(g_sec_object)
+    klog("[vm-sec] revoke of a guest-mapped object: map ")
+    klog_dec(lent)
+    klog(" revoke ")
+    klog_dec(revoked)
+    klog(if kept then " pages kept\n" else " pages freed\n")
+    lent == 0 and revoked == 0 and kept
 
 # 16 MiB of pid 1's address space that nothing touches, mapped into the
 # boot guest above its other pages.
@@ -504,7 +551,8 @@ pub fn vm_boot_test() -> bool
     let image: [u8] = span_from_ptr<u8>(virt as *u8, GUEST_LEN as i64)
     let refused_call: bool = sec_guest_untranslated_call(image, vcpu)
     let kept_frame: bool = sec_unmap_keeps_guest_frame(vm)
-    if not refused_call or not kept_frame
+    let kept_object: bool = sec_revoke_keeps_guest_object()
+    if not refused_call or not kept_frame or not kept_object
         pmm_free_page(page)
         return vm_fail("sec", 0)
     if not untouched_map_takes_no_frames(vm)
