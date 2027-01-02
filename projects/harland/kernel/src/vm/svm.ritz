@@ -278,7 +278,7 @@ struct VcpuObj
     inject_vector: u32
     fault: Option<GuestFault>       # goes in before any pending interrupt
     launched: bool                  # VMX: the VMCS has run, so the next entry is VMRESUME
-    running: bool                   # inside vcpu_run: its slot and VM stay, no one else writes it
+    running: bool                   # its owner's vcpu_run is inside it: no one else writes it
     shares_cpu: bool                # its owner's run yields its CPU (RunShare.Share)
     last_cpu: i32                   # the CPU it last entered on, -1 before its first entry
     hyper_caller: u64               # hyper_caller() of its hypercall, NO_CALLER outside one
@@ -302,7 +302,9 @@ pub struct BoundIrq
 
 var g_vm: [VM_CAP]VmObj
 var g_vcpu: [VCPU_CAP]VcpuObj
-# Taken around every change to which slots are used and to `running`.
+# Taken around every change to which slots are used and to `running`, but
+# not by a runner entering or leaving a vCPU: every CPU's idle looks go that
+# way, and a guest would wait, IF clear, for the turns of them all.
 # Outermost of the kernel's locks: pmm_lock and klog_lock nest inside it.
 var g_vm_lock: SpinLock = SpinLock {
     next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0],
@@ -326,6 +328,14 @@ var g_write_bytes: i64 = 0
 var g_iopm: u64 = 0
 const IOPM_PAGES: u64 = 3
 const ALL_PORTS_EXIT: u8 = 0xFF
+
+# Boot test only: keep the slot tables' lock until vm_slots_release.
+pub fn vm_slots_hold() -> SpinGuard
+    spin_lock(@g_vm_lock)
+
+# Boot test only: give back what vm_slots_hold took.
+pub fn vm_slots_release(g: SpinGuard)
+    spin_unlock(@g_vm_lock, g)
 
 const NO_CALLER: u64 = 0
 # A hypercall made with no process (a boot test) is the CPU's.
@@ -427,6 +437,8 @@ fn vcpu_index(id: i64) -> i64
 # that never returns to the run loop (the owner's Exit) leaves no stale
 # in-guest state naming the slot.
 fn vcpu_release(vi: i64)
+    if not retire(vi)
+        unreachable("a vCPU is freed only once no runner is inside it")
     unbind_irq(vi)
     atomic_store(@g_vcpu[vi].hyper_caller, NO_CALLER)
     g_vcpu[vi].running = false
@@ -1048,17 +1060,19 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
 pub fn vcpu_drop(id: i64)
     let g: SpinGuard = spin_lock(@g_vm_lock)
     let vi: i64 = vcpu_index(id)
-    if vi >= 0 and not g_vcpu[vi].running
+    if vi >= 0 and not g_vcpu[vi].running and retire(vi)
         vcpu_release(vi)
     spin_unlock(@g_vm_lock, g)
 
-# The slot of vCPU `id` when it is live and not running: its VMCB may be
-# written then. The caller holds g_vm_lock.
+# The slot of vCPU `id` when it is live and no CPU is inside it or may
+# enter it: its VMCB may be written then. The caller holds g_vm_lock.
 fn idle_vcpu(id: i64) -> Option<i64>
     let vi: i64 = vcpu_index(id)
     if vi < 0 or g_vcpu[vi].running
         return None
-    Some(vi)
+    match run_state(vi)
+        RunnerState.Owner | RunnerState.Parked | RunnerState.Ended => Some(vi)
+        RunnerState.Queued | RunnerState.Running | RunnerState.Sleeping => None
 
 # Probe only: run the vCPU's next entry at CPL 3, its segments at DPL 3.
 pub fn vcpu_probe_cpl3(id: i64) -> bool
@@ -2226,8 +2240,9 @@ fn run_here(vi: i64, vmx: bool) -> i64
 # owner's space and fds can run, which the owner serves when it restarts
 # it (runner_wait, runner_start). VmTimer, VmIpi and VmIdle are served on the
 # vCPU's own CPU (vm/runner.ritz VcpuCall). Its run word moves by CAS only
-# (run_move); `running` still marks a vCPU some CPU is inside, under
-# g_vm_lock, so neither its slot nor its VM is freed under it.
+# (run_move), and the word is what keeps a vCPU a runner is inside: a slot is
+# freed only once its vCPU is retired, which a Running one refuses. So the
+# runner's last touch of the vCPU is the move that leaves Running.
 
 # Per CPU: the vCPU slot its runner looks at first, so vCPUs queued on one
 # CPU take turns.
@@ -2251,6 +2266,11 @@ fn run_move(vi: i64, event: RunnerEvent) -> bool
             None => return false
         if atomic_cmpxchg(@g_vcpu[vi].run_word, word, runner_word(to)) == word
             return true
+
+# End vCPU `vi`'s run for good: no runner enters it again, and its slot may
+# be freed. False while a runner is inside it.
+fn retire(vi: i64) -> bool
+    run_move(vi, RunnerEvent.Kill) or run_state(vi) == RunnerState.Ended
 
 # True when vCPU `vi`'s VM is gone or has ended.
 fn vm_dead_under(vi: i64) -> bool
@@ -2320,20 +2340,28 @@ impl OwnerCpus
     fn spread(self: @OwnerCpus) -> i64
         runner_spread(self.home, self.usable_span())
 
-# A vCPU queued on CPU `cpu`, now Running there, or None. The caller holds
-# g_vm_lock.
+# A vCPU queued on CPU `cpu`, now Running there, or None. Only a live slot
+# is ever Queued, and the move to Running keeps it.
 fn take_queued(cpu: i32) -> Option<i64>
     let first: i64 = g_runner_next[cpu]
     for k in 0..VCPU_CAP
         let vi: i64 = (first + k) % VCPU_CAP
-        if g_vcpu[vi].used and g_vcpu[vi].runner_cpu == cpu and not g_vcpu[vi].running
-            if vm_dead_under(vi)
-                run_move(vi, RunnerEvent.Kill)
-            else if run_move(vi, RunnerEvent.Take)
-                g_vcpu[vi].running = true
+        if atomic_load(@g_vcpu[vi].runner_cpu) == cpu and run_move(vi, RunnerEvent.Take)
+            if g_vcpu[vi].runner_cpu == cpu
                 g_runner_next[cpu] = (vi + 1) % VCPU_CAP
                 return Some(vi)
+            give_back(vi)
     None
+
+# The slot `vi` was freed and started again on another CPU between this
+# CPU's look at it and its take: that CPU runs it.
+fn give_back(vi: i64)
+    let theirs: i32 = g_vcpu[vi].runner_cpu
+    run_move(vi, RunnerEvent.Preempt)
+    kick_runner(theirs)
+
+fn run_queued(vi: i64) -> RunEnd
+    if svm_host_on() then run_loop(vi) else RunEnd.Failed(Errno.NoDev as i64)
 
 # This CPU's idle work (proc/sched.ritz idle_ready): enter one vCPU queued
 # here until it parks, sleeps or ends, or a process or message wants the
@@ -2341,36 +2369,31 @@ fn take_queued(cpu: i32) -> Option<i64>
 pub fn vm_runner_step(cpu: i32) -> bool
     if on_vmx()
         return false
-    let g: SpinGuard = spin_lock(@g_vm_lock)
-    let taken: Option<i64> = take_queued(cpu)
-    spin_unlock(@g_vm_lock, g)
-    let vi: i64 = match taken
+    let vi: i64 = match take_queued(cpu)
         Some(n) => n
         None => return false
-    let end: RunEnd = if svm_host_on() then run_loop(vi) else RunEnd.Failed(Errno.NoDev as i64)
+    let end: RunEnd = if vm_dead_under(vi) then RunEnd.Failed(Errno.Io as i64) else run_queued(vi)
     let event: RunnerEvent = match end
         RunEnd.Halted => RunnerEvent.Park
         RunEnd.Leave(left) => left
         RunEnd.Failed(errno) =>
             g_vcpu[vi].end_errno = Errno.from(errno).unwrap_or(Errno.Io)
             RunnerEvent.End
-    let after: SpinGuard = spin_lock(@g_vm_lock)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     let owner: u64 = if vm >= 0 then g_vm[vm].owner else 0
-    g_vcpu[vi].running = false
     if not run_move(vi, event)
         unreachable("only its runner moves a Running vCPU")
     var tell: bool = false
     match event
         RunnerEvent.Sleep =>
             # sleep.recheck: a VmIpi or a device interrupt stored before the move found it Running
-            # and only kicked; this re-check after the move sees it.
+            # and only kicked; this re-check after the move sees it. In a slot freed since,
+            # and made another vCPU's, the same look is as true of that one.
             if sent_pending(vi)
                 run_move(vi, RunnerEvent.Wake)
         RunnerEvent.Park | RunnerEvent.End => tell = true
         RunnerEvent.Start | RunnerEvent.Take | RunnerEvent.Preempt | RunnerEvent.Wake => pass
         RunnerEvent.Kill => pass
-    spin_unlock(@g_vm_lock, after)
     if tell
         # Its owner is in runner_wait, or in a ShmWait that lists the VM.
         proc_wake_pid(owner, BLOCK_VCPU)
@@ -2527,7 +2550,7 @@ fn startable(id: i64, cpus: @OwnerCpus) -> Result<i64, Errno>
         return Err(Errno.Busy)
     match run_state(vi)
         RunnerState.Owner =>
-            g_vcpu[vi].runner_cpu = cpus.runner_for(g_vcpu[vi].ordinal)
+            atomic_store(@g_vcpu[vi].runner_cpu, cpus.runner_for(g_vcpu[vi].ordinal))
             Ok(vi)
         RunnerState.Parked => Ok(vi)
         RunnerState.Queued | RunnerState.Running | RunnerState.Sleeping => Err(Errno.Busy)
@@ -2680,18 +2703,20 @@ fn stop_runners(id: i64)
         if kicks[c]
             kick_runner(c as i32)
     let were: bool = interrupts_enabled()
-    while runner_inside(id)
+    while not retire_all(id)
         enable_interrupts()
         cpu_pause()
     if not were
         disable_interrupts()
 
-fn runner_inside(id: i64) -> bool
+# Retire the started vCPUs of VM `id`, one a runner has left to its queue
+# since the last look among them. False while a runner is inside one.
+fn retire_all(id: i64) -> bool
     let g: SpinGuard = spin_lock(@g_vm_lock)
-    var inside: bool = false
+    var retired: bool = true
     for vi in 0..VCPU_CAP
-        let mine: bool = g_vcpu[vi].used and g_vcpu[vi].vm == id and g_vcpu[vi].running
-        if mine and run_state(vi) != RunnerState.Owner
-            inside = true
+        let mine: bool = g_vcpu[vi].used and g_vcpu[vi].vm == id
+        if mine and run_state(vi) != RunnerState.Owner and not retire(vi)
+            retired = false
     spin_unlock(@g_vm_lock, g)
-    inside
+    retired

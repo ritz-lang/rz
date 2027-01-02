@@ -236,7 +236,9 @@ vector it waits for the guest's IF) and `VmIdle` (sleep until one comes; it retu
 once while one is pending, so an idle loop sets IF to take it) are served on the vCPU's
 own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI). So is a
 `ClockGettime` of the wall or a monotonic clock: a guest kernel reads it with its locks
-held, and the owner may be busy with a sibling's call (`vm-runner-clock`).
+held, and the owner may be busy with a sibling's call (`vm-runner-clock`). A runner
+enters and leaves a vCPU with no lock, so no other CPU's turn at the slot tables delays
+it (`vm-runner-lock`).
 `VcpuIrq` binds a device interrupt the owner holds to a vCPU: each one goes in the same
 way (`lx run --net vf`, `tools/test_lx_vf_boot.sh`).
 lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:

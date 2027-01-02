@@ -35,7 +35,8 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
 import arch.x86_64.apcall {
-    ApCall, ApCallError, AP_CALL_VM_SMP, AP_CALL_VM_CHURN, ap_call_post, ap_call_wait,
+    ApCall, ApCallError, AP_CALL_VM_SMP, AP_CALL_VM_CHURN, AP_CALL_VM_VISIT, ap_call_post,
+    ap_call_wait,
 }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import arch.x86_64.percpu { cpu_index }
@@ -46,6 +47,7 @@ import proc.sched { sched_start, sched_stop }
 import proc.table { proc_current_slot }
 import syscall.errno { Errno }
 import sync.mbox { mbox_kick, mbox_kicks_taken }
+import sync.spin { SpinGuard }
 import vm.runner { RunShare, runner_free_cpu }
 import vm.guest {
     GUEST_WAKES_AT, GUEST_TIMER_READY_AT, GUEST_TIMER_GO_AT, GUEST_BEAT_AT, GUEST_STOP_AT,
@@ -62,6 +64,7 @@ import vm.smp_guest {
 import vm.svm {
     vm_alloc, vm_free, vcpu_alloc, vcpu_drop, vcpu_run, vcpu_rax, vcpu_set_rip, runner_start,
     runner_wait, runner_look, runner_has_news, vcpu_inject, vcpu_exits, vcpu_last_cpu,
+    vm_slots_hold, vm_slots_release,
 }
 
 # Owners the churners make their VMs for. No process has either id, so a
@@ -92,6 +95,8 @@ var g_ap_run: i64 = 0
 var g_churn_rounds: i64 = 0
 var g_churn_stop: u32 = 0
 var g_churn_error: Option<SmpError> = None
+# The messages the lock test's AP has left its guest for (atomic).
+var g_ap_visits: i64 = 0
 
 # The interrupt test's AP half: run the vCPU the BSP made for it. Called
 # from the AP's idle loop by apcall.ritz: 0 when the guest halted with no
@@ -692,6 +697,81 @@ pub fn vm_runner_clock_boot_test() -> bool
     match clock_test()
         Ok(_) =>
             klog("[vm-runner] a started vCPU read the clock without its owner\n")
+            true
+        Err(e) =>
+            e.report()
+            false
+
+# The lock test's AP half: counts the message its guest left the CPU for.
+# Called from the AP's idle loop by apcall.ritz.
+pub fn vm_smp_ap_visit()
+    atomic_fetch_add(@g_ap_visits, 1)
+
+fn visited() -> bool
+    let deadline: u64 = deadline_after_us(KICK_WAIT_US)
+    while atomic_load(@g_ap_visits) == 0
+        if deadline_passed(deadline)
+            return false
+        cpu_pause()
+    true
+
+# The beating guest on AP `cpu` leaves it for a message and comes back,
+# with this CPU holding the slot tables' lock all the while.
+fn leaves_and_returns(guest: @SmpGuest, cpu: i32) -> Result<(), SmpError>
+    atomic_store(@g_ap_visits, 0)
+    let held: SpinGuard = vm_slots_hold()
+    let call: ApCall = ap_call_post(cpu, AP_CALL_VM_VISIT)
+    let left: bool = visited()
+    let beat: u32 = atomic_load(guest.word(GUEST_BEAT_AT))
+    let back: bool = left and word_moved(guest, GUEST_BEAT_AT, beat, KICK_WAIT_US)
+    # The reply's wait may hold no lock.
+    vm_slots_release(held)
+    if ap_call_wait(call).is_err()
+        return Err(SmpError.ApCall)
+    if not left
+        return Err(SmpError.KeptOut("leave its guest"))
+    if not back
+        return Err(SmpError.KeptOut("enter its guest again"))
+    Ok(())
+
+# The beating guest, inside its runner, is neither freed nor moved.
+fn left_alone(guest: @SmpGuest) -> Result<(), SmpError>
+    if vcpu_set_rip(guest.vcpu, GUEST_GPA)
+        return Err(SmpError.Touched("given a new RIP"))
+    vcpu_drop(guest.vcpu)
+    if vcpu_exits(guest.vcpu).is_none()
+        return Err(SmpError.Touched("freed"))
+    Ok(())
+
+fn run_beside_lock(guest: @SmpGuest) -> Result<(), SmpError>
+    match runner_start(guest.vcpu)
+        Ok(_) => pass
+        Err(e) => return Err(SmpError.Run("start", e as i64))
+    if not word_moved(guest, GUEST_BEAT_AT, 0, KICK_WAIT_US)
+        return Err(SmpError.NoBeat)
+    left_alone(guest)?
+    leaves_and_returns(guest, entered_on(guest, 0)?)?
+    atomic_store(guest.word(GUEST_STOP_AT), 1)
+    match look_for_halt(guest.vm)
+        Ok(_) => held_ok(guest)
+        Err(e) => Err(SmpError.Run("no halt after the lock", e as i64))
+
+fn lock_test() -> Result<(), SmpError>
+    match first_ap()
+        Some(_) => pass
+        None => return Err(SmpError.NoAp)
+    let guest: SmpGuest = make_guest(USER_AP, GuestKind.Spin)?
+    let done: Result<(), SmpError> = run_beside_lock(@guest)
+    guest.end()
+    done
+
+# A started vCPU gives its CPU up for a message and takes it back while
+# another CPU holds the slot tables' lock, and is not freed or moved while
+# its runner is inside it. Needs SVM and a started AP.
+pub fn vm_runner_lock_boot_test() -> bool
+    match lock_test()
+        Ok(_) =>
+            klog("[vm-runner] a vCPU left its CPU and came back with the slot tables locked\n")
             true
         Err(e) =>
             e.report()
