@@ -1276,8 +1276,8 @@ import goliath.namespace { ns_stub_remove }
 
 fn has_size(fd: i32, size: i64) -> bool
     match sys_fstat(fd)
-        Some(st) => st.size as i64 == size
-        None => false
+        Ok(st) => st.size as i64 == size
+        Err(_) => false
 
 fn write_through_the_dup()
     let _ = sys_fs_write(4, c"XY", 2)
@@ -1358,10 +1358,10 @@ import goliath.namespace { ns_stub_remove, ns_stub_write }
 
 fn is_file_of(fd: i32, want: *u8, size: i64) -> bool
     match sys_fstat(fd)
-        Some(st) =>
+        Ok(st) =>
             if st.size as i64 != size
                 return false
-        None => return false
+        Err(_) => return false
     sys_lseek(fd, 0, Whence.Set as i32).is_ok() and reads(fd, want, size as u64)
 
 fn rename_over_the_name()
