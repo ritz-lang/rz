@@ -1,0 +1,84 @@
+# goliathd.polling: whether the service looks for the next request or sleeps
+#
+# After a round that answered something the service polls its exchanges for a
+# window (STORAGE_SERVICE.md 4.1, rule 3): a caller on another CPU that asks
+# again at once is answered with no wake on either side. Whoever sleeps on an
+# answer is told of it before the poll begins.
+#
+# There is no window
+# - after a round that answered nothing: an idle service sleeps;
+# - while a caller that runs on the service's own CPU is active, for it can
+#   ask again only once the service sleeps. One such caller stops the poll
+#   for every exchange: the others then pay a wake a call, and it would
+#   otherwise wait out a window before each of its own;
+# - while a request waits for the disk, whose interrupt must end the wait.
+
+import ritzlib.gvec { Vec }
+import ritzlib.shm { Arrival, POLL_WINDOW_US, poll_before_park }
+import goliath.uberblock_ring { LabelDevice }
+import blockdrv.blk_labels { Gathering }
+import goliathd.server { Round, Server }
+
+# Rounds with an answer, after one to a caller on the service's own CPU,
+# that are followed by no poll: what counts as that caller being active.
+const BESIDE_ROUNDS: i64 = 64
+
+# Answers the service may give between two looks at its commit deadline, its
+# inbox and svcd's page, which a round that follows a poll leaves out: each
+# look is a system call or two, and an answer may take a sync.
+pub const ANSWERS_A_LOOK: i64 = 64
+
+# What wakes the client of an exchange.
+pub trait Notifier
+    fn wake(self: @&Self, exchange: u64)
+
+# The requests of every exchange, as what a poll looks at.
+struct Requests<D>
+    server: @Server<D>
+
+impl<D: LabelDevice + Gathering> Arrival for Requests<D>
+    fn has_arrived(self: @Requests<D>) -> bool
+        self.server.has_requests()
+
+pub struct Polling
+    beside_left: i64              # rounds with an answer before it polls again
+    unlooked: i64                 # answers since the inbox was last looked at
+
+impl Polling
+    pub fn new() -> Polling
+        Polling { beside_left: 0, unlooked: 0 }
+
+    # Whether a poll may follow round `r`, called once for each round.
+    # `is_reading`: a request waits for the disk.
+    fn is_worth(self: @&Polling, r: @Round, is_reading: bool) -> bool
+        if r.answered == 0
+            return false
+        self.unlooked += r.answered
+        if r.beside
+            self.beside_left = BESIDE_ROUNDS
+            return false
+        if self.beside_left > 0
+            self.beside_left -= 1
+            return false
+        not is_reading and self.unlooked < ANSWERS_A_LOOK
+
+    # The inbox is about to be looked at.
+    fn looks(self: @&Polling)
+        self.unlooked = 0
+
+# After round `r` of `server`: true when a request is there for another round
+# at once, polled for if need be. False when the service is to see to its
+# commit and its inbox, and sleep if nothing came. Before a
+# poll every client `r` owes a wake has had it, and `r` owes none.
+pub fn another_round<D: LabelDevice + Gathering, N: Notifier>(
+    polling: @&Polling, server: @&Server<D>, r: @&Round, notifier: @&N,
+) -> bool
+    let is_reading: bool = server.waiting() > 0 or server.pool().disk().reads_in_flight() > 0
+    if polling.is_worth(r, is_reading)
+        for i in 0..r.notify.len()
+            notifier.wake(r.notify[i])
+        r.notify.clear()
+        if poll_before_park(@Requests { server: @*server }, POLL_WINDOW_US)
+            return true
+    polling.looks()
+    false
