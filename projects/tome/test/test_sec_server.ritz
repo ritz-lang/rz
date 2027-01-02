@@ -1,0 +1,96 @@
+# test/test_sec_server.ritz - the built tome-server, asked over loopback
+import ritzlib.command { Command }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.result
+import ritzlib.span
+import ritzlib.string { String, string_new, string_from_bytes }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Background, spawn_background }
+import ritzlib.time { sleep_ms }
+
+const SERVER: StrView = "build/debug/tome-server"
+const CONNECT_TRIES: i64 = 100
+const CONNECT_PAUSE_MS: i64 = 20
+const REPLY_TIMEOUT_MS: i32 = 2000
+
+[[test_helper]]
+fn free_port() -> i32
+    var probe: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a TCP socket opens"
+            return 0
+    defer probe.close()
+    assert probe.bind("127.0.0.1", 0).is_ok(), "the probe binds"
+    match probe.local_port()
+        Ok(port) => port
+        Err(_) =>
+            assert false, "the probe has a port"
+            0
+
+# The reply to `request`, the first thing said on a fresh connection to
+# `port`. Waits for the server to listen.
+[[test_helper]]
+fn ask(port: i32, request: StrView) -> String
+    for _ in 0..CONNECT_TRIES
+        var s: Socket = match socket_tcp()
+            Ok(opened) => opened
+            Err(_) =>
+                assert false, "a TCP socket opens"
+                return string_new()
+        defer s.close()
+        if s.connect("127.0.0.1", port).is_ok()
+            s.set_io_timeout(REPLY_TIMEOUT_MS)
+            s.send_str(request)
+            var got: Vec<u8> = vec_new<u8>()
+            match s.recv(@&got, 256)
+                Ok(_) => return string_from_bytes(span_from_vec<u8>(@got))
+                Err(_) =>
+                    assert false, "the server answers"
+        sleep_ms(CONNECT_PAUSE_MS)
+    assert false, "the server listens"
+    string_new()
+
+# `tome-server --password secret` on `port`, with `-w 1` when `workers`.
+[[test_helper]]
+fn serve(port: i32, workers: bool) -> Background
+    var port_text: String = string_new()
+    port_text.push_i64(port as i64)
+    var program: Command = Command.new(SERVER)
+    program.arg("--password")
+    program.arg("secret")
+    program.arg("--port")
+    program.arg(port_text.as_view())
+    if workers
+        program.arg("-w")
+        program.arg("1")
+    match spawn_background(@&program)
+        Ok(running) => running
+        Err(_) =>
+            assert false, "tome-server starts"
+            unreachable("a failed assert ends the test")
+
+[[test]]
+fn test_server_refuses_a_client_without_the_password() -> i32
+    let port: i32 = free_port()
+    let server: Background = serve(port, false)
+    let reply: String = ask(port, "PING\r\n")
+    assert (reply.as_view()).starts_with("-NOAUTH"), "single-process mode asks for the password"
+    0
+
+[[test]]
+fn test_worker_refuses_a_client_without_the_password() -> i32
+    let port: i32 = free_port()
+    let server: Background = serve(port, true)
+    let reply: String = ask(port, "PING\r\n")
+    assert (reply.as_view()).starts_with("-NOAUTH"), "multi-process mode asks for the password"
+    0
+
+[[test]]
+fn test_worker_accepts_the_password() -> i32
+    let port: i32 = free_port()
+    let server: Background = serve(port, true)
+    let reply: String = ask(port, "AUTH secret\r\n")
+    assert (reply.as_view()).starts_with("+OK"), "multi-process mode takes the password"
+    0
