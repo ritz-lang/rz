@@ -15,11 +15,11 @@
 # the start. A frame whose CRC does not match, or whose data is damaged,
 # plays as silence for the granules it spoils.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import decoder { AudioFormat, Decoder, DecodeError }
+import decoder { AudioFormat, Decoder, DecodeError, zeroed_buffer }
 import mp3_bands { Bands, GRANULE_LINES }
 import mp3_bits { Mp3Bits }
 import mp3_header { FrameHeader, Gapless, HeaderFault, InfoTag, crc_matches, id3v2_len }
@@ -98,12 +98,13 @@ enum FrameFault
 impl Mp3Decoder
     # A decoder at the first sample of the MP3 file `bytes`. Err when there
     # is no Layer III frame (NotMpeg), when the stream is free format
-    # (FreeFormat) or Layer I or II (UnsupportedLayer), or when an ID3v2
-    # tag runs past the end (Truncated).
+    # (FreeFormat) or Layer I or II (UnsupportedLayer), when an ID3v2 tag
+    # runs past the end (Truncated), or when there is no memory for the
+    # frame index or a buffer (OutOfMemory).
     pub fn new(bytes: [u8]) -> Result<Mp3Decoder, DecodeError>
         let audio_at: i64 = skip_id3v2(bytes)?
         let first_at: i64 = first_frame(bytes, audio_at)?
-        var frames: Vec<IndexedFrame> = index_frames(bytes, first_at)
+        var frames: Vec<IndexedFrame> = index_frames(bytes, first_at)?
         if frames.len() == 0
             return Err(DecodeError.NotMpeg)
         let first: FrameHeader = frames.get(0).header
@@ -131,8 +132,8 @@ impl Mp3Decoder
             pos: 0,
             next: 0,
             held: None,
-            pcm: vec_zeroed<i16>(samples * channels),
-            layer3: Layer3State.new()
+            pcm: zeroed_buffer<i16>(samples * channels)?,
+            layer3: Layer3State.new()?
         })
 
     # Makes `pcm` hold MP3 frame `k`, decoding from two frames before it
@@ -214,14 +215,14 @@ impl Decoder for Mp3Decoder
 
 
 impl Layer3State
-    fn new() -> Layer3State
-        Layer3State {
-            left: ChannelState.new(),
-            right: ChannelState.new(),
-            lines: vec_zeroed<i64>(GRANULE_LINES),
-            scratch: vec_zeroed<f64>(GRANULE_LINES),
-            main: vec_zeroed<u8>(MAIN_DATA_MAX)
-        }
+    fn new() -> Result<Layer3State, DecodeError>
+        Ok(Layer3State {
+            left: ChannelState.new()?,
+            right: ChannelState.new()?,
+            lines: zeroed_buffer<i64>(GRANULE_LINES)?,
+            scratch: zeroed_buffer<f64>(GRANULE_LINES)?,
+            main: zeroed_buffer<u8>(MAIN_DATA_MAX)?
+        })
 
     fn reset(self: @&Layer3State)
         self.left.synth.reset()
@@ -272,13 +273,13 @@ impl Layer3State
 
 
 impl ChannelState
-    fn new() -> ChannelState
-        ChannelState {
-            synth: Synth.new(),
-            sf: ScaleFactors.new(),
-            bands: Bands.new(),
-            xr: vec_zeroed<f64>(GRANULE_LINES)
-        }
+    fn new() -> Result<ChannelState, DecodeError>
+        Ok(ChannelState {
+            synth: Synth.new()?,
+            sf: ScaleFactors.new()?,
+            bands: Bands.new()?,
+            xr: zeroed_buffer<f64>(GRANULE_LINES)?
+        })
 
     # Scale factors, Huffman data and requantisation of the granule in
     # `slot`, into `xr`. Leaves `bits` at the end of its part2_3 data, also
@@ -400,22 +401,24 @@ fn confirmed(bytes: [u8], at: i64, h: @FrameHeader) -> bool
 
 
 # Each whole frame of the stream that starts with the frame at `first_at`,
-# resyncing past bytes that are not a frame of it.
-fn index_frames(bytes: [u8], first_at: i64) -> Vec<IndexedFrame>
+# resyncing past bytes that are not a frame of it. OutOfMemory when there is
+# no room to list them all.
+fn index_frames(bytes: [u8], first_at: i64) -> Result<Vec<IndexedFrame>, DecodeError>
     var frames: Vec<IndexedFrame> = vec_new<IndexedFrame>()
     let first: FrameHeader = match parse_header(bytes, first_at)
         Ok(h) => h
-        Err(_) => return frames
+        Err(_) => return Ok(frames)
     var at: i64 = first_at
     while at < bytes.len
         match stream_frame(bytes, at, @first)
             Some(h) =>
                 if h.length() > bytes.len - at
-                    return frames
-                frames.push(IndexedFrame { at: at, header: h })
+                    return Ok(frames)
+                if not frames.push(IndexedFrame { at: at, header: h })
+                    return Err(DecodeError.OutOfMemory)
                 at += h.length()
             None => at = resync(bytes, at + 1, @first)
-    frames
+    Ok(frames)
 
 
 # The header at `at` when it is a frame of `first`'s stream.
