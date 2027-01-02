@@ -1,0 +1,180 @@
+# ipcperm: what the three kinds of System V IPC object share: how a key and
+# an id name one, who may use it, and why a call on it is refused.
+#
+# Semaphore sets (lib.sysvsem), message queues (lib.sysvmsg) and shared
+# memory segments (lib.shm) each keep an IpcPerm in every slot of a table.
+
+import ritzlib.endian { endian_read_u32_le, endian_write_u16_le, endian_write_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.caps { Cap }
+import lib.creds { Creds }
+import lib.layout {
+    E2BIG, EACCES, EAGAIN, EEXIST, EFBIG, EIDRM, EINTR, EINVAL, ENOENT, ENOMEM, ENOMSG, ENOSPC,
+    EPERM, ERANGE,
+}
+
+# The key that always makes a new object.
+pub const IPC_PRIVATE: i32 = 0
+# The get calls' flags: make the object, and refuse one that exists.
+pub const IPC_CREAT: u64 = 0x200
+pub const IPC_EXCL: u64 = 0x400
+# An operation's: fail with EAGAIN or ENOMSG where it would wait.
+pub const IPC_NOWAIT: u64 = 0x800
+# struct ipc64_perm, which opens each kind's `_ds`.
+pub const IPC_PERM_BYTES: i64 = 48
+# Linux's IPCMNI: an id is a sequence number times this plus the slot, so
+# the id of a removed object does not name the next one in its slot.
+pub const ID_STRIDE: i64 = 32768
+
+const SEQ_LIMIT: i64 = 65536
+const MODE_BITS: u32 = 0x1FF
+const OWNER_SHIFT: u32 = 6
+const GROUP_SHIFT: u32 = 3
+const CLASS_BITS: u32 = 7
+pub const READ_BIT: u32 = 4
+pub const WRITE_BIT: u32 = 2
+
+# Why an IPC call is refused, or what ended its wait.
+pub enum IpcError
+    NotFound                # ENOENT: no object has the key
+    Exists                  # EEXIST: IPC_CREAT | IPC_EXCL of a key in use
+    Invalid                 # EINVAL: a size or a number out of range, or a stale id
+    Denied                  # EACCES: the mode refuses the caller
+    NotPermitted            # EPERM: only the owner or creator may do this
+    NoSpace                 # ENOSPC: every slot is taken
+    NoMemory                # ENOMEM: no room for a message, or for what to undo
+    TooBig                  # E2BIG: a message longer than the caller's buffer
+    BadNumber               # EFBIG: a semop names a semaphore past the set's last
+    Range                   # ERANGE: a semaphore's value would leave its range
+    WouldWait               # EAGAIN: IPC_NOWAIT where the call would wait
+    NoMessage               # ENOMSG: IPC_NOWAIT with no message of the type
+    Removed                 # EIDRM: the object went while the call waited for it
+    Interrupted             # EINTR
+
+impl IpcError
+    # The negative errno Linux returns for it.
+    pub fn errno(self: IpcError) -> i64
+        match self
+            NotFound => ENOENT
+            Exists => EEXIST
+            Invalid => EINVAL
+            Denied => EACCES
+            NotPermitted => EPERM
+            NoSpace => ENOSPC
+            NoMemory => ENOMEM
+            TooBig => E2BIG
+            BadNumber => EFBIG
+            Range => ERANGE
+            WouldWait => EAGAIN
+            NoMessage => ENOMSG
+            Removed => EIDRM
+            Interrupted => EINTR
+
+# What IPC_SET changes in any object's IpcPerm.
+pub struct IpcOwner
+    uid: u32
+    gid: u32
+    mode: u32
+
+# An object's key, sequence number, ids and mode. All zeros until its slot
+# is first used.
+pub struct IpcPerm
+    key: i32                # IPC_PRIVATE once the object is removed
+    uid: u32
+    gid: u32
+    cuid: u32
+    cgid: u32
+    mode: u32
+    seq: i64
+
+# Whether an object is as large as a get call asks.
+pub enum Fit
+    LargeEnough
+    TooSmall
+
+# The access a get call's flags ask of an existing object: the owner, group
+# and other bits of its mode argument folded together, as Linux does.
+fn asked(flags: u64) -> u32
+    let mode: u32 = (flags as u32) & MODE_BITS
+    ((mode >> OWNER_SHIFT) | (mode >> GROUP_SHIFT) | mode) & CLASS_BITS
+
+impl IpcPerm
+    # A new object's, made by `who` with the mode in the low nine bits of
+    # `flags`, in the slot whose last object had `last_seq`.
+    pub fn new(key: i32, flags: u64, who: @Creds, last_seq: i64) -> IpcPerm
+        IpcPerm {
+            key: key, uid: who.euid, gid: who.egid, cuid: who.euid, cgid: who.egid,
+            mode: (flags as u32) & MODE_BITS, seq: (last_seq + 1) % SEQ_LIMIT,
+        }
+
+    # The id of the object in `slot`.
+    pub fn id(self: @IpcPerm, slot: i64) -> i64
+        self.seq * ID_STRIDE + slot
+
+    # Whether `id` names the object in its slot, not one removed from there.
+    pub fn is_named(self: @IpcPerm, id: i64) -> bool
+        self.seq == id / ID_STRIDE
+
+    # The access bits the mode grants `who`: the owner's, the group's or
+    # everyone else's.
+    fn granted(self: @IpcPerm, who: @Creds) -> u32
+        if who.euid == self.uid or who.euid == self.cuid
+            return (self.mode >> OWNER_SHIFT) & CLASS_BITS
+        if who.in_group(self.gid) or who.in_group(self.cgid)
+            return (self.mode >> GROUP_SHIFT) & CLASS_BITS
+        self.mode & CLASS_BITS
+
+    # Whether `who` may have the access bits in `want`: CAP_IPC_OWNER may
+    # have any (ipcperms).
+    pub fn permits(self: @IpcPerm, who: @Creds, want: u32) -> bool
+        who.capable(Cap.IpcOwner) or (want & ~self.granted(who)) == 0
+
+    # Whether `who` owns or created the object.
+    pub fn owned_by(self: @IpcPerm, who: @Creds) -> bool
+        who.euid == self.uid or who.euid == self.cuid
+
+    # Whether `who` may change or remove the object, as IPC_SET and
+    # IPC_RMID ask.
+    pub fn controlled_by(self: @IpcPerm, who: @Creds) -> bool
+        who.capable(Cap.SysAdmin) or self.owned_by(who)
+
+    # Whether a get call with `flags` may have this object, which has its key.
+    pub fn reuse(self: @IpcPerm, flags: u64, who: @Creds, size: Fit) -> Result<(), IpcError>
+        if (flags & IPC_CREAT) != 0 and (flags & IPC_EXCL) != 0
+            return Err(IpcError.Exists)
+        if size == Fit.TooSmall
+            return Err(IpcError.Invalid)
+        if not self.permits(who, asked(flags))
+            return Err(IpcError.Denied)
+        Ok(())
+
+    # IPC_SET: the owner's ids and the mode's low nine bits.
+    pub fn set(self: @&IpcPerm, to: IpcOwner)
+        self.uid = to.uid
+        self.gid = to.gid
+        self.mode = to.mode & MODE_BITS
+
+    # As struct ipc64_perm in the first IPC_PERM_BYTES of `out`, showing
+    # `extra` mode bits besides its own.
+    pub fn write(self: @IpcPerm, out: [u8], extra: u32)
+        endian_write_u32_le(out, 0, self.key as u32)
+        endian_write_u32_le(out, 4, self.uid)
+        endian_write_u32_le(out, 8, self.gid)
+        endian_write_u32_le(out, 12, self.cuid)
+        endian_write_u32_le(out, 16, self.cgid)
+        endian_write_u32_le(out, 20, self.mode | extra)
+        endian_write_u16_le(out, 24, (self.seq & 0xFFFF) as u16)
+
+# The slot `id` is in, of a table of `cap`; None for an id no slot has.
+pub fn ipc_slot(id: i64, cap: i64) -> Option<i64>
+    let slot: i64 = id % ID_STRIDE
+    if id < 0 or slot >= cap then None else Some(slot)
+
+# What IPC_SET takes from the struct ipc64_perm that opens `raw`.
+pub fn read_ipc_owner(raw: [u8]) -> IpcOwner
+    IpcOwner {
+        uid: endian_read_u32_le(raw, 4), gid: endian_read_u32_le(raw, 8),
+        mode: endian_read_u32_le(raw, 20),
+    }

@@ -1,0 +1,105 @@
+# semundo: what SEM_UNDO leaves processes to give back.
+#
+# A row is one process's for one semaphore of one set, so a semaphore that
+# goes up and down has one change to undo, not a list. All zeros is an empty
+# ledger, as lxk's zeroed pool starts.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.ipcperm { IpcError }
+
+# What processes have to undo, one row for each semaphore of each process.
+pub const UNDO_CAP: i64 = 4096
+# The most one process gives back or takes of a semaphore (SEMAEM).
+pub const UNDO_MAX: i32 = 32767
+
+# What process `owner` gives back to semaphore `num` of the set in `slot`.
+pub struct Undo
+    owner: i32              # 0 for a free row
+    slot: i16
+    num: u16
+    change: i32
+
+pub struct UndoLedger
+    rows: [UNDO_CAP]Undo
+    top: i64                # every row in use is below this
+
+impl Undo
+    fn free() -> Undo
+        Undo { owner: 0, slot: 0, num: 0, change: 0 }
+
+    fn is_of(self: @Undo, slot: i64) -> bool
+        self.owner != 0 and self.slot as i64 == slot
+
+impl UndoLedger
+    pub fn new() -> UndoLedger
+        UndoLedger { rows: [Undo.free(); UNDO_CAP], top: 0 }
+
+    fn row(self: @UndoLedger, slot: i64, num: i64, owner: i64) -> Option<i64>
+        for i in 0..self.top
+            let row: @Undo = @self.rows[i]
+            if row.is_of(slot) and row.num as i64 == num and row.owner as i64 == owner
+                return Some(i)
+        None
+
+    # Make sure `owner` has a row for semaphore `num` of the set in `slot`,
+    # so that `note` can't fail for want of one. Err(NoMemory) when they
+    # run out.
+    pub fn reserve(self: @&UndoLedger, slot: i64, num: i64, owner: i64) -> Result<(), IpcError>
+        if self.row(slot, num, owner).is_some()
+            return Ok(())
+        let free: i64 = self.free_row()?
+        self.rows[free] = Undo {
+            owner: owner as i32, slot: slot as i16, num: num as u16, change: 0
+        }
+        Ok(())
+
+    fn free_row(self: @&UndoLedger) -> Result<i64, IpcError>
+        for i in 0..self.top
+            if self.rows[i].owner == 0
+                return Ok(i)
+        if self.top == UNDO_CAP
+            return Err(IpcError.NoMemory)
+        self.top += 1
+        Ok(self.top - 1)
+
+    # `owner` changed the semaphore by `change`, in a row it reserved, and
+    # has that to undo. Err(Range), and no change, past UNDO_MAX.
+    pub fn note(
+        self: @&UndoLedger, slot: i64, num: i64, owner: i64, change: i32
+    ) -> Result<(), IpcError>
+        match self.row(slot, num, owner)
+            Some(row) =>
+                let left: i32 = self.rows[row].change - change
+                if left > UNDO_MAX or left < -UNDO_MAX - 1
+                    return Err(IpcError.Range)
+                self.rows[row].change = left
+                Ok(())
+            None => unreachable("a row is reserved before the operations")
+
+    # The next thing `owner` has to give back, its row now free; None when
+    # there is no more.
+    pub fn take(self: @&UndoLedger, owner: i64) -> Option<Undo>
+        for i in 0..self.top
+            let undo: Undo = self.rows[i]
+            if undo.owner as i64 == owner
+                self.rows[i] = Undo.free()
+                while self.top > 0 and self.rows[self.top - 1].owner == 0
+                    self.top -= 1
+                return Some(undo)
+        None
+
+    # Nobody has anything to undo to semaphore `num` of the set in `slot`, or
+    # to any of them for None.
+    pub fn forget(self: @&UndoLedger, slot: i64, num: Option<i64>)
+        for i in 0..self.top
+            let row: @&Undo = @&self.rows[i]
+            if row.is_of(slot) and row.num as i64 == num.unwrap_or(row.num as i64)
+                row.change = 0
+
+    # The set in `slot` is gone, and its rows with it.
+    pub fn remove_set(self: @&UndoLedger, slot: i64)
+        for i in 0..self.top
+            if self.rows[i].is_of(slot)
+                self.rows[i].owner = 0
