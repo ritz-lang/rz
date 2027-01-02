@@ -1,0 +1,189 @@
+# room_probe: the programs svcd's boot test makes instances of a template
+# with (tools/test_svcd_boot.sh). Its argument is what it does:
+#
+#     room NAME MODEL PROJECT   an instance: say what it was given and what of
+#                               the tree it sees, and keep a child running
+#     beat NAME                 that child: a line every half second
+#     make                      make, enable and remove the instances, with the
+#                               `instances` right on the template alone; on the
+#                               next boot, look at what is left of them
+#     watch                     with every other right, list them and be
+#                               refused a third
+
+import ritzlib.cap { CapHandle }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, dir_open, mkdir_all, path_exists, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { stdout_line_buffered }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_nanos }
+import run_svc { own_job, run_svc }
+
+const ROOMS: StrView = "/var/rooms"
+const MIRRORS: StrView = "/var/mirrors"
+const KEPT: StrView = "/var/lib/svcd/instances/room@den.toml"
+const WATCHED_MARK: StrView = "/tmp/room_probe.watched"
+const PROGRAM: StrView = "/test/room_probe"
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+const POLL_MS: i64 = 100
+const BEAT_MS: i64 = 500
+const NS_PER_MS: i64 = 1000000
+
+pub fn main(args: Span<StrView>) -> i32
+    stdout_line_buffered()
+    if args.len < 2
+        return EXIT_USAGE
+    match args[1]
+        "room" => if args.len == 5 then room(args[2], args[3], args[4]) else EXIT_USAGE
+        "beat" => if args.len == 3 then beat(args[2]) else EXIT_USAGE
+        "make" => if path_exists(KEPT) then look_again() else make()
+        "watch" => watch()
+        _ => EXIT_USAGE
+
+fn now_ms() -> i64
+    now_nanos() / NS_PER_MS
+
+fn hold() -> i32
+    loop
+        sleep_ms(POLL_MS)
+
+fn room(name: StrView, model: StrView, project: StrView) -> i32
+    let home: StrView = env_get("HOME").unwrap_or("none")
+    print("[room_probe] {name} has model={model} project={project} home={home}\n")
+    say_write(name, path_join(ROOMS, name).as_view())
+    for other in ["porch", "den"]
+        if not other.eq(name)
+            say_write(name, path_join(ROOMS, other).as_view())
+    say_list(name, ROOMS)
+    say_read(name, path_join(MIRRORS, "ritz/head").as_view())
+    say_read(name, path_join(MIRRORS, "shed/head").as_view())
+    say_read(name, "/etc/services/room@.toml")
+    match begin_beat(name)
+        Ok(_) => hold()
+        Err(e) =>
+            print("[room_probe] {name} started no child: {e.name()}\n")
+            EXIT_FAILED
+
+fn say_write(name: StrView, dir: StrView)
+    match write_file(path_join(dir, "mark").as_view(), name)
+        Ok(_) => print("[room_probe] {name} wrote in {dir}\n")
+        Err(e) => print("[room_probe] {name} may not write in {dir}: {e.name()}\n")
+
+fn say_read(name: StrView, path: StrView)
+    match read_file(path)
+        Ok(_) => print("[room_probe] {name} read {path}\n")
+        Err(e) => print("[room_probe] {name} may not read {path}: {e.name()}\n")
+
+# The names `name` is shown in `dir`, which only the kernel's way to a directory
+# of its own gives it a view of.
+fn say_list(name: StrView, dir: StrView)
+    var entries: DirIter = match dir_open(dir)
+        Ok(d) => d
+        Err(e) =>
+            print("[room_probe] {name} may not list {dir}: {e.name()}\n")
+            return
+    var seen: String = string_new()
+    loop
+        match entries.next_entry()
+            Some(entry) => format_into(@&seen, " {entry.name}")
+            None => break
+    print("[room_probe] {name} sees in {dir}:{seen.as_view()}\n")
+
+# The child of `name`'s instance, in the instance's own job.
+fn begin_beat(name: StrView) -> Result<Child, Errno>
+    let handle: CapHandle = match own_job()
+        Some(h) => h
+        None => return Err(Errno.Perm)
+    let job: Job = Job.from_handle(handle)
+    let words: []StrView = [PROGRAM, "beat", name]
+    var cmd: Command = command(PROGRAM, @words)
+    cmd.in_job(@job)
+    cmd.spawn()
+
+fn beat(name: StrView) -> i32
+    loop
+        print("[room_probe] {name} child at {now_ms()} ms\n")
+        sleep_ms(BEAT_MS)
+
+# Run svc with `words`, and print how it exited.
+fn ask(words: [StrView])
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("svc")
+    var asked: String = string_new()
+    for word in words
+        argv.push(word)
+        format_into(@&asked, " {word}")
+    match run_svc(@argv)
+        Ok(code) => print("[room_probe]{asked.as_view()} exited {code} at {now_ms()} ms\n")
+        Err(why) => print("[room_probe]{asked.as_view()}: {why}\n")
+
+fn create(instance: StrView, project_param: StrView)
+    ask([
+        "instance", "create", instance, "--param", "model=opus 5", "--param", project_param,
+    ])
+
+# What stands in for the directories the maker of an instance makes.
+fn lay_out() -> Result<(), Errno>
+    for name in ["porch", "den"]
+        mkdir_all(path_join(ROOMS, name).as_view())?
+    for project in ["ritz", "shed"]
+        let dir: String = path_join(MIRRORS, project)
+        mkdir_all(dir.as_view())?
+        write_file(path_join(dir.as_view(), "head").as_view(), "main\n")?
+    Ok(())
+
+fn make() -> i32
+    match lay_out()
+        Ok(_) => pass
+        Err(e) =>
+            print("[room_probe] no directories for the rooms: {e.name()}\n")
+            return EXIT_FAILED
+    create("room@attic", "project=..")
+    create("room@attic", "project=ritz/../shed")
+    create("attic@room", "project=ritz")
+    ask(["instance", "create", "room@attic", "--param", "model=x"])
+    ask(["status", "room@attic"])
+    create("room@porch", "project=ritz")
+    create("room@porch", "project=ritz")
+    create("room@den", "project=ritz")
+    ask(["enable", "--now", "room@porch"])
+    ask(["enable", "--now", "room@den"])
+    ask(["status", "room@porch"])
+    ask(["status", "room@den"])
+    ask(["status", "verb_off"])
+    while not path_exists(WATCHED_MARK)
+        sleep_ms(POLL_MS)
+    ask(["instance", "remove", "room@porch"])
+    sleep_ms(2 * BEAT_MS)
+    ask(["status", "room@porch"])
+    print("[room_probe] made\n")
+    hold()
+
+fn look_again() -> i32
+    ask(["status", "room@den"])
+    ask(["status", "room@porch"])
+    print("[room_probe] looked again\n")
+    hold()
+
+# Once both instances have left their mark, see that both are listed.
+fn watch() -> i32
+    for name in ["porch", "den"]
+        let mark: String = path_join(path_join(ROOMS, name).as_view(), "mark")
+        while not path_exists(mark.as_view())
+            sleep_ms(POLL_MS)
+    ask(["list"])
+    create("room@shed", "project=ritz")
+    ask(["instance", "remove", "room@den"])
+    match write_file(WATCHED_MARK, "1\n")
+        Ok(_) => print("[room_probe] watched\n")
+        Err(e) => print("[room_probe] could not write {WATCHED_MARK}: {e.name()}\n")
+    hold()

@@ -76,6 +76,21 @@
 #   - svcstore moves the logs to the disk, and the second boot reads both
 #     boots' lines.
 #
+# And the room_probe services, in the same two boots: room_maker, whose one
+# right at svcd is `instances` on the template `room@`, and room_watch, which
+# has every other (docs/SUPERVISOR.md 26):
+#
+#   - room_maker makes room@porch and room@den; each has its name, its
+#     parameters and its environment, writes in its own directory and is
+#     refused the other's, the one above, and a project it was not made for;
+#   - a parameter that is no path component, one left out, another
+#     template's and a second room@porch are each refused, and why is said;
+#   - `svc status` and room_watch's `svc list` show both, and room_watch may
+#     neither make nor remove one;
+#   - `svc instance remove room@porch` ends its child with it, and no
+#     directory of it;
+#   - room@den, enabled, runs again after the reboot, and room@porch does not.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -114,6 +129,7 @@ os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/order_probe.elf" \
+         "$INITRAMFS_TEST/room_probe.elf" \
          "$INITRAMFS_TEST/health_probe.elf" "$INITRAMFS_TEST/log_probe.elf" \
          "$INITRAMFS_BIN/svclog.elf" "$INITRAMFS_BIN/svcstore.elf" \
          "$INITRAMFS_TEST/hello.elf"; do
@@ -195,9 +211,9 @@ boot serial '^\[svc_probe\] steady' '^\[order_probe\] checked' '^\[order_probe\]
 storage=(-device virtio-blk-pci,drive=storage
          -drive "file=$WORK/storage.raw,format=raw,if=none,id=storage")
 echo "=== Boot 2: a new storage disk"
-boot first '^\[log_probe\] checked' '^\[order_probe\] verbs checked'
+boot first '^\[log_probe\] checked' '^\[order_probe\] verbs checked' '^\[room_probe\] made'
 echo "=== Boot 3: the same storage disk"
-boot again '^\[log_probe\] checked'
+boot again '^\[log_probe\] checked' '^\[room_probe\] looked again' '^\[room_probe\] den child at '
 LOG="$WORK/serial.clean.log"
 
 # Each program's lines reach the console through a collector of their own, so
@@ -416,6 +432,48 @@ done
 grep -aqF "[log_probe] log_alpha has 1 boot(s)" "$WORK/first.clean.log" || fail "log_alpha's log did not start with the first boot"
 grep -aqF "[log_probe] log_alpha has 2 boot(s)" "$WORK/again.clean.log" || fail "the second boot did not read the first's lines"
 
+# The instances of room@, as the first boot of the disk made them and as the
+# next one found them.
+ROOMS="$WORK/first.clean.log"
+AGAIN="$WORK/again.clean.log"
+said_in() { grep -aqxF -- "$2" "$1" || fail "no line '$2' in $(basename "$1" .clean.log)"; }
+for room in porch den; do
+    other=$([ "$room" = porch ] && echo den || echo porch)
+    said_in "$ROOMS" "[room_probe] $room has model=opus 5 project=ritz home=/var/rooms/$room/home"
+    said_in "$ROOMS" "[room_probe] $room wrote in /var/rooms/$room"
+    said_in "$ROOMS" "[room_probe] $room may not write in /var/rooms/$other: EPERM"
+    said_in "$ROOMS" "[room_probe] $room sees in /var/rooms: $room"
+    said_in "$ROOMS" "[room_probe] $room read /var/mirrors/ritz/head"
+    said_in "$ROOMS" "[room_probe] $room may not read /var/mirrors/shed/head: EPERM"
+    said_in "$ROOMS" "[room_probe] $room may not read /etc/services/room@.toml: EPERM"
+    said_in "$ROOMS" "[svcd] passed: room@$room is made: inactive, disabled"
+    grep -aqE "^room@$room +ready +enabled" "$ROOMS" || fail "svc list did not show room@$room ready and enabled"
+done
+# What room_maker asked that is refused, and why, in the order it asked.
+refusals=$(grep -aE "^\[svcd\] (refused|failed):.*(room@|attic@|project|no template)" "$ROOMS" | sed 's/^\[svcd\] //')
+for why in '`project` is not 1 to 32 of a-z 0-9 -' 'no parameter `project`' 'there is one already'; do
+    grep -qF -- "$why" <<<"$refusals" || fail "no refusal said: $why"
+done
+[ "$(grep -c '`project` is not 1 to 32' <<<"$refusals")" -eq 2 ] || fail "the two parameters that climb were not both refused"
+grep -aqE "^\[room_probe\] instance create room@attic .* exited 0" "$ROOMS" && fail "room@attic was made"
+grep -aqE "^\[room_probe\] instance create attic@room .* exited 1 " "$ROOMS" || fail "an instance of another template was not refused"
+said_in "$ROOMS" "[svcd] refused: the caller has no instances right on room@shed"
+said_in "$ROOMS" "[svcd] refused: the caller has no instances right on room@den"
+said_in "$ROOMS" "[svcd] refused: the caller has no view right on verb_off"
+for asked in "status room@porch" "status room@den" "instance remove room@porch"; do
+    grep -aqE "^\[room_probe\] $asked exited 0 " "$ROOMS" || fail "svc $asked did not pass"
+done
+removed=$(sed -n 's/^\[room_probe\] instance remove room@porch exited 0 at \([0-9]*\) ms/\1/p' "$ROOMS")
+last=$(sed -n 's/^\[room_probe\] porch child at \([0-9]*\) ms/\1/p' "$ROOMS" | tail -n 1)
+[ -n "$removed" ] && [ -n "$last" ] && [ "$last" -le "$removed" ] \
+    || fail "the child of room@porch ran on ('$last' ms) after its removal ('$removed' ms)"
+[ "$(grep -acE '^\[room_probe\] status room@porch exited 1 ' "$ROOMS")" -eq 1 ] || fail "room@porch was there after its removal"
+said_in "$AGAIN" "[room_probe] den wrote in /var/rooms/den"
+grep -aqE "^\[svcd\] started room@den pid " "$AGAIN" || fail "room@den did not start after the reboot"
+grep -aqE "^\[room_probe\] status room@den exited 0 " "$AGAIN" || fail "svc status room@den did not pass after the reboot"
+grep -aqE "^\[room_probe\] status room@porch exited 1 " "$AGAIN" || fail "room@porch was there after the reboot"
+grep -aqE "^\[svcd\] started room@porch" "$AGAIN" && fail "room@porch, removed, started after the reboot"
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, the probes, init) ---"
     grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|log_probe|init)\]" "$LOG" | tail -n 80
@@ -423,6 +481,9 @@ if [ "$ok" -eq 0 ]; then
     tail -n 40 "$LOG"
     echo "--- the second boot (log_probe) ---"
     grep -aE "^\[(log_probe|svcstore)\]" "$WORK/again.clean.log"
+    echo "--- the instances ---"
+    grep -aE "room" "$ROOMS" | grep -av " child at " | tail -n 80
+    grep -aE "room" "$AGAIN" | grep -av " child at " | tail -n 20
     exit 1
 fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
@@ -436,5 +497,7 @@ echo "PASS: a stop waited for Drained, and ended a service that never drained at
 echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
 echo "PASS: a 2 s timer left $every marks 2 s apart, a timer after boot left one, a run still going was not stacked, one past its limit was ended, what a run wants ran first, and a missed run ran once"
 echo "PASS: two services' logs held their own lines alone; svc logs gave one line, new lines and svcd's own; a crash and its last words outlived the restart"
+echo "PASS: two instances of one template each had its own directory alone, were listed and had their status; what would widen one was refused"
+echo "PASS: removing an instance ended its whole job, and the enabled one came back after a reboot"
 echo "PASS: the logs reached the disk, and the next boot read both boots' lines"
 exit 0

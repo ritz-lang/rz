@@ -1,0 +1,103 @@
+# What svcd keeps of each instance (src/svc_instances.ritz), in a sandbox.
+
+import ritzlib.fs { discard_tree, mkdir_all, path_join, write_file }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_write, sandbox_path }
+import svc_abi.svc_instance { InstanceSpec, Param }
+import svc_instances { InstanceRecord, InstanceStore, parse_instance_record }
+import svc_store { Lasting }
+
+fn sandbox() -> String
+    sandbox_path("svc_instances", "")
+
+fn porch() -> InstanceRecord
+    var spec: InstanceSpec = InstanceSpec.new("room", "porch")
+    spec.params.push(Param { key: string_from("model"), value: string_from("a \"b\"") })
+    InstanceRecord { spec: spec, by: string_from("service roomd") }
+
+[[test]]
+fn test_a_record_is_read_back_until_it_is_deleted() -> i32
+    let dir: String = sandbox()
+    defer discard_tree(dir.as_view())
+    let store = InstanceStore.under(dir.as_view())
+    assert store.services().unwrap().len() == 0, "none before the first"
+    assert store.write(@porch()).is_ok(), "kept"
+    assert store.has("room@porch") and store.services().unwrap()[0].as_view().eq("room@porch")
+    match store.read("room@porch")
+        Ok(back) =>
+            assert back.by.as_view().eq("service roomd"), "who had it made"
+            assert back.spec.param("model").unwrap_or("").eq("a \"b\""), "what it varies"
+        Err(_) =>
+            assert false, "read back"
+    assert store.delete("room@porch").is_ok() and not store.has("room@porch"), "gone"
+    assert store.delete("room@porch").is_ok(), "and gone it stays"
+    0
+
+[[test]]
+fn test_an_instance_is_disabled_until_it_is_enabled() -> i32
+    let dir: String = sandbox()
+    defer discard_tree(dir.as_view())
+    let store = InstanceStore.under(dir.as_view())
+    let _ = store.write(@porch())
+    assert not store.enabled("room@porch").on, "as it is made"
+    assert store.record_enabled("room@porch", true, Lasting.Always).is_ok()
+    assert store.enabled("room@porch").on, "for good"
+    assert store.enabled("room@porch").source().eq("/var/lib/svcd/instances")
+    assert store.record_enabled("room@porch", false, Lasting.UntilReboot).is_ok()
+    assert not store.enabled("room@porch").on, "this boot's word is before it"
+    assert store.record_enabled("room@porch", true, Lasting.Always).is_ok()
+    assert store.enabled("room@porch").on, "and a lasting one takes its place"
+    0
+
+# A name used again is another instance: it is not enabled for the first.
+[[test]]
+fn test_a_removed_instances_word_is_not_its_successors() -> i32
+    let dir: String = sandbox()
+    defer discard_tree(dir.as_view())
+    let store = InstanceStore.under(dir.as_view())
+    let _ = store.write(@porch())
+    let _ = store.record_enabled("room@porch", true, Lasting.Always)
+    let _ = store.write(@porch())
+    assert not store.enabled("room@porch").on, "made again"
+    let _ = store.record_enabled("room@porch", true, Lasting.Always)
+    let _ = store.delete("room@porch")
+    assert not store.enabled("room@porch").on, "removed"
+    0
+
+[[test]]
+fn test_a_file_is_the_record_of_the_instance_it_is_named_for() -> i32
+    let dir: String = sandbox()
+    defer discard_tree(dir.as_view())
+    let store = InstanceStore.under(dir.as_view())
+    let kept: String = path_join(dir.as_view(), "var/lib/svcd/instances")
+    assert mkdir_all(kept.as_view()).is_ok()
+    for file in ["room@den.toml", "netd.toml", "room@.toml", "room@x.state", "room@..toml"]
+        expect_write(path_join(kept.as_view(), file).as_view(), porch().text().as_view())
+    let found = store.services().unwrap()
+    assert found.len() == 1 and found[0].as_view().eq("room@den"), "the files that name one"
+    match store.read("room@den")
+        Ok(_) =>
+            assert false, "it is the porch's"
+        Err(e) =>
+            assert e.describe().as_view().eq("it is the record of room@porch")
+    0
+
+fn fault(text: StrView) -> String
+    match parse_instance_record(text)
+        Ok(_) => string_from("read")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_record_says_what_is_wrong_with_it() -> i32
+    let named: StrView = "template = \"room\"\ninstance = \"a\"\n"
+    assert fault(named).as_view().eq("no `by`")
+    var text: String = string_from("by = \"x\"\n")
+    assert fault(text.as_view()).as_view().eq("no `template`")
+    text.push_str(named)
+    assert fault(text.as_view()).as_view().eq("read")
+    text.push_str("exec = \"/bin/sh\"\n")
+    assert fault(text.as_view()).as_view().eq("unknown key `exec`"), "a record gives nothing else"
+    0

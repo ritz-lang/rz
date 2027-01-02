@@ -1,0 +1,85 @@
+# svc_instantiate: the manifest of an instance, made from its template's and
+# what it varies (docs/SUPERVISOR.md 26.2).
+#
+# Pure: test/test_svc_instantiate.ritz runs it on the host.
+
+import ritzlib.job { JobLimits }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_abi.svc_instance { InstanceSpec, MEMORY_KEY, PROCS_KEY, WEIGHT_KEY }
+import svc_manifest { Manifest, ManifestError, limits_over, subtree_ok }
+import svc_template { Place, Template, TemplateError }
+
+# Why a template makes no such instance.
+pub enum InstantiateError
+    NoTemplate                  # the manifest is an ordinary service's
+    Fill(TemplateError)
+    Refused(ManifestError)      # what it makes is no manifest
+    OverTemplate(StrView)       # the limit that is more than the template's
+
+impl InstantiateError
+    pub fn describe(self: @InstantiateError) -> String
+        match *self
+            NoTemplate =>
+                var out: String = string_new()
+                out.push_str("its manifest is no template")
+                out
+            Fill(e) => e.describe()
+            Refused(e) => e.describe()
+            OverTemplate(key) =>
+                var out: String = string_new()
+                format_into(@&out, "`{key}` is more than the template's")
+                out
+
+# The manifest of the instance of `of` that `spec` says: disabled, and but
+# for its name, limits and filled-in texts the template's.
+pub fn instantiate(of: @Manifest, spec: @InstanceSpec) -> Result<Manifest, InstantiateError>
+    let template: @Template = match @of.template
+        Some(t) => @t
+        None => return Err(InstantiateError.NoTemplate)
+    filled(template.takes(spec))?
+    var made: Manifest = of.clone()
+    made.name = spec.service()
+    made.enabled = false
+    made.template = None
+    made.limits = limits_within(of.limits, spec)?
+    for i in 0..made.args.len()
+        made.args[i] = filled(template.fill(of.args[i].as_view(), Place.Words, spec))?
+    for i in 0..made.env.len()
+        made.env[i] = filled(template.fill(of.env[i].as_view(), Place.Words, spec))?
+    for i in 0..made.caps.len()
+        match @of.caps[i].path
+            Some(text) =>
+                let path: String = filled(template.fill(text.as_view(), Place.CapPath, spec))?
+                match subtree_ok(path.as_view())
+                    Ok(_) => pass
+                    Err(e) => return Err(InstantiateError.Refused(e))
+                made.caps[i].path = Some(path)
+            None => pass
+    Ok(made)
+
+fn filled<T>(made: Result<T, TemplateError>) -> Result<T, InstantiateError>
+    match made
+        Ok(value) => Ok(value)
+        Err(e) => Err(InstantiateError.Fill(e))
+
+# The limits `spec` asks for, or the template's `most` where it asks for
+# none: none above them.
+fn limits_within(most: JobLimits, spec: @InstanceSpec) -> Result<JobLimits, InstantiateError>
+    let asked: JobLimits = match limits_over(most, spec.limits)
+        Ok(l) => l
+        Err(e) => return Err(InstantiateError.Refused(e))
+    if is_over(asked.mem_max, most.mem_max)
+        return Err(InstantiateError.OverTemplate(MEMORY_KEY))
+    if asked.cpu_weight > most.cpu_weight
+        return Err(InstantiateError.OverTemplate(WEIGHT_KEY))
+    if is_over(asked.procs_max, most.procs_max)
+        return Err(InstantiateError.OverTemplate(PROCS_KEY))
+    Ok(asked)
+
+fn is_over(asked: Option<u64>, most: Option<u64>) -> bool
+    match most
+        Some(m) => asked.unwrap_or(m + 1) > m
+        None => false

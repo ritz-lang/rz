@@ -70,7 +70,8 @@
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | queue | vf |
 #                                  # wifi | dataset | pager | job | network
-#     path = "/"
+#     path = "/"                   # or a directory or a file below it, to
+#                                  # hold nothing else
 #     rights = ["read", "list"]
 #
 #     [[cap]]
@@ -85,6 +86,10 @@
 #                                  # name, which svcd chooses)
 #     rights = ["swap"]            # what that server lets it ask for: a word
 #                                  # of that service, or none
+#     template = "room"            # with rights = ["instances"]: whose
+#
+#     [env]                        # its whole environment, but for TMPDIR,
+#     HOME = "/var/lib/a"          # which is /tmp where this has none
 #
 #     [timer]                      # a one-shot's: when it runs (19.2)
 #     every = "6h"                 # this long after each run started, or
@@ -92,6 +97,12 @@
 #     after_boot = "2m"            # once; beside every, the first run
 #     missed = "run"               # run | skip: what a run missed while the
 #                                  # machine was off does
+#
+# One whose name ends in `@`, `room@`, is a template: it never runs, and svcd
+# makes services from it at runtime (docs/SUPERVISOR.md section 26). Its
+# [instance] table and the placeholders in its texts are
+# src/svc_template.ritz's. Only the image has templates, and no template
+# serves a name, which its instances would fight over.
 #
 # Anything else is a refusal, not a guess: an unknown key or kind, a right
 # the kind or the service does not have, a cap other than connect with no
@@ -117,7 +128,6 @@ import ritzlib.config { ConfigLayer }
 import ritzlib.service { is_service_name }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new, owned_texts }
@@ -128,7 +138,11 @@ import lib.session_grants { SESSION_DEVICES }
 import svc_abi.svc_logs { is_own_log }
 import svc_mover { LOG_KIB_DEFAULT }
 import svc_abi.svc_admin {
-    ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
+    ADMIN_INSTANCES, ADMIN_RIGHTS, ADMIN_SERVICE, DEFAULT_SERVICES_DIR, RightWord,
+    is_admin_service, is_manifest_name,
+}
+import svc_abi.svc_instance {
+    AskedLimits, InstanceSpec, MEMORY_KEY, PROCS_KEY, WEIGHT_KEY, template_of,
 }
 import update_ask { APPROVAL_SERVICE }
 import svc_modes { MODE_FLAG, SvcdMode }
@@ -136,8 +150,12 @@ pub import svc_restart { RestartPolicy }
 import svc_schedule {
     EVERY_MIN_MS, MissedRun, Schedule, When, parse_calendar, parse_duration_ms,
 }
+import svc_template {
+    CAP_PATH_MAX, Place, Template, TemplateError, is_plain_path, is_under, no_placeholder,
+    placeholders_ok, template_in,
+}
 
-# The namespace that is the whole tree.
+# The whole tree.
 const NAMESPACE_ROOT: StrView = "/"
 
 # What a device cap that names no class or address covers.
@@ -178,7 +196,7 @@ pub enum CpuShare
 
 # A capability kind a manifest may grant.
 pub enum CapKind
-    Namespace                   # the whole filesystem; a part of it is a DirGrant
+    Namespace                   # the filesystem, or a part of it
     Channel                     # making IPC channels
     Resolver                    # name lookups; `serve` to be the resolver
     Device(DeviceScope)         # the devices it covers; `assign` to claim one as its owner
@@ -210,11 +228,7 @@ impl CapKind
 pub struct CapGrant
     kind: CapKind
     rights: u32
-
-# A `[[cap]]` of kind namespace for one directory, and nothing outside it.
-pub struct DirGrant
-    path: String                # absolute and plain, never "/"
-    rights: u32
+    path: Option<String>        # the subtree a namespace is; None for the whole tree
 
 # Directories below another one that every session has a mount of its own at
 # (projects/authd/lib/view.ritz): the settings a machine overrides.
@@ -226,14 +240,9 @@ const OVERRIDE_ROOTS: [2]StrView = ["/var/etc", "/run/etc"]
 # of its own, and the sessions' views stop at a mount.
 pub fn mount_of(path: StrView) -> StrView
     for root in OVERRIDE_ROOTS
-        if path.eq(root) or path_below(root, path).is_some()
+        if is_under(path, root)
             return root
     path.take(1 + path.skip(1).find_byte('/'))
-
-impl DirGrant
-    # Whether `path` is this directory or below it.
-    fn holds(self: @DirGrant, path: StrView) -> bool
-        self.path.eq(path) or path_below(self.path.as_view(), path).is_some()
 
 # A service name the service holds a capability for: to serve it, or to
 # connect to its server.
@@ -241,6 +250,7 @@ pub struct NameGrant
     name: String
     rights: u32
     grant: u32                  # what its connections may ask of the server
+    template: Option<String>    # whose instances alone `grant` is for
 
 # A parsed manifest. It owns its text: nothing views the file's bytes.
 pub struct Manifest
@@ -257,7 +267,6 @@ pub struct Manifest
     enabled: bool               # the default, which a record may override
     layer: ConfigLayer          # where the manifest was read from
     caps: Vec<CapGrant>
-    dirs: Vec<DirGrant>         # the parts of the filesystem it is held to
     names: Vec<NameGrant>       # `serves`, then the connect caps
     spawns: bool                # seeded SPAWN on its own job, to start programs
     logins: Option<LoginService>    # what svcd lends it for its sessions; None for most services
@@ -274,6 +283,8 @@ pub struct Manifest
     modes: Option<Vec<SvcdMode>>    # the boot modes that start it; None: every one
     start: StartMode
     idle_ms: i64                # on demand: how long without a client stops it; 0 never
+    env: Vec<String>            # KEY=VALUE each
+    template: Option<Template>  # what its instances vary; None for a service
 
 impl CapKind
     # Whether a grant of this kind reaches what one of `other` does: the same
@@ -288,7 +299,7 @@ impl CapKind
 
     # What a capability of this kind covers and the words of `rights`, as the
     # trusted prompt shows it: `block devices (assign)`.
-    fn with_rights(self: CapKind, rights: u32) -> String
+    fn with_rights(self: CapKind, path: @Option<String>, rights: u32) -> String
         var out: String = string_new()
         match self
             Device(scope) =>
@@ -301,10 +312,49 @@ impl CapKind
                         let place: StrView = hex.as_view()
                         format_into(@&out, "device {place.take(2)}:{place.skip(2)}.{sid & 7}")
             _ => out.push_str(self.word())
+        match path
+            Some(p) => format_into(@&out, " {p.as_view()}")
+            None => pass
         add_words(@&out, rights_table(self), rights)
         out
 
+impl CapGrant
+    pub fn clone(self: @CapGrant) -> CapGrant
+        CapGrant { kind: self.kind, rights: self.rights, path: cloned(@self.path) }
+
+    # Whether this reaches all that `other` does.
+    fn covers(self: @CapGrant, other: @CapGrant) -> bool
+        if not self.kind.same_reach(other.kind)
+            return false
+        let mine: StrView = match @self.path
+            Some(p) => p.as_view()
+            None => return true
+        match @other.path
+            Some(p) => is_under(p.as_view(), mine)
+            None => false
+
+fn cloned(text: @Option<String>) -> Option<String>
+    match text
+        Some(t) => Some(t.clone())
+        None => None
+
 impl NameGrant
+    pub fn clone(self: @NameGrant) -> NameGrant
+        NameGrant {
+            name: self.name.clone(), rights: self.rights, grant: self.grant,
+            template: cloned(@self.template),
+        }
+
+    # Whether its grant word is for the instances of the same template as
+    # `other`'s, or both for no template.
+    fn is_scoped_as(self: @NameGrant, other: @NameGrant) -> bool
+        match @self.template
+            Some(mine) =>
+                match @other.template
+                    Some(theirs) => mine.as_view().eq(theirs.as_view())
+                    None => false
+            None => other.template.is_none()
+
     # What the service may do with the name, its connections carrying `grant`.
     fn with_grant(self: @NameGrant, grant: u32) -> String
         var out: String = string_new()
@@ -313,6 +363,9 @@ impl NameGrant
         format_into(@&out, "{does} {self.name.as_view()}")
         if grant != 0
             add_words(@&out, @ADMIN_RIGHTS, grant)
+        match @self.template
+            Some(t) => format_into(@&out, " of {t.as_view()}")
+            None => pass
         out
 
 # Add the words `table` has for `bits`, in brackets.
@@ -340,21 +393,13 @@ impl Manifest
     pub fn additions(self: @Manifest, next: @Manifest) -> Vec<String>
         var more: Vec<String> = vec_new<String>()
         for i in 0..next.caps.len()
-            let want: CapGrant = next.caps.get(i)
-            let gained: u32 = want.rights & ~self.held_rights(want.kind)
+            let want: @CapGrant = @next.caps[i]
+            let gained: u32 = want.rights & ~self.held_rights(want)
             if gained != 0
-                more.push(want.kind.with_rights(gained))
-        for i in 0..next.dirs.len()
-            let want: @DirGrant = @next.dirs[i]
-            let gained: u32 = want.rights & ~self.dir_rights(want.path.as_view())
-            if gained != 0
-                var what: String = string_new()
-                format_into(@&what, "namespace {want.path.as_view()}")
-                add_words(@&what, @NAMESPACE_RIGHTS, gained)
-                more.push(what)
+                more.push(want.kind.with_rights(@want.path, gained))
         for i in 0..next.names.len()
             let want: @NameGrant = @next.names[i]
-            match self.name_grant(want.name.as_view(), want.rights)
+            match self.name_grant(want)
                 Some(grant) =>
                     let gained: u32 = want.grant & ~grant
                     if gained != 0
@@ -379,7 +424,6 @@ impl Manifest
     pub fn bare(self: @Manifest) -> Manifest
         var none: Manifest = self.clone()
         none.caps = vec_new<CapGrant>()
-        none.dirs = vec_new<DirGrant>()
         none.names = vec_new<NameGrant>()
         none.spawns = false
         none.logins = None
@@ -391,22 +435,25 @@ impl Manifest
     pub fn clone(self: @Manifest) -> Manifest
         var names: Vec<NameGrant> = vec_new<NameGrant>()
         for i in 0..self.names.len()
-            let n: @NameGrant = @self.names[i]
-            names.push(NameGrant { name: n.name.clone(), rights: n.rights, grant: n.grant })
-        var dirs: Vec<DirGrant> = vec_new<DirGrant>()
-        for i in 0..self.dirs.len()
-            dirs.push(DirGrant { path: self.dirs[i].path.clone(), rights: self.dirs[i].rights })
+            names.push(self.names[i].clone())
+        var caps: Vec<CapGrant> = vec_new<CapGrant>()
+        for i in 0..self.caps.len()
+            caps.push(self.caps[i].clone())
+        let template: Option<Template> = match @self.template
+            Some(t) => Some(t.clone())
+            None => None
         Manifest {
             name: self.name.clone(), exec: self.exec.clone(), kind: self.kind, timer: self.timer,
             args: owned_texts(@self.args),
             after: owned_texts(@self.after), wants: owned_texts(@self.wants),
             requires: owned_texts(@self.requires), restart: self.restart, managed: self.managed,
             enabled: self.enabled, layer: self.layer,
-            caps: self.caps.clone(), dirs: dirs, names: names, spawns: self.spawns,
-            logins: self.logins, control: self.control, health_ms: self.health_ms, swap: self.swap,
+            caps: caps, names: names, spawns: self.spawns, logins: self.logins,
+            control: self.control, health_ms: self.health_ms, swap: self.swap,
             drain_ms: self.drain_ms, cpu: self.cpu, root_critical: self.root_critical,
             limits: self.limits, log_kib: self.log_kib, console: self.console,
             modes: self.own_modes(), start: self.start, idle_ms: self.idle_ms,
+            env: owned_texts(@self.env), template: template,
         }
 
     fn own_modes(self: @Manifest) -> Option<Vec<SvcdMode>>
@@ -436,30 +483,31 @@ impl Manifest
                 served.push(self.names[i].name.as_view())
         served
 
-    # Every right this manifest's caps of `kind`'s reach hold, together.
-    fn held_rights(self: @Manifest, kind: CapKind) -> u32
+    # Whether one of its caps is a part of the filesystem.
+    pub fn holds_a_subtree(self: @Manifest) -> bool
+        for i in 0..self.caps.len()
+            if self.caps[i].path.is_some()
+                return true
+        false
+
+    # Every right this manifest's caps hold on all that `want` reaches,
+    # together.
+    fn held_rights(self: @Manifest, want: @CapGrant) -> u32
         var rights: u32 = 0
         for i in 0..self.caps.len()
-            let have: CapGrant = self.caps.get(i)
-            if have.kind.same_reach(kind)
+            let have: @CapGrant = @self.caps[i]
+            if have.covers(want)
                 rights = rights | have.rights
         rights
 
-    # Every right this manifest holds at the directory `path`, together.
-    fn dir_rights(self: @Manifest, path: StrView) -> u32
-        var rights: u32 = self.held_rights(CapKind.Namespace)
-        for i in 0..self.dirs.len()
-            if self.dirs[i].holds(path)
-                rights = rights | self.dirs[i].rights
-        rights
-
-    # The grant word this manifest's grants of `name` with `rights` carry,
-    # together; None when it has no such grant.
-    fn name_grant(self: @Manifest, name: StrView, rights: u32) -> Option<u32>
+    # The grant word this manifest's grants of `want`'s name, rights and
+    # template carry, together; None when it has no such grant.
+    fn name_grant(self: @Manifest, want: @NameGrant) -> Option<u32>
         var grant: Option<u32> = None
         for i in 0..self.names.len()
             let have: @NameGrant = @self.names[i]
-            if have.name.as_view().eq(name) and (have.rights & rights) == rights
+            let is_same: bool = have.name.eq(want.name.as_view()) and have.is_scoped_as(want)
+            if is_same and (have.rights & want.rights) == want.rights
                 grant = Some(grant.unwrap_or(0) | have.grant)
         grant
 
@@ -477,7 +525,7 @@ pub enum ManifestError
     NeverGrantable(String)              # a cap kind no manifest may hold
     UnknownRight(StrView, String)       # the kind, the right it does not have
     NoRights(StrView)                   # a cap of this kind that allows nothing
-    BadCapPath(String)                  # a namespace path that is not absolute and plain
+    BadCapPath(String)                  # a namespace path that is not plain, or too long
     ClassAndAddress                     # a device cap that names both
     TooManyCaps(i64)                    # how many seeds the manifest asks for
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
@@ -491,6 +539,12 @@ pub enum ManifestError
     DemandWithoutName                   # start = "demand" with no name to connect to
     IdleNotAllowed                      # idle_ms without start = "demand" and a control page
     LoginsNotAllowed(String)            # `logins = true` on a service not in LOGIN_SERVICES
+    BadVariable(String)                 # a key of [env] that names no variable
+    NulInVariable(String)               # a variable whose value holds a NUL
+    Template(TemplateError)
+    OnlyATemplate(StrView)              # a key of templates in an ordinary manifest
+    TemplateMayNot(StrView)             # a key, or a key and its value, no template has
+    InstancesNeedTemplate               # the instances right beside another, or with no template
 
 impl ManifestError
     # One line saying what is wrong, for svcd's log.
@@ -513,7 +567,8 @@ impl ManifestError
                 format_into(@&out, "a {k} capability has no right `{r.as_view()}`")
             NoRights(k) => format_into(@&out, "a {k} capability with no rights")
             BadCapPath(p) =>
-                format_into(@&out, "namespace `{p.as_view()}` is not a plain absolute path")
+                format_into(@&out, "namespace `{p.as_view()}` is not a plain absolute path ")
+                format_into(@&out, "of at most {CAP_PATH_MAX} bytes")
             ClassAndAddress =>
                 format_into(@&out, "a device capability names a class or an address, not both")
             TooManyCaps(n) =>
@@ -542,6 +597,13 @@ impl ManifestError
                     let service: StrView = LOGIN_SERVICES[i].name()
                     format_into(@&out, "{sep}{service}")
                 format_into(@&out, " may")
+            BadVariable(k) => format_into(@&out, "`{k.as_view()}` in [env] names no variable")
+            NulInVariable(k) => format_into(@&out, "`{k.as_view()}` in [env] holds a NUL")
+            Template(e) => out = e.describe()
+            OnlyATemplate(k) => format_into(@&out, "`{k}` is a template's, whose name ends in @")
+            TemplateMayNot(k) => format_into(@&out, "a template may not have `{k}`")
+            InstancesNeedTemplate =>
+                out.push_str("the right `instances` is given alone, with a `template`")
         out
 
 # `derive` lets a service narrow its tree into views it passes on, as sshd
@@ -632,7 +694,7 @@ const REMOTE_SEEDS: i64 = 1
 # The keys of a [timer].
 const TIMER_KEYS: [4]StrView = ["every", "calendar", "after_boot", "missed"]
 # The keys of a connect cap.
-const CONNECT_KEYS: [3]StrView = ["kind", "service", "rights"]
+const CONNECT_KEYS: [4]StrView = ["kind", "service", "rights", "template"]
 
 # Kinds that are the kernel's or svcd's own: raw hardware, shared memory,
 # the machine's power.
@@ -763,8 +825,13 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
             return Err(ManifestError.UnknownKey(string_from(key)))
 
     let name: StrView = required_text(@doc, "name")?
-    if not is_manifest_name(name) or is_own_log(name)
+    let is_template: bool = template_of(name).is_some()
+    if not (is_manifest_name(name) or is_template) or is_own_log(name)
         return Err(ManifestError.BadName(string_from(name)))
+    let template: Option<Template> =
+        if is_template then Some(template_of_doc(@doc, layer)?) else None
+    if not is_template and doc.get("instance").is_some()
+        return Err(ManifestError.OnlyATemplate("instance"))
     let exec: StrView = required_text(@doc, "exec")?
     if not exec.starts_with("/") or exec.contains("..")
         return Err(ManifestError.BadPath(string_from(exec)))
@@ -780,7 +847,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let start: StartMode = start_of(@doc)?
     let idle_ms: i64 = integer_in(@doc, "idle_ms", 0, IDLE_MS_MAX)?.unwrap_or(0)
     let beside: i64 = served + seeds_beside(spawns) + sources + seeds_beside(control)
-    let held: Granted = caps_of(@doc, beside, logins, @&names)?
+    let caps: Vec<CapGrant> = caps_of(@doc, beside, logins, @template, @&names)?
     let kind: ServiceKind = service_kind_of(@doc)?
     let health_ms: i64 = health_ms_of(@doc, kind)?
     let swap: SwapMode = swap_of(@doc)?
@@ -790,6 +857,9 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let drain_max: i64 = if awaited then OVERLAP_DRAIN_MS_MAX else DRAIN_MS_MAX
     let drain_ms: i64 = integer_in(@doc, "drain_ms", 1, drain_max)?.unwrap_or(DRAIN_MS_DEFAULT)
     let args: Vec<String> = texts_of(@doc, "args")?
+    for i in 0..args.len()
+        words_ok("args", args[i].as_view(), @template)?
+    let env: Vec<String> = env_of(@doc, @template)?
     let after: Vec<String> = names_of(@doc, "after")?
     let wants: Vec<String> = names_of(@doc, "wants")?
     let requires: Vec<String> = names_of(@doc, "requires")?
@@ -806,6 +876,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
             if timer.is_some()
                 return Err(ManifestError.TimerOfAService)
             start_ok(start, served, control, idle_ms)?
+    if is_template
+        template_keys_ok(served, root_critical, managed)?
     let cpu: CpuShare = cpu_of(@doc, layer)?
     let limits: JobLimits = limits_of(@doc)?
     let log_kib: Option<i64> = integer_in(@doc, "log_kib", LOG_KIB_MIN, LOG_KIB_MAX)?
@@ -823,8 +895,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         managed: managed,
         enabled: enabled,
         layer: layer,
-        caps: held.caps,
-        dirs: held.dirs,
+        caps: caps,
         names: names,
         spawns: spawns,
         logins: logins,
@@ -840,7 +911,89 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         modes: modes_of(@doc)?,
         start: start,
         idle_ms: idle_ms,
+        env: env,
+        template: template,
     })
+
+# The template a manifest of `layer` whose name is one's makes. Its
+# instances hold what it says with nobody asked, so only the image has one.
+fn template_of_doc(doc: @TomlDocument, layer: ConfigLayer) -> Result<Template, ManifestError>
+    match layer
+        Image => pass
+        Temporary | Persistent | Unlayered =>
+            return Err(ManifestError.NotFromImage("a name that ends in @"))
+    by_template(placeholders_ok(doc))?
+    by_template(template_in(doc.get("instance")))
+
+fn by_template<T>(made: Result<T, TemplateError>) -> Result<T, ManifestError>
+    match made
+        Ok(value) => Ok(value)
+        Err(e) => Err(ManifestError.Template(e))
+
+fn template_keys_ok(
+    served: i64, root_critical: bool, managed: Managed,
+) -> Result<(), ManifestError>
+    if served > 0
+        return Err(ManifestError.TemplateMayNot("serves"))
+    if root_critical
+        return Err(ManifestError.TemplateMayNot("root_critical = true"))
+    if managed == Managed.Kernel
+        return Err(ManifestError.TemplateMayNot("managed = \"kernel\""))
+    Ok(())
+
+# Ok when each placeholder of `text`, at `key`, is one of `template`'s, and
+# when there is no template, and so nothing to fill it in, none is there.
+fn words_ok(key: StrView, text: StrView, template: @Option<Template>) -> Result<(), ManifestError>
+    match template
+        Some(t) =>
+            let sample: InstanceSpec = t.sample()
+            by_template(t.fill(text, Place.Words, @sample))?
+            Ok(())
+        None => by_template(no_placeholder(key, text))
+
+# The [env] table as KEY=VALUE each. A key is there once: TOML has no other.
+pub fn env_of(
+    doc: @TomlDocument, template: @Option<Template>,
+) -> Result<Vec<String>, ManifestError>
+    var env: Vec<String> = vec_new<String>()
+    let table: @TomlValue = match doc.get("env")
+        Some(t) => t
+        None => return Ok(env)
+    if not table.is_table()
+        return Err(ManifestError.WrongType(string_from("env")))
+    for field in table.fields()
+        let key: StrView = field.key.as_view()
+        if not is_variable(key)
+            return Err(ManifestError.BadVariable(string_from(key)))
+        let value: StrView = toml_text(@field.value, key)?
+        if value.find_byte('\0') < value.len
+            return Err(ManifestError.NulInVariable(string_from(key)))
+        words_ok("env", value, template)?
+        var entry: String = string_from(key)
+        entry.push('=')
+        entry.push_str(value)
+        env.push(entry)
+    Ok(env)
+
+# Whether `key` names an environment variable: letters, digits and `_`, the
+# first no digit.
+fn is_variable(key: StrView) -> bool
+    if key.is_empty() or '0' <= key.get(0) <= '9'
+        return false
+    for b in key
+        if not ('a' <= b <= 'z' or 'A' <= b <= 'Z' or '0' <= b <= '9' or b == '_')
+            return false
+    true
+
+# The value of `key` among `env`'s entries.
+pub fn env_value(env: @Vec<String>, key: StrView) -> Option<StrView>
+    for i in 0..env.len()
+        match env[i].as_view().split_once('=')
+            Some(pair) =>
+                if pair.before.eq(key)
+                    return Some(pair.after)
+            None => pass
+    None
 
 # The seeds a flag that is set takes beside the [[cap]] tables.
 fn seeds_beside(set: bool) -> i64
@@ -853,7 +1006,7 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
         key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
         key.eq("enabled") or key.eq("kind") or key.eq("timer") or key.eq("start") or
-        key.eq("idle_ms") or key.eq("log_kib") or
+        key.eq("idle_ms") or key.eq("log_kib") or key.eq("env") or key.eq("instance") or
         key.eq("modes") or key.eq("console") or
         key.eq("root_critical")
 
@@ -911,7 +1064,7 @@ fn served_names(doc: @TomlDocument) -> Result<Vec<NameGrant>, ManifestError>
         let name: String = service_named(served[i].as_view())?
         if is_admin_service(name.as_view())
             return Err(ManifestError.BadValue("serves", name))
-        names.push(NameGrant { name: name, rights: SERVES_RIGHTS, grant: 0 })
+        names.push(NameGrant { name: name, rights: SERVES_RIGHTS, grant: 0, template: None })
     Ok(names)
 
 # `name` as a name of the kernel's registry (ritzlib.service).
@@ -1128,6 +1281,7 @@ fn modes_of(doc: @TomlDocument) -> Result<Option<Vec<SvcdMode>>, ManifestError>
 
 # The least memory_mib: a service and its log collector start in less.
 const MEMORY_MIB_MIN: i64 = 16
+const MEMORY_MIB_MAX: i64 = 1 << 40
 const MIB: u64 = 1024 * 1024
 # The kernel's process table (harland kernel proc/table.ritz MAX_PROCS).
 const PROCS_MAX_MAX: i64 = 512
@@ -1150,17 +1304,30 @@ pub const OVERLAP_DRAIN_MS_MAX: i64 = 5000
 
 # memory_mib, cpu_weight and procs_max, each absent for no limit.
 pub fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>
-    var limits: JobLimits = JobLimits.none()
-    match integer_in(doc, "memory_mib", MEMORY_MIB_MIN, 1 << 40)?
-        Some(mib) => limits = limits.with_mem_max(mib as u64 * MIB)
+    limits_over(JobLimits.none(), AskedLimits {
+        memory_mib: integer_at(doc, MEMORY_KEY)?, cpu_weight: integer_at(doc, WEIGHT_KEY)?,
+        procs_max: integer_at(doc, PROCS_KEY)?,
+    })
+
+# `limits` with what `asked` names in place of its own.
+pub fn limits_over(limits: JobLimits, asked: AskedLimits) -> Result<JobLimits, ManifestError>
+    var made: JobLimits = limits
+    match asked.memory_mib
+        Some(mib) =>
+            in_range(MEMORY_KEY, mib, MEMORY_MIB_MIN, MEMORY_MIB_MAX)?
+            made = made.with_mem_max(mib as u64 * MIB)
         None => pass
-    match integer_in(doc, "cpu_weight", 1, JOB_MAX_CPU_WEIGHT as i64)?
-        Some(w) => limits = limits.with_cpu_weight(w as u32)
+    match asked.cpu_weight
+        Some(w) =>
+            in_range(WEIGHT_KEY, w, 1, JOB_MAX_CPU_WEIGHT as i64)?
+            made = made.with_cpu_weight(w as u32)
         None => pass
-    match integer_in(doc, "procs_max", 1, PROCS_MAX_MAX)?
-        Some(n) => limits = limits.with_procs_max(n as u64)
+    match asked.procs_max
+        Some(n) =>
+            in_range(PROCS_KEY, n, 1, PROCS_MAX_MAX)?
+            made = made.with_procs_max(n as u64)
         None => pass
-    Ok(limits)
+    Ok(made)
 
 # How long a service with a control page has to say Ready, or a one-shot may
 # run: 0, its default, for no limit.
@@ -1173,29 +1340,34 @@ pub fn health_ms_of(doc: @TomlDocument, kind: ServiceKind) -> Result<i64, Manife
 pub fn integer_in(
     doc: @TomlDocument, key: StrView, lo: i64, hi: i64,
 ) -> Result<Option<i64>, ManifestError>
-    let v: @TomlValue = match doc.get(key)
-        Some(found) => found
-        None => return Ok(None)
-    let n: i64 = match v.get_integer()
-        Some(i) => i
-        None => return Err(ManifestError.WrongType(string_from(key)))
+    let found: Option<i64> = integer_at(doc, key)?
+    match found
+        Some(n) => in_range(key, n, lo, hi)?
+        None => pass
+    Ok(found)
+
+fn integer_at(doc: @TomlDocument, key: StrView) -> Result<Option<i64>, ManifestError>
+    match doc.get(key)
+        Some(v) =>
+            match v.get_integer()
+                Some(n) => Ok(Some(n))
+                None => Err(ManifestError.WrongType(string_from(key)))
+        None => Ok(None)
+
+fn in_range(key: StrView, n: i64, lo: i64, hi: i64) -> Result<(), ManifestError>
     if n < lo or n > hi
         return Err(ManifestError.OutOfRange(key, n))
-    Ok(Some(n))
-
-# What the [[cap]] tables grant beside names.
-struct Granted
-    caps: Vec<CapGrant>
-    dirs: Vec<DirGrant>
+    Ok(())
 
 # The [[cap]] tables, the connect ones added to `names`. They share the
 # spawn's seeds with the `beside` others: the names it serves, the job a
 # spawning service holds, the sources a service that starts logins does,
 # the control page.
 fn caps_of(
-    doc: @TomlDocument, beside: i64, logins: Option<LoginService>, names: @&Vec<NameGrant>
-) -> Result<Granted, ManifestError>
-    var held = Granted { caps: vec_new<CapGrant>(), dirs: vec_new<DirGrant>() }
+    doc: @TomlDocument, beside: i64, logins: Option<LoginService>, template: @Option<Template>,
+    names: @&Vec<NameGrant>,
+) -> Result<Vec<CapGrant>, ManifestError>
+    var caps: Vec<CapGrant> = vec_new<CapGrant>()
     let listed: Option<@TomlValue> = doc.get("cap")
     let count: i64 = match listed
         Some(v) => v.items().len
@@ -1204,16 +1376,13 @@ fn caps_of(
         return Err(ManifestError.TooManyCaps(beside + count))
     let tables: Span<TomlValue> = match listed
         Some(v) => v.items()
-        None => return Ok(held)
+        None => return Ok(caps)
     for i in 0..tables.len
         if text_field(@tables[i], "kind")?.eq(CONNECT_KIND)
             names.push(connect_of(@tables[i], logins)?)
-            continue
-        let cap: CapGrant = cap_of(@tables[i])?
-        match dir_of(@tables[i], cap.kind)?
-            Some(path) => held.dirs.push(DirGrant { path: path, rights: cap.rights })
-            None => held.caps.push(cap)
-    Ok(held)
+        else
+            caps.push(cap_of(@tables[i], template)?)
+    Ok(caps)
 
 # The text a cap table must have at `key`.
 pub fn text_field(table: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
@@ -1254,24 +1423,44 @@ fn connect_of(
     let rights: u32 = match logins
         Some(service) => service.connect_rights(name.as_view())
         None => CONNECT_RIGHTS
-    Ok(NameGrant { name: name, rights: rights, grant: grant })
+    let template: Option<String> = template_field(table)?
+    # The word is narrowed to the template's number as the service starts, so
+    # no other right can share it, and none is for every template.
+    let is_scoped: bool = name.eq(ADMIN_SERVICE) and grant == ADMIN_INSTANCES
+    let has_instances: bool = (grant & ADMIN_INSTANCES) != 0
+    if template.is_some() != has_instances
+        return Err(ManifestError.InstancesNeedTemplate)
+    if template.is_some() and not is_scoped
+        return Err(ManifestError.InstancesNeedTemplate)
+    Ok(NameGrant { name: name, rights: rights, grant: grant, template: template })
+
+# The template a connect cap names, without its `@`.
+fn template_field(table: @TomlValue) -> Result<Option<String>, ManifestError>
+    match table.get_field("template")
+        Some(v) =>
+            let name: StrView = toml_text(v, "template")?
+            if not is_manifest_name(name)
+                return Err(ManifestError.BadValue("template", string_from(name)))
+            Ok(Some(string_from(name)))
+        None => Ok(None)
 
 # One `[[cap]]` table.
-fn cap_of(table: @TomlValue) -> Result<CapGrant, ManifestError>
+fn cap_of(table: @TomlValue, template: @Option<Template>) -> Result<CapGrant, ManifestError>
     var kind: CapKind = kind_of(text_field(table, "kind")?)?
     let fields: Span<TomlEntry> = table.fields()
     for i in 0..fields.len
         let key: StrView = fields[i].key.as_view()
         if not is_cap_key(kind, key)
             return Err(ManifestError.UnknownKey(string_from(key)))
+    var path: Option<String> = None
     match kind
+        Namespace => path = subtree_of(table, template)?
         Device => kind = CapKind.Device(device_scope(table)?)
-        Namespace | Channel | Resolver | Queue | Vf | Wifi | Dataset | Pager | Job | Network =>
-            pass
+        Channel | Resolver | Queue | Vf | Wifi | Dataset | Pager | Job | Network => pass
     let rights: u32 = rights_of(table, kind)?
     if rights == 0
         return Err(ManifestError.NoRights(kind.word()))
-    Ok(CapGrant { kind: kind, rights: rights })
+    Ok(CapGrant { kind: kind, rights: rights, path: path })
 
 # Whether a cap of `kind` may have `key`.
 fn is_cap_key(kind: CapKind, key: StrView) -> bool
@@ -1335,18 +1524,30 @@ fn kind_of(word: StrView) -> Result<CapKind, ManifestError>
             return Err(ManifestError.NeverGrantable(string_from(word)))
     Err(ManifestError.UnknownKind(string_from(word)))
 
-# The directory the cap `table`, of `kind`, holds its service to; None for the
-# whole tree, and for a kind with no path.
-fn dir_of(table: @TomlValue, kind: CapKind) -> Result<Option<String>, ManifestError>
-    match kind
-        Namespace => pass
-        _ => return Ok(None)
-    let path: StrView = text_field(table, "path")?
-    if path.eq(NAMESPACE_ROOT)
+# The subtree a namespace cap is, None for the whole tree. A template's is
+# judged as an instance's would be.
+fn subtree_of(
+    table: @TomlValue, template: @Option<Template>,
+) -> Result<Option<String>, ManifestError>
+    let text: StrView = text_field(table, "path")?
+    if text.eq(NAMESPACE_ROOT)
         return Ok(None)
-    if not is_plain_path(path)
+    match template
+        Some(t) =>
+            let sample: InstanceSpec = t.sample()
+            let path: String = by_template(t.fill(text, Place.CapPath, @sample))?
+            subtree_ok(path.as_view())?
+        None =>
+            by_template(no_placeholder("path", text))?
+            subtree_ok(text)?
+    Ok(Some(string_from(text)))
+
+# Ok when `path` names a subtree the kernel can root a capability at, below
+# the whole tree.
+pub fn subtree_ok(path: StrView) -> Result<(), ManifestError>
+    if path.eq(NAMESPACE_ROOT) or path.len > CAP_PATH_MAX or not is_plain_path(path)
         return Err(ManifestError.BadCapPath(string_from(path)))
-    Ok(Some(string_from(path)))
+    Ok(())
 
 # The words of a cap's `rights` array, none when it has none.
 pub fn right_words(table: @TomlValue) -> Result<Vec<StrView>, ManifestError>
@@ -1389,21 +1590,3 @@ pub fn bit_named(table: [RightWord], word: StrView) -> Option<u32>
         if r.word.eq(word)
             return Some(r.bit)
     None
-
-# Whether `path` is absolute, and names its file the one way there is: no
-# ".", ".." or empty component, so a comparison with a mount's root by
-# prefix is a comparison of directories. "/" alone is plain.
-pub fn is_plain_path(path: StrView) -> bool
-    if path.eq("/")
-        return true
-    if not path.starts_with("/")
-        return false
-    var rest: StrView = path.skip(1)
-    loop
-        let end: i64 = rest.find_byte('/')
-        let part: StrView = rest.take(end)
-        if part.len == 0 or part.eq(".") or part.eq("..") or part.find_byte('\0') < part.len
-            return false
-        if end >= rest.len
-            return true
-        rest = rest.skip(end + 1)

@@ -1,0 +1,298 @@
+# svc_template: what an instance of a template may vary, and where
+# (docs/SUPERVISOR.md 26.2). A template's manifest holds placeholders, which
+# svcd fills in with what the instance was made with:
+#
+#     [instance]
+#     root = "/var/lib/roomd/rooms"     # ${dir} is root/<instance>
+#     params = ["model"]                # in args and [env] only
+#     path_params = ["project"]         # in a [[cap]] path too
+#
+#     ${instance}     the instance's name
+#     ${dir}          its directory under `root`, which its maker makes
+#     ${model}        a parameter
+#
+# A placeholder anywhere else is refused, and so is one the template does
+# not declare. What is filled in is read once: a value that holds `${dir}` is
+# that text. A path only takes what is one component of it, so an instance
+# reaches what its template's text says and nothing above or beside it.
+#
+# A value may be any text, so a template that gives one to a program as an
+# argument of its own lets it be read as a flag: `--model=${model}` does not.
+#
+# Pure: test/test_svc_template.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_below }
+import ritzlib.result { Result }
+import ritzlib.string { String, contains_text, owned_texts, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue }
+import svc_abi.svc_instance { InstanceSpec, Param, is_param_key }
+
+const OPEN: StrView = "${"
+const CLOSE: u8 = '}'
+const INSTANCE: StrView = "instance"
+const DIR: StrView = "dir"
+const COMPONENT_MAX: i64 = 32
+# The longest path the kernel keeps as the root of a namespace
+# (kernel cap/namespace.ritz).
+pub const CAP_PATH_MAX: i64 = 128
+
+# Where a text with placeholders is.
+pub enum Place
+    Words                       # an argument, or a value of [env]
+    CapPath
+
+# A template's [instance] table.
+pub struct Template
+    root: Option<String>
+    params: Vec<String>
+    path_params: Vec<String>
+
+pub enum TemplateError
+    NotATable
+    UnknownKey(String)
+    WrongType(StrView)
+    BadRoot(String)             # not a plain absolute path, or the whole tree
+    BadParam(String)            # no name a parameter can have
+    TwiceDeclared(String)
+    Elsewhere(String)           # the key of a text that may hold no placeholder
+    NotATemplate(StrView)       # a placeholder in an ordinary manifest's key
+    Unclosed                    # `${` with no `}`
+    Undeclared(String)
+    NoRoot                      # ${dir}, and no `root`
+    NotInAPath(String)          # one of `params`, in a cap's path
+    Absent(String)              # a declared parameter the instance was not given
+    NotAComponent(String)       # a path parameter whose value is not one
+
+impl TemplateError
+    pub fn describe(self: @TemplateError) -> String
+        var out: String = string_new()
+        match *self
+            NotATable => out.push_str("`instance` is not a table")
+            UnknownKey(k) => format_into(@&out, "unknown key `{k.as_view()}` in [instance]")
+            WrongType(k) => format_into(@&out, "`{k}` in [instance] has the wrong type")
+            BadRoot(p) => format_into(@&out, "root `{p.as_view()}` is not a directory's plain path")
+            BadParam(p) => format_into(@&out, "`{p.as_view()}` can't name a parameter")
+            TwiceDeclared(p) => format_into(@&out, "parameter `{p.as_view()}` is declared twice")
+            Elsewhere(k) => format_into(@&out, "`{k.as_view()}` may hold no placeholder")
+            NotATemplate(k) => format_into(@&out, "a placeholder in `{k}`, and no template")
+            Unclosed => out.push_str("a placeholder with no }")
+            Undeclared(p) => format_into(@&out, "the template has no parameter `{p.as_view()}`")
+            NoRoot => out.push_str("a placeholder `dir`, and no `root` in [instance]")
+            NotInAPath(p) =>
+                format_into(@&out, "`{p.as_view()}` is no path parameter, and in a path")
+            Absent(p) => format_into(@&out, "no parameter `{p.as_view()}`")
+            NotAComponent(p) =>
+                format_into(@&out, "the value of `{p.as_view()}` is not 1 to {COMPONENT_MAX} ")
+                out.push_str("of a-z 0-9 -")
+        out
+
+# Whether `value` can be a path parameter's.
+fn is_component(value: StrView) -> bool
+    if value.len <= 0 or value.len > COMPONENT_MAX
+        return false
+    for b in value
+        if not ('a' <= b <= 'z' or '0' <= b <= '9' or b == '-')
+            return false
+    true
+
+# Whether `path` is absolute, and names its file the one way there is: no
+# ".", ".." or empty component, so a comparison with a mount's root by
+# prefix is a comparison of directories. "/" alone is plain.
+pub fn is_plain_path(path: StrView) -> bool
+    if path.eq("/")
+        return true
+    if not path.starts_with("/")
+        return false
+    var rest: StrView = path.skip(1)
+    loop
+        let end: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(end)
+        if part.len == 0 or part.eq(".") or part.eq("..") or part.find_byte('\0') < part.len
+            return false
+        if end >= rest.len
+            return true
+        rest = rest.skip(end + 1)
+
+# Whether `path` is `dir` or below it, both plain paths.
+pub fn is_under(path: StrView, dir: StrView) -> bool
+    path.eq(dir) or path_below(dir, path).is_some()
+
+# The template a manifest's [instance] table, `None` when it has none, makes.
+pub fn template_in(listed: Option<@TomlValue>) -> Result<Template, TemplateError>
+    var template = Template {
+        root: None, params: vec_new<String>(), path_params: vec_new<String>(),
+    }
+    let table: @TomlValue = match listed
+        Some(t) => t
+        None => return Ok(template)
+    if not table.is_table()
+        return Err(TemplateError.NotATable)
+    for entry in table.fields()
+        if not is_template_key(entry.key.as_view())
+            return Err(TemplateError.UnknownKey(entry.key.clone()))
+    match table.get_field("root")
+        Some(v) =>
+            let root: StrView = match v.get_string()
+                Some(text) => text
+                None => return Err(TemplateError.WrongType("root"))
+            if not is_plain_path(root) or root.eq("/") or root.contains(OPEN)
+                return Err(TemplateError.BadRoot(string_from(root)))
+            template.root = Some(string_from(root))
+        None => pass
+    template.params = template.declared(table, "params")?
+    template.path_params = template.declared(table, "path_params")?
+    Ok(template)
+
+# Whether an [instance] table may have `key`.
+fn is_template_key(key: StrView) -> bool
+    key.eq("root") or key.eq("params") or key.eq("path_params")
+
+# Whether a manifest's texts at `key` may hold placeholders. Of a cap, only
+# its path.
+fn is_filled_key(key: StrView) -> bool
+    key.eq("args") or key.eq("env") or key.eq("cap")
+
+# Ok when a manifest's top-level texts hold placeholders at the keys
+# is_filled_key names alone, and its caps in their paths.
+pub fn placeholders_ok(doc: @TomlDocument) -> Result<(), TemplateError>
+    for entry in doc.entries()
+        if not is_filled_key(entry.key.as_view()) and holds_placeholder(@entry.value)
+            return Err(TemplateError.Elsewhere(entry.key.clone()))
+    match doc.get("cap")
+        Some(caps) =>
+            for cap in caps.items()
+                for field in cap.fields()
+                    if not field.key.as_view().eq("path") and holds_placeholder(@field.value)
+                        return Err(TemplateError.Elsewhere(field.key.clone()))
+        None => pass
+    Ok(())
+
+fn holds_placeholder(value: @TomlValue) -> bool
+    match *value
+        Text(text) => text.as_view().contains(OPEN)
+        Array(items) =>
+            for item in items
+                if holds_placeholder(@item)
+                    return true
+            false
+        Table(fields) =>
+            for field in fields
+                if field.key.as_view().contains(OPEN) or holds_placeholder(@field.value)
+                    return true
+            false
+        Integer | Float | Boolean => false
+
+# Ok when `text`, at `key` of an ordinary manifest, holds no placeholder: it
+# would stay as it is.
+pub fn no_placeholder(key: StrView, text: StrView) -> Result<(), TemplateError>
+    if text.contains(OPEN)
+        return Err(TemplateError.NotATemplate(key))
+    Ok(())
+
+impl Template
+    pub fn clone(self: @Template) -> Template
+        let root: Option<String> = match @self.root
+            Some(path) => Some(path.clone())
+            None => None
+        Template {
+            root: root, params: owned_texts(@self.params),
+            path_params: owned_texts(@self.path_params),
+        }
+
+    # The names listed at `key` of `table`: none that is declared already.
+    fn declared(
+        self: @Template, table: @TomlValue, key: StrView,
+    ) -> Result<Vec<String>, TemplateError>
+        var names: Vec<String> = vec_new<String>()
+        let listed: @TomlValue = match table.get_field(key)
+            Some(v) => v
+            None => return Ok(names)
+        match *listed
+            Array(_) => pass
+            _ => return Err(TemplateError.WrongType(key))
+        for item in listed.items()
+            let name: StrView = match item.get_string()
+                Some(text) => text
+                None => return Err(TemplateError.WrongType(key))
+            if not is_param_key(name) or name.eq(INSTANCE) or name.eq(DIR)
+                return Err(TemplateError.BadParam(string_from(name)))
+            if self.declares(name) or contains_text(@names, name)
+                return Err(TemplateError.TwiceDeclared(string_from(name)))
+            names.push(string_from(name))
+        Ok(names)
+
+    fn declares(self: @Template, name: StrView) -> bool
+        contains_text(@self.params, name) or contains_text(@self.path_params, name)
+
+    # Ok when `spec` has each parameter this declares, none it doesn't, and
+    # one component for each that a path may hold.
+    pub fn takes(self: @Template, spec: @InstanceSpec) -> Result<(), TemplateError>
+        for given in spec.params
+            let name: StrView = given.key.as_view()
+            if not self.declares(name)
+                return Err(TemplateError.Undeclared(string_from(name)))
+            if contains_text(@self.path_params, name) and not is_component(given.value.as_view())
+                return Err(TemplateError.NotAComponent(string_from(name)))
+        for name in self.params
+            if spec.param(name.as_view()).is_none()
+                return Err(TemplateError.Absent(name.clone()))
+        for name in self.path_params
+            if spec.param(name.as_view()).is_none()
+                return Err(TemplateError.Absent(name.clone()))
+        Ok(())
+
+    # An instance this takes, for a check of the template's own texts.
+    pub fn sample(self: @Template) -> InstanceSpec
+        var spec: InstanceSpec = InstanceSpec.new("template", "x")
+        for name in self.params
+            spec.params.push(Param { key: name.clone(), value: string_from("x") })
+        for name in self.path_params
+            spec.params.push(Param { key: name.clone(), value: string_from("x") })
+        spec
+
+    # `text`, at `place` in the template, with each placeholder's value in
+    # `spec` put in, once.
+    pub fn fill(
+        self: @Template, text: StrView, place: Place, spec: @InstanceSpec,
+    ) -> Result<String, TemplateError>
+        var out: String = string_new()
+        var rest: StrView = text
+        loop
+            let at: i64 = rest.find(OPEN)
+            if at >= rest.len
+                out.push_str(rest)
+                return Ok(out)
+            out.push_str(rest.take(at))
+            let inside: StrView = rest.skip(at + OPEN.len)
+            let end: i64 = inside.find_byte(CLOSE)
+            if end >= inside.len
+                return Err(TemplateError.Unclosed)
+            self.put_value(@&out, inside.take(end), place, spec)?
+            rest = inside.skip(end + 1)
+
+    fn put_value(
+        self: @Template, out: @&String, name: StrView, place: Place, spec: @InstanceSpec,
+    ) -> Result<(), TemplateError>
+        if name.eq(INSTANCE)
+            out.push_str(spec.name.as_view())
+            return Ok(())
+        if name.eq(DIR)
+            match @self.root
+                Some(root) => format_into(out, "{root.as_view()}/{spec.name.as_view()}")
+                None => return Err(TemplateError.NoRoot)
+            return Ok(())
+        if not self.declares(name)
+            return Err(TemplateError.Undeclared(string_from(name)))
+        match place
+            Words => pass
+            CapPath =>
+                if not contains_text(@self.path_params, name)
+                    return Err(TemplateError.NotInAPath(string_from(name)))
+        match spec.param(name)
+            Some(value) =>
+                out.push_str(value)
+                Ok(())
+            None => Err(TemplateError.Absent(string_from(name)))

@@ -1,0 +1,124 @@
+# An instance's name, parameters and text (src/svc_instance.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.toml { toml_parse }
+import svc_abi.svc_instance {
+    AskedLimits, InstanceSpec, PARAM_VALUE_MAX, Param, SpecError, instance_parts, is_instance_part,
+    is_param_key, is_param_value, is_supervised_name, spec_in, template_of,
+}
+
+const LONGEST: StrView = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[test]]
+fn test_an_instance_name_is_one_plain_path_component() -> i32
+    for good in ["a", "ritz-task-7176", "a.b_c-9", "7", "-x", "a..b", LONGEST]
+        assert is_instance_part(good), "a name"
+    for bad in ["", ".", "..", ".hidden", "a/b", "A", "a b", "a@b", "a$b", "é", "a\n"]
+        assert not is_instance_part(bad), "not a name"
+    var long: String = string_from(LONGEST)
+    long.push('a')
+    assert not is_instance_part(long.as_view()), "65 bytes"
+    0
+
+[[test]]
+fn test_a_service_name_splits_at_its_one_mark() -> i32
+    match instance_parts("room@porch")
+        Some(parts) =>
+            assert parts.template.eq("room") and parts.name.eq("porch"), "its parts"
+        None =>
+            assert false, "an instance"
+    for other in ["room", "room@", "@porch", "room@a@b", "ro/om@a", "room@.."]
+        assert instance_parts(other).is_none(), "no instance"
+    assert template_of("room@").unwrap_or("").eq("room"), "the template"
+    for other in ["room", "@", "room@a", "a@b@", "a/b@"]
+        assert template_of(other).is_none(), "no template"
+    assert is_supervised_name("room@porch") and is_supervised_name("netd"), "either kind"
+    assert not is_supervised_name("room@"), "a template never runs"
+    0
+
+[[test]]
+fn test_a_param_is_a_short_word_and_a_line_of_utf8() -> i32
+    for good in ["model", "adele_url", "x9"]
+        assert is_param_key(good), "a key"
+    for bad in ["", "9x", "_x", "a-b", "A", "a.b", "a}"]
+        assert not is_param_key(bad), "not a key"
+    for good in ["", "wss://host/é", "a\tb", "${dir}"]
+        assert is_param_value(good), "a value"
+    assert not is_param_value("a\nb"), "a newline"
+    assert not is_param_value("a\0b"), "a NUL"
+    let stray: [2]u8 = ['a', 0xFF]
+    assert not is_param_value(strview_from_bytes(@stray)), "not UTF-8"
+    var long: String = string_new()
+    for _ in 0..PARAM_VALUE_MAX
+        long.push('v')
+    assert is_param_value(long.as_view()), "the longest"
+    long.push('v')
+    assert not is_param_value(long.as_view()), "a byte more"
+    0
+
+[[test_helper]]
+fn read_back(spec: @InstanceSpec) -> InstanceSpec
+    var text: String = string_new()
+    spec.lines_into(@&text)
+    match toml_parse(text.as_view())
+        Ok(doc) =>
+            match spec_in(@doc)
+                Ok(back) => return back
+                Err(_) =>
+                    assert false, "the text holds a spec"
+        Err(_) =>
+            assert false, "the text is TOML"
+    InstanceSpec.new("none", "none")
+
+# A value can hold anything TOML quotes; none of it may end its string.
+[[test]]
+fn test_a_spec_is_read_back_as_it_was_written() -> i32
+    var spec: InstanceSpec = InstanceSpec.new("room", "porch")
+    let value: StrView = "a\"\\ \x01 = 'é' #\t]"
+    spec.params.push(Param { key: string_from("model"), value: string_from(value) })
+    spec.params.push(Param { key: string_from("project"), value: string_from("ritz") })
+    spec.limits = AskedLimits { memory_mib: Some(64), cpu_weight: None, procs_max: Some(3) }
+    let back: InstanceSpec = read_back(@spec)
+    assert back.service().as_view().eq("room@porch"), "the service"
+    assert back.params.len() == 2, "both parameters"
+    assert back.param("model").unwrap_or("").eq(value), "its value, byte for byte"
+    assert back.param("project").unwrap_or("").eq("ritz"), "the other"
+    assert back.limits.memory_mib.unwrap_or(0) == 64 and back.limits.procs_max.unwrap_or(0) == 3
+    assert back.limits.cpu_weight.is_none(), "what was not asked"
+    0
+
+[[test_helper]]
+fn refusal(text: StrView) -> String
+    match toml_parse(text)
+        Ok(doc) =>
+            match spec_in(@doc)
+                Ok(_) =>
+                    assert false, "refused"
+                Err(e) => return e.describe()
+        Err(_) =>
+            assert false, "TOML"
+    string_new()
+
+[[test]]
+fn test_a_spec_says_what_is_wrong_with_it() -> i32
+    assert refusal("instance = \"a\"\n").as_view().eq("no `template`")
+    assert refusal("template = \"room\"\n").as_view().eq("no `instance`")
+    assert refusal("template = \"room@\"\ninstance = \"a\"\n").as_view().contains("template's name")
+    assert refusal("template = \"room\"\ninstance = \"../a\"\n").as_view().contains("instance's name")
+    let named: StrView = "template = \"room\"\ninstance = \"a\"\n"
+    var text: String = string_from(named)
+    text.push_str("memory_mib = \"64\"\n")
+    assert refusal(text.as_view()).as_view().eq("`memory_mib` has the wrong type")
+    text = string_from(named)
+    text.push_str("[params]\nn = 3\n")
+    assert refusal(text.as_view()).as_view().eq("`n` has the wrong type")
+    text = string_from(named)
+    text.push_str("[params]\nn = \"a\\nb\"\n")
+    assert refusal(text.as_view()).as_view().contains("no NUL or newline")
+    text = string_from(named)
+    text.push_str("params = 3\n")
+    assert refusal(text.as_view()).as_view().eq("`params` has the wrong type")
+    0
