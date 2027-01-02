@@ -9,16 +9,18 @@
 import proc.context { SchedClass }
 import test.support.proc_exit { exit_current }
 import proc.table {
-    BLOCK_ROOT_GATE, BLOCK_STORAGE_GATE, BLOCK_WAIT, PATIENCE_TICKS, PROC_BSP_CPU, proc_at, proc_block, proc_class,
+    BLOCK_IRQ, BLOCK_ROOT_GATE, BLOCK_STORAGE_GATE, BLOCK_WAIT, PATIENCE_TICKS, PROC_BSP_CPU,
+    proc_at, proc_block, proc_class,
     proc_contended, proc_current_slot, proc_defer_pick, proc_enter_init, proc_outranked,
     proc_new_child, proc_pick_next, proc_services_homed, proc_set_class, proc_set_current,
     proc_set_home, proc_start,
     proc_repick_asked, proc_table_reset, proc_take_repick, proc_tick, proc_wake_pid,
-    proc_new_kernel, proc_state, proc_wake_first, proc_wake_first_tagged, proc_wake_kernel,
+    proc_new_kernel, proc_state, proc_wake, proc_wake_first,
+    proc_wake_first_tagged, proc_wake_kernel,
     PROC_BLOCKED, PROC_RUNNING,
     proc_set_job, proc_set_on, proc_slots_end, proc_abort_child, MAX_PROCS, proc_run_start,
     proc_run_stop, proc_share_charged, proc_share_arm, proc_share_due, proc_share_fired,
-    SHARE_MIN_RUN_CYCLES, WakePaths, proc_wake_paths
+    SHARE_MIN_RUN_CYCLES, proc_end_turn, WakePaths, proc_wake_paths
 }
 import ritzlib.option { Option }
 import proc.runclock { RunStamp }
@@ -1048,3 +1050,219 @@ fn test_proc_wake_kernel_wakes_a_kernel_thread_and_no_process() -> i32
     assert proc_state(child) == PROC_BLOCKED, "still parked"
     0
 
+# The running process waits for its device, and this CPU runs what it picks.
+fn wait_for_device() -> i32
+    proc_block(BLOCK_IRQ, 0)
+    safe_point()
+
+# A device's interrupt lands on this CPU and wakes the waits for it, and the
+# CPU picks again if that asked it to.
+fn device_interrupt() -> i32
+    proc_wake(BLOCK_IRQ)
+    if proc_take_repick(g_cpu)
+        return safe_point()
+    proc_current_slot()
+
+# The running process runs for `cycles`; a share shot due by then picks. Who
+# has the CPU after it.
+[[test_helper]]
+fn run_for(cycles: u64) -> i32
+    let end: u64 = g_now + cycles
+    while 0 < share_shot() <= end
+        assert fire_share_shot(), "a due shot asks for a pick"
+        let _ = safe_point()
+    g_now = end
+    proc_current_slot()
+
+# What a disk user runs between two waits, well over the minimum a shot
+# leaves the running process.
+const BURST: u64 = TICK_CYCLES / 10
+
+# A disk user and a busy process of one job on the AP: the disk user has run a
+# burst and waits for its disk, and the busy one runs. [disk, busy].
+[[test_helper]]
+fn disk_user_and_busy() -> [2]i32
+    boot()
+    let disk: i32 = interactive(AP)
+    let busy: i32 = interactive(AP)
+    g_cpu = AP
+    assert safe_point() == disk
+    g_now += BURST
+    assert wait_for_device() == busy, "the disk user waits: the busy one runs"
+    let _ = proc_take_repick(AP)
+    g_kicks = 0
+    [disk, busy]
+
+[[test]]
+fn test_proc_device_wake_takes_the_cpu_from_an_equal_and_gives_it_back() -> i32
+    let two: [2]i32 = disk_user_and_busy()
+    assert run_for(2 * BURST) == two[1]
+    assert device_interrupt() == two[0], "its disk answered: it runs now, not at the tick"
+    assert g_kicks == 1, "a CPU in user code is told at once"
+    g_now += BURST
+    assert wait_for_device() == two[1], "and the busy one goes on when it waits again"
+    0
+
+[[test]]
+fn test_proc_device_wake_leaves_an_equal_as_long_a_run_as_the_last_one_took() -> i32
+    let two: [2]i32 = disk_user_and_busy()
+    assert run_for(BURST / 4) == two[1]
+    assert device_interrupt() == two[1], "the busy one has not run as long as the disk user did"
+    assert share_shot() == g_now + BURST - BURST / 4, "the timer fires when it has"
+    assert run_for(BURST) == two[0], "and the disk user runs then"
+    0
+
+# The percent of the AP a busy process gets over 200 ticks beside `users` disk
+# users of its job, whose disks answer within a quarter of BURST and who run
+# `burst` between two waits.
+fn busy_percent_beside(users: i32, burst: u64) -> u64
+    boot()
+    for _ in 0..users
+        let _ = interactive(AP)
+    let busy: i32 = interactive(AP)
+    g_cpu = AP
+    let _ = safe_point()
+    let quantum: u64 = BURST / 4
+    var burst_left: [MAX_PROCS]u64 = [burst; MAX_PROCS]
+    var busy_ran: u64 = 0
+    let from: u64 = g_now
+    for step in 1..(200 * TICK_CYCLES / quantum + 1)
+        let runner: i32 = proc_current_slot()
+        g_now += quantum
+        proc_wake(BLOCK_IRQ)
+        if runner == busy
+            busy_ran += quantum
+        else
+            burst_left[runner] -= quantum
+        let waits: bool = runner != busy and burst_left[runner] == 0
+        if step % (TICK_CYCLES / quantum) == 0
+            let _ = proc_take_repick(AP)
+            proc_tick(TSC_HZ, stamp())
+        if waits
+            burst_left[runner] = burst
+            let _ = wait_for_device()
+        else
+            if share_shot() != 0
+                proc_share_fired(g_now)
+            if proc_take_repick(AP) or step % (TICK_CYCLES / quantum) == 0
+                let _ = safe_point()
+    busy_ran * 100 / (g_now - from)
+
+[[test]]
+fn test_proc_device_wakes_leave_a_busy_process_half_the_cpu_beside_a_disk_user() -> i32
+    for quarters in 1..13
+        let percent: u64 = busy_percent_beside(1, quarters as u64 * (BURST / 4))
+        assert percent >= 45, "near half, however long the disk user runs"
+    0
+
+[[test]]
+fn test_proc_device_wakes_starve_no_busy_process_beside_many_disk_users() -> i32
+    for quarters in 1..13
+        let percent: u64 = busy_percent_beside(4, quarters as u64 * (BURST / 4))
+        # Its fifth, or half of that when the bursts fall in step with the tick.
+        assert percent >= 10, "never starved"
+    0
+
+# Two disk users and a busy process, all equals: one answer wakes both.
+[[test]]
+fn test_proc_device_wake_serves_each_of_two_waiters_before_the_tick() -> i32
+    boot()
+    let long: i32 = interactive(AP)
+    let short: i32 = interactive(AP)
+    let busy: i32 = interactive(AP)
+    g_cpu = AP
+    assert safe_point() == long
+    g_now += 2 * BURST
+    assert wait_for_device() == short
+    g_now += BURST
+    assert wait_for_device() == busy
+    assert device_interrupt() == busy, "it has not run yet"
+    assert run_for(BURST) == short, "the one that ran least goes first"
+    g_now += BURST
+    assert wait_for_device() == busy, "the busy one has its CPU back"
+    assert run_for(2 * BURST) == long, "and lends it to the other in its time"
+    0
+
+[[test]]
+fn test_proc_device_wake_returns_the_cpu_to_the_process_it_took_it_from() -> i32
+    boot()
+    let disk: i32 = interactive(AP)
+    let first: i32 = interactive(AP)
+    let second: i32 = interactive(AP)
+    g_cpu = AP
+    assert safe_point() == disk
+    g_now += BURST
+    assert wait_for_device() == first
+    assert tick() == second, "the busy two take turns at the tick"
+    assert run_for(2 * BURST) == second
+    assert device_interrupt() == disk
+    g_now += BURST
+    assert wait_for_device() == second, "the turn cut short goes on"
+    assert tick() == first, "and the other's comes at the tick"
+    0
+
+[[test]]
+fn test_proc_device_wake_keeps_the_turns_when_a_tick_ends_its_run() -> i32
+    boot()
+    let disk: i32 = interactive(AP)
+    let first: i32 = interactive(AP)
+    let second: i32 = interactive(AP)
+    g_cpu = AP
+    assert safe_point() == disk
+    g_now += BURST
+    assert wait_for_device() == first
+    assert run_for(2 * BURST) == first
+    assert device_interrupt() == disk
+    assert tick() == second, "the turn after the one it cut short, not that one again"
+    0
+
+[[test]]
+fn test_proc_device_wake_of_another_job_waits_for_its_share() -> i32
+    boot()
+    let disk: i32 = in_job(job_weighted(50), AP)
+    let busy: i32 = in_job(job_weighted(100), AP)
+    g_cpu = AP
+    assert safe_point() == disk
+    g_now += 2 * BURST
+    assert wait_for_device() == busy
+    g_now += 3 * BURST
+    assert device_interrupt() == busy, "owed twice what the disk user ran"
+    assert run_for(BURST + BURST / 10) == disk, "and then it is the disk user's turn"
+    0
+
+[[test]]
+fn test_proc_device_wake_ends_no_turn_it_does_not_take() -> i32
+    boot()
+    let disk: i32 = in_job(job_weighted(100), AP)
+    let crowd: u64 = job_weighted(100)
+    let first: i32 = in_job(crowd, AP)
+    let _second: i32 = in_job(crowd, AP)
+    g_cpu = AP
+    assert safe_point() == disk
+    g_now += TICK_CYCLES / 2
+    assert wait_for_device() == first
+    g_now += BURST
+    assert device_interrupt() == first, "not its neighbour's turn because a disk answered"
+    0
+
+[[test]]
+fn test_proc_yield_gives_the_cpu_to_a_woken_process_at_once() -> i32
+    let two: [2]i32 = disk_user_and_busy()
+    assert run_for(BURST / 4) == two[1]
+    assert device_interrupt() == two[1]
+    proc_end_turn()
+    assert safe_point() == two[0], "the busy one gave its turn up: it may wait for the disk user"
+    0
+
+[[test]]
+fn test_proc_wake_by_another_process_still_waits_for_the_tick() -> i32
+    boot()
+    let waiter: i32 = interactive(AP)
+    let busy: i32 = interactive(AP)
+    sleep_on(AP, waiter)
+    assert run_next() == busy
+    g_now += TICK_CYCLES / 2
+    let _ = proc_take_repick(AP)
+    assert wake_from(AP, waiter)
+    assert not proc_repick_asked(AP), "only a device's answer takes the CPU from an equal"
+    0

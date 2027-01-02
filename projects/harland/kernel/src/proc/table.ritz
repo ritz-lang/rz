@@ -288,6 +288,9 @@ var proc_rank_to_beat: [MAX_CPUS]u32
 # The slot, plus one, this CPU runs next if its class may run: the service
 # its process woke, then the process that lent it the CPU. 0: round robin.
 var proc_next_by_cpu: [MAX_CPUS]i32
+# This CPU's running process has had its turn (a tick, a yield): the next pick
+# leaves it nothing of it.
+var proc_turn_over: [MAX_CPUS]bool
 # Ticks in a row this CPU's processes have waited.
 var proc_waited: [MAX_CPUS]Waits
 # How the wakes of the processes on each CPU were served (/sys/cpu/<n>/wakes).
@@ -297,7 +300,7 @@ var proc_wake_paths_by_cpu: [MAX_CPUS]WakePaths
 # Any CPU wakes, so each count is an atomic word.
 pub struct WakePaths
     switch: u64     # a service its CPU's running process woke: it ran next, on the lent CPU
-    kick: u64       # the CPU ran a lesser class: asked at once to pick again
+    kick: u64       # a lesser class ran, or a device woke an equal: asked at once to pick again
     wait: u64       # neither: found at the CPU's next pick, which a busy CPU makes at its tick
 
 # How one wake reached its process's CPU.
@@ -437,7 +440,9 @@ fn cur() -> i32
 
 # BLOCKED -> RUNNING for slot `i` as last seen in `w`: one CAS
 # ("notify.wake"), then a kick if its CPU is idle or should run it now
-# ("notify.kick"). True if this call woke it.
+# ("notify.kick"): it is of a better class than what that CPU can run, or its
+# device answered and it is an equal (proc_pick_next decides whose turn it
+# is). True if this call woke it.
 fn wake_word(i: i32, w: u64) -> bool
     if word_state(w) != PROC_BLOCKED
         return false
@@ -449,13 +454,19 @@ fn wake_word(i: i32, w: u64) -> bool
     let lent: bool = proc_ctx(i).class == SchedClass.Service and cpu == cpu_index()
     if lent
         lend_cpu_to(i, cpu)
-    let kicked: bool = proc_ctx(i).class.rank() < atomic_load(@proc_rank_to_beat[cpu])
+    let rank: u32 = proc_ctx(i).class.rank()
+    let to_beat: u32 = atomic_load(@proc_rank_to_beat[cpu])
+    let kicked: bool = rank < to_beat or (rank == to_beat and is_device_wait(i))
     if kicked
         ask_repick(cpu)
     else
         cpu_kick_if_idle(cpu)
     note_wake_path(cpu, wake_path(lent, kicked))
     true
+
+# What slot `i` waits for, or was woken for and has not run since, is a device.
+fn is_device_wait(i: i32) -> bool
+    proc_ctx(i).block == BLOCK_IRQ
 
 fn wake_path(lent: bool, kicked: bool) -> WakePath
     if lent
@@ -566,6 +577,7 @@ pub fn proc_table_reset()
         atomic_store(@proc_repick[c], 0)
         atomic_store(@proc_rank_to_beat[c], 0)
         proc_next_by_cpu[c] = 0
+        proc_turn_over[c] = false
         proc_waited[c] = Waits { behind_service: 0, batch: 0 }
         proc_wake_paths_by_cpu[c] = WakePaths { switch: 0, kick: 0, wait: 0 }
         share_due[c] = 0
@@ -1408,11 +1420,14 @@ struct Runnable
     interactive: i32
     batch: i32
     movable: i32        # how many of them proc_next_movable could name
+    answered: bool      # a device answered one of them, and it has not run since
     cpu: i32
 
 impl Runnable
     fn on(cpu: i32) -> Runnable
-        var found = Runnable { service: -1, interactive: -1, batch: -1, movable: 0, cpu: cpu }
+        var found = Runnable {
+            service: -1, interactive: -1, batch: -1, movable: 0, answered: false, cpu: cpu,
+        }
         var ready: Ready = Ready.on(cpu, proc_last_by_cpu[cpu])
         loop
             match ready.next()
@@ -1422,6 +1437,8 @@ impl Runnable
     fn note(self: @&Runnable, i: i32)
         if is_movable(i, self.cpu)
             self.movable += 1
+        if is_device_wait(i)
+            self.answered = true
         match proc_ctx(i).class
             Service => self.service = self.sooner(self.service, i)
             Interactive => self.interactive = self.sooner(self.interactive, i)
@@ -1509,10 +1526,17 @@ fn share_picked(cpu: i32, i: i32)
     let charged: u64 = share_charge_of(at, i)
     share_owner[at] = proc_at(i).share.job()
     share_charged[at] = charged
-    share_last[share_last_at(at, proc_ctx(i).class)] = i
+    if not is_borrowing_from_equal(i)
+        share_last[share_last_at(at, proc_ctx(i).class)] = i
     let floor_at: i64 = share_floor_at(cpu, proc_ctx(i).class)
     if charged > share_floor[floor_at]
         share_floor[floor_at] = charged
+
+# Slot `i` has its CPU on loan from one of its own class: the turn is the
+# lender's, and the class's round robin goes on after that one.
+fn is_borrowing_from_equal(i: i32) -> bool
+    let lender: i32 = proc_ctx(i).lender - 1
+    lender >= 0 and proc_ctx(lender).class == proc_ctx(i).class
 
 # The cycles `clock`'s process has run on a `hz` TSC up to `now`, less the
 # steal its stretches saw.
@@ -1543,9 +1567,11 @@ fn share_charge_run(cpu: i32, i: i32, hz: u64, now: RunStamp)
 # block), before the switch to `runner`, the slot it picked: when something
 # arrived on this CPU since the last aim and a job of `runner`'s class waits
 # here charged more, aim the share shot at the TSC where `runner`'s job's
-# charge passes it, no sooner than SHARE_MIN_RUN_CYCLES from `now`; with none
-# waiting, none. With no arrival the shot stays as it was. True when it aimed
-# one: only then does the CPU's timer need programming.
+# charge passes it, or where a process waiting to borrow the CPU may
+# (loan_due) if that is sooner, no sooner than SHARE_MIN_RUN_CYCLES from
+# `now`; with neither waiting, none. With no arrival the shot stays as it
+# was. True when it aimed one: only then does the CPU's timer need
+# programming.
 pub fn proc_share_arm(now: u64, runner: i32) -> bool
     let cpu: i32 = cpu_index()
     if not (0 <= cpu < MAX_CPUS) or atomic_load(@share_arrived[cpu]) == 0
@@ -1553,7 +1579,7 @@ pub fn proc_share_arm(now: u64, runner: i32) -> bool
     # Cleared before the scan: an arrival publishes its process first, so
     # one after this store is in the scan or leaves the word set.
     atomic_store(@share_arrived[cpu], 0)
-    let cycles: u64 = match share_crossing(cpu, runner)
+    let cycles: u64 = match sooner_of(share_crossing(cpu, runner), loan_due(cpu, runner, now))
         Some(c) => c
         None =>
             share_due[cpu] = 0
@@ -1561,6 +1587,23 @@ pub fn proc_share_arm(now: u64, runner: i32) -> bool
     let run: u64 = if cycles < SHARE_MIN_RUN_CYCLES then SHARE_MIN_RUN_CYCLES else cycles
     share_due[cpu] = now + run
     true
+
+fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    match a
+        Some(x) =>
+            let y: u64 = b.unwrap_or(x)
+            Some(if x < y then x else y)
+        None => b
+
+# The cycles slot `runner` still runs on `cpu` from TSC `now` before it lends
+# the CPU to a process its device answered; None with no such process.
+fn loan_due(cpu: i32, runner: i32, now: u64) -> Option<u64>
+    if not (0 <= runner < MAX_PROCS)
+        return None
+    let borrower: i32 = borrower_of(cpu, runner)?
+    let wanted: u64 = proc_ctx(borrower).run.last
+    let ran: u64 = proc_ctx(runner).run.stretch(now)
+    Some(if wanted > ran then wanted - ran else 0)
 
 # The cycles slot `me`, running on `cpu`, runs before its job's charge passes
 # the least charged other job of its class runnable there; None with no such
@@ -1631,11 +1674,52 @@ impl Waits
     fn batch_has_turn(self: @Waits) -> bool
         self.batch >= PATIENCE_TICKS
 
+# The running process gives up the rest of its turn: the next pick is the
+# next process's turn, whoever that is.
+pub fn proc_end_turn()
+    proc_turn_over[cpu_index()] = true
+
+# The process that may borrow CPU `cpu` from slot `runner`: one of its class
+# and job whose device answered and which has not run since. Of several, the
+# one whose last stretch was shortest: `runner` lends the CPU once it has run
+# as long as that, so disk users take no more of it than they leave. None when
+# there is none.
+fn borrower_of(cpu: i32, runner: i32) -> Option<i32>
+    var found: Option<i32> = None
+    var ready: Ready = Ready.on(cpu, 0)
+    loop
+        let i: i32 = match ready.next()
+            Some(slot) => slot
+            None => return found
+        if i == runner or not is_device_wait(i) or not are_equals(i, runner)
+            continue
+        found = match found
+            Some(held) => Some(if proc_ctx(i).run.last < proc_ctx(held).run.last then i else held)
+            None => Some(i)
+
+# Slots `a` and `b` take turns in one round robin: one class, one job.
+fn are_equals(a: i32, b: i32) -> bool
+    proc_ctx(a).class == proc_ctx(b).class and share_job(a) == share_job(b)
+
+# A device answered a process waiting on `cpu` while slot `me` runs, and the
+# turn falls to `me`'s equals: the answered process borrows the CPU when `me`
+# has run long enough, and otherwise `me` runs on, its turn not over.
+fn lend_or_keep(cpu: i32, me: i32, now: u64) -> i32
+    let borrower: i32 = match borrower_of(cpu, me)
+        Some(i) => i
+        None => return me
+    if loan_due(cpu, me, now).unwrap_or(0) > 0
+        return me
+    proc_ctx(borrower).lender = me + 1
+    borrower
+
 # What this CPU runs next, or -1 if no process is runnable here: a process of
 # the best runnable class, unless a lesser one has its turn (PATIENCE_TICKS),
 # and in that class the one proc_next_by_cpu names, or round robin. The
 # running process is charged up to `now`, on a `hz` TSC, first: the job holding the CPU
 # is weighed with the stretch it is in, not as it stood at its last tick.
+# A process its device answered may borrow the CPU from an equal before the
+# turn is over (lend_or_keep).
 #
 # The pick is a handshake with a waker of a better class, as the idle loop's
 # is (sync/idle.ritz): announce_best is a locked op when it makes more wakes
@@ -1648,11 +1732,22 @@ pub fn proc_pick_next(hz: u64, now: RunStamp) -> i32
     let me: i32 = cur()
     if me >= 0 and is_slot_used(me)
         share_charge_run(cpu, me, hz, now)
+    let turn_over: bool = proc_turn_over[cpu]
+    proc_turn_over[cpu] = false
     return_borrowed_cpu(cpu)
     var ready: Runnable = Runnable.on(cpu)
     while ready.any() and announce_best(cpu, ready.best())
         ready = Runnable.on(cpu)
-    let next: i32 = named_or(cpu, ready.choose(cpu))
+    var next: i32 = named_or(cpu, ready.choose(cpu))
+    if ready.answered
+        let has_turn: bool = me >= 0 and not turn_over and slot_runnable_on(me, cpu)
+        if has_turn and next >= 0 and are_equals(next, me)
+            next = lend_or_keep(cpu, me, now.tsc)
+        # One still waiting to borrow from `next` needs the share shot aimed.
+        if next >= 0
+            match borrower_of(cpu, next)
+                Some(_) => share_arrival(cpu)
+                None => pass
     let taken: i32 = if next >= 0 and is_movable(next, cpu) then 1 else 0
     note_waiting(cpu, (ready.movable - taken) as u32)
     next
@@ -1768,6 +1863,7 @@ pub fn proc_tick(hz: u64, now: RunStamp)
     let cpu: i32 = cpu_index()
     let me: i32 = cur()
     proc_next_by_cpu[cpu] = 0
+    proc_turn_over[cpu] = true
     if me >= 0
         proc_ctx(me).lender = 0
         if is_slot_used(me)
@@ -1827,6 +1923,7 @@ pub fn proc_set_current(slot: i32)
     if slot >= 0
         proc_last_by_cpu[cpu] = (slot + 1) % MAX_PROCS
         proc_ctx(slot).at_user = false
+        proc_ctx(slot).block = BLOCK_NONE
         atomic_store(@proc_ctx(slot).last_cpu, cpu as u32)
         if is_slot_used(slot)
             share_picked(cpu, slot)
