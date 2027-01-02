@@ -80,7 +80,8 @@ import lib.prot {
     load_prot, ProtChunks, ProtError, ProtMap, ProtRange, PROT_CHUNK, PROT_EXEC, PROT_NONE,
     PROT_READ, PROT_WRITE,
 }
-import lib.lease { LeaseFile, NO_LEASE, lease_ask }
+import lib.fileowner { FileEvent, FileOwner, FileOwners, OwnerKind }
+import lib.lease { lease_ask, Lease, LeaseAsk, LeaseFile, LeaseTable, BREAK_NS }
 import lib.reclock {
     LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
 }
@@ -796,6 +797,8 @@ const FD_SLOTS: u64 = FD_CAP as u64
 # Over the plan's FLOCK_ROWS rows, set by adopt_plan.
 var g_flock: FlockTable
 var g_reclocks: RecordLocks
+var g_leases: LeaseTable
+var g_file_owners: FileOwners
 const SEEK_SET: i64 = 0
 const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
@@ -1466,6 +1469,10 @@ fn drop_pipe(id: i64, end: i64) -> bool
     let last: bool = release_pipe(id, end)
     if last
         wake_pipe(id)
+        if end == PIPE_WRITE
+            signal_pipe_owner(id, PIPE_READ, FileEvent.Input)
+        else
+            signal_pipe_owner(id, PIPE_WRITE, FileEvent.Output)
     last
 
 fn hold_pipe(id: i64, end: i64)
@@ -1501,6 +1508,8 @@ fn apply_close(plan: ClosePlan) -> Closed
         ClosePlan.Host(host) =>
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
+                let _held: bool = g_leases.release(host)
+                g_file_owners.release(FileKey.Host(host))
                 wake_anything()
                 let file: u64 = g_cache.file_of(host).unwrap_or(0)
                 if file != 0
@@ -1531,6 +1540,7 @@ fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
     g_closing.len = 0
     if done.last
         g_epolls.forget(file)
+        g_file_owners.release(file)
         if g_flock.release(file)
             wake_anything()
     done.rc
@@ -1695,6 +1705,7 @@ fn write_pipe_as(to: i64, bytes: Span<u8>, flags: u64, push: Push) -> i64
     match moved
         Moved(wrote) =>
             wake_pipe(to)
+            signal_pipe_owner(to, PIPE_READ, FileEvent.Input)
             wrote
         Block => pipe_block(to, flags)
         End =>
@@ -1780,6 +1791,12 @@ fn read_pipe(id: i64, nonblock: bool, va: u64, count: u64) -> i64
 # Read up to `count` bytes of pipe `id` to `va`, no further than one message
 # that carries descriptors.
 fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
+    let got: i64 = take_pipe_bytes(id, va, count)
+    if got > 0
+        signal_pipe_owner(id, PIPE_WRITE, FileEvent.Output)
+    got
+
+fn take_pipe_bytes(id: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
     var tmp: [4096]u8
@@ -3527,6 +3544,10 @@ fn open_file(n: i64, flags: u64, mode: u64, making: Making) -> i64
         match node_at(@host)
             Some(node) => return open_special(node, n, flags, mode)
             None => pass
+        match break_leases(n, opens_for_write(flags), (flags & O_NONBLOCK_FLAG) == 0)
+            Clear => pass
+            Waits => return 0
+            Refused => return EAGAIN
     let asked: HostOpen = host_open_of(use)
     let flag_n: i64 = match fits_i64(asked.flags)
         Some(v) => v
@@ -6311,6 +6332,7 @@ fn file_renamed(from: u64, to: u64)
     g_ra.renamed(from, to)
     g_flock.renamed(from, to)
     g_reclocks.renamed(from, to)
+    g_leases.renamed(from, to)
     g_notes.renamed(from, to)
 
 # File `ino` lost its last name: what is open or locked on it, or watches
@@ -6321,6 +6343,7 @@ fn file_unnamed(ino: u64) -> u64
     let key: u64 = g_cache.unnamed(ino)
     g_flock.renamed(ino, key)
     g_reclocks.renamed(ino, key)
+    g_leases.renamed(ino, key)
     g_notes.renamed(ino, key)
     key
 
@@ -7215,12 +7238,13 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
                 g_pipes[id].set_nonblock(g_fds.pipe_end(slot), (arg & O_NONBLOCK_FLAG) != 0)
                 if g_fds.pipe_end(slot) == PIPE_WRITE
                     g_pipes[id].packets = (arg & O_DIRECT) != 0
-                return 0
+                return set_async(slot, (arg & O_ASYNC) != 0)
             if cmd == F_GETFL
                 let nonblock: u64 = if pipe_nonblock(slot) then O_NONBLOCK_FLAG else 0
                 let packets: bool = g_fds.pipe_end(slot) == PIPE_WRITE and g_pipes[id].packets
                 let direct: u64 = if packets then O_DIRECT else 0
-                return g_fds.access_bits(slot) | ((nonblock | direct) as i64)
+                let told: u64 = if is_async(slot) then O_ASYNC else 0
+                return g_fds.access_bits(slot) | ((nonblock | direct | told) as i64)
             fd_fcntl(slot, cmd, arg)
         FdKind.Synth | FdKind.Stdio | FdKind.Host | FdKind.Epoll => fd_fcntl(slot, cmd, arg)
 
@@ -7287,8 +7311,8 @@ fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
         return fcntl_dup(slot, arg, false)
     if cmd == F_DUPFD_CLOEXEC
         return fcntl_dup(slot, arg, true)
-    if cmd == F_SETOWN or cmd == F_GETOWN
-        return 0
+    if F_SETOWN <= cmd <= F_GETSIG or cmd == F_SETOWN_EX or cmd == F_GETOWN_EX
+        return owner_fcntl(slot, cmd, arg)
     if cmd == F_GETLK or cmd == F_SETLK or cmd == F_SETLKW
         return record_lock(slot, cmd, arg, self_tgid())
     if cmd == F_OFD_GETLK or cmd == F_OFD_SETLK or cmd == F_OFD_SETLKW
@@ -7296,31 +7320,194 @@ fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
     if cmd == F_SETLEASE
         return set_lease(slot, arg)
     if cmd == F_GETLEASE
-        return NO_LEASE
+        return lease_of(slot)
     EINVAL
 
 const F_SETLEASE: u64 = 1024
 const F_GETLEASE: u64 = 1025
 
-# F_SETLEASE on the descriptor in `slot`: refused, as lib.lease says.
+fn lease_of(slot: i64) -> i64
+    if g_fds.kind_of(slot) != FdKind.Host
+        return LeaseAsk.Release as i64
+    g_leases.expire(now_ns(CLOCK_MONOTONIC))
+    g_leases.kind_of(g_fds.host_of(slot)) as i64
+
+# F_SETLEASE on the descriptor in `slot` (lib.lease). Its open signals the
+# caller unless it has an owner already.
 fn set_lease(slot: i64, arg: u64) -> i64
-    match lease_ask(arg)
-        Some(ask) => lease_file(slot).refuse(ask).errno()
+    let ask: LeaseAsk = match lease_ask(arg)
+        Some(known) => known
+        None => return EINVAL
+    let file: LeaseFile = lease_file(slot)
+    let host: i64 = g_fds.host_of(slot)
+    match g_leases.set(file_key(slot).unwrap_or(0), host, slot, ask, @file)
+        Ok(_) => pass
+        Err(e) => return e.errno()
+    # A call that waits for it looks again.
+    wake_anything()
+    let open: FileKey = FileKey.Host(host)
+    if ask != LeaseAsk.Release and g_file_owners.of(open).id == 0
+        return own_file(open, OwnerKind.Process, self_tgid())
+    0
+
+# What an open or a truncate finds of the leases on its file.
+enum LeaseBreak
+    Clear
+    Waits                       # the call runs again
+    Refused                     # it may not wait
+
+# A call is to read, or with `writes` to write, the file g_path[0..n]: tell
+# the holders of the leases in its way, and wait until they give them up.
+fn break_leases(n: i64, writes: bool, may_wait: bool) -> LeaseBreak
+    if g_leases.is_idle()
+        return LeaseBreak.Clear
+    let key: u64 = name_key(keyed_view(bytes_view(g_path, n), FinalLink.Follow))
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    g_leases.expire(now)
+    loop
+        match g_leases.break_next(key, writes, now + BREAK_NS)
+            Some(lease) => signal_owner(FileKey.Host(lease.host), lease.fd, FileEvent.Lease)
+            None => break
+    let until: u64 = match g_leases.in_way(key, writes)
+        Some(end) => end
+        None => return LeaseBreak.Clear
+    if not may_wait
+        return LeaseBreak.Refused
+    sleep_then_rerun(until - now)
+    LeaseBreak.Waits
+
+const O_ASYNC: u64 = 0x2000
+const F_SETSIG: u64 = 10
+const F_GETSIG: u64 = 11
+const F_SETOWN_EX: u64 = 15
+const F_GETOWN_EX: u64 = 16
+const OWNER_EX_BYTES: i64 = 8
+const SIGIO_NUM: i64 = 29
+const LOWEST_ID: i64 = -0x8000_0000
+
+# Whom the open in `slot` signals, and with what (lib.fileowner).
+fn owner_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
+    let open: FileKey = match g_fds.file_of(slot, files_owner(g_cur))
+        Some(key) => key
+        None => return EBADF
+    var owner: FileOwner = g_file_owners.of(open)
+    if cmd == F_GETOWN
+        return if owner.kind == OwnerKind.Group then -owner.id else owner.id
+    if cmd == F_GETSIG
+        return owner.sig
+    if cmd == F_SETSIG
+        if arg >= SIG_CAP as u64
+            return EINVAL
+        owner.sig = arg as i64
+        return if g_file_owners.set(open, owner) then 0 else ENOMEM
+    if cmd == F_SETOWN
+        let id: i64 = c_int(arg)
+        # -id has no i32.
+        if id == LOWEST_ID
+            return EINVAL
+        return if id < 0 then own_file(open, OwnerKind.Group, -id) else own_file(open, OwnerKind.Process, id)
+    var raw: [OWNER_EX_BYTES]u8 = [0; OWNER_EX_BYTES]
+    if cmd == F_GETOWN_EX
+        put_i32(@raw, 0, owner.kind as i64)
+        put_i32(@raw, 4, owner.id)
+        return copy_to_user_at(arg, @raw, 0, raw.len)
+    if copy_from_user(arg, @raw, raw.len) < 0
+        return EFAULT
+    let named: i64 = i32_at(@raw, 0)
+    if not (0 <= named < 256)
+        return EINVAL
+    match OwnerKind.from(named as u8)
+        Some(kind) => own_file(open, kind, i32_at(@raw, 4))
         None => EINVAL
+
+# Task `slot`'s id is free for another: it owns no file.
+fn owner_ended(slot: i64)
+    g_file_owners.ended(OwnerKind.Thread, g_tasks[slot].pid)
+    if not g_tasks[slot].thread
+        g_file_owners.ended(OwnerKind.Process, g_tasks[slot].tgid)
+
+# `open` signals task, process or group `id` from now on, nobody for 0.
+# ESRCH when there is none of that id.
+fn own_file(open: FileKey, kind: OwnerKind, id: i64) -> i64
+    if id != 0 and not owner_exists(kind, id)
+        return ESRCH
+    let creds: @Creds = @g_tasks[g_cur].creds
+    let was: FileOwner = g_file_owners.of(open)
+    let owner: FileOwner = FileOwner {
+        kind: kind, id: id, sig: was.sig, ruid: creds.ruid, euid: creds.euid, tells: was.tells,
+    }
+    if g_file_owners.set(open, owner) then 0 else ENOMEM
+
+fn owner_exists(kind: OwnerKind, id: i64) -> bool
+    match kind
+        Thread | Process => task_ok(find_pid(id))
+        Group =>
+            for i in 0..g_task_top
+                if task_live(i) and g_tasks[i].pgid == id
+                    return true
+            false
+
+# F_SETFL gives pipe descriptor `slot` O_ASYNC, or takes it away.
+fn set_async(slot: i64, tells: bool) -> i64
+    let open: FileKey = FileKey.Pipe(g_fds.pipe_id(slot), g_fds.pipe_end(slot))
+    var owner: FileOwner = g_file_owners.of(open)
+    if owner.tells.is_some() == tells
+        return 0
+    owner.tells = if tells then Some(slot) else None
+    if g_file_owners.set(open, owner) then 0 else ENOMEM
+
+fn is_async(slot: i64) -> bool
+    g_file_owners.of(FileKey.Pipe(g_fds.pipe_id(slot), g_fds.pipe_end(slot))).tells.is_some()
+
+# `event` happened at end `end` of pipe `id`, whose owner hears of it under
+# O_ASYNC.
+fn signal_pipe_owner(id: i64, end: i64, event: FileEvent)
+    let open: FileKey = FileKey.Pipe(id, end)
+    match g_file_owners.of(open).tells
+        Some(fd) => signal_owner(open, fd, event)
+        None => pass
+
+# `event` happened to descriptor `fd`, which names `open`: its owner gets its
+# signal. Only one it chose says where it comes from.
+fn signal_owner(open: FileKey, fd: i64, event: FileEvent)
+    let owner: FileOwner = g_file_owners.of(open)
+    if owner.id == 0
+        return
+    let item: Notice = if owner.sig == 0
+        Notice { sig: SIGIO_NUM, code: SI_KERNEL, pid: 0, uid: 0, value: 0 }
+    else
+        # si_band is where a sender's pid and uid are, and si_fd its value.
+        Notice { sig: owner.sig, code: event.code(), pid: event.band(), uid: 0, value: fd as u64 }
+    for i in 0..g_task_top
+        if not task_live(i) or not owner.may_signal(@g_tasks[i].creds)
+            continue
+        match owner.kind
+            Thread =>
+                if g_tasks[i].pid == owner.id
+                    let _sent: i64 = give_thread(i, item)
+            Process =>
+                if g_tasks[i].tgid == owner.id and not g_tasks[i].thread
+                    let _sent: bool = to_process(owner.id, item.sig, Some(item))
+            Group =>
+                if g_tasks[i].pgid == owner.id and not g_tasks[i].thread
+                    let _sent: bool = to_process(g_tasks[i].tgid, item.sig, Some(item))
 
 # What a lease on the descriptor in `slot` depends on. Only a host file
 # can be regular; the task owns any other descriptor it holds. A file with
 # no path left is the login's.
 fn lease_file(slot: i64) -> LeaseFile
     if g_fds.kind_of(slot) != FdKind.Host
-        return LeaseFile { owned: true, regular: false, writable: false }
+        return LeaseFile { owned: true, regular: false, written: false, shared: false }
     let got: i64 = hypercall(NATIVE_FSTAT, g_fds.host_of(slot), @g_stat as i64, 0, 0)
     let regular: bool = got >= 0 and g_stat.kind == FileKind.File
-    let writable: bool = g_fds.may_write(slot)
+    let key: u64 = file_key(slot).unwrap_or(0)
     let n: i64 = path_of_fd(slot, g_path)
     let owner: Owner = owner_of(if n < 0 then home_ino(0) else owner_key_at(n, true))
     let owned: bool = g_tasks[g_cur].creds.may_chmod(owner)
-    LeaseFile { owned: owned, regular: regular, writable: writable }
+    LeaseFile {
+        owned: owned, regular: regular, written: g_cache.is_written(key),
+        shared: g_cache.has_another(key, g_fds.host_of(slot)),
+    }
 
 const F_GETLK: u64 = 5
 const F_SETLK: u64 = 6
@@ -10930,15 +11117,16 @@ fn to_thread(slot: i64, item: Notice) -> i64
     let sig: i64 = item.sig
     if not may_kill(slot, sig)
         return EPERM
-    if sig == 0
-        return 0
+    if sig == 0 then 0 else give_thread(slot, item)
+
+fn give_thread(slot: i64, item: Notice) -> i64
     match admitted(slot, Some(item))
         Admit.Keep(n) =>
             if not offer_notice(slot, n)
                 return EAGAIN
         Admit.Lose => pass
         Admit.Refuse => return EAGAIN
-    apply_sig(slot, sig)
+    apply_sig(slot, item.sig)
     0
 
 # setpgid: the caller moves itself, or a child of its session that has
@@ -11151,6 +11339,7 @@ fn free_thread(slot: i64)
     if not task_ok(slot)
         return
     drop_waiter(slot)
+    owner_ended(slot)
     set_kind(slot, RunKind.Free)
     g_tasks[slot].thread = false
     g_tasks[slot].clear_tid = 0
@@ -11272,6 +11461,9 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
         return EINVAL
     if runs_image(n)
         return ETXTBSY
+    match break_leases(n, true, true)
+        Clear => pass
+        Waits | Refused => return 0
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
@@ -12684,6 +12876,7 @@ fn release_task(idx: i64) -> i64
         free_space(idx, gone, g_tasks[idx].tgid)
         release_image(owner)
         g_tasks[owner].prots.release()
+    owner_ended(idx)
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0

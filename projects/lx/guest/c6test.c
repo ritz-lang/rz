@@ -31,6 +31,9 @@ typedef unsigned int u32;
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
+#define ESRCH 3
+#define FIONREAD 0x541B
+#define SYS_getpgid 121
 #define SYS_pread64 17
 #define SYS_pwrite64 18
 #define SYS_readv 19
@@ -3153,7 +3156,7 @@ static void test_taken_names(void) {
 /* The leases Linux refuses, as Linux refuses them (fcntl27): a read lease
    on a file open for writing, a release with none held, a lock type that
    is none, a directory, a pipe, an O_PATH descriptor. F_GETLEASE answers
-   F_UNLCK. A lease Linux would grant is not asked for: lx grants none. */
+   F_UNLCK. */
 static int lease_answers(const char *file) {
     i64 rw = sys3(SYS_open, file, 02, 0);
     i64 wr = sys3(SYS_open, file, 01, 0);
@@ -3199,6 +3202,241 @@ static void test_leases(void) {
     int wrong = lease_answers(file);
     check("leases Linux refuses are refused as on Linux", wrong == 0, wrong);
     sys1(SYS_unlink, file);
+}
+
+#define LEASE_FILE "/tmp/c6-lease-held"
+#define SYS_rt_sigtimedwait 128
+#define F_SETOWN_ 8
+#define F_GETOWN_ 9
+#define F_SETSIG_ 10
+#define F_GETSIG_ 11
+#define F_SETOWN_EX_ 15
+#define F_GETOWN_EX_ 16
+#define SIGIO_ 29
+#define O_NONBLOCK_ 04000
+#define LEASE_R 0
+#define O_ASYNC_ 020000
+#define LEASE_W 1
+#define LEASE_NONE 2
+
+static i64 lease(i64 fd, int type) {
+    return sys3(SYS_fcntl, fd, F_SETLEASE_, type);
+}
+
+static i64 lease_now(i64 fd) {
+    return sys3(SYS_fcntl, fd, F_GETLEASE_, 0);
+}
+
+/* The blocked signal that comes within `ms`, or a negative errno, with its
+   siginfo in lease_info. */
+static int lease_info[32];
+
+static i64 lease_signal(i64 ms) {
+    u64 mask = (1ul << (SIGIO_ - 1)) | (1ul << (SIGUSR1 - 1));
+    struct timespec64 limit = {ms / 1000, ms % 1000 * 1000000};
+    return sys4(SYS_rt_sigtimedwait, &mask, lease_info, &limit, 8);
+}
+
+static i64 lease_open(int flags) {
+    return sys3(SYS_open, LEASE_FILE, flags, 0);
+}
+
+static int leases_granted(void) {
+    i64 want[] = {0, 0, 0, 1, 0, 2, -EAGAIN, 0, 0, -EAGAIN, 0, 2, 0, -EAGAIN};
+    i64 got[14];
+    i64 a = lease_open(0);
+    got[0] = lease(a, LEASE_R);
+    got[1] = lease_now(a);
+    got[2] = lease(a, LEASE_W);
+    got[3] = lease_now(a);
+    got[4] = lease(a, LEASE_NONE);
+    got[5] = lease_now(a);
+    i64 b = lease_open(0);
+    got[6] = lease(a, LEASE_W);
+    got[7] = lease(a, LEASE_R);
+    got[8] = lease(b, LEASE_R);
+    got[9] = lease(a, LEASE_W);
+    sys1(SYS_close, b);
+    i64 copy = sys1(SYS_dup, a);
+    sys1(SYS_close, a);
+    got[10] = lease_now(copy);
+    sys1(SYS_close, copy);
+    a = lease_open(0);
+    got[11] = lease_now(a);
+    sys1(SYS_close, a);
+    a = lease_open(2);
+    got[12] = lease(a, LEASE_W);
+    got[13] = lease(a, LEASE_R);
+    sys1(SYS_close, a);
+    return first_wrong("leases granted", got, want, 14);
+}
+
+static int leases_broken(void) {
+    i64 want[] = {-EAGAIN, SIGIO_, 2, -EAGAIN, -EAGAIN, 0, 1, 1, -EAGAIN, SIGUSR1, 1, 0, 1, 1, 0};
+    i64 got[15];
+    i64 a = lease_open(0);
+    lease(a, LEASE_R);
+    got[0] = lease_open(1 | O_NONBLOCK_);
+    got[1] = lease_signal(1000);
+    got[2] = lease_now(a);
+    got[3] = lease_open(1 | O_NONBLOCK_);
+    got[4] = lease_signal(20);              /* told once */
+    got[5] = lease(a, LEASE_NONE);
+    i64 w = lease_open(1 | O_NONBLOCK_);
+    got[6] = w >= 0;
+    sys1(SYS_close, w);
+    got[7] = lease(a, LEASE_W) == 0 && sys3(SYS_fcntl, a, F_SETSIG_, SIGUSR1) == 0;
+    got[8] = lease_open(O_NONBLOCK_);
+    got[9] = lease_signal(1000);
+    got[10] = lease_info[0] == SIGUSR1 && lease_info[6] == a;
+    got[11] = lease_now(a);                 /* a reader leaves a read lease */
+    i64 p = lease_open(O_PATH_);
+    got[12] = p >= 0;
+    sys1(SYS_close, p);
+    got[13] = lease(a, LEASE_R) == 0;
+    i64 r = lease_open(O_NONBLOCK_);
+    got[14] = r < 0 ? r : 0;
+    sys1(SYS_close, r);
+    sys1(SYS_close, a);
+    return first_wrong("leases broken", got, want, 15);
+}
+
+/* A child's open or truncate waits for this process to give up `held` for
+   `given`. Bit 1: the signal, 2: what the lease is to become, 4: the
+   child, 8: it did not wait. */
+static int lease_wait(int held, int flags, int becomes, int given) {
+    i64 a = lease_open(0);
+    int done[2] = {-1, -1};
+    int wrong = 0;
+    sys1(SYS_pipe, done);
+    lease(a, held);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_close, a);
+        i64 r = flags < 0 ? sys2(SYS_truncate, LEASE_FILE, 0) : lease_open(flags);
+        sys3(SYS_write, done[1], "d", 1);
+        sys1(SYS_exit, r < 0);
+    }
+    wrong |= lease_signal(5000) != SIGIO_ ? 1 : 0;
+    wrong |= lease_now(a) != becomes ? 2 : 0;
+    sleep_ms(50);
+    int waiting = 0;
+    sys3(SYS_ioctl, done[0], FIONREAD, &waiting);
+    wrong |= waiting != 0 ? 8 : 0;
+    lease(a, given);
+    wrong |= status_of(child) != 0 ? 4 : 0;
+    sys1(SYS_close, done[0]);
+    sys1(SYS_close, done[1]);
+    sys1(SYS_close, a);
+    return wrong;
+}
+
+struct own_ex {
+    int type;
+    int pid;
+};
+
+static int owners_kept(void) {
+    i64 me = sys0(SYS_getpid);
+    i64 want[] = {0, 1, 0, 1, -ESRCH, 1, 0, 1, -EINVAL, 0, 0, SIGUSR1, -EINVAL, 0, 0};
+    i64 got[15];
+    struct own_ex own = {9, 9};
+    i64 a = lease_open(0);
+    got[0] = sys3(SYS_fcntl, a, F_GETOWN_, 0);
+    lease(a, LEASE_R);
+    got[1] = sys3(SYS_fcntl, a, F_GETOWN_, 0) == me;
+    lease(a, LEASE_NONE);
+    i64 group = sys1(SYS_getpgid, 0);
+    got[2] = sys3(SYS_fcntl, a, F_SETOWN_, -group);
+    sys3(SYS_fcntl, a, F_GETOWN_EX_, &own);
+    got[3] = own.type == 2 && own.pid == group;
+    got[4] = sys3(SYS_fcntl, a, F_SETOWN_, 0x3ffffff);
+    sys3(SYS_fcntl, a, F_GETOWN_EX_, &own);
+    got[5] = own.type == 2 && own.pid == group;
+    own.type = 0;
+    own.pid = (int)me;
+    got[6] = sys3(SYS_fcntl, a, F_SETOWN_EX_, &own);
+    i64 copy = sys1(SYS_dup, a);
+    own.type = 9;
+    sys3(SYS_fcntl, copy, F_GETOWN_EX_, &own);
+    got[7] = own.type == 0 && own.pid == me;
+    own.type = 3;
+    got[8] = sys3(SYS_fcntl, a, F_SETOWN_EX_, &own);
+    got[9] = sys3(SYS_fcntl, a, F_GETSIG_, 0);
+    got[10] = sys3(SYS_fcntl, a, F_SETSIG_, SIGUSR1);
+    got[11] = sys3(SYS_fcntl, copy, F_GETSIG_, 0);
+    got[12] = sys3(SYS_fcntl, a, F_SETSIG_, 65);
+    got[13] = sys3(SYS_fcntl, a, F_SETOWN_, 0);
+    got[14] = sys3(SYS_fcntl, a, F_GETOWN_, 0);
+    sys1(SYS_close, copy);
+    sys1(SYS_close, a);
+    return first_wrong("owners", got, want, 15);
+}
+
+/* O_ASYNC: what happens at a pipe's other end signals this one's owner. */
+static int pipe_signals(void) {
+    i64 want[] = {0, 1, -EAGAIN, SIGIO_, SIGUSR1, 1, SIGUSR1, 1, -EAGAIN, SIGIO_, 0, -EAGAIN};
+    i64 got[12];
+    int p[2] = {-1, -1};
+    i64 me = sys0(SYS_getpid);
+    sys1(SYS_pipe, p);
+    got[0] = sys3(SYS_fcntl, p[0], F_SETFL_, O_ASYNC_);
+    got[1] = (sys3(SYS_fcntl, p[0], F_GETFL_, 0) & O_ASYNC_) != 0;
+    sys3(SYS_write, p[1], "a", 1);
+    got[2] = lease_signal(20);              /* no owner yet */
+    sys3(SYS_fcntl, p[0], F_SETOWN_, me);
+    sys3(SYS_write, p[1], "b", 1);
+    got[3] = lease_signal(1000);
+    sys3(SYS_fcntl, p[0], F_SETSIG_, SIGUSR1);
+    sys3(SYS_write, p[1], "c", 1);
+    got[4] = lease_signal(1000);
+    got[5] = lease_info[2] == 1 && lease_info[4] == 0x41 && lease_info[6] == p[0];
+    sys3(SYS_fcntl, p[1], F_SETFL_, O_ASYNC_);
+    sys3(SYS_fcntl, p[1], F_SETOWN_, me);
+    sys3(SYS_fcntl, p[1], F_SETSIG_, SIGUSR1);
+    char c[8];
+    sys3(SYS_read, p[0], c, 8);
+    got[6] = lease_signal(1000);
+    got[7] = lease_info[2] == 2 && lease_info[4] == 0x304 && lease_info[6] == p[1];
+    got[8] = lease_signal(20);
+    sys3(SYS_fcntl, p[0], F_SETSIG_, 0);
+    sys1(SYS_close, p[1]);
+    got[9] = lease_signal(1000);
+    got[10] = sys3(SYS_fcntl, p[0], F_SETFL_, 0);
+    sys1(SYS_close, p[0]);
+    sys1(SYS_pipe, p);
+    sys3(SYS_fcntl, p[0], F_SETOWN_, me);
+    sys3(SYS_write, p[1], "d", 1);
+    got[11] = lease_signal(20);             /* not asked for */
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+    return first_wrong("pipe signals", got, want, 12);
+}
+
+/* F_SETLEASE: what is granted, and what breaks a lease. */
+static void test_leases_held(void) {
+    u64 both = (1ul << (SIGIO_ - 1)) | (1ul << (SIGUSR1 - 1));
+    u64 before = 0;
+    sys4(SYS_rt_sigprocmask, 0, &both, &before, 8);
+    sys1(SYS_close, sys3(SYS_open, LEASE_FILE, 01102, 0644));
+    int wrong = leases_granted();
+    check("leases Linux grants", wrong == 0, wrong);
+    wrong = leases_broken();
+    check("an open that conflicts breaks a lease", wrong == 0, wrong);
+    wrong = lease_wait(LEASE_W, 0, LEASE_R, LEASE_R);
+    check("a reader waits for a write lease to become a read lease", wrong == 0, wrong);
+    wrong = lease_wait(LEASE_W, 2, LEASE_NONE, LEASE_NONE);
+    check("a writer waits for it to go", wrong == 0, wrong);
+    wrong = lease_wait(LEASE_R, -1, LEASE_NONE, LEASE_NONE);
+    check("so does a truncate for a read lease", wrong == 0, wrong);
+    wrong = owners_kept();
+    check("who a descriptor signals", wrong == 0, wrong);
+    wrong = pipe_signals();
+    check("a pipe under O_ASYNC signals its owner", wrong == 0, wrong);
+    while (lease_signal(0) > 0) {
+    }
+    sys4(SYS_rt_sigprocmask, 2, &before, 0, 8);
+    sys1(SYS_unlink, LEASE_FILE);
 }
 
 /* nobody may not lease root's file: root's row. */
@@ -7774,7 +8012,6 @@ static void test_nodes(void) {
 #define SYS_setsid 112
 #define SYS_setpgid 109
 #define ENOTTY 25
-#define ESRCH 3
 #define TCGETS 0x5401
 #define TCSETS 0x5402
 #define TIOCSCTTY 0x540E
@@ -9222,7 +9459,6 @@ static void test_wide_program(void) {
 
 #define F_SETPIPE_SZ 1031
 #define F_GETPIPE_SZ 1032
-#define FIONREAD 0x541B
 #define EBUSY 16
 #define EMFILE 24
 #define RLIMIT_NOFILE 7
@@ -9860,7 +10096,6 @@ static void test_cost_beside_idle_tasks(void) {
 }
 
 #define SYS_getpgrp 111
-#define SYS_getpgid 121
 #define SYS_sched_yield 24
 #define CLONE_PARENT 0x8000
 #define CLONE_CHILD_SETTID_F 0x1000000
@@ -13414,6 +13649,7 @@ int main(void) {
     test_lock_deadlock();
     test_exec_no_format();
     test_leases();
+    test_leases_held();
     test_fallocate_keep_size();
     test_chdir_through_link();
     test_dot_dot_after_link();
@@ -13586,6 +13822,8 @@ void start_c(u64 *sp) {
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "locks")) {
         test_lock_ranges();
         test_lock_deadlock();
+        test_leases();
+        test_leases_held();
         sys1(SYS_exit, tally("locks "));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "inotify")) {

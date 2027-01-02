@@ -1,21 +1,26 @@
-# lease: what fcntl F_SETLEASE answers. lx breaks no lease, so it grants
-# none: it refuses as Linux would, and where Linux would grant a lease it
-# answers as a file system with no lease support does.
+# lease: fcntl F_SETLEASE. An open of a file holds a lease on it, and is told
+# before another open or a truncate that conflicts goes ahead. That call
+# waits until the holder gives the lease up, or for BREAK_NS.
 
 import ritzlib.option { Option }
+import ritzlib.result { Result }
 
-# F_GETLEASE's answer: F_UNLCK, no lease held.
-pub const NO_LEASE: i64 = 2
+# The most leases held at once.
+pub const LEASE_CAP: i64 = 64
+# How long a conflicting call waits for the holder: Linux's default
+# /proc/sys/fs/lease-break-time.
+pub const BREAK_NS: u64 = 45_000_000_000
 
 const EAGAIN: i64 = -11
 const EACCES: i64 = -13
 const EINVAL: i64 = -22
+const ENOLCK: i64 = -37
 
-# The lease F_SETLEASE asks for, by Linux's lock type.
+# The lease F_SETLEASE asks for and F_GETLEASE answers, by Linux's lock type.
 pub enum LeaseAsk: u8
     Read = 0                    # F_RDLCK
     Write = 1                   # F_WRLCK
-    Release = 2                 # F_UNLCK
+    Release = 2                 # F_UNLCK: none
 
 # The lease F_SETLEASE's `arg` asks for; None for no lock type.
 pub fn lease_ask(arg: u64) -> Option<LeaseAsk>
@@ -23,18 +28,19 @@ pub fn lease_ask(arg: u64) -> Option<LeaseAsk>
         return None
     LeaseAsk.from(arg as u8)
 
-# What the answer depends on: the file, and the open the call is made on.
+# What the answer depends on: the file, and the opens it has.
 pub struct LeaseFile
     owned: bool                 # the task owns the file, or holds CAP_FOWNER
     regular: bool
-    writable: bool              # this open writes the file
+    written: bool               # an open of it writes it
+    shared: bool                # it has another open than the one that asks
 
 # Why a lease is refused.
 pub enum LeaseRefusal
     NotOwner
     NotLeasable                 # not a regular file
-    Conflict                    # open for writing, or no lease to release
-    Unsupported                 # Linux would grant it
+    Conflict                    # with an open or a lease, or none to release
+    Full                        # LEASE_CAP are held
 
 impl LeaseRefusal
     # The negative Linux errno the guest sees.
@@ -43,20 +49,133 @@ impl LeaseRefusal
             NotOwner => EACCES
             NotLeasable => EINVAL
             Conflict => EAGAIN
-            Unsupported => EINVAL
+            Full => ENOLCK
 
-impl LeaseFile
-    # Why `ask` on this file is refused, in Linux's order (vfs_setlease,
-    # then check_conflicting_open): the owner, then the file's type, then
-    # the open. A read lease conflicts with the open's own writing; a
-    # release finds no lease. Linux would grant the rest, and lx breaks no
-    # lease.
-    pub fn refuse(self: @LeaseFile, ask: LeaseAsk) -> LeaseRefusal
-        if not self.owned
-            return LeaseRefusal.NotOwner
-        if not self.regular
-            return LeaseRefusal.NotLeasable
+pub struct Lease
+    file: u64                   # its key; 0 for a free row
+    host: i64                   # the open that holds it, by its host descriptor
+    fd: i64                     # the descriptor F_SETLEASE was called on
+    kind: LeaseAsk              # never Release
+    becomes: LeaseAsk           # its kind, or what a conflicting call wants of it
+    until: u64                  # when it becomes that without its holder
+
+impl Lease
+    # Whether an open to read, or with `writes` to write, must wait for it.
+    fn bars(self: @Lease, file: u64, writes: bool) -> bool
+        self.file == file and file != 0 and (writes or self.kind == LeaseAsk.Write)
+
+# All zero is a table with no lease.
+pub struct LeaseTable
+    rows: [LEASE_CAP]Lease
+    count: i64
+
+impl LeaseTable
+    pub fn is_idle(self: @LeaseTable) -> bool
+        self.count == 0
+
+    fn held_by(self: @LeaseTable, host: i64) -> Option<i64>
+        for i in 0..LEASE_CAP
+            if self.rows[i].file != 0 and self.rows[i].host == host
+                return Some(i)
+        None
+
+    fn drop_row(self: @&LeaseTable, at: i64)
+        self.rows[at].file = 0
+        self.count -= 1
+
+    # F_GETLEASE of the open `host`: what its lease is to become, when a call
+    # waits for that.
+    pub fn kind_of(self: @LeaseTable, host: i64) -> LeaseAsk
+        match self.held_by(host)
+            Some(at) => self.rows[at].becomes
+            None => LeaseAsk.Release
+
+    # F_SETLEASE `ask` on descriptor `fd` of the open `host` of file `key`,
+    # refused in Linux's order.
+    pub fn set(
+        self: @&LeaseTable, key: u64, host: i64, fd: i64, ask: LeaseAsk, file: @LeaseFile,
+    ) -> Result<(), LeaseRefusal>
+        if not file.owned
+            return Err(LeaseRefusal.NotOwner)
+        if not file.regular or key == 0
+            return Err(LeaseRefusal.NotLeasable)
         match ask
-            Read => if self.writable then LeaseRefusal.Conflict else LeaseRefusal.Unsupported
-            Write => LeaseRefusal.Unsupported
-            Release => LeaseRefusal.Conflict
+            Release =>
+                return if self.release(host) then Ok(()) else Err(LeaseRefusal.Conflict)
+            Read =>
+                if file.written or self.breaks_another(key, host)
+                    return Err(LeaseRefusal.Conflict)
+            Write =>
+                if file.shared
+                    return Err(LeaseRefusal.Conflict)
+        let at: i64 = match self.held_by(host)
+            Some(held) => held
+            None =>
+                let free: i64 = match self.free_row()
+                    Some(row) => row
+                    None => return Err(LeaseRefusal.Full)
+                self.count += 1
+                free
+        self.rows[at] = Lease { file: key, host: host, fd: fd, kind: ask, becomes: ask, until: 0 }
+        Ok(())
+
+    fn free_row(self: @LeaseTable) -> Option<i64>
+        for i in 0..LEASE_CAP
+            if self.rows[i].file == 0
+                return Some(i)
+        None
+
+    # Whether a call waits for another open than `host` to give up a lease.
+    fn breaks_another(self: @LeaseTable, key: u64, host: i64) -> bool
+        for i in 0..LEASE_CAP
+            let row: @Lease = @self.rows[i]
+            if row.file == key and row.host != host and row.becomes == LeaseAsk.Release
+                return true
+        false
+
+    # The open `host` gives up its lease, or is closed. Whether it held one.
+    pub fn release(self: @&LeaseTable, host: i64) -> bool
+        match self.held_by(host)
+            Some(at) =>
+                self.drop_row(at)
+                true
+            None => false
+
+    # File `from` is known as `to` from now on: the leases on it follow.
+    pub fn renamed(self: @&LeaseTable, from: u64, to: u64)
+        for i in 0..LEASE_CAP
+            if from != 0 and self.rows[i].file == from
+                self.rows[i].file = to
+
+    # Leases whose holder had until `now` or before become what was wanted.
+    pub fn expire(self: @&LeaseTable, now: u64)
+        for i in 0..LEASE_CAP
+            let row: Lease = self.rows[i]
+            if row.file == 0 or row.becomes == row.kind or row.until > now
+                continue
+            if row.becomes == LeaseAsk.Release
+                self.drop_row(i)
+            else
+                self.rows[i].kind = row.becomes
+
+    # A call that reads, or with `writes` writes, file `key` is to go ahead:
+    # the next lease in its way whose holder has not been told, which has
+    # until `until`. Call it until None.
+    pub fn break_next(self: @&LeaseTable, key: u64, writes: bool, until: u64) -> Option<Lease>
+        let wanted: LeaseAsk = if writes then LeaseAsk.Release else LeaseAsk.Read
+        for i in 0..LEASE_CAP
+            let row: @&Lease = @&self.rows[i]
+            if not row.bars(key, writes) or row.becomes == wanted or row.becomes == LeaseAsk.Release
+                continue
+            row.becomes = wanted
+            row.until = until
+            return Some(*row)
+        None
+
+    # When the first lease in the way of such a call ends by itself, or None
+    # when none is in the way.
+    pub fn in_way(self: @LeaseTable, key: u64, writes: bool) -> Option<u64>
+        for i in 0..LEASE_CAP
+            if self.rows[i].bars(key, writes)
+                return Some(self.rows[i].until)
+        None

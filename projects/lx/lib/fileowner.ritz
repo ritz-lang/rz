@@ -1,0 +1,103 @@
+# fileowner: whom a descriptor's events signal, and with what (fcntl F_SETOWN,
+# F_SETOWN_EX, F_SETSIG and O_ASYNC). Every descriptor of one open shares it.
+
+import ritzlib.option { Option }
+
+import lib.creds { Creds }
+import lib.filekey { FileKey }
+
+# Opens that have an owner or a signal of their own at once.
+pub const FILE_OWNER_CAP: i64 = 64
+
+# What a file owner's id names, by Linux's F_OWNER_ values.
+pub enum OwnerKind: u8
+    Thread = 0
+    Process = 1
+    Group = 2
+
+pub struct FileOwner
+    kind: OwnerKind
+    id: i64                 # 0: nobody
+    sig: i64                # 0: SIGIO, with no word of the file
+    ruid: u32               # of the task that chose the owner
+    euid: u32
+    tells: Option<i64>      # O_ASYNC: the descriptor it was set by
+
+impl FileOwner
+    # An open's before any call sets one.
+    pub fn nobody() -> FileOwner
+        FileOwner { kind: OwnerKind.Process, id: 0, sig: 0, ruid: 0, euid: 0, tells: None }
+
+    # Whether the task that chose the owner may signal `target` this way.
+    pub fn may_signal(self: @FileOwner, target: @Creds) -> bool
+        let e: u32 = self.euid
+        let r: u32 = self.ruid
+        e == 0 or e == target.suid or e == target.ruid or r == target.suid or r == target.ruid
+
+struct OwnerRow
+    held: bool
+    open: FileKey
+    owner: FileOwner
+
+# What happened to an open that has an owner.
+pub enum FileEvent
+    Lease                   # a call waits for its lease
+    Input                   # bytes to read, or no writer left
+    Output                  # room to write, or no reader left
+
+impl FileEvent
+    # si_code: POLL_MSG, POLL_IN or POLL_OUT.
+    pub fn code(self: FileEvent) -> i64
+        match self
+            Lease => 3
+            Input => 1
+            Output => 2
+
+    # si_band: the poll events each of those stands for.
+    pub fn band(self: FileEvent) -> i64
+        match self
+            Lease => 0x441
+            Input => 0x41
+            Output => 0x304
+
+# All zero is a table with no owner.
+pub struct FileOwners
+    rows: [FILE_OWNER_CAP]OwnerRow
+
+impl FileOwners
+    fn row_of(self: @FileOwners, open: FileKey) -> Option<i64>
+        for i in 0..FILE_OWNER_CAP
+            if self.rows[i].held and self.rows[i].open.same(open)
+                return Some(i)
+        None
+
+    pub fn of(self: @FileOwners, open: FileKey) -> FileOwner
+        match self.row_of(open)
+            Some(at) => self.rows[at].owner
+            None => FileOwner.nobody()
+
+    # `open` has `owner` from now on. False when FILE_OWNER_CAP opens have one.
+    pub fn set(self: @&FileOwners, open: FileKey, owner: FileOwner) -> bool
+        var at: Option<i64> = self.row_of(open)
+        for i in 0..FILE_OWNER_CAP
+            if at.is_none() and not self.rows[i].held
+                at = Some(i)
+        match at
+            Some(i) =>
+                self.rows[i] = OwnerRow { held: true, open: open, owner: owner }
+                true
+            None => false
+
+    # `open` has no descriptor left.
+    pub fn release(self: @&FileOwners, open: FileKey)
+        match self.row_of(open)
+            Some(at) => self.rows[at].held = false
+            None => pass
+
+    # The task or group `id` has ended: another that gets its number is not
+    # the owner.
+    pub fn ended(self: @&FileOwners, kind: OwnerKind, id: i64)
+        for i in 0..FILE_OWNER_CAP
+            let row: @&OwnerRow = @&self.rows[i]
+            if row.held and row.owner.kind == kind and row.owner.id == id
+                row.owner.id = 0
