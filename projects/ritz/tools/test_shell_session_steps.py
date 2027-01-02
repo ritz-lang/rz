@@ -177,6 +177,7 @@ def test_a_service_line_is_no_part_of_what_a_command_printed():
     assert_rows(check, [
         ("inside", (b"ls\r\n\x1b[00marp\x1b[0m\r\n" + LEASE + b"\x1b[01;34mdns/\x1b[0m\r\n/> ", ["arp", "dns/"])),
         ("before-the-echo", (LEASE + b"ls\r\narp\r\n/> ", ["arp"])),
+        ("counted", (b"[svcd] update-check finished in 11 ms\r\nhelp\r\nusage\r\n0\r\n/> ", ["usage", "0"])),
         ("kernel-line", (b"ls\r\n[   13.240259] kfs: attached\r\n/> ", ["[   13.240259] kfs: attached"])),
         ("job-line", (b"ls &\r\n[1] 42\r\n/> ", ["[1] 42"])),
         ("nothing-came", (None, [])),

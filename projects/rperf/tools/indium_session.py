@@ -22,7 +22,7 @@ HARLAND_TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "..", "harland", "tools")
 sys.path.insert(0, os.path.abspath(HARLAND_TOOLS))
 from shell_session import (  # noqa: E402,F401  matrix.py takes NETD_CONFIGURED from here
-    Console, NETD_CONFIGURED, PROMPT, before_prompt, _lines, _listing, _ok,
+    Console, NETD_CONFIGURED, PROMPT, command_output, _ok,
 )
 from session_guest import Monitor, free_port  # noqa: E402
 
@@ -56,9 +56,7 @@ def session(con: Console, mon: Monitor, rperf: str, timeout: float) -> int:
     def run(command: str) -> list[str] | None:
         con.type_line(command)
         out = con.expect(PROMPT, timeout)
-        if out is None:
-            return None
-        return _listing(_lines(before_prompt(out)))
+        return None if out is None else command_output(out)
 
     ls = run("rperf --help ; echo $?")
     rc |= _ok(ls is not None and any("rperf -s [-p PORT]" in x for x in ls)
