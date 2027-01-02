@@ -1,0 +1,92 @@
+# A heap that refuses one request, so a test can fail any one allocation of
+# the code under it. Call `restore` once the code has run.
+import ritzlib.memory { Allocator, Heap, global_allocator_clear, page_source_get }
+
+# What an Allocator's `alloc` is asked for beyond the caller's own bytes.
+const HEADER_LEN: i64 = 16
+# The elements a Vec with no memory asks for when it is pushed to.
+const FIRST_GROWTH: i64 = 8
+const ANY_SIZE: i64 = -1
+const NEVER: i64 = -1
+
+struct RefusingHeap
+    size: i64                   # the requests that count: this size, or ANY_SIZE
+    nth: i64                    # which of those to refuse, from 0, or NEVER
+    regrowth: i64               # a size refused too from then on
+    asked: i64                  # the requests that counted so far
+    refused: bool
+    live: i64                   # blocks given out and not yet freed
+
+# A block's header points at its Allocator, so these stay put.
+var g_heap: RefusingHeap
+var g_pages: Heap               # where the blocks come from
+var g_blocks: Allocator         # over g_pages
+var g_allocator: Allocator
+
+
+# An Allocator's `alloc`, whose signature and null are ritzlib.memory's.
+fn refusing_alloc(ctx: *u8, len: i64) -> *u8
+    let h: *RefusingHeap = ctx as *RefusingHeap
+    let size: i64 = len - HEADER_LEN
+    if h.refused and size == h.regrowth
+        return null
+    if h.size == ANY_SIZE or size == h.size
+        h.asked += 1
+        if h.asked - 1 == h.nth
+            h.refused = true
+            return null
+    let give: fn(*u8, i64) -> *u8 = g_blocks.alloc
+    let block: *u8 = give(g_blocks.ctx, len)
+    if block != null
+        h.live += 1
+    block
+
+
+# An Allocator's `free`.
+fn refusing_free(ctx: *u8, block: *u8, len: i64) -> i32
+    let h: *RefusingHeap = ctx as *RefusingHeap
+    h.live -= 1
+    let take_back: fn(*u8, *u8, i64) -> i32 = g_blocks.free
+    take_back(g_blocks.ctx, block, len)
+
+
+fn install(size: i64, nth: i64, regrowth: i64)
+    g_heap = RefusingHeap {
+        size: size, nth: nth, regrowth: regrowth, asked: 0, refused: false, live: 0
+    }
+    g_pages.init(page_source_get())
+    g_blocks = g_pages.allocator()
+    g_allocator = Allocator { ctx: @g_heap as *u8, alloc: refusing_alloc, free: refusing_free }
+    g_allocator.make_global()
+
+
+# Refuses the `nth` request from now, from 0, and no other.
+pub fn refuse_nth(nth: i64)
+    install(ANY_SIZE, nth, 0)
+
+
+# Refuses the first Vec of `count` elements of `size` bytes, and its growth
+# if it is pushed to all the same.
+pub fn refuse_vec(size: i64, count: i64)
+    install(size * count, 0, size * FIRST_GROWTH)
+
+
+# Refuses nothing; `requests` counts those of `size` bytes.
+pub fn count_requests(size: i64)
+    install(size, NEVER, 0)
+
+
+# Serves malloc from the process heap again.
+pub fn restore()
+    global_allocator_clear()
+
+
+# The requests that counted since the heap was installed, a refused one
+# included.
+pub fn requests() -> i64
+    g_heap.asked
+
+
+# The blocks given out since the heap was installed and not freed.
+pub fn live_blocks() -> i64
+    g_heap.live

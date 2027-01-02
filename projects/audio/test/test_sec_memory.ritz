@@ -1,0 +1,436 @@
+# test/test_sec_memory.ritz - a stream whose headers ask for a buffer there
+# is no memory for is refused with OutOfMemory: no decoder is made with a
+# buffer shorter than it will index, and what was allocated is freed.
+
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.testlib { expect_fixture }
+
+import audio.decoder { DecodeError }
+import audio.flac { FlacDecoder }
+import audio.ogg_vorbis { OggVorbisDecoder }
+import audio.vorbis { VorbisDecoder, VorbisSynth }
+import audio.vorbis_codebook { Codebook, VorbisError, vorbis_with_cap, vorbis_zeroed }
+import audio.vorbis_floor { Floor1Plan, floor1_db_table }
+import audio.vorbis_mdct { Imdct }
+import audio.vorbis_setup {
+    CouplingStep, Floor1, Floor1Class, Mapping, Mode, Residue, Submap, VorbisIdent, VorbisSetup,
+    parse_vorbis_comments, parse_vorbis_setup
+}
+import media.ogg { OggReader }
+import test.support.bits { BitWriter }
+import test.support.memory {
+    count_requests, live_blocks, refuse_nth, refuse_vec, requests, restore
+}
+
+const SHORT_BLOCK: i64 = 64
+const LONG_BLOCK: i64 = 256
+# The table sizes of `setup_packet`, such that no table takes the bytes
+# another does, or those another grows to after: each test fails only the
+# one it names.
+const CHANNELS: i64 = 7
+const PARTITIONS: i64 = 3
+const SUBCLASS_BITS: i64 = 3
+const FLOOR_VALUES: i64 = 65
+const CLASSIFICATIONS: i64 = 5
+const RESIDUE_PASSES: i64 = 8
+const COUPLING_STEPS: i64 = 10
+const SUBMAPS: i64 = 7
+const MODES: i64 = 9
+const IDENT: VorbisIdent = VorbisIdent {
+    channels: CHANNELS,
+    rate: 44100,
+    bitrate_max: 0,
+    bitrate_nominal: 0,
+    bitrate_min: 0,
+    blocksize_short: SHORT_BLOCK,
+    blocksize_long: LONG_BLOCK
+}
+const COMMENTS: i64 = 3
+const VENDOR_LEN: i64 = 200
+const COMMENT_LEN: i64 = 400
+# `flac_craft_stereo20.flac`: 192 stereo frames of 20 bits to a block.
+const FLAC_SAMPLES: i64 = 384
+const FLAC_SAMPLE_BYTES: i64 = 3
+
+
+[[test]]
+fn test_vorbis_vecs_hold_what_was_asked_or_are_refused() -> i32
+    match vorbis_with_cap<i64>(MODES)
+        Ok(v) =>
+            assert v.len == 0, "empty"
+            assert v.cap >= MODES, "room for every element"
+        Err(_) =>
+            assert false, "there is memory"
+    match vorbis_zeroed<i64>(MODES)
+        Ok(v) =>
+            assert v.len == MODES, "every element"
+            for x in v
+                assert x == 0, "zeroed"
+        Err(_) =>
+            assert false, "there is memory"
+    assert vorbis_with_cap<i64>(0).is_ok(), "nothing asked for"
+    assert vorbis_zeroed<i64>(0).is_ok(), "no elements"
+    refuse_nth(0)
+    let no_room: bool = no_memory(vorbis_with_cap<i64>(MODES))
+    restore()
+    assert no_room, "no room"
+    refuse_nth(0)
+    let no_zeros: bool = no_memory(vorbis_zeroed<i64>(MODES))
+    restore()
+    assert no_zeros, "no zeroed elements"
+    0
+
+
+# A setup header with one codebook, floor, residue and mapping, and MODES
+# modes.
+fn setup_packet() -> BitWriter
+    var w = BitWriter.new()
+    w.begin_setup(1)
+    w.put_scalar_book(3)
+    w.put(0, 6)
+    w.put(0, 16)
+    w.put(0, 6)                 # a floor, its partitions all of class 0
+    w.put(1, 16)
+    w.put(PARTITIONS, 5)
+    for _ in 0..PARTITIONS
+        w.put(0, 4)
+    w.put(0, 3)                 # one X value to a partition
+    w.put(SUBCLASS_BITS, 2)
+    w.put(0, 8)
+    for _ in 0..(1 << SUBCLASS_BITS)
+        w.put(0, 8)
+    w.put(0, 2)
+    w.put(4, 4)
+    for x in 0..PARTITIONS
+        w.put(x + 1, 4)
+    w.put(0, 6)                 # a residue with no books
+    w.put(1, 16)
+    w.put(0, 24)
+    w.put(0, 24)
+    w.put(0, 24)
+    w.put(CLASSIFICATIONS - 1, 6)
+    w.put(0, 8)
+    for _ in 0..CLASSIFICATIONS
+        w.put(0, 4)
+    w.put(0, 6)                 # a mapping
+    w.put(0, 16)
+    w.put(1, 1)
+    w.put(SUBMAPS - 1, 4)
+    w.put(1, 1)
+    w.put(COUPLING_STEPS - 1, 8)
+    for _ in 0..COUPLING_STEPS
+        w.put(0, 3)
+        w.put(1, 3)
+    w.put(0, 2)
+    for _ in 0..CHANNELS
+        w.put(0, 4)
+    for _ in 0..SUBMAPS
+        w.put(0, 24)
+    w.put(MODES - 1, 6)
+    for _ in 0..MODES
+        w.put(0, 1)
+        w.put(0, 32)
+        w.put(0, 8)
+    w.put(1, 1)
+    w
+
+
+# The setup of `setup_packet`.
+[[test_helper]]
+fn parsed_setup() -> VorbisSetup
+    let w: BitWriter = setup_packet()
+    match parse_vorbis_setup(w.bytes(), @IDENT)
+        Ok(setup) => setup
+        Err(e) =>
+            eprint("{e.describe()}\n")
+            assert false, "the setup header parses"
+            parse_vorbis_setup(w.bytes(), @IDENT).unwrap()
+
+
+# Checks that the setup header makes one Vec of `count` elements of `size`
+# bytes, and is refused when there is no memory for it.
+[[test_helper]]
+fn setup_needs(size: i64, count: i64)
+    let w: BitWriter = setup_packet()
+    count_requests(size * count)
+    let whole: bool = parse_vorbis_setup(w.bytes(), @IDENT).is_ok()
+    restore()
+    assert whole, "the header parses with memory"
+    assert requests() == 1, "one table of that size"
+    refuse_vec(size, count)
+    let refused: bool = no_memory(parse_vorbis_setup(w.bytes(), @IDENT))
+    restore()
+    assert refused, "the table does not fit"
+    assert live_blocks() == 0, "the rest is freed"
+
+
+# True when `made` was refused for want of memory.
+fn no_memory<T>(made: Result<T, VorbisError>) -> bool
+    match made
+        Ok(_) => false
+        Err(e) => e == VorbisError.OutOfMemory
+
+
+[[test]]
+fn test_vorbis_setup_refuses_codebooks_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Codebook), 1)
+    0
+
+
+[[test]]
+fn test_vorbis_setup_refuses_floors_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Floor1), 1)
+    0
+
+
+[[test]]
+fn test_vorbis_setup_refuses_residues_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Residue), 1)
+    0
+
+
+[[test]]
+fn test_vorbis_setup_refuses_mappings_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Mapping), 1)
+    0
+
+
+[[test]]
+fn test_vorbis_setup_refuses_modes_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Mode), MODES)
+    0
+
+
+[[test]]
+fn test_vorbis_floor_refuses_partitions_it_has_no_memory_for() -> i32
+    setup_needs(1, PARTITIONS)
+    0
+
+
+[[test]]
+fn test_vorbis_floor_refuses_classes_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Floor1Class), 1)
+    0
+
+
+[[test]]
+fn test_vorbis_floor_refuses_subclass_books_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Option<u8>), 1 << SUBCLASS_BITS)
+    0
+
+
+[[test]]
+fn test_vorbis_floor_refuses_x_values_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(i64), FLOOR_VALUES)
+    0
+
+
+[[test]]
+fn test_vorbis_residue_refuses_a_cascade_it_has_no_memory_for() -> i32
+    setup_needs(1, CLASSIFICATIONS)
+    0
+
+
+[[test]]
+fn test_vorbis_residue_refuses_books_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Option<u8>), CLASSIFICATIONS * RESIDUE_PASSES)
+    0
+
+
+[[test]]
+fn test_vorbis_mapping_refuses_coupling_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(CouplingStep), COUPLING_STEPS)
+    0
+
+
+[[test]]
+fn test_vorbis_mapping_refuses_a_mux_it_has_no_memory_for() -> i32
+    setup_needs(1, CHANNELS)
+    0
+
+
+[[test]]
+fn test_vorbis_mapping_refuses_submaps_it_has_no_memory_for() -> i32
+    setup_needs(sizeof(Submap), SUBMAPS)
+    0
+
+
+# A comment header of COMMENTS comments.
+fn comment_packet() -> BitWriter
+    var w = BitWriter.new()
+    w.put(3, 8)
+    for b in "vorbis"
+        w.put(b as i64, 8)
+    w.put(VENDOR_LEN, 32)
+    for _ in 0..VENDOR_LEN
+        w.put('v' as i64, 8)
+    w.put(COMMENTS, 32)
+    for _ in 0..COMMENTS
+        w.put(COMMENT_LEN, 32)
+        for _ in 0..COMMENT_LEN
+            w.put('c' as i64, 8)
+    w.put(1, 1)
+    w
+
+
+# Every allocation of the comment header, refused in turn.
+[[test]]
+fn test_vorbis_comments_refuse_text_they_have_no_memory_for() -> i32
+    let w: BitWriter = comment_packet()
+    var nth: i64 = 0
+    loop
+        refuse_nth(nth)
+        let refused: bool = no_memory(parse_vorbis_comments(w.bytes()))
+        restore()
+        if requests() <= nth
+            break
+        assert refused, "the text does not fit"
+        assert live_blocks() == 0, "the rest is freed"
+        nth += 1
+    assert nth == COMMENTS + 2, "the vendor, the table and each comment"
+    0
+
+
+# Every allocation of a packet decoder, its tables' included, refused in
+# turn.
+[[test]]
+fn test_vorbis_synth_refuses_buffers_it_has_no_memory_for() -> i32
+    var nth: i64 = 0
+    loop
+        let setup: VorbisSetup = parsed_setup()
+        refuse_nth(nth)
+        let refused: bool = no_memory(VorbisSynth.new(setup))
+        restore()
+        if requests() <= nth
+            break
+        if not refused
+            eprint("allocation {nth}\n")
+        assert refused, "the buffer does not fit"
+        assert live_blocks() == 0, "the rest is freed"
+        nth += 1
+    assert nth > 0, "a decoder allocates"
+    0
+
+
+[[test]]
+fn test_vorbis_mdct_refuses_tables_it_has_no_memory_for() -> i32
+    var nth: i64 = 0
+    loop
+        refuse_nth(nth)
+        let refused: bool = no_memory(Imdct.new(SHORT_BLOCK))
+        restore()
+        if requests() <= nth
+            break
+        assert refused, "the table does not fit"
+        assert live_blocks() == 0, "the rest is freed"
+        nth += 1
+    assert nth > 0, "a transform allocates"
+    0
+
+
+[[test]]
+fn test_vorbis_floor_plan_refuses_an_order_it_has_no_memory_for() -> i32
+    let setup: VorbisSetup = parsed_setup()
+    var nth: i64 = 0
+    loop
+        refuse_nth(nth)
+        let refused: bool = no_memory(Floor1Plan.new(@setup.floors[0]))
+        restore()
+        if requests() <= nth
+            break
+        assert refused, "the order does not fit"
+        assert live_blocks() == 0, "the rest is freed"
+        nth += 1
+    assert nth > 0, "a plan allocates"
+    0
+
+
+[[test]]
+fn test_vorbis_db_table_refuses_when_it_has_no_memory() -> i32
+    refuse_nth(0)
+    let refused: bool = no_memory(floor1_db_table())
+    restore()
+    assert refused, "the table does not fit"
+    0
+
+
+# True when a decoder was refused for want of memory.
+fn decoder_has_no_memory<T>(made: Result<T, DecodeError>) -> bool
+    match made
+        Ok(_) => false
+        Err(e) =>
+            match e
+                OutOfMemory => true
+                _ => false
+
+
+# A stream that plays, refused for its floor values' buffer: two channels
+# of FLOOR_VALUES.
+[[test]]
+fn test_vorbis_decoders_name_a_failed_allocation() -> i32
+    let ogg: String = expect_fixture("vorbis_a_stereo_48k.ogg")
+    let bytes: [u8] = ogg.as_view().as_bytes()
+    refuse_vec(sizeof(i64), 2 * FLOOR_VALUES)
+    let from_ogg: bool = decoder_has_no_memory(OggVorbisDecoder.new(bytes))
+    restore()
+    assert from_ogg, "the Ogg decoder"
+    var copies: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    var r = OggReader.new(bytes)
+    loop
+        match r.next_packet()
+            Ok(found) =>
+                match found
+                    Some(p) => copies.push(vec_from_span<u8>(p.bytes))
+                    None => break
+            Err(_) =>
+                assert false, "the fixture's pages read"
+                break
+    var packets: Vec<[u8]> = vec_new<[u8]>()
+    for i in 0..copies.len
+        let packet: [u8] = copies[i][0..copies[i].len]
+        packets.push(packet)
+    refuse_vec(sizeof(i64), 2 * FLOOR_VALUES)
+    let from_packets: bool = decoder_has_no_memory(VorbisDecoder.new(packets, None))
+    restore()
+    assert from_packets, "the packet decoder"
+    0
+
+
+# Checks that a FLAC decoder makes one Vec of `count` elements of `size`
+# bytes, and is refused when there is no memory for it.
+[[test_helper]]
+fn flac_needs(size: i64, count: i64)
+    let file: String = expect_fixture("flac_craft_stereo20.flac")
+    let bytes: [u8] = file.as_view().as_bytes()
+    count_requests(size * count)
+    let opens: bool = FlacDecoder.new(bytes).is_ok()
+    restore()
+    assert opens, "the file opens with memory"
+    assert requests() == 1, "one buffer of that size"
+    refuse_vec(size, count)
+    let refused: bool = decoder_has_no_memory(FlacDecoder.new(bytes))
+    restore()
+    assert refused, "the buffer does not fit"
+    assert live_blocks() == 0, "the rest is freed"
+
+
+[[test]]
+fn test_flac_refuses_a_block_it_has_no_memory_for() -> i32
+    flac_needs(sizeof(i64), FLAC_SAMPLES)
+    0
+
+
+[[test]]
+fn test_flac_refuses_md5_bytes_it_has_no_memory_for() -> i32
+    flac_needs(1, FLAC_SAMPLES * FLAC_SAMPLE_BYTES)
+    0
+
+
+[[test]]
+fn test_out_of_memory_describes_itself() -> i32
+    let text: String = DecodeError.OutOfMemory.describe()
+    assert text.as_view().eq("not enough memory to decode it"), "DecodeError"
+    0

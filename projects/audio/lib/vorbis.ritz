@@ -12,7 +12,7 @@
 # Neither type knows a container: VorbisSynth takes one packet at a time and
 # VorbisDecoder a list of them, so Ogg or WebM can feed either.
 
-import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.gvec { Vec }
 import ritzlib.math.trig { sin }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -20,7 +20,9 @@ import ritzlib.result { Result }
 import decoder { AudioFormat, Decoder, DecodeError, MAX_RATE, MIN_RATE }
 import sample { SampleEncoding, float_to_s16 }
 import vorbis_bits { VorbisBits, vorbis_ilog }
-import vorbis_codebook { VorbisError, vorbis_field, vorbis_flag }
+import vorbis_codebook {
+    VorbisError, vorbis_field, vorbis_flag, vorbis_with_cap, vorbis_zeroed
+}
 import vorbis_floor { Floor1Plan, decode_floor1, floor1_db_table, render_floor1 }
 import vorbis_mdct { Imdct }
 import vorbis_residue { ResidueChannels, ResidueScratch, decode_residue }
@@ -76,45 +78,46 @@ pub struct VorbisSynth
 
 impl VorbisSynth
     # A decoder for the stream `setup` describes, before its first packet.
-    pub fn new(setup: VorbisSetup) -> VorbisSynth
+    # OutOfMemory when one of its buffers cannot be allocated.
+    pub fn new(setup: VorbisSetup) -> Result<VorbisSynth, VorbisError>
         let channels: i64 = setup.ident.channels
         let short: i64 = setup.ident.blocksize_short
         let long: i64 = setup.ident.blocksize_long
         let half: i64 = long / 2
-        var plans: Vec<Floor1Plan> = vec_with_cap<Floor1Plan>(setup.floors.len)
+        var plans: Vec<Floor1Plan> = vorbis_with_cap<Floor1Plan>(setup.floors.len)?
         for i in 0..setup.floors.len
-            plans.push(Floor1Plan.new(@setup.floors[i]))
+            plans.push(Floor1Plan.new(@setup.floors[i])?)
         var widest: i64 = 1
         for i in 0..setup.codebooks.len
             if setup.codebooks[i].dimensions > widest
                 widest = setup.codebooks[i].dimensions
-        VorbisSynth {
+        Ok(VorbisSynth {
             setup: setup,
             plans: plans,
-            db: floor1_db_table(),
-            short_imdct: Imdct.new(short),
-            long_imdct: Imdct.new(long),
-            short_slope: window_slope(short / 2),
-            long_slope: window_slope(half),
-            spectrum: vec_zeroed<f64>(channels * half),
-            submap: vec_zeroed<f64>(channels * half),
-            interleaved: vec_zeroed<f64>(channels * half),
+            db: floor1_db_table()?,
+            short_imdct: Imdct.new(short)?,
+            long_imdct: Imdct.new(long)?,
+            short_slope: window_slope(short / 2)?,
+            long_slope: window_slope(half)?,
+            spectrum: vorbis_zeroed<f64>(channels * half)?,
+            submap: vorbis_zeroed<f64>(channels * half)?,
+            interleaved: vorbis_zeroed<f64>(channels * half)?,
             residue: ResidueScratch {
-                classes: vec_zeroed<i64>(channels * half),
-                values: vec_zeroed<f32>(widest)
+                classes: vorbis_zeroed<i64>(channels * half)?,
+                values: vorbis_zeroed<f32>(widest)?
             },
-            floor_y: vec_zeroed<i64>(channels * FLOOR1_MAX_VALUES),
-            floor_live: vec_zeroed<bool>(channels),
-            skip: vec_zeroed<bool>(channels),
-            used: vec_zeroed<bool>(FLOOR1_MAX_VALUES),
-            curve: vec_zeroed<f64>(half),
-            block: vec_zeroed<f64>(channels * long),
-            prev: vec_zeroed<f64>(channels * long),
+            floor_y: vorbis_zeroed<i64>(channels * FLOOR1_MAX_VALUES)?,
+            floor_live: vorbis_zeroed<bool>(channels)?,
+            skip: vorbis_zeroed<bool>(channels)?,
+            used: vorbis_zeroed<bool>(FLOOR1_MAX_VALUES)?,
+            curve: vorbis_zeroed<f64>(half)?,
+            block: vorbis_zeroed<f64>(channels * long)?,
+            prev: vorbis_zeroed<f64>(channels * long)?,
             prev_n: 0,
-            pcm: vec_zeroed<i16>(channels * long),
+            pcm: vorbis_zeroed<i16>(channels * long)?,
             pcm_frames: 0,
             taken: 0
-        }
+        })
 
     # Forgets the block before, as at the start of the stream: the next
     # packet gives no output.
@@ -382,13 +385,14 @@ fn submap_floor(mapping: @Mapping, c: i64) -> i64
 
 
 # The rising half of a Vorbis window, `len` samples (spec §4.3.1):
-# sin(pi/2 sin^2((i + 1/2) / len * pi/2)).
-fn window_slope(len: i64) -> Vec<f64>
-    var slope: Vec<f64> = vec_zeroed<f64>(len)
+# sin(pi/2 sin^2((i + 1/2) / len * pi/2)). OutOfMemory when there is no
+# room for it.
+fn window_slope(len: i64) -> Result<Vec<f64>, VorbisError>
+    var slope: Vec<f64> = vorbis_zeroed<f64>(len)?
     for i in 0..len
         let s: f64 = sin(((i as f64) + 0.5) / (len as f64) * HALF_PI)
         slope[i] = sin(HALF_PI * s * s)
-    slope
+    Ok(slope)
 
 
 # Decodes a Vorbis stream from its packets in memory: the three headers,
@@ -406,7 +410,8 @@ impl VorbisDecoder
     # headers first. `last_granule`, the granule position of the stream's
     # last page when the container gives one, is its length in frames: the
     # last block is cut there. Err names the first header that does not
-    # parse, or a stream whose channels or rate are not supported.
+    # parse, or a stream whose channels or rate are not supported, or is
+    # OutOfMemory.
     pub fn new(packets: Vec<[u8]>, last_granule: Option<i64>) -> Result<VorbisDecoder, DecodeError>
         if packets.len < HEADER_PACKETS
             return Err(DecodeError.Truncated)
@@ -414,7 +419,7 @@ impl VorbisDecoder
         vorbis_header(parse_vorbis_comments(packets[1]))?
         let setup: VorbisSetup = vorbis_header(parse_vorbis_setup(packets[2], @ident))?
         var dec = VorbisDecoder {
-            synth: VorbisSynth.new(setup),
+            synth: vorbis_header(VorbisSynth.new(setup))?,
             packets: packets,
             next_packet: HEADER_PACKETS,
             format: vorbis_format(@ident, 0),
@@ -508,8 +513,12 @@ pub fn vorbis_format(ident: @VorbisIdent, frames: i64) -> AudioFormat
     }
 
 
-# A header's parse, its error named as the stream's.
+# `parsed`, its error named as the stream's: OutOfMemory, or BadVorbis for
+# a fault in a header.
 pub fn vorbis_header<T>(parsed: Result<T, VorbisError>) -> Result<T, DecodeError>
     match parsed
         Ok(v) => Ok(v)
-        Err(e) => Err(DecodeError.BadVorbis(e))
+        Err(e) =>
+            match e
+                OutOfMemory => Err(DecodeError.OutOfMemory)
+                _ => Err(DecodeError.BadVorbis(e))
