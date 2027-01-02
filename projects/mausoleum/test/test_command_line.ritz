@@ -1,0 +1,146 @@
+# test/test_command_line.ritz - what the built mausoleum does with its arguments
+import ritzlib.fs { remove_dir_all }
+import ritzlib.net { Socket }
+import ritzlib.result
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, expect_exec, expect_listener, sandbox_path }
+
+const BIN: StrView = "build/debug/mausoleum"
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const PORTS: i64 = 65536
+
+# `mausoleum <args>` ends by itself with `code`, and says `text`.
+[[test_helper]]
+fn expect_ended(args: [StrView], code: i32, text: StrView)
+    let environment: [StrView] = []
+    let ended: Captured = expect_exec(BIN, args, environment, "".as_bytes())
+    assert ended.status.exit_code == code, "its exit status"
+    assert ended.says(text), "it says so"
+
+# `mausoleum <args>` is a usage error that says `why`.
+[[test_helper]]
+fn expect_refused(args: [StrView], why: StrView)
+    expect_ended(args, EXIT_USAGE, why)
+
+# A taken port: a server that gets as far as binding it ends by itself.
+struct TakenPort
+    holder: Socket
+    port: i32
+    text: String
+
+[[test_helper]]
+fn taken_port() -> TakenPort
+    let holder: Socket = expect_listener()
+    let port: i32 = holder.local_port().unwrap_or(0)
+    assert port > 0, "the port is known"
+    TakenPort { holder: holder, port: port, text: string_from_i64(port as i64) }
+
+[[test]]
+fn test_serve_refuses_an_option_it_does_not_know() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_refused(["serve", "--port", port, "--data", "/x"], "unknown option '--data'")
+    expect_refused(["serve", "--port", port, "--no-encrypt"], "unknown option '--no-encrypt'")
+    expect_refused(["serve", "--port", port, "-x"], "unknown option '-x'")
+    0
+
+[[test]]
+fn test_serve_refuses_a_stray_argument() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_refused(["serve", "--port", port, "/var/m7m"], "unexpected '/var/m7m'")
+    0
+
+[[test]]
+fn test_serve_refuses_an_option_without_its_value() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_refused(["serve", "--port", port, "--data-dir"], "option '--data-dir' requires a value")
+    expect_refused(["shell", "--port"], "option '--port' requires a value")
+    0
+
+# `--data-dir "$UNSET"`: an in-memory server would lose what it is given.
+[[test]]
+fn test_serve_refuses_an_empty_data_dir() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_refused(["serve", "--port", port, "--data-dir", ""], "--data-dir is empty")
+    expect_refused(["serve", "--port", port, "--data-dir="], "--data-dir is empty")
+    0
+
+[[test]]
+fn test_serve_refuses_both_encryption_options() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    let args: []StrView = ["serve", "--port", port, "--encrypted", "--no-encryption"]
+    expect_refused(@args, "--encrypted and --no-encryption")
+    0
+
+# The taken port plus 65536 is the same port once cut to 16 bits.
+[[test]]
+fn test_a_port_outside_the_range_is_refused() -> i32
+    let taken: TakenPort = taken_port()
+    let past: String = string_from_i64(taken.port as i64 + PORTS)
+    expect_refused(["serve", "--port", past.as_view()], "invalid --port value: ")
+    expect_refused(["shell", "--port", "65536"], "invalid --port value: 65536")
+    expect_refused(["shell", "--port", "-1"], "invalid --port value: -1")
+    0
+
+[[test]]
+fn test_serve_takes_a_data_dir_in_each_spelling() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    let path: String = sandbox_path("m7m_args", "")
+    let dir: StrView = path.as_view()
+    defer remove_dir_all(dir)
+    var joined: String = string_from("--data-dir=")
+    joined.push_str(dir)
+    var said: String = string_from("Data: ")
+    said.push_str(dir)
+    said.push('\n')
+    let want: StrView = said.as_view()
+    expect_ended(["serve", "--port", port, "--data-dir", dir], EXIT_FAILED, want)
+    expect_ended(["serve", "--port", port, joined.as_view()], EXIT_FAILED, want)
+    expect_ended(["serve", "-p", port, "-d", dir], EXIT_FAILED, want)
+    0
+
+[[test]]
+fn test_serve_takes_its_switches() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_ended(["serve", "-p", port, "--no-encryption"], EXIT_FAILED, "Encryption: DISABLED")
+    expect_ended(["serve", "-p", port, "--encrypted"], EXIT_FAILED, "Encryption: X25519")
+    expect_ended(["serve", "-p", port, "--serial"], EXIT_FAILED, "Loop: serial, encrypted")
+    expect_ended(["serve", "-p", port, "--async"], EXIT_FAILED, "Loop: io_uring async, encrypted")
+    0
+
+[[test]]
+fn test_shell_refuses_what_it_does_not_know() -> i32
+    expect_refused(["shell", "--port", "0", "--colection", "x"], "unknown option '--colection'")
+    expect_refused(["shell", "--port", "0", "nexus_pages"], "unexpected 'nexus_pages'")
+    expect_refused(["shell", "--port", "0", "--collection"], "'--collection' requires a value")
+    0
+
+# In the shell `-h` is the host, as its help says.
+[[test]]
+fn test_shell_takes_its_options() -> i32
+    let args: []StrView = ["shell", "-h", "127.0.0.1", "-p", "0", "-c", "pages", "--no-encryption"]
+    expect_ended(@args, EXIT_FAILED, "Connecting to 127.0.0.1:0, collection pages (plain)")
+    0
+
+[[test]]
+fn test_an_unknown_command_is_refused() -> i32
+    expect_refused(["sevre", "--data-dir", "/x"], "unknown command 'sevre'")
+    0
+
+[[test]]
+fn test_help_names_every_option_and_starts_nothing() -> i32
+    let taken: TakenPort = taken_port()
+    let port: StrView = taken.text.as_view()
+    expect_ended(["serve", "--port", port, "--help"], 0, "--data-dir")
+    expect_ended(["shell", "--port", "0", "--help"], 0, "--collection")
+    expect_ended(["help"], 0, "--data-dir=PATH")
+    expect_ended(["help"], 0, "--collection=NAME")
+    0
