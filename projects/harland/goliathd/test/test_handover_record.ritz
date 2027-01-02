@@ -1,0 +1,223 @@
+# A pool's Handover through the snapshot one service leaves the next, and
+# the snapshots a reader refuses.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.snapshot { SnapError, SnapWriter, snap_writer }
+import ritzlib.snapshot_schema { schema_check }
+import ritzlib.string { string_from, string_new }
+import ritzlib.strview { StrView }
+import goliath.format { Hash256 }
+import goliath.handover {
+    Handover, HeldDataset, HeldFile, HeldKey, HeldShadow, HeldShadows, HeldView, LogMark,
+    StateMark,
+}
+import goliath.pool_walk { NamedKey }
+import goliath.ref { Laddr }
+import goliath.snapshot_item { SnapshotId }
+import goliath.txg { DeferredFree }
+import goliath.volume { FileHandle }
+import goliath.zil_block { LogHead }
+import goliathd.handover_record { RecordRefusal, handover_of, handover_schema, handover_write }
+
+const SNAP_BYTES: i64 = 1048576
+const BUILD: u64 = 7
+
+# More rows than one record takes of any list.
+const MANY: i64 = 10000
+
+const HOME: u64 = 5
+const VAULT: u64 = 6
+const VIEW: u64 = 1 << 40
+
+fn log_mark(at: u64, blocks: i64) -> Option<LogMark>
+    var held: Vec<Laddr> = vec_new<Laddr>()
+    for i in 0..blocks
+        held.push(Laddr { block: at + i as u64 })
+    let end = LogHead {
+        at: Laddr { block: at }, sequence: 12, previous: Hash256 { bytes: [3; 32] },
+    }
+    Some(LogMark { end: end, blocks: held })
+
+fn files(count: i64) -> Vec<HeldFile>
+    var out: Vec<HeldFile> = vec_new<HeldFile>()
+    for i in 0..count
+        out.push(HeldFile { ino: 100 + i as u64, handles: 1 + i % 3 })
+    out
+
+# A sealed pool with a loaded, a locked and the system dataset, an open
+# snapshot and a shadow; `rows` of each list that can be long.
+fn pool(rows: i64) -> Handover
+    var absent: Vec<u64> = vec_new<u64>()
+    absent.push(0xFFFF_FFFF_FFFF_FFFF)
+    var frees: Vec<DeferredFree> = vec_new<DeferredFree>()
+    for i in 0..rows
+        frees.push(DeferredFree { txg: 40, at: Laddr { block: 9000 + i as u64 }, blocks: 2 })
+    var named: Vec<NamedKey> = vec_new<NamedKey>()
+    named.push(NamedKey { dataset: VAULT, index: 0xFFFF_FFFF })
+    var datasets: Vec<HeldDataset> = vec_new<HeldDataset>()
+    datasets.push(HeldDataset {
+        id: 1, name: string_new(), key: HeldKey.Unkeyed, files: files(0), next_ino: 2,
+        newest_ns: -5, log: log_mark(70, 1),
+    })
+    datasets.push(HeldDataset {
+        id: HOME, name: string_from("home"), key: HeldKey.Loaded(4), files: files(rows),
+        next_ino: 20000, newest_ns: 99, log: log_mark(80, rows),
+    })
+    datasets.push(HeldDataset {
+        id: VAULT, name: string_from("vault"), key: HeldKey.Locked, files: files(0),
+        next_ino: 3, newest_ns: 0, log: None,
+    })
+    var views: Vec<HeldView> = vec_new<HeldView>()
+    let of = SnapshotId { dataset: HOME, taken: 31 }
+    views.push(HeldView { id: VIEW, of: of, files: files(2) })
+    var open: Vec<HeldShadow> = vec_new<HeldShadow>()
+    open.push(HeldShadow { number: 8, file: FileHandle { dataset: HOME, ino: 101 } })
+    Handover {
+        state: StateMark { txg: 42, slot: 10, hash: Hash256 { bytes: [0xAB; 32] } },
+        absent: absent, frees: frees, named: named, machine: Some(3), datasets: datasets,
+        views: views, next_view: VIEW + 1, last_id: 9,
+        shadows: HeldShadows { last: 8, open: open },
+    }
+
+fn write_pool_into(buf: [u8], h: @Handover) -> Result<i64, SnapError>
+    var w: SnapWriter = snap_writer(buf, BUILD)?
+    handover_write(@&w, h)?
+    w.finish()
+
+[[test_helper]]
+fn assert_same_files(got: @Vec<HeldFile>, want: @Vec<HeldFile>)
+    assert got.len() == want.len(), "every file"
+    for i in 0..want.len()
+        assert got[i].ino == want[i].ino and got[i].handles == want[i].handles, "as held"
+
+[[test_helper]]
+fn assert_travels(rows: i64)
+    let h: Handover = pool(rows)
+    var buf: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    let len: i64 = write_pool_into(buf[0..SNAP_BYTES], @h).unwrap()
+    let got: Handover = handover_of(buf[0..len]).unwrap()
+    assert got.state.txg == 42 and got.state.slot == 10, "the state"
+    assert got.state.hash.bytes[0] == 0xAB and got.state.hash.bytes[31] == 0xAB, "its hash"
+    assert got.absent.len() == 1 and got.absent[0] == h.absent[0], "the absent device"
+    assert got.machine.unwrap_or(0) == 3, "the machine key's entry"
+    assert got.next_view == VIEW + 1 and got.last_id == 9, "the numbering"
+    assert got.frees.len() == rows, "every free"
+    for i in 0..rows
+        assert got.frees[i].txg == 40 and got.frees[i].blocks == 2, "a free"
+        assert got.frees[i].at.block == 9000 + i as u64, "in order"
+    assert got.named.len() == 1 and got.named[0].dataset == VAULT, "a named entry"
+    assert got.named[0].index == 0xFFFF_FFFF, "its index"
+    assert got.datasets.len() == 3, "every dataset"
+    for i in 0..3
+        assert got.datasets[i].id == h.datasets[i].id, "in order"
+        assert got.datasets[i].name.eq(h.datasets[i].name.as_view()), "its name"
+        assert got.datasets[i].next_ino == h.datasets[i].next_ino, "its next inode"
+        assert got.datasets[i].newest_ns == h.datasets[i].newest_ns, "its newest time"
+        assert_same_files(@got.datasets[i].files, @h.datasets[i].files)
+    match got.datasets[1].key
+        HeldKey.Loaded(entry) => assert entry == 4, "the successor's entry"
+        _ => assert false, "a loaded key"
+    match got.datasets[2].key
+        HeldKey.Locked => assert got.datasets[2].log.is_none(), "no log without its key"
+        _ => assert false, "a locked key"
+    match @got.datasets[1].log
+        Some(log) =>
+            assert log.end.at.block == 80 and log.end.sequence == 12, "where the log ends"
+            assert log.end.previous.bytes[31] == 3, "its chain"
+            assert log.blocks.len() == rows, "every log block"
+            for i in 0..rows
+                assert log.blocks[i].block == 80 + i as u64, "in order"
+        None => assert false, "a log"
+    assert got.views.len() == 1 and got.views[0].id == VIEW, "the view"
+    assert got.views[0].of.dataset == HOME and got.views[0].of.taken == 31, "what it is of"
+    assert_same_files(@got.views[0].files, @h.views[0].files)
+    assert got.shadows.last == 8 and got.shadows.open.len() == 1, "the shadow"
+    assert got.shadows.open[0].file.ino == 101, "its file"
+
+[[test]]
+fn test_a_handover_travels_whole() -> i32
+    assert_travels(3)
+    0
+
+[[test]]
+fn test_lists_longer_than_a_record_travel_whole() -> i32
+    assert_travels(MANY)
+    0
+
+[[test]]
+fn test_a_build_reads_its_own_schema() -> i32
+    var buf: [4096]u8 = [0; 4096]
+    var w: SnapWriter = snap_writer(@buf, BUILD).unwrap()
+    assert handover_schema(@&w).is_ok(), "described"
+    let len: i64 = w.finish().unwrap()
+    let all: [u8] = @buf
+    assert schema_check(all[0..len], all[0..len]).is_ok(), "and read"
+    0
+
+[[test]]
+fn test_a_snapshot_cut_anywhere_is_refused() -> i32
+    let h: Handover = pool(2)
+    var buf: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    let len: i64 = write_pool_into(buf[0..SNAP_BYTES], @h).unwrap()
+    var refused: i64 = 0
+    for cut in 0..len
+        if handover_of(buf[0..cut]).is_err()
+            refused += 1
+    assert refused == len, "no prefix passes for the whole"
+    0
+
+# The refusal of `h`, written out.
+[[test_helper]]
+fn refusal_of(h: @Handover) -> StrView
+    var buf: Vec<u8> = vec_zeroed<u8>(SNAP_BYTES)
+    let len: i64 = write_pool_into(buf[0..SNAP_BYTES], h).unwrap()
+    match handover_of(buf[0..len])
+        Ok(_) => "taken"
+        Err(why) =>
+            match why
+                RecordRefusal.Snap(_) => "snap"
+                RecordRefusal.Absent => "absent"
+                RecordRefusal.Unfinished => "unfinished"
+                RecordRefusal.Repeated(what) => what
+                RecordRefusal.Value(what) => what
+                RecordRefusal.Orphan(what) => what
+
+[[test]]
+fn test_parts_that_do_not_fit_are_refused() -> i32
+    var twice: Handover = pool(1)
+    twice.datasets[2].id = HOME
+    assert refusal_of(@twice).eq("dataset"), "two datasets of one id"
+    var clash: Handover = pool(1)
+    clash.views[0].id = HOME
+    assert refusal_of(@clash).eq("view"), "a view under a dataset's id"
+    var leaked: Handover = pool(1)
+    leaked.datasets[2].log = log_mark(5, 1)
+    assert refusal_of(@leaked).eq("log_at"), "a locked dataset with a log"
+    var bare: Handover = pool(1)
+    bare.datasets[1].log = None
+    assert refusal_of(@bare).eq("log_at"), "a loaded one without"
+    var unheld: Handover = pool(1)
+    unheld.datasets[1].files[0].handles = 0
+    assert refusal_of(@unheld).eq("files"), "a file nobody holds"
+    var ahead: Handover = pool(1)
+    ahead.shadows.last = 7
+    assert refusal_of(@ahead).eq("shadows"), "a shadow numbered past the last"
+    0
+
+[[test]]
+fn test_a_snapshot_without_a_pool_is_refused() -> i32
+    var buf: [64]u8 = [0; 64]
+    var w: SnapWriter = snap_writer(@buf, BUILD).unwrap()
+    w.begin(0x90).unwrap()
+    w.end().unwrap()
+    let len: i64 = w.finish().unwrap()
+    let all: [u8] = @buf
+    match handover_of(all[0..len])
+        Err(why) =>
+            match why
+                RecordRefusal.Absent => pass
+                _ => assert false, "as Absent"
+        Ok(_) => assert false, "there is no pool"
+    0
