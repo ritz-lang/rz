@@ -491,7 +491,8 @@ fn inferred_array_elem_name(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy) -> StrV
     no_name()
 
 # `let e = v[i]` and `let e = x.vf[i]`, on a Vec, Span or String whose
-# element is a struct S held by value, is a copy of that S, as `let e: S = v[i]`.
+# element is a struct or enum S held by value (an Option or Result too), is a
+# copy of that S, as `let e: S = v[i]`.
 # The slot stayed i64 with no name, so `e.f` was "unhandled EXPR_MEMBER".
 # so is `p[i]` through a `*[N]S`, `@[N]S` or `@&[N]S` (the place
 # `*(p# + i)`), as `let s: S = p[i]` already was.  Returns 1 when it
@@ -502,9 +503,7 @@ fn infer_through_elem_let(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
     # `let n: i64 = p[i]` is i64 too; it stays a refused integer.
     if stmt.var_declared_type != TypeKind.Void
         return false
-    if index_through(s, stmt.var_init).is_none()
-        return false
-    let held: StrView = index_through_value_struct(s, stmt.var_init)
+    let held: StrView = index_through_held(s, stmt.var_init)
     if unnamed(held)
         return false
     dt.var_type = TypeKind.Struct
@@ -610,11 +609,22 @@ fn infer_array_elem_let(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
     let ep: NamedKind = array_elem_pointee(s, init)
     let pointee: TypeKind = ep.kind
     if pointee == TypeKind.Void
-        return infer_elem_ptr_ptr_let(s, stmt, dt)
+        return infer_ref_elem_let(s, init, dt) or infer_elem_ptr_ptr_let(s, stmt, dt)
     dt.var_type = TypeKind.Ptr
     dt.var_pointee_type = pointee
     set_decl_name(dt, ep.name)
     return true
+
+# `let r = a[i]` with `a: [N]@T` or `[N]@&T` holds what `let r: @T` / `let r:
+# @&T` does.
+fn infer_ref_elem_let(s: @&EmitterState, init: *Expr, dt: *DeclTy) -> bool
+    let referent: NamedKind = array_elem_referent(s, init)
+    if referent.kind == TypeKind.Void
+        return false
+    dt.var_type = array_elem_record(s, init).elem
+    dt.var_pointee_type = referent.kind
+    set_decl_name(dt, referent.name)
+    true
 
 # `let r = b[i]` and `let r = *b[i]` with `b: [N]**T`, and
 # `let r = @a[i]` with `a: [N]*T`, hold what `let r: **T` / `let r: *T` do.
@@ -1070,13 +1080,9 @@ pub fn decl_infer_array_src(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_typ
                     match stmt.var_init.kind
                         ExprKind.If | ExprKind.Match =>
                             match if_array_shape(s, stmt.var_init, dt.var_array_elem_pointee)
-                                Some(arm) =>
+                                Some(arr) =>
                                     var_type = TypeKind.Array
-                                    dt.var_type = TypeKind.Array
-                                    dt.var_array_size = arm.src.size
-                                    dt.var_array_elem_type = arm.src.elem
-                                    dt.var_array_elem_pointee = arm.pointee
-                                    dt.var_type_name = arm.src.name
+                                    decl_take_array(dt, arr)
                                 None => pass
                         # and `let arr = h.a` of an `a: [N]T` field (any root
                         # resolve_member_chain_field types, a Box's Deref included): the `[N]T`
@@ -1103,28 +1109,10 @@ pub fn decl_infer_array_src(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_typ
                         # `[2][2][3]T`), is the `[2][3]T` local `let p: [2][3]T = g[1]`
                         # declares; emit_nd_array_init_copy copies it.
                         ExprKind.Index =>
-                            match nd_index_shape(s, stmt.var_init)
-                                Some(nd) =>
-                                    let sh: *ArrayShape = nd.shape
-                                    let named: bool = sh.leaf_type != TypeKind.Struct or sh.leaf_name.len > 0
-                                    if named and nd.depth == sh.rank - 1
-                                        var_type = TypeKind.Array
-                                        dt.var_type = TypeKind.Array
-                                        dt.var_array_size = sh.dims[sh.rank - 1]
-                                        dt.var_array_elem_type = sh.leaf_type
-                                        dt.var_array_elem_pointee = sh.leaf_pointee
-                                        dt.var_type_name = sh.leaf_name
-                                    else if named
-                                        match nd_plane_shape(s, stmt.var_init)
-                                            Some(plane_sh) =>
-                                                var_type = TypeKind.Array
-                                                dt.var_type = TypeKind.Array
-                                                dt.var_array_size = plane_sh.dims[0]
-                                                dt.var_array_elem_type = TypeKind.Array
-                                                dt.var_array_elem_pointee = TypeKind.Void
-                                                dt.var_array_shape = plane_sh
-                                                dt.var_type_name = strview_empty()
-                                            None => pass
+                            match index_array_type(s, stmt.var_init)
+                                Some(arr) =>
+                                    var_type = TypeKind.Array
+                                    decl_take_array(dt, arr)
                                 None => pass
                         _ => pass
     var_type
@@ -2184,39 +2172,78 @@ fn const_struct_named(s: @&EmitterState, e: *Expr) -> Option<*ConstEntry>
         return None
     Some(ce)
 
-# The whole `[N]T` an `if` / `match` arm gives (if_array_shape): its shape,
-# and its element's pointee.
-struct ArmArray
+# The type of a whole array: its N and T, its element's pointee, and, when it
+# is an `[N][M]..T`, its shape (null otherwise).
+struct ArrayType
     src: ArraySrc
     pointee: TypeKind
+    shape: *ArrayShape
 
-# N and T of the whole `[N]T` an `if` value's first telling arm
-# gives: a `-> [N]T` call (its element pointee its own), a 1-D array place,
-# an inline field, or a nested `if`, whose element pointee is `pointee`, the
-# one the caller had.  None if no arm tells.  Each arm is still held to that
-# shape when emit_array_if_into stores it.  Emits nothing.
-# a `match` value's arms too (its `args` are MatchArms as an
-# `if`'s are), and a nested `match`.  An arm reading its own pattern binding
-# can't tell here (the binding isn't in scope); a later arm may.
-fn if_array_shape(s: @&EmitterState, e: *Expr, pointee: TypeKind) -> Option<ArmArray>
+# `sh`, one dimension or more, as an ArrayType.
+fn array_type_of_shape(sh: *ArrayShape) -> ArrayType
+    if sh.rank == 1
+        let row: ArraySrc = array_src(sh.dims[0], sh.leaf_type, sh.leaf_name)
+        return ArrayType { src: row, pointee: sh.leaf_pointee, shape: null }
+    let plane: ArraySrc = array_src(sh.dims[0], TypeKind.Array, strview_empty())
+    ArrayType { src: plane, pointee: TypeKind.Void, shape: sh }
+
+# `dt` declares an `arr`.
+fn decl_take_array(dt: *DeclTy, arr: ArrayType)
+    dt.var_type = TypeKind.Array
+    dt.var_array_size = arr.src.size
+    dt.var_array_elem_type = arr.src.elem
+    dt.var_array_elem_pointee = arr.pointee
+    dt.var_array_shape = arr.shape
+    dt.var_type_name = arr.src.name
+
+# The row or plane the index `e` reads (`g[i]` of an `[N][M]..T`, `v[i]` of a
+# `Vec<[M]T>`).  None for an element, and for a leaf that names no struct.
+fn index_array_type(s: @&EmitterState, e: *Expr) -> Option<ArrayType>
+    let nd: NdIndex = nd_index_shape(s, e)?
+    let sh: *ArrayShape = nd.shape
+    if nd.depth == sh.rank or sh.leaf_type == TypeKind.Struct and sh.leaf_name.len == 0
+        return None
+    Some(array_type_of_shape(nd_shape_from(sh, nd.depth)))
+
+# The type of `e` when it is a whole array: a `-> [N]T` call, an array place, an
+# inline field, or a row or plane.  A 1-D place records no element pointee:
+# `pointee`, the one the caller had.  Emits nothing.
+fn whole_array_type(s: @&EmitterState, e: *Expr, pointee: TypeKind) -> Option<ArrayType>
+    match call_ret_array(s, e)
+        Some(ret) =>
+            let elem: TypeKind = ret.param_array_elem_type
+            return Some(ArrayType {
+                src: array_src(ret.param_array_size, elem, ret.param_type_name),
+                pointee: ret.param_array_elem_pointee,
+                shape: ret.param_array_shape,
+            })
+        None => pass
+    if e.kind == ExprKind.Index
+        return index_array_type(s, e)
+    match nd_array_base_shape(s, e)
+        Some(sh) => return Some(array_type_of_shape(sh))
+        None => pass
+    Some(ArrayType { src: arg_array_shape(s, e)?, pointee: pointee, shape: null })
+
+# The type of the whole array an `if` value's first telling arm gives, or a
+# `match` value's (its `args` are MatchArms as an `if`'s are); an arm that is
+# itself an `if` or `match` is asked the same.  None if no arm tells.  Each arm
+# is still held to that shape when emit_array_arms_into stores it.  An arm
+# reading its own pattern binding can't tell here (the binding isn't in scope);
+# a later arm may.  Emits nothing.
+fn if_array_shape(s: @&EmitterState, e: *Expr, pointee: TypeKind) -> Option<ArrayType>
     var arm: *MatchArm = e.args as *MatchArm
     while arm != null
         let v: *Expr = arm.body
         if not arm.is_pass and v != null
-            if v.kind == ExprKind.If or v.kind == ExprKind.Match
-                match if_array_shape(s, v, pointee)
-                    Some(nested) =>
-                        return Some(nested)
-                    None => pass
-            else
-                match call_ret_array(s, v)
-                    Some(cra) => return Some(ArmArray { src: array_src(cra.param_array_size, cra.param_array_elem_type, cra.param_type_name), pointee: cra.param_array_elem_pointee })
-                    None => pass
-                if arm.body_stmts == null
-                    match arg_array_shape(s, v)
-                        Some(src) =>
-                            return Some(ArmArray { src: src, pointee: pointee })
-                        None => pass
+            let nested: bool = v.kind == ExprKind.If or v.kind == ExprKind.Match
+            var told: Option<ArrayType> = None
+            if nested
+                told = if_array_shape(s, v, pointee)
+            else if arm.body_stmts == null or call_ret_array(s, v).is_some()
+                told = whole_array_type(s, v, pointee)
+            if told.is_some()
+                return told
         arm = arm.next
     None
 

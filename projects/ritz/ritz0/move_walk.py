@@ -672,8 +672,9 @@ class MoveWalk:
         it: it reads `Some`/`Ok`'s payload and hands it to the caller. For a
         move-only payload the carrier is therefore moved, not borrowed (AGAST #2159);
         borrowed, its scope-end drop and the payload's binding both free it.
-        The payload's own type is all that matters here, so a copy payload
-        keeps the old borrowing behaviour.
+        The payload's own type is all that matters here: a copy payload is
+        read out of a borrowed receiver as any copy is, and one of unknown type
+        counts as move-only.
         """
         if call.method not in ('unwrap', 'unwrap_or'):
             return False
@@ -682,7 +683,8 @@ class MoveWalk:
         fields = self._carrier_fields(call.expr)
         taken = fields[:1] if call.method == 'unwrap' else fields
         moves = any(self.types.is_move_only(f) for f in taken)
-        if (moves or call.method == 'unwrap') and self._receiver_is_borrowed(call.expr):
+        unknown = call.method == 'unwrap' and not fields
+        if (moves or unknown) and self._receiver_is_borrowed(call.expr):
             # The payload has an owner elsewhere: taking it out would leave
             # two, so this is the usual "cannot move out of a reference".
             self._reject_move_out(call.expr.span)
@@ -692,7 +694,9 @@ class MoveWalk:
     def _carrier_fields(self, receiver: rast.Expr) -> List[rast.Type]:
         """The payload types of the Option or Result `receiver` is or refers
         to, the `Some` / `Ok` one first; empty for any other type."""
-        ty = self.types.resolve(self._receiver_type(receiver) or self._place_type(receiver))
+        ty = self.types.resolve(self._receiver_type(receiver))
+        if ty is None or isinstance(ty, rast.NamedType) and ty.name == 'unknown':
+            ty = self.types.resolve(self._place_type(receiver))   # an element, `o[0]`
         while isinstance(ty, (rast.PtrType, rast.RefType)):
             ty = self.types.resolve(ty.inner)
         if not isinstance(ty, rast.NamedType):

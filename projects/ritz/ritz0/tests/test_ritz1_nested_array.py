@@ -1639,8 +1639,8 @@ pub fn main() -> i32
     return g[1][1]
 """, ":1:", "cannot parse item"),
     # An N-D local initialiser is `[a, b, ..]` / `[v; n]` at
-    # every level, with each level's count: a scalar row, a short literal, a
-    # named row and a move-only row copied by `[row; n]` are refused.
+    # every level, with each level's count: a scalar row, a short literal and
+    # a move-only row copied by `[row; n]` are refused.
     "local_initializer": ("""\
 pub fn main() -> i32
     var g: [2][2]i32 = [0; 2]
@@ -1658,12 +1658,6 @@ pub fn main() -> i32
     var g: [2][2]i32 = [ [1, 2], [3] ]
     return g[1][1]
 """, ":2:34:", "an array literal of 1 element for a `[2]i32`"),
-    "local_initializer_named_row": ("""\
-pub fn main() -> i32
-    var r: [2]i32 = [1, 2]
-    var g: [2][2]i32 = [ r, [3, 4] ]
-    return g[1][1]
-""", ":3:", "a row of a multi-dimensional array initializer must be"),
     "local_initializer_move_only_rows": ("""\
 struct S
     x: i32

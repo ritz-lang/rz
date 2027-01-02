@@ -508,7 +508,7 @@ fn sx_written_array_elem(array: *TypeRef, t: *SemaTy) -> TypeKind
             sema_arr_ty(@held, elem.kind, elem.name, null)
     sema_arr_elem(@held, t)
 
-# The array an unannotated local holds, when its elements are integers or a
+# The array an unannotated local holds, when its elements are scalars or a
 # struct Sema knows: a generic's instance keeps its template's `T`.
 fn sx_inferred_array(sm: @&Sema, v: @SemaVar) -> Option<*TypeRef>
     if v.kind != TypeKind.Unknown and v.kind != TypeKind.Array
@@ -520,7 +520,7 @@ fn sx_inferred_array(sm: @&Sema, v: @SemaVar) -> Option<*TypeRef>
     while leaf.kind == TypeKind.Array and leaf.elem != null
         leaf = leaf.elem
     let known_struct: bool = leaf.kind == TypeKind.Struct and sema_named_type(sm, leaf.name)
-    if known_struct or ty_int_bits(leaf.kind) > 0 then Some(array) else None
+    if known_struct or type_is_scalar_leaf(leaf.kind) then Some(array) else None
 
 # The `r: **[N]T` local of `b`, `*r` or `**r`: both index the `[N]T` `*r`
 # points at (the emitter's deref_array_view).  None for any other base.
@@ -559,9 +559,10 @@ fn sx_held_ptr_ptr_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
         return None
     Some(arr)
 
-# The `[N]..T` that `b`, a local or one behind one or more `*`, points at,
-# from the local's type as written (the emitter's thrice_pointed_array,
-# pointed_fn_array_sig and an untyped let's or payload binding's decl_ty).
+# The `[N]..T` that `b`, a local or one behind one or more `*` (a `p + k`
+# among them: it is of `p`'s type), points at, from the local's type as
+# written (the emitter's thrice_pointed_array, pointed_fn_array_sig and an
+# untyped let's or payload binding's decl_ty).
 # None for any other base, and for a local that is an array or a reference
 # itself.
 fn sx_local_written_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
@@ -570,6 +571,8 @@ fn sx_local_written_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
     while root.kind == ExprKind.Unary and root.op == OpKind.Deref and root.operand != null
         root = root.operand
         derefs += 1
+        while root.kind == ExprKind.Binary and (root.op == OpKind.Add or root.op == OpKind.Sub)
+            root = root.left
     let written: *TypeRef = sx_written_root_tref(sm, root, derefs)?
     if derefs == 0 and written.kind != TypeKind.Ptr and written.kind != TypeKind.PtrPtr
         return None   # a reference's index is the flat typer's (a plane row's refusal)
@@ -593,7 +596,10 @@ fn sx_written_root_tref(sm: @&Sema, root: *Expr, derefs: i32) -> Option<*TypeRef
             None => pass
     if derefs == 0
         return None
-    sx_held_tref(sm, root)
+    match sx_held_tref(sm, root)
+        Some(held) => return Some(held)
+        None => pass
+    nonnull(sx_base_ptr_array(sm, root)?.param_ty)   # a call's `-> *[N]T`
 
 # The slot of `e`, a full-rank `(*r)[i][j]..` through a local's written
 # `**[N][M]..T` plane, or `a[k][i][j]..` of a `[K]*[N][M]..T`: an f32 / f64
@@ -1679,6 +1685,14 @@ pub fn sema_note_elem_init(sm: @&Sema, st: *Stmt)
             lv.type_name = pname
         sx_note_init_levels(init, 1, pt, pname)
         return
+    match sx_array_elem_ref(sm, init)   # `a[i]` over a `[N]@T`
+        Some(t) =>
+            lv.kind = t.kind
+            lv.pointee = t.pointee
+            if t.pointee == TypeKind.Struct
+                lv.type_name = t.name
+            return
+        None => pass
     # `let p = *r` with `r: **[N]T` is the `*[N]T` (array_ptr_ptr_deref_base).
     # Its element and shape come from r's recorded pointee array.
     if init.kind == ExprKind.Unary and init.op == OpKind.Deref and init.operand != null and init.operand.kind == ExprKind.Ident
@@ -2129,6 +2143,11 @@ fn sx_local_index_slot_ty(sm: @&Sema, v: *SemaVar, kind: TypeKind) -> TypeKind
             if v.let_elem == TypeKind.F32 or v.let_elem == TypeKind.F64
                 return v.let_elem
         return TypeKind.I64
+    match sx_inferred_array(sm, v)   # an untyped copy, `let a = g[0]`
+        Some(array) =>
+            if ty_is_float(array.elem.kind)
+                return array.elem.kind
+        None => pass
     match v.kind
         TypeKind.Array =>
             if kind == TypeKind.F32 or kind == TypeKind.F64
@@ -2691,9 +2710,24 @@ fn sx_elem_recorded_pointee(elem: TypeKind, pointee: TypeKind) -> TypeKind
         return pointee
     TypeKind.Void
 
+# The `Vec<[N]..T>` or `Span<[N]..T>` that `x` is or points at, as the plane
+# its buffer points at (container_rows_shape); None for any other expression.
+fn sx_container_rows(sm: @&Sema, x: *Expr) -> Option<*ArrayShape>
+    var t: SemaTy
+    let kind: TypeKind = sema_expr_ty(sm, x, @t)
+    if kind != TypeKind.Struct and not (sema_is_ptr_kind(kind) and t.pointee == TypeKind.Struct)
+        return None
+    if t.name.eq("String") or not name_is_indexable(t.name)
+        return None
+    let rows: ArrayShape = buffer_rows_shape(find_buffer_field(sema_find_struct(sm, t.name)?)?)?
+    let plane: *ArrayShape = compile_new<ArrayShape>()
+    *plane = rows
+    Some(plane)
+
 # nd_index_shape on Sema: the `[N][M]..T` an index chain `e` indexes into,
 # with the number of indexes; None when it indexes none.  A
-# plane pointer (`*[N][M]..T`, whose shape SemaVar.shape holds) answers too.
+# plane pointer (`*[N][M]..T`, whose shape SemaVar.shape holds) answers too, and
+# so does a container of arrays that `e` indexes past its rows.
 fn sx_nd_index_shape(sm: @&Sema, e: *Expr) -> Option<NdIndex>
     if e == null or e.kind != ExprKind.Index
         return None
@@ -2702,6 +2736,13 @@ fn sx_nd_index_shape(sm: @&Sema, e: *Expr) -> Option<NdIndex>
     while base.kind == ExprKind.Index
         depth = depth + 1
         base = base.left
+        if depth > 1
+            match sx_container_rows(sm, base)
+                Some(rows) =>
+                    if depth > rows.rank
+                        return None
+                    return Some(NdIndex { shape: rows, depth: depth })
+                None => pass
     var sh: *ArrayShape = null
     match base.kind
         ExprKind.Ident =>
@@ -2795,6 +2836,75 @@ fn sx_array_elem_record(sm: @&Sema, b: *Expr, out_elem: *TypeKind, out_pointee: 
                                                 *out = ce.array_elem_type_name
                                         None => pass
                 _ => pass
+    if *out_elem == TypeKind.Void
+        match sx_pointed_array_elem(sm, b)
+            Some(elem) =>
+                *out_elem = elem.kind
+                *out_pointee = (elem.pointee as i32)
+                *out = elem.name
+            None => pass
+
+# The pointer or reference element that the index `b` reads out of an untyped
+# local's array (`let r = g[0]`), or of one behind a pointer or reference:
+# `(*p)[i]`, `(*(p + k))[i]`, and `h.p[i]` or `f()[i]` of a field's or call's
+# `@[N]@U`, N-D too.  None for any other index.
+fn sx_pointed_array_elem(sm: @&Sema, b: *Expr) -> Option<SemaTy>
+    match sx_written_plane(sm, b)
+        Some(nd) => return sx_plane_leaf_ty(nd)
+        None => pass
+    match sx_local_written_array(sm, b.left)
+        Some(array) => return sx_written_ptr_elem(sm, array.elem)
+        None => pass
+    var root: *Expr = b.left
+    var depth: i32 = 1
+    while root.kind == ExprKind.Index and root.left != null
+        root = root.left
+        depth += 1
+    if root.kind == ExprKind.Ident
+        let v: *SemaVar = sema_find_local(sm, root.ident)?
+        if v.kind != TypeKind.Unknown and v.kind != TypeKind.Array
+            return None
+        var held: *TypeRef = v.tref?
+        for level in 0..depth
+            if held.kind != TypeKind.Array or held.elem == null
+                return None
+            held = held.elem
+        return sx_written_ptr_elem(sm, held)
+    let pa: *Param = sx_base_ptr_array(sm, root)?
+    match nonnull(pa.param_pointee_array_shape)
+        Some(sh) => return sx_plane_leaf_ty(NdIndex { shape: sh, depth: depth })
+        None => pass
+    if depth != 1
+        return None
+    let elem: TypeKind = pa.param_pointee_array_elem_type
+    Some(sx_ptr_elem_ty(elem, pa.param_pointee_array_elem_pointee, pa.param_type_name))
+
+# The array element written `elem`, when it is a pointer or a reference to a
+# type Sema knows: a generic's instance keeps its template's `T`.  A `**U`
+# records its U.
+fn sx_written_ptr_elem(sm: @&Sema, elem: *TypeRef) -> Option<SemaTy>
+    var referent: *TypeRef = nonnull(elem.pointee)?
+    if elem.kind == TypeKind.PtrPtr
+        referent = nonnull(referent.pointee)?
+        if referent.kind == TypeKind.Ptr or referent.kind == TypeKind.PtrPtr
+            return None
+    if referent.kind == TypeKind.Struct and not sema_named_type(sm, referent.name)
+        return None
+    Some(sx_ptr_elem_ty(elem.kind, referent.kind, referent.name))
+
+# The leaf that `nd`, a full-rank index, reads; None for a row.
+fn sx_plane_leaf_ty(nd: NdIndex) -> Option<SemaTy>
+    let sh: *ArrayShape = nd.shape
+    if nd.depth != sh.rank
+        return None
+    Some(sx_ptr_elem_ty(sh.leaf_type, sh.leaf_pointee, sh.leaf_name))
+
+# An array element of `kind` recorded as pointing at `referent`, a `**U` at
+# its U.
+fn sx_ptr_elem_ty(kind: TypeKind, referent: TypeKind, name: StrView) -> SemaTy
+    var t: SemaTy
+    sema_ty_set(@t, kind, name, referent, null)
+    t
 
 # U when `x` is an element of a `[N]*U` array (local, param, global, field or
 # const, N-D too) or that element `+ k`, with a struct U's name; VOID
@@ -2818,6 +2928,33 @@ fn sx_array_elem_pointee(sm: @&Sema, x: *Expr, out: *StrView) -> TypeKind
     if sx_elem_recorded_pointee(elem, pointee) == TypeKind.Struct
         *out = name
     sx_elem_recorded_pointee(elem, pointee)
+
+# The `@U` or `@&U` that `x`, an element of a `[N]@U` or `[N]@&U`, is
+# (array_elem_referent); None for anything else.
+fn sx_array_elem_ref(sm: @&Sema, x: *Expr) -> Option<SemaTy>
+    var elem: TypeKind = TypeKind.Void
+    var slot: i32 = 0
+    var name: StrView = strview_empty()
+    sx_array_elem_record(sm, x, @elem, @slot, @name)
+    if elem != TypeKind.Ref and elem != TypeKind.MutRef
+        return None
+    let referent: TypeKind = sx_elem_recorded_pointee(TypeKind.Ptr, ptr_slot_flat(slot))
+    if referent == TypeKind.Void
+        return None
+    var t: SemaTy
+    let sname: StrView = if referent == TypeKind.Struct then name else strview_empty()
+    sema_ty_set(@t, elem, sname, referent, null)
+    Some(t)
+
+# The kind `*x` reads when `x` is an element of a `[N]*U`, or that element
+# `+ k`, or of a `[N]@U` or `[N]@&U` (array_elem_deref_kind).
+fn sx_array_elem_deref_kind(sm: @&Sema, x: *Expr) -> TypeKind
+    let pointed: TypeKind = sx_array_elem_pointee_kind(sm, x)
+    if pointed != TypeKind.Void
+        return pointed
+    match sx_array_elem_ref(sm, x)
+        Some(t) => t.pointee
+        None => TypeKind.Void
 
 # array_elem_pointee, when the caller doesn't need a struct's name.
 fn sx_array_elem_pointee_kind(sm: @&Sema, x: *Expr) -> TypeKind
@@ -3133,9 +3270,9 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
                 let bpt: TypeKind = sx_inline_prim_pointee(sm, find_base_expr(p))
                 if bpt != TypeKind.Void
                     return bpt
-            # `*a[i]` with `a: [N]*T` reads its T; a full-rank `b[i][j]` over an
-            # N-D `[N][M]*T` reads its pointer leaf's pointee (array_elem_pointee).
-            let el: TypeKind = sx_array_elem_pointee_kind(sm, p)
+            # `*a[i]` with `a: [N]*T` or `a: [N]@T` reads its T; a full-rank
+            # `b[i][j]` over an N-D `[N][M]*T` its pointer leaf's pointee.
+            let el: TypeKind = sx_array_elem_deref_kind(sm, p)
             if el != TypeKind.Void
                 return el
             let eli: TypeKind = sema_index_slot_pointee(sm, p)

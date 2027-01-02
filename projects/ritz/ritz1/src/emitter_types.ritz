@@ -106,10 +106,14 @@ pub fn base_ptr_array_row_size(s: @&EmitterState, e: *Expr) -> i64
 # the view of `root`, a base_ptr_array, as add_array_view would bind it
 # for a local, but in no scope, holding `root` in array_base; None if it has none.
 pub fn base_array_view(s: @&EmitterState, root: *Expr) -> Option<*LocalVar>
-    let pa: *Param = base_ptr_array(s, root)?
+    declared_array_view(s, root, base_ptr_array(s, root)?)
+
+# The view of the `[N]T` that `at` points at, `pa` being the record of its type.
+fn declared_array_view(s: @&EmitterState, at: *Expr, pa: *Param) -> Option<*LocalVar>
     if pa.elem_fn_sig != null
-        return Some(s.unscoped_fn_array_view(root, pa.elem_fn_sig))
-    s.unscoped_array_view(root, pa.param_pointee_array_elem_type, pa.param_type_name, pa.param_pointee_array_elem_pointee)
+        return Some(s.unscoped_fn_array_view(at, pa.elem_fn_sig))
+    let elem: TypeKind = pa.param_pointee_array_elem_type
+    s.unscoped_array_view(at, elem, pa.param_type_name, pa.param_pointee_array_elem_pointee)
 
 # The FnDef a call expression names: `func_name` plus its generic suffix
 # (`vec_new` + `$u8`); None when no fn of that name is known.
@@ -1081,25 +1085,8 @@ pub fn container_rows_named(s: @&EmitterState, name: StrView) -> Option<*ArraySh
     if unnamed(name) or name.eq("String")
         return None
     let buffer: *StructField = find_buffer_field(s.find_struct(name)?)?
-    let row: *Param = nonnull(buffer.ptr_array)?
     let plane: *ArrayShape = emit_new<ArrayShape>(s.ir.arena)
-    plane.dims[0] = 0
-    let inner: *ArrayShape = row.param_pointee_array_shape
-    if inner == null
-        plane.rank = 2
-        plane.dims[1] = row.param_pointee_array_size
-        plane.leaf_type = row.param_pointee_array_elem_type
-        plane.leaf_pointee = row.param_pointee_array_elem_pointee
-        plane.leaf_name = row.param_type_name
-        return Some(plane)
-    if inner.rank >= MAX_ARRAY_RANK
-        return None
-    plane.rank = inner.rank + 1
-    for d in 0..inner.rank
-        plane.dims[d + 1] = inner.dims[d]
-    plane.leaf_type = inner.leaf_type
-    plane.leaf_pointee = inner.leaf_pointee
-    plane.leaf_name = inner.leaf_name
+    *plane = buffer_rows_shape(buffer)?
     Some(plane)
 
 # The Vec, Span or String that `[]` on `e` indexes: what `e` is, or what it
@@ -1217,12 +1204,17 @@ pub fn plane_ptr_shape(s: @&EmitterState, e0: *Expr) -> Option<*ArrayShape>
         match base_plane_ptr_ptr(s, x)
             Some(held) => return Some(held)
             None => pass
+    # `*(p + k)`: a step over a plane pointer is one too.
+    if deref == 1 and is_ptr_step(s, x)
+        return plane_ptr_shape(s, x.left)
     let pa: *Param = base_ptr_array(s, x)?
-    # A field `r: @[N][M]T` is the plane's only behind its `*`.
-    let referred: bool = deref == 1 and (pa.param_type == TypeKind.Ref or pa.param_type == TypeKind.MutRef)
-    if pa.param_type != TypeKind.Ptr and not referred
-        return None
     nonnull(pa.param_pointee_array_shape)
+
+# Whether `e` is `p + k` or `p - k`, a pointer stepped by a count.
+fn is_ptr_step(s: @&EmitterState, e: *Expr) -> bool
+    if e.kind != ExprKind.Binary or (e.op != OpKind.Add and e.op != OpKind.Sub)
+        return false
+    expr_is_pointer(s, e.left) and not is_ptr_distance(s, e)
 
 # `*r` for `e` the `**r` of a local, param, binding or field `r:
 # @*[N][M]..T` / `@&*[N][M]..T`, which names the plane `*r` points at, as `(*r)[i][j]`
@@ -1643,6 +1635,12 @@ pub fn array_elem_referent(s: @&EmitterState, x: *Expr) -> NamedKind
     if rec.elem != TypeKind.Ref and rec.elem != TypeKind.MutRef
         return no_named_kind()
     s.elem_recorded_pointee(TypeKind.Ptr, pointee, rec.name)
+
+# The kind `*x` reads and stores when `x` is an element of a `[N]*U`, or that
+# element `+ k`, or of a `[N]@U` or `[N]@&U`; TypeKind.Void for anything else.
+fn array_elem_deref_kind(s: @&EmitterState, x: *Expr) -> TypeKind
+    let pointee: TypeKind = array_elem_pointee_kind(s, x)
+    if pointee != TypeKind.Void then pointee else array_elem_referent(s, x).kind
 
 # array_elem_pointee, when the caller doesn't need a struct's name.
 pub fn array_elem_pointee_kind(s: @&EmitterState, x: *Expr) -> TypeKind
@@ -2163,6 +2161,9 @@ pub fn ptr_arith_elem_size(s: @&EmitterState, e: *Expr) -> i64
                 return 8
             if fd.return_type != TypeKind.Ptr
                 return 0
+            let row: i64 = base_ptr_array_row_size(s, e)
+            if row > 0
+                return row
             let rp: TypeKind = primitive_type_from_name(fd.return_type_name)
             var csz: i64 = 0
             if rp != TypeKind.Void   # primitive_type_from_name's miss value
@@ -2328,8 +2329,8 @@ pub fn get_deref_store_type(s: @&EmitterState, ptr_expr: *Expr) -> TypeKind
     let inl_pt: TypeKind = inline_deref_scalar_pointee(s, ptr_expr)
     if inl_pt != TypeKind.Void
         return inl_pt
-    # `*a[i] = v` / `*(a[i] + k) = v` with `a: [N]*T`.
-    let el_pt: TypeKind = array_elem_pointee_kind(s, ptr_expr)
+    # `*a[i] = v` / `*(a[i] + k) = v` with `a: [N]*T`, or `a: [N]@&T`.
+    let el_pt: TypeKind = array_elem_deref_kind(s, ptr_expr)
     if el_pt != TypeKind.Void
         return el_pt
     # `*X[i] = v` with `X` a `**T` (a field `h.f`, a local, a
@@ -3059,8 +3060,8 @@ fn synth_slot_ty_unary(s: @&EmitterState, e: *Expr) -> TypeKind
                 let off_pt: TypeKind = inline_deref_scalar_pointee(s, find_base_expr(e.operand))
                 if off_pt != TypeKind.Void
                     return off_pt
-            # `*a[i]` / `*(a[i] + k)` with `a: [N]*T`.
-            let el_pt: TypeKind = array_elem_pointee_kind(s, e.operand)
+            # `*a[i]` / `*(a[i] + k)` with `a: [N]*T`, or `a: [N]@T`.
+            let el_pt: TypeKind = array_elem_deref_kind(s, e.operand)
             if el_pt != TypeKind.Void
                 return el_pt
             # `*X[i]` with `X` a `**T` loads a T, as
@@ -3411,6 +3412,8 @@ pub fn index_through(s: @&EmitterState, e: *Expr) -> Option<*LocalVar>
     match deref_deref_array_view(s, e.left)   # `(**r)[i]`
         Some(dv) => return Some(dv)
         None => pass
+    if root != e.left and is_ptr_step(s, root)   # `(*(p + k))[i]`
+        return stepped_array_view(s, root)
     if root.kind != ExprKind.Ident
         match element_array_view(s, root)   # `(*pg[i])[j]`
             Some(ev) => return Some(ev)
@@ -3453,6 +3456,26 @@ pub fn index_through(s: @&EmitterState, e: *Expr) -> Option<*LocalVar>
     if not sees_through(loc)
         return None
     Some(loc)
+
+# The view of the `[N]T` that `step`, a `p + k` over a `*[N]T` local, field,
+# global or call, points at; None when `p` isn't one.
+fn stepped_array_view(s: @&EmitterState, step: *Expr) -> Option<*LocalVar>
+    var p: *Expr = step
+    while is_ptr_step(s, p)
+        p = p.left
+    if p.kind == ExprKind.Ident
+        match s.find_local_struct_name(p.ident)
+            Some(loc) =>
+                if s.array_ptr_index_base(p).is_none()
+                    return None
+                match pointed_fn_array_sig(loc)
+                    Some(sig) => return Some(s.unscoped_fn_array_view(step, sig))
+                    None => pass
+                let elem: TypeKind = lv_pointee_array_elem_type(loc)
+                let elem_pointee: TypeKind = lv_pointee_array_elem_pointee(loc)
+                return s.unscoped_array_view(step, elem, array_ptr_elem_name(loc), elem_pointee)
+            None => pass
+    declared_array_view(s, step, base_ptr_array(s, p)?)
 
 # The element signature of the `[N]fn(..)` that `loc` points or refers to: as
 # its flat facts record it (a param), or its declaration writes it.
@@ -3789,7 +3812,7 @@ pub fn index_through_aggregate(s: @&EmitterState, e: *Expr) -> StrView
 
 # The struct or enum an element of `e`, an index through, is by value; no_name()
 # when it is a pointer, a reference or a scalar, or `e` isn't one.
-fn index_through_held(s: @&EmitterState, e: *Expr) -> StrView
+pub fn index_through_held(s: @&EmitterState, e: *Expr) -> StrView
     match index_through(s, e)
         Some(loc) =>
             let elem: NamedKind = through_elem_aggregate(s, loc)
