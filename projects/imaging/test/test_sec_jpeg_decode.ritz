@@ -1,0 +1,111 @@
+# test/test_sec_jpeg_decode.ritz - what a hostile JPEG may cost to decode.
+#
+# The files are built here: an 8-bit grey progressive frame whose Huffman
+# tables give the one symbol each scan needs the code `0`, so the
+# entropy-coded data is zero bytes.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import imaging.image { Image, ImageError }
+import imaging.jpeg_decode { jpeg_decode }
+
+const SIDE: i64 = 4096
+const DC_SCAN_BYTES: i64 = 32768        # one bit a block
+# The AC symbol EOB14 ends the band for 16384 blocks or more: 16 of them,
+# 15 bits each, cover every block.
+const EOB14: u8 = 0xE0
+const AC_SCAN_BYTES: i64 = 30
+const FLOOD_SCANS: i64 = 8000
+const AC_COEFFICIENTS: i64 = 63
+
+
+[[test_helper]]
+fn append(out: @&Vec<u8>, bytes: [u8])
+    assert out.push_span(bytes), "the file fits in memory"
+
+
+[[test_helper]]
+fn append_zeros(out: @&Vec<u8>, count: i64)
+    for _ in 0..count
+        assert out.push(0), "the file fits in memory"
+
+
+# A DHT segment defining slot 0 of `class` (0 DC, 1 AC) as one 1-bit code.
+[[test_helper]]
+fn append_one_code_table(out: @&Vec<u8>, class: u8, symbol: u8)
+    append(out, [0xFF, 0xC4, 0, 20, class << 4, 1])
+    append_zeros(out, 15)
+    assert out.push(symbol), "the file fits in memory"
+
+
+# Everything before the first scan of a grey `side` x `side` progressive file.
+[[test_helper]]
+fn grey_progressive(side: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    append(@&out, [0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0])
+    for _ in 0..64
+        assert out.push(1), "the file fits in memory"
+    let high: u8 = (side >> 8) as u8
+    let low: u8 = (side & 255) as u8
+    append(@&out, [0xFF, 0xC2, 0, 11, 8, high, low, high, low, 1, 1, 0x11, 0])
+    append_one_code_table(@&out, 0, 0)
+    append_one_code_table(@&out, 1, EOB14)
+    out
+
+
+# A scan of zigzag coefficients `start`..`end` and its zero data.
+[[test_helper]]
+fn append_scan(out: @&Vec<u8>, start: u8, end: u8, data_bytes: i64)
+    append(out, [0xFF, 0xDA, 0, 8, 1, 1, 0, start, end, 0])
+    append_zeros(out, data_bytes)
+
+
+# The file the flood repeats one scan of: a whole image in two scans.
+[[test]]
+fn test_jpeg_decode_reads_one_empty_band() -> i32
+    var file: Vec<u8> = grey_progressive(SIDE)
+    append_scan(@&file, 0, 0, DC_SCAN_BYTES)
+    append_scan(@&file, 1, 63, AC_SCAN_BYTES)
+    append(@&file, [0xFF, 0xD9])
+    match jpeg_decode(file[0..file.len()])
+        Ok(img) => assert img.width == SIDE, "the width"
+        Err(_) =>
+            assert false, "two scans decode"
+    0
+
+
+# 40-byte scans, each of which visits every block of the frame. The test's
+# deadline is the assertion that few of them are decoded.
+[[test]]
+fn test_jpeg_decode_caps_the_scans_of_a_progressive_file() -> i32
+    var file: Vec<u8> = grey_progressive(SIDE)
+    append_scan(@&file, 0, 0, DC_SCAN_BYTES)
+    for _ in 0..FLOOD_SCANS
+        append_scan(@&file, 1, 63, AC_SCAN_BYTES)
+    append(@&file, [0xFF, 0xD9])
+    match jpeg_decode(file[0..file.len()])
+        Ok(_) =>
+            assert false, "the flood is refused"
+        Err(e) =>
+            match e
+                ImageError.Unsupported(_) => pass
+                _ =>
+                    assert false, "Unsupported"
+    0
+
+
+# A DC scan, then one scan for each AC coefficient: the most finely split
+# spectral selection there is. One scan more is refused.
+[[test]]
+fn test_jpeg_decode_reads_a_scan_for_every_coefficient() -> i32
+    var file: Vec<u8> = grey_progressive(8)
+    append_scan(@&file, 0, 0, 1)
+    for k in 1..=AC_COEFFICIENTS
+        append_scan(@&file, k as u8, k as u8, 2)
+    match jpeg_decode(file[0..file.len()])
+        Ok(img) => assert img.width == 8, "the width"
+        Err(_) =>
+            assert false, "64 scans decode"
+    append_scan(@&file, 1, 1, 2)
+    assert jpeg_decode(file[0..file.len()]).is_err(), "65 scans are refused"
+    0

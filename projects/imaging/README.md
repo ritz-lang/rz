@@ -78,7 +78,7 @@ progress refines the blocks before the cut (an earlier cut is `Truncated`).
 Where a file's scans leave AC coefficients unsent (a cut or DC-only file),
 libjpeg smooths across blocks and this decoder draws the coefficients as
 sent. Lossless, hierarchical, arithmetic-coded, 12-bit and CMYK files are
-`Unsupported`.
+`Unsupported`, and so is a file with more than 64 scans of one component.
 
 **MJPEG**: each packet is a JPEG, usually without DHT. A packet whose AVI1
 APP0 gives polarity 1 or 2 holds an interlaced frame as two JPEGs, one per
@@ -183,8 +183,9 @@ the header implies; LZW data is refused before its indices are allocated
 when it is too short to hold the frame, and a GIF's canvas is allocated only
 once its first frame has decoded, so a caller can refuse `Animation.width` x
 `height` first; a progressive JPEG's coefficients take two bytes per sample
-of its padded planes; every length, code and index is checked against what
-is left.
+of its padded planes; at most 64 scans may code a component, as a scan of a
+few bytes can visit every block; every length, code and index is checked
+against what is left.
 A malformed file returns an `ImageError`, never a crash. `fuzz/decode.ritz`
 drives every decoder, the MJPEG decoder and a PNG round trip, `fuzz/gif.ritz` plays
 GIFs to the end and holds `decode_frames` to its budget; `./rz test imaging` replays their corpora and findings, and
