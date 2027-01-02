@@ -1,0 +1,104 @@
+# test/test_sec_vp8_decode.ritz - a VP8 stream that goes on after a frame
+# the decoder refused.
+import ritzlib.endian { endian_write_u16_le }
+import ritzlib.gvec { Vec, vec_from_span }
+import ritzlib.option { Option }
+import ritzlib.process { RlimitKind }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.testlib { expect_fixture_file }
+
+import imaging.image { ImageError }
+import imaging.vp8_decode { Vp8Decoder }
+import test.support.ivf { IvfFrames }
+
+# Where a key frame's width and height sit.
+const WIDTH_AT: i64 = 6
+const HEIGHT_AT: i64 = 8
+# Under MAX_PIXELS, and more macroblock records than fit the address space.
+const HUGE_WIDTH: u16 = 16383
+const HUGE_HEIGHT: u16 = 4096
+const SMALL_ADDRESS_SPACE: i64 = 67108864
+
+
+[[test_helper]]
+fn next_frame(frames: @&IvfFrames) -> [u8]
+    match frames.next()
+        Some(f) => f
+        None =>
+            assert false, "the vector has the frame"
+            frames.data
+
+
+# A decoder that has decoded `key`, then refused `key` resized past a 64 MiB
+# address space, which the calling test keeps.
+[[test_helper]]
+fn after_a_key_frame_that_did_not_fit(key: [u8]) -> Vp8Decoder
+    var huge: Vec<u8> = vec_from_span<u8>(key)
+    assert huge.len() == key.len, "the copy fits in memory"
+    endian_write_u16_le(huge[0..huge.len()], WIDTH_AT, HUGE_WIDTH)
+    endian_write_u16_le(huge[0..huge.len()], HEIGHT_AT, HUGE_HEIGHT)
+    var decoder: Vp8Decoder = Vp8Decoder.new()
+    assert RlimitKind.AddressSpace.set_both(SMALL_ADDRESS_SPACE).is_ok(), "the limit is set"
+    assert decoder.decode(key).is_ok(), "the small key frame decodes under the limit"
+    match decoder.decode(huge[0..huge.len()])
+        Ok(_) =>
+            assert false, "the huge key frame does not fit"
+        Err(e) =>
+            match e
+                ImageError.OutOfMemory => pass
+                _ =>
+                    assert false, "OutOfMemory"
+    decoder
+
+
+[[test_helper]]
+fn refused_without_references(decoder: @&Vp8Decoder, inter: [u8])
+    match decoder.decode(inter)
+        Ok(_) =>
+            assert false, "an inter frame has no references"
+        Err(e) =>
+            match e
+                ImageError.BadHeader => pass
+                _ =>
+                    assert false, "BadHeader"
+
+
+[[test]]
+fn test_vp8_decode_refuses_an_inter_frame_after_a_key_frame_that_did_not_fit() -> i32
+    let stream: String = expect_fixture_file("vp8/vp80-00-comprehensive-001", ".ivf")
+    var frames: IvfFrames = IvfFrames.new(stream.as_view().as_bytes())
+    let key: [u8] = next_frame(@&frames)
+    let inter: [u8] = next_frame(@&frames)
+    var decoder: Vp8Decoder = after_a_key_frame_that_did_not_fit(key)
+    refused_without_references(@&decoder, inter)
+    0
+
+
+# The stream restarts at a key frame of the size the decoder last had.
+[[test]]
+fn test_vp8_decode_restarts_after_a_key_frame_that_did_not_fit() -> i32
+    let stream: String = expect_fixture_file("vp8/vp80-00-comprehensive-001", ".ivf")
+    var frames: IvfFrames = IvfFrames.new(stream.as_view().as_bytes())
+    let key: [u8] = next_frame(@&frames)
+    let inter: [u8] = next_frame(@&frames)
+    var decoder: Vp8Decoder = after_a_key_frame_that_did_not_fit(key)
+    assert decoder.decode(key).is_ok(), "the key frame decodes again"
+    assert decoder.decode(inter).is_ok(), "and the inter frame after it"
+    0
+
+
+# An inter frame cut short, or a packet too short for a frame tag, ends the
+# stream as a refused key frame does.
+[[test]]
+fn test_vp8_decode_refuses_an_inter_frame_after_any_refused_frame() -> i32
+    let stream: String = expect_fixture_file("vp8/vp80-00-comprehensive-001", ".ivf")
+    var frames: IvfFrames = IvfFrames.new(stream.as_view().as_bytes())
+    let key: [u8] = next_frame(@&frames)
+    let inter: [u8] = next_frame(@&frames)
+    for left in [0, inter.len / 2]
+        var decoder: Vp8Decoder = Vp8Decoder.new()
+        assert decoder.decode(key).is_ok(), "the key frame decodes"
+        assert decoder.decode(inter[0..left]).is_err(), "the cut frame is refused"
+        refused_without_references(@&decoder, inter)
+    0
