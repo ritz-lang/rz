@@ -406,8 +406,7 @@ class StmtEmitter:
 
         elements = tuple_val.type.elements
         if len(stmt.names) != len(elements):
-            raise self._err(f"Tuple destructuring mismatch: expected {len(elements)} "
-                           f"elements, got {len(stmt.names)} names")
+            raise self._err(let_rules.tuple_arity(len(elements), len(stmt.names)))
 
         # each name takes its element's Ritz type, as a
         # `let` takes its value's.  Without it a `u8` element (or the

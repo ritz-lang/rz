@@ -184,6 +184,12 @@ async fn pair() -> (i32, StrView)
 async fn nested(n: i32) -> Result<Option<i32>, StrView>
     Ok(Some(n))
 
+async fn grid() -> [2][3]u8
+    [ [1, 2, 3], [4, 5, 6] ]
+
+async fn twice_pointed(p: **u8) -> **u8
+    p
+
 fn main() -> i32
     let f: fn(i32) -> i32 = await box_future(a_fn()).finish()
     let n: i32 = 6
@@ -202,6 +208,12 @@ fn main() -> i32
     let (x, s) = both
     if x != 3 or not s.eq("ab")
         return 3
+    let g: [2][3]u8 = await box_future(grid()).finish()
+    var byte: u8 = 7
+    var at: *u8 = @&byte
+    let held: **u8 = await box_future(twice_pointed(@&at)).finish()
+    if g[1][2] != 6 or **held != 7
+        return 6
     match await box_future(nested(2)).finish()
         Ok(o) => if o.unwrap_or(0) == 2 then 0 else 4
         Err(_) => 5

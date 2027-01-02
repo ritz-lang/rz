@@ -5,6 +5,7 @@ out of type_checker.py to keep it under LARB's file-size limit (AGAST #3522)."""
 import copy
 from typing import List, Optional
 
+import let_rules
 import ritz_ast as rast
 from monomorph_core import TypeSubstitution, bind_type_params
 from tail_value import value_tails
@@ -34,6 +35,14 @@ class SlotInferMixin:
 
     def _ret_slot(self) -> Optional[rast.Type]:
         return self.current_fn.ret_type if self.current_fn else None
+
+    def _infer_returned(self, value: rast.Expr, span: Optional[rast.Span]) -> rast.Type:
+        """The type of `return value`'s value.  `return ()` from a fn that
+        returns nothing is refused, in ritz1's words."""
+        if (isinstance(value, rast.TupleLit) and not value.elements
+                and self.current_fn is not None and self.current_fn.ret_type is None):
+            self._error(let_rules.VALUE_RETURNED_BY_PROCEDURE, span)
+        return self._infer_into(value, self._ret_slot())
 
     def _take_tail_slot(self) -> Optional[rast.Type]:
         slot, self._tail_slot = self._tail_slot, None

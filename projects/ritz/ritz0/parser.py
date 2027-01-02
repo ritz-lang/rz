@@ -1289,6 +1289,23 @@ class Parser:
 
         return rast.NamedType(span, resolve_type_name(name), args)
 
+    def _parse_return_type(self) -> Optional[rast.Type]:
+        """A declaration's `-> T`, or None for a procedure.
+
+        `-> ()` and `-> void` both spell a fn that returns nothing, so each
+        reads as no return type.  Only the written type does: a generic's
+        `-> T` at T = `()` still returns the unit value.
+        """
+        if not self._at(TokenType.ARROW):
+            return None
+        self._advance()
+        ret = self.parse_type()
+        if isinstance(ret, rast.TupleType) and not ret.elements:
+            return None
+        if isinstance(ret, rast.NamedType) and ret.name == "void" and not ret.args:
+            return None
+        return ret
+
     def _parse_fn_type_param(self) -> rast.Type:
         """Parse a parameter in a function type.
 
@@ -2828,10 +2845,7 @@ class Parser:
                 self._skip_whitespace_tokens()  # Allow newline after param
         self._expect(TokenType.RPAREN)
 
-        ret_type = None
-        if self._at(TokenType.ARROW):
-            self._advance()
-            ret_type = self.parse_type()
+        ret_type = self._parse_return_type()
 
         if any(a.name == "export" for a in attrs):
             if type_params:
@@ -2907,10 +2921,7 @@ class Parser:
                     self._skip_whitespace_tokens()  # Allow newline after param
         self._expect(TokenType.RPAREN)
 
-        ret_type = None
-        if self._at(TokenType.ARROW):
-            self._advance()
-            ret_type = self.parse_type()
+        ret_type = self._parse_return_type()
 
         return rast.ExternFn(span, name_tok.value, params, ret_type, varargs, is_pub=is_pub)
 
@@ -3290,10 +3301,7 @@ class Parser:
                 params.append(self.parse_param(impl_type=self_type))
         self._expect(TokenType.RPAREN)
 
-        ret_type = None
-        if self._at(TokenType.ARROW):
-            self._advance()
-            ret_type = self.parse_type()
+        ret_type = self._parse_return_type()
 
         if self._at(TokenType.EQ) and self._peek_at(1, TokenType.EXTERN):
             raise ParseError(

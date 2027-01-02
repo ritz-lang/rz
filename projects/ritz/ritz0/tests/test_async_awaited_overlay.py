@@ -8,7 +8,8 @@ of every await under it.
 
 One child's bytes lie under the next one's, so a future dropped while it is
 suspended must drop the child of the await it is suspended at and no other.
-Checked on ritz0 and ritz1: sizes, which both lay out alike, and what runs.
+A tuple an await gives, which a `let (a, b)` takes apart, and an array of any
+rank are held and dropped the same way.  Checked on ritz0 and ritz1: sizes, which both lay out alike, and what runs.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import pytest
 
 from ritz0_inproc import run_ritz0
 from test_ritz1_async_fn import RITZ1_BIN, RITZ_ROOT
-from test_table_rows import assert_runs
+from test_table_rows import Whole, assert_refusals, assert_runs
 
 pytestmark = pytest.mark.integration
 
@@ -279,9 +280,162 @@ async fn go() -> i32
 fn main() -> i32
     (await go()) - 41
 """, 0),
+    "a_tuple_let_takes_an_await_apart": (LOUD + """\
+struct Box
+    n: i32
+
+impl Box
+    async fn get(self: @Box) -> i32
+        let t: i32 = await tick()
+        self.n * t
+
+async fn three(n: i32) -> (Loud, Loud, Loud)
+    let t: i32 = await tick()
+    (Loud { id: n + t }, Loud { id: 4 }, Loud { id: 5 })
+
+type Ints = (i32, bool)
+
+async fn ints(n: i32) -> Ints
+    (n, true)
+
+fn eat(l: Loud)
+    note(9)
+
+fn loud(id: i32) -> Loud
+    Loud { id: id }
+
+fn box(n: i32) -> Box
+    Box { n: n }
+
+fn boxes(n: i32) -> (Box, i32)
+    (box(n), 2)
+
+# `_` keeps its part to the block's end; `a` moves on the second pass.
+async fn passes_of_a_loop()
+    for i in 0..2
+        let (a, _, b) = await three(i as i32)
+        let t: i32 = await tick()
+        if i == 1
+            eat(a)
+        note(3 + b.id)
+
+async fn of_a_literal() -> i32
+    let (_, b) = (loud(1), loud(2))
+    let (n, yes) = (await ints(3), true)
+    let (m, no) = n
+    let t: i32 = await tick()
+    note(8)
+    if no and yes then m + b.id else 0
+
+async fn of_a_param(p: (Loud, i32)) -> i32
+    let (l, n) = p
+    let t: i32 = await tick()
+    l.id + n
+
+async fn a_receiver() -> i32
+    let (b, k) = (box(4), 2)
+    (await b.get()) + k as i32
+
+fn in_a_sync_fn() -> i32
+    let (a, b) = await ints(6)
+    let (x, _, z) = await three(0)
+    let whole = await three(6)
+    let (c, k) = boxes(5)
+    if b then a + x.id + whole.2.id + (await c.get()) * k else 0
+
+fn main() -> i32
+    await passes_of_a_loop()
+    if check(854192854, 1) != 0
+        return 1
+    if await of_a_literal() != 5 or check(821, 1) != 0
+        return 2
+    if await of_a_param((Loud { id: 7 }, 1)) != 8 or check(7, 1) != 0
+        return 3
+    if await a_receiver() != 6
+        return 4
+    g_n = 0
+    if in_a_sync_fn() != 22 or check(745541, 1) != 0
+        return 5
+    0
+""", 0),
+    "an_array_of_arrays": (LOUD + """\
+struct Crate
+    g: [2][2]Loud
+    one: Loud
+
+fn four(n: i32) -> [2][2]Loud
+    [ [Loud { id: n }, Loud { id: n + 1 }], [Loud { id: n + 2 }, Loud { id: n + 3 }] ]
+
+async fn gives_back(v: [2][2]Loud) -> [2][2]Loud
+    let t: i32 = await tick()
+    v
+
+async fn at_once<T>(v: T) -> T
+    v
+
+async fn stops(v: [2][2]Loud, stop: bool) -> i32
+    if stop
+        return 1
+    let t: i32 = await tick()
+    2
+
+async fn keeps_four() -> i32
+    var x: [2][2]Loud = four(1)
+    let t: i32 = await tick()
+    x = four(5)
+    note(9)
+    let u: i32 = await tick()
+    let y: [2][2]Loud = x
+    let w: i32 = await tick()
+    y[1][1].id
+
+async fn takes_a_part(c: Crate) -> i32
+    let o: Loud = c.one
+    let t: i32 = await tick()
+    o.id
+
+fn main() -> i32
+    if true
+        let a: [2][2]Loud = await gives_back(four(1))
+        let b: [2][2]Loud = await at_once<[2][2]Loud>(four(5))
+        note(9)
+    if check(956781234, 1) != 0
+        return 1
+    if await stops(four(1), true) + await stops(four(5), false) != 3 or check(12345678, 1) != 0
+        return 2
+    if await keeps_four() != 8 or check(123495678, 1) != 0
+        return 3
+    if await takes_a_part(Crate { g: four(1), one: Loud { id: 7 } }) != 7 or check(71234, 1) != 0
+        return 4
+    0
+""", 0),
+}
+
+_ASKS = (TICK + "struct Two\n    x: i32\n    y: i32\n\nstruct Holds\n    p: (i32, i32)\n\n"
+         "fn holds() -> Holds\n    Holds { p: (1, 2) }\n\n"
+         "async fn two() -> Two\n    Two { x: 1, y: 2 }\n\n"
+         "async fn one() -> i32\n    1\n\n"
+         "async fn pair() -> (i32, i32)\n    (1, 2)\n\n")
+
+
+def _takes(pattern: str, value: str) -> str:
+    return (_ASKS + f"async fn go() -> i32\n    {pattern} = {value}\n    let t: i32 = await tick()\n    t\n\n"
+            "fn main() -> i32\n    await go()\n")
+
+
+REFUSED = {
+    "a_struct": (_takes("let ^(a, b)", "await two()"), Whole("`Two` is a struct, not a tuple: read its fields")),
+    "no_tuple": (_takes("let ^(a, b)", "await one()"),
+                 Whole("`let (..) = ..` destructures a tuple, and this value is not one")),
+    "another_arity": (_takes("^let (a, b, c)", "await pair()"),
+                      Whole("Tuple destructuring mismatch: expected 2 elements, got 3 names")),
+    "no_type_told": (_takes("^let (a, b)", "holds().p"),
+                     Whole("cannot infer the type of the tuple `let (..) = ..` destructures, which `go`'s future "
+                           "holds across an `await`: bind it to a typed local first (`let t: (A, B) = ..`)")),
 }
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_children_sharing_a_place_run_and_drop_as_their_own(compiler, tmp_path):
     assert_runs(compiler, tmp_path, RUNS)
+    assert_refusals(compiler, tmp_path, REFUSED)

@@ -2847,7 +2847,7 @@ procedure. There is no implicit `0`. An `if`/`else` whose arms all return, or a
 `loop` with no `break`, never reaches the end: it needs nothing after it, and
 anything after it is unreachable code (below). The
 condition of a `while` counts as always true only when it is the literal
-`true`. `-> void` declares no value, so it follows the rules for a procedure.
+`true`. `-> void` and `-> ()` declare no value, so they follow the rules for a procedure.
 
 A statement that can never run is an error, "unreachable code", located at the
 first such statement of its block (LARB, AGAST #2520). That is any statement
